@@ -24,8 +24,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
+#[cfg(not(loom))]
+use std::sync::atomic::AtomicUsize as BucketAtomicUsize;
 use std::sync::atomic::Ordering;
 
+#[cfg(loom)]
+use loom::sync::atomic::AtomicUsize as BucketAtomicUsize;
 #[cfg(feature = "encode")]
 use zstd::zstd_safe;
 
@@ -2914,15 +2918,25 @@ pub(crate) const PHASE_B_AFFINITY_MIN_ENCODE: usize = 8;
 /// Cache-line-isolated work-stealing bucket covering task range `[next, end)`.
 #[repr(align(64))]
 pub(crate) struct WorkBucket {
-    next: AtomicUsize,
+    next: BucketAtomicUsize,
     end: usize,
 }
 
 impl WorkBucket {
+    #[cfg(not(loom))]
     #[inline]
     pub(crate) const fn new(start: usize, end: usize) -> Self {
         Self {
-            next: AtomicUsize::new(start),
+            next: BucketAtomicUsize::new(start),
+            end,
+        }
+    }
+
+    #[cfg(loom)]
+    #[inline]
+    pub(crate) fn new(start: usize, end: usize) -> Self {
+        Self {
+            next: BucketAtomicUsize::new(start),
             end,
         }
     }
@@ -4986,3 +5000,8 @@ pub fn prepare_shadow_full_frame(
 #[cfg(kani)]
 #[path = "phase_a_kani.rs"]
 mod kani_proofs;
+
+#[cfg(test)]
+#[cfg(loom)]
+#[path = "phase_a_loom.rs"]
+mod loom_tests;

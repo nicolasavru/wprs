@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use std::assert_matches;
+use std::sync::Condvar;
+use std::sync::Mutex;
 
 use super::*;
 
@@ -2863,15 +2865,15 @@ fn test_priority_channel_bulk_pacing_and_cancel() {
 
     let (tx, rx) = priority_channel::<u32>();
     let cancel = Arc::new(AtomicBool::new(false));
-    assert!(send_bulk_paced_inner(&tx.inner, 1, 2, &cancel));
-    assert!(send_bulk_paced_inner(&tx.inner, 2, 2, &cancel));
+    assert!(send_bulk_paced_inner(&tx.inner, 1, 2, &*cancel));
+    assert!(send_bulk_paced_inner(&tx.inner, 2, 2, &*cancel));
 
     // Third bulk send blocks until a bulk item is popped.
     let inner_clone = tx.inner.clone();
     let cancel_clone = Arc::clone(&cancel);
     let (sent_tx, sent_rx) = mpsc::channel();
     let producer = thread::spawn(move || {
-        let ok = send_bulk_paced_inner(&inner_clone, 3, 2, &cancel_clone);
+        let ok = send_bulk_paced_inner(&inner_clone, 3, 2, &*cancel_clone);
         _ = sent_tx.send(ok);
     });
     assert!(
@@ -2887,7 +2889,7 @@ fn test_priority_channel_bulk_pacing_and_cancel() {
     let cancel_flag = Arc::clone(&cancel);
     let (cancel_tx, cancel_rx) = mpsc::channel();
     let cancelled_producer = thread::spawn(move || {
-        let ok = send_bulk_paced_inner(&inner_cancel, 4, 2, &cancel_flag);
+        let ok = send_bulk_paced_inner(&inner_cancel, 4, 2, &*cancel_flag);
         _ = cancel_tx.send(ok);
     });
     cancel.store(true, Ordering::Release);

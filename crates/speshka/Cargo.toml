@@ -27,6 +27,9 @@ crossbeam-channel.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
 [build-dependencies]
 cc = { workspace = true, optional = true }
 

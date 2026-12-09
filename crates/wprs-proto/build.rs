@@ -21,6 +21,7 @@ mod schema_hash;
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo::rustc-check-cfg=cfg(kani)");
+    println!("cargo::rustc-check-cfg=cfg(loom)");
     println!("cargo::rustc-check-cfg=cfg(miri_tree_borrows)");
     println!("cargo:rerun-if-changed=build_support/schema_hash.rs");
     println!("cargo:rerun-if-changed=src/serialization");

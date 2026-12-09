@@ -82,6 +82,7 @@ hyper-util = { version = "0.1.21", features = ["http1", "server", "tokio"] }
 iroh = { version = "1.6.0", default-features = false, features = ["tls-ring", "fast-apple-datapath"] }
 iroh-mdns-address-lookup = "0.6.1"
 libc = "0.2.191"
+loom = "0.7.3"
 nix = { version = "0.31.3", features = ["fs", "mman", "net", "poll", "socket", "uio", "user"] }
 num_enum = "0.7.6"
 optional_struct = "0.5.2"
@@ -141,7 +142,7 @@ zstd = { version = "0.14.4", features = ["experimental"] }
 zune-jpeg = "0.5.15"
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(miri_tree_borrows)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)', 'cfg(miri_tree_borrows)'] }
 
 [workspace.lints.clippy]
 # TODO(https://github.com/rust-lang/rust-clippy/issues/11440): replace with

@@ -760,6 +760,11 @@ pub struct ObjectCompressor {
         )
         .unwrap();
         fs::write(
+            ser_dir.join("mod_loom.rs"),
+            "#[derive(Archive)]\npub struct IgnoredLoomTests { pub v: u32 }\n",
+        )
+        .unwrap();
+        fs::write(
             ser_dir.join("tests/sub.rs"),
             "#[derive(Archive)]\npub struct IgnoredTestDir { pub v: u32 }\n",
         )
@@ -781,6 +786,11 @@ pub struct ObjectCompressor {
         fs::write(
             ser_dir.join("framing_tests.rs"),
             "pub const CHANGED_TEST_CONST: u32 = 999;\n",
+        )
+        .unwrap();
+        fs::write(
+            ser_dir.join("mod_loom.rs"),
+            "pub const CHANGED_LOOM_CONST: u32 = 777;\n",
         )
         .unwrap();
         fs::write(ser_dir.join("tests/sub.rs"), "pub struct Changed;\n").unwrap();

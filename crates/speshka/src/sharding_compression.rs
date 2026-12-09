@@ -60,25 +60,58 @@ use crate::vec4u8::Vec4u8;
 #[cfg(not(target_arch = "wasm32"))]
 mod threaded_pool {
     use std::any::Any;
+    #[cfg(not(loom))]
     use std::cell::UnsafeCell;
+    #[cfg(not(loom))]
     use std::hint;
     use std::num::NonZeroUsize;
     use std::panic;
     use std::panic::AssertUnwindSafe;
     use std::ptr;
+    #[cfg(not(loom))]
     use std::sync::Arc;
+    #[cfg(not(loom))]
     use std::sync::Condvar;
+    #[cfg(not(loom))]
     use std::sync::Mutex;
     use std::sync::PoisonError;
+    #[cfg(not(loom))]
     use std::sync::atomic::AtomicBool;
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), not(loom)))]
     use std::sync::atomic::AtomicU32;
+    #[cfg(not(loom))]
     use std::sync::atomic::AtomicU64;
+    #[cfg(not(loom))]
     use std::sync::atomic::Ordering;
+    #[cfg(not(loom))]
     use std::thread;
+    #[cfg(not(loom))]
     use std::thread::JoinHandle;
-    #[cfg(not(miri))]
+    #[cfg(not(any(miri, loom)))]
     use std::time::Instant;
+
+    #[cfg(loom)]
+    use loom::cell::UnsafeCell;
+    #[cfg(loom)]
+    use loom::hint;
+    #[cfg(loom)]
+    use loom::sync::Arc;
+    #[cfg(loom)]
+    use loom::sync::Condvar;
+    #[cfg(loom)]
+    use loom::sync::Mutex;
+    #[cfg(loom)]
+    use loom::sync::atomic::AtomicBool;
+    #[cfg(all(target_os = "linux", not(miri), loom))]
+    use loom::sync::atomic::AtomicU32;
+    #[cfg(loom)]
+    use loom::sync::atomic::AtomicU64;
+    #[cfg(loom)]
+    use loom::sync::atomic::Ordering;
+    #[cfg(loom)]
+    use loom::thread;
+    #[cfg(loom)]
+    use loom::thread::JoinHandle;
 
     use crate::prelude::LocationContextExt;
     use crate::prelude::Result;
@@ -106,29 +139,30 @@ mod threaded_pool {
     // Brief wall-clock spin budgets on uncontended CPUs so consecutive intra-frame
     // barriers (Phase A -> Phase B, decode Step 1 -> Step 2, back-to-back frames)
     // dispatch with zero syscalls while idle workers park within ~120 us (0% idle
-    // CPU). Under Miri, use minimal iteration counts to keep interpretation fast.
-    #[cfg(not(miri))]
+    // CPU). Under Miri and Loom, use minimal iteration counts to keep verification
+    // fast and deterministic.
+    #[cfg(not(any(miri, loom)))]
     const WORKER_SPIN_US: u64 = 120;
-    #[cfg(not(miri))]
+    #[cfg(not(any(miri, loom)))]
     const CALLER_SPIN_US: u64 = 20;
-    #[cfg(not(miri))]
+    #[cfg(not(any(miri, loom)))]
     const SPIN_CHUNK_ITERS: u32 = 64;
 
-    #[cfg(miri)]
-    const MIRI_SPIN_ITERS: u32 = 2;
+    #[cfg(any(miri, loom))]
+    const BOUNDED_SPIN_ITERS: u32 = if cfg!(loom) { 1 } else { 2 };
 
     #[cfg(all(target_os = "linux", not(miri)))]
     const SHUTDOWN_FUTEX_WORD: u32 = u32::MAX;
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), not(loom)))]
     const CONTENTION_POLL_STRIDE: u32 = 4;
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), not(loom)))]
     const CONTENTION_SAMPLE_INTERVAL_US: u64 = 50_000;
     // Process-wide involuntary context-switch rate (preemptions/sec) thresholds
     // with hysteresis: pause spinning when external load contends for CPU cores,
     // resume once preemptions subside.
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), not(loom)))]
     const CONTENTION_DISABLE_NIVCSW_PER_SEC: u64 = 80;
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), not(loom)))]
     const CONTENTION_ENABLE_NIVCSW_PER_SEC: u64 = 40;
 
     #[cfg(all(target_os = "linux", not(miri)))]
@@ -145,7 +179,7 @@ mod threaded_pool {
         }
     }
 
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), not(loom)))]
     #[inline]
     fn futex_wait(word: &AtomicU32, expected: u32) {
         // SAFETY: `word.as_ptr()` points to a live, 4-byte-aligned `AtomicU32`
@@ -165,7 +199,7 @@ mod threaded_pool {
         }
     }
 
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), not(loom)))]
     #[inline]
     fn futex_wake(word: &AtomicU32, count: i32) {
         // SAFETY: `word.as_ptr()` points to a live, 4-byte-aligned `AtomicU32`.
@@ -182,7 +216,77 @@ mod threaded_pool {
         }
     }
 
-    #[cfg(all(target_os = "linux", not(miri)))]
+    /// Faithful Loom model of Linux private `FUTEX_WAIT` / `FUTEX_WAKE`
+    /// semantics: `wait` compares `*word == expected` under the bucket mutex
+    /// before sleeping on `cv`, and `wake` acquires the same mutex before
+    /// notifying `cv`, preserving exact atomic sleep/wake ordering so lost
+    /// wakeups deadlock.
+    ///
+    /// When `*word != expected` (`FUTEX_WAIT` returning `-EAGAIN` in the
+    /// single-instruction window between `futex_word.store` and `epoch.store`),
+    /// `eagain_cv` avoids unbounded multi-worker spin ping-pong under Loom's
+    /// scheduler without ever waking waiters parked on `cv`.
+    #[cfg(all(target_os = "linux", not(miri), loom))]
+    struct LoomFutex {
+        mu: Mutex<()>,
+        cv: Condvar,
+        eagain_mu: Mutex<()>,
+        eagain_cv: Condvar,
+    }
+
+    #[cfg(all(target_os = "linux", not(miri), loom))]
+    impl LoomFutex {
+        fn new() -> Self {
+            Self {
+                mu: Mutex::new(()),
+                cv: Condvar::new(),
+                eagain_mu: Mutex::new(()),
+                eagain_cv: Condvar::new(),
+            }
+        }
+
+        fn wait(&self, word: &AtomicU32, expected: u32, epoch: &AtomicU64, last_seen_epoch: u64) {
+            let guard = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
+            if word.load(Ordering::Relaxed) == expected {
+                let _guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                return;
+            }
+            drop(guard);
+            // Separate mutex so `on_epoch_stored` never introduces extra
+            // happens-before edges on `self.mu` / `self.cv`.
+            let eagain_guard = self
+                .eagain_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if epoch.load(Ordering::Acquire) == last_seen_epoch {
+                let _guard = self
+                    .eagain_cv
+                    .wait(eagain_guard)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+
+        fn on_epoch_stored(&self) {
+            let _guard = self
+                .eagain_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.eagain_cv.notify_all();
+        }
+
+        fn wake(&self, count: i32) {
+            let _guard = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
+            if count == i32::MAX {
+                self.cv.notify_all();
+            } else {
+                for _ in 0..count.max(0) {
+                    self.cv.notify_one();
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(miri), not(loom)))]
     #[inline]
     fn process_involuntary_csw() -> Option<u64> {
         let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
@@ -197,7 +301,7 @@ mod threaded_pool {
         }
     }
 
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), not(loom)))]
     struct ContentionMonitor {
         poll_countdown: u32,
         last_sample: Instant,
@@ -205,7 +309,7 @@ mod threaded_pool {
         enabled: bool,
     }
 
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(target_os = "linux", not(miri), not(loom)))]
     impl ContentionMonitor {
         fn new(enabled: bool) -> Self {
             Self {
@@ -277,6 +381,59 @@ mod threaded_pool {
 
     unsafe fn noop_job<S>(_ctx: *const (), _state: &mut S) {}
 
+    #[repr(transparent)]
+    struct JobCell<T>(UnsafeCell<T>);
+
+    impl<T> JobCell<T> {
+        #[inline]
+        fn new(val: T) -> Self {
+            Self(UnsafeCell::new(val))
+        }
+
+        /// # Safety
+        /// Caller must ensure no concurrent write to this cell.
+        #[inline]
+        unsafe fn read(&self) -> T
+        where
+            T: Copy,
+        {
+            #[cfg(not(loom))]
+            {
+                // SAFETY: Caller guarantees no concurrent write.
+                unsafe { *self.0.get() }
+            }
+            #[cfg(loom)]
+            {
+                self.0.with(|ptr| {
+                    // SAFETY: Caller guarantees no concurrent write; Loom tracks cell access.
+                    unsafe { *ptr }
+                })
+            }
+        }
+
+        /// # Safety
+        /// Caller must ensure exclusive access to this cell.
+        #[inline]
+        unsafe fn write(&self, val: T) {
+            #[cfg(not(loom))]
+            {
+                // SAFETY: Caller guarantees exclusive access.
+                unsafe {
+                    *self.0.get() = val;
+                }
+            }
+            #[cfg(loom)]
+            {
+                self.0.with_mut(|ptr| {
+                    // SAFETY: Caller guarantees exclusive access; Loom tracks cell access.
+                    unsafe {
+                        *ptr = val;
+                    }
+                });
+            }
+        }
+    }
+
     /// Caller-published dispatch line: written only by the `&mut WorkerPool<S>`
     /// caller and read-only by spinning/active workers (stays Shared in L1d).
     #[repr(align(64))]
@@ -284,8 +441,10 @@ mod threaded_pool {
         epoch: AtomicU64,
         #[cfg(all(target_os = "linux", not(miri)))]
         futex_word: AtomicU32,
+        #[cfg(all(target_os = "linux", not(miri), loom))]
+        futex: LoomFutex,
         spin_enabled: AtomicBool,
-        job: UnsafeCell<PoolJob<S>>,
+        job: JobCell<PoolJob<S>>,
     }
 
     /// Hot worker-contended atomic claim/active counter, isolated on its own cache
@@ -359,7 +518,7 @@ mod threaded_pool {
             if active_count(prev) != 0 {
                 let mut done = false;
                 if self.shared.publish.spin_enabled.load(Ordering::Relaxed) {
-                    #[cfg(not(miri))]
+                    #[cfg(not(any(miri, loom)))]
                     {
                         let start = Instant::now();
                         loop {
@@ -377,9 +536,9 @@ mod threaded_pool {
                             }
                         }
                     }
-                    #[cfg(miri)]
+                    #[cfg(any(miri, loom))]
                     {
-                        for _ in 0..MIRI_SPIN_ITERS {
+                        for _ in 0..BOUNDED_SPIN_ITERS {
                             if active_count(self.shared.job_state.state.load(Ordering::Acquire))
                                 == 0
                             {
@@ -460,7 +619,7 @@ mod threaded_pool {
         }
 
         if allow_spin && shared.publish.spin_enabled.load(Ordering::Relaxed) {
-            #[cfg(not(miri))]
+            #[cfg(not(any(miri, loom)))]
             {
                 let start = Instant::now();
                 loop {
@@ -476,9 +635,9 @@ mod threaded_pool {
                     }
                 }
             }
-            #[cfg(miri)]
+            #[cfg(any(miri, loom))]
             {
-                for _ in 0..MIRI_SPIN_ITERS {
+                for _ in 0..BOUNDED_SPIN_ITERS {
                     hint::spin_loop();
                     let cur = shared.publish.epoch.load(Ordering::Acquire);
                     if cur != last_seen_epoch {
@@ -494,13 +653,25 @@ mod threaded_pool {
             // Publish parked count before re-checking `epoch` (`SeqCst` pairs with
             // caller's `epoch.store(..., SeqCst)` + `parked_workers.load(SeqCst)`).
             shared.park.parked_workers.fetch_add(1, Ordering::SeqCst);
+            // Loom 0.7.3 disables `Ordering::SeqCst` on atomic ops (`rt::thread::Set::seq_cst`
+            // is a no-op) and models the C11 `SeqCst` Dekker total order only via `fence(SeqCst)`.
+            #[cfg(loom)]
+            loom::sync::atomic::fence(Ordering::SeqCst);
             loop {
                 let cur = shared.publish.epoch.load(Ordering::SeqCst);
                 if cur != last_seen_epoch {
                     shared.park.parked_workers.fetch_sub(1, Ordering::Relaxed);
                     return (cur, false);
                 }
+                #[cfg(not(loom))]
                 futex_wait(&shared.publish.futex_word, expected_fw);
+                #[cfg(loom)]
+                shared.publish.futex.wait(
+                    &shared.publish.futex_word,
+                    expected_fw,
+                    &shared.publish.epoch,
+                    last_seen_epoch,
+                );
             }
         }
 
@@ -512,6 +683,8 @@ mod threaded_pool {
                 // Publish our parked bit before checking `epoch` (`SeqCst` pairs
                 // with caller's `epoch.store(..., SeqCst)` + `word.load(SeqCst)`).
                 word.fetch_or(bit, Ordering::SeqCst);
+                #[cfg(loom)]
+                loom::sync::atomic::fence(Ordering::SeqCst);
                 let cur = shared.publish.epoch.load(Ordering::SeqCst);
                 if cur != last_seen_epoch {
                     word.fetch_and(!bit, Ordering::Relaxed);
@@ -579,7 +752,7 @@ mod threaded_pool {
             // `Release` store to `job_state.state`, and `active >= 1` prevents
             // `ActiveJobGuard::drop` from returning or overwriting `publish.job`
             // until our `fetch_sub(ACTIVE_ONE, AcqRel)` below.
-            let job = unsafe { *shared.publish.job.get() };
+            let job = unsafe { shared.publish.job.read() };
             last_seen_epoch = job.epoch;
 
             let res = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -619,11 +792,12 @@ mod threaded_pool {
     }
 
     pub struct WorkerPool<S> {
+        #[cfg_attr(not(test), allow(dead_code))]
         pub(super) shared: Arc<PoolShared<S>>,
         inline_state: S,
         n_workers: usize,
         next_epoch: u64,
-        #[cfg(all(target_os = "linux", not(miri)))]
+        #[cfg(all(target_os = "linux", not(miri), not(loom)))]
         contention: ContentionMonitor,
         handles: Vec<JoinHandle<()>>,
     }
@@ -659,17 +833,22 @@ mod threaded_pool {
 
             // Disable spinning up front when the pool alone oversubscribes the
             // machine's available CPU quota (e.g. cgroup/taskset core caps).
+            #[cfg(not(loom))]
             let allow_spin = total_parallelism.get()
                 <= thread::available_parallelism()
                     .map(NonZeroUsize::get)
                     .unwrap_or(1);
+            #[cfg(loom)]
+            let allow_spin = true;
             let shared = Arc::new(PoolShared {
                 publish: PublishLine {
                     epoch: AtomicU64::new(0),
                     #[cfg(all(target_os = "linux", not(miri)))]
                     futex_word: AtomicU32::new(0),
+                    #[cfg(all(target_os = "linux", not(miri), loom))]
+                    futex: LoomFutex::new(),
                     spin_enabled: AtomicBool::new(allow_spin),
-                    job: UnsafeCell::new(PoolJob {
+                    job: JobCell::new(PoolJob {
                         epoch: 0,
                         func: noop_job::<S>,
                         ctx: ptr::null(),
@@ -707,7 +886,7 @@ mod threaded_pool {
                 inline_state,
                 n_workers,
                 next_epoch: 1,
-                #[cfg(all(target_os = "linux", not(miri)))]
+                #[cfg(all(target_os = "linux", not(miri), not(loom)))]
                 contention: ContentionMonitor::new(allow_spin),
                 handles,
             })
@@ -731,7 +910,10 @@ mod threaded_pool {
                     } else {
                         to_wake as i32
                     };
+                    #[cfg(not(loom))]
                     futex_wake(&self.shared.publish.futex_word, count);
+                    #[cfg(loom)]
+                    self.shared.publish.futex.wake(count);
                 }
             }
 
@@ -828,7 +1010,7 @@ mod threaded_pool {
             // previous job's `ActiveJobGuard::drop` ensured `CLOSED_BIT` is set and
             // `active_count == 0`, so no worker can read `publish.job` right now.
             unsafe {
-                *self.shared.publish.job.get() = job;
+                self.shared.publish.job.write(job);
             }
             self.shared
                 .job_state
@@ -840,6 +1022,12 @@ mod threaded_pool {
                 .futex_word
                 .store(epoch_futex_word(epoch), Ordering::Relaxed);
             self.shared.publish.epoch.store(epoch, Ordering::SeqCst);
+            // Loom 0.7.3 disables `Ordering::SeqCst` on atomic ops; pair with
+            // `wait_for_epoch`'s `SeqCst` fence to model the C11 `SeqCst` Dekker order.
+            #[cfg(loom)]
+            loom::sync::atomic::fence(Ordering::SeqCst);
+            #[cfg(all(target_os = "linux", not(miri), loom))]
+            self.shared.publish.futex.on_epoch_stored();
             self.wake_workers(n_active_target);
 
             {
@@ -851,7 +1039,7 @@ mod threaded_pool {
                 guard.caller_completed = true;
             }
 
-            #[cfg(all(target_os = "linux", not(miri)))]
+            #[cfg(all(target_os = "linux", not(miri), not(loom)))]
             self.contention.poll(&self.shared.publish.spin_enabled);
 
             if self.shared.done.has_panic.load(Ordering::Acquire) {
@@ -881,8 +1069,12 @@ mod threaded_pool {
                 .publish
                 .epoch
                 .store(SHUTDOWN_EPOCH, Ordering::SeqCst);
-            #[cfg(all(target_os = "linux", not(miri)))]
+            #[cfg(all(target_os = "linux", not(miri), loom))]
+            self.shared.publish.futex.on_epoch_stored();
+            #[cfg(all(target_os = "linux", not(miri), not(loom)))]
             futex_wake(&self.shared.publish.futex_word, i32::MAX);
+            #[cfg(all(target_os = "linux", not(miri), loom))]
+            self.shared.publish.futex.wake(i32::MAX);
             #[cfg(not(all(target_os = "linux", not(miri))))]
             for handle in &self.handles {
                 handle.thread().unpark();
@@ -890,6 +1082,23 @@ mod threaded_pool {
             for handle in self.handles.drain(..) {
                 _ = handle.join();
             }
+        }
+    }
+
+    #[cfg(all(test, loom))]
+    pub(super) const SHUTDOWN_EPOCH_FOR_TEST: u64 = SHUTDOWN_EPOCH;
+
+    #[cfg(all(test, loom))]
+    impl<S> WorkerPool<S> {
+        pub(super) fn set_spin_enabled(&self, enabled: bool) {
+            self.shared
+                .publish
+                .spin_enabled
+                .store(enabled, Ordering::Relaxed);
+        }
+
+        pub(super) fn set_next_epoch_for_test(&mut self, next_epoch: u64) {
+            self.next_epoch = next_epoch;
         }
     }
 } // mod threaded_pool
@@ -2143,5 +2352,11 @@ impl ShardingDecompressor {
 }
 
 #[cfg(test)]
+#[cfg(not(loom))]
 #[path = "sharding_compression_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg(all(not(target_arch = "wasm32"), loom))]
+#[path = "sharding_compression_loom.rs"]
+mod loom_tests;

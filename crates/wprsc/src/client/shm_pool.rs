@@ -45,10 +45,12 @@ use std::ptr::NonNull;
 #[cfg(any(not(target_os = "linux"), test))]
 use std::slice;
 use std::sync::Arc;
+#[cfg(not(loom))]
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::PoisonError;
 use std::sync::Weak;
+#[cfg(not(loom))]
 use std::sync::atomic::AtomicU8;
 #[cfg(any(not(target_os = "linux"), test))]
 use std::sync::atomic::AtomicU64;
@@ -56,6 +58,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+#[cfg(loom)]
+use loom::sync::Mutex;
+#[cfg(loom)]
+use loom::sync::atomic::AtomicU8;
 #[cfg(target_os = "linux")]
 use nix::errno::Errno;
 #[cfg(target_os = "linux")]
@@ -741,7 +747,11 @@ impl ObjectData for BufferData {
 
 impl Drop for BufferData {
     fn drop(&mut self) {
-        if *self.state.get_mut() != Self::DEAD {
+        #[cfg(not(loom))]
+        let dead = *self.state.get_mut() == Self::DEAD;
+        #[cfg(loom)]
+        let dead = self.state.with_mut(|v| *v == Self::DEAD);
+        if !dead {
             self.free_slot();
         }
     }
@@ -1447,6 +1457,11 @@ impl AsFd for ShmSlotPool {
 #[cfg(kani)]
 #[path = "shm_pool_kani.rs"]
 mod kani_proofs;
+
+#[cfg(test)]
+#[cfg(loom)]
+#[path = "shm_pool_loom.rs"]
+mod loom_tests;
 
 #[cfg(test)]
 #[path = "shm_pool_tests.rs"]
