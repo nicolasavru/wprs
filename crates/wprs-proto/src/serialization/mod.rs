@@ -36,7 +36,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
-#[cfg(any(test, feature = "test-support"))]
 use std::time::Instant;
 
 use calloop::EventLoop;
@@ -48,7 +47,6 @@ use calloop::channel;
 use calloop::channel::Channel;
 use calloop::generic::Generic;
 use crossbeam_channel::Receiver;
-#[cfg(any(test, feature = "test-support"))]
 use crossbeam_channel::RecvTimeoutError;
 use crossbeam_channel::Sender;
 #[cfg(any(test, feature = "test-support"))]
@@ -840,6 +838,7 @@ struct PriorityQueueState<T> {
     normal: VecDeque<T>,
     bulk: VecDeque<T>,
     displaced: bool,
+    reject_sends: bool,
     sender_closed: bool,
     receiver_closed: bool,
 }
@@ -916,6 +915,7 @@ impl<T> PrioritySender<T> {
         let dropped = {
             let mut state = self.inner.state.lock().unwrap();
             state.displaced = true;
+            state.reject_sends = true;
             state.sender_closed = true;
             self.inner.displaced.store(true, Ordering::SeqCst);
             self.inner.high_len.store(0, Ordering::SeqCst);
@@ -935,12 +935,14 @@ impl<T> PrioritySender<T> {
         drop(dropped);
     }
 
-    /// Closes this lane immediately, discarding queued items without emitting a
-    /// `MessageType::Displaced` control frame.
-    fn close_and_drop_queued(&self) {
+    /// Discards queued items and rejects further sends without closing the
+    /// channel, keeping `write_loop` parked so secondary multi-stream lanes do
+    /// not drop their send streams and emit premature FINs before Stream 0
+    /// finishes delivering `MessageType::Displaced`.
+    fn discard_queued_and_reject_sends(&self) {
         let dropped = {
             let mut state = self.inner.state.lock().unwrap();
-            state.sender_closed = true;
+            state.reject_sends = true;
             self.inner.high_len.store(0, Ordering::SeqCst);
             self.inner.queued_len.store(0, Ordering::Release);
             (
@@ -949,7 +951,6 @@ impl<T> PrioritySender<T> {
                 mem::take(&mut state.bulk),
             )
         };
-        self.inner.not_empty.notify_all();
         self.inner.bulk_space.notify_all();
         drop(dropped);
     }
@@ -958,7 +959,7 @@ impl<T> PrioritySender<T> {
 impl<T: Coalesce> PrioritySender<T> {
     fn send(&self, priority: OutboundPriority, mut item: T) -> bool {
         let mut state = self.inner.state.lock().unwrap();
-        if state.receiver_closed || state.displaced {
+        if state.receiver_closed || state.sender_closed || state.displaced || state.reject_sends {
             return false;
         }
         let lane = match priority {
@@ -1019,6 +1020,7 @@ fn send_bulk_paced_inner<T: Coalesce>(
         && !state.receiver_closed
         && !state.sender_closed
         && !state.displaced
+        && !state.reject_sends
     {
         if cancel.load(Ordering::Acquire) {
             return false;
@@ -1032,6 +1034,7 @@ fn send_bulk_paced_inner<T: Coalesce>(
     if state.receiver_closed
         || state.sender_closed
         || state.displaced
+        || state.reject_sends
         || cancel.load(Ordering::Acquire)
     {
         return false;
@@ -1182,6 +1185,7 @@ fn priority_channel<T>() -> (PrioritySender<T>, PriorityReceiver<T>) {
             normal: VecDeque::new(),
             bulk: VecDeque::new(),
             displaced: false,
+            reject_sends: false,
             sender_closed: false,
             receiver_closed: false,
         }),
@@ -1223,8 +1227,8 @@ impl<T> ConnectionSender<T> {
                 bulk,
             } => {
                 primary.mark_displaced();
-                interactive.close_and_drop_queued();
-                bulk.close_and_drop_queued();
+                interactive.discard_queued_and_reject_sends();
+                bulk.discard_queued_and_reject_sends();
             },
         }
     }
@@ -1418,7 +1422,14 @@ impl<T> ConnectionSlot<T> {
         };
     }
 
-    fn displace_connection(&self, conn_id: u64) {
+    /// Detaches `conn_id` from the slot, marks the primary lane displaced, and
+    /// discards queued payloads on secondary lanes without closing them.
+    ///
+    /// Callers must retain the returned sender until Stream 0 displacement and
+    /// connection-level close complete so secondary write threads do not drop
+    /// their streams and emit premature FINs.
+    #[must_use]
+    fn displace_connection(&self, conn_id: u64) -> Option<ConnectionSender<T>> {
         let old_session = {
             let mut guard = self.state.lock().unwrap();
             let matches_id = match &guard.session {
@@ -1440,6 +1451,9 @@ impl<T> ConnectionSlot<T> {
         ) = old_session
         {
             sender.mark_displaced();
+            Some(sender)
+        } else {
+            None
         }
     }
 
@@ -2540,7 +2554,7 @@ where
                 // Bound any flush of `MessageType::Displaced` so a dead/wedged peer
                 // never stalls the incoming client.
                 _ = stream.set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
-                slot.displace_connection(conn_id);
+                drop(slot.displace_connection(conn_id));
                 if write_done_rx
                     .recv_timeout(SERVER_CONTROL_WRITE_TIMEOUT)
                     .is_err()
@@ -2588,7 +2602,7 @@ where
         } => {
             if displaced {
                 cancelled.store(true, Ordering::Release);
-                slot.displace_connection(conn_id);
+                let displaced_sender = slot.displace_connection(conn_id);
                 if primary_write_done_rx
                     .recv_timeout(SERVER_CONTROL_WRITE_TIMEOUT)
                     .is_err()
@@ -2600,6 +2614,11 @@ where
                     );
                 }
                 close_handle.close(MULTI_STREAM_CLOSE_DISPLACED, b"displaced");
+                // Drop secondary-lane senders only after Stream 0 finished (or
+                // timed out) and the connection-level `Displaced` close fired,
+                // preventing premature FINs on Streams 1 and 2 before
+                // `MessageType::Displaced` is delivered.
+                drop(displaced_sender);
             } else {
                 if !notify_server {
                     cancelled.store(true, Ordering::Release);
@@ -3067,6 +3086,42 @@ fn client_loop<ST, RT>(
     drop(keepalive_tx);
 }
 
+/// Bounded grace period `client_loop_multi` waits for Stream 0 (`Primary`)
+/// after a secondary lane (`Interactive` or `Bulk`) ends, so an in-flight
+/// `MessageType::Displaced` notice on Stream 0 is not aborted by an early
+/// client-initiated connection close.
+const MULTI_STREAM_PRIMARY_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn wait_for_multi_stream_read_exit(
+    done_rx: &Receiver<TransportLane>,
+    close_handle: &dyn MultiStreamClose,
+    primary_drain_timeout: Duration,
+) {
+    let Ok(first_lane) = done_rx.recv() else {
+        return;
+    };
+    if first_lane == TransportLane::Primary
+        || close_handle.peer_close_code() == Some(MULTI_STREAM_CLOSE_DISPLACED)
+    {
+        return;
+    }
+
+    let deadline = Instant::now() + primary_drain_timeout;
+    loop {
+        if close_handle.peer_close_code() == Some(MULTI_STREAM_CLOSE_DISPLACED) {
+            return;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        match done_rx.recv_timeout(remaining) {
+            Ok(TransportLane::Primary)
+            | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return,
+            Ok(TransportLane::Interactive | TransportLane::Bulk) => {},
+        }
+    }
+}
+
 fn client_loop_multi<ST, RT>(
     conn: MultiStreamConnection,
     read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
@@ -3121,14 +3176,11 @@ fn client_loop_multi<ST, RT>(
             scope.spawn(move || write_loop(interactive_write, interactive_rx));
         let bulk_write_thread = scope.spawn(move || write_loop(bulk_write, bulk_rx));
 
-        let first_lane = done_rx.recv().ok();
-        if first_lane.is_some_and(|lane| lane != TransportLane::Primary)
-            && close_handle.peer_close_code() != Some(MULTI_STREAM_CLOSE_DISPLACED)
-        {
-            // Give Stream 0 a short window to finish reading any in-flight
-            // `MessageType::Displaced` notice before closing the connection.
-            let _ = done_rx.recv_timeout(Duration::from_millis(25));
-        }
+        wait_for_multi_stream_read_exit(
+            &done_rx,
+            close_handle.as_ref(),
+            MULTI_STREAM_PRIMARY_DRAIN_TIMEOUT,
+        );
         let local_disconnect = !slot.is_connected();
         let peer_displaced = close_handle.peer_close_code() == Some(MULTI_STREAM_CLOSE_DISPLACED);
         close_handle.close(MULTI_STREAM_CLOSE_NORMAL, b"closing");

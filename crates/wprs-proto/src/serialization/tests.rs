@@ -92,7 +92,8 @@ fn test_connection_slot_session_gating() {
     let c4 = slot.begin_connection(ConnectionSender::Single(tx4), None);
     assert!(slot.activate_connection(c4));
     assert!(writer.send(SendType::Object(65)));
-    slot.displace_connection(c4);
+    assert!(slot.displace_connection(c4).is_some());
+    assert!(slot.displace_connection(c4).is_none());
     assert!(!slot.is_connected());
     assert!(!slot.is_active_connection(c4));
     assert_matches!(rx4.recv(), PriorityRecv::Displaced);
@@ -2914,4 +2915,757 @@ fn test_priority_channel_bulk_pacing_and_cancel() {
     assert_eq!(rx.try_recv().unwrap(), 2);
     assert_eq!(rx.try_recv().unwrap(), 3);
     assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[derive(Debug)]
+struct MockWaitCloseHandle {
+    peer_code: Mutex<Option<u32>>,
+}
+
+impl MockWaitCloseHandle {
+    fn new(peer_code: Option<u32>) -> Self {
+        Self {
+            peer_code: Mutex::new(peer_code),
+        }
+    }
+}
+
+impl MultiStreamClose for MockWaitCloseHandle {
+    fn close(&self, _code: u32, _reason: &[u8]) {}
+
+    fn peer_close_code(&self) -> Option<u32> {
+        *self.peer_code.lock().unwrap()
+    }
+}
+
+#[test]
+fn test_multi_stream_displacement_keeps_secondary_lanes_open_until_drop() {
+    let slot: Arc<ConnectionSlot<SendType<Request>>> = ConnectionSlot::new_server();
+    let writer = SerializerWriter(slot.clone());
+    let (primary_tx, primary_rx) = priority_channel();
+    let (interactive_tx, interactive_rx) = priority_channel();
+    let (bulk_tx, bulk_rx) = priority_channel();
+
+    let conn_id = slot.begin_connection(
+        ConnectionSender::Multi {
+            primary: primary_tx,
+            interactive: interactive_tx,
+            bulk: bulk_tx,
+        },
+        None,
+    );
+    assert!(slot.activate_connection(conn_id));
+
+    assert!(writer.send(SendType::Object(Request::InitialSyncComplete)));
+    assert!(writer.send(SendType::Object(Request::HeartbeatAck { seq: 1 })));
+    assert!(writer.send(SendType::Object(Request::LoopbackClose {
+        conn_id: 1,
+        write_eof: true,
+    })));
+
+    // Block a paced bulk producer on the full bulk lane (max_bulk_items = 1)
+    // and verify displacement wakes and rejects it without closing the lane.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+    let paced_writer = writer.clone();
+    let paced_cancel = Arc::clone(&cancel);
+    let paced_handle = thread::spawn(move || {
+        _ = started_tx.send(());
+        paced_writer.send_on_connection_bulk_paced(
+            conn_id,
+            SendType::Object(Request::LoopbackClose {
+                conn_id: 2,
+                write_eof: true,
+            }),
+            1,
+            &paced_cancel,
+        )
+    });
+    started_rx.recv().unwrap();
+
+    let displaced_sender = slot
+        .displace_connection(conn_id)
+        .expect("displacing active multi-stream connection must return detached sender");
+    assert!(!slot.is_connected());
+    assert!(!writer.send(SendType::Object(Request::InitialSyncComplete)));
+    assert!(slot.displace_connection(conn_id).is_none());
+    assert!(!paced_handle.join().unwrap());
+
+    // Primary immediately signals Displaced; secondary queues are cleared and
+    // reject new sends, yet stay open so their write threads do not drop
+    // streams prematurely.
+    assert_matches!(primary_rx.recv(), PriorityRecv::Displaced);
+    assert_matches!(interactive_rx.try_recv(), Err(TryRecvError::Empty));
+    assert_matches!(bulk_rx.try_recv(), Err(TryRecvError::Empty));
+    assert!(!displaced_sender.send(
+        OutboundPriority::High,
+        TransportLane::Interactive,
+        SendType::Object(Request::HeartbeatAck { seq: 2 }),
+    ));
+    assert!(!displaced_sender.send(
+        OutboundPriority::Bulk,
+        TransportLane::Bulk,
+        SendType::Object(Request::LoopbackClose {
+            conn_id: 3,
+            write_eof: true,
+        }),
+    ));
+
+    let interactive_waiter = thread::spawn(move || interactive_rx.recv());
+    let bulk_waiter = thread::spawn(move || bulk_rx.recv());
+
+    // Dropping the detached sender after connection close wakes both secondary
+    // lanes cleanly with Closed.
+    drop(displaced_sender);
+    assert_matches!(interactive_waiter.join().unwrap(), PriorityRecv::Closed);
+    assert_matches!(bulk_waiter.join().unwrap(), PriorityRecv::Closed);
+}
+
+#[test]
+fn test_wait_for_multi_stream_read_exit_waits_for_primary_after_secondary_lanes() {
+    // 1. Both Interactive and Bulk completing before Primary must keep waiting
+    //    specifically for Primary instead of exiting after the second lane.
+    {
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<TransportLane>(3);
+        let close_handle = Arc::new(MockWaitCloseHandle::new(None));
+        done_tx.send(TransportLane::Interactive).unwrap();
+        done_tx.send(TransportLane::Bulk).unwrap();
+
+        let (returned_tx, returned_rx) = crossbeam_channel::bounded(1);
+        let waiter_close = Arc::clone(&close_handle);
+        let waiter = thread::spawn(move || {
+            wait_for_multi_stream_read_exit(
+                &done_rx,
+                waiter_close.as_ref(),
+                Duration::from_secs(5),
+            );
+            _ = returned_tx.send(());
+        });
+
+        // Wait deterministically until both secondary completions have been
+        // drained from `done_rx`.
+        while !done_tx.is_empty() {
+            thread::yield_now();
+        }
+        assert!(
+            returned_rx.try_recv().is_err(),
+            "waiter must remain blocked for Primary after both Interactive and Bulk finish",
+        );
+
+        done_tx.send(TransportLane::Primary).unwrap();
+        returned_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
+    }
+
+    // 2. Primary completing first exits immediately.
+    {
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<TransportLane>(3);
+        let close_handle = MockWaitCloseHandle::new(None);
+        done_tx.send(TransportLane::Primary).unwrap();
+        wait_for_multi_stream_read_exit(&done_rx, &close_handle, Duration::from_secs(60));
+    }
+
+    // 3. Peer connection-level Displaced close exits immediately after a
+    //    secondary lane completes.
+    {
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<TransportLane>(3);
+        let close_handle = MockWaitCloseHandle::new(Some(MULTI_STREAM_CLOSE_DISPLACED));
+        done_tx.send(TransportLane::Interactive).unwrap();
+        wait_for_multi_stream_read_exit(&done_rx, &close_handle, Duration::from_secs(60));
+    }
+
+    // 4. Secondary lanes ending while Primary never completes returns cleanly
+    //    once the bounded drain timeout elapses.
+    {
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<TransportLane>(3);
+        let close_handle = MockWaitCloseHandle::new(None);
+        done_tx.send(TransportLane::Interactive).unwrap();
+        done_tx.send(TransportLane::Bulk).unwrap();
+        wait_for_multi_stream_read_exit(&done_rx, &close_handle, Duration::from_millis(20));
+        drop(done_tx);
+    }
+}
+
+#[derive(Debug)]
+struct MockClientRaceInner {
+    secondary_eofs: usize,
+    primary_bytes: Option<VecDeque<u8>>,
+    closed: bool,
+}
+
+#[derive(Debug)]
+struct MockClientRaceState {
+    inner: Mutex<MockClientRaceInner>,
+    cv: Condvar,
+}
+
+impl MockClientRaceState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(MockClientRaceInner {
+                secondary_eofs: 0,
+                primary_bytes: None,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.lock().unwrap().closed
+    }
+
+    fn wait_for_both_secondary_eofs(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        while guard.secondary_eofs < 2 {
+            guard = self.cv.wait(guard).unwrap();
+        }
+    }
+
+    fn release_primary_bytes(&self, bytes: &[u8]) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.primary_bytes = Some(VecDeque::from(bytes.to_vec()));
+        self.cv.notify_all();
+    }
+}
+
+impl MultiStreamClose for MockClientRaceState {
+    fn close(&self, _code: u32, _reason: &[u8]) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.closed = true;
+        self.cv.notify_all();
+    }
+
+    fn peer_close_code(&self) -> Option<u32> {
+        None
+    }
+}
+
+struct MockImmediateEofReadHalf {
+    state: Arc<MockClientRaceState>,
+    signaled: bool,
+}
+
+impl Read for MockImmediateEofReadHalf {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        if !self.signaled {
+            self.signaled = true;
+            let mut guard = self.state.inner.lock().unwrap();
+            guard.secondary_eofs += 1;
+            self.state.cv.notify_all();
+        }
+        Ok(0)
+    }
+}
+
+impl transport::StreamReadHalf for MockImmediateEofReadHalf {
+    fn set_read_timeout(&mut self, _dur: Option<Duration>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct MockDelayedPrimaryReadHalf {
+    state: Arc<MockClientRaceState>,
+}
+
+impl Read for MockDelayedPrimaryReadHalf {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut guard = self.state.inner.lock().unwrap();
+        loop {
+            if let Some(bytes) = guard.primary_bytes.as_mut() {
+                if bytes.is_empty() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(bytes.len());
+                for slot in &mut buf[..n] {
+                    *slot = bytes.pop_front().unwrap();
+                }
+                return Ok(n);
+            }
+            if guard.closed {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "mock multi-stream connection closed before primary delivery",
+                ));
+            }
+            guard = self.state.cv.wait(guard).unwrap();
+        }
+    }
+}
+
+impl transport::StreamReadHalf for MockDelayedPrimaryReadHalf {
+    fn set_read_timeout(&mut self, _dur: Option<Duration>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct MockNoopWriteHalf;
+
+impl Write for MockNoopWriteHalf {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl transport::StreamWriteHalf for MockNoopWriteHalf {
+    fn set_write_timeout(&mut self, _dur: Option<Duration>) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn finish_stream(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// `read_loop`/`write_loop` initialize libzstd C FFI and `calloop::channel`
+// uses Linux `eventfd`, both of which are unsupported under Miri.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_client_loop_multi_displaced_after_both_secondary_lanes_eof() {
+    let state = MockClientRaceState::new();
+    let conn = MultiStreamConnection {
+        primary: transport::BiStreamHalves {
+            read: Box::new(MockDelayedPrimaryReadHalf {
+                state: Arc::clone(&state),
+            }),
+            write: Box::new(MockNoopWriteHalf),
+        },
+        interactive: transport::BiStreamHalves {
+            read: Box::new(MockImmediateEofReadHalf {
+                state: Arc::clone(&state),
+                signaled: false,
+            }),
+            write: Box::new(MockNoopWriteHalf),
+        },
+        bulk: transport::BiStreamHalves {
+            read: Box::new(MockImmediateEofReadHalf {
+                state: Arc::clone(&state),
+                signaled: false,
+            }),
+            write: Box::new(MockNoopWriteHalf),
+        },
+        close_handle: Arc::clone(&state) as Arc<dyn MultiStreamClose>,
+        used_0rtt: false,
+    };
+
+    let (read_tx, read_rx): (
+        channel::SyncSender<(u64, RecvType<Request>)>,
+        Channel<(u64, RecvType<Request>)>,
+    ) = channel::sync_channel(CHANNEL_SIZE);
+    let (primary_tx, primary_rx) = priority_channel::<SendType<Event>>();
+    let (interactive_tx, interactive_rx) = priority_channel::<SendType<Event>>();
+    let (bulk_tx, bulk_rx) = priority_channel::<SendType<Event>>();
+    let slot = ConnectionSlot::new_client(
+        ConnectionSender::Multi {
+            primary: primary_tx,
+            interactive: interactive_tx,
+            bulk: bulk_tx,
+        },
+        Some(SessionCloseHandle::MultiStream(
+            Arc::clone(&state) as Arc<dyn MultiStreamClose>
+        )),
+    );
+
+    let loop_slot = Arc::clone(&slot);
+    let client_thread = thread::spawn(move || {
+        client_loop_multi(
+            conn,
+            read_tx,
+            primary_rx,
+            interactive_rx,
+            bulk_rx,
+            loop_slot,
+        );
+    });
+
+    // Wait until BOTH Interactive and Bulk have returned EOF (`Ok(0)`).
+    state.wait_for_both_secondary_eofs();
+    // Hold past the old 25 ms window (well below `MULTI_STREAM_PRIMARY_DRAIN_TIMEOUT`)
+    // to ensure `client_loop_multi` does not abort Stream 0 prematurely.
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        !state.is_closed(),
+        "client_loop_multi closed connection before Primary delivered MessageType::Displaced",
+    );
+
+    state.release_primary_bytes(&[u8::from(MessageType::Displaced)]);
+    client_thread.join().unwrap();
+
+    assert!(read_rx.recv().is_err());
+    assert_eq!(slot.disconnect_reason(), Some(DisconnectReason::Displaced));
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum MockServerDispEvent {
+    PrimaryWriteDisplaced,
+    PrimaryFinishStream,
+    ConnectionClose(u32),
+    SecondaryWriteDrop(TransportLane),
+}
+
+#[derive(Debug)]
+struct MockServerConnInner {
+    closed: bool,
+    warmup_started: bool,
+    lane_write_seen: [bool; 3],
+    recording: bool,
+    events: Vec<MockServerDispEvent>,
+}
+
+#[derive(Debug)]
+struct MockServerConnState {
+    block_finish_until_close: bool,
+    inner: Mutex<MockServerConnInner>,
+    cv: Condvar,
+}
+
+impl MockServerConnState {
+    fn new(block_finish_until_close: bool) -> Arc<Self> {
+        Arc::new(Self {
+            block_finish_until_close,
+            inner: Mutex::new(MockServerConnInner {
+                closed: false,
+                warmup_started: false,
+                lane_write_seen: [false; 3],
+                recording: false,
+                events: Vec::new(),
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn start_warmup(&self) {
+        self.inner.lock().unwrap().warmup_started = true;
+    }
+
+    fn wait_all_lanes_written(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        while !guard.lane_write_seen.iter().all(|seen| *seen) {
+            guard = self.cv.wait(guard).unwrap();
+        }
+    }
+
+    fn start_recording_displacement(&self) {
+        self.inner.lock().unwrap().recording = true;
+    }
+
+    fn events(&self) -> Vec<MockServerDispEvent> {
+        self.inner.lock().unwrap().events.clone()
+    }
+}
+
+impl MultiStreamClose for MockServerConnState {
+    fn close(&self, code: u32, _reason: &[u8]) {
+        let mut guard = self.inner.lock().unwrap();
+        guard
+            .events
+            .push(MockServerDispEvent::ConnectionClose(code));
+        guard.closed = true;
+        self.cv.notify_all();
+    }
+
+    fn peer_close_code(&self) -> Option<u32> {
+        None
+    }
+}
+
+struct MockServerReadHalf {
+    initial_bytes: VecDeque<u8>,
+    state: Arc<MockServerConnState>,
+}
+
+impl Read for MockServerReadHalf {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.initial_bytes.is_empty() {
+            let n = buf.len().min(self.initial_bytes.len());
+            for slot in &mut buf[..n] {
+                *slot = self.initial_bytes.pop_front().unwrap();
+            }
+            return Ok(n);
+        }
+        let mut guard = self.state.inner.lock().unwrap();
+        while !guard.closed {
+            guard = self.state.cv.wait(guard).unwrap();
+        }
+        Ok(0)
+    }
+}
+
+impl transport::StreamReadHalf for MockServerReadHalf {
+    fn set_read_timeout(&mut self, _dur: Option<Duration>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct MockServerWriteHalf {
+    lane: TransportLane,
+    state: Arc<MockServerConnState>,
+}
+
+impl Write for MockServerWriteHalf {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut guard = self.state.inner.lock().unwrap();
+        if guard.recording {
+            if self.lane == TransportLane::Primary && buf == [u8::from(MessageType::Displaced)] {
+                guard
+                    .events
+                    .push(MockServerDispEvent::PrimaryWriteDisplaced);
+            }
+        } else if guard.warmup_started {
+            guard.lane_write_seen[self.lane as usize] = true;
+            self.state.cv.notify_all();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl transport::StreamWriteHalf for MockServerWriteHalf {
+    fn set_write_timeout(&mut self, _dur: Option<Duration>) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn finish_stream(&mut self) -> io::Result<()> {
+        let mut guard = self.state.inner.lock().unwrap();
+        if self.lane == TransportLane::Primary {
+            guard.events.push(MockServerDispEvent::PrimaryFinishStream);
+            if self.state.block_finish_until_close {
+                while !guard.closed {
+                    guard = self.state.cv.wait(guard).unwrap();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MockServerWriteHalf {
+    fn drop(&mut self) {
+        if self.lane != TransportLane::Primary {
+            self.state
+                .inner
+                .lock()
+                .unwrap()
+                .events
+                .push(MockServerDispEvent::SecondaryWriteDrop(self.lane));
+        }
+    }
+}
+
+fn make_mock_server_multi_conn(
+    block_finish_until_close: bool,
+) -> (MultiStreamConnection, Arc<MockServerConnState>) {
+    let mut handshake_bytes = Vec::new();
+    ClientHandshake::new(
+        true,
+        false,
+        serialization_version(),
+        TileCacheResumeToken::NONE,
+        TileCacheConfig::DISABLED,
+        Vec::new(),
+    )
+    .write_to(&mut handshake_bytes)
+    .unwrap();
+
+    let state = MockServerConnState::new(block_finish_until_close);
+    let conn = MultiStreamConnection {
+        primary: transport::BiStreamHalves {
+            read: Box::new(MockServerReadHalf {
+                initial_bytes: VecDeque::from(handshake_bytes),
+                state: Arc::clone(&state),
+            }),
+            write: Box::new(MockServerWriteHalf {
+                lane: TransportLane::Primary,
+                state: Arc::clone(&state),
+            }),
+        },
+        interactive: transport::BiStreamHalves {
+            read: Box::new(MockServerReadHalf {
+                initial_bytes: VecDeque::new(),
+                state: Arc::clone(&state),
+            }),
+            write: Box::new(MockServerWriteHalf {
+                lane: TransportLane::Interactive,
+                state: Arc::clone(&state),
+            }),
+        },
+        bulk: transport::BiStreamHalves {
+            read: Box::new(MockServerReadHalf {
+                initial_bytes: VecDeque::new(),
+                state: Arc::clone(&state),
+            }),
+            write: Box::new(MockServerWriteHalf {
+                lane: TransportLane::Bulk,
+                state: Arc::clone(&state),
+            }),
+        },
+        close_handle: Arc::clone(&state) as Arc<dyn MultiStreamClose>,
+        used_0rtt: false,
+    };
+    (conn, state)
+}
+
+#[derive(Debug)]
+struct MockMultiListenerClose {
+    tx: Sender<Option<MultiStreamConnection>>,
+}
+
+impl MultiStreamListenerClose for MockMultiListenerClose {
+    fn close(&self) {
+        _ = self.tx.send(None);
+    }
+}
+
+struct MockMultiListener {
+    tx: Sender<Option<MultiStreamConnection>>,
+    rx: Mutex<Receiver<Option<MultiStreamConnection>>>,
+}
+
+impl MockMultiListener {
+    fn new() -> (Self, Sender<Option<MultiStreamConnection>>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        (
+            Self {
+                tx: tx.clone(),
+                rx: Mutex::new(rx),
+            },
+            tx,
+        )
+    }
+}
+
+impl MultiStreamListener for MockMultiListener {
+    fn local_endpoint(&self) -> io::Result<TransportEndpoint> {
+        Ok(TransportEndpoint::Unix(std::path::PathBuf::from(
+            "mock-multi-stream",
+        )))
+    }
+
+    fn accept(&self) -> io::Result<MultiStreamConnection> {
+        let rx = self.rx.lock().unwrap();
+        match rx.recv() {
+            Ok(Some(conn)) => Ok(conn),
+            Ok(None) | Err(_) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "mock multi-stream listener closed",
+            )),
+        }
+    }
+
+    fn close_handle(&self) -> Arc<dyn MultiStreamListenerClose> {
+        Arc::new(MockMultiListenerClose {
+            tx: self.tx.clone(),
+        })
+    }
+}
+
+// `write_loop`/`read_loop` initialize libzstd C FFI and `calloop::channel`
+// uses Linux `eventfd`, both of which are unsupported under Miri.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_server_multi_stream_displacement_finishes_primary_before_closing_secondary_lanes() {
+    for block_finish_until_close in [false, true] {
+        let (listener, accept_tx) = MockMultiListener::new();
+        let mut server: Serializer<Request, Event> = Serializer::new_server_from_server_listeners(
+            ServerTransportListener::MultiStream(Box::new(listener)),
+            Vec::new(),
+            ServerOptions::default(),
+        )
+        .unwrap();
+        let server_rx = server.reader().unwrap();
+
+        let (conn1, state1) = make_mock_server_multi_conn(block_finish_until_close);
+        accept_tx.send(Some(conn1)).unwrap();
+
+        assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Connected(_)));
+        assert!(server.activate_connection(1));
+
+        // Warm up all three write threads so every lane is live and parked in
+        // `write_loop` before displacing client 1.
+        state1.start_warmup();
+        assert!(
+            server
+                .writer()
+                .send(SendType::Object(Request::InitialSyncComplete))
+        );
+        assert!(
+            server
+                .writer()
+                .send(SendType::Object(Request::HeartbeatAck { seq: 1 }))
+        );
+        assert!(
+            server
+                .writer()
+                .send(SendType::Object(Request::LoopbackClose {
+                    conn_id: 1,
+                    write_eof: true,
+                }))
+        );
+        state1.wait_all_lanes_written();
+
+        state1.start_recording_displacement();
+        let start = Instant::now();
+        let (conn2, _state2) = make_mock_server_multi_conn(false);
+        accept_tx.send(Some(conn2)).unwrap();
+
+        assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Disconnected));
+        assert_matches!(server_rx.recv().unwrap(), (2, RecvType::Connected(_)));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "multi-stream displacement (block_finish_until_close={block_finish_until_close}) stalled: {:?}",
+            start.elapsed(),
+        );
+
+        let events = state1.events();
+        let pos_write = events
+            .iter()
+            .position(|ev| *ev == MockServerDispEvent::PrimaryWriteDisplaced)
+            .unwrap_or_else(|| panic!("missing PrimaryWriteDisplaced in {events:?}"));
+        let pos_finish = events
+            .iter()
+            .position(|ev| *ev == MockServerDispEvent::PrimaryFinishStream)
+            .unwrap_or_else(|| panic!("missing PrimaryFinishStream in {events:?}"));
+        let pos_close = events
+            .iter()
+            .position(|ev| {
+                *ev == MockServerDispEvent::ConnectionClose(MULTI_STREAM_CLOSE_DISPLACED)
+            })
+            .unwrap_or_else(|| panic!("missing ConnectionClose(DISPLACED) in {events:?}"));
+        let pos_drop_interactive = events
+            .iter()
+            .position(|ev| {
+                *ev == MockServerDispEvent::SecondaryWriteDrop(TransportLane::Interactive)
+            })
+            .unwrap_or_else(|| panic!("missing SecondaryWriteDrop(Interactive) in {events:?}"));
+        let pos_drop_bulk = events
+            .iter()
+            .position(|ev| *ev == MockServerDispEvent::SecondaryWriteDrop(TransportLane::Bulk))
+            .unwrap_or_else(|| panic!("missing SecondaryWriteDrop(Bulk) in {events:?}"));
+
+        assert!(
+            pos_write < pos_finish,
+            "Primary must write MessageType::Displaced before finish_stream: {events:?}",
+        );
+        assert!(
+            pos_finish < pos_close,
+            "Primary must call finish_stream before connection close: {events:?}",
+        );
+        assert!(
+            pos_close < pos_drop_interactive,
+            "Interactive write half must not drop before connection close: {events:?}",
+        );
+        assert!(
+            pos_close < pos_drop_bulk,
+            "Bulk write half must not drop before connection close: {events:?}",
+        );
+
+        drop((server_rx, server, accept_tx));
+    }
 }
