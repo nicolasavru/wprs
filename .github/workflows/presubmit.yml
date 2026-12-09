@@ -37,6 +37,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm dmz-cursor-theme libegl1 libegl-mesa0 libgles2 dbus-daemon
       - run: cargo build --workspace --locked --bins --all-features
       - run: cargo test --workspace --locked --all-features
+      - name: Verify Stateright protocol models (state counts)
+        run: cargo test -p wprs-e2e --locked --all-features --test protocol_models -- --nocapture
       - run: cargo test -p wprs-replay --examples --locked
       - run: cargo build --workspace --locked --bins --no-default-features
       - run: cargo test --workspace --locked --no-default-features
@@ -392,6 +394,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake dmz-cursor-theme libegl1 libegl-mesa0 libgles2 dbus-daemon
       - run: cargo build --workspace --locked --bins --all-features
       - run: cargo test --workspace --locked --all-features
+      - name: Verify Stateright protocol models (state counts)
+        run: cargo test -p wprs-e2e --locked --all-features --test protocol_models -- --nocapture
       - run: cargo test -p wprs-replay --examples --locked
       - run: cargo test --manifest-path fidofwd/Cargo.toml --locked
       - run: cargo test --manifest-path audiofwd/Cargo.toml --locked

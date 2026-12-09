@@ -46,12 +46,12 @@ pub(crate) const fn supports_touch_orientation(version: u32) -> bool {
 
 /// Active remote touch point owned by a single client surface.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ActiveTouchSlot<C, S> {
-    pub(crate) client: C,
-    pub(crate) surface_id: WlSurfaceId,
-    pub(crate) surface: S,
-    pub(crate) down_serial: u32,
-    pub(crate) location: (f64, f64),
+pub struct ActiveTouchSlot<C, S> {
+    pub client: C,
+    pub surface_id: WlSurfaceId,
+    pub surface: S,
+    pub down_serial: u32,
+    pub location: (f64, f64),
 }
 
 /// Pure-Rust per-session multi-touch slot and frame-dirty tracker for `wprsd`.
@@ -59,8 +59,8 @@ pub(crate) struct ActiveTouchSlot<C, S> {
 /// Tracks per-slot target surfaces independently (preserving multi-surface and
 /// multi-client multi-touch) and records the exact set of `wl_touch` resources
 /// that received at least one event since the last `frame` or `cancel`.
-#[derive(Debug, Clone)]
-pub(crate) struct ServerTouchTracker<C, S, T> {
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerTouchTracker<C, S, T> {
     active_slots: HashMap<i32, ActiveTouchSlot<C, S>>,
     pending_frame_touches: Vec<(C, T)>,
 }
@@ -75,18 +75,27 @@ impl<C, S, T> Default for ServerTouchTracker<C, S, T> {
 }
 
 impl<C: PartialEq + Clone, S, T: PartialEq> ServerTouchTracker<C, S, T> {
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.active_slots.is_empty() && self.pending_frame_touches.is_empty()
     }
 
-    pub(crate) fn active_slot_count(&self) -> usize {
+    pub fn active_slot_count(&self) -> usize {
         self.active_slots.len()
+    }
+
+    pub fn active_slots_sorted(&self) -> Vec<(i32, WlSurfaceId)> {
+        let mut out: Vec<_> = self
+            .active_slots
+            .iter()
+            .map(|(&id, slot)| (id, slot.surface_id))
+            .collect();
+        out.sort_unstable_by_key(|(id, _)| *id);
+        out
     }
 
     /// Inserts a newly pressed touch slot, returning `false` without mutating
     /// existing state if `id` is already active.
-    pub(crate) fn record_down(
+    pub fn record_down(
         &mut self,
         id: i32,
         client: C,
@@ -111,7 +120,7 @@ impl<C: PartialEq + Clone, S, T: PartialEq> ServerTouchTracker<C, S, T> {
         true
     }
 
-    pub(crate) fn record_motion(
+    pub fn record_motion(
         &mut self,
         id: i32,
         location: (f64, f64),
@@ -121,34 +130,34 @@ impl<C: PartialEq + Clone, S, T: PartialEq> ServerTouchTracker<C, S, T> {
         Some(slot)
     }
 
-    pub(crate) fn get_slot(&self, id: i32) -> Option<&ActiveTouchSlot<C, S>> {
+    pub fn get_slot(&self, id: i32) -> Option<&ActiveTouchSlot<C, S>> {
         self.active_slots.get(&id)
     }
 
-    pub(crate) fn take_up(&mut self, id: i32) -> Option<ActiveTouchSlot<C, S>> {
+    pub fn take_up(&mut self, id: i32) -> Option<ActiveTouchSlot<C, S>> {
         self.active_slots.remove(&id)
     }
 
-    pub(crate) fn mark_touch_dirty(&mut self, client: C, touch: T) {
+    pub fn mark_touch_dirty(&mut self, client: C, touch: T) {
         if !self.pending_frame_touches.iter().any(|(_, t)| *t == touch) {
             self.pending_frame_touches.push((client, touch));
         }
     }
 
-    pub(crate) fn take_pending_frame_touches(&mut self) -> Vec<T> {
+    pub fn take_pending_frame_touches(&mut self) -> Vec<T> {
         self.pending_frame_touches
             .drain(..)
             .map(|(_, touch)| touch)
             .collect()
     }
 
-    pub(crate) fn clear_pending_frame_touch(&mut self, touch: &T) {
+    pub fn clear_pending_frame_touch(&mut self, touch: &T) {
         self.pending_frame_touches.retain(|(_, t)| t != touch);
     }
 
     /// Clears all active slots and pending frame markers, returning the
     /// deduplicated list of affected clients in deterministic order.
-    pub(crate) fn clear_all_for_cancel(&mut self) -> Vec<C> {
+    pub fn clear_all_for_cancel(&mut self) -> Vec<C> {
         let mut slot_entries: Vec<(i32, ActiveTouchSlot<C, S>)> =
             self.active_slots.drain().collect();
         slot_entries.sort_unstable_by_key(|(id, _)| *id);
@@ -169,7 +178,7 @@ impl<C: PartialEq + Clone, S, T: PartialEq> ServerTouchTracker<C, S, T> {
 
     /// Removes all active slots targeting `surface_id`, returned sorted by
     /// slot ID.
-    pub(crate) fn remove_surface_slots(
+    pub fn remove_surface_slots(
         &mut self,
         surface_id: WlSurfaceId,
     ) -> Vec<(i32, ActiveTouchSlot<C, S>)> {
@@ -187,7 +196,7 @@ impl<C: PartialEq + Clone, S, T: PartialEq> ServerTouchTracker<C, S, T> {
     /// Returns the last surface-local coordinates of an active touch slot on
     /// `matches_surface` whose `down_serial` matches `serial` (for
     /// touch-initiated `wl_data_device.start_drag`).
-    pub(crate) fn grab_location_for_serial(
+    pub fn grab_location_for_serial(
         &self,
         serial: u32,
         matches_surface: impl Fn(&S) -> bool,

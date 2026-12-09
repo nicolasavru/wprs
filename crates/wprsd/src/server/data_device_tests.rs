@@ -1152,7 +1152,13 @@ fn test_remote_to_remote_dnd_full_lifecycle_and_concurrent_transfer() {
         position: (10.0, 20.0).into(),
         kind: PointerEventKind::Leave { serial: 102 },
     }]));
-    assert!(h.state.session_ref().pressed_buttons.contains(&0x110));
+    assert!(
+        h.state
+            .session_ref()
+            .seat_focus
+            .pressed_buttons()
+            .contains(&0x110)
+    );
 
     // 3. Host enters destination surface -> destination gets offer + enter.
     h.send_event(Event::Data(DataEvent::DestinationEvent(

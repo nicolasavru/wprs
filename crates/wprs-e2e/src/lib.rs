@@ -14,3 +14,5 @@
 
 //! Cross-crate end-to-end integration tests and full-pipeline benchmarks for
 //! the `wprs` workspace.
+
+pub mod wayland_oracle;

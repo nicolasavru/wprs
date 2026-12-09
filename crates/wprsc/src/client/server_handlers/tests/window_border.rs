@@ -606,9 +606,19 @@ fn test_window_border_single_pixel_fast_path_csd_z_order_fullscreen_and_teardown
                 )
             })
     };
+    let popup_surf_destroy = pos_of(HostBorderLifecycleEvent::SurfaceDestroy(popup_proto));
     let parent_tl_destroy = pos_of(HostBorderLifecycleEvent::ToplevelDestroy(tl_proto));
     let parent_surf_destroy = pos_of(HostBorderLifecycleEvent::SurfaceDestroy(tl_proto));
-    let spb_destroy = pos_of(HostBorderLifecycleEvent::SinglePixelBufferDestroy);
+    // Child popup destroys LIFO before the parent toplevel (and emits its own
+    // `SinglePixelBufferDestroy`); the parent border's `SinglePixelBufferDestroy`
+    // is the last one, strictly after all four border strip surfaces destroy.
+    assert!(popup_surf_destroy < parent_tl_destroy);
+    let spb_destroy = h
+        .host
+        .border_lifecycle
+        .iter()
+        .rposition(|ev| *ev == HostBorderLifecycleEvent::SinglePixelBufferDestroy)
+        .expect("missing border SinglePixelBufferDestroy");
     for &sid in &strips {
         let vp_d = pos_of(HostBorderLifecycleEvent::ViewportDestroy(sid));
         let sub_d = pos_of(HostBorderLifecycleEvent::SubsurfaceDestroy(sid));

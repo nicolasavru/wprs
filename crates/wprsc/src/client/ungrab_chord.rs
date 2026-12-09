@@ -210,7 +210,7 @@ impl UngrabChordDetector {
 
 /// Per-toplevel local grab override controlled by the escape chord.
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Hash)]
-pub(crate) enum LocalGrabOverride {
+pub enum LocalGrabOverride {
     /// Normal remote-driven behavior (`wprsd` controls shortcuts inhibit and
     /// pointer constraints).
     #[default]
@@ -225,35 +225,45 @@ pub(crate) enum LocalGrabOverride {
 
 /// Pure-Rust per-toplevel tracker for [`LocalGrabOverride`] state.
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
-pub(crate) struct LocalGrabOverrideTracker {
+pub struct LocalGrabOverrideTracker {
     overrides: HashMap<ClientSurface, LocalGrabOverride>,
 }
 
 impl LocalGrabOverrideTracker {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn get(&self, toplevel: ClientSurface) -> LocalGrabOverride {
+    pub fn get(&self, toplevel: ClientSurface) -> LocalGrabOverride {
         self.overrides
             .get(&toplevel)
             .copied()
             .unwrap_or(LocalGrabOverride::None)
     }
 
-    pub(crate) fn is_escaped(&self, toplevel: ClientSurface) -> bool {
+    pub fn is_escaped(&self, toplevel: ClientSurface) -> bool {
         self.get(toplevel) == LocalGrabOverride::Escaped
     }
 
-    pub(crate) fn is_forced_grabbed(&self, toplevel: ClientSurface) -> bool {
+    pub fn is_forced_grabbed(&self, toplevel: ClientSurface) -> bool {
         self.get(toplevel) == LocalGrabOverride::ForcedGrabbed
     }
 
-    pub(crate) fn escaped_count(&self) -> usize {
+    pub fn escaped_count(&self) -> usize {
         self.overrides
             .values()
             .filter(|&&state| state == LocalGrabOverride::Escaped)
             .count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.overrides.is_empty()
+    }
+
+    pub fn entries_sorted(&self) -> Vec<(ClientSurface, LocalGrabOverride)> {
+        let mut entries: Vec<_> = self.overrides.iter().map(|(&k, &v)| (k, v)).collect();
+        entries.sort_unstable_by_key(|(s, _)| (s.client.0, s.surface.0));
+        entries
     }
 
     /// Applies one escape-chord toggle on `toplevel` and returns the new
@@ -272,7 +282,7 @@ impl LocalGrabOverrideTracker {
     ///   behavior ([`LocalGrabOverride::None`]) when `remote_desires_grab` is
     ///   `true` (remote shortcuts inhibitor or pointer constraint pending),
     ///   otherwise engages [`LocalGrabOverride::ForcedGrabbed`].
-    pub(crate) fn toggle(
+    pub fn toggle(
         &mut self,
         toplevel: ClientSurface,
         has_active_grab: bool,
@@ -310,17 +320,17 @@ impl LocalGrabOverrideTracker {
         next
     }
 
-    pub(crate) fn remove_surface(&mut self, surface: ClientSurface) -> Option<LocalGrabOverride> {
+    pub fn remove_surface(&mut self, surface: ClientSurface) -> Option<LocalGrabOverride> {
         self.overrides.remove(&surface)
     }
 
-    pub(crate) fn remove_client(&mut self, client: ClientId) -> usize {
+    pub fn remove_client(&mut self, client: ClientId) -> usize {
         let before = self.overrides.len();
         self.overrides.retain(|surface, _| surface.client != client);
         before - self.overrides.len()
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.overrides.clear();
     }
 }

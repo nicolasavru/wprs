@@ -49,20 +49,20 @@ use wprs_proto::serialization::wayland::Region;
 /// dynamic global/pointer attach, lazy surface creation, and post-lock restore
 /// can materialize or update host proxies cleanly.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct DesiredPointerConstraint<P> {
-    pub(crate) id: PointerConstraintId,
-    pub(crate) surface: ClientSurface,
-    pub(crate) kind: PointerConstraintKind,
-    pub(crate) lifetime: PointerConstraintLifetime,
-    pub(crate) region: Option<Region>,
-    pub(crate) cursor_position_hint: Option<(f64, f64)>,
-    pub(crate) active_pointer: Option<P>,
+pub struct DesiredPointerConstraint<P> {
+    pub id: PointerConstraintId,
+    pub surface: ClientSurface,
+    pub kind: PointerConstraintKind,
+    pub lifetime: PointerConstraintLifetime,
+    pub region: Option<Region>,
+    pub cursor_position_hint: Option<(f64, f64)>,
+    pub active_pointer: Option<P>,
 }
 
 /// Outcome of upserting a `PointerConstraintRequest::Create` in
 /// [`ClientPointerConstraintState`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) enum UpsertCreateOutcome {
+pub enum UpsertCreateOutcome {
     /// Same `id` already existed with identical `(surface, kind, lifetime)`
     /// (for example, an idempotent `wprsd` resync after `SessionLocked(false)`).
     Existing { region_changed: bool },
@@ -77,7 +77,7 @@ pub(crate) enum UpsertCreateOutcome {
 /// Outcome of handling a host `unlocked` / `unconfined` event in
 /// [`ClientPointerConstraintState`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) enum HostInactiveOutcome {
+pub enum HostInactiveOutcome {
     Ignored,
     Deactivated,
     DeactivatedAndDefunct,
@@ -86,9 +86,9 @@ pub(crate) enum HostInactiveOutcome {
 /// Outcome of removing a host `wl_pointer` from
 /// [`ClientPointerConstraintState`].
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
-pub(crate) struct PointerRemovedOutcome {
-    pub(crate) deactivated_ids: Vec<PointerConstraintId>,
-    pub(crate) defunct_ids: Vec<PointerConstraintId>,
+pub struct PointerRemovedOutcome {
+    pub deactivated_ids: Vec<PointerConstraintId>,
+    pub defunct_ids: Vec<PointerConstraintId>,
 }
 
 /// Pure-Rust state tracker for desired and active host pointer constraints in
@@ -96,7 +96,7 @@ pub(crate) struct PointerRemovedOutcome {
 /// session-lock suppression/restore, and single-constraint-per-surface
 /// replacement without triggering host `AlreadyConstrained`.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ClientPointerConstraintState<P> {
+pub struct ClientPointerConstraintState<P> {
     by_id: HashMap<PointerConstraintId, DesiredPointerConstraint<P>>,
     by_surface: HashMap<ClientSurface, PointerConstraintId>,
 }
@@ -108,38 +108,37 @@ impl<P> Default for ClientPointerConstraintState<P> {
 }
 
 impl<P> ClientPointerConstraintState<P> {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             by_id: HashMap::new(),
             by_surface: HashMap::new(),
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.by_id.is_empty()
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.by_id.len()
     }
 
-    pub(crate) fn get(&self, id: PointerConstraintId) -> Option<&DesiredPointerConstraint<P>> {
+    pub fn get(&self, id: PointerConstraintId) -> Option<&DesiredPointerConstraint<P>> {
         self.by_id.get(&id)
     }
 
-    pub(crate) fn id_for_surface(&self, surface: ClientSurface) -> Option<PointerConstraintId> {
+    pub fn id_for_surface(&self, surface: ClientSurface) -> Option<PointerConstraintId> {
         self.by_surface.get(&surface).copied()
     }
 
-    pub(crate) fn live_ids_sorted(&self) -> Vec<PointerConstraintId> {
+    pub fn live_ids_sorted(&self) -> Vec<PointerConstraintId> {
         let mut ids: Vec<PointerConstraintId> = self.by_id.keys().copied().collect();
         ids.sort_unstable();
         ids
     }
 
     /// Inserts or updates a desired constraint from `wprsd`.
-    pub(crate) fn upsert_create(
+    pub fn upsert_create(
         &mut self,
         id: PointerConstraintId,
         surface: ClientSurface,
@@ -185,7 +184,7 @@ impl<P> ClientPointerConstraintState<P> {
 
     /// Updates a live constraint's committed region, returning its target
     /// surface if found.
-    pub(crate) fn set_region(
+    pub fn set_region(
         &mut self,
         id: PointerConstraintId,
         region: Option<Region>,
@@ -197,7 +196,7 @@ impl<P> ClientPointerConstraintState<P> {
 
     /// Validates finite coordinates and updates a live locked pointer's
     /// cursor position hint, returning its target surface if updated.
-    pub(crate) fn set_cursor_position_hint(
+    pub fn set_cursor_position_hint(
         &mut self,
         id: PointerConstraintId,
         x: f64,
@@ -221,7 +220,7 @@ impl<P> ClientPointerConstraintState<P> {
     }
 
     /// Removes a constraint by ID, returning whether it existed.
-    pub(crate) fn destroy(&mut self, id: PointerConstraintId) -> bool {
+    pub fn destroy(&mut self, id: PointerConstraintId) -> bool {
         let Some(entry) = self.by_id.remove(&id) else {
             return false;
         };
@@ -233,7 +232,7 @@ impl<P> ClientPointerConstraintState<P> {
 
     /// Records a host `locked` or `confined` event on `pointer`, returning
     /// `true` if `Event::PointerConstraint(Active)` should be forwarded.
-    pub(crate) fn on_host_active(
+    pub fn on_host_active(
         &mut self,
         id: PointerConstraintId,
         pointer: P,
@@ -254,11 +253,7 @@ impl<P> ClientPointerConstraintState<P> {
 
     /// Records a host `unlocked` or `unconfined` event on `pointer`, removing
     /// `Oneshot` constraints so they can never reactivate or re-materialize.
-    pub(crate) fn on_host_inactive(
-        &mut self,
-        id: PointerConstraintId,
-        pointer: &P,
-    ) -> HostInactiveOutcome
+    pub fn on_host_inactive(&mut self, id: PointerConstraintId, pointer: &P) -> HostInactiveOutcome
     where
         P: Eq,
     {
@@ -283,7 +278,7 @@ impl<P> ClientPointerConstraintState<P> {
     /// Deactivates all active constraints on `SessionLocked(true)` or host
     /// global removal, removing defunct `Oneshot` entries while preserving
     /// `Persistent` and never-activated `Oneshot` entries for later restore.
-    pub(crate) fn deactivate_all_for_lock_or_global_removal(&mut self) -> Vec<PointerConstraintId> {
+    pub fn deactivate_all_for_lock_or_global_removal(&mut self) -> Vec<PointerConstraintId> {
         let (_, deactivated) = self.deactivate_matching(|_| true);
         deactivated
     }
@@ -296,7 +291,7 @@ impl<P> ClientPointerConstraintState<P> {
     /// Returns `(all_matching_ids, deactivated_active_ids)` sorted by ID so
     /// callers tear down every matching host proxy while emitting `Inactive`
     /// only for constraints that were active.
-    pub(crate) fn deactivate_matching(
+    pub fn deactivate_matching(
         &mut self,
         mut predicate: impl FnMut(ClientSurface) -> bool,
     ) -> (Vec<PointerConstraintId>, Vec<PointerConstraintId>) {
@@ -332,7 +327,7 @@ impl<P> ClientPointerConstraintState<P> {
 
     /// Returns all live constraint IDs whose target surface satisfies
     /// `predicate`, sorted deterministically by ID.
-    pub(crate) fn matching_ids_sorted(
+    pub fn matching_ids_sorted(
         &self,
         mut predicate: impl FnMut(ClientSurface) -> bool,
     ) -> Vec<PointerConstraintId> {
@@ -348,7 +343,7 @@ impl<P> ClientPointerConstraintState<P> {
     /// Deactivates constraints that were active on a removed host pointer,
     /// removing defunct `Oneshot` entries while preserving `Persistent` and
     /// never-activated `Oneshot` entries for future pointer attachment.
-    pub(crate) fn on_pointer_removed(&mut self, pointer: &P) -> PointerRemovedOutcome
+    pub fn on_pointer_removed(&mut self, pointer: &P) -> PointerRemovedOutcome
     where
         P: Eq,
     {
@@ -377,7 +372,7 @@ impl<P> ClientPointerConstraintState<P> {
     }
 
     /// Removes any constraint targeting `surface`, returning `(id, was_active)`.
-    pub(crate) fn remove_for_surface(
+    pub fn remove_for_surface(
         &mut self,
         surface: ClientSurface,
     ) -> Option<(PointerConstraintId, bool)> {
@@ -388,10 +383,7 @@ impl<P> ClientPointerConstraintState<P> {
 
     /// Removes all constraints belonging to `client_id` in deterministic ID
     /// order, returning `(id, was_active)` pairs.
-    pub(crate) fn remove_for_client(
-        &mut self,
-        client_id: ClientId,
-    ) -> Vec<(PointerConstraintId, bool)> {
+    pub fn remove_for_client(&mut self, client_id: ClientId) -> Vec<(PointerConstraintId, bool)> {
         let mut ids: Vec<PointerConstraintId> = self
             .by_id
             .values()
@@ -409,6 +401,12 @@ impl<P> ClientPointerConstraintState<P> {
             }
         }
         removed
+    }
+
+    /// Clears all tracked constraints (used on disconnect).
+    pub fn clear(&mut self) {
+        self.by_id.clear();
+        self.by_surface.clear();
     }
 }
 

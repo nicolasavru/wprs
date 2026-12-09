@@ -74,7 +74,7 @@ struct PendingHostDone {
 /// ensures the host IME is disabled on focus loss, surface/client teardown,
 /// remote `zwp_text_input_v3` destruction, and `SessionLocked(true)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HostTextInputTracker<S> {
+pub struct HostTextInputTracker<S> {
     host_entered_surface: Option<(ClientSurface, S)>,
     forwarded_enter: Option<ClientSurface>,
     host_enabled: bool,
@@ -91,7 +91,7 @@ impl<S> Default for HostTextInputTracker<S> {
 }
 
 impl<S> HostTextInputTracker<S> {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             host_entered_surface: None,
             forwarded_enter: None,
@@ -103,22 +103,24 @@ impl<S> HostTextInputTracker<S> {
         }
     }
 
-    pub(crate) fn forwarded_surface(&self) -> Option<ClientSurface> {
+    pub fn forwarded_surface(&self) -> Option<ClientSurface> {
         self.forwarded_enter
     }
 
-    pub(crate) fn active_remote_id(&self) -> Option<TextInputId> {
+    pub fn active_remote_id(&self) -> Option<TextInputId> {
         self.active_remote.map(|a| a.id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn host_commit_serial(&self) -> u32 {
+    pub fn host_commit_serial(&self) -> u32 {
         self.host_commit_serial
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_host_enabled(&self) -> bool {
+    pub fn is_host_enabled(&self) -> bool {
         self.host_enabled
+    }
+
+    pub fn host_entered_surface(&self) -> Option<ClientSurface> {
+        self.host_entered_surface.as_ref().map(|(s, _)| *s)
     }
 
     fn reset_active_state(&mut self) {
@@ -155,7 +157,7 @@ impl<S> HostTextInputTracker<S> {
     ///
     /// Passing `None` represents entering a non-remote host surface, clearing
     /// any tracked remote text-input focus.
-    pub(crate) fn on_host_enter(
+    pub fn on_host_enter(
         &mut self,
         remote_surface: Option<(ClientSurface, S)>,
         session_locked: bool,
@@ -185,7 +187,7 @@ impl<S> HostTextInputTracker<S> {
     }
 
     /// Handles a host `zwp_text_input_v3.leave(wl_surface)` event.
-    pub(crate) fn on_host_leave(&mut self, host_id: &S) -> Option<TextInputEvent>
+    pub fn on_host_leave(&mut self, host_id: &S) -> Option<TextInputEvent>
     where
         S: PartialEq,
     {
@@ -253,11 +255,7 @@ impl<S> HostTextInputTracker<S> {
     /// Atomically flushes double-buffered host events on `done(host_serial)`,
     /// translating `host_serial` back to the active remote `zwp_text_input_v3`
     /// and its per-object `commit` serial.
-    pub(crate) fn on_host_done(
-        &mut self,
-        host_serial: u32,
-        suppressed: bool,
-    ) -> Option<TextInputEvent> {
+    pub fn on_host_done(&mut self, host_serial: u32, suppressed: bool) -> Option<TextInputEvent> {
         // Per spec, pending preedit/commit/delete state always resets on `done`.
         let staged = mem::take(&mut self.pending_done);
         if suppressed || !self.host_enabled || self.forwarded_enter.is_none() {
@@ -293,7 +291,7 @@ impl<S> HostTextInputTracker<S> {
 
     /// Validates and records a remote `TextInputRequest::Commit`, returning the
     /// exact action to send on the host `zwp_text_input_v3` when eligible.
-    pub(crate) fn on_remote_commit(
+    pub fn on_remote_commit(
         &mut self,
         id: TextInputId,
         surface: ClientSurface,
@@ -367,7 +365,7 @@ impl<S> HostTextInputTracker<S> {
 
     /// Disables the host IME if `id` is currently active, returning `true` when
     /// `host.disable() + host.commit()` must be sent.
-    pub(crate) fn on_remote_deactivate(&mut self, id: TextInputId) -> bool {
+    pub fn on_remote_deactivate(&mut self, id: TextInputId) -> bool {
         if self.active_remote.is_some_and(|a| a.id == id) {
             self.disable_if_enabled()
         } else {
@@ -376,7 +374,7 @@ impl<S> HostTextInputTracker<S> {
     }
 
     /// Clears focus and requests host disable if `surface` was focused or active.
-    pub(crate) fn on_surface_destroyed(&mut self, surface: ClientSurface) -> bool {
+    pub fn on_surface_destroyed(&mut self, surface: ClientSurface) -> bool {
         let matches_focus = self
             .host_entered_surface
             .as_ref()
@@ -395,7 +393,7 @@ impl<S> HostTextInputTracker<S> {
 
     /// Clears focus and requests host disable if `client` owned the focused or
     /// active text-input surface.
-    pub(crate) fn on_client_disconnected(&mut self, client: ClientId) -> bool {
+    pub fn on_client_disconnected(&mut self, client: ClientId) -> bool {
         let matches_focus = self
             .host_entered_surface
             .as_ref()
@@ -419,14 +417,14 @@ impl<S> HostTextInputTracker<S> {
     ///
     /// Retains `host_entered_surface` so unlock can re-emit `Enter` if the host
     /// compositor never sent `leave` during the lock transition.
-    pub(crate) fn on_session_locked(&mut self) -> bool {
+    pub fn on_session_locked(&mut self) -> bool {
         self.forwarded_enter = None;
         self.disable_if_enabled()
     }
 
     /// Re-emits `Enter` on `SessionLocked(false)` if the host still considers a
     /// live remote surface entered.
-    pub(crate) fn on_session_unlocked(
+    pub fn on_session_unlocked(
         &mut self,
         is_surface_alive: impl FnOnce(ClientSurface) -> bool,
     ) -> Option<TextInputEvent> {
@@ -445,7 +443,7 @@ impl<S> HostTextInputTracker<S> {
     /// Clears all per-session remote text-input focus and active state on
     /// transport disconnect while keeping the host `zwp_text_input_v3` proxy
     /// and its monotonic `host_commit_serial` intact.
-    pub(crate) fn reset_for_disconnect(&mut self) -> bool {
+    pub fn reset_for_disconnect(&mut self) -> bool {
         self.host_entered_surface = None;
         self.forwarded_enter = None;
         self.disable_if_enabled()
@@ -453,7 +451,7 @@ impl<S> HostTextInputTracker<S> {
 
     /// Tears down tracker state when the host proxy or seat is removed,
     /// returning a synthetic `Leave` if a surface was previously forwarded.
-    pub(crate) fn on_proxy_removed(&mut self) -> Option<TextInputEvent> {
+    pub fn on_proxy_removed(&mut self) -> Option<TextInputEvent> {
         self.host_entered_surface = None;
         self.reset_active_state();
         self.forwarded_enter

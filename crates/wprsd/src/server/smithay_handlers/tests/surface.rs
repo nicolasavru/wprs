@@ -1413,8 +1413,14 @@ fn test_client_session_remove_surface_returns_held_callbacks_and_disconnect_rese
         .client_data
         .last_button_serial
         .expect("pointer button press must produce server serial");
-    assert!(!h.state.session_ref().pressed_keys.is_empty());
-    assert!(!h.state.session_ref().pressed_buttons.is_empty());
+    assert!(!h.state.session_ref().seat_focus.pressed_keys().is_empty());
+    assert!(
+        !h.state
+            .session_ref()
+            .seat_focus
+            .pressed_buttons()
+            .is_empty()
+    );
     assert!(!h.state.pipe_pump.is_empty());
     assert!(h.state.session_ref().frame_backpressure.is_deferred(sid));
 
@@ -1454,8 +1460,8 @@ fn test_client_session_remove_surface_returns_held_callbacks_and_disconnect_rese
     assert_eq!(session.frame_backpressure.deferred_len(), 0);
     assert_eq!(session.last_pointer_pos, None);
     assert!(session.serial_map.get(old_button_serial.into()).is_none());
-    assert!(session.pressed_keys.is_empty());
-    assert!(session.pressed_buttons.is_empty());
+    assert!(session.seat_focus.pressed_keys().is_empty());
+    assert!(session.seat_focus.pressed_buttons().is_empty());
     assert!(
         !session
             .heartbeat

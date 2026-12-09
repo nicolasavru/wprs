@@ -133,7 +133,7 @@ pub const fn active_selection_backend(
 }
 
 /// Active ownership of a single [`SelectionKind`] slot.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Eq, PartialEq, Hash)]
 pub enum SelectionOwner<L, P> {
     #[default]
     Empty,
@@ -185,6 +185,9 @@ pub enum ClearOutcome<L, P> {
 pub enum ApplyPeerOutcome<L, P> {
     /// Peer offer was ignored because the session is locked.
     IgnoredLocked,
+    /// Peer offer carried an older [`SelectionId`] than an already-applied peer
+    /// offer or clear for this [`SelectionKind`] in the current connection.
+    IgnoredStale,
     /// Peer sent an empty clear offer, but the slot was not peer-owned.
     NoChange,
     /// Backend could not materialize a proxy handle (for example, missing seat
@@ -192,8 +195,15 @@ pub enum ApplyPeerOutcome<L, P> {
     BackendUnavailable,
     /// Peer sent an empty clear offer and cleared the active peer-owned slot.
     ClearedPeer { previous: P },
-    /// Peer offer replaced the slot, returning the previous owner for cleanup.
-    Applied { previous: SelectionOwner<L, P> },
+    /// Peer offer replaced the slot, returning the previous owner for cleanup
+    /// and an optional empty clear [`SelectionMessage::Offer`] when a prior
+    /// [`SelectionOwner::Local`] selection was displaced (preventing split-brain
+    /// `(Peer, Peer)` or `(Peer, Empty)` states when concurrent offers cross in
+    /// flight).
+    Applied {
+        previous: SelectionOwner<L, P>,
+        outbound_clear: Option<SelectionMessage>,
+    },
 }
 
 /// Unified per-[`SelectionKind`] selection state machine shared by `wprsd` and
@@ -204,11 +214,14 @@ pub enum ApplyPeerOutcome<L, P> {
 /// `wprsc`), keeping protocol invariants testable in pure Rust and allowing
 /// alternate host backends (such as data-control protocols) to plug directly
 /// into the same state machine.
-#[derive(Debug)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct SelectionCoordinator<L, P> {
     slots: [SelectionOwner<L, P>; 2],
     next_selection_id: u64,
     next_transfer_id: u64,
+    last_peer_selection_id: [u64; 2],
+    local_advertised: [bool; 2],
+    pending_clear_resync: [bool; 2],
 }
 
 impl<L, P> Default for SelectionCoordinator<L, P> {
@@ -223,6 +236,9 @@ impl<L, P> SelectionCoordinator<L, P> {
             slots: [SelectionOwner::Empty, SelectionOwner::Empty],
             next_selection_id: 1,
             next_transfer_id: 1,
+            last_peer_selection_id: [0; 2],
+            local_advertised: [false; 2],
+            pending_clear_resync: [false; 2],
         }
     }
 
@@ -272,6 +288,9 @@ impl<L, P> SelectionCoordinator<L, P> {
             return SetLocalOutcome::IgnoredEcho;
         }
         let selection_id = self.allocate_selection_id();
+        let idx = kind.index();
+        self.local_advertised[idx] |= !suppressed;
+        self.pending_clear_resync[idx] = false;
         let outbound_offer = (!suppressed).then(|| SelectionMessage::Offer {
             kind,
             selection_id,
@@ -307,8 +326,15 @@ impl<L, P> SelectionCoordinator<L, P> {
         if !should_clear {
             return ClearOutcome::Unchanged;
         }
+        let idx = kind.index();
         let selection_id = self.allocate_selection_id();
         let previous = mem::replace(self.slot_mut(kind), SelectionOwner::Empty);
+        if suppressed {
+            self.pending_clear_resync[idx] |= self.local_advertised[idx];
+        } else {
+            self.pending_clear_resync[idx] = false;
+        }
+        self.local_advertised[idx] = false;
         let outbound_offer = (!suppressed).then_some(SelectionMessage::Offer {
             kind,
             selection_id,
@@ -341,8 +367,15 @@ impl<L, P> SelectionCoordinator<L, P> {
         if matches!(self.slot(kind), SelectionOwner::Empty) {
             return ClearOutcome::Unchanged;
         }
+        let idx = kind.index();
         let selection_id = self.allocate_selection_id();
         let previous = mem::replace(self.slot_mut(kind), SelectionOwner::Empty);
+        if suppressed {
+            self.pending_clear_resync[idx] |= self.local_advertised[idx];
+        } else {
+            self.pending_clear_resync[idx] = false;
+        }
+        self.local_advertised[idx] = false;
         let outbound_offer = (!suppressed).then_some(SelectionMessage::Offer {
             kind,
             selection_id,
@@ -357,6 +390,8 @@ impl<L, P> SelectionCoordinator<L, P> {
 
     /// Applies an incoming peer [`SelectionMessage::Offer`].
     ///
+    /// Rejects stale offers carrying a [`SelectionId`] lower than the highest
+    /// peer [`SelectionId`] already processed for `kind` on this connection.
     /// Empty `mime_types` clears the slot only if it is currently peer-owned
     /// so a racing clear from the peer cannot clobber a newer local selection.
     pub fn apply_peer_offer(
@@ -367,11 +402,21 @@ impl<L, P> SelectionCoordinator<L, P> {
         locked: bool,
         build_handle: impl FnOnce(&[String]) -> Option<P>,
     ) -> ApplyPeerOutcome<L, P> {
+        let slot_idx = kind.index();
         if locked {
+            if selection_id.0 != 0 {
+                self.last_peer_selection_id[slot_idx] =
+                    self.last_peer_selection_id[slot_idx].max(selection_id.0);
+            }
             return ApplyPeerOutcome::IgnoredLocked;
+        }
+        if selection_id.0 != 0 && selection_id.0 < self.last_peer_selection_id[slot_idx] {
+            return ApplyPeerOutcome::IgnoredStale;
         }
         let mime_types = strip_echo_marker(mime_types);
         if mime_types.is_empty() {
+            self.last_peer_selection_id[slot_idx] =
+                self.last_peer_selection_id[slot_idx].max(selection_id.0);
             if matches!(self.slot(kind), SelectionOwner::Peer { .. }) {
                 let SelectionOwner::Peer { handle, .. } =
                     mem::replace(self.slot_mut(kind), SelectionOwner::Empty)
@@ -386,6 +431,8 @@ impl<L, P> SelectionCoordinator<L, P> {
         let Some(handle) = build_handle(&mime_types) else {
             return ApplyPeerOutcome::BackendUnavailable;
         };
+        self.last_peer_selection_id[slot_idx] =
+            self.last_peer_selection_id[slot_idx].max(selection_id.0);
         let previous = mem::replace(
             self.slot_mut(kind),
             SelectionOwner::Peer {
@@ -394,7 +441,30 @@ impl<L, P> SelectionCoordinator<L, P> {
                 handle,
             },
         );
-        ApplyPeerOutcome::Applied { previous }
+        self.local_advertised[slot_idx] = false;
+        self.pending_clear_resync[slot_idx] = false;
+        let outbound_clear = matches!(previous, SelectionOwner::Local { .. }).then(|| {
+            let clear_id = self.allocate_selection_id();
+            SelectionMessage::Offer {
+                kind,
+                selection_id: clear_id,
+                serial: None,
+                mime_types: Vec::new(),
+            }
+        });
+        ApplyPeerOutcome::Applied {
+            previous,
+            outbound_clear,
+        }
+    }
+
+    /// Resets tracked peer [`SelectionId`] high-water marks and per-connection
+    /// advertisement state on transport disconnect so a freshly connected peer
+    /// starting at `SelectionId(1)` is accepted cleanly.
+    pub fn reset_peer_generations(&mut self) {
+        self.last_peer_selection_id = [0; 2];
+        self.local_advertised = [false; 2];
+        self.pending_clear_resync = [false; 2];
     }
 
     /// Clears every [`SelectionOwner::Peer`] slot across all [`SelectionKind`]s
@@ -415,17 +485,21 @@ impl<L, P> SelectionCoordinator<L, P> {
     }
 
     /// Re-advertises every non-empty [`SelectionOwner::Local`] slot with a
-    /// fresh monotonic [`SelectionId`] (for example, on session unlock so any
-    /// pre-lock selection IDs stay stale).
+    /// fresh monotonic [`SelectionId`] (and emits deferred clear offers for any
+    /// previously advertised local slot cleared while suppressed), so pre-lock
+    /// in-flight offers or stale read requests cannot survive across unlock.
     pub fn resync_local_offers(&mut self) -> Vec<SelectionMessage> {
         let mut offers = Vec::new();
         for kind in SelectionKind::ALL {
+            let idx = kind.index();
             let needs_resync = matches!(
                 self.slot(kind),
                 SelectionOwner::Local { mime_types, .. } if !mime_types.is_empty()
             );
             if needs_resync {
                 let fresh_id = self.allocate_selection_id();
+                self.local_advertised[idx] = true;
+                self.pending_clear_resync[idx] = false;
                 let SelectionOwner::Local {
                     selection_id,
                     mime_types,
@@ -440,6 +514,16 @@ impl<L, P> SelectionCoordinator<L, P> {
                     selection_id: fresh_id,
                     serial: None,
                     mime_types: mime_types.clone(),
+                });
+            } else if self.pending_clear_resync[idx] {
+                self.pending_clear_resync[idx] = false;
+                self.local_advertised[idx] = false;
+                let clear_id = self.allocate_selection_id();
+                offers.push(SelectionMessage::Offer {
+                    kind,
+                    selection_id: clear_id,
+                    serial: None,
+                    mime_types: Vec::new(),
                 });
             }
         }

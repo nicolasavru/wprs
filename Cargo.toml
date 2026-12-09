@@ -106,6 +106,7 @@ sha2 = "0.11.3"
 smithay = { git = "https://github.com/Smithay/smithay.git", rev = "57e69728632a5bff49a1f278d5fc1559e847e57e", default-features = false, features = ["desktop", "wayland_frontend"] }
 smithay-client-toolkit = "0.21.1"
 socket2 = { version = "0.6.5", features = ["all"] }
+stateright = "0.31.0"
 static_assertions = "1.1.0"
 subtle = "2.6.1"
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing"] }

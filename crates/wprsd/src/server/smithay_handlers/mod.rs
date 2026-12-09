@@ -16,8 +16,8 @@
 
 pub(crate) mod idle_inhibit;
 pub(crate) mod idle_notify;
-pub(crate) mod keyboard_shortcuts_inhibit;
-pub(crate) mod pointer_constraints;
+pub mod keyboard_shortcuts_inhibit;
+pub mod pointer_constraints;
 mod pointer_warp;
 mod seat;
 pub(crate) mod session_management;
@@ -26,7 +26,7 @@ mod system_bell;
 pub(crate) mod tablet;
 #[cfg(test)]
 mod tests;
-pub(crate) mod text_input;
+pub mod text_input;
 pub(crate) mod toplevel_icon;
 mod toplevel_tag;
 pub(crate) mod xdg_activation;
