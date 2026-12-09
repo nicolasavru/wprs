@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import collections
-from collections.abc import Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 import curses
 import dataclasses
 import datetime
@@ -378,7 +378,7 @@ def is_local_destination(args: argparse.Namespace) -> bool:
     return False
 
   dest_lower = dest.lower()
-  if dest_lower in _LOOPBACK_ADDRESSES:
+  if dest_lower in _LOOPBACK_ADDRESSES or dest_lower == 'local':
     return True
 
   host = dest_lower.removesuffix('.')
@@ -2094,6 +2094,18 @@ def get_title_prefix(args: argparse.Namespace) -> list[str]:
   return [f'{param}{hostname}: ']
 
 
+def _wprsc_args_with_fullscreen(wprsc_args: Sequence[str]) -> list[str]:
+  filtered = [tok for tok in wprsc_args if tok != '--no-fullscreen']
+  if '--fullscreen' not in filtered:
+    filtered.append('--fullscreen')
+
+  return filtered
+
+
+def _wprsc_args_without_fullscreen(wprsc_args: Sequence[str]) -> list[str]:
+  return [tok for tok in wprsc_args if tok != '--fullscreen']
+
+
 def maybe_start_wprsc(
     args: argparse.Namespace,
     *,
@@ -2118,37 +2130,81 @@ def maybe_start_wprsc(
   if getattr(args, 'allow_insecure_tcp', False):
     socket_args.append('--allow-insecure-tcp')
 
-  cmd = (
+  is_desktop = getattr(args, 'subcommands', None) == 'desktop'
+  request_fullscreen = is_desktop and bool(getattr(args, 'fullscreen', False))
+  fullscreen_explicit = is_desktop and bool(
+      getattr(args, 'desktop_fullscreen_explicit', False)
+  )
+  title_prefix = get_title_prefix(args)
+  base_cmd = (
+      [args.wprsc_path] + list(args.wprsc_args) + title_prefix + socket_args
+  )
+  fullscreen_cmd = (
       [args.wprsc_path]
-      + list(args.wprsc_args)
-      + get_title_prefix(args)
+      + _wprsc_args_with_fullscreen(args.wprsc_args)
+      + title_prefix
       + socket_args
   )
+  no_fullscreen_cmd = (
+      [args.wprsc_path]
+      + _wprsc_args_without_fullscreen(args.wprsc_args)
+      + title_prefix
+      + socket_args
+  )
+  if request_fullscreen:
+    launch_cmd = fullscreen_cmd
+  elif fullscreen_explicit:
+    launch_cmd = no_fullscreen_cmd
+  else:
+    launch_cmd = base_cmd
+
   dest_hash = get_hashed_destination_params(args)
   session_entry = find_session_by_hash(dest_hash)
   expected_env = wprsc_env(args.wprsc_wayland_debug)
+  reusable_cmds = (
+      (launch_cmd, base_cmd, fullscreen_cmd, no_fullscreen_cmd)
+      if is_desktop
+      else (launch_cmd,)
+  )
+  reused = False
   if (
       session_entry is None
       or not is_session_alive(session_entry[1])
-      or session_entry[1].wprsc_cmd != cmd
+      or session_entry[1].wprsc_cmd not in reusable_cmds
       or session_entry[1].wprsc_env != expected_env
   ):
     stop_wprsc(args)
     if socket_override is not None or transport_override is not None:
       record = start_wprsc(
           args,
-          cmd,
+          launch_cmd,
           args.wprsc_wayland_debug,
           socket_path_override=socket_override,
           transport_override=transport_override,
       )
     else:
-      record = start_wprsc(args, cmd, args.wprsc_wayland_debug)
+      record = start_wprsc(args, launch_cmd, args.wprsc_wayland_debug)
 
   else:
     record = session_entry[1]
+    reused = True
 
-  return query_capabilities(args, session=record)
+  caps = query_capabilities(args, session=record)
+  if reused and (request_fullscreen or fullscreen_explicit):
+    action = 'on' if request_fullscreen else 'off'
+    try:
+      _send_control_request(
+          record.control_socket_path,
+          {'cmd': 'set_fullscreen', 'action': action},
+          timeout_s=10.0,
+      )
+    except (OSError, RuntimeError, ValueError) as ex:
+      raise RuntimeError(
+          f'Failed to set fullscreen={action} on active wprsc control socket'
+          f' {record.control_socket_path}.'
+      ) from ex
+
+  return caps
 
 
 def get_x_cursor_size() -> str:
@@ -6673,10 +6729,906 @@ def export_apps(args: argparse.Namespace) -> int:
   return 0
 
 
+_DESKTOP_DE_CHOICES = (
+    'auto',
+    'sway',
+    'labwc',
+    'plasma',
+    'gnome',
+    'niri',
+    'weston',
+)
+_DESKTOP_AUTO_ORDER = ('sway', 'labwc', 'plasma', 'gnome', 'niri', 'weston')
+_DESKTOP_DE_BINARIES: Mapping[str, str] = {
+    'sway': 'sway',
+    'labwc': 'labwc',
+    'plasma': 'kwin_wayland',
+    'gnome': 'gnome-shell',
+    'niri': 'niri',
+    'weston': 'weston',
+}
+_INACTIVE_DMABUF_BACKENDS = frozenset(
+    ('', 'off', 'none', 'disabled', 'inactive')
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class DesktopLaunchSpec:
+  de: str
+  argv: tuple[str, ...]
+  env_set: Mapping[str, str]
+  env_unset: frozenset[str]
+  warnings: tuple[str, ...] = ()
+
+
+def _validate_wayland_display(
+    value: str, label: str = 'WAYLAND_DISPLAY'
+) -> str:
+  if not value or any(
+      ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value
+  ):
+    raise ValueError(
+        f'{label} must be non-empty and must not contain whitespace or control'
+        f' characters, got {value!r}.'
+    )
+  else:
+    return value
+
+
+def _resolve_plasma_session_binary(
+    which_fn: Callable[[str], str | None],
+) -> str | None:
+  if which_fn('plasma_session') is not None:
+    return 'plasma_session'
+  elif which_fn('plasmashell') is not None:
+    return 'plasmashell'
+  else:
+    return None
+
+
+def resolve_desktop_de(
+    requested_de: str,
+    which_fn: Callable[[str], str | None] | None = None,
+) -> str:
+  """Resolves `requested_de` (`auto` or explicit) against available binaries.
+
+  Args:
+    requested_de: Requested DE name (`auto`, `sway`, `labwc`, `plasma`,
+      `gnome`, `niri`, or `weston`).
+    which_fn: Optional PATH lookup callable (defaults to `shutil.which`).
+
+  Returns:
+    The resolved canonical DE name.
+
+  Raises:
+    ValueError: If `requested_de` is not a supported DE choice.
+    FileNotFoundError: If no matching compositor binary is available in PATH.
+  """
+  if requested_de not in _DESKTOP_DE_CHOICES:
+    choices = ', '.join(_DESKTOP_DE_CHOICES)
+    raise ValueError(
+        f'Unsupported desktop environment {requested_de!r}. Supported values:'
+        f' {choices}.'
+    )
+
+  lookup = shutil.which if which_fn is None else which_fn
+  if requested_de == 'auto':
+    for de in _DESKTOP_AUTO_ORDER:
+      if lookup(_DESKTOP_DE_BINARIES[de]) is not None:
+        return de
+
+    supported = ', '.join(
+        f'{de} ({_DESKTOP_DE_BINARIES[de]})' for de in _DESKTOP_AUTO_ORDER
+    )
+    raise FileNotFoundError(
+        'No supported Wayland desktop environment found in PATH. Install one'
+        f' of: {supported}.'
+    )
+
+  binary = _DESKTOP_DE_BINARIES[requested_de]
+  if lookup(binary) is None:
+    raise FileNotFoundError(
+        f'Desktop environment {requested_de!r} requires {binary!r}, which was'
+        ' not found in PATH.'
+    )
+
+  return requested_de
+
+
+def detect_remote_dmabuf_support(
+    control_socket_path: str | None = None,
+    dri_dir: str = '/dev/dri',
+) -> bool:
+  """Detects whether `wprsd` or the host GPU supports hardware DMA-BUF EGL.
+
+  Queries `wprsd`'s control socket (`{"cmd": "info"}`) first; if unavailable,
+  falls back to checking whether any `/dev/dri/renderD*` node is readable.
+
+  Args:
+    control_socket_path: Optional path to `wprsd-ctrl.sock` (defaults to
+      `<local_wprsd_socket_dir()>/wprsd-ctrl.sock`).
+    dri_dir: Directory containing DRM render nodes (default `/dev/dri`).
+
+  Returns:
+    True when hardware EGL/DMA-BUF rendering should be used, False for
+    software rendering.
+  """
+  sock_path = (
+      control_socket_path
+      if control_socket_path is not None
+      else os.path.join(local_wprsd_socket_dir(), 'wprsd-ctrl.sock')
+  )
+  if sock_path:
+    try:
+      raw = _send_control_request(sock_path, {'cmd': 'info'}, timeout_s=2.0)
+      parsed = json.loads(raw)
+    except (OSError, ValueError, RuntimeError):
+      pass
+    else:
+      if isinstance(parsed, Mapping):
+        dmabuf_mode = parsed.get('dmabuf_mode')
+        if isinstance(dmabuf_mode, str) and dmabuf_mode.strip().lower() == 'off':
+          return False
+
+        dmabuf_backend = parsed.get('dmabuf_backend')
+        if isinstance(dmabuf_backend, str):
+          return (
+              dmabuf_backend.strip().lower() not in _INACTIVE_DMABUF_BACKENDS
+          )
+
+  try:
+    entries = os.listdir(dri_dir)
+  except OSError:
+    return False
+  else:
+    for name in sorted(entries):
+      if not name.startswith('renderD'):
+        continue
+
+      candidate = os.path.join(dri_dir, name)
+      if not os.path.isdir(candidate) and os.access(candidate, os.R_OK):
+        return True
+
+    return False
+
+
+def build_desktop_launch_spec(
+    de: str,
+    outputs: int = 1,
+    wayland_display: str = 'wprs-0',
+    has_gpu_dmabuf: bool = False,
+    which_fn: Callable[[str], str | None] | None = None,
+) -> DesktopLaunchSpec:
+  """Constructs argv, env overrides, and warnings for a nested Wayland DE.
+
+  Args:
+    de: Target DE (`auto` or one of the 6 supported compositors).
+    outputs: Number of nested outputs (`>= 1`).
+    wayland_display: Outer `WAYLAND_DISPLAY` socket exposed by `wprsd`.
+    has_gpu_dmabuf: Whether hardware GPU DMA-BUF/EGL is available.
+    which_fn: Optional PATH lookup callable (defaults to `shutil.which`).
+
+  Returns:
+    A frozen `DesktopLaunchSpec` describing the `dbus-run-session` command.
+
+  Raises:
+    ValueError: If `de`, `outputs`, or `wayland_display` is invalid.
+    FileNotFoundError: If the compositor or `dbus-run-session` is missing.
+  """
+  if isinstance(outputs, bool) or not isinstance(outputs, int) or outputs < 1:
+    raise ValueError(f'Expected outputs >= 1, got {outputs!r}.')
+
+  validated_display = _validate_wayland_display(wayland_display)
+  lookup = shutil.which if which_fn is None else which_fn
+  resolved_de = resolve_desktop_de(de, which_fn=lookup)
+  if lookup('dbus-run-session') is None:
+    raise FileNotFoundError(
+        "Nested desktop sessions require 'dbus-run-session', which was not"
+        ' found in PATH.'
+    )
+
+  env_set: dict[str, str] = {
+      'WAYLAND_DISPLAY': validated_display,
+      'XDG_SESSION_TYPE': 'wayland',
+  }
+  env_unset: set[str] = {'DISPLAY', 'WAYLAND_SOCKET'}
+  warnings: list[str] = []
+
+  if has_gpu_dmabuf:
+    env_unset.update(('WLR_RENDERER', 'LIBGL_ALWAYS_SOFTWARE'))
+  else:
+    env_set['WLR_RENDERER'] = 'pixman'
+    env_set['LIBGL_ALWAYS_SOFTWARE'] = '1'
+
+  if resolved_de == 'sway':
+    env_set['WLR_BACKENDS'] = 'wayland'
+    env_set['WLR_WL_OUTPUTS'] = str(outputs)
+    argv: tuple[str, ...] = ('dbus-run-session', '--', 'sway')
+  elif resolved_de == 'labwc':
+    env_set['WLR_BACKENDS'] = 'wayland'
+    env_set['WLR_WL_OUTPUTS'] = str(outputs)
+    argv = ('dbus-run-session', '--', 'labwc')
+  elif resolved_de == 'plasma':
+    plasma_argv = [
+        'dbus-run-session',
+        '--',
+        'kwin_wayland',
+        '--xwayland',
+        '--output-count',
+        str(outputs),
+        '--no-lockscreen',
+    ]
+    session_cmd = _resolve_plasma_session_binary(lookup)
+    if session_cmd is not None:
+      plasma_argv.append(f'--exit-with-session={session_cmd}')
+
+    argv = tuple(plasma_argv)
+  elif resolved_de == 'gnome':
+    env_set['MUTTER_DEBUG_NUM_DUMMY_MONITORS'] = str(outputs)
+    argv = ('dbus-run-session', '--', 'gnome-shell', '--nested', '--wayland')
+  elif resolved_de == 'niri':
+    if outputs > 1:
+      warnings.append(
+          'Nested niri opens a single winit output unless configured in niri'
+          f' config; requested --outputs={outputs} cannot be enforced via'
+          ' CLI/env.'
+      )
+
+    argv = ('dbus-run-session', '--', 'niri')
+  elif resolved_de == 'weston':
+    weston_argv = [
+        'dbus-run-session',
+        '--',
+        'weston',
+        '--backend=wayland',
+        f'--output-count={outputs}',
+    ]
+    if not has_gpu_dmabuf:
+      weston_argv.append('--use-pixman')
+
+    argv = tuple(weston_argv)
+  else:
+    raise ValueError(f'Unsupported desktop environment {resolved_de!r}.')
+
+  return DesktopLaunchSpec(
+      de=resolved_de,
+      argv=argv,
+      env_set=env_set,
+      env_unset=frozenset(env_unset),
+      warnings=tuple(warnings),
+  )
+
+
+def _apply_desktop_launch_env(
+    base_env: Mapping[str, str], spec: DesktopLaunchSpec
+) -> dict[str, str]:
+  env = dict(base_env)
+  for key in spec.env_unset:
+    env.pop(key, None)
+
+  env.update(spec.env_set)
+  if not env.get('XDG_RUNTIME_DIR'):
+    env['XDG_RUNTIME_DIR'] = local_wprsd_socket_dir()
+
+  return env
+
+
+def _parse_desktop_outputs_env(raw_outputs: str) -> int:
+  stripped = raw_outputs.strip()
+  if not stripped:
+    return 1
+
+  try:
+    value = int(stripped)
+  except ValueError as ex:
+    raise ValueError(
+        f'Invalid WPRS_DESKTOP_OUTPUTS={raw_outputs!r}: expected a positive'
+        ' integer.'
+    ) from ex
+
+  if value < 1:
+    raise ValueError(
+        f'Invalid WPRS_DESKTOP_OUTPUTS={raw_outputs!r}: expected a positive'
+        ' integer.'
+    )
+  else:
+    return value
+
+
+def run_desktop_session(args: argparse.Namespace) -> None:
+  """Execs the configured nested Wayland desktop under `dbus-run-session`."""
+  if args.de is not None:
+    requested_de = args.de
+  else:
+    requested_de = os.getenv('WPRS_DESKTOP_DE', 'auto').strip() or 'auto'
+
+  if args.outputs is not None:
+    outputs = args.outputs
+  else:
+    outputs = _parse_desktop_outputs_env(os.getenv('WPRS_DESKTOP_OUTPUTS', '1'))
+
+  if args.wayland_display is not None:
+    wayland_display = args.wayland_display
+  else:
+    wayland_display = (
+        os.getenv('WAYLAND_DISPLAY') or args.wprsd_wayland_display
+    )
+
+  ctrl_sock = os.path.join(local_wprsd_socket_dir(), 'wprsd-ctrl.sock')
+  has_gpu_dmabuf = detect_remote_dmabuf_support(ctrl_sock)
+  spec = build_desktop_launch_spec(
+      requested_de,
+      outputs,
+      wayland_display,
+      has_gpu_dmabuf,
+  )
+  for warning in spec.warnings:
+    print(f'Warning: {warning}', file=sys.stderr)
+
+  exec_env = _apply_desktop_launch_env(os.environ, spec)
+  os.execvpe(spec.argv[0], list(spec.argv), exec_env)
+
+
+_REMOTE_DESKTOP_INLINE_LAUNCH_SCRIPT = (
+    'set -e\n'
+    f'{_REMOTE_DIR_RESOLVE}\n'
+    'req_de=${WPRS_DESKTOP_DE:-auto}\n'
+    'outputs=${WPRS_DESKTOP_OUTPUTS:-1}\n'
+    'display=${WAYLAND_DISPLAY:-wprs-0}\n'
+    'case "$outputs" in\n'
+    '  ""|0*|*[!0-9]*)\n'
+    '    printf "Error: Invalid WPRS_DESKTOP_OUTPUTS=%s (expected positive integer).\\n"'
+    ' "$outputs" >&2\n'
+    '    exit 1\n'
+    '    ;;\n'
+    'esac\n'
+    'if ! command -v dbus-run-session >/dev/null 2>&1; then\n'
+    '  printf "Error: Nested desktop sessions require \'dbus-run-session\', which'
+    ' was not found in PATH.\\n" >&2\n'
+    '  exit 1\n'
+    'fi\n'
+    'de=""\n'
+    'case "$req_de" in\n'
+    '  auto)\n'
+    '    if command -v sway >/dev/null 2>&1; then de=sway\n'
+    '    elif command -v labwc >/dev/null 2>&1; then de=labwc\n'
+    '    elif command -v kwin_wayland >/dev/null 2>&1; then de=plasma\n'
+    '    elif command -v gnome-shell >/dev/null 2>&1; then de=gnome\n'
+    '    elif command -v niri >/dev/null 2>&1; then de=niri\n'
+    '    elif command -v weston >/dev/null 2>&1; then de=weston\n'
+    '    else\n'
+    '      printf "Error: No supported Wayland desktop environment found in'
+    ' PATH. Install one of: sway, labwc, plasma (kwin_wayland), gnome'
+    ' (gnome-shell), niri, weston.\\n" >&2\n'
+    '      exit 1\n'
+    '    fi\n'
+    '    ;;\n'
+    '  sway)\n'
+    '    command -v sway >/dev/null 2>&1 || { printf "Error: Desktop'
+    ' environment \'sway\' requires \'sway\', which was not found in PATH.\\n"'
+    ' >&2; exit 1; }\n'
+    '    de=sway\n'
+    '    ;;\n'
+    '  labwc)\n'
+    '    command -v labwc >/dev/null 2>&1 || { printf "Error: Desktop'
+    ' environment \'labwc\' requires \'labwc\', which was not found in'
+    ' PATH.\\n" >&2; exit 1; }\n'
+    '    de=labwc\n'
+    '    ;;\n'
+    '  plasma)\n'
+    '    command -v kwin_wayland >/dev/null 2>&1 || { printf "Error: Desktop'
+    ' environment \'plasma\' requires \'kwin_wayland\', which was not found in'
+    ' PATH.\\n" >&2; exit 1; }\n'
+    '    de=plasma\n'
+    '    ;;\n'
+    '  gnome)\n'
+    '    command -v gnome-shell >/dev/null 2>&1 || { printf "Error: Desktop'
+    ' environment \'gnome\' requires \'gnome-shell\', which was not found in'
+    ' PATH.\\n" >&2; exit 1; }\n'
+    '    de=gnome\n'
+    '    ;;\n'
+    '  niri)\n'
+    '    command -v niri >/dev/null 2>&1 || { printf "Error: Desktop'
+    ' environment \'niri\' requires \'niri\', which was not found in PATH.\\n"'
+    ' >&2; exit 1; }\n'
+    '    de=niri\n'
+    '    ;;\n'
+    '  weston)\n'
+    '    command -v weston >/dev/null 2>&1 || { printf "Error: Desktop'
+    ' environment \'weston\' requires \'weston\', which was not found in'
+    ' PATH.\\n" >&2; exit 1; }\n'
+    '    de=weston\n'
+    '    ;;\n'
+    '  *)\n'
+    '    printf "Error: Unsupported desktop environment \'%s\'. Supported'
+    ' values: auto, sway, labwc, plasma, gnome, niri, weston.\\n" "$req_de"'
+    ' >&2\n'
+    '    exit 1\n'
+    '    ;;\n'
+    'esac\n'
+    'has_gpu=""\n'
+    'if [ -S "$dir/wprsd-ctrl.sock" ] && command -v python3 >/dev/null 2>&1; then\n'
+    '  has_gpu=$(python3 - "$dir/wprsd-ctrl.sock" <<\'PY\' 2>/dev/null || true\n'
+    'import json, socket, sys\n'
+    'try:\n'
+    '  with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\n'
+    '    s.settimeout(2.0)\n'
+    '    s.connect(sys.argv[1])\n'
+    '    with s.makefile("rw", encoding="utf-8") as f:\n'
+    '      f.write(\'{"cmd":"info"}\\n\')\n'
+    '      f.flush()\n'
+    '      line = f.readline().strip()\n'
+    '  resp = json.loads(line)\n'
+    '  if resp.get("status") == "Ok":\n'
+    '    info = json.loads(resp["payload"])\n'
+    '    if isinstance(info, dict):\n'
+    '      mode = info.get("dmabuf_mode")\n'
+    '      backend = info.get("dmabuf_backend")\n'
+    '      if isinstance(mode, str) and mode.strip().lower() == "off":\n'
+    '        print("0")\n'
+    '      elif isinstance(backend, str):\n'
+    '        inactive = ("", "off", "none", "disabled", "inactive")\n'
+    '        print("0" if backend.strip().lower() in inactive else "1")\n'
+    'except Exception:\n'
+    '  pass\n'
+    'PY\n'
+    ')\n'
+    'fi\n'
+    'if [ "$has_gpu" != 0 ] && [ "$has_gpu" != 1 ]; then\n'
+    '  has_gpu=0\n'
+    '  for dev in /dev/dri/renderD*; do\n'
+    '    if [ -e "$dev" ] && [ ! -d "$dev" ] && [ -r "$dev" ]; then\n'
+    '      has_gpu=1\n'
+    '      break\n'
+    '    fi\n'
+    '  done\n'
+    'fi\n'
+    'unset DISPLAY WAYLAND_SOCKET\n'
+    'WAYLAND_DISPLAY=$display\n'
+    'XDG_SESSION_TYPE=wayland\n'
+    'XDG_RUNTIME_DIR=$dir\n'
+    'export WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_RUNTIME_DIR\n'
+    'if [ "$has_gpu" = 1 ]; then\n'
+    '  unset WLR_RENDERER LIBGL_ALWAYS_SOFTWARE\n'
+    'else\n'
+    '  WLR_RENDERER=pixman\n'
+    '  LIBGL_ALWAYS_SOFTWARE=1\n'
+    '  export WLR_RENDERER LIBGL_ALWAYS_SOFTWARE\n'
+    'fi\n'
+    'case "$de" in\n'
+    '  sway)\n'
+    '    WLR_BACKENDS=wayland\n'
+    '    WLR_WL_OUTPUTS=$outputs\n'
+    '    export WLR_BACKENDS WLR_WL_OUTPUTS\n'
+    '    exec dbus-run-session -- sway\n'
+    '    ;;\n'
+    '  labwc)\n'
+    '    WLR_BACKENDS=wayland\n'
+    '    WLR_WL_OUTPUTS=$outputs\n'
+    '    export WLR_BACKENDS WLR_WL_OUTPUTS\n'
+    '    exec dbus-run-session -- labwc\n'
+    '    ;;\n'
+    '  plasma)\n'
+    '    if command -v plasma_session >/dev/null 2>&1; then\n'
+    '      exec dbus-run-session -- kwin_wayland --xwayland --output-count'
+    ' "$outputs" --no-lockscreen --exit-with-session=plasma_session\n'
+    '    elif command -v plasmashell >/dev/null 2>&1; then\n'
+    '      exec dbus-run-session -- kwin_wayland --xwayland --output-count'
+    ' "$outputs" --no-lockscreen --exit-with-session=plasmashell\n'
+    '    else\n'
+    '      exec dbus-run-session -- kwin_wayland --xwayland --output-count'
+    ' "$outputs" --no-lockscreen\n'
+    '    fi\n'
+    '    ;;\n'
+    '  gnome)\n'
+    '    MUTTER_DEBUG_NUM_DUMMY_MONITORS=$outputs\n'
+    '    export MUTTER_DEBUG_NUM_DUMMY_MONITORS\n'
+    '    exec dbus-run-session -- gnome-shell --nested --wayland\n'
+    '    ;;\n'
+    '  niri)\n'
+    '    if [ "$outputs" -gt 1 ]; then\n'
+    '      printf "Warning: Nested niri opens a single winit output unless'
+    ' configured in niri config; requested --outputs=%s cannot be enforced'
+    ' via CLI/env.\\n" "$outputs" >&2\n'
+    '    fi\n'
+    '    exec dbus-run-session -- niri\n'
+    '    ;;\n'
+    '  weston)\n'
+    '    if [ "$has_gpu" = 1 ]; then\n'
+    '      exec dbus-run-session -- weston --backend=wayland'
+    ' "--output-count=$outputs"\n'
+    '    else\n'
+    '      exec dbus-run-session -- weston --backend=wayland'
+    ' "--output-count=$outputs" --use-pixman\n'
+    '    fi\n'
+    '    ;;\n'
+    'esac\n'
+)
+
+_REMOTE_DESKTOP_PID_ALIVE_FN = (
+    'is_pid_alive() {\n'
+    '  [ -n "$1" ] && [ "$1" -gt 0 ] 2>/dev/null || return 1\n'
+    '  kill -0 "$1" 2>/dev/null || return 1\n'
+    '  if [ -r "/proc/$1/stat" ]; then\n'
+    '    stat_line=$(cat "/proc/$1/stat" 2>/dev/null || true)\n'
+    '    case "${stat_line##*) }" in\n'
+    '      Z*) return 1 ;;\n'
+    '    esac\n'
+    '  fi\n'
+    '  return 0\n'
+    '}\n'
+)
+
+_REMOTE_DESKTOP_START_SCRIPT = (
+    'set -e\n'
+    f'{_REMOTE_DIR_RESOLVE}\n'
+    'req_de=$1\n'
+    'de_explicit=$2\n'
+    'req_outputs=$3\n'
+    'outputs_explicit=$4\n'
+    'req_display=$5\n'
+    'inline_launch=$6\n'
+    'envfile="$dir/wprs-desktop.env"\n'
+    'activefile="$dir/wprs-desktop.active"\n'
+    'pidfile="$dir/wprs-desktop.pid"\n'
+    'logfile="$dir/wprs-desktop.log"\n'
+    f'{_REMOTE_DESKTOP_PID_ALIVE_FN}'
+    'read_active() {\n'
+    '  active_display=""\n'
+    '  active_de=""\n'
+    '  active_outputs=""\n'
+    '  if [ -r "$activefile" ]; then\n'
+    '    while IFS="=" read -r k v || [ -n "$k" ]; do\n'
+    '      case "$k" in\n'
+    '        WAYLAND_DISPLAY) active_display=$v ;;\n'
+    '        WPRS_DESKTOP_DE) active_de=$v ;;\n'
+    '        WPRS_DESKTOP_OUTPUTS) active_outputs=$v ;;\n'
+    '      esac\n'
+    '    done < "$activefile"\n'
+    '  fi\n'
+    '}\n'
+    'compute_target() {\n'
+    '  is_active=$1\n'
+    '  need_restart=0\n'
+    '  target_display=$req_display\n'
+    '  target_de=$req_de\n'
+    '  target_outputs=$req_outputs\n'
+    '  if [ "$is_active" = 1 ]; then\n'
+    '    read_active\n'
+    '    if [ -n "$active_display" ] && [ "$active_display" != "$req_display" ]; then\n'
+    '      need_restart=1\n'
+    '    fi\n'
+    '    if [ "$req_de" != auto ] && [ "$active_de" != "$req_de" ]; then\n'
+    '      need_restart=1\n'
+    '    fi\n'
+    '    if [ "$outputs_explicit" = 1 ] && [ "$active_outputs" != "$req_outputs" ]; then\n'
+    '      need_restart=1\n'
+    '    fi\n'
+    '    if [ "$need_restart" = 1 ]; then\n'
+    '      if [ "$de_explicit" = 0 ] && [ -n "$active_de" ]; then\n'
+    '        target_de=$active_de\n'
+    '      fi\n'
+    '      if [ "$outputs_explicit" = 0 ]; then\n'
+    '        case "$active_outputs" in\n'
+    '          ""|0*|*[!0-9]*) ;;\n'
+    '          *) target_outputs=$active_outputs ;;\n'
+    '        esac\n'
+    '      fi\n'
+    '    fi\n'
+    '  fi\n'
+    '}\n'
+    'write_kv_file() {\n'
+    '  target_path=$1\n'
+    '  tmp_path=$(umask 077 && mktemp "$dir/.wprs-desktop-tmp.XXXXXX" 2>/dev/null)'
+    ' || tmp_path="$dir/.wprs-desktop-tmp.$$"\n'
+    '  (\n'
+    '    umask 077\n'
+    '    printf "WAYLAND_DISPLAY=%s\\nWPRS_DESKTOP_DE=%s\\nWPRS_DESKTOP_OUTPUTS=%s\\n"'
+    ' "$target_display" "$target_de" "$target_outputs" > "$tmp_path"\n'
+    '  )\n'
+    '  mv -f "$tmp_path" "$target_path"\n'
+    '}\n'
+    'check_systemd_unit_started() {\n'
+    '  sleep 0.2 2>/dev/null || sleep 1\n'
+    '  unit_sub=$(systemctl --user show -p SubState --value wprs-desktop.service'
+    ' 2>/dev/null || true)\n'
+    '  case "$unit_sub" in\n'
+    '    failed|auto-restart|dead|exited)\n'
+    '      printf "Error: wprs-desktop.service exited immediately (SubState=%s).\\n"'
+    ' "$unit_sub" >&2\n'
+    '      journalctl --user -u wprs-desktop.service -n 20 --no-pager >&2'
+    ' 2>/dev/null || true\n'
+    '      exit 1\n'
+    '      ;;\n'
+    '  esac\n'
+    '}\n'
+    'sd_ok=0\n'
+    'if command -v systemctl >/dev/null 2>&1; then\n'
+    '  sd_state=$(systemctl --user is-system-running 2>/dev/null || true)\n'
+    '  case "$sd_state" in\n'
+    '    running|degraded|starting) sd_ok=1 ;;\n'
+    '  esac\n'
+    'fi\n'
+    'if [ "$sd_ok" = 1 ]; then\n'
+    '  load_state=$(systemctl --user show -p LoadState --value'
+    ' wprs-desktop.service 2>/dev/null || true)\n'
+    '  transient=$(systemctl --user show -p Transient --value'
+    ' wprs-desktop.service 2>/dev/null || true)\n'
+    '  if [ "$load_state" = loaded ] && [ "$transient" != yes ]; then\n'
+    '    if systemctl --user is-active --quiet wprs-desktop.service 2>/dev/null; then\n'
+    '      compute_target 1\n'
+    '      if [ "$need_restart" = 0 ]; then\n'
+    '        printf "Reusing active wprs-desktop.service session.\\n"\n'
+    '        exit 0\n'
+    '      fi\n'
+    '      write_kv_file "$envfile"\n'
+    '      systemctl --user restart wprs-desktop.service\n'
+    '      check_systemd_unit_started\n'
+    '      write_kv_file "$activefile"\n'
+    '      printf "Restarted wprs-desktop.service (de=%s, outputs=%s, display=%s).\\n"'
+    ' "$target_de" "$target_outputs" "$target_display"\n'
+    '      exit 0\n'
+    '    else\n'
+    '      compute_target 0\n'
+    '      write_kv_file "$envfile"\n'
+    '      systemctl --user reset-failed wprs-desktop.service >/dev/null 2>&1 || true\n'
+    '      systemctl --user start wprs-desktop.service\n'
+    '      check_systemd_unit_started\n'
+    '      write_kv_file "$activefile"\n'
+    '      printf "Started wprs-desktop.service (de=%s, outputs=%s, display=%s).\\n"'
+    ' "$target_de" "$target_outputs" "$target_display"\n'
+    '      exit 0\n'
+    '    fi\n'
+    '  elif command -v systemd-run >/dev/null 2>&1; then\n'
+    '    if systemctl --user is-active --quiet wprs-desktop.service 2>/dev/null; then\n'
+    '      compute_target 1\n'
+    '      if [ "$need_restart" = 0 ]; then\n'
+    '        printf "Reusing active transient wprs-desktop.service session.\\n"\n'
+    '        exit 0\n'
+    '      fi\n'
+    '      systemctl --user stop wprs-desktop.service >/dev/null 2>&1 || true\n'
+    '    else\n'
+    '      compute_target 0\n'
+    '    fi\n'
+    '    write_kv_file "$envfile"\n'
+    '    systemctl --user reset-failed wprs-desktop.service >/dev/null 2>&1 || true\n'
+    '    wprsd_sock_state=$(systemctl --user show -p LoadState --value'
+    ' wprsd.socket 2>/dev/null || true)\n'
+    '    wprs_bin=$(command -v wprs 2>/dev/null || true)\n'
+    '    if [ -n "$wprs_bin" ] && ! "$wprs_bin" desktop-session --help'
+    ' >/dev/null 2>&1; then\n'
+    '      wprs_bin=""\n'
+    '    fi\n'
+    '    set -- systemd-run --user \\\n'
+    '      --unit=wprs-desktop.service \\\n'
+    '      --description="wprs persistent nested Wayland desktop session" \\\n'
+    '      --property=After=wprsd.service \\\n'
+    '      --property=Restart=on-failure \\\n'
+    '      --property=RestartSec=2 \\\n'
+    '      --property=Slice=session.slice \\\n'
+    '      --setenv="XDG_RUNTIME_DIR=$dir" \\\n'
+    '      --setenv="WAYLAND_DISPLAY=$target_display" \\\n'
+    '      --setenv="WPRS_DESKTOP_DE=$target_de" \\\n'
+    '      --setenv="WPRS_DESKTOP_OUTPUTS=$target_outputs"\n'
+    '    if [ -n "${PATH:-}" ]; then\n'
+    '      set -- "$@" --setenv="PATH=$PATH"\n'
+    '    fi\n'
+    '    if [ "$wprsd_sock_state" = loaded ]; then\n'
+    '      set -- "$@" --property=Requires=wprsd.socket\n'
+    '    fi\n'
+    '    if [ -n "$wprs_bin" ]; then\n'
+    '      "$@" -- "$wprs_bin" desktop-session\n'
+    '    else\n'
+    '      "$@" -- sh -c "$inline_launch"\n'
+    '    fi\n'
+    '    check_systemd_unit_started\n'
+    '    write_kv_file "$activefile"\n'
+    '    printf "Started transient wprs-desktop.service (de=%s, outputs=%s,'
+    ' display=%s).\\n" "$target_de" "$target_outputs" "$target_display"\n'
+    '    exit 0\n'
+    '  fi\n'
+    'fi\n'
+    'existing_pid=""\n'
+    'if [ -f "$pidfile" ]; then\n'
+    '  existing_pid=$(cat "$pidfile" 2>/dev/null || true)\n'
+    '  case "$existing_pid" in\n'
+    '    ""|0*|*[!0-9]*) existing_pid="" ;;\n'
+    '  esac\n'
+    'fi\n'
+    'if [ -n "$existing_pid" ] && is_pid_alive "$existing_pid"; then\n'
+    '  compute_target 1\n'
+    '  if [ "$need_restart" = 0 ]; then\n'
+    '    printf "Reusing active detached wprs desktop session (pid=%s).\\n"'
+    ' "$existing_pid"\n'
+    '    exit 0\n'
+    '  fi\n'
+    '  kill -s TERM -- "-$existing_pid" 2>/dev/null'
+    ' || kill -s TERM "$existing_pid" 2>/dev/null || true\n'
+    '  i=0\n'
+    '  while [ "$i" -lt 40 ]; do\n'
+    '    is_pid_alive "$existing_pid" || break\n'
+    '    sleep 0.05 2>/dev/null || sleep 1\n'
+    '    i=$((i + 1))\n'
+    '  done\n'
+    '  if is_pid_alive "$existing_pid"; then\n'
+    '    kill -s KILL -- "-$existing_pid" 2>/dev/null'
+    ' || kill -s KILL "$existing_pid" 2>/dev/null || true\n'
+    '  fi\n'
+    '  rm -f "$pidfile"\n'
+    'else\n'
+    '  compute_target 0\n'
+    '  rm -f "$pidfile"\n'
+    'fi\n'
+    'write_kv_file "$envfile"\n'
+    '( umask 077; : >> "$logfile" )\n'
+    'wprs_bin=$(command -v wprs 2>/dev/null || true)\n'
+    'if [ -n "$wprs_bin" ] && ! "$wprs_bin" desktop-session --help'
+    ' >/dev/null 2>&1; then\n'
+    '  wprs_bin=""\n'
+    'fi\n'
+    'if command -v setsid >/dev/null 2>&1; then\n'
+    '  if [ -n "$wprs_bin" ]; then\n'
+    '    XDG_RUNTIME_DIR=$dir WAYLAND_DISPLAY=$target_display'
+    ' WPRS_DESKTOP_DE=$target_de WPRS_DESKTOP_OUTPUTS=$target_outputs'
+    ' setsid "$wprs_bin" desktop-session </dev/null >>"$logfile" 2>&1 &\n'
+    '  else\n'
+    '    XDG_RUNTIME_DIR=$dir WAYLAND_DISPLAY=$target_display'
+    ' WPRS_DESKTOP_DE=$target_de WPRS_DESKTOP_OUTPUTS=$target_outputs'
+    ' setsid sh -c "$inline_launch" </dev/null >>"$logfile" 2>&1 &\n'
+    '  fi\n'
+    'else\n'
+    '  if [ -n "$wprs_bin" ]; then\n'
+    '    XDG_RUNTIME_DIR=$dir WAYLAND_DISPLAY=$target_display'
+    ' WPRS_DESKTOP_DE=$target_de WPRS_DESKTOP_OUTPUTS=$target_outputs'
+    ' nohup "$wprs_bin" desktop-session </dev/null >>"$logfile" 2>&1 &\n'
+    '  else\n'
+    '    XDG_RUNTIME_DIR=$dir WAYLAND_DISPLAY=$target_display'
+    ' WPRS_DESKTOP_DE=$target_de WPRS_DESKTOP_OUTPUTS=$target_outputs'
+    ' nohup sh -c "$inline_launch" </dev/null >>"$logfile" 2>&1 &\n'
+    '  fi\n'
+    'fi\n'
+    'pid=$!\n'
+    'sleep 0.2 2>/dev/null || sleep 1\n'
+    'if ! is_pid_alive "$pid"; then\n'
+    '  wait "$pid" 2>/dev/null || true\n'
+    '  rm -f "$pidfile"\n'
+    '  printf "Error: Detached wprs desktop session exited immediately. Check'
+    ' %s for details.\\n" "$logfile" >&2\n'
+    '  if [ -r "$logfile" ]; then\n'
+    '    tail -n 20 "$logfile" >&2 || true\n'
+    '  fi\n'
+    '  exit 1\n'
+    'fi\n'
+    'tmp_pid=$(umask 077 && mktemp "$dir/.wprs-desktop-pid.XXXXXX" 2>/dev/null)'
+    ' || tmp_pid="$dir/.wprs-desktop-pid.$$"\n'
+    '( umask 077; printf "%s\\n" "$pid" > "$tmp_pid" )\n'
+    'mv -f "$tmp_pid" "$pidfile"\n'
+    'write_kv_file "$activefile"\n'
+    'printf "Started detached wprs desktop session (pid=%s, de=%s, outputs=%s,'
+    ' display=%s, log=%s).\\n" "$pid" "$target_de" "$target_outputs"'
+    ' "$target_display" "$logfile"\n'
+)
+
+_REMOTE_DESKTOP_STOP_SCRIPT = (
+    'set -e\n'
+    f'{_REMOTE_DIR_RESOLVE}\n'
+    'pidfile="$dir/wprs-desktop.pid"\n'
+    'activefile="$dir/wprs-desktop.active"\n'
+    'stopped=0\n'
+    f'{_REMOTE_DESKTOP_PID_ALIVE_FN}'
+    'if command -v systemctl >/dev/null 2>&1; then\n'
+    '  sd_state=$(systemctl --user is-system-running 2>/dev/null || true)\n'
+    '  case "$sd_state" in\n'
+    '    running|degraded|starting)\n'
+    '      if systemctl --user is-active --quiet wprs-desktop.service'
+    ' 2>/dev/null; then\n'
+    '        stopped=1\n'
+    '      fi\n'
+    '      systemctl --user stop wprs-desktop.service >/dev/null 2>&1 || true\n'
+    '      systemctl --user reset-failed wprs-desktop.service'
+    ' >/dev/null 2>&1 || true\n'
+    '      ;;\n'
+    '  esac\n'
+    'fi\n'
+    'if [ -f "$pidfile" ]; then\n'
+    '  pid=$(cat "$pidfile" 2>/dev/null || true)\n'
+    '  case "$pid" in\n'
+    '    ""|0*|*[!0-9]*) pid="" ;;\n'
+    '  esac\n'
+    '  if [ -n "$pid" ] && is_pid_alive "$pid"; then\n'
+    '    stopped=1\n'
+    '    kill -s TERM -- "-$pid" 2>/dev/null'
+    ' || kill -s TERM "$pid" 2>/dev/null || true\n'
+    '    i=0\n'
+    '    while [ "$i" -lt 40 ]; do\n'
+    '      is_pid_alive "$pid" || break\n'
+    '      sleep 0.05 2>/dev/null || sleep 1\n'
+    '      i=$((i + 1))\n'
+    '    done\n'
+    '    if is_pid_alive "$pid"; then\n'
+    '      kill -s KILL -- "-$pid" 2>/dev/null'
+    ' || kill -s KILL "$pid" 2>/dev/null || true\n'
+    '    fi\n'
+    '  fi\n'
+    '  rm -f "$pidfile"\n'
+    'fi\n'
+    'rm -f "$activefile"\n'
+    'if [ "$stopped" = 1 ]; then\n'
+    '  printf "Stopped wprs desktop session (wprsd left running).\\n"\n'
+    'else\n'
+    '  printf "No active wprs desktop session found (wprsd left running).\\n"\n'
+    'fi\n'
+)
+
+
+def _build_remote_desktop_start_cmd(
+    de: str,
+    *,
+    de_explicit: bool,
+    outputs: int,
+    outputs_explicit: bool,
+    wayland_display: str,
+) -> list[str]:
+  if de not in _DESKTOP_DE_CHOICES:
+    choices = ', '.join(_DESKTOP_DE_CHOICES)
+    raise ValueError(
+        f'Unsupported desktop environment {de!r}. Supported values: {choices}.'
+    )
+
+  if isinstance(outputs, bool) or not isinstance(outputs, int) or outputs < 1:
+    raise ValueError(f'Expected outputs >= 1, got {outputs!r}.')
+
+  validated_display = _validate_wayland_display(wayland_display)
+  return [
+      'sh',
+      '-c',
+      _REMOTE_DESKTOP_START_SCRIPT,
+      '_',
+      de,
+      '1' if de_explicit else '0',
+      str(outputs),
+      '1' if outputs_explicit else '0',
+      validated_display,
+      _REMOTE_DESKTOP_INLINE_LAUNCH_SCRIPT,
+  ]
+
+
+def _build_remote_desktop_stop_cmd() -> list[str]:
+  return ['sh', '-c', _REMOTE_DESKTOP_STOP_SCRIPT]
+
+
+def run_desktop(args: argparse.Namespace) -> int:
+  """Attaches `wprsc` and starts, reuses, or stops a nested Wayland desktop."""
+  if is_direct_transport_destination(args):
+    _reject_direct_transport_for_subcommand(args, 'desktop')
+
+  if args.stop:
+    return run_remote_command(args, _build_remote_desktop_stop_cmd(), {})
+
+  if args.de == 'niri' and args.outputs > 1:
+    print(
+        'Warning: Nested niri opens a single winit output unless configured in'
+        f' niri config; requested --outputs={args.outputs} cannot be enforced'
+        ' via CLI/env.',
+        file=sys.stderr,
+    )
+
+  attach(args)
+  start_cmd = _build_remote_desktop_start_cmd(
+      args.de,
+      de_explicit=bool(getattr(args, 'desktop_de_explicit', False)),
+      outputs=args.outputs,
+      outputs_explicit=bool(getattr(args, 'desktop_outputs_explicit', False)),
+      wayland_display=args.wprsd_wayland_display,
+  )
+  return run_remote_command(args, start_cmd, {})
+
+
 _DEST_SUBCOMMANDS = frozenset((
     'attach',
     'detach',
     'run',
+    'desktop',
     'restart-wprsd',
     'logs',
     'info',
@@ -7281,6 +8233,57 @@ class _WprsArgumentParser(argparse.ArgumentParser):
             '--wprs-path requires a non-empty path without control characters.'
         )
 
+    elif subcmd == 'desktop':
+      dest = getattr(parsed, 'destination', '')
+      if (
+          not isinstance(dest, str)
+          or not dest.strip()
+          or any(ch in dest for ch in ('\r', '\n', '\0'))
+      ):
+        self.error(
+            'desktop requires a non-empty destination without control'
+            ' characters.'
+        )
+
+      de_explicit = hasattr(parsed, 'de')
+      outputs_explicit = hasattr(parsed, 'outputs')
+      fullscreen_explicit = hasattr(parsed, 'fullscreen')
+      if getattr(parsed, 'stop', False) and (
+          de_explicit or outputs_explicit or fullscreen_explicit
+      ):
+        self.error(
+            '--stop cannot be combined with --de, --outputs, --fullscreen, or'
+            ' --no-fullscreen.'
+        )
+
+      setattr(parsed, 'desktop_de_explicit', de_explicit)
+      setattr(parsed, 'desktop_outputs_explicit', outputs_explicit)
+      setattr(parsed, 'desktop_fullscreen_explicit', fullscreen_explicit)
+      if not de_explicit:
+        setattr(parsed, 'de', 'auto')
+
+      if not outputs_explicit:
+        setattr(parsed, 'outputs', 1)
+
+      if not fullscreen_explicit:
+        setattr(parsed, 'fullscreen', False)
+
+      try:
+        _validate_wayland_display(
+            str(getattr(parsed, 'wprsd_wayland_display', 'wprs-0')),
+            '--wprsd-wayland-display',
+        )
+      except ValueError as ex:
+        self.error(str(ex))
+
+    elif subcmd == 'desktop-session':
+      explicit_display = getattr(parsed, 'wayland_display', None)
+      if explicit_display is not None:
+        try:
+          _validate_wayland_display(explicit_display, '--wayland-display')
+        except ValueError as ex:
+          self.error(str(ex))
+
     return parsed
 
 
@@ -7289,7 +8292,14 @@ def build_parser() -> argparse.ArgumentParser:
       prog='wprs',
       usage=(
           '%(prog)s [options] <destination>'
-          ' {attach,detach,run,restart-wprsd,logs,info,ctl,export-apps} ...\n'
+          ' {attach,detach,run,desktop,restart-wprsd,logs,info,ctl,export-apps}'
+          ' ...\n'
+          '       %(prog)s [options] desktop <destination>'
+          ' [--de {auto,sway,labwc,plasma,gnome,niri,weston}] [--outputs N]'
+          ' [--fullscreen | --no-fullscreen] [--stop]\n'
+          '       %(prog)s [options] desktop-session'
+          ' [--de {auto,sway,labwc,plasma,gnome,niri,weston}] [--outputs N]'
+          ' [--wayland-display NAME]\n'
           '       %(prog)s [options] list\n'
           '       %(prog)s [options] info [destination] [--json]'
           ' [--watch [SECONDS]]\n'
@@ -7896,6 +8906,84 @@ def build_parser() -> argparse.ArgumentParser:
       ),
   )
 
+  parser_desktop = subparsers.add_parser(
+      'desktop',
+      help=(
+          'Attach wprsc and start, reuse, or stop a persistent nested Wayland'
+          ' desktop session.'
+      ),
+  )
+  parser_desktop.add_argument('destination')
+  parser_desktop.add_argument(
+      '--de',
+      choices=_DESKTOP_DE_CHOICES,
+      default=argparse.SUPPRESS,
+      help=(
+          'Nested Wayland desktop environment to run (default: auto, probing'
+          ' sway, labwc, plasma, gnome, niri, weston).'
+      ),
+  )
+  parser_desktop.add_argument(
+      '--outputs',
+      type=_positive_int,
+      default=argparse.SUPPRESS,
+      metavar='N',
+      help='Number of nested desktop outputs (>= 1, default: 1).',
+  )
+  desktop_fullscreen_group = parser_desktop.add_mutually_exclusive_group()
+  desktop_fullscreen_group.add_argument(
+      '--fullscreen',
+      dest='fullscreen',
+      action='store_true',
+      default=argparse.SUPPRESS,
+      help='Enable fullscreen mode on wprsc for the nested desktop windows.',
+  )
+  desktop_fullscreen_group.add_argument(
+      '--no-fullscreen',
+      dest='fullscreen',
+      action='store_false',
+      default=argparse.SUPPRESS,
+      help='Keep nested desktop windows non-fullscreen (default).',
+  )
+  parser_desktop.add_argument(
+      '--stop',
+      action='store_true',
+      default=False,
+      help=(
+          'Stop the persistent nested desktop session without stopping wprsd.'
+      ),
+  )
+
+  parser_desktop_session = subparsers.add_parser(
+      'desktop-session',
+      help=(
+          'Exec a nested Wayland desktop session under dbus-run-session'
+          ' (intended for wprs-desktop.service).'
+      ),
+  )
+  parser_desktop_session.set_defaults(destination=None)
+  parser_desktop_session.add_argument(
+      '--de',
+      choices=_DESKTOP_DE_CHOICES,
+      default=None,
+      help=(
+          'Override WPRS_DESKTOP_DE (default: WPRS_DESKTOP_DE env or auto).'
+      ),
+  )
+  parser_desktop_session.add_argument(
+      '--outputs',
+      type=_positive_int,
+      default=None,
+      metavar='N',
+      help='Override WPRS_DESKTOP_OUTPUTS (default: env or 1).',
+  )
+  parser_desktop_session.add_argument(
+      '--wayland-display',
+      default=None,
+      metavar='NAME',
+      help='Override WAYLAND_DISPLAY (default: env or wprs-0).',
+  )
+
   return parser
 
 
@@ -7915,6 +9003,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     return run_ctl(parsed_args)
   elif parsed_args.subcommands == 'export-apps':
     return export_apps(parsed_args)
+  elif parsed_args.subcommands == 'desktop-session':
+    run_desktop_session(parsed_args)
+    return 0
+  elif parsed_args.subcommands == 'desktop':
+    return run_desktop(parsed_args)
 
   print(f'Args: {parsed_args}')
   if parsed_args.subcommands == 'attach':

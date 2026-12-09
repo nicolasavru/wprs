@@ -1,0 +1,20 @@
+[Unit]
+Description=wprs persistent nested Wayland desktop session
+Documentation=https://github.com/wayland-transpositor/wprs
+Requires=wprsd.socket
+After=wprsd.service
+
+[Service]
+Type=simple
+Environment=WAYLAND_DISPLAY=wprs-0
+Environment=WPRS_DESKTOP_DE=auto
+Environment=WPRS_DESKTOP_OUTPUTS=1
+EnvironmentFile=-%E/wprs/desktop.env
+EnvironmentFile=-%t/wprs-desktop.env
+ExecStart=/usr/bin/wprs desktop-session
+Restart=on-failure
+RestartSec=2
+Slice=session.slice
+
+[Install]
+WantedBy=default.target

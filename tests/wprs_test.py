@@ -13532,5 +13532,1375 @@ class MacOsWawonaLauncherTest(_WprsTestCase):
       wprs.maybe_start_audiofwd(explicit_args)
 
 
+class DesktopCommandTest(_WprsTestCase):
+  """Tests nested Wayland desktop launcher, session runner, and unit file."""
+
+  def _make_fake_bin(self, scripts: dict[str, str]) -> str:
+    bin_dir = self.enter_context(tempfile.TemporaryDirectory())
+    for name, body in scripts.items():
+      path = os.path.join(bin_dir, name)
+      with open(path, 'w', encoding='utf-8') as f:
+        f.write(body)
+
+      os.chmod(path, stat.S_IRWXU)
+
+    return bin_dir
+
+  def _available_shells(self) -> list[tuple[str, str]]:
+    shells = [('/bin/sh', '/bin/sh')]
+    for name in ('dash', 'bash'):
+      resolved = shutil.which(name)
+      if resolved is not None:
+        shells.append((name, resolved))
+
+    return shells
+
+  def _start_mock_wprsd_ctrl_server(
+      self,
+      sock_path: str,
+      info_payload: dict[str, Any],
+  ) -> None:
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    srv.listen(4)
+    srv.settimeout(0.2)
+    stop_event = threading.Event()
+
+    def serve() -> None:
+      while not stop_event.is_set():
+        try:
+          conn, _ = srv.accept()
+        except TimeoutError:
+          continue
+        except OSError:
+          break
+
+        with conn:
+          conn.settimeout(2.0)
+          with conn.makefile('rw', encoding='utf-8') as f:
+            req_line = f.readline().strip()
+            if not req_line:
+              continue
+
+            req = json.loads(req_line)
+            if req.get('cmd') == 'info':
+              reply = {
+                  'status': 'Ok',
+                  'payload': json.dumps(info_payload, separators=(',', ':')),
+              }
+            else:
+              reply = {'status': 'Err', 'payload': 'unexpected command'}
+
+            f.write(json.dumps(reply, separators=(',', ':')) + '\n')
+            f.flush()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    def cleanup() -> None:
+      stop_event.set()
+      srv.close()
+      thread.join(timeout=2.0)
+
+    self.addCleanup(cleanup)
+
+  def test_cli_parsing_both_orders_defaults_and_validation(self) -> None:
+    for argv in (
+        ['myhost', 'desktop'],
+        ['desktop', 'myhost'],
+    ):
+      with self.subTest(argv=argv):
+        args = self.parse_args(argv)
+        self.assertEqual(args.subcommands, 'desktop')
+        self.assertEqual(args.destination, 'myhost')
+        self.assertEqual(args.de, 'auto')
+        self.assertEqual(args.outputs, 1)
+        self.assertFalse(args.fullscreen)
+        self.assertFalse(args.stop)
+        self.assertFalse(args.desktop_de_explicit)
+        self.assertFalse(args.desktop_outputs_explicit)
+        self.assertFalse(args.desktop_fullscreen_explicit)
+
+    for argv in (
+        ['myhost', 'desktop', '--de=sway', '--outputs=2', '--fullscreen'],
+        ['desktop', 'myhost', '--de=sway', '--outputs=2', '--fullscreen'],
+        ['desktop', '--de=sway', '--outputs=2', '--fullscreen', 'myhost'],
+        [
+            '--transport=quic',
+            'myhost',
+            'desktop',
+            '--de=sway',
+            '--outputs=2',
+            '--fullscreen',
+        ],
+    ):
+      with self.subTest(argv=argv):
+        args = self.parse_args(argv)
+        self.assertEqual(args.subcommands, 'desktop')
+        self.assertEqual(args.destination, 'myhost')
+        self.assertEqual(args.de, 'sway')
+        self.assertEqual(args.outputs, 2)
+        self.assertTrue(args.fullscreen)
+        self.assertFalse(args.stop)
+        self.assertTrue(args.desktop_de_explicit)
+        self.assertTrue(args.desktop_outputs_explicit)
+        self.assertTrue(args.desktop_fullscreen_explicit)
+
+    for de in ('auto', 'sway', 'labwc', 'plasma', 'gnome', 'niri', 'weston'):
+      with self.subTest(de=de):
+        parsed = self.parse_args(['myhost', 'desktop', f'--de={de}'])
+        self.assertEqual(parsed.de, de)
+
+    no_fs = self.parse_args(['myhost', 'desktop', '--no-fullscreen'])
+    self.assertFalse(no_fs.fullscreen)
+    self.assertTrue(no_fs.desktop_fullscreen_explicit)
+
+    stop_args = self.parse_args(['myhost', 'desktop', '--stop'])
+    self.assertTrue(stop_args.stop)
+    self.assertEqual(stop_args.de, 'auto')
+    self.assertEqual(stop_args.outputs, 1)
+    self.assertFalse(stop_args.fullscreen)
+
+    stop_alt = self.parse_args(['desktop', 'myhost', '--stop'])
+    self.assertTrue(stop_alt.stop)
+    self.assertEqual(stop_alt.destination, 'myhost')
+
+    invalid_cases = (
+        ['myhost', 'desktop', '--de=hyprland'],
+        ['myhost', 'desktop', '--outputs=0'],
+        ['myhost', 'desktop', '--outputs=-1'],
+        ['myhost', 'desktop', '--outputs=abc'],
+        ['myhost', 'desktop', '--fullscreen', '--no-fullscreen'],
+        ['myhost', 'desktop', '--stop', '--fullscreen'],
+        ['myhost', 'desktop', '--stop', '--no-fullscreen'],
+        ['myhost', 'desktop', '--stop', '--de=sway'],
+        ['myhost', 'desktop', '--stop', '--de=auto'],
+        ['myhost', 'desktop', '--stop', '--outputs=2'],
+        ['myhost', 'desktop', '--stop', '--outputs=1'],
+        ['--wprsd-wayland-display=bad display', 'myhost', 'desktop'],
+        ['desktop-session', '--de=unknown'],
+        ['desktop-session', '--outputs=0'],
+        ['desktop-session', '--wayland-display=bad display'],
+    )
+    stderr_buf = io.StringIO()
+    self.enter_context(mock.patch.object(sys, 'stderr', stderr_buf))
+    for bad_argv in invalid_cases:
+      with self.subTest(bad_argv=bad_argv):
+        with self.assertRaises(SystemExit) as ctx:
+          self.parse_args(bad_argv)
+
+        self.assertEqual(ctx.exception.code, 2)
+
+    ds_default = self.parse_args(['desktop-session'])
+    self.assertEqual(ds_default.subcommands, 'desktop-session')
+    self.assertIsNone(ds_default.de)
+    self.assertIsNone(ds_default.outputs)
+    self.assertIsNone(ds_default.wayland_display)
+
+    ds_explicit = self.parse_args([
+        'desktop-session',
+        '--de=labwc',
+        '--outputs=3',
+        '--wayland-display=wprs-2',
+    ])
+    self.assertEqual(ds_explicit.de, 'labwc')
+    self.assertEqual(ds_explicit.outputs, 3)
+    self.assertEqual(ds_explicit.wayland_display, 'wprs-2')
+
+  def test_desktop_rejects_direct_transport_endpoints(self) -> None:
+    direct_endpoints = (
+        'unix:///tmp/wprs.sock',
+        'tcp://127.0.0.1:4444',
+        'vsock://3:4444',
+        'quic://1111111111111111111111111111111111111111111111111111111111111111@10.0.0.1:4443',
+    )
+    for dest in direct_endpoints:
+      for extra in ([], ['--stop']):
+        with self.subTest(dest=dest, extra=extra):
+          args = self.parse_args([dest, 'desktop', *extra])
+          with self.assertRaisesRegex(
+              RuntimeError,
+              re.escape("Subcommand 'desktop' is not supported for direct"),
+          ):
+            wprs.run_desktop(args)
+
+  def test_local_alias_recognized_as_local_destination(self) -> None:
+    self.assertTrue(wprs.is_local_destination(self.parse_args(['local', 'desktop'])))
+    self.assertTrue(wprs.is_local_destination(self.parse_args(['LOCAL', 'desktop'])))
+    self.assertFalse(
+        wprs.is_local_destination(
+            self.parse_args(
+                ['--additional-ssh-tunnel-args=-p 2222', 'local', 'desktop']
+            )
+        )
+    )
+    self.assertFalse(
+        wprs.is_local_destination(self.parse_args(['user@local', 'desktop']))
+    )
+
+  def test_resolve_desktop_de_priority_explicit_and_errors(self) -> None:
+    def make_which(present: set[str]):
+      return lambda name: f'/usr/bin/{name}' if name in present else None
+
+    # Auto priority: sway > labwc > plasma > gnome > niri > weston.
+    all_bins = {'sway', 'labwc', 'kwin_wayland', 'gnome-shell', 'niri', 'weston'}
+    self.assertEqual(wprs.resolve_desktop_de('auto', make_which(all_bins)), 'sway')
+    self.assertEqual(
+        wprs.resolve_desktop_de('auto', make_which(all_bins - {'sway'})),
+        'labwc',
+    )
+    self.assertEqual(
+        wprs.resolve_desktop_de(
+            'auto', make_which({'kwin_wayland', 'gnome-shell', 'niri', 'weston'})
+        ),
+        'plasma',
+    )
+    self.assertEqual(
+        wprs.resolve_desktop_de('auto', make_which({'gnome-shell', 'niri', 'weston'})),
+        'gnome',
+    )
+    self.assertEqual(
+        wprs.resolve_desktop_de('auto', make_which({'niri', 'weston'})),
+        'niri',
+    )
+    self.assertEqual(
+        wprs.resolve_desktop_de('auto', make_which({'weston'})),
+        'weston',
+    )
+
+    with self.assertRaisesRegex(
+        FileNotFoundError,
+        f'{re.escape("sway")}.*{re.escape("labwc")}.*{re.escape("kwin_wayland")}'
+        f'.*{re.escape("gnome-shell")}.*{re.escape("niri")}.*{re.escape("weston")}',
+    ):
+      wprs.resolve_desktop_de('auto', make_which(set()))
+
+    # Explicit DE validation.
+    self.assertEqual(
+        wprs.resolve_desktop_de('plasma', make_which({'kwin_wayland'})),
+        'plasma',
+    )
+    self.assertEqual(
+        wprs.resolve_desktop_de(
+            'plasma', make_which({'kwin_wayland', 'plasma_session'})
+        ),
+        'plasma',
+    )
+    self.assertEqual(
+        wprs.resolve_desktop_de(
+            'plasma', make_which({'kwin_wayland', 'plasmashell'})
+        ),
+        'plasma',
+    )
+
+    with self.assertRaisesRegex(
+        FileNotFoundError,
+        re.escape("Desktop environment 'plasma' requires 'kwin_wayland'"),
+    ):
+      wprs.resolve_desktop_de('plasma', make_which({'plasmashell'}))
+
+    with self.assertRaisesRegex(
+        ValueError, re.escape("Unsupported desktop environment 'kde'")
+    ):
+      wprs.resolve_desktop_de('kde', make_which(all_bins))
+
+  def test_detect_remote_dmabuf_support_socket_and_dri_fallback(self) -> None:
+    dri_with_gpu = self.enter_context(tempfile.TemporaryDirectory())
+    render_node = os.path.join(dri_with_gpu, 'renderD128')
+    with open(render_node, 'wb') as f:
+      f.write(b'')
+
+    dri_empty = self.enter_context(tempfile.TemporaryDirectory())
+    with open(os.path.join(dri_empty, 'card0'), 'wb') as f:
+      f.write(b'')
+
+    # 1. Live control socket reporting hardware backend -> True (even if dri empty).
+    hw_sock = os.path.join(self.runtime_dir, 'wprsd-hw.sock')
+    self._start_mock_wprsd_ctrl_server(
+        hw_sock,
+        {
+            'dmabuf_mode': 'auto',
+            'dmabuf_backend': 'hardware:/dev/dri/renderD128',
+        },
+    )
+    self.assertTrue(wprs.detect_remote_dmabuf_support(hw_sock, dri_empty))
+
+    # 2. Live control socket reporting local passthrough -> True.
+    local_pt_sock = os.path.join(self.runtime_dir, 'wprsd-pt.sock')
+    self._start_mock_wprsd_ctrl_server(
+        local_pt_sock,
+        {
+            'dmabuf_mode': 'auto',
+            'dmabuf_backend': 'local-passthrough-only',
+        },
+    )
+    self.assertTrue(wprs.detect_remote_dmabuf_support(local_pt_sock, dri_empty))
+
+    # 3. Live control socket reporting off/disabled/inactive/none/empty -> False
+    # even when /dev/dri/renderD128 is readable.
+    off_cases = (
+        {'dmabuf_mode': 'off', 'dmabuf_backend': 'disabled'},
+        {'dmabuf_mode': 'off', 'dmabuf_backend': 'hardware:/dev/dri/renderD128'},
+        {'dmabuf_mode': 'auto', 'dmabuf_backend': 'off'},
+        {'dmabuf_mode': 'auto', 'dmabuf_backend': 'none'},
+        {'dmabuf_mode': 'auto', 'dmabuf_backend': 'disabled'},
+        {'dmabuf_mode': 'auto', 'dmabuf_backend': 'inactive'},
+        {'dmabuf_mode': 'auto', 'dmabuf_backend': ''},
+    )
+    for idx, payload in enumerate(off_cases):
+      with self.subTest(payload=payload):
+        off_sock = os.path.join(self.runtime_dir, f'wprsd-off-{idx}.sock')
+        self._start_mock_wprsd_ctrl_server(off_sock, payload)
+        self.assertFalse(
+            wprs.detect_remote_dmabuf_support(off_sock, dri_with_gpu)
+        )
+
+    # 4. Missing socket falls back to /dev/dri/renderD* readability.
+    missing_sock = os.path.join(self.runtime_dir, 'missing-ctrl.sock')
+    self.assertTrue(
+        wprs.detect_remote_dmabuf_support(missing_sock, dri_with_gpu)
+    )
+    self.assertFalse(wprs.detect_remote_dmabuf_support(missing_sock, dri_empty))
+    self.assertFalse(
+        wprs.detect_remote_dmabuf_support(
+            missing_sock, os.path.join(self.runtime_dir, 'no-such-dri')
+        )
+    )
+
+    # A directory named renderD129 does not count as a render device.
+    dri_dir_only = self.enter_context(tempfile.TemporaryDirectory())
+    os.mkdir(os.path.join(dri_dir_only, 'renderD129'))
+    self.assertFalse(
+        wprs.detect_remote_dmabuf_support(missing_sock, dri_dir_only)
+    )
+
+    if os.geteuid() != 0:
+      dri_unreadable = self.enter_context(tempfile.TemporaryDirectory())
+      unreadable = os.path.join(dri_unreadable, 'renderD128')
+      with open(unreadable, 'wb') as f:
+        f.write(b'')
+
+      os.chmod(unreadable, 0o000)
+      self.addCleanup(os.chmod, unreadable, 0o600)
+      self.assertFalse(
+          wprs.detect_remote_dmabuf_support(missing_sock, dri_unreadable)
+      )
+
+  def test_build_desktop_launch_spec_all_des_software_and_hardware(self) -> None:
+    all_bins = {
+        'dbus-run-session',
+        'sway',
+        'labwc',
+        'kwin_wayland',
+        'plasma_session',
+        'plasmashell',
+        'gnome-shell',
+        'niri',
+        'weston',
+    }
+    which_all = lambda name: f'/usr/bin/{name}' if name in all_bins else None
+
+    expected_cases: tuple[tuple[str, tuple[str, ...], tuple[str, ...], dict[str, str]], ...] = (
+        (
+            'sway',
+            ('dbus-run-session', '--', 'sway'),
+            ('dbus-run-session', '--', 'sway'),
+            {'WLR_BACKENDS': 'wayland', 'WLR_WL_OUTPUTS': '3'},
+        ),
+        (
+            'labwc',
+            ('dbus-run-session', '--', 'labwc'),
+            ('dbus-run-session', '--', 'labwc'),
+            {'WLR_BACKENDS': 'wayland', 'WLR_WL_OUTPUTS': '3'},
+        ),
+        (
+            'plasma',
+            (
+                'dbus-run-session',
+                '--',
+                'kwin_wayland',
+                '--xwayland',
+                '--output-count',
+                '3',
+                '--no-lockscreen',
+                '--exit-with-session=plasma_session',
+            ),
+            (
+                'dbus-run-session',
+                '--',
+                'kwin_wayland',
+                '--xwayland',
+                '--output-count',
+                '3',
+                '--no-lockscreen',
+                '--exit-with-session=plasma_session',
+            ),
+            {},
+        ),
+        (
+            'gnome',
+            ('dbus-run-session', '--', 'gnome-shell', '--nested', '--wayland'),
+            ('dbus-run-session', '--', 'gnome-shell', '--nested', '--wayland'),
+            {'MUTTER_DEBUG_NUM_DUMMY_MONITORS': '3'},
+        ),
+        (
+            'niri',
+            ('dbus-run-session', '--', 'niri'),
+            ('dbus-run-session', '--', 'niri'),
+            {},
+        ),
+        (
+            'weston',
+            (
+                'dbus-run-session',
+                '--',
+                'weston',
+                '--backend=wayland',
+                '--output-count=3',
+                '--use-pixman',
+            ),
+            (
+                'dbus-run-session',
+                '--',
+                'weston',
+                '--backend=wayland',
+                '--output-count=3',
+            ),
+            {},
+        ),
+    )
+
+    for de, sw_argv, hw_argv, extra_env in expected_cases:
+      with self.subTest(de=de, mode='software'):
+        spec = wprs.build_desktop_launch_spec(
+            de, 3, 'wprs-0', False, which_all
+        )
+        self.assertEqual(spec.de, de)
+        self.assertEqual(spec.argv, sw_argv)
+        self.assertEqual(
+            dict(spec.env_set),
+            {
+                'WAYLAND_DISPLAY': 'wprs-0',
+                'XDG_SESSION_TYPE': 'wayland',
+                'WLR_RENDERER': 'pixman',
+                'LIBGL_ALWAYS_SOFTWARE': '1',
+                **extra_env,
+            },
+        )
+        self.assertEqual(spec.env_unset, frozenset(('DISPLAY', 'WAYLAND_SOCKET')))
+        if de == 'niri':
+          self.assertTrue(any('winit output' in w for w in spec.warnings))
+        else:
+          self.assertEqual(spec.warnings, ())
+
+      with self.subTest(de=de, mode='hardware'):
+        spec = wprs.build_desktop_launch_spec(
+            de, 3, 'wprs-7', True, which_all
+        )
+        self.assertEqual(spec.de, de)
+        self.assertEqual(spec.argv, hw_argv)
+        self.assertEqual(
+            dict(spec.env_set),
+            {
+                'WAYLAND_DISPLAY': 'wprs-7',
+                'XDG_SESSION_TYPE': 'wayland',
+                **extra_env,
+            },
+        )
+        self.assertNotIn('WLR_RENDERER', spec.env_set)
+        self.assertNotIn('LIBGL_ALWAYS_SOFTWARE', spec.env_set)
+        self.assertEqual(
+            spec.env_unset,
+            frozenset((
+                'DISPLAY',
+                'WAYLAND_SOCKET',
+                'WLR_RENDERER',
+                'LIBGL_ALWAYS_SOFTWARE',
+            )),
+        )
+
+    # niri with single output emits no warning.
+    niri_one = wprs.build_desktop_launch_spec('niri', 1, 'wprs-0', False, which_all)
+    self.assertEqual(niri_one.warnings, ())
+
+    # plasma falls back from plasma_session -> plasmashell -> bare kwin_wayland.
+    which_plasmashell = lambda name: (
+        f'/usr/bin/{name}'
+        if name in {'dbus-run-session', 'kwin_wayland', 'plasmashell'}
+        else None
+    )
+    plasma_shell_spec = wprs.build_desktop_launch_spec(
+        'plasma', 2, 'wprs-0', True, which_plasmashell
+    )
+    self.assertEqual(
+        plasma_shell_spec.argv,
+        (
+            'dbus-run-session',
+            '--',
+            'kwin_wayland',
+            '--xwayland',
+            '--output-count',
+            '2',
+            '--no-lockscreen',
+            '--exit-with-session=plasmashell',
+        ),
+    )
+
+    which_kwin_only = lambda name: (
+        f'/usr/bin/{name}'
+        if name in {'dbus-run-session', 'kwin_wayland'}
+        else None
+    )
+    plasma_bare_spec = wprs.build_desktop_launch_spec(
+        'plasma', 1, 'wprs-0', True, which_kwin_only
+    )
+    self.assertEqual(
+        plasma_bare_spec.argv,
+        (
+            'dbus-run-session',
+            '--',
+            'kwin_wayland',
+            '--xwayland',
+            '--output-count',
+            '1',
+            '--no-lockscreen',
+        ),
+    )
+
+    # Missing dbus-run-session fails loudly.
+    which_no_dbus = lambda name: '/usr/bin/sway' if name == 'sway' else None
+    with self.assertRaisesRegex(
+        FileNotFoundError, re.escape('dbus-run-session')
+    ):
+      wprs.build_desktop_launch_spec('sway', 1, 'wprs-0', False, which_no_dbus)
+
+    # Invalid outputs / display fail loudly.
+    with self.assertRaises(ValueError):
+      wprs.build_desktop_launch_spec('sway', 0, 'wprs-0', False, which_all)
+
+    with self.assertRaises(ValueError):
+      wprs.build_desktop_launch_spec('sway', 1, '', False, which_all)
+
+  def test_run_desktop_session_reads_env_and_execs(self) -> None:
+    self.enter_context(
+        mock.patch.dict(
+            os.environ,
+            {
+                'WPRS_DESKTOP_DE': 'labwc',
+                'WPRS_DESKTOP_OUTPUTS': '2',
+                'WAYLAND_DISPLAY': 'wprs-3',
+                'DISPLAY': ':0',
+                'WAYLAND_SOCKET': '99',
+                'WLR_RENDERER': 'pixman',
+                'LIBGL_ALWAYS_SOFTWARE': '1',
+            },
+            clear=False,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            shutil,
+            'which',
+            autospec=True,
+            side_effect=lambda name: (
+                f'/usr/bin/{name}'
+                if name in {'dbus-run-session', 'labwc', 'niri'}
+                else None
+            ),
+        )
+    )
+    mock_dmabuf = self.enter_context(
+        mock.patch.object(
+            wprs,
+            'detect_remote_dmabuf_support',
+            autospec=True,
+            return_value=True,
+        )
+    )
+    mock_exec = self.enter_context(
+        mock.patch.object(os, 'execvpe', autospec=True)
+    )
+
+    rc = wprs.main(['desktop-session'])
+    self.assertEqual(rc, 0)
+    self.assertEqual(
+        mock_dmabuf.mock_calls,
+        [mock.call(os.path.join(self.runtime_dir, 'wprsd-ctrl.sock'))],
+    )
+    self.assertEqual(len(mock_exec.mock_calls), 1)
+    exec_file, exec_argv, exec_env = mock_exec.mock_calls[0].args
+    self.assertEqual(exec_file, 'dbus-run-session')
+    self.assertEqual(exec_argv, ['dbus-run-session', '--', 'labwc'])
+    self.assertEqual(exec_env['WAYLAND_DISPLAY'], 'wprs-3')
+    self.assertEqual(exec_env['XDG_SESSION_TYPE'], 'wayland')
+    self.assertEqual(exec_env['WLR_BACKENDS'], 'wayland')
+    self.assertEqual(exec_env['WLR_WL_OUTPUTS'], '2')
+    self.assertNotIn('DISPLAY', exec_env)
+    self.assertNotIn('WAYLAND_SOCKET', exec_env)
+    self.assertNotIn('WLR_RENDERER', exec_env)
+    self.assertNotIn('LIBGL_ALWAYS_SOFTWARE', exec_env)
+
+    # CLI overrides take precedence over env, software fallback sets pixman,
+    # and niri with outputs > 1 warns to stderr.
+    mock_exec.reset_mock()
+    mock_dmabuf.return_value = False
+    stderr_buf = io.StringIO()
+    self.enter_context(mock.patch.object(sys, 'stderr', stderr_buf))
+
+    rc_niri = wprs.main([
+        'desktop-session',
+        '--de=niri',
+        '--outputs=2',
+        '--wayland-display=wprs-9',
+    ])
+    self.assertEqual(rc_niri, 0)
+    self.assertIn('winit output', stderr_buf.getvalue())
+    _, niri_argv, niri_env = mock_exec.mock_calls[0].args
+    self.assertEqual(niri_argv, ['dbus-run-session', '--', 'niri'])
+    self.assertEqual(niri_env['WAYLAND_DISPLAY'], 'wprs-9')
+    self.assertEqual(niri_env['WLR_RENDERER'], 'pixman')
+    self.assertEqual(niri_env['LIBGL_ALWAYS_SOFTWARE'], '1')
+
+    # Invalid WPRS_DESKTOP_OUTPUTS env fails loudly.
+    self.enter_context(
+        mock.patch.dict(os.environ, {'WPRS_DESKTOP_OUTPUTS': '0'})
+    )
+    with self.assertRaisesRegex(
+        ValueError, re.escape('Invalid WPRS_DESKTOP_OUTPUTS')
+    ):
+      wprs.run_desktop_session(self.parse_args(['desktop-session']))
+
+  def test_run_desktop_starts_wprsc_with_fullscreen_and_invokes_ssh_bootstrap(
+      self,
+  ) -> None:
+    dest_hash = 'de5c70ab12345678' * 4
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=()
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'has_systemd_user', autospec=True, return_value=False
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'check_ssh_tunnel', autospec=True, return_value=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'prepare_remote_attach',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'forward_sockets', autospec=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'query_capabilities',
+            autospec=True,
+            return_value=wprs.Capabilities(xwayland=False),
+        )
+    )
+    events: list[str] = []
+    wprsc_proc = mock.create_autospec(subprocess.Popen, instance=True)
+    wprsc_proc.pid = 7101
+
+    def fake_popen(cmd: list[str], **_kwargs: object) -> Any:
+      events.append(f'popen:{cmd[0]}')
+      return wprsc_proc
+
+    mock_popen = self.enter_context(
+        mock.patch.object(
+            subprocess, 'Popen', autospec=True, side_effect=fake_popen
+        )
+    )
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+      events.append(f'run:{cmd[0]}')
+      return subprocess.CompletedProcess(args=cmd, returncode=0)
+
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True, side_effect=fake_run)
+    )
+
+    rc = wprs.main([
+        '--audio-forwarding=false',
+        '--wprsc-args=--no-fullscreen --border-color=red',
+        'myhost',
+        'desktop',
+        '--de=sway',
+        '--outputs=2',
+        '--fullscreen',
+    ])
+    self.assertEqual(rc, 0)
+    # Attach (wprsc start) must occur BEFORE remote desktop bootstrap.
+    self.assertEqual(events, ['popen:wprsc', 'run:ssh'])
+
+    wprsc_cmd = mock_popen.mock_calls[0].args[0]
+    self.assertEqual(wprsc_cmd[0], 'wprsc')
+    self.assertIn('--fullscreen', wprsc_cmd)
+    self.assertEqual(wprsc_cmd.count('--fullscreen'), 1)
+    self.assertNotIn('--no-fullscreen', wprsc_cmd)
+    self.assertIn('--border-color=red', wprsc_cmd)
+
+    ssh_cmd = mock_run.mock_calls[0].args[0]
+    self.assertEqual(ssh_cmd[:-1], wprs.ssh_common_args() + ['myhost'])
+    remote_script = ssh_cmd[-1]
+    self.assertIn('wprs-desktop.service', remote_script)
+    self.assertIn('After=wprsd.service', remote_script)
+    self.assertIn('Requires=wprsd.socket', remote_script)
+    self.assertIn('systemd-run --user', remote_script)
+    self.assertIn('setsid', remote_script)
+    self.assertIn('sway', remote_script)
+
+  def test_run_desktop_reuses_running_wprsc_and_sends_set_fullscreen(
+      self,
+  ) -> None:
+    dest_hash = 'fe5c70ab12345678' * 4
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=()
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'check_ssh_tunnel', autospec=True, return_value=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'prepare_remote_attach',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
+    self.enter_context(mock.patch.object(wprs, 'forward_sockets', autospec=True))
+    self.enter_context(
+        mock.patch.object(wprs, 'is_session_alive', autospec=True, return_value=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'query_capabilities',
+            autospec=True,
+            return_value=wprs.Capabilities(xwayland=False),
+        )
+    )
+    mock_start_wprsc = self.enter_context(
+        mock.patch.object(wprs, 'start_wprsc', autospec=True)
+    )
+    mock_ctrl = self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_send_control_request',
+            autospec=True,
+            return_value='{"enabled":true,"updated_toplevels":1}',
+        )
+    )
+    mock_run_remote = self.enter_context(
+        mock.patch.object(
+            wprs, 'run_remote_command', autospec=True, return_value=0
+        )
+    )
+
+    # Seed an existing live wprsc session started without --fullscreen.
+    attach_args = self.parse_args(['--audio-forwarding=false', 'myhost', 'attach'])
+    wprs_sock = wprs.get_wprs_socket_path(attach_args)
+    ctrl_sock = wprs.get_wprs_control_socket_path(attach_args)
+    record = wprs.SessionRecord(
+        version=1,
+        destination='myhost',
+        destination_hash=dest_hash,
+        supervisor='detached',
+        unit_name=None,
+        pid=8822,
+        log_file=os.path.join(self.state_dir, 'wprsc.log'),
+        socket_path=wprs_sock,
+        control_socket_path=ctrl_sock,
+        wprsc_cmd=[
+            'wprsc',
+            f'--socket={wprs_sock}',
+            f'--control-socket={ctrl_sock}',
+        ],
+        wprsc_env=wprs.wprsc_env(False),
+        ssh_tunnel_args=[],
+        started_at='2026-12-09T00:00:00Z',
+        transport='ssh',
+    )
+    wprs.save_session_record(record)
+
+    rc = wprs.main([
+        '--audio-forwarding=false',
+        'myhost',
+        'desktop',
+        '--fullscreen',
+    ])
+    self.assertEqual(rc, 0)
+    self.assertEqual(mock_start_wprsc.mock_calls, [])
+    self.assertEqual(
+        mock_ctrl.mock_calls,
+        [
+            mock.call(
+                ctrl_sock,
+                {'cmd': 'set_fullscreen', 'action': 'on'},
+                timeout_s=10.0,
+            )
+        ],
+    )
+    self.assertEqual(len(mock_run_remote.mock_calls), 1)
+
+    # Explicit --no-fullscreen on reused session sends set_fullscreen off.
+    mock_ctrl.reset_mock()
+    rc_off = wprs.main([
+        '--audio-forwarding=false',
+        'myhost',
+        'desktop',
+        '--no-fullscreen',
+    ])
+    self.assertEqual(rc_off, 0)
+    self.assertEqual(mock_start_wprsc.mock_calls, [])
+    self.assertEqual(
+        mock_ctrl.mock_calls,
+        [
+            mock.call(
+                ctrl_sock,
+                {'cmd': 'set_fullscreen', 'action': 'off'},
+                timeout_s=10.0,
+            )
+        ],
+    )
+
+  def test_run_desktop_stop_does_not_attach_or_stop_wprsd(self) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=()
+        )
+    )
+    mock_attach = self.enter_context(
+        mock.patch.object(wprs, 'attach', autospec=True)
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            return_value=subprocess.CompletedProcess(args=['ssh'], returncode=0),
+        )
+    )
+
+    rc = wprs.main(['myhost', 'desktop', '--stop'])
+    self.assertEqual(rc, 0)
+    self.assertEqual(mock_attach.mock_calls, [])
+    self.assertEqual(len(mock_run.mock_calls), 1)
+    ssh_cmd = mock_run.mock_calls[0].args[0]
+    self.assertEqual(ssh_cmd[:-1], wprs.ssh_common_args() + ['myhost'])
+    stop_script = ssh_cmd[-1]
+    self.assertIn('systemctl --user stop wprs-desktop.service', stop_script)
+    self.assertIn('systemctl --user reset-failed wprs-desktop.service', stop_script)
+    self.assertIn('wprs-desktop.pid', stop_script)
+    self.assertNotIn('stop wprsd', stop_script)
+
+  def test_run_desktop_local_executes_without_ssh(self) -> None:
+    local_sock = os.path.join(self.runtime_dir, 'wprs.sock')
+    with open(local_sock, 'w', encoding='utf-8') as f:
+      f.write('')
+
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'maybe_start_wprsc',
+            autospec=True,
+            return_value=wprs.Capabilities(xwayland=False),
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            return_value=subprocess.CompletedProcess(args=['sh'], returncode=0),
+        )
+    )
+
+    rc_start = wprs.main(['local', 'desktop', '--de=weston', '--outputs=2'])
+    self.assertEqual(rc_start, 0)
+    rc_stop = wprs.main(['local', 'desktop', '--stop'])
+    self.assertEqual(rc_stop, 0)
+
+    self.assertEqual(len(mock_run.mock_calls), 2)
+    start_cmd = mock_run.mock_calls[0].args[0]
+    stop_cmd = mock_run.mock_calls[1].args[0]
+    self.assertEqual(start_cmd[0], 'sh')
+    self.assertEqual(stop_cmd[0], 'sh')
+    self.assertNotIn('ssh', start_cmd)
+    self.assertNotIn('ssh', stop_cmd)
+
+  def test_posix_bootstrap_path_a_installed_systemd_unit_reuse_and_restart(
+      self,
+  ) -> None:
+    for shell_name, shell_path in self._available_shells():
+      with self.subTest(shell=shell_name):
+        sim_dir = self.enter_context(tempfile.TemporaryDirectory())
+        state_file = os.path.join(sim_dir, 'active')
+        log_file = os.path.join(sim_dir, 'systemctl.log')
+        fake_bin = self._make_fake_bin({
+            'systemctl': (
+                '#!/bin/sh\n'
+                f'echo "$*" >> "{log_file}"\n'
+                'case "$*" in\n'
+                '  "--user is-system-running") echo degraded; exit 1 ;;\n'
+                '  "--user show -p LoadState --value wprs-desktop.service") echo loaded ;;\n'
+                '  "--user show -p Transient --value wprs-desktop.service") echo no ;;\n'
+                '  "--user show -p SubState --value wprs-desktop.service") echo running ;;\n'
+                '  "--user is-active --quiet wprs-desktop.service")\n'
+                f'    [ -f "{state_file}" ] && exit 0 || exit 3 ;;\n'
+                '  "--user start wprs-desktop.service"|"--user restart wprs-desktop.service")\n'
+                f'    : > "{state_file}"; exit 0 ;;\n'
+                '  "--user stop wprs-desktop.service")\n'
+                f'    rm -f "{state_file}"; exit 0 ;;\n'
+                '  "--user reset-failed wprs-desktop.service") exit 0 ;;\n'
+                'esac\n'
+                'exit 0\n'
+            ),
+        })
+        env = {
+            'PATH': f'{fake_bin}:{os.environ["PATH"]}',
+            'XDG_RUNTIME_DIR': sim_dir,
+        }
+
+        def run_start(
+            de: str,
+            de_explicit: bool,
+            outputs: int,
+            outputs_explicit: bool,
+        ) -> subprocess.CompletedProcess[str]:
+          cmd = wprs._build_remote_desktop_start_cmd(
+              de,
+              de_explicit=de_explicit,
+              outputs=outputs,
+              outputs_explicit=outputs_explicit,
+              wayland_display='wprs-0',
+          )
+          return subprocess.run(
+              [shell_path, *cmd[1:]],
+              env=env,
+              check=True,
+              capture_output=True,
+              text=True,
+          )
+
+        # 1. Fresh start writes 0600 env/active files and starts service.
+        p1 = run_start('sway', True, 2, True)
+        self.assertIn('Started wprs-desktop.service', p1.stdout)
+        env_path = os.path.join(sim_dir, 'wprs-desktop.env')
+        active_path = os.path.join(sim_dir, 'wprs-desktop.active')
+        self.assertEqual(stat.S_IMODE(os.stat(env_path).st_mode), 0o600)
+        with open(env_path, 'r', encoding='utf-8') as f:
+          self.assertEqual(
+              f.read(),
+              'WAYLAND_DISPLAY=wprs-0\nWPRS_DESKTOP_DE=sway\nWPRS_DESKTOP_OUTPUTS=2\n',
+          )
+
+        # 2. Reconnect with defaults reuses running session untouched.
+        p2 = run_start('auto', False, 1, False)
+        self.assertIn('Reusing active wprs-desktop.service', p2.stdout)
+        with open(env_path, 'r', encoding='utf-8') as f:
+          self.assertIn('WPRS_DESKTOP_DE=sway', f.read())
+
+        # 3. Explicit --de=labwc restarts and preserves outputs=2.
+        p3 = run_start('labwc', True, 1, False)
+        self.assertIn('Restarted wprs-desktop.service', p3.stdout)
+        with open(active_path, 'r', encoding='utf-8') as f:
+          self.assertEqual(
+              f.read(),
+              'WAYLAND_DISPLAY=wprs-0\nWPRS_DESKTOP_DE=labwc\nWPRS_DESKTOP_OUTPUTS=2\n',
+          )
+
+        # 4. --stop stops wprs-desktop.service and clears active file.
+        stop_cmd = wprs._build_remote_desktop_stop_cmd()
+        p_stop = subprocess.run(
+            [shell_path, *stop_cmd[1:]],
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn('Stopped wprs desktop session', p_stop.stdout)
+        self.assertFalse(os.path.exists(active_path))
+        self.assertFalse(os.path.exists(state_file))
+
+        with open(log_file, 'r', encoding='utf-8') as f:
+          calls = f.read().splitlines()
+
+        self.assertIn('--user start wprs-desktop.service', calls)
+        self.assertIn('--user restart wprs-desktop.service', calls)
+        self.assertIn('--user stop wprs-desktop.service', calls)
+        self.assertIn('--user reset-failed wprs-desktop.service', calls)
+
+  def test_posix_bootstrap_path_b_transient_systemd_run_with_and_without_wprs(
+      self,
+  ) -> None:
+    sim_dir = self.enter_context(tempfile.TemporaryDirectory())
+    sdrun_log = os.path.join(sim_dir, 'systemd-run.log')
+    fake_bin_no_wprs = self._make_fake_bin({
+        'wprs': '#!/bin/sh\nexit 2\n',
+        'systemctl': (
+            '#!/bin/sh\n'
+            'case "$*" in\n'
+            '  "--user is-system-running") echo running ;;\n'
+            '  "--user show -p LoadState --value wprs-desktop.service") echo not-found ;;\n'
+            '  "--user show -p Transient --value wprs-desktop.service") echo no ;;\n'
+            '  "--user show -p LoadState --value wprsd.socket") echo loaded ;;\n'
+            '  "--user show -p SubState --value wprs-desktop.service") echo running ;;\n'
+            '  "--user is-active --quiet wprs-desktop.service") exit 3 ;;\n'
+            'esac\n'
+            'exit 0\n'
+        ),
+        'systemd-run': (
+            '#!/bin/sh\n'
+            f'printf "%s\\n" "$@" > "{sdrun_log}"\n'
+            'exit 0\n'
+        ),
+    })
+
+    # Minimal host without `wprs` on PATH -> falls back to inline POSIX runner.
+    cmd = wprs._build_remote_desktop_start_cmd(
+        'gnome',
+        de_explicit=True,
+        outputs=2,
+        outputs_explicit=True,
+        wayland_display='wprs-0',
+    )
+    proc = subprocess.run(
+        cmd,
+        env={'PATH': f'{fake_bin_no_wprs}:/usr/bin:/bin', 'XDG_RUNTIME_DIR': sim_dir},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    self.assertIn('Started transient wprs-desktop.service', proc.stdout)
+    with open(sdrun_log, 'r', encoding='utf-8') as f:
+      sdrun_args = f.read().splitlines()
+
+    self.assertIn('--user', sdrun_args)
+    self.assertIn('--unit=wprs-desktop.service', sdrun_args)
+    self.assertIn('--property=After=wprsd.service', sdrun_args)
+    self.assertIn('--property=Requires=wprsd.socket', sdrun_args)
+    self.assertIn('--property=Restart=on-failure', sdrun_args)
+    self.assertIn('--property=RestartSec=2', sdrun_args)
+    self.assertIn('--property=Slice=session.slice', sdrun_args)
+    self.assertIn('--setenv=WPRS_DESKTOP_DE=gnome', sdrun_args)
+    self.assertIn('--setenv=WPRS_DESKTOP_OUTPUTS=2', sdrun_args)
+    sep_idx = sdrun_args.index('--')
+    self.assertEqual(sdrun_args[sep_idx + 1 : sep_idx + 3], ['sh', '-c'])
+
+    # Host with `wprs` on PATH -> transient unit runs `wprs desktop-session`.
+    fake_wprs_bin = self._make_fake_bin({'wprs': '#!/bin/sh\nexit 0\n'})
+    subprocess.run(
+        cmd,
+        env={
+            'PATH': f'{fake_wprs_bin}:{fake_bin_no_wprs}:/usr/bin:/bin',
+            'XDG_RUNTIME_DIR': sim_dir,
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    with open(sdrun_log, 'r', encoding='utf-8') as f:
+      sdrun_wprs_args = f.read().splitlines()
+
+    sep_idx2 = sdrun_wprs_args.index('--')
+    self.assertEqual(
+        sdrun_wprs_args[sep_idx2 + 1 :],
+        [os.path.join(fake_wprs_bin, 'wprs'), 'desktop-session'],
+    )
+
+  def test_posix_bootstrap_path_c_detached_inline_launch_reuse_and_stop(
+      self,
+  ) -> None:
+    sim_dir = self.enter_context(tempfile.TemporaryDirectory())
+    capture_file = os.path.join(sim_dir, 'launched.txt')
+    # Live mock wprsd-ctrl.sock reporting dmabuf=off so inline fallback picks
+    # software rendering deterministically even on GPU hosts.
+    ctrl_sock = os.path.join(sim_dir, 'wprsd-ctrl.sock')
+    self._start_mock_wprsd_ctrl_server(
+        ctrl_sock,
+        {'dmabuf_mode': 'off', 'dmabuf_backend': 'disabled'},
+    )
+    fake_bin = self._make_fake_bin({
+        'wprs': '#!/bin/sh\nexit 2\n',
+        'systemctl': '#!/bin/sh\necho offline\nexit 1\n',
+        'dbus-run-session': (
+            '#!/bin/sh\n'
+            f'printf "ARGV=%s\\nDISPLAY=%s\\nWAYLAND_DISPLAY=%s\\n'
+            'WLR_RENDERER=%s\\nLIBGL_ALWAYS_SOFTWARE=%s\\n'
+            'WLR_BACKENDS=%s\\nWLR_WL_OUTPUTS=%s\\n"'
+            f' "$*" "${{DISPLAY-UNSET}}" "$WAYLAND_DISPLAY"'
+            f' "${{WLR_RENDERER-UNSET}}" "${{LIBGL_ALWAYS_SOFTWARE-UNSET}}"'
+            f' "${{WLR_BACKENDS-UNSET}}" "${{WLR_WL_OUTPUTS-UNSET}}"'
+            f' > "{capture_file}"\n'
+            'exec sleep 30\n'
+        ),
+        'sway': '#!/bin/sh\nexit 0\n',
+    })
+    test_env = {
+        'PATH': f'{fake_bin}:/usr/bin:/bin',
+        'XDG_RUNTIME_DIR': sim_dir,
+        'DISPLAY': ':0',
+    }
+    pid_path = os.path.join(sim_dir, 'wprs-desktop.pid')
+
+    def cleanup_detached() -> None:
+      if os.path.isfile(pid_path):
+        with open(pid_path, 'r', encoding='utf-8') as f:
+          raw = f.read().strip()
+
+        if raw.isdigit():
+          try:
+            os.killpg(int(raw), signal.SIGKILL)
+          except OSError:
+            pass
+
+    self.addCleanup(cleanup_detached)
+
+    start_cmd = wprs._build_remote_desktop_start_cmd(
+        'sway',
+        de_explicit=True,
+        outputs=2,
+        outputs_explicit=True,
+        wayland_display='wprs-0',
+    )
+    p_start = subprocess.run(
+        start_cmd,
+        env=test_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    self.assertIn('Started detached wprs desktop session', p_start.stdout)
+    self.assertTrue(os.path.isfile(pid_path))
+    self.assertEqual(stat.S_IMODE(os.stat(pid_path).st_mode), 0o600)
+    with open(pid_path, 'r', encoding='utf-8') as f:
+      first_pid = int(f.read().strip())
+
+    self.assertTrue(wprs.is_pid_alive(first_pid))
+    with open(capture_file, 'r', encoding='utf-8') as f:
+      launched = f.read()
+
+    self.assertIn('ARGV=-- sway\n', launched)
+    self.assertIn('DISPLAY=UNSET\n', launched)
+    self.assertIn('WAYLAND_DISPLAY=wprs-0\n', launched)
+    self.assertIn('WLR_RENDERER=pixman\n', launched)
+    self.assertIn('LIBGL_ALWAYS_SOFTWARE=1\n', launched)
+    self.assertIn('WLR_BACKENDS=wayland\n', launched)
+    self.assertIn('WLR_WL_OUTPUTS=2\n', launched)
+
+    # Reconnecting with defaults reuses the exact same detached PID.
+    reuse_cmd = wprs._build_remote_desktop_start_cmd(
+        'auto',
+        de_explicit=False,
+        outputs=1,
+        outputs_explicit=False,
+        wayland_display='wprs-0',
+    )
+    p_reuse = subprocess.run(
+        reuse_cmd,
+        env=test_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    self.assertIn(f'Reusing active detached wprs desktop session (pid={first_pid})', p_reuse.stdout)
+
+    # --stop terminates the detached process group and removes state files.
+    p_stop = subprocess.run(
+        wprs._build_remote_desktop_stop_cmd(),
+        env=test_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    self.assertIn('Stopped wprs desktop session', p_stop.stdout)
+    self.assertFalse(os.path.exists(pid_path))
+    self.assertFalse(os.path.exists(os.path.join(sim_dir, 'wprs-desktop.active')))
+    self.assertFalse(wprs.is_pid_alive(first_pid))
+
+    # Hardware DMA-BUF on wprsd-ctrl.sock omits pixman/software env overrides
+    # and weston's --use-pixman flag in the inline POSIX fallback.
+    gpu_dir = self.enter_context(tempfile.TemporaryDirectory())
+    gpu_capture = os.path.join(gpu_dir, 'launched.txt')
+    gpu_pid_path = os.path.join(gpu_dir, 'wprs-desktop.pid')
+    self._start_mock_wprsd_ctrl_server(
+        os.path.join(gpu_dir, 'wprsd-ctrl.sock'),
+        {
+            'dmabuf_mode': 'auto',
+            'dmabuf_backend': 'hardware:/dev/dri/renderD128',
+        },
+    )
+    gpu_bin = self._make_fake_bin({
+        'wprs': '#!/bin/sh\nexit 2\n',
+        'systemctl': '#!/bin/sh\necho offline\nexit 1\n',
+        'dbus-run-session': (
+            '#!/bin/sh\n'
+            f'printf "ARGV=%s\\nWLR_RENDERER=%s\\nLIBGL_ALWAYS_SOFTWARE=%s\\n"'
+            f' "$*" "${{WLR_RENDERER-UNSET}}" "${{LIBGL_ALWAYS_SOFTWARE-UNSET}}"'
+            f' > "{gpu_capture}"\n'
+            'exec sleep 30\n'
+        ),
+        'weston': '#!/bin/sh\nexit 0\n',
+    })
+    gpu_env = {
+        'PATH': f'{gpu_bin}:/usr/bin:/bin',
+        'XDG_RUNTIME_DIR': gpu_dir,
+        'WLR_RENDERER': 'pixman',
+        'LIBGL_ALWAYS_SOFTWARE': '1',
+    }
+    weston_cmd = wprs._build_remote_desktop_start_cmd(
+        'weston',
+        de_explicit=True,
+        outputs=3,
+        outputs_explicit=True,
+        wayland_display='wprs-0',
+    )
+    subprocess.run(
+        weston_cmd, env=gpu_env, check=True, capture_output=True, text=True
+    )
+    self.addCleanup(
+        subprocess.run,
+        wprs._build_remote_desktop_stop_cmd(),
+        env=gpu_env,
+        capture_output=True,
+        text=True,
+    )
+    with open(gpu_capture, 'r', encoding='utf-8') as f:
+      gpu_launched = f.read()
+
+    self.assertIn(
+        'ARGV=-- weston --backend=wayland --output-count=3\n', gpu_launched
+    )
+    self.assertNotIn('--use-pixman', gpu_launched)
+    self.assertIn('WLR_RENDERER=UNSET\n', gpu_launched)
+    self.assertIn('LIBGL_ALWAYS_SOFTWARE=UNSET\n', gpu_launched)
+    subprocess.run(
+        wprs._build_remote_desktop_stop_cmd(),
+        env=gpu_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    self.assertFalse(os.path.exists(gpu_pid_path))
+
+    # Immediate crash in detached mode fails loudly and cleans up pidfile.
+    crash_bin = self._make_fake_bin({
+        'wprs': '#!/bin/sh\nexit 2\n',
+        'systemctl': '#!/bin/sh\necho offline\nexit 1\n',
+        'dbus-run-session': '#!/bin/sh\necho boom >&2\nexit 1\n',
+        'sway': '#!/bin/sh\nexit 0\n',
+    })
+    p_crash = subprocess.run(
+        start_cmd,
+        env={'PATH': f'{crash_bin}:/usr/bin:/bin', 'XDG_RUNTIME_DIR': sim_dir},
+        capture_output=True,
+        text=True,
+    )
+    self.assertNotEqual(p_crash.returncode, 0)
+    self.assertIn('exited immediately', p_crash.stderr)
+    self.assertFalse(os.path.exists(pid_path))
+
+  def test_systemd_unit_and_packaging_files(self) -> None:
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    unit_path = os.path.join(repo_root, 'wprs-desktop.service')
+    with open(unit_path, 'r', encoding='utf-8') as f:
+      unit_text = f.read()
+
+    for expected_line in (
+        '[Unit]',
+        'Description=wprs persistent nested Wayland desktop session',
+        'Documentation=https://github.com/wayland-transpositor/wprs',
+        'Requires=wprsd.socket',
+        'After=wprsd.service',
+        '[Service]',
+        'Type=simple',
+        'Environment=WAYLAND_DISPLAY=wprs-0',
+        'Environment=WPRS_DESKTOP_DE=auto',
+        'Environment=WPRS_DESKTOP_OUTPUTS=1',
+        'EnvironmentFile=-%E/wprs/desktop.env',
+        'EnvironmentFile=-%t/wprs-desktop.env',
+        'ExecStart=/usr/bin/wprs desktop-session',
+        'Restart=on-failure',
+        'RestartSec=2',
+        'Slice=session.slice',
+        '[Install]',
+        'WantedBy=default.target',
+    ):
+      self.assertIn(expected_line, unit_text)
+
+    if shutil.which('systemd-analyze') is not None:
+      verify = subprocess.run(
+          [
+              'systemd-analyze',
+              '--user',
+              'verify',
+              unit_path,
+              os.path.join(repo_root, 'wprsd.service'),
+              os.path.join(repo_root, 'wprsd.socket'),
+          ],
+          capture_output=True,
+          text=True,
+      )
+      self.assertEqual(
+          verify.returncode,
+          0,
+          f'systemd-analyze verify failed: {verify.stderr or verify.stdout}',
+      )
+
+    with open(os.path.join(repo_root, 'PKGBUILD'), 'r', encoding='utf-8') as f:
+      self.assertIn(
+          'install -Dm644 wprs-desktop.service'
+          ' "$pkgdir/usr/lib/systemd/user/wprs-desktop.service"',
+          f.read(),
+      )
+
+    with open(
+        os.path.join(repo_root, 'debian', 'install'), 'r', encoding='utf-8'
+    ) as f:
+      self.assertIn('wprs-desktop.service usr/lib/systemd/user', f.read())
+
+    with open(
+        os.path.join(repo_root, 'debian', '50-wprsd.preset'),
+        'r',
+        encoding='utf-8',
+    ) as f:
+      preset_text = f.read()
+      self.assertIn('disable wprs-desktop.service', preset_text)
+      self.assertNotIn('enable wprs-desktop.service', preset_text)
+
+
 if __name__ == '__main__':
   unittest.main()
