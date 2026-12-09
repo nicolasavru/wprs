@@ -52,7 +52,7 @@ use crate::format::SUBTILE_H;
 use crate::format::TileRect;
 #[cfg(debug_assertions)]
 use crate::format::validate_copy_rects;
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 use crate::sharding_compression::ShardingDecompressor;
 use crate::sharding_compression::WorkerPool;
 use crate::vec4u8::Vec4u8;
@@ -1315,7 +1315,7 @@ pub(super) fn copy_frame_region_pool_with<S: Send + 'static>(
 /// Copies `region` directly from `src` into disjoint `dst`, parallelizing
 /// medium/large copies across `decompressor`'s worker pool with gated
 /// non-temporal streaming stores.
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 #[instrument(skip_all, level = "debug")]
 pub fn copy_frame_region_parallel(
     src: &[u8],
@@ -1393,7 +1393,7 @@ pub(super) fn apply_copy_rect_in_place_parallel_with(
 
 /// Applies a single validated [`CopyRect`] in place using `decompressor`'s
 /// worker pool and adaptive non-temporal streaming stores.
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 pub fn apply_copy_rect_in_place_parallel(
     buf: &mut [u8],
     stride: usize,
@@ -1406,7 +1406,7 @@ pub fn apply_copy_rect_in_place_parallel(
 /// Applies validated pairwise-footprint-disjoint [`CopyRect`]s in place,
 /// parallelizing large blits across `decompressor`'s worker pool with gated
 /// non-temporal streaming stores on large `wl_shm` payloads.
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 #[instrument(skip_all, level = "debug")]
 pub fn apply_copy_rects_in_place_parallel(
     buf: &mut [u8],

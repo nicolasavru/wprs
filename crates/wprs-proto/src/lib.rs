@@ -15,29 +15,86 @@
 //! Wire protocol, transport, framing, control/config, and schema hash crate for
 //! `wprs`.
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod args;
+#[cfg(target_arch = "wasm32")]
+pub mod args {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    static LOG_PRIV_DATA: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_log_priv_data(val: bool) {
+        LOG_PRIV_DATA.store(val, Ordering::Relaxed);
+    }
+
+    pub fn get_log_priv_data() -> bool {
+        LOG_PRIV_DATA.load(Ordering::Relaxed)
+    }
+}
 #[cfg(target_os = "linux")]
 pub mod child_supervisor;
 pub mod constants;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod control_server;
 pub mod error_utils;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod fallible_entry;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod file_dnd;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod host_color;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod local_fd;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod loopback_forward;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod pipe_pump;
 pub mod prelude;
-#[cfg(feature = "quic")]
+#[cfg(all(feature = "quic", not(target_arch = "wasm32")))]
 pub mod quic;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod selection;
 pub mod serialization;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod state_dir;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod systemd;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod time;
-#[cfg(feature = "tracy-allocator")]
+#[cfg(all(feature = "tracy-allocator", not(target_arch = "wasm32")))]
 mod tracy_allocator;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod transport;
+#[cfg(target_arch = "wasm32")]
+pub mod transport {
+    use crate::prelude::*;
+
+    #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+    #[repr(u8)]
+    pub enum TransportLane {
+        Primary = 0,
+        Interactive = 1,
+        Bulk = 2,
+    }
+
+    impl TryFrom<u8> for TransportLane {
+        type Error = anyhow::Error;
+
+        fn try_from(value: u8) -> Result<Self> {
+            match value {
+                0 => Ok(Self::Primary),
+                1 => Ok(Self::Interactive),
+                2 => Ok(Self::Bulk),
+                _ => bail!("Unknown transport lane id {value}."),
+            }
+        }
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
 pub mod url_open;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod utils;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod wire_trace;
+pub(crate) mod zstd_codec;

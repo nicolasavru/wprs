@@ -28,14 +28,18 @@
 )]
 
 pub mod buffer_pointer;
+#[cfg(target_arch = "wasm32")]
+pub mod channel;
 pub mod codec;
 pub mod filtering;
 pub mod format;
 pub(crate) mod prelude;
+#[cfg(feature = "pure-rust-decode")]
+pub(crate) mod pure_rust_decode;
 pub mod sharding_compression;
 pub mod vec4u8;
 
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 pub use codec::Decoder;
 #[cfg(feature = "encode")]
 pub use codec::Encoder;

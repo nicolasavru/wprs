@@ -12,12 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::panic;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::*;
+use crate::prelude::Result;
+use crate::prelude::bail;
 
 #[cfg(feature = "encode")]
 #[test]
@@ -1247,7 +1252,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
                     ),
                     0
                 );
-                let mut jpeg_buf: *mut u8 = ptr::null_mut();
+                let mut jpeg_buf: *mut u8 = std::ptr::null_mut();
                 let mut jpeg_size: turbojpeg::raw::size_t = 0;
                 let rc = turbojpeg::raw::tj3Compress8(
                     h_tj,

@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(not(target_arch = "wasm32"))]
+use zstd::bulk::Compressor;
+#[cfg(not(target_arch = "wasm32"))]
+use zstd::zstd_safe;
+
 use super::*;
 
 #[test]
@@ -629,4 +634,189 @@ fn test_video_enum_discriminants_and_invalid_tags() {
     for bad in [2u8, 128, 255] {
         assert!(VideoColorSpace::try_from(bad).is_err());
     }
+}
+
+#[cfg(feature = "pure-rust-zstd")]
+#[test]
+fn test_pure_rust_object_zstd_roundtrip_and_bomb_rejection() {
+    use crate::serialization::Event;
+    use crate::serialization::deserialize_object;
+    use crate::serialization::serialize_object_into;
+
+    let mut comp = ObjectCompressor::new_pure_rust();
+    let mut decomp = ObjectDecompressor::new_pure_rust();
+
+    // Exercise Uncompressed (<= 4096), 2-byte FCS (4097..=65791), 4-byte FCS
+    // (>= 65792), exact 128 KiB single raw block, and multi-block (> 128 KiB).
+    let sizes: &[usize] = if cfg!(miri) {
+        &[0, 1, 255, 4096, 4097, 8192]
+    } else {
+        &[
+            0, 1, 255, 256, 4096, 4097, 65_791, 65_792, 131_072, 131_073, 300_000,
+        ]
+    };
+    for &size in sizes {
+        let payload: Vec<u8> = (0..size)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 3)) & 0xFF) as u8)
+            .collect();
+        let mut wire = Vec::new();
+        comp.write_framed(&payload, &mut wire).unwrap();
+
+        let expected_tag = if size > MAX_RAW_OBJECT_BYTES {
+            u8::from(CompressionTag::Zstd)
+        } else {
+            u8::from(CompressionTag::Uncompressed)
+        };
+        assert_eq!(
+            wire[4], expected_tag,
+            "wrong compression tag for size {size}"
+        );
+
+        let decoded = decomp
+            .read_framed_with(&mut wire.as_slice(), |slice| Ok(slice.to_vec()))
+            .unwrap();
+        assert_eq!(
+            decoded, payload,
+            "pure-Rust roundtrip failed for size {size}"
+        );
+    }
+
+    // Round-trip a real `rkyv` Event through `serialize_object_into` + `deserialize_object`.
+    let ev = Event::SetCompressionMode(CompressionMode::Hybrid {
+        quality: JpegQuality::new(82).unwrap(),
+        subsamp: JpegSubsamp::Sub422,
+    });
+    let encoded = serialize_object_into(&ev, AlignedVec::new()).unwrap();
+    let mut wire = Vec::new();
+    comp.write_framed(&encoded, &mut wire).unwrap();
+    let decoded_ev: Event = decomp
+        .read_framed_with(&mut wire.as_slice(), deserialize_object)
+        .unwrap();
+    assert_eq!(decoded_ev, ev);
+
+    // Reject Zstd frame with omitted Frame_Content_Size (Single_Segment = 0, FCS_Flag = 0).
+    let no_fcs_zstd = [
+        0x28u8, 0xB5, 0x2F, 0xFD, // Zstd magic
+        0x00, // desc: single_segment=0, fcs_flag=0 (no FCS)
+        0x00, // window descriptor
+        0x01, 0x00, 0x00, // empty last raw block
+    ];
+    let mut no_fcs_wire = Vec::new();
+    0u32.framed_write(&mut no_fcs_wire).unwrap();
+    u8::from(CompressionTag::Zstd)
+        .framed_write(&mut no_fcs_wire)
+        .unwrap();
+    (no_fcs_zstd.len() as u32)
+        .framed_write(&mut no_fcs_wire)
+        .unwrap();
+    no_fcs_wire.extend_from_slice(&no_fcs_zstd);
+    assert!(
+        decomp
+            .read_framed_with(&mut no_fcs_wire.as_slice(), |_| Ok(()))
+            .is_err()
+    );
+
+    // Reject Zstd frame claiming a huge Frame_Content_Size mismatching wire header.
+    let mut mismatch_frame = Vec::new();
+    mismatch_frame.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+    mismatch_frame.push(0xA0); // single_segment=1, fcs=4B
+    mismatch_frame.extend_from_slice(&(10_000_000u32).to_le_bytes());
+    mismatch_frame.extend_from_slice(&[0x01, 0x00, 0x00]);
+    let mut mismatch_wire = Vec::new();
+    64u32.framed_write(&mut mismatch_wire).unwrap();
+    u8::from(CompressionTag::Zstd)
+        .framed_write(&mut mismatch_wire)
+        .unwrap();
+    (mismatch_frame.len() as u32)
+        .framed_write(&mut mismatch_wire)
+        .unwrap();
+    mismatch_wire.extend_from_slice(&mismatch_frame);
+    let mut fresh = ObjectDecompressor::new_pure_rust();
+    assert!(
+        fresh
+            .read_framed_with(&mut mismatch_wire.as_slice(), |_| Ok(()))
+            .is_err()
+    );
+    assert!(
+        fresh.output_buf.is_empty(),
+        "mismatched FCS must be rejected before growing output_buf"
+    );
+
+    // Reject trailing bytes smuggled after a valid Zstd frame.
+    let big = vec![0x5Au8; 5000];
+    let mut trailing_wire = Vec::new();
+    comp.write_framed(&big, &mut trailing_wire).unwrap();
+    // Bump compressed_len by 1 and append a trailing byte.
+    let orig_comp_len = u32::from_be_bytes(trailing_wire[5..9].try_into().unwrap());
+    trailing_wire[5..9].copy_from_slice(&(orig_comp_len + 1).to_be_bytes());
+    trailing_wire.push(0xFF);
+    assert!(
+        decomp
+            .read_framed_with(&mut trailing_wire.as_slice(), |_| Ok(()))
+            .is_err()
+    );
+}
+
+#[cfg(feature = "pure-rust-zstd")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_pure_rust_and_native_libzstd_object_interop() {
+    let mut pure_comp = ObjectCompressor::new_pure_rust();
+    let mut pure_decomp = ObjectDecompressor::new_pure_rust();
+    let mut native_comp = ObjectCompressor::new(1).unwrap();
+    let mut native_decomp = ObjectDecompressor::new().unwrap();
+
+    for size in [
+        0usize, 1, 255, 256, 4096, 4097, 65_791, 65_792, 131_072, 131_073, 300_000,
+    ] {
+        let payload: Vec<u8> = (0..size)
+            .map(|i| ((i.wrapping_mul(17) + (i / 13)) & 0xFF) as u8)
+            .collect();
+
+        // Pure-Rust raw-block Zstd -> native libzstd ObjectDecompressor.
+        let mut wire_pure = Vec::new();
+        pure_comp.write_framed(&payload, &mut wire_pure).unwrap();
+        let decoded_native = native_decomp
+            .read_framed_with(&mut wire_pure.as_slice(), |s| Ok(s.to_vec()))
+            .unwrap();
+        assert_eq!(
+            decoded_native, payload,
+            "pure-Rust -> libzstd mismatch at size {size}"
+        );
+
+        // Native libzstd ObjectCompressor -> pure-Rust ruzstd ObjectDecompressor.
+        let mut wire_native = Vec::new();
+        native_comp
+            .write_framed(&payload, &mut wire_native)
+            .unwrap();
+        let decoded_pure = pure_decomp
+            .read_framed_with(&mut wire_native.as_slice(), |s| Ok(s.to_vec()))
+            .unwrap();
+        assert_eq!(
+            decoded_pure, payload,
+            "libzstd -> pure-Rust mismatch at size {size}"
+        );
+    }
+
+    // Real libzstd decompression bomb (> MAX_OBJECT_UNCOMPRESSED_BYTES) rejected
+    // by pure-Rust ObjectDecompressor before growing output_buf.
+    let mut raw_zstd = zstd::bulk::Compressor::new(1).unwrap();
+    let bomb_raw = vec![0u8; MAX_OBJECT_UNCOMPRESSED_BYTES + 1];
+    let bomb_zstd = raw_zstd.compress(&bomb_raw).unwrap();
+    let mut bomb_wire = Vec::new();
+    64u32.framed_write(&mut bomb_wire).unwrap();
+    u8::from(CompressionTag::Zstd)
+        .framed_write(&mut bomb_wire)
+        .unwrap();
+    (bomb_zstd.len() as u32)
+        .framed_write(&mut bomb_wire)
+        .unwrap();
+    bomb_wire.extend_from_slice(&bomb_zstd);
+    let mut fresh = ObjectDecompressor::new_pure_rust();
+    assert!(
+        fresh
+            .read_framed_with(&mut bomb_wire.as_slice(), |_| Ok(()))
+            .is_err()
+    );
+    assert!(fresh.output_buf.is_empty());
 }

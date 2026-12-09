@@ -1,0 +1,79 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+
+fn parse_args(args: &[&str]) -> ProxyConfig {
+    cli_parser_with_runtime_dir(PathBuf::from("/run/user/1000"))
+        .run_inner(args)
+        .unwrap()
+}
+
+#[test]
+fn cli_defaults_and_non_loopback_plain_http_are_allowed() {
+    let cfg = parse_args(&[]);
+    assert_eq!(cfg.listen, "127.0.0.1:8080".parse::<SocketAddr>().unwrap());
+    assert_eq!(cfg.auth, CliAuthMode::Pam);
+    assert_eq!(cfg.pam_service, "wprs-web");
+    assert!(cfg.coop_coep());
+    assert!(!cfg.trust_proxy);
+    assert!(!cfg.auto_start_desktop);
+    assert!(cfg.validate().is_ok());
+
+    // Plain HTTP on 0.0.0.0 and [::] is always allowed.
+    let v4_any = parse_args(&["--listen", "0.0.0.0:8443", "--auth", "none"]);
+    assert!(v4_any.validate().is_ok());
+
+    let v6_any = parse_args(&["--listen", "[::]:8080", "--trust-proxy", "--no-coop-coep"]);
+    assert!(!v6_any.coop_coep());
+    assert!(v6_any.trust_proxy);
+    assert!(v6_any.validate().is_ok());
+}
+
+#[test]
+fn config_validation_rejects_incomplete_tls_missing_token_and_conflicting_worker_flags() {
+    let only_cert = parse_args(&["--tls-cert", "/tmp/cert.pem"]);
+    assert!(only_cert.validate().is_err());
+
+    let only_key = parse_args(&["--tls-key", "/tmp/key.pem"]);
+    assert!(only_key.validate().is_err());
+
+    let both_tls = parse_args(&["--tls-cert", "/tmp/cert.pem", "--tls-key", "/tmp/key.pem"]);
+    assert!(both_tls.validate().is_ok());
+
+    let token_no_file = parse_args(&["--auth", "token"]);
+    assert!(token_no_file.validate().is_err());
+
+    let token_with_file = parse_args(&["--auth", "token", "--token-file", "/tmp/tok"]);
+    assert!(token_with_file.validate().is_ok());
+
+    let pam_with_token_file = parse_args(&["--auth", "pam", "--token-file", "/tmp/tok"]);
+    assert!(pam_with_token_file.validate().is_err());
+
+    let worker_valid = parse_args(&["--worker-fd", "3"]);
+    assert!(worker_valid.validate().is_ok());
+
+    let worker_neg = parse_args(&["--worker-fd=-1"]);
+    assert!(worker_neg.validate().is_err());
+
+    let worker_tls = parse_args(&[
+        "--worker-fd",
+        "3",
+        "--tls-cert",
+        "/tmp/cert.pem",
+        "--tls-key",
+        "/tmp/key.pem",
+    ]);
+    assert!(worker_tls.validate().is_err());
+}

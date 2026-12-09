@@ -55,7 +55,7 @@
 //! [`LeafPayload::Jpeg`]: crate::format::LeafPayload::Jpeg
 
 mod arch;
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 mod decode;
 #[cfg(feature = "encode")]
 mod encode;
@@ -160,21 +160,21 @@ use std::mem::MaybeUninit;
 
 #[cfg(test)]
 pub(crate) use arch::ScalarKernel;
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 pub use decode::TileDecodeCapture;
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 pub use decode::decompress_and_unfilter;
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 pub use decode::decompress_and_unfilter_streaming;
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 pub use decode::decompress_and_unfilter_streaming_with_stride;
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 pub use decode::decompress_and_unfilter_streaming_with_stride_and_overlay;
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 pub use decode::decompress_and_unfilter_streaming_with_stride_observed;
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 pub use decode::decompress_and_unfilter_tiles_with_stride;
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 pub use decode::decompress_cache_puts_only;
 #[cfg(feature = "encode")]
 pub use encode::EncodeFrameStats;
@@ -222,12 +222,12 @@ pub use scroll::FrameHints;
 pub use scroll::SlotCopyRegion;
 pub use scroll::TranslationHint;
 pub use scroll::apply_copy_rect_in_place;
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 pub use scroll::apply_copy_rect_in_place_parallel;
 pub use scroll::apply_copy_rects_in_place;
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 pub use scroll::apply_copy_rects_in_place_parallel;
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 pub use scroll::copy_frame_region_parallel;
 pub use scroll::detect_copy_rects;
 pub use scroll::detect_copy_rects_with_hints;
@@ -746,7 +746,7 @@ pub(crate) fn select_and_filter_row<K: AosKernel>(
 }
 
 /// Ensures `buf` has length at least `needed` without shrinking existing capacity.
-#[cfg(any(feature = "encode", feature = "decode"))]
+#[cfg(any(feature = "encode", feature = "decode", feature = "pure-rust-decode"))]
 #[inline]
 pub(crate) fn ensure_len(buf: &mut Vec<u8>, needed: usize) {
     if buf.len() < needed {

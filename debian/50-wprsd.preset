@@ -1,4 +1,5 @@
 disable wprs-desktop.service
 disable wprs-tray.service
+disable wprs-web-proxy.service
 disable wprsd.service
 disable wprsd.socket

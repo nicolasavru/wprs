@@ -19,6 +19,7 @@ use std::error::Error;
 use std::fmt;
 use std::io::Read;
 use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
 use std::os::fd::OwnedFd;
 use std::str;
 use std::time::Duration;
@@ -60,17 +61,21 @@ pub(crate) const MAX_HANDSHAKE_VERSION_BYTES: usize = 256;
 
 /// Maximum time `wprsd` waits for an accepted socket to finish sending
 /// [`ClientHandshake`] before closing only that incoming socket.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const SERVER_HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum time `wprsd` waits to flush a handshake reply or a `Displaced`
 /// notice to a peer before force-closing the socket.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const SERVER_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Maximum time `wprsc` waits for the initial handshake with `wprsd` to finish.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Upper bound on concurrent unvalidated incoming sockets performing a
 /// handshake on `wprsd`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const MAX_CONCURRENT_HANDSHAKES: usize = 16;
 
 /// Server-side connection policy options for [`crate::serialization::Serializer`].
@@ -162,6 +167,7 @@ pub struct ClientAttachInfo {
     /// Dedicated non-blocking `SOCK_SEQPACKET` descriptor side-channel for
     /// same-kernel `SCM_RIGHTS` transfers, present only when the handshake
     /// probe succeeded.
+    #[cfg(not(target_arch = "wasm32"))]
     pub local_fd_channel: Option<OwnedFd>,
     /// Video codecs the connected client advertised as decodable.
     pub supported_video_codecs: Vec<VideoCodec>,
@@ -172,6 +178,7 @@ impl Default for ClientAttachInfo {
         Self {
             cache_resume: TileCacheResumeToken::NONE,
             tile_cache_l2: TileCacheConfig::DISABLED,
+            #[cfg(not(target_arch = "wasm32"))]
             local_fd_channel: None,
             supported_video_codecs: Vec::new(),
         }
@@ -488,6 +495,7 @@ impl ServerHandshake {
         Self::accepted_with_local_shm_probe(server_version, false)
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn accepted_with_local_shm_probe(
         server_version: impl Into<String>,
         local_shm_probe: bool,
@@ -499,6 +507,7 @@ impl ServerHandshake {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn already_connected(server_version: impl Into<String>) -> Self {
         Self {
             status: HandshakeStatus::AlreadyConnected,
@@ -507,6 +516,7 @@ impl ServerHandshake {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn version_mismatch(server_version: impl Into<String>) -> Self {
         Self {
             status: HandshakeStatus::VersionMismatch,
@@ -553,6 +563,7 @@ impl ServerHandshake {
 }
 
 /// Pure server-side decision for a validated incoming [`ClientHandshake`].
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) enum HandshakeDecision {
     /// Accept the incoming client immediately (no peer is currently connected).
@@ -570,6 +581,7 @@ pub(crate) enum HandshakeDecision {
 /// Evaluates whether an incoming validated client handshake should attach,
 /// displace an existing client, or be rejected.
 #[inline]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn decide_handshake(
     client_version: &str,
     server_version: &str,

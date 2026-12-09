@@ -1,0 +1,42 @@
+[package]
+name = "wprs-web-proxy"
+description = "Unprivileged HTTP/WebSocket bridge to wprsd with PAM/token auth, same-origin enforcement, and allowlisted desktop/app launching."
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+bpaf.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+libc.workspace = true
+nix.workspace = true
+rand.workspace = true
+ring.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_derive.workspace = true
+serde_json.workspace = true
+sha1_smol.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio = { workspace = true, features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
+tokio-rustls.workspace = true
+tokio-websockets.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+wprs-proto = { path = "../wprs-proto" }
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["client"] }
+tokio-websockets = { workspace = true, features = ["client", "rand"] }
+
+[lints]
+workspace = true
