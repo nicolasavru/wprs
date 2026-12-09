@@ -297,20 +297,71 @@ impl Drop for HostToplevelIcon {
 /// detached and reconnecting to `wprsd`.
 pub(crate) const RECONNECTING_TITLE_PREFIX: &str = "[reconnecting] ";
 
+/// Suffix appended to host toplevel titles when the local escape chord has
+/// forced host keyboard-shortcuts inhibition on the window.
+pub(crate) const GRABBED_TITLE_SUFFIX: &str = "[grabbed]";
+
+/// Suffix appended to host toplevel titles when the local escape chord has
+/// released host shortcuts inhibition and pointer constraints on the window.
+pub(crate) const UNGRABBED_TITLE_SUFFIX: &str = "[ungrabbed]";
+
+/// Host window title suffix reflecting local escape-chord grab override state.
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Hash)]
+pub(crate) enum GrabTitleStatus {
+    #[default]
+    None,
+    Grabbed,
+    Ungrabbed,
+}
+
 /// Formats the host `xdg_toplevel` window title from `title_prefix`, the
-/// remote application's `title`, and whether the surface is currently
-/// detached and reconnecting.
+/// remote application's `title`, whether the surface is currently detached and
+/// reconnecting, and any local escape-chord grab status.
 pub(crate) fn format_toplevel_title(
     title_prefix: &str,
     title: Option<&str>,
     reconnecting: bool,
+    grab_status: GrabTitleStatus,
 ) -> String {
     let base_title = title.unwrap_or("");
-    if reconnecting {
+    let mut out = if reconnecting {
         format!("{RECONNECTING_TITLE_PREFIX}{title_prefix}{base_title}")
     } else {
         format!("{title_prefix}{base_title}")
+    };
+    let suffix = match grab_status {
+        GrabTitleStatus::None => "",
+        GrabTitleStatus::Grabbed => GRABBED_TITLE_SUFFIX,
+        GrabTitleStatus::Ungrabbed => UNGRABBED_TITLE_SUFFIX,
+    };
+    if !suffix.is_empty() {
+        if !out.is_empty() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+        out.push_str(suffix);
     }
+    out
+}
+
+/// Returns `true` when `wprsc` should issue a single follow-up
+/// `xdg_toplevel.set_fullscreen(None)` after `xdg_toplevel_session_v1.restored`
+/// delivered an initial configure without `Fullscreen` state (for example, on
+/// compositors whose session restore overrides pre-commit fullscreen state).
+#[inline]
+pub(crate) fn should_retry_post_restore_fullscreen(
+    client_fullscreen: bool,
+    pending_session_restored: bool,
+    was_configured: bool,
+    configure_is_fullscreen: bool,
+    remote_fullscreen: Option<FullscreenState>,
+    already_retried: bool,
+) -> bool {
+    client_fullscreen
+        && pending_session_restored
+        && !was_configured
+        && !configure_is_fullscreen
+        && remote_fullscreen != Some(FullscreenState::Unset)
+        && !already_retried
 }
 
 #[derive(Debug)]
@@ -327,8 +378,10 @@ pub struct RemoteXdgToplevel {
     pub local_window: Window,
     pub(crate) session_restored: bool,
     pub(crate) pending_session_restored: bool,
+    pub(crate) post_restore_fullscreen_retried: bool,
     pub configured: bool,
     pub(crate) reconnecting: bool,
+    grab_title_status: GrabTitleStatus,
     pub(crate) last_host_configure: Option<ToplevelConfigure>,
     pub(crate) last_host_suspended: bool,
     pub(crate) pending_close: bool,
@@ -370,6 +423,7 @@ impl RemoteXdgToplevel {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_role(
         client_id: ClientId,
         surface_state: &SurfaceState,
@@ -383,6 +437,7 @@ impl RemoteXdgToplevel {
         host_session: Option<&mut HostXdgSession>,
         qh: &QueueHandle<WprsClientState>,
         title_prefix: &str,
+        client_fullscreen: bool,
     ) -> Result<Option<String>> {
         {
             let surface = surfaces.get(&surface_id).location(loc!())?;
@@ -463,20 +518,23 @@ impl RemoteXdgToplevel {
             }
         }
 
-        match toplevel_state.fullscreen {
+        let pending_fullscreen_request = match toplevel_state.fullscreen {
             Some(FullscreenState::Set(output_id)) => {
                 let output = output_id.and_then(|id| find_output(output_state, id));
                 local_window.set_fullscreen(output.as_ref());
+                Some(true)
             },
             Some(FullscreenState::Unset) => {
                 local_window.unset_fullscreen();
+                Some(false)
             },
-            None => {},
-        }
-
-        let pending_fullscreen_request = match toplevel_state.fullscreen {
-            Some(FullscreenState::Set(_)) => Some(true),
-            Some(FullscreenState::Unset) => Some(false),
+            None if client_fullscreen => {
+                // Pass `None` for output so the host compositor applies
+                // fullscreen on the monitor restored by
+                // `xdg_session_manager_v1`.
+                local_window.set_fullscreen(None);
+                Some(true)
+            },
             None => None,
         };
 
@@ -487,8 +545,10 @@ impl RemoteXdgToplevel {
             local_window,
             session_restored: false,
             pending_session_restored: false,
+            post_restore_fullscreen_retried: false,
             configured: false,
             reconnecting: false,
+            grab_title_status: GrabTitleStatus::None,
             last_host_configure: None,
             last_host_suspended: false,
             pending_close: false,
@@ -543,14 +603,31 @@ impl RemoteXdgToplevel {
 
     pub(crate) fn enter_reconnecting_state(&mut self) {
         self.resize_pacer = DragResizePacer::default();
-        if !self.reconnecting {
+        let grab_cleared = mem::replace(&mut self.grab_title_status, GrabTitleStatus::None)
+            != GrabTitleStatus::None;
+        if !self.reconnecting || grab_cleared {
             self.reconnecting = true;
             self.local_window.set_title(format_toplevel_title(
                 &self.title_prefix,
                 self.title.as_deref(),
                 true,
+                self.grab_title_status,
             ));
         }
+    }
+
+    pub(crate) fn set_grab_title_status(&mut self, status: GrabTitleStatus) -> bool {
+        if self.grab_title_status == status {
+            return false;
+        }
+        self.grab_title_status = status;
+        self.local_window.set_title(format_toplevel_title(
+            &self.title_prefix,
+            self.title.as_deref(),
+            self.reconnecting,
+            self.grab_title_status,
+        ));
+        true
     }
 
     fn set_title(&mut self, title: Option<String>, force_update: bool) {
@@ -563,6 +640,7 @@ impl RemoteXdgToplevel {
                 &self.title_prefix,
                 self.title.as_deref(),
                 self.reconnecting,
+                self.grab_title_status,
             ));
         }
     }
@@ -595,6 +673,9 @@ impl RemoteXdgToplevel {
                     self.pending_fullscreen_request = Some(false);
                     self.local_window.unset_fullscreen();
                 },
+                // Intentionally leave host fullscreen untouched on `None` so
+                // client-driven `--fullscreen` / `SetFullscreen` survives
+                // reconnect resyncs.
                 None => {},
             }
         }
@@ -829,6 +910,7 @@ impl RemoteXdgToplevel {
 
     pub(crate) fn reset_on_unmap(&mut self) {
         self.configured = false;
+        self.post_restore_fullscreen_retried = false;
         self.window_geometry.reset();
     }
 
@@ -993,6 +1075,7 @@ impl RemoteXdgToplevel {
         Ok(icon_updated)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply(
         client_id: ClientId,
         surface_state: SurfaceState,
@@ -1011,6 +1094,7 @@ impl RemoteXdgToplevel {
         host_session: Option<&mut HostXdgSession>,
         qh: &QueueHandle<WprsClientState>,
         title_prefix: &str,
+        client_fullscreen: bool,
         rebound_from_preserve: bool,
     ) -> Result<(bool, Option<String>)> {
         let registered_session_key = Self::set_role(
@@ -1026,6 +1110,7 @@ impl RemoteXdgToplevel {
             host_session,
             qh,
             title_prefix,
+            client_fullscreen,
         )
         .location(loc!())?;
         let icon_updated = Self::update(
@@ -1221,3 +1306,7 @@ impl RemoteXdgPopup {
         Self::update(surface_state, surface, xdg_shell_state)
     }
 }
+
+#[cfg(test)]
+#[path = "xdg_shell_tests.rs"]
+mod tests;

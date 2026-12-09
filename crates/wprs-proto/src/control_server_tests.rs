@@ -585,3 +585,77 @@ fn quic_bootstrap_control_protocol_and_info_compat() {
     let features = BuildInfo::current().features;
     assert_eq!(features.iter().any(|f| f == "quic"), cfg!(feature = "quic"));
 }
+
+#[test]
+fn fullscreen_control_protocol_and_info_compat() {
+    // Default action deserializes to `Toggle` when omitted.
+    assert_eq!(
+        serde_json::from_str::<WprscControlRequest>(r#"{"cmd":"set_fullscreen"}"#).unwrap(),
+        WprscControlRequest::SetFullscreen {
+            action: FullscreenAction::Toggle,
+        }
+    );
+    for (action, expected_json) in [
+        (
+            FullscreenAction::On,
+            r#"{"cmd":"set_fullscreen","action":"on"}"#,
+        ),
+        (
+            FullscreenAction::Off,
+            r#"{"cmd":"set_fullscreen","action":"off"}"#,
+        ),
+        (
+            FullscreenAction::Toggle,
+            r#"{"cmd":"set_fullscreen","action":"toggle"}"#,
+        ),
+    ] {
+        let req = WprscControlRequest::SetFullscreen { action };
+        let encoded = serde_json::to_string(&req).unwrap();
+        assert_eq!(encoded, expected_json);
+        assert_eq!(
+            serde_json::from_str::<WprscControlRequest>(&encoded).unwrap(),
+            req
+        );
+    }
+    assert!(
+        serde_json::from_str::<WprscControlRequest>(
+            r#"{"cmd":"set_fullscreen","action":"maybe"}"#,
+        )
+        .is_err()
+    );
+
+    let resp = SetFullscreenResponse {
+        enabled: true,
+        updated_toplevels: 2,
+    };
+    let encoded_resp = serde_json::to_string(&resp).unwrap();
+    assert_eq!(
+        serde_json::from_str::<SetFullscreenResponse>(&encoded_resp).unwrap(),
+        resp
+    );
+
+    // Backwards compatibility: `WprscInfo` JSON without new nested-desktop
+    // fields defaults them cleanly.
+    let legacy_info = serde_json::json!({
+        "build": BuildInfo::current(),
+        "pid": 123,
+        "connected": true,
+        "transport_closed": false,
+        "local_fd_channel_active": false,
+        "session_locked": false,
+        "compression_mode": "Lossless",
+        "capabilities": null,
+        "tile_cache": ClientTileCacheSummary::default(),
+        "local_shm_pools": 0,
+        "local_dmabuf_buffers": 0,
+        "local_dmabuf_timelines": 0,
+        "surfaces": [],
+        "server_info": null,
+        "server_info_error": null,
+    });
+    let parsed: WprscInfo = serde_json::from_value(legacy_info).unwrap();
+    assert!(!parsed.fullscreen);
+    assert_eq!(parsed.ungrab_chord, "");
+    assert_eq!(parsed.shortcuts_inhibited_toplevels, 0);
+    assert_eq!(parsed.escaped_toplevels, 0);
+}

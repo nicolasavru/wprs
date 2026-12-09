@@ -4402,14 +4402,34 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
         if isinstance(debug_overlay, bool)
         else ''
     )
+    fullscreen = client_info.get('fullscreen')
+    fullscreen_suffix = (
+        f'  fullscreen={"on" if fullscreen else "off"}'
+        if isinstance(fullscreen, bool)
+        else ''
+    )
     lines.append(
         '  mode='
         f'{_format_compression_mode(client_info.get("compression_mode"))}'
         f'{overlay_suffix}'
+        f'{fullscreen_suffix}'
         f'  local_shm_pools={client_info.get("local_shm_pools", 0)}'
         f'  local_dmabuf_bufs={client_info.get("local_dmabuf_buffers", 0)}'
         f'  timelines={client_info.get("local_dmabuf_timelines", 0)}'
     )
+    ungrab_chord = client_info.get('ungrab_chord')
+    if isinstance(ungrab_chord, str) and ungrab_chord:
+      inhibited = client_info.get('shortcuts_inhibited_toplevels')
+      escaped = client_info.get('escaped_toplevels')
+      grab_suffix = ''
+      if isinstance(inhibited, int) and not isinstance(inhibited, bool):
+        grab_suffix += f'  inhibited={inhibited}'
+
+      if isinstance(escaped, int) and not isinstance(escaped, bool):
+        grab_suffix += f'  escaped={escaped}'
+
+      lines.append(f'  ungrab_chord={ungrab_chord}{grab_suffix}')
+
     lines.append(f'  capabilities: {caps_str}')
     client_logs = client_info.get('log_levels')
     if isinstance(client_logs, Mapping):
@@ -4838,6 +4858,52 @@ def run_ctl(args: argparse.Namespace) -> int:
         print(f'debug-overlay: {state}')
       else:
         print(f'debug-overlay: {parsed_reply}')
+
+      return 0
+
+  elif args.ctl_action == 'fullscreen':
+    try:
+      raw_reply = _send_control_request(
+          ctrl_sock,
+          {'cmd': 'set_fullscreen', 'action': args.fullscreen_action},
+          timeout_s=10.0,
+      )
+    except FileNotFoundError:
+      attach_cmd = f'wprs attach {shlex.quote(args.destination)}'
+      print(
+          f'No active wprsc control socket found at {ctrl_sock} for'
+          f' {args.destination!r}. Run `{attach_cmd}` first.',
+          file=sys.stderr,
+      )
+      return 1
+    except (OSError, RuntimeError, ValueError) as ex:
+      print(
+          f'Failed to update fullscreen mode on {ctrl_sock}: {ex}',
+          file=sys.stderr,
+      )
+      return 1
+    else:
+      try:
+        parsed_reply = json.loads(raw_reply)
+      except ValueError:
+        print(f'fullscreen: {raw_reply}')
+        return 0
+
+      if args.json:
+        print(json.dumps(parsed_reply))
+      elif isinstance(parsed_reply, Mapping) and isinstance(
+          parsed_reply.get('enabled'), bool
+      ):
+        state = 'on' if parsed_reply['enabled'] else 'off'
+        updated = parsed_reply.get('updated_toplevels')
+        suffix = (
+            f' ({updated} {"window" if updated == 1 else "windows"})'
+            if isinstance(updated, int) and not isinstance(updated, bool)
+            else ''
+        )
+        print(f'fullscreen: {state}{suffix}')
+      else:
+        print(f'fullscreen: {parsed_reply}')
 
       return 0
 
@@ -7154,7 +7220,7 @@ class _WprsArgumentParser(argparse.ArgumentParser):
       if ctl_action is None:
         self.error(
             'ctl requires an action (e.g. mode, log-level, debug-overlay,'
-            ' record-wire).'
+            ' fullscreen, record-wire).'
         )
 
       if (
@@ -7234,6 +7300,8 @@ def build_parser() -> argparse.ArgumentParser:
           ' [--target {all,stderr,file}] [--daemon {both,client,server}]\n'
           '       %(prog)s [options] ctl <destination> debug-overlay'
           ' [on|off|toggle]\n'
+          '       %(prog)s [options] ctl <destination> fullscreen'
+          ' [on|off|toggle] [--json]\n'
           '       %(prog)s [options] ctl <destination> record-wire'
           ' {start <PATH>,stop,status}\n'
           '       %(prog)s [options] export-apps <destination>'
@@ -7718,6 +7786,23 @@ def build_parser() -> argparse.ArgumentParser:
       choices=('on', 'off', 'toggle'),
       default='toggle',
       help='Target debug overlay state (default: toggle).',
+  )
+  parser_ctl_fullscreen = ctl_subparsers.add_parser(
+      'fullscreen',
+      help='Toggle or set fullscreen mode for remote toplevel windows on wprsc.',
+  )
+  parser_ctl_fullscreen.add_argument(
+      'fullscreen_action',
+      nargs='?',
+      choices=('on', 'off', 'toggle'),
+      default='toggle',
+      help='Target fullscreen state (default: toggle).',
+  )
+  parser_ctl_fullscreen.add_argument(
+      '--json',
+      action='store_true',
+      default=False,
+      help='Print the JSON response from wprsc.',
   )
   parser_ctl_record_wire = ctl_subparsers.add_parser(
       'record-wire',

@@ -181,6 +181,7 @@ use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_keyboard;
+use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -745,6 +746,8 @@ pub struct MockHostPad {
 pub struct MockHostSavedToplevel {
     pub restored_size: Option<(i32, i32)>,
     pub restored_maximized: bool,
+    pub restored_output_name: Option<String>,
+    pub override_fullscreen_on_restore: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -787,6 +790,7 @@ pub struct MockHostState {
     seat_state: SeatState<Self>,
     _output_manager_state: OutputManagerState,
     default_output: (Output, GlobalId),
+    extra_outputs: Vec<(Output, GlobalId)>,
     data_device_state: DataDeviceState,
     primary_selection_state: PrimarySelectionState,
     _ext_dc_global: Option<GlobalId>,
@@ -977,6 +981,8 @@ pub struct MockHostState {
     pub buffer_commit_order: Vec<ObjectId>,
     pub toplevels: Vec<ToplevelSurface>,
     pub popups: Vec<PopupSurface>,
+    pub fullscreen_requests: Vec<(ObjectId, Option<String>, bool)>,
+    toplevel_outputs: HashMap<ObjectId, String>,
     pub requested_decoration_modes: HashMap<ObjectId, XdgDecorationMode>,
     pub popup_reposition_requests: Vec<(ObjectId, Rectangle<i32, Logical>, u32)>,
     pub move_requests: Vec<(ObjectId, u32)>,
@@ -1212,6 +1218,45 @@ impl MockHostState {
         }
     }
 
+    fn output_by_name(&self, name: &str) -> Option<&Output> {
+        if self.default_output.0.name() == name {
+            return Some(&self.default_output.0);
+        }
+        self.extra_outputs
+            .iter()
+            .find(|(output, _)| output.name() == name)
+            .map(|(output, _)| output)
+    }
+
+    fn output_size_for_surface(&self, surface_id: &ObjectId) -> Option<Size<i32, Logical>> {
+        let output = self
+            .toplevel_outputs
+            .get(surface_id)
+            .and_then(|name| self.output_by_name(name))
+            .unwrap_or(&self.default_output.0);
+        output
+            .current_mode()
+            .map(|mode| (mode.size.w, mode.size.h).into())
+    }
+
+    fn assign_toplevel_output(&mut self, surface: &WlSurface, output_name: String) {
+        let surface_id = surface.id();
+        let prev_name = self
+            .toplevel_outputs
+            .insert(surface_id, output_name.clone());
+        if prev_name.as_deref() != Some(output_name.as_str()) {
+            if let Some(prev) = prev_name
+                .as_deref()
+                .and_then(|name| self.output_by_name(name))
+            {
+                prev.leave(surface);
+            }
+            if let Some(next) = self.output_by_name(&output_name) {
+                next.enter(surface);
+            }
+        }
+    }
+
     fn send_initial_configure_if_needed(&mut self, surface: &WlSurface) {
         if let Some(toplevel) = self
             .toplevels
@@ -1224,17 +1269,26 @@ impl MockHostState {
                 .xdg_toplevel_session_by_surface
                 .get(&surface.id())
                 .cloned()
-                && let Some(ts) = self.xdg_toplevel_sessions.get_mut(&ts_id)
-                && !ts.inert
-                && ts.restored_on_initial_configure
+                && let Some((session_id, name, resource)) =
+                    self.xdg_toplevel_sessions.get_mut(&ts_id).and_then(|ts| {
+                        if !ts.inert && ts.restored_on_initial_configure {
+                            ts.restored_on_initial_configure = false;
+                            Some((ts.session_id.clone(), ts.name.clone(), ts.resource.clone()))
+                        } else {
+                            None
+                        }
+                    })
             {
-                ts.restored_on_initial_configure = false;
                 if let Some(saved) = self
                     .xdg_sessions_persisted
-                    .get(&ts.session_id)
-                    .and_then(|session| session.toplevels.get(&ts.name))
+                    .get(&session_id)
+                    .and_then(|session| session.toplevels.get(&name))
                     .cloned()
                 {
+                    if let Some(output_name) = saved.restored_output_name.clone() {
+                        self.assign_toplevel_output(surface, output_name);
+                    }
+                    let restored_output_size = self.output_size_for_surface(&surface.id());
                     toplevel.with_pending_state(|state| {
                         if let Some((w, h)) = saved.restored_size {
                             state.size = Some((w, h).into());
@@ -1242,10 +1296,21 @@ impl MockHostState {
                         if saved.restored_maximized {
                             state.states.set(xdg_toplevel::State::Maximized);
                         }
+                        if saved.override_fullscreen_on_restore {
+                            state.states.unset(xdg_toplevel::State::Fullscreen);
+                        } else if state.states.contains(xdg_toplevel::State::Fullscreen)
+                            && let Some(size) = restored_output_size
+                        {
+                            state.size = Some(size);
+                        }
                     });
                 }
-                ts.resource.restored();
+                resource.restored();
                 self.xdg_toplevel_session_restored_event_count += 1;
+            }
+            if !self.toplevel_outputs.contains_key(&surface.id()) {
+                self.toplevel_outputs
+                    .insert(surface.id(), self.default_output.0.name());
             }
             let requested = self.requested_decoration_modes.get(&surface.id()).copied();
             let initial_bounds = self.initial_toplevel_bounds;
@@ -1668,6 +1733,41 @@ impl XdgShellHandler for MockHostState {
             .push((surface.wl_surface().id(), serial.into()));
     }
 
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
+        let wl_surface = surface.wl_surface().clone();
+        let surface_id = wl_surface.id();
+        let requested_output = output
+            .as_ref()
+            .and_then(|wl_out| Output::from_resource(wl_out).map(|out| out.name()));
+        self.fullscreen_requests
+            .push((surface_id.clone(), requested_output.clone(), true));
+        if let Some(output_name) = requested_output {
+            self.assign_toplevel_output(&wl_surface, output_name);
+        }
+        let target_size = self.output_size_for_surface(&surface_id);
+        surface.with_pending_state(|state| {
+            state.states.set(xdg_toplevel::State::Fullscreen);
+            if let Some(size) = target_size {
+                state.size = Some(size);
+            }
+        });
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        let surface_id = surface.wl_surface().id();
+        self.fullscreen_requests.push((surface_id, None, false));
+        surface.with_pending_state(|state| {
+            state.states.unset(xdg_toplevel::State::Fullscreen);
+            state.size = None;
+        });
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
     fn grab(&mut self, surface: PopupSurface, _seat: WlSeat, serial: Serial) {
         self.popup_grabs
             .push((surface.wl_surface().id(), serial.into()));
@@ -1704,6 +1804,7 @@ impl XdgShellHandler for MockHostState {
                 entry.attached_surface = None;
             }
         }
+        self.toplevel_outputs.remove(&surface_id);
         self.toplevels.retain(|tl| tl != &surface);
     }
 
@@ -4705,6 +4806,7 @@ impl MockHost {
             seat_state,
             _output_manager_state: output_manager_state,
             default_output: (output, output_global),
+            extra_outputs: Vec::new(),
             data_device_state: DataDeviceState::new::<MockHostState>(&dh),
             primary_selection_state: PrimarySelectionState::new::<MockHostState>(&dh),
             _ext_dc_global: ext_dc_global,
@@ -4922,6 +5024,8 @@ impl MockHost {
             buffer_commit_order: Vec::new(),
             toplevels: Vec::new(),
             popups: Vec::new(),
+            fullscreen_requests: Vec::new(),
+            toplevel_outputs: HashMap::new(),
             requested_decoration_modes: HashMap::new(),
             popup_reposition_requests: Vec::new(),
             move_requests: Vec::new(),
@@ -5234,6 +5338,21 @@ impl MockHost {
     pub fn toplevel_requested_decoration_mode(&self, idx: usize) -> Option<XdgDecorationMode> {
         let id = self.state.toplevels[idx].wl_surface().id();
         self.state.requested_decoration_modes.get(&id).copied()
+    }
+
+    pub fn toplevel_output_name(&self, idx: usize) -> Option<String> {
+        let id = self.state.toplevels.get(idx)?.wl_surface().id();
+        self.state.toplevel_outputs.get(&id).cloned()
+    }
+
+    pub fn toplevel_is_fullscreen(&self, idx: usize) -> bool {
+        self.state.toplevels.get(idx).is_some_and(|tl| {
+            tl.with_pending_state(|state| state.states.contains(xdg_toplevel::State::Fullscreen))
+        })
+    }
+
+    pub fn fullscreen_requests(&self) -> &[(ObjectId, Option<String>, bool)] {
+        &self.state.fullscreen_requests
     }
 
     pub fn toplevel_buffer(&self, idx: usize) -> Option<&HostBufferSnapshot> {
@@ -5613,6 +5732,9 @@ impl MockHost {
         );
         output.set_preferred(mode);
         let global = output.create_global::<MockHostState>(&self.display.handle());
+        self.state
+            .extra_outputs
+            .push((output.clone(), global.clone()));
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
@@ -5620,6 +5742,7 @@ impl MockHost {
     }
 
     pub fn remove_extra_output(&mut self, global: GlobalId) {
+        self.state.extra_outputs.retain(|(_, id)| id != &global);
         self.display.handle().remove_global::<MockHostState>(global);
         self.display
             .flush_clients()
@@ -6065,6 +6188,32 @@ impl MockHost {
             MockHostSavedToplevel {
                 restored_size,
                 restored_maximized,
+                restored_output_name: None,
+                override_fullscreen_on_restore: false,
+            },
+        );
+    }
+
+    pub fn set_saved_toplevel_output_placement(
+        &mut self,
+        session_id: &str,
+        name: &str,
+        restored_size: Option<(i32, i32)>,
+        restored_output_name: Option<&str>,
+        override_fullscreen_on_restore: bool,
+    ) {
+        let session = self
+            .state
+            .xdg_sessions_persisted
+            .entry(session_id.to_owned())
+            .or_default();
+        session.toplevels.insert(
+            name.to_owned(),
+            MockHostSavedToplevel {
+                restored_size,
+                restored_maximized: false,
+                restored_output_name: restored_output_name.map(str::to_owned),
+                override_fullscreen_on_restore,
             },
         );
     }

@@ -1732,6 +1732,530 @@ pub fn debug_overlay() -> impl Parser<Option<bool>> {
     bpaf::construct!([enable, disable]).optional()
 }
 
+pub fn fullscreen() -> impl Parser<Option<bool>> {
+    let enable = bpaf::long("fullscreen")
+        .help("Request fullscreen for remote toplevel windows while preserving host session per-monitor placement (default false).")
+        .req_flag(true);
+    let disable = bpaf::long("no-fullscreen")
+        .help("Do not request fullscreen for remote toplevel windows by default.")
+        .req_flag(false);
+    bpaf::construct!([enable, disable]).optional()
+}
+
+/// Modifier set required for a modifier+key [`UngrabChord`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct ChordModifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub logo: bool,
+}
+
+impl ChordModifiers {
+    /// Returns `true` when no modifier flags are set.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        !self.ctrl && !self.alt && !self.shift && !self.logo
+    }
+}
+
+/// Supported double-tap modifier keys for [`UngrabChord::DoubleTap`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum DoubleTapKey {
+    RightCtrl,
+    LeftCtrl,
+    RightAlt,
+    LeftAlt,
+    RightSuper,
+    LeftSuper,
+}
+
+impl DoubleTapKey {
+    /// Returns the canonical lowercase config string (e.g. `"right-ctrl-double-tap"`).
+    #[inline]
+    pub const fn as_config_str(self) -> &'static str {
+        match self {
+            Self::RightCtrl => "right-ctrl-double-tap",
+            Self::LeftCtrl => "left-ctrl-double-tap",
+            Self::RightAlt => "right-alt-double-tap",
+            Self::LeftAlt => "left-alt-double-tap",
+            Self::RightSuper => "right-super-double-tap",
+            Self::LeftSuper => "left-super-double-tap",
+        }
+    }
+
+    /// Returns whether raw XKB `keysym` represents this modifier key.
+    #[inline]
+    pub const fn matches_xkb_keysym(self, keysym: u32) -> bool {
+        match self {
+            // XK_Control_R
+            Self::RightCtrl => keysym == 0xffe4,
+            // XK_Control_L
+            Self::LeftCtrl => keysym == 0xffe3,
+            // XK_Alt_R | XK_Meta_R | XK_ISO_Level3_Shift (AltGr)
+            Self::RightAlt => matches!(keysym, 0xffea | 0xffe8 | 0xfe03),
+            // XK_Alt_L | XK_Meta_L
+            Self::LeftAlt => matches!(keysym, 0xffe9 | 0xffe7),
+            // XK_Super_R
+            Self::RightSuper => keysym == 0xffec,
+            // XK_Super_L
+            Self::LeftSuper => keysym == 0xffeb,
+        }
+    }
+
+    fn parse_key_name(raw: &str) -> Option<Self> {
+        let lower = raw.to_ascii_lowercase();
+        match lower.as_str() {
+            "right-ctrl" | "right-control" => Some(Self::RightCtrl),
+            "left-ctrl" | "left-control" => Some(Self::LeftCtrl),
+            "right-alt" => Some(Self::RightAlt),
+            "left-alt" => Some(Self::LeftAlt),
+            "right-super" | "right-logo" | "right-meta" => Some(Self::RightSuper),
+            "left-super" | "left-logo" | "left-meta" => Some(Self::LeftSuper),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for DoubleTapKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::RightCtrl => "Right-Ctrl double-tap",
+            Self::LeftCtrl => "Left-Ctrl double-tap",
+            Self::RightAlt => "Right-Alt double-tap",
+            Self::LeftAlt => "Left-Alt double-tap",
+            Self::RightSuper => "Right-Super double-tap",
+            Self::LeftSuper => "Left-Super double-tap",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum ChordKeyKind {
+    Letter(u8),
+    Digit(u8),
+    Function(u8),
+    Escape,
+    Tab,
+    Space,
+    Enter,
+    Backspace,
+    Delete,
+    Insert,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Pause,
+    ScrollLock,
+    Grave,
+}
+
+/// Validated primary key for a modifier+key [`UngrabChord`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct ChordKey(ChordKeyKind);
+
+impl ChordKey {
+    pub const ESCAPE: Self = Self(ChordKeyKind::Escape);
+    pub const TAB: Self = Self(ChordKeyKind::Tab);
+    pub const SPACE: Self = Self(ChordKeyKind::Space);
+    pub const ENTER: Self = Self(ChordKeyKind::Enter);
+    pub const BACKSPACE: Self = Self(ChordKeyKind::Backspace);
+    pub const DELETE: Self = Self(ChordKeyKind::Delete);
+    pub const INSERT: Self = Self(ChordKeyKind::Insert);
+    pub const HOME: Self = Self(ChordKeyKind::Home);
+    pub const END: Self = Self(ChordKeyKind::End);
+    pub const PAGE_UP: Self = Self(ChordKeyKind::PageUp);
+    pub const PAGE_DOWN: Self = Self(ChordKeyKind::PageDown);
+    pub const PAUSE: Self = Self(ChordKeyKind::Pause);
+    pub const SCROLL_LOCK: Self = Self(ChordKeyKind::ScrollLock);
+    pub const GRAVE: Self = Self(ChordKeyKind::Grave);
+
+    /// Constructs a validated ASCII letter key (`a`..=`z` or `A`..=`Z`).
+    #[inline]
+    pub const fn letter(ch: u8) -> Option<Self> {
+        let lower = ch.to_ascii_lowercase();
+        if lower >= b'a' && lower <= b'z' {
+            Some(Self(ChordKeyKind::Letter(lower)))
+        } else {
+            None
+        }
+    }
+
+    /// Constructs a validated ASCII digit key (`0`..=`9`).
+    #[inline]
+    pub const fn digit(digit: u8) -> Option<Self> {
+        if digit <= 9 {
+            Some(Self(ChordKeyKind::Digit(digit)))
+        } else {
+            None
+        }
+    }
+
+    /// Constructs a validated function key (`1`..=`12`).
+    #[inline]
+    pub const fn function(number: u8) -> Option<Self> {
+        if number >= 1 && number <= 12 {
+            Some(Self(ChordKeyKind::Function(number)))
+        } else {
+            None
+        }
+    }
+
+    /// Returns whether raw XKB `keysym` matches this key, accounting for
+    /// shifted letter case, `ISO_Left_Tab`, `Shift+Grave` (`~`), `Ctrl+Pause`
+    /// (`Break`), `Ctrl+Alt+F1..F12` (`XF86_Switch_VT_*`), and standard US
+    /// shifted digits when `shift_held` is `true`.
+    #[inline]
+    pub const fn matches_xkb_keysym(self, keysym: u32, shift_held: bool) -> bool {
+        match self.0 {
+            ChordKeyKind::Letter(ch) => {
+                let lower = ch as u32;
+                let upper = (ch - b'a' + b'A') as u32;
+                keysym == lower || keysym == upper
+            },
+            ChordKeyKind::Digit(d) => {
+                if keysym == (b'0' + d) as u32 {
+                    return true;
+                }
+                if !shift_held {
+                    return false;
+                }
+                let shifted = match d {
+                    0 => b')',
+                    1 => b'!',
+                    2 => b'@',
+                    3 => b'#',
+                    4 => b'$',
+                    5 => b'%',
+                    6 => b'^',
+                    7 => b'&',
+                    8 => b'*',
+                    9 => b'(',
+                    _ => return false,
+                };
+                keysym == shifted as u32
+            },
+            ChordKeyKind::Function(n) => {
+                // XK_F1..=XK_F12 (0xffbe..=0xffc9) and XF86_Switch_VT_1..=12 (0x1008fe01..=0x1008fe0c).
+                keysym == 0xffbe + (n - 1) as u32 || keysym == 0x1008_fe00 + n as u32
+            },
+            // XK_Escape
+            ChordKeyKind::Escape => keysym == 0xff1b,
+            // XK_Tab | XK_ISO_Left_Tab
+            ChordKeyKind::Tab => matches!(keysym, 0xff09 | 0xfe20),
+            // XK_space
+            ChordKeyKind::Space => keysym == 0x0020,
+            // XK_Return | XK_KP_Enter
+            ChordKeyKind::Enter => matches!(keysym, 0xff0d | 0xff8d),
+            // XK_BackSpace
+            ChordKeyKind::Backspace => keysym == 0xff08,
+            // XK_Delete
+            ChordKeyKind::Delete => keysym == 0xffff,
+            // XK_Insert
+            ChordKeyKind::Insert => keysym == 0xff63,
+            // XK_Home
+            ChordKeyKind::Home => keysym == 0xff50,
+            // XK_End
+            ChordKeyKind::End => keysym == 0xff57,
+            // XK_Page_Up / XK_Prior
+            ChordKeyKind::PageUp => keysym == 0xff55,
+            // XK_Page_Down / XK_Next
+            ChordKeyKind::PageDown => keysym == 0xff56,
+            // XK_Pause | XK_Break
+            ChordKeyKind::Pause => matches!(keysym, 0xff13 | 0xff6b),
+            // XK_Scroll_Lock
+            ChordKeyKind::ScrollLock => keysym == 0xff14,
+            // XK_grave | XK_asciitilde
+            ChordKeyKind::Grave => matches!(keysym, 0x0060 | 0x007e),
+        }
+    }
+
+    fn write_config_str(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            ChordKeyKind::Letter(ch) => write!(f, "{}", ch as char),
+            ChordKeyKind::Digit(d) => write!(f, "{d}"),
+            ChordKeyKind::Function(n) => write!(f, "f{n}"),
+            ChordKeyKind::Escape => f.write_str("escape"),
+            ChordKeyKind::Tab => f.write_str("tab"),
+            ChordKeyKind::Space => f.write_str("space"),
+            ChordKeyKind::Enter => f.write_str("enter"),
+            ChordKeyKind::Backspace => f.write_str("backspace"),
+            ChordKeyKind::Delete => f.write_str("delete"),
+            ChordKeyKind::Insert => f.write_str("insert"),
+            ChordKeyKind::Home => f.write_str("home"),
+            ChordKeyKind::End => f.write_str("end"),
+            ChordKeyKind::PageUp => f.write_str("pageup"),
+            ChordKeyKind::PageDown => f.write_str("pagedown"),
+            ChordKeyKind::Pause => f.write_str("pause"),
+            ChordKeyKind::ScrollLock => f.write_str("scrolllock"),
+            ChordKeyKind::Grave => f.write_str("grave"),
+        }
+    }
+
+    fn parse_token(token: &str) -> Option<Self> {
+        let lower = token.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        if bytes.len() == 1 {
+            let b = bytes[0];
+            if b.is_ascii_lowercase() {
+                return Self::letter(b);
+            }
+            if b.is_ascii_digit() {
+                return Self::digit(b - b'0');
+            }
+            return None;
+        }
+        match lower.as_str() {
+            "f1" => Self::function(1),
+            "f2" => Self::function(2),
+            "f3" => Self::function(3),
+            "f4" => Self::function(4),
+            "f5" => Self::function(5),
+            "f6" => Self::function(6),
+            "f7" => Self::function(7),
+            "f8" => Self::function(8),
+            "f9" => Self::function(9),
+            "f10" => Self::function(10),
+            "f11" => Self::function(11),
+            "f12" => Self::function(12),
+            "escape" | "esc" => Some(Self::ESCAPE),
+            "tab" => Some(Self::TAB),
+            "space" => Some(Self::SPACE),
+            "enter" | "return" => Some(Self::ENTER),
+            "backspace" => Some(Self::BACKSPACE),
+            "delete" => Some(Self::DELETE),
+            "insert" => Some(Self::INSERT),
+            "home" => Some(Self::HOME),
+            "end" => Some(Self::END),
+            "pageup" => Some(Self::PAGE_UP),
+            "pagedown" => Some(Self::PAGE_DOWN),
+            "pause" => Some(Self::PAUSE),
+            "scrolllock" => Some(Self::SCROLL_LOCK),
+            "grave" | "backquote" => Some(Self::GRAVE),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ChordKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            ChordKeyKind::Letter(ch) => write!(f, "{}", ch.to_ascii_uppercase() as char),
+            ChordKeyKind::Digit(d) => write!(f, "{d}"),
+            ChordKeyKind::Function(n) => write!(f, "F{n}"),
+            ChordKeyKind::Escape => f.write_str("Escape"),
+            ChordKeyKind::Tab => f.write_str("Tab"),
+            ChordKeyKind::Space => f.write_str("Space"),
+            ChordKeyKind::Enter => f.write_str("Enter"),
+            ChordKeyKind::Backspace => f.write_str("Backspace"),
+            ChordKeyKind::Delete => f.write_str("Delete"),
+            ChordKeyKind::Insert => f.write_str("Insert"),
+            ChordKeyKind::Home => f.write_str("Home"),
+            ChordKeyKind::End => f.write_str("End"),
+            ChordKeyKind::PageUp => f.write_str("PageUp"),
+            ChordKeyKind::PageDown => f.write_str("PageDown"),
+            ChordKeyKind::Pause => f.write_str("Pause"),
+            ChordKeyKind::ScrollLock => f.write_str("ScrollLock"),
+            ChordKeyKind::Grave => f.write_str("Grave"),
+        }
+    }
+}
+
+struct UngrabChordConfigFormat(UngrabChord);
+
+impl fmt::Display for UngrabChordConfigFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            UngrabChord::None => f.write_str("none"),
+            UngrabChord::DoubleTap(key) => f.write_str(key.as_config_str()),
+            UngrabChord::Combo { modifiers, key } => {
+                if modifiers.ctrl {
+                    f.write_str("ctrl+")?;
+                }
+                if modifiers.alt {
+                    f.write_str("alt+")?;
+                }
+                if modifiers.shift {
+                    f.write_str("shift+")?;
+                }
+                if modifiers.logo {
+                    f.write_str("super+")?;
+                }
+                key.write_config_str(f)
+            },
+        }
+    }
+}
+
+/// Local escape / ungrab chord configuration for `wprsc`.
+///
+/// Pressing the configured chord toggles host keyboard-shortcuts inhibition and
+/// releases active pointer constraints on the focused toplevel without
+/// forwarding the triggering keystrokes to `wprsd`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum UngrabChord {
+    /// Local escape chord disabled (`"none"` / `"off"`).
+    None,
+    /// Double-tap of a left/right modifier key within 400 ms (e.g.
+    /// `"right-ctrl-double-tap"` or `"double-tap:right-ctrl"`).
+    DoubleTap(DoubleTapKey),
+    /// Exact modifier set + primary key combination (e.g.
+    /// `"ctrl+alt+shift+g"`).
+    Combo {
+        modifiers: ChordModifiers,
+        key: ChordKey,
+    },
+}
+
+impl UngrabChord {
+    /// Default escape chord (`Ctrl+Alt+Shift+G`), chosen to work across both
+    /// full-size and compact laptop keyboards lacking a Right Ctrl key.
+    pub const DEFAULT: Self = Self::Combo {
+        modifiers: ChordModifiers {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            logo: false,
+        },
+        key: ChordKey(ChordKeyKind::Letter(b'g')),
+    };
+
+    /// Returns `true` when an escape chord is configured (not [`Self::None`]).
+    #[inline]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Formats the canonical lowercase config string used when serializing to
+    /// RON (e.g. `"ctrl+alt+shift+g"`, `"right-ctrl-double-tap"`, `"none"`).
+    pub fn to_config_string(self) -> String {
+        UngrabChordConfigFormat(self).to_string()
+    }
+}
+
+impl Default for UngrabChord {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl fmt::Display for UngrabChord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("none"),
+            Self::DoubleTap(key) => fmt::Display::fmt(key, f),
+            Self::Combo { modifiers, key } => {
+                if modifiers.ctrl {
+                    f.write_str("Ctrl+")?;
+                }
+                if modifiers.alt {
+                    f.write_str("Alt+")?;
+                }
+                if modifiers.shift {
+                    f.write_str("Shift+")?;
+                }
+                if modifiers.logo {
+                    f.write_str("Super+")?;
+                }
+                fmt::Display::fmt(key, f)
+            },
+        }
+    }
+}
+
+impl FromStr for UngrabChord {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            bail!(
+                "Invalid ungrab chord {s:?}: expected \"none\", \"off\", a double-tap spec (for example \"right-ctrl-double-tap\"), or \"<mods>+<key>\" (for example \"ctrl+alt+shift+g\")."
+            );
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "none" | "off") {
+            return Ok(Self::None);
+        }
+        if let Some(rest) = lower.strip_prefix("double-tap:") {
+            let key = DoubleTapKey::parse_key_name(rest).with_context(loc!(), || {
+                format!(
+                    "Invalid ungrab chord {s:?}: unknown double-tap key {rest:?} (expected right-ctrl, left-ctrl, right-alt, left-alt, right-super, or left-super)."
+                )
+            })?;
+            return Ok(Self::DoubleTap(key));
+        }
+        if let Some(prefix) = lower
+            .strip_suffix("-double-tap")
+            .or_else(|| lower.strip_suffix(" double-tap"))
+        {
+            let key = DoubleTapKey::parse_key_name(prefix).with_context(loc!(), || {
+                format!(
+                    "Invalid ungrab chord {s:?}: unknown double-tap key {prefix:?} (expected right-ctrl, left-ctrl, right-alt, left-alt, right-super, or left-super)."
+                )
+            })?;
+            return Ok(Self::DoubleTap(key));
+        }
+
+        let parts: Vec<&str> = trimmed.split('+').collect();
+        if parts.len() < 2 {
+            bail!(
+                "Invalid ungrab chord {s:?}: modifier+key chords require at least one modifier and a primary key (for example \"ctrl+alt+shift+g\")."
+            );
+        }
+        let (key_token, mod_tokens) = parts.split_last().expect("parts has at least 2 elements");
+        let mut modifiers = ChordModifiers::default();
+        for &mod_token in mod_tokens {
+            if mod_token.is_empty() {
+                bail!("Invalid ungrab chord {s:?}: empty modifier token.");
+            }
+            let flag = match mod_token.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => &mut modifiers.ctrl,
+                "alt" => &mut modifiers.alt,
+                "shift" => &mut modifiers.shift,
+                "super" | "logo" | "meta" => &mut modifiers.logo,
+                _ => {
+                    bail!(
+                        "Invalid ungrab chord {s:?}: unknown modifier {mod_token:?} (expected ctrl, alt, shift, or super/logo/meta)."
+                    );
+                },
+            };
+            if *flag {
+                bail!("Invalid ungrab chord {s:?}: duplicate modifier {mod_token:?}.");
+            }
+            *flag = true;
+        }
+        let key = ChordKey::parse_token(key_token).with_context(loc!(), || {
+            format!(
+                "Invalid ungrab chord {s:?}: unsupported primary key {key_token:?} (expected a-z, 0-9, f1-f12, escape/esc, tab, space, enter/return, backspace, delete, insert, home, end, pageup, pagedown, pause, scrolllock, or grave/backquote)."
+            )
+        })?;
+        Ok(Self::Combo { modifiers, key })
+    }
+}
+
+impl Serialize for UngrabChord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_config_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for UngrabChord {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::from_str(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+pub fn ungrab_chord() -> impl Parser<Option<UngrabChord>> {
+    bpaf::long("ungrab-chord")
+        .argument::<String>("CHORD")
+        .help("Local escape chord that toggles host keyboard-shortcuts inhibit and releases active pointer constraints on the focused window (default ctrl+alt+shift+g; supports <mods>+<key>, right-ctrl-double-tap, double-tap:right-ctrl, or none/off).")
+        .parse(|s| UngrabChord::from_str(&s))
+        .optional()
+}
+
 pub fn record_wire() -> impl Parser<Option<Option<PathBuf>>> {
     bpaf::long("record-wire")
         .argument::<PathBuf>("PATH")

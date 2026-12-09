@@ -6644,6 +6644,186 @@ class CtlCommandTest(_WprsTestCase):
     self.assertEqual(rc_missing, 1)
     self.assertIn('wprs attach myhost', err_missing.getvalue())
 
+  def test_ctl_fullscreen_cli_parsing_both_orders_and_validation(
+      self,
+  ) -> None:
+    p_default = self.parse_args(['myhost', 'ctl', 'fullscreen'])
+    self.assertEqual(p_default.subcommands, 'ctl')
+    self.assertEqual(p_default.destination, 'myhost')
+    self.assertEqual(p_default.ctl_action, 'fullscreen')
+    self.assertEqual(p_default.fullscreen_action, 'toggle')
+    self.assertFalse(p_default.json)
+
+    p_on = self.parse_args(['ctl', 'myhost', 'fullscreen', 'on'])
+    self.assertEqual(p_on.subcommands, 'ctl')
+    self.assertEqual(p_on.destination, 'myhost')
+    self.assertEqual(p_on.ctl_action, 'fullscreen')
+    self.assertEqual(p_on.fullscreen_action, 'on')
+    self.assertFalse(p_on.json)
+
+    p_off_json = self.parse_args(
+        ['myhost', 'ctl', 'fullscreen', 'off', '--json']
+    )
+    self.assertEqual(p_off_json.fullscreen_action, 'off')
+    self.assertTrue(p_off_json.json)
+
+    p_toggle = self.parse_args(['ctl', 'myhost', 'fullscreen', 'toggle'])
+    self.assertEqual(p_toggle.fullscreen_action, 'toggle')
+
+    for bad_argv in (
+        ['myhost', 'ctl', 'fullscreen', 'maybe'],
+        ['ctl', 'myhost', 'fullscreen', 'on', 'extra'],
+    ):
+      with self.subTest(argv=bad_argv):
+        with contextlib.redirect_stderr(io.StringIO()):
+          with self.assertRaises(SystemExit):
+            self.parse_args(bad_argv)
+
+  def test_ctl_fullscreen_sends_requests_human_json_and_errors(self) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value='ctlfullscreenhash123',
+        )
+    )
+    args = self.parse_args(['myhost', 'ctl', 'fullscreen'])
+    ctrl_sock = wprs.get_wprs_control_socket_path(args)
+
+    received: list[dict[str, Any]] = []
+    replies = [
+        {
+            'status': 'Ok',
+            'payload': json.dumps({'enabled': True, 'updated_toplevels': 2}),
+        },
+        {
+            'status': 'Ok',
+            'payload': json.dumps({'enabled': False, 'updated_toplevels': 1}),
+        },
+        {
+            'status': 'Ok',
+            'payload': json.dumps({'enabled': True, 'updated_toplevels': 0}),
+        },
+        {
+            'status': 'Ok',
+            'payload': json.dumps({'enabled': False, 'updated_toplevels': 3}),
+        },
+        {'status': 'Err', 'payload': 'wprsc is shutting down.'},
+    ]
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(ctrl_sock)
+    srv.listen(len(replies))
+    self.addCleanup(srv.close)
+
+    def serve() -> None:
+      for reply in replies:
+        conn, _ = srv.accept()
+        with conn:
+          with conn.makefile('rw', encoding='utf-8') as fp:
+            received.append(json.loads(fp.readline()))
+            fp.write(json.dumps(reply) + '\n')
+            fp.flush()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    self.addCleanup(thread.join, 5.0)
+
+    out1 = io.StringIO()
+    with contextlib.redirect_stdout(out1):
+      rc1 = wprs.main(['myhost', 'ctl', 'fullscreen', 'on'])
+
+    out2 = io.StringIO()
+    with contextlib.redirect_stdout(out2):
+      rc2 = wprs.main(['myhost', 'ctl', 'fullscreen', 'off'])
+
+    out3 = io.StringIO()
+    with contextlib.redirect_stdout(out3):
+      rc3 = wprs.main(['myhost', 'ctl', 'fullscreen'])
+
+    out4 = io.StringIO()
+    with contextlib.redirect_stdout(out4):
+      rc4 = wprs.main(['ctl', 'myhost', 'fullscreen', 'toggle', '--json'])
+
+    err5 = io.StringIO()
+    with contextlib.redirect_stderr(err5):
+      rc5 = wprs.main(['myhost', 'ctl', 'fullscreen', 'on'])
+
+    thread.join(timeout=5)
+    self.assertEqual((rc1, rc2, rc3, rc4, rc5), (0, 0, 0, 0, 1))
+    self.assertEqual(
+        received,
+        [
+            {'cmd': 'set_fullscreen', 'action': 'on'},
+            {'cmd': 'set_fullscreen', 'action': 'off'},
+            {'cmd': 'set_fullscreen', 'action': 'toggle'},
+            {'cmd': 'set_fullscreen', 'action': 'toggle'},
+            {'cmd': 'set_fullscreen', 'action': 'on'},
+        ],
+    )
+    self.assertEqual(out1.getvalue().strip(), 'fullscreen: on (2 windows)')
+    self.assertEqual(out2.getvalue().strip(), 'fullscreen: off (1 window)')
+    self.assertEqual(out3.getvalue().strip(), 'fullscreen: on (0 windows)')
+    self.assertEqual(
+        json.loads(out4.getvalue().strip()),
+        {'enabled': False, 'updated_toplevels': 3},
+    )
+    self.assertIn('shutting down', err5.getvalue())
+
+    os.unlink(ctrl_sock)
+    err_missing = io.StringIO()
+    with contextlib.redirect_stderr(err_missing):
+      rc_missing = wprs.main(['myhost', 'ctl', 'fullscreen'])
+
+    self.assertEqual(rc_missing, 1)
+    self.assertIn('wprs attach myhost', err_missing.getvalue())
+
+  def test_format_info_human_displays_fullscreen_and_ungrab_fields(
+      self,
+  ) -> None:
+    snap = {
+        'destination': 'myhost',
+        'schema_match': True,
+        'client_info': {
+            'pid': 1234,
+            'connected': True,
+            'transport_closed': False,
+            'local_fd_channel_active': False,
+            'session_locked': False,
+            'compression_mode': 'Lossless',
+            'debug_overlay': False,
+            'fullscreen': True,
+            'ungrab_chord': 'Ctrl+Alt+Shift+G',
+            'shortcuts_inhibited_toplevels': 1,
+            'escaped_toplevels': 2,
+            'capabilities': None,
+            'surfaces': [],
+            'tile_cache': {},
+        },
+        'server_info': None,
+    }
+    rendered = wprs.format_info_human(snap)
+    self.assertIn('fullscreen=on', rendered)
+    self.assertIn(
+        '  ungrab_chord=Ctrl+Alt+Shift+G  inhibited=1  escaped=2', rendered
+    )
+
+    legacy = dict(snap)
+    legacy['client_info'] = {
+        k: v
+        for k, v in snap['client_info'].items()
+        if k
+        not in (
+            'fullscreen',
+            'ungrab_chord',
+            'shortcuts_inhibited_toplevels',
+            'escaped_toplevels',
+        )
+    }
+    legacy_rendered = wprs.format_info_human(legacy)
+    self.assertNotIn('fullscreen=', legacy_rendered)
+    self.assertNotIn('ungrab_chord=', legacy_rendered)
+
   def test_ctl_record_wire_cli_parsing_both_orders_and_validation(self) -> None:
     p_start = self.parse_args(
         ['ctl', 'myhost', 'record-wire', 'start', '/tmp/session.wprst']

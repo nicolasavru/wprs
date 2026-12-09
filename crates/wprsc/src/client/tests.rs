@@ -834,7 +834,7 @@ fn test_input_state_clear_cursor_for_surface_and_client() {
     use wprs_proto::serialization::wayland::CursorImageStatus;
     use wprs_proto::serialization::wayland::CursorShape;
 
-    let mut input = InputState::new();
+    let mut input = InputState::default();
     let surface_cursor = |client, surface| CursorImage {
         serial: Some(1),
         seq: 1,
@@ -1619,26 +1619,39 @@ fn test_remote_buffer_swapchain_variable_dy_scroll_no_double_copy() {
 }
 #[test]
 fn test_format_toplevel_title_variants() {
+    use crate::client::xdg_shell::GrabTitleStatus;
     use crate::client::xdg_shell::format_toplevel_title;
 
-    assert_eq!(format_toplevel_title("", Some("Editor"), false), "Editor");
     assert_eq!(
-        format_toplevel_title("", Some("Editor"), true),
+        format_toplevel_title("", Some("Editor"), false, GrabTitleStatus::None),
+        "Editor"
+    );
+    assert_eq!(
+        format_toplevel_title("", Some("Editor"), true, GrabTitleStatus::None),
         "[reconnecting] Editor"
     );
     assert_eq!(
-        format_toplevel_title("[remote] ", Some("Editor"), false),
+        format_toplevel_title("[remote] ", Some("Editor"), false, GrabTitleStatus::None),
         "[remote] Editor"
     );
     assert_eq!(
-        format_toplevel_title("[remote] ", Some("Editor"), true),
+        format_toplevel_title("[remote] ", Some("Editor"), true, GrabTitleStatus::None),
         "[reconnecting] [remote] Editor"
     );
-    assert_eq!(format_toplevel_title("", None, false), "");
-    assert_eq!(format_toplevel_title("", None, true), "[reconnecting] ");
-    assert_eq!(format_toplevel_title("[remote] ", None, false), "[remote] ");
     assert_eq!(
-        format_toplevel_title("[remote] ", None, true),
+        format_toplevel_title("", None, false, GrabTitleStatus::None),
+        ""
+    );
+    assert_eq!(
+        format_toplevel_title("", None, true, GrabTitleStatus::None),
+        "[reconnecting] "
+    );
+    assert_eq!(
+        format_toplevel_title("[remote] ", None, false, GrabTitleStatus::None),
+        "[remote] "
+    );
+    assert_eq!(
+        format_toplevel_title("[remote] ", None, true, GrabTitleStatus::None),
         "[reconnecting] [remote] "
     );
 }

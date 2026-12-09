@@ -283,29 +283,65 @@ impl<P> ClientPointerConstraintState<P> {
     /// defunct `Oneshot` entries while preserving `Persistent` and
     /// never-activated `Oneshot` entries for later restore.
     pub(crate) fn deactivate_all_for_lock_or_global_removal(&mut self) -> Vec<PointerConstraintId> {
-        let mut active: Vec<(PointerConstraintId, PointerConstraintLifetime)> = self
+        let (_, deactivated) = self.deactivate_matching(|_| true);
+        deactivated
+    }
+
+    /// Deactivates and collects all constraints whose target surface satisfies
+    /// `predicate` (for example, surfaces belonging to an escaped toplevel),
+    /// removing active `Oneshot` entries while preserving `Persistent` and
+    /// never-activated `Oneshot` entries for later re-materialization.
+    ///
+    /// Returns `(all_matching_ids, deactivated_active_ids)` sorted by ID so
+    /// callers tear down every matching host proxy while emitting `Inactive`
+    /// only for constraints that were active.
+    pub(crate) fn deactivate_matching(
+        &mut self,
+        mut predicate: impl FnMut(ClientSurface) -> bool,
+    ) -> (Vec<PointerConstraintId>, Vec<PointerConstraintId>) {
+        let mut matching: Vec<(PointerConstraintId, PointerConstraintLifetime, bool)> = self
             .by_id
             .values()
             .filter_map(|entry| {
-                entry
-                    .active_pointer
-                    .is_some()
-                    .then_some((entry.id, entry.lifetime))
+                predicate(entry.surface).then_some((
+                    entry.id,
+                    entry.lifetime,
+                    entry.active_pointer.is_some(),
+                ))
             })
             .collect();
-        active.sort_unstable_by_key(|(id, _)| *id);
+        matching.sort_unstable_by_key(|(id, _, _)| *id);
 
-        let mut deactivated = Vec::with_capacity(active.len());
-        for (id, lifetime) in active {
-            if let Some(entry) = self.by_id.get_mut(&id) {
-                entry.active_pointer = None;
+        let mut all_matching = Vec::with_capacity(matching.len());
+        let mut deactivated = Vec::new();
+        for (id, lifetime, was_active) in matching {
+            all_matching.push(id);
+            if was_active {
+                if let Some(entry) = self.by_id.get_mut(&id) {
+                    entry.active_pointer = None;
+                }
+                if lifetime == PointerConstraintLifetime::Oneshot {
+                    self.destroy(id);
+                }
+                deactivated.push(id);
             }
-            if lifetime == PointerConstraintLifetime::Oneshot {
-                self.destroy(id);
-            }
-            deactivated.push(id);
         }
-        deactivated
+        (all_matching, deactivated)
+    }
+
+    /// Returns all live constraint IDs whose target surface satisfies
+    /// `predicate`, sorted deterministically by ID.
+    pub(crate) fn matching_ids_sorted(
+        &self,
+        mut predicate: impl FnMut(ClientSurface) -> bool,
+    ) -> Vec<PointerConstraintId> {
+        let mut ids: Vec<PointerConstraintId> = self
+            .by_id
+            .values()
+            .filter_map(|entry| predicate(entry.surface).then_some(entry.id))
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Deactivates constraints that were active on a removed host pointer,

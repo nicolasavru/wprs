@@ -574,6 +574,7 @@ impl WprsClientState {
                     self.host_session.as_mut(),
                     &self.qh,
                     &self.title_prefix,
+                    self.client_fullscreen,
                     was_preserved,
                 )
                 .location(loc!())?;
@@ -608,19 +609,27 @@ impl WprsClientState {
             self.selection
                 .apply_pending_toplevel_drag_attach(target, toplevel.local_window.xdg_toplevel());
         }
+        let mut unmapped_toplevel = false;
         if buffer_removed && let Some(remote_surface) = surfaces.get_mut(&surface_id) {
             match &mut remote_surface.role {
-                Some(Role::XdgToplevel(toplevel)) => toplevel.reset_on_unmap(),
+                Some(Role::XdgToplevel(toplevel)) => {
+                    toplevel.reset_on_unmap();
+                    unmapped_toplevel = true;
+                },
                 Some(Role::XdgPopup(popup)) => popup.reset_on_unmap(),
                 _ => {},
             }
         }
-        if surfaces.get(&surface_id).is_some_and(|s| {
+        let strip_cursor_overlay = surfaces.get(&surface_id).is_some_and(|s| {
             matches!(s.role, Some(Role::Cursor))
                 && s.buffer
                     .as_ref()
                     .is_some_and(RemoteBuffer::has_clean_pixels)
-        }) {
+        });
+        if unmapped_toplevel {
+            self.clear_local_grab_override_on_unmap(target);
+        }
+        if strip_cursor_overlay {
             self.strip_debug_overlay_for_surface(target);
         }
 
@@ -781,6 +790,7 @@ impl WprsClientState {
         self.remove_keyboard_shortcuts_inhibit_for_surface(surface.client, surface.surface);
         self.input
             .clear_cursor_for_surface(surface.client, surface.surface);
+        self.remove_local_grab_override_for_surface(surface);
         self.preserved_surfaces.remove(&surface);
         self.preserved_live_children.remove(&surface);
         self.input.clear_host_focus_for_surface(surface);

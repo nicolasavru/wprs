@@ -15,9 +15,11 @@
 //! `zwp_keyboard_shortcuts_inhibit_v1` request handlers from `wprsd`.
 
 use wprs_proto::prelude::*;
+use wprs_proto::serialization::wayland::KeyboardShortcutsInhibitEvent;
 use wprs_proto::serialization::wayland::KeyboardShortcutsInhibitRequest;
 
 use crate::client::WprsClientState;
+use crate::client::keyboard_shortcuts_inhibit::SetInhibitedOutcome;
 
 impl WprsClientState {
     #[instrument(skip_all, level = "debug")]
@@ -25,10 +27,19 @@ impl WprsClientState {
         &mut self,
         request: KeyboardShortcutsInhibitRequest,
     ) -> Result<()> {
-        if self
+        if let SetInhibitedOutcome::Desired { already_active } = self
             .keyboard_shortcuts_inhibit
             .set_inhibited(request.surface, request.inhibit)
         {
+            if already_active
+                && !self.is_session_locked()
+                && !self.is_surface_grab_escaped(request.surface)
+            {
+                self.send_keyboard_shortcuts_inhibit_event(KeyboardShortcutsInhibitEvent {
+                    surface: request.surface,
+                    active: true,
+                });
+            }
             self.materialize_keyboard_shortcuts_inhibitor_for_surface(request.surface);
         }
         Ok(())

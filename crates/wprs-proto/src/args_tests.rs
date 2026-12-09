@@ -942,3 +942,286 @@ fn test_quic_cli_parsers() {
             .is_err()
     );
 }
+
+#[test]
+fn test_ungrab_chord_parsing_display_serde_keysyms_and_cli() {
+    // Default is Ctrl+Alt+Shift+G.
+    let def = UngrabChord::default();
+    assert_eq!(def, UngrabChord::DEFAULT);
+    assert!(def.is_enabled());
+    assert_eq!(def.to_string(), "Ctrl+Alt+Shift+G");
+    assert_eq!(def.to_config_string(), "ctrl+alt+shift+g");
+    assert_eq!(UngrabChord::from_str("ctrl+alt+shift+g").unwrap(), def);
+    assert_eq!(UngrabChord::from_str("  SHIFT+Ctrl+Alt+G  ").unwrap(), def);
+
+    // Disabled forms.
+    for raw in ["none", "NONE", "off", "  Off  "] {
+        let chord = UngrabChord::from_str(raw).unwrap();
+        assert_eq!(chord, UngrabChord::None);
+        assert!(!chord.is_enabled());
+        assert_eq!(chord.to_string(), "none");
+        assert_eq!(chord.to_config_string(), "none");
+    }
+
+    // All supported double-tap keys in long, shorthand, alias, and Display forms.
+    let double_tap_cases = [
+        (
+            DoubleTapKey::RightCtrl,
+            &[
+                "right-ctrl-double-tap",
+                "RIGHT-CONTROL-DOUBLE-TAP",
+                "double-tap:right-ctrl",
+                "double-tap:right-control",
+                "Right-Ctrl double-tap",
+            ][..],
+            "Right-Ctrl double-tap",
+            "right-ctrl-double-tap",
+            0xffe4u32,
+        ),
+        (
+            DoubleTapKey::LeftCtrl,
+            &[
+                "left-ctrl-double-tap",
+                "double-tap:left-ctrl",
+                "Left-Ctrl double-tap",
+            ][..],
+            "Left-Ctrl double-tap",
+            "left-ctrl-double-tap",
+            0xffe3u32,
+        ),
+        (
+            DoubleTapKey::RightAlt,
+            &[
+                "right-alt-double-tap",
+                "double-tap:right-alt",
+                "Right-Alt double-tap",
+            ][..],
+            "Right-Alt double-tap",
+            "right-alt-double-tap",
+            0xffeau32,
+        ),
+        (
+            DoubleTapKey::LeftAlt,
+            &[
+                "left-alt-double-tap",
+                "double-tap:left-alt",
+                "Left-Alt double-tap",
+            ][..],
+            "Left-Alt double-tap",
+            "left-alt-double-tap",
+            0xffe9u32,
+        ),
+        (
+            DoubleTapKey::RightSuper,
+            &[
+                "right-super-double-tap",
+                "right-logo-double-tap",
+                "right-meta-double-tap",
+                "double-tap:right-super",
+                "Right-Super double-tap",
+            ][..],
+            "Right-Super double-tap",
+            "right-super-double-tap",
+            0xffecu32,
+        ),
+        (
+            DoubleTapKey::LeftSuper,
+            &[
+                "left-super-double-tap",
+                "left-logo-double-tap",
+                "left-meta-double-tap",
+                "double-tap:left-super",
+                "Left-Super double-tap",
+            ][..],
+            "Left-Super double-tap",
+            "left-super-double-tap",
+            0xffebu32,
+        ),
+    ];
+    for (expected_key, inputs, expected_display, expected_cfg, keysym) in double_tap_cases {
+        for &raw in inputs {
+            let parsed = UngrabChord::from_str(raw).unwrap();
+            assert_eq!(parsed, UngrabChord::DoubleTap(expected_key), "raw={raw:?}");
+            assert!(parsed.is_enabled());
+            assert_eq!(parsed.to_string(), expected_display);
+            assert_eq!(parsed.to_config_string(), expected_cfg);
+        }
+        assert!(expected_key.matches_xkb_keysym(keysym));
+        assert!(!expected_key.matches_xkb_keysym(b'g' as u32));
+    }
+    // AltGr / ISO_Level3_Shift also matches RightAlt.
+    assert!(DoubleTapKey::RightAlt.matches_xkb_keysym(0xfe03));
+
+    // Modifier+key combinations across all primary key classes.
+    let combo_cases = [
+        ("ctrl+alt+u", "Ctrl+Alt+U", "ctrl+alt+u"),
+        (
+            "super+shift+escape",
+            "Shift+Super+Escape",
+            "shift+super+escape",
+        ),
+        ("logo+esc", "Super+Escape", "super+escape"),
+        ("meta+0", "Super+0", "super+0"),
+        ("ctrl+9", "Ctrl+9", "ctrl+9"),
+        ("alt+f1", "Alt+F1", "alt+f1"),
+        ("ctrl+alt+f12", "Ctrl+Alt+F12", "ctrl+alt+f12"),
+        ("ctrl+shift+tab", "Ctrl+Shift+Tab", "ctrl+shift+tab"),
+        ("ctrl+space", "Ctrl+Space", "ctrl+space"),
+        ("alt+return", "Alt+Enter", "alt+enter"),
+        ("alt+enter", "Alt+Enter", "alt+enter"),
+        ("ctrl+backspace", "Ctrl+Backspace", "ctrl+backspace"),
+        ("ctrl+alt+delete", "Ctrl+Alt+Delete", "ctrl+alt+delete"),
+        ("ctrl+insert", "Ctrl+Insert", "ctrl+insert"),
+        ("ctrl+home", "Ctrl+Home", "ctrl+home"),
+        ("ctrl+end", "Ctrl+End", "ctrl+end"),
+        ("ctrl+pageup", "Ctrl+PageUp", "ctrl+pageup"),
+        ("ctrl+pagedown", "Ctrl+PageDown", "ctrl+pagedown"),
+        ("ctrl+pause", "Ctrl+Pause", "ctrl+pause"),
+        ("ctrl+scrolllock", "Ctrl+ScrollLock", "ctrl+scrolllock"),
+        ("ctrl+grave", "Ctrl+Grave", "ctrl+grave"),
+        ("ctrl+backquote", "Ctrl+Grave", "ctrl+grave"),
+    ];
+    for (raw, expected_display, expected_cfg) in combo_cases {
+        let parsed = UngrabChord::from_str(raw).unwrap();
+        assert_eq!(parsed.to_string(), expected_display, "raw={raw:?}");
+        assert_eq!(parsed.to_config_string(), expected_cfg, "raw={raw:?}");
+        // Round-trip both Display and RON config string.
+        assert_eq!(UngrabChord::from_str(&parsed.to_string()).unwrap(), parsed);
+        let ron_encoded = ron::to_string(&parsed).unwrap();
+        assert_eq!(ron_encoded, format!("{expected_cfg:?}"));
+        assert_eq!(ron::from_str::<UngrabChord>(&ron_encoded).unwrap(), parsed);
+    }
+
+    // Verify shifted / special XKB keysym matching.
+    assert!(
+        ChordKey::letter(b'g')
+            .unwrap()
+            .matches_xkb_keysym(b'g' as u32, false)
+    );
+    assert!(
+        ChordKey::letter(b'g')
+            .unwrap()
+            .matches_xkb_keysym(b'G' as u32, true)
+    );
+    assert!(ChordKey::TAB.matches_xkb_keysym(0xff09, false));
+    assert!(ChordKey::TAB.matches_xkb_keysym(0xfe20, true));
+    assert!(ChordKey::GRAVE.matches_xkb_keysym(0x0060, false));
+    assert!(ChordKey::GRAVE.matches_xkb_keysym(0x007e, true));
+    assert!(ChordKey::PAUSE.matches_xkb_keysym(0xff13, false));
+    assert!(ChordKey::PAUSE.matches_xkb_keysym(0xff6b, false));
+    assert!(
+        ChordKey::function(1)
+            .unwrap()
+            .matches_xkb_keysym(0xffbe, false)
+    );
+    assert!(
+        ChordKey::function(1)
+            .unwrap()
+            .matches_xkb_keysym(0x1008_fe01, false)
+    );
+    assert!(
+        ChordKey::function(12)
+            .unwrap()
+            .matches_xkb_keysym(0xffc9, false)
+    );
+    assert!(
+        ChordKey::function(12)
+            .unwrap()
+            .matches_xkb_keysym(0x1008_fe0c, false)
+    );
+    assert!(
+        ChordKey::digit(1)
+            .unwrap()
+            .matches_xkb_keysym(b'1' as u32, false)
+    );
+    assert!(
+        !ChordKey::digit(1)
+            .unwrap()
+            .matches_xkb_keysym(b'!' as u32, false)
+    );
+    assert!(
+        ChordKey::digit(1)
+            .unwrap()
+            .matches_xkb_keysym(b'!' as u32, true)
+    );
+    assert_eq!(ChordKey::letter(b'!'), None);
+    assert_eq!(ChordKey::digit(10), None);
+    assert_eq!(ChordKey::function(0), None);
+    assert_eq!(ChordKey::function(13), None);
+
+    // Invalid specs rejected loudly.
+    for bad in [
+        "",
+        "   ",
+        "g",
+        "escape",
+        "ctrl",
+        "ctrl+alt",
+        "ctrl++g",
+        "+ctrl+g",
+        "ctrl+g+",
+        "ctrl+ g",
+        "ctrl+ctrl+g",
+        "ctrl+control+g",
+        "super+logo+g",
+        "g+ctrl",
+        "ctrl+f0",
+        "ctrl+f13",
+        "ctrl+f01",
+        "ctrl+unknown",
+        "hyper+g",
+        "double-tap:",
+        "double-tap:ctrl",
+        "double-tap:right-shift",
+        "right-shift-double-tap",
+        "right-ctrl-double-tap+g",
+    ] {
+        assert!(
+            UngrabChord::from_str(bad).is_err(),
+            "expected invalid ungrab chord to fail: {bad:?}"
+        );
+        let ron_str = format!("{bad:?}");
+        assert!(
+            ron::from_str::<UngrabChord>(&ron_str).is_err(),
+            "expected invalid ungrab chord RON to fail: {bad:?}"
+        );
+    }
+
+    // CLI parsers for `--ungrab-chord` and `--fullscreen`/`--no-fullscreen`.
+    let empty: &[&str] = &[];
+    let chord_opts = ungrab_chord().to_options();
+    assert_eq!(chord_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        chord_opts
+            .run_inner(&["--ungrab-chord", "right-ctrl-double-tap"][..])
+            .unwrap(),
+        Some(UngrabChord::DoubleTap(DoubleTapKey::RightCtrl))
+    );
+    assert_eq!(
+        chord_opts
+            .run_inner(&["--ungrab-chord", "off"][..])
+            .unwrap(),
+        Some(UngrabChord::None)
+    );
+    assert!(
+        chord_opts
+            .run_inner(&["--ungrab-chord", "bad"][..])
+            .is_err()
+    );
+
+    let fs_opts = fullscreen().to_options();
+    assert_eq!(fs_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        fs_opts.run_inner(&["--fullscreen"][..]).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        fs_opts.run_inner(&["--no-fullscreen"][..]).unwrap(),
+        Some(false)
+    );
+    assert!(
+        fs_opts
+            .run_inner(&["--fullscreen", "--no-fullscreen"][..])
+            .is_err()
+    );
+}

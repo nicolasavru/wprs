@@ -155,6 +155,7 @@ impl WprsClientState {
         self.on_text_input_client_disconnected(client);
         self.remove_idle_inhibitors_for_client(client);
         self.remove_keyboard_shortcuts_inhibit_for_client(client);
+        self.remove_local_grab_override_for_client(client);
         self.input.clear_cursor_for_client(client);
         self.input.clear_host_focus_for_client(client);
         self.preserved_surfaces.retain(|cs| cs.client != client);
