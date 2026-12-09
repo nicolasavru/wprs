@@ -41,6 +41,9 @@ yuv = { workspace = true, optional = true }
 ash = { workspace = true, optional = true }
 zbus = { workspace = true, optional = true }
 
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
 [dev-dependencies]
 speshka = { path = "../speshka", default-features = false, features = ["encode", "decode", "jpeg"] }
 wayland-protocols = { workspace = true, features = ["server", "staging", "unstable"] }

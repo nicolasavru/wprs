@@ -306,6 +306,34 @@ jobs:
       - name: Run Kani proofs (wprsc)
         run: cargo kani -Z stubbing -p wprsc --no-default-features --lib -j --output-format terse
 
+  loom:
+    name: Loom concurrency verification (speshka, wprs-proto, wprsc)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: "--cfg loom"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Install toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+          rustup component add clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          shared-key: loom
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
+      - name: Clippy --cfg loom (speshka, wprs-proto, wprsc)
+        run: |
+          cargo clippy --locked -p speshka --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p wprs-proto --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p wprsc --no-default-features --all-targets -- -D warnings
+      - name: Run Loom tests (speshka)
+        run: cargo test --release --locked -p speshka --no-default-features --lib loom_tests
+      - name: Run Loom tests (wprs-proto)
+        run: cargo test --release --locked -p wprs-proto --no-default-features --lib loom_tests
+      - name: Run Loom tests (wprsc)
+        run: cargo test --release --locked -p wprsc --no-default-features --lib loom_tests
+
   rustfmt:
     name: cargo +nightly fmt --all -- --check
     runs-on: ubuntu-26.04

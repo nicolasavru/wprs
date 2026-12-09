@@ -51,6 +51,9 @@ zstd.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 vsock.workspace = true
 
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
 [build-dependencies]
 proc-macro2.workspace = true
 quote.workspace = true

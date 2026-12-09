@@ -1217,6 +1217,7 @@ fn is_production_serialization_file(file_name: &str) -> bool {
         && file_name != "tests.rs"
         && !file_name.ends_with("_tests.rs")
         && !file_name.ends_with("_kani.rs")
+        && !file_name.ends_with("_loom.rs")
 }
 
 fn walk_serialization_dir(
@@ -1268,7 +1269,7 @@ fn walk_serialization_dir(
 
 /// Collects all production `.rs` files under `serialization_dir` in
 /// deterministic sorted relative-path order (skipping `tests.rs`, `*_tests.rs`,
-/// and `tests/` directories).
+/// `*_kani.rs`, `*_loom.rs`, and `tests/` directories).
 pub fn collect_serialization_files(
     serialization_dir: &Path,
 ) -> Result<Vec<(String, PathBuf)>, String> {
