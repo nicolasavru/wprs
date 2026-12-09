@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -28,6 +29,7 @@ use smithay_client_toolkit::dmabuf::DmabufFormat;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
+#[cfg(target_os = "linux")]
 use smithay_client_toolkit::reexports::client::WEnum;
 use smithay_client_toolkit::reexports::client::backend::Backend;
 use smithay_client_toolkit::reexports::client::backend::ObjectData;
@@ -37,16 +39,21 @@ use smithay_client_toolkit::reexports::client::backend::protocol::same_interface
 use smithay_client_toolkit::reexports::client::globals::GlobalList;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
+#[cfg(target_os = "linux")]
 use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1;
 use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1;
+#[cfg(target_os = "linux")]
 use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1;
 use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1;
 use smithay_client_toolkit::registry::RegistryHandler;
 use smithay_client_toolkit::registry::RegistryState;
+#[cfg(target_os = "linux")]
 use wprs_proto::local_fd::LocalDmabufBufferHeader;
+#[cfg(target_os = "linux")]
 use wprs_proto::local_fd::MAX_LOCAL_DMABUF_BUFFERS;
+#[cfg(target_os = "linux")]
 use wprs_proto::local_fd::MAX_LOCAL_DMABUF_TIMELINES;
 use wprs_proto::prelude::*;
 use wprs_proto::serialization::Event;
@@ -103,8 +110,12 @@ pub fn host_caps_from_dmabuf_feedback(
     }
 
     let raw_dev = feedback.main_device();
+    #[cfg(target_os = "linux")]
+    let main_device = (raw_dev != 0).then_some(raw_dev);
+    #[cfg(not(target_os = "linux"))]
+    let main_device = u64::try_from(raw_dev).ok().filter(|&dev| dev != 0);
     LocalDmabufHostCaps {
-        main_device: (raw_dev != 0).then_some(raw_dev),
+        main_device,
         formats,
         supports_explicit_sync,
     }
@@ -164,6 +175,7 @@ pub(crate) struct LocalDmabufBufferData {
 }
 
 impl LocalDmabufBufferData {
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn new(local_buf_id: u64, writer: SerializerWriter<Event>) -> Self {
         let (pending_commit_tx, pending_commit_rx) = crossbeam_channel::unbounded();
         Self {
@@ -264,9 +276,11 @@ pub(crate) struct HostDmabufParamsData {
 /// RAII wrapper around a bound host `zwp_linux_dmabuf_v1` proxy used to create
 /// `zwp_linux_buffer_params_v1` objects for `create_immed` with custom
 /// lock-free [`LocalDmabufBufferData`].
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub(crate) struct HostDmabufParamsFactory(ZwpLinuxDmabufV1);
 
+#[cfg(target_os = "linux")]
 impl HostDmabufParamsFactory {
     pub(crate) fn bind(globals: &GlobalList, qh: &QueueHandle<WprsClientState>) -> Option<Self> {
         globals
@@ -285,6 +299,7 @@ impl HostDmabufParamsFactory {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for HostDmabufParamsFactory {
     fn drop(&mut self) {
         self.0.destroy();
@@ -424,6 +439,7 @@ impl HostSyncobjManager {
         HostSyncobjSurface(self.manager.get_surface(surface, qh, ()))
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn import_timeline(
         &self,
         fd: &OwnedFd,
@@ -552,6 +568,7 @@ impl LocalDmabufClientState {
 
     /// Imports a `dmabuf` received over the `SOCK_SEQPACKET` side-channel into
     /// the host compositor via `zwp_linux_buffer_params_v1.create_immed`.
+    #[cfg(target_os = "linux")]
     pub(crate) fn import_buffer(
         &mut self,
         header: LocalDmabufBufferHeader,
@@ -641,6 +658,7 @@ impl LocalDmabufClientState {
 
     /// Imports a DRM syncobj timeline fd received over the `SOCK_SEQPACKET`
     /// side-channel into the host compositor.
+    #[cfg(target_os = "linux")]
     pub(crate) fn import_timeline(
         &mut self,
         timeline_id: u64,

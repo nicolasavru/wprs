@@ -19,7 +19,7 @@ pub mod client_utils;
 pub mod local_dmabuf;
 pub mod local_shm;
 pub mod proto_conv;
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 pub mod tray;
 pub mod video;
 pub mod xdg_session_protocol;
@@ -31,7 +31,7 @@ use wprs_proto::control_server::BuildInfo;
 pub fn build_info() -> BuildInfo {
     let features: Vec<&str> = [
         (cfg!(feature = "av1"), "av1"),
-        (cfg!(feature = "dbus"), "dbus"),
+        (cfg!(all(feature = "dbus", target_os = "linux")), "dbus"),
         (cfg!(feature = "quic"), "quic"),
         (cfg!(feature = "rav1d-asm"), "rav1d-asm"),
         (cfg!(feature = "tracy"), "tracy"),

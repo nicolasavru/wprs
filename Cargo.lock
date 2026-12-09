@@ -4031,8 +4031,6 @@ dependencies = [
 [[package]]
 name = "smithay-client-toolkit"
 version = "0.21.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74dc9ee14b0fdcb535f9556141bacac070c994a977d2240ee455d7438a617f00"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -5716,7 +5714,6 @@ dependencies = [
  "smithay-client-toolkit",
  "speshka",
  "tracing",
- "vsock",
  "wayland-protocols",
  "wayland-protocols-experimental",
  "wayland-protocols-wlr",

@@ -35,11 +35,12 @@ wayland-protocols-experimental = { workspace = true, features = ["client"] }
 wayland-scanner.workspace = true
 wprs-proto = { path = "../wprs-proto" }
 yuv = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 zbus = { workspace = true, optional = true }
 
 [dev-dependencies]
 speshka = { path = "../speshka", default-features = false, features = ["encode", "decode", "jpeg"] }
-vsock.workspace = true
 wayland-protocols = { workspace = true, features = ["server", "staging", "unstable"] }
 wayland-protocols-wlr = { workspace = true, features = ["server"] }
 wayland-server.workspace = true

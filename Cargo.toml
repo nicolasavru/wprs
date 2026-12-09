@@ -13,6 +13,7 @@ exclude = [
     "fidofwd",
     "audiofwd",
     "shellfwd",
+    "third_party/smithay-client-toolkit",
 ]
 
 [workspace.package]
@@ -148,3 +149,8 @@ option_map_unit_fn = "allow"
 println_empty_string = "allow"
 too_many_arguments = "allow"
 type_complexity = "allow"
+
+# TODO(https://github.com/Smithay/client-toolkit/issues/476): remove once
+# upstream smithay-client-toolkit supports Apple targets without `pipe2`.
+[patch.crates-io]
+smithay-client-toolkit = { path = "third_party/smithay-client-toolkit" }

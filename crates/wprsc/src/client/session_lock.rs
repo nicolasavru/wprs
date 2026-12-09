@@ -21,13 +21,13 @@
 //! lock-state transitions over a `calloop` channel. Missing D-Bus buses or
 //! services degrade gracefully without failing `wprsc`.
 
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 use std::sync::Arc;
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 use std::sync::Mutex;
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 use std::thread;
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 use std::thread::JoinHandle;
 
 use calloop::channel;
@@ -36,7 +36,7 @@ use wprs_proto::prelude::*;
 
 /// Combines host lock signals from `systemd-logind` and desktop `ScreenSaver`
 /// services using OR semantics and deduplicates effective transitions.
-#[cfg(any(feature = "dbus", test))]
+#[cfg(any(all(feature = "dbus", target_os = "linux"), test))]
 #[derive(Debug, Default)]
 pub(crate) struct SessionLockState {
     logind_locked: bool,
@@ -44,7 +44,7 @@ pub(crate) struct SessionLockState {
     effective_locked: bool,
 }
 
-#[cfg(any(feature = "dbus", test))]
+#[cfg(any(all(feature = "dbus", target_os = "linux"), test))]
 impl SessionLockState {
     fn sync(&mut self) -> Option<bool> {
         let next = self.logind_locked || self.screensaver_locked;
@@ -72,7 +72,7 @@ impl SessionLockState {
     }
 }
 
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 mod dbus_impl {
     use std::collections::HashMap;
     use std::env;
@@ -542,35 +542,36 @@ mod dbus_impl {
     }
 }
 
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::DBUS_PROPERTIES_IFACE;
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::FDO_SCREENSAVER_IFACE;
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::GNOME_SCREENSAVER_IFACE;
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::LOGIND_SESSION_IFACE;
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::LogindSignal;
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::parse_logind_properties_changed;
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::parse_logind_signal;
-#[cfg(all(feature = "dbus", test))]
+#[cfg(all(feature = "dbus", target_os = "linux", test))]
 use dbus_impl::parse_screensaver_signal;
 
 /// Background D-Bus session lock monitor wired into `wprsc`'s `calloop` loop.
 ///
 /// Dropping the monitor closes any active D-Bus connections and joins its
 /// background listener threads cleanly without hanging. When built without the
-/// `dbus` feature, this monitor is a zero-overhead no-op.
-#[cfg(feature = "dbus")]
+/// `dbus` feature (or on non-Linux platforms), this monitor is a zero-overhead
+/// no-op.
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 pub struct SessionLockMonitor {
     shared: Arc<Mutex<dbus_impl::SharedLockMonitor>>,
     threads: Vec<JoinHandle<()>>,
 }
 
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 impl SessionLockMonitor {
     /// Starts the system-bus (`logind`) and session-bus (`ScreenSaver`) lock
     /// listeners and returns the monitor handle paired with a `calloop` channel
@@ -607,7 +608,7 @@ impl SessionLockMonitor {
     }
 }
 
-#[cfg(feature = "dbus")]
+#[cfg(all(feature = "dbus", target_os = "linux"))]
 impl Drop for SessionLockMonitor {
     fn drop(&mut self) {
         let (system_conn, session_conn) = {
@@ -628,22 +629,23 @@ impl Drop for SessionLockMonitor {
     }
 }
 
-/// No-op session lock monitor used when built without the `dbus` feature.
-#[cfg(not(feature = "dbus"))]
+/// No-op session lock monitor used when built without the `dbus` feature or on
+/// non-Linux platforms.
+#[cfg(not(all(feature = "dbus", target_os = "linux")))]
 pub struct SessionLockMonitor;
 
-#[cfg(not(feature = "dbus"))]
+#[cfg(not(all(feature = "dbus", target_os = "linux")))]
 impl SessionLockMonitor {
     /// Returns a no-op monitor handle and closed `calloop` channel because
-    /// D-Bus monitoring is disabled at compile time.
+    /// D-Bus monitoring is disabled on this target or build configuration.
     pub fn start() -> (Self, Channel<bool>) {
-        debug!("D-Bus session lock monitor disabled (`dbus` feature not enabled).");
+        debug!("D-Bus session lock monitor disabled on this target or build configuration.");
         let (_tx, rx) = channel::channel();
         (Self, rx)
     }
 }
 
-#[cfg(not(feature = "dbus"))]
+#[cfg(not(all(feature = "dbus", target_os = "linux")))]
 impl Drop for SessionLockMonitor {
     fn drop(&mut self) {}
 }

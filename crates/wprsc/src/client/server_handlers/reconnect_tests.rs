@@ -15,16 +15,10 @@
 //! Client-side disconnect RAII teardown, host state replay on reconnect, and
 //! stale decode-generation isolation wire tests.
 
-use std::fs::File;
-use std::io::Seek;
-use std::io::SeekFrom;
-use std::io::Write;
 use std::num::NonZeroU32;
 use std::os::fd::AsFd;
 use std::time::Duration;
 
-use nix::sys::memfd::MFdFlags;
-use nix::sys::memfd::memfd_create;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_protocols::ext::background_effect::v1::server::ext_background_effect_manager_v1 as server_be_mgr;
@@ -740,13 +734,12 @@ fn test_wprsc_on_transport_reconnected_replays_host_state_and_respects_session_l
         xkb::KEYMAP_COMPILE_NO_FLAGS,
     )
     .expect("compile us keymap");
-    let keymap_str = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
-    let keymap_fd = memfd_create(c"test-keymap", MFdFlags::MFD_CLOEXEC).unwrap();
-    let mut keymap_file = File::from(keymap_fd);
-    keymap_file.write_all(keymap_str.as_bytes()).unwrap();
-    keymap_file.write_all(&[0]).unwrap();
-    keymap_file.seek(SeekFrom::Start(0)).unwrap();
-    let keymap_len = (keymap_str.len() + 1) as u32;
+    let mut keymap_bytes = keymap
+        .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+        .into_bytes();
+    keymap_bytes.push(0);
+    let keymap_file = super::create_temp_keymap_file(&keymap_bytes);
+    let keymap_len = keymap_bytes.len() as u32;
     let kb = h.host.keyboard.as_ref().expect("host keyboard bound");
     kb.keymap(KeymapFormat::XkbV1, keymap_file.as_fd(), keymap_len);
     kb.repeat_info(30, 250);

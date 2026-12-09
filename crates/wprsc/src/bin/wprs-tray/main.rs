@@ -15,31 +15,51 @@
 //! Optional, decoupled StatusNotifierItem (`org.kde.StatusNotifierItem` +
 //! `com.canonical.dbusmenu`) desktop tray binary for `wprs`.
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::thread;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use bpaf::OptionParser;
+#[cfg(target_os = "linux")]
 use bpaf::Parser;
+#[cfg(target_os = "linux")]
 use calloop::EventLoop;
+#[cfg(target_os = "linux")]
 use calloop::channel as calloop_channel;
+#[cfg(target_os = "linux")]
 use calloop::channel::Event;
+#[cfg(target_os = "linux")]
 use wprs_proto::args;
+#[cfg(target_os = "linux")]
 use wprs_proto::args::LoggingConfig;
+#[cfg(target_os = "linux")]
 use wprs_proto::args::SerializableLevel;
 use wprs_proto::prelude::*;
+#[cfg(target_os = "linux")]
 use wprs_proto::systemd::TerminationSignal;
+#[cfg(target_os = "linux")]
 use wprs_proto::systemd::TerminationSignalSource;
+#[cfg(target_os = "linux")]
 use wprs_proto::utils;
+#[cfg(target_os = "linux")]
 use wprsc::tray::dbus::TrayService;
+#[cfg(target_os = "linux")]
 use wprsc::tray::dbus::TrayServiceConfig;
+#[cfg(target_os = "linux")]
 use wprsc::tray::sessions;
 
+#[cfg(target_os = "linux")]
 const DEFAULT_POLL_INTERVAL_MS: u64 = 2000;
+#[cfg(target_os = "linux")]
 const MIN_POLL_INTERVAL_MS: u64 = 250;
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct TrayCliArgs {
     build_info: bool,
@@ -52,6 +72,7 @@ struct TrayCliArgs {
     log_file: Option<PathBuf>,
 }
 
+#[cfg(target_os = "linux")]
 fn parse_poll_interval_ms(raw: &str) -> Result<u64> {
     let ms: u64 = raw.parse().with_context(loc!(), || {
         format!(
@@ -64,6 +85,7 @@ fn parse_poll_interval_ms(raw: &str) -> Result<u64> {
     Ok(ms)
 }
 
+#[cfg(target_os = "linux")]
 fn parse_non_empty_string(flag: &'static str, raw: String) -> Result<String> {
     if raw.trim().is_empty() || raw.contains('\0') {
         bail!("Invalid {flag}: expected a non-empty string without NUL bytes.");
@@ -71,6 +93,7 @@ fn parse_non_empty_string(flag: &'static str, raw: String) -> Result<String> {
     Ok(raw)
 }
 
+#[cfg(target_os = "linux")]
 fn cli_parser() -> OptionParser<TrayCliArgs> {
     let build_info = args::build_info().map(|val| val.unwrap_or(false));
     let poll_interval_ms = bpaf::long("poll-interval-ms")
@@ -113,7 +136,7 @@ fn cli_parser() -> OptionParser<TrayCliArgs> {
     .descr("Optional StatusNotifierItem desktop tray applet for wprs.")
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn parse_cli_args_from<I, S>(argv: I) -> std::result::Result<TrayCliArgs, bpaf::ParseFailure>
 where
     I: IntoIterator<Item = S>,
@@ -127,6 +150,7 @@ where
     cli_parser().run_inner(refs.as_slice())
 }
 
+#[cfg(target_os = "linux")]
 fn build_service_config(cli: &TrayCliArgs) -> TrayServiceConfig {
     TrayServiceConfig {
         sessions_dir: cli
@@ -141,6 +165,7 @@ fn build_service_config(cli: &TrayCliArgs) -> TrayServiceConfig {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn main() -> Result<()> {
     let cli = cli_parser().run();
     if cli.build_info {
@@ -214,5 +239,11 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+fn main() -> Result<()> {
+    bail!("wprs-tray (StatusNotifierItem D-Bus tray) is only supported on Linux.");
+}
+
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 mod tests;

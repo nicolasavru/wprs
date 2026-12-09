@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(not(target_os = "macos"))]
 use std::env;
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -388,7 +389,12 @@ fn active_client_guard_caps_and_releases() {
 fn temp_control_socket_path(tag: &str) -> PathBuf {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    env::temp_dir().join(format!("wprs-ctrl-test-{tag}-{}-{seq}.sock", process::id(),))
+    // Keep Unix socket paths below macOS's 103-byte `sun_path` limit when `$TMPDIR` is long.
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = env::temp_dir();
+    base.join(format!("wprs-ctrl-test-{tag}-{}-{seq}.sock", process::id()))
 }
 
 #[test]

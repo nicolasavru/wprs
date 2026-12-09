@@ -50,6 +50,7 @@ pub use crate::serialization::framing::JpegQuality;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::MAX_TILE_CACHE_L1_MIB;
 use crate::serialization::framing::MAX_TILE_CACHE_L2_MIB;
+use crate::state_dir;
 use crate::systemd::SD_LISTEN_FDS_START;
 use crate::transport::QuicEndpoint;
 use crate::transport::TransportEndpoint;
@@ -512,15 +513,18 @@ pub fn wayland_fd() -> impl Parser<Option<Option<RawFd>>> {
 }
 
 fn socket_dir() -> PathBuf {
-    env::var_os("XDG_RUNTIME_DIR")
-        .map(Into::into)
-        .unwrap_or_else(|| {
-            // Fall back to the numeric UID when `getpwuid` has no entry so
-            // `Conf::default()` never panics before CLI `--socket` overrides apply.
-            let user =
-                whoami::username().unwrap_or_else(|_| nix::unistd::Uid::effective().to_string());
-            Path::join(&env::temp_dir(), user)
-        })
+    if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR")
+        && !runtime_dir.is_empty()
+    {
+        return PathBuf::from(runtime_dir);
+    }
+    if cfg!(target_os = "macos") {
+        return state_dir::default_runtime_dir();
+    }
+    // Fall back to the numeric UID when `getpwuid` has no entry so
+    // `Conf::default()` never panics before CLI `--socket` overrides apply.
+    let user = whoami::username().unwrap_or_else(|_| nix::unistd::Uid::effective().to_string());
+    Path::join(&env::temp_dir(), user)
 }
 
 pub fn default_socket_path() -> PathBuf {

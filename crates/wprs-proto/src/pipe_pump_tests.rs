@@ -792,3 +792,38 @@ fn test_pipe_pump_start_read_bounded_and_touch_write() {
     File::from(dst_r).read_to_end(&mut got).unwrap();
     assert_eq!(got, b"rewritten\r\n");
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_portable_pipe_helpers_set_cloexec_and_nonblocking_flags() {
+    let is_cloexec = |fd: BorrowedFd<'_>| {
+        FdFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFD).unwrap()).contains(FdFlag::FD_CLOEXEC)
+    };
+    let is_nonblocking = |fd: BorrowedFd<'_>| {
+        OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).unwrap()).contains(OFlag::O_NONBLOCK)
+    };
+
+    let (r_clo, w_clo) = create_cloexec_pipe().unwrap();
+    assert!(is_cloexec(r_clo.as_fd()));
+    assert!(is_cloexec(w_clo.as_fd()));
+    assert!(!is_nonblocking(r_clo.as_fd()));
+    assert!(!is_nonblocking(w_clo.as_fd()));
+
+    // Verify `set_cloexec` works on an fd whose CLOEXEC bit was cleared.
+    fcntl(r_clo.as_fd(), FcntlArg::F_SETFD(FdFlag::empty())).unwrap();
+    assert!(!is_cloexec(r_clo.as_fd()));
+    set_cloexec(r_clo.as_fd()).unwrap();
+    assert!(is_cloexec(r_clo.as_fd()));
+
+    let (r_nb, w_nb) = create_nonblocking_pipe().unwrap();
+    assert!(is_cloexec(r_nb.as_fd()));
+    assert!(is_cloexec(w_nb.as_fd()));
+    assert!(is_nonblocking(r_nb.as_fd()));
+    assert!(is_nonblocking(w_nb.as_fd()));
+
+    let (r_read_nb, w_read_nb) = create_nonblocking_read_pipe().unwrap();
+    assert!(is_cloexec(r_read_nb.as_fd()));
+    assert!(is_cloexec(w_read_nb.as_fd()));
+    assert!(is_nonblocking(r_read_nb.as_fd()));
+    assert!(!is_nonblocking(w_read_nb.as_fd()));
+}

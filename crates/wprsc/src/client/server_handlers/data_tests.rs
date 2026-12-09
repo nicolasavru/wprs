@@ -39,9 +39,8 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use wprs_proto::pipe_pump::create_cloexec_pipe;
 use wprs_proto::serialization::PriorityReceiver;
-use nix::fcntl::OFlag;
-use nix::unistd;
 use calloop::EventLoop;
 use wayland_protocols::ext::background_effect::v1::server::ext_background_effect_manager_v1 as server_be_mgr;
 use wayland_protocols::ext::background_effect::v1::server::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1 as ServerBackgroundEffectManager;
@@ -6028,7 +6027,7 @@ fn test_wprsc_start_drag_origin_subsurface_leave_and_silent_host_reject() {
     h.sync();
 
     let host_source = h.host.last_source.clone().unwrap();
-    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    let (r_fd, w_fd) = create_cloexec_pipe().unwrap();
     host_source.target(Some("text/plain".to_string()));
     host_source.action(ServerDndAction::Move);
     host_source.dnd_drop_performed();
@@ -6222,7 +6221,7 @@ fn test_wprsc_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
             .collect(),
     ];
     for expected in recv_cases {
-        let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+        let (r_fd, w_fd) = create_cloexec_pipe().unwrap();
         host_source.send("text/plain".to_string(), w_fd.as_fd());
         drop(w_fd);
         h.sync();
@@ -6277,7 +6276,7 @@ fn test_wprsc_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
 
     // BrokenPipe: host destination drops read end immediately; multi-chunk
     // delivery discards cleanly and `pipe_pump` clears immediately.
-    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    let (r_fd, w_fd) = create_cloexec_pipe().unwrap();
     host_source.send("text/plain".to_string(), w_fd.as_fd());
     drop(w_fd);
     drop(r_fd);
@@ -6509,7 +6508,7 @@ fn test_wprsc_ext_data_control_background_sync_echo_dedup_and_finished_fallback(
 
     // Host reads Primary from the active `ext_data_control_source_v1`.
     let primary_src = h.host.last_ext_dc_source.clone().unwrap();
-    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    let (r_fd, w_fd) = create_cloexec_pipe().unwrap();
     primary_src.send("text/plain;charset=utf-8".to_string(), w_fd.as_fd());
     drop(w_fd);
     h.sync();
@@ -15354,7 +15353,7 @@ fn test_wprsc_session_locked_rejects_transfer_clears_pipes_and_resyncs_on_unlock
         })
         .unwrap();
 
-    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    let (r_fd, w_fd) = create_cloexec_pipe().unwrap();
     let in_flight_tid = h.client.selection.coordinator.allocate_transfer_id();
     h.client.pipe_pump.start_write(in_flight_tid, w_fd);
     assert!(!h.client.pipe_pump.is_empty());
@@ -17630,4 +17629,96 @@ fn test_wprsc_wire_record_control_commands_and_info() {
     assert!(!h.client.collect_info().wire_record.unwrap().active);
 
     let _ = fs::remove_file(&trace_path);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_plain_pointer_cursor_degrades_gracefully_and_releases_on_drop() {
+    use wprs_proto::serialization::wayland::CursorShape;
+
+    use crate::client::HostPointer;
+
+    let mut h = ClientDndHarness::new_with_relative_pointer(None, false);
+    let seat = h.client.input.seat_objects[0].seat.clone();
+    let plain_wl_ptr = h
+        .client
+        .globals
+        .seat_state
+        .get_pointer(&h.client.qh, &seat)
+        .unwrap();
+    let plain_pointer = HostPointer::with_plain(plain_wl_ptr, None, None);
+
+    // `set_shape` degrades cleanly to a non-panicking `Ok(())` no-op.
+    plain_pointer
+        .set_shape(&h.conn, 1, CursorShape::Pointer)
+        .unwrap();
+    // `hide` forwards `wl_pointer.set_cursor(serial, None, 0, 0)` cleanly.
+    plain_pointer.hide(1);
+    h.conn.flush().unwrap();
+    h.display.dispatch_clients(&mut h.host).unwrap();
+    h.display.flush_clients().unwrap();
+
+    h.host.pg_lifecycle.clear();
+    drop(plain_pointer);
+    h.conn.flush().unwrap();
+    h.display.dispatch_clients(&mut h.host).unwrap();
+    h.display.flush_clients().unwrap();
+    assert!(
+        h.host
+            .pg_lifecycle
+            .contains(&HostPointerLifecycleReq::PointerRelease),
+        "HostPointer::with_plain must release wl_pointer on drop: {:?}",
+        h.host.pg_lifecycle,
+    );
+}
+
+/// Creates a seeked-to-0 temporary backing file populated with `bytes`, using
+/// `memfd_create` on Linux and an immediately unlinked `0o600` temp file on
+/// non-Linux Unix targets.
+fn create_temp_keymap_file(bytes: &[u8]) -> File {
+    use std::io::Seek;
+    use std::io::SeekFrom;
+
+    #[cfg(target_os = "linux")]
+    let mut file = {
+        let fd = nix::sys::memfd::memfd_create(
+            c"wprs-test-keymap",
+            nix::sys::memfd::MFdFlags::MFD_CLOEXEC,
+        )
+        .unwrap();
+        File::from(fd)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut file = {
+        use std::env;
+        use std::fs;
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::process;
+        use std::sync::atomic::AtomicU64;
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let pid = process::id();
+        loop {
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(".wprsc-test-keymap-{pid}-{seq}"));
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => {
+                    let _ = fs::remove_file(&path);
+                    break file;
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("Failed to create temp keymap file: {err}"),
+            }
+        }
+    };
+    file.write_all(bytes).unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file
 }

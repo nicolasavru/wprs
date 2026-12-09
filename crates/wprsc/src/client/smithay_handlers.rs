@@ -582,49 +582,90 @@ impl SeatHandler for WprsClientState {
             seat_obj.keyboard.replace(keyboard);
         } else if capability == Capability::Pointer && seat_obj.pointer.is_none() {
             debug!("set pointer capability");
-            let host_pointer =
-                if let Some(cursor_shape_manager) = self.globals.cursor_shape_manager.as_ref() {
-                    let pointer = self
-                        .globals
-                        .seat_state
-                        .get_pointer(qh, &seat)
-                        .expect("Failed to create pointer");
-                    let shape_device = cursor_shape_manager.get_shape_device(&pointer, qh);
-                    let gestures = self
-                        .globals
-                        .pointer_gestures_manager
-                        .as_ref()
-                        .map(|mgr| mgr.create_gestures(&pointer, qh));
-                    let relative_pointer = self
-                        .globals
-                        .relative_pointer_manager
-                        .as_ref()
-                        .map(|mgr| mgr.create_relative_pointer(&pointer, qh));
-                    HostPointer::with_shape(pointer, shape_device, gestures, relative_pointer)
-                } else {
-                    let themed_pointer = self
-                        .globals
-                        .seat_state
-                        .get_pointer_with_theme::<_, ()>(
-                            qh,
-                            &seat,
-                            self.globals.shm_state.wl_shm(),
-                            self.globals.compositor_state.create_surface(qh),
-                            ThemeSpec::default(),
-                        )
-                        .expect("Failed to create pointer");
-                    let gestures = self
-                        .globals
-                        .pointer_gestures_manager
-                        .as_ref()
-                        .map(|mgr| mgr.create_gestures(themed_pointer.pointer(), qh));
-                    let relative_pointer = self
-                        .globals
-                        .relative_pointer_manager
-                        .as_ref()
-                        .map(|mgr| mgr.create_relative_pointer(themed_pointer.pointer(), qh));
-                    HostPointer::with_themed(themed_pointer, gestures, relative_pointer)
-                };
+            let host_pointer = if let Some(cursor_shape_manager) =
+                self.globals.cursor_shape_manager.as_ref()
+            {
+                let pointer = self
+                    .globals
+                    .seat_state
+                    .get_pointer(qh, &seat)
+                    .expect("Failed to create pointer");
+                let shape_device = cursor_shape_manager.get_shape_device(&pointer, qh);
+                let gestures = self
+                    .globals
+                    .pointer_gestures_manager
+                    .as_ref()
+                    .map(|mgr| mgr.create_gestures(&pointer, qh));
+                let relative_pointer = self
+                    .globals
+                    .relative_pointer_manager
+                    .as_ref()
+                    .map(|mgr| mgr.create_relative_pointer(&pointer, qh));
+                HostPointer::with_shape(pointer, shape_device, gestures, relative_pointer)
+            } else if cfg!(target_os = "macos") {
+                // Skip `wayland-cursor` on macOS: its `CursorTheme::grow()`
+                // calls a second `ftruncate` on a `shm_open` fd, which XNU
+                // rejects with `EINVAL` and panics. Custom surface cursors
+                // and cursor hiding still work directly on `wl_pointer`.
+                let pointer = self
+                    .globals
+                    .seat_state
+                    .get_pointer(qh, &seat)
+                    .expect("Failed to create pointer");
+                let gestures = self
+                    .globals
+                    .pointer_gestures_manager
+                    .as_ref()
+                    .map(|mgr| mgr.create_gestures(&pointer, qh));
+                let relative_pointer = self
+                    .globals
+                    .relative_pointer_manager
+                    .as_ref()
+                    .map(|mgr| mgr.create_relative_pointer(&pointer, qh));
+                HostPointer::with_plain(pointer, gestures, relative_pointer)
+            } else {
+                match self.globals.seat_state.get_pointer_with_theme::<_, ()>(
+                    qh,
+                    &seat,
+                    self.globals.shm_state.wl_shm(),
+                    self.globals.compositor_state.create_surface(qh),
+                    ThemeSpec::default(),
+                ) {
+                    Ok(themed_pointer) => {
+                        let gestures = self
+                            .globals
+                            .pointer_gestures_manager
+                            .as_ref()
+                            .map(|mgr| mgr.create_gestures(themed_pointer.pointer(), qh));
+                        let relative_pointer =
+                            self.globals.relative_pointer_manager.as_ref().map(|mgr| {
+                                mgr.create_relative_pointer(themed_pointer.pointer(), qh)
+                            });
+                        HostPointer::with_themed(themed_pointer, gestures, relative_pointer)
+                    },
+                    Err(err) => {
+                        warn!(
+                            "Failed to initialize themed Wayland pointer ({err}); falling back to plain wl_pointer without xcursor themes."
+                        );
+                        let pointer = self
+                            .globals
+                            .seat_state
+                            .get_pointer(qh, &seat)
+                            .expect("Failed to create pointer");
+                        let gestures = self
+                            .globals
+                            .pointer_gestures_manager
+                            .as_ref()
+                            .map(|mgr| mgr.create_gestures(&pointer, qh));
+                        let relative_pointer = self
+                            .globals
+                            .relative_pointer_manager
+                            .as_ref()
+                            .map(|mgr| mgr.create_relative_pointer(&pointer, qh));
+                        HostPointer::with_plain(pointer, gestures, relative_pointer)
+                    },
+                }
+            };
             seat_obj.pointer.replace(host_pointer);
             self.materialize_all_pointer_constraints();
         } else if capability == Capability::Touch && seat_obj.touch.is_none() {

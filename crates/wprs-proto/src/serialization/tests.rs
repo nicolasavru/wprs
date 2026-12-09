@@ -26,17 +26,22 @@ fn test_client_id_next_monotonic_nonzero() {
     assert!(id3.0 > id2.0);
 }
 
+fn unique_test_sock_path(tag: &str) -> std::path::PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    // Keep Unix socket paths well below macOS's 103-byte `sun_path` limit even
+    // when `$TMPDIR` is `/var/folders/...` (~49 bytes).
+    #[cfg(target_os = "macos")]
+    let base = std::path::PathBuf::from("/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = std::env::temp_dir();
+    base.join(format!("wprs_{tag}_{}_{id}.sock", std::process::id()))
+}
+
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_server_accept_and_reconnect_teardown() {
-    let sock_path = std::env::temp_dir().join(format!(
-        "wprs_accept_test_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let sock_path = unique_test_sock_path("accept");
     let mut server: Serializer<Request, Event> = Serializer::new_server(&sock_path).unwrap();
     let reader = server.reader().unwrap();
 
@@ -2105,19 +2110,6 @@ fn test_video_frame_wire_roundtrip_and_high_priority_preemption() {
     assert_matches!(read_handle.join().unwrap(), ReadLoopExit::PeerClosed);
 }
 
-fn unique_test_sock_path(tag: &str) -> std::path::PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "wprs_disp_{tag}_{}_{id}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ))
-}
-
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_displacement_active_client_receives_displaced_and_strict_order() {
@@ -2623,14 +2615,7 @@ fn test_server_from_listener_preserves_socket_across_systemd_style_restart() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_client_handshake_delivers_tile_cache_resume_and_config_to_server() {
-    let sock_path = std::env::temp_dir().join(format!(
-        "wprs_handshake_resume_{}_{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let sock_path = unique_test_sock_path("hs_resume");
     let mut server: Serializer<Request, Event> = Serializer::new_server(&sock_path).unwrap();
     let server_rx = server.reader().unwrap();
 

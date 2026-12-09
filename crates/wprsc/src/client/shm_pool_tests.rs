@@ -1041,3 +1041,63 @@ fn test_shm_slot_pool_rollover_when_idle() {
     env.sync();
     drop(buf_small);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_file_backed_mmap_unlinked_creation_and_repeated_resize() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = env::temp_dir().join(format!(
+        "wprsc-file-mmap-test-{}-{}",
+        process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    state_dir::ensure_private_dir_0700(&dir).unwrap();
+
+    // Invalid lengths (0 and > MAX_POOL_LEN) fail loudly.
+    assert!(FileBackedMmap::new_in(&dir, 0).is_err());
+    assert!(FileBackedMmap::new_in(&dir, MAX_POOL_LEN + 1).is_err());
+
+    let mut backing = FileBackedMmap::new_in(&dir, 4096).unwrap();
+    assert_eq!(backing.len(), 4096);
+    // Backing file was immediately unlinked so zero files linger in `dir`.
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    // Descriptor mode is user-private 0o600.
+    let meta = backing.file.metadata().unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+    // Write pattern, shrink-resize is a no-op, and multiple growths preserve
+    // all prior bytes (unlike macOS `shm_open` where a second `ftruncate` fails
+    // with `EINVAL`).
+    backing.as_mut_slice()[..16].copy_from_slice(b"wprs-macos-shm!!");
+    backing.resize(1024).unwrap();
+    assert_eq!(backing.len(), 4096);
+
+    backing.resize(16 * 1024).unwrap();
+    assert_eq!(backing.len(), 16 * 1024);
+    assert_eq!(&backing.as_mut_slice()[..16], b"wprs-macos-shm!!");
+    backing.as_mut_slice()[12 * 1024..12 * 1024 + 4].copy_from_slice(&[1, 2, 3, 4]);
+
+    backing.resize(64 * 1024).unwrap();
+    assert_eq!(backing.len(), 64 * 1024);
+    assert_eq!(&backing.as_mut_slice()[..16], b"wprs-macos-shm!!");
+    assert_eq!(
+        &backing.as_mut_slice()[12 * 1024..12 * 1024 + 4],
+        &[1, 2, 3, 4]
+    );
+    assert!(backing.resize(MAX_POOL_LEN + 1).is_err());
+    assert_eq!(backing.len(), 64 * 1024);
+
+    drop(backing);
+    let _ = fs::remove_dir_all(&dir);
+
+    // Default constructor uses `default_runtime_dir()` (falling back to temp dir)
+    // and maps a private unlinked backing file cleanly.
+    let mut default_backing = FileBackedMmap::new(4096).unwrap();
+    assert_eq!(default_backing.len(), 4096);
+    default_backing.as_mut_slice()[0] = 0x5A;
+    assert_eq!(default_backing.as_mut_slice()[0], 0x5A);
+}

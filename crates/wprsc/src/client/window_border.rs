@@ -35,7 +35,6 @@ use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::Shm;
-use smithay_client_toolkit::shm::raw::RawPool;
 
 use crate::client::RemoteSurface;
 use crate::client::RemoteXdgToplevel;
@@ -43,6 +42,7 @@ use crate::client::Role;
 use crate::client::SinglePixelBufferData;
 use crate::client::WprsClientState;
 use wprs_proto::host_color::Rgba8;
+use crate::client::shm_pool::PortableRawPool;
 use crate::client::smithay_handlers::SubSurfaceData;
 use wprs_proto::prelude::*;
 use wprs_proto::serialization::geometry::Point;
@@ -228,7 +228,7 @@ impl OwnedBorderWlBuffer {
     }
 
     fn from_shm_pool(
-        pool: &mut RawPool,
+        pool: &mut PortableRawPool,
         width: i32,
         height: i32,
         stride: i32,
@@ -277,7 +277,7 @@ impl Drop for OwnedBorderWlBuffer {
 #[derive(Debug)]
 struct PureShmStripBuffer {
     buffer: OwnedBorderWlBuffer,
-    pool: RawPool,
+    pool: PortableRawPool,
     size: Size<i32>,
     color: Rgba8,
 }
@@ -287,7 +287,7 @@ struct PureShmStripBuffer {
 #[derive(Debug)]
 struct RetiredPureShm {
     _buffer: OwnedBorderWlBuffer,
-    _pool: Option<RawPool>,
+    _pool: Option<PortableRawPool>,
 }
 
 impl PureShmStripBuffer {
@@ -318,7 +318,7 @@ impl PureShmStripBuffer {
         qh: &QueueHandle<WprsClientState>,
     ) -> Result<Self> {
         let (stride, byte_len) = Self::checked_byte_len(size)?;
-        let mut pool = RawPool::new(byte_len, shm).context(
+        let mut pool = PortableRawPool::new(byte_len, shm).context(
             loc!(),
             "Failed to create wl_shm pool for window border strip.",
         )?;
@@ -386,7 +386,7 @@ enum BorderBacking {
     Shared1x1 {
         color: Rgba8,
         buffer: OwnedBorderWlBuffer,
-        pool: Option<RawPool>,
+        pool: Option<PortableRawPool>,
     },
     /// Fallback when host lacks `wp_viewporter`: per-strip `wl_shm` pools.
     PureShm,
@@ -397,21 +397,21 @@ enum BorderBacking {
 #[derive(Debug)]
 struct RetiredSharedBacking {
     _buffer: OwnedBorderWlBuffer,
-    _pool: Option<RawPool>,
+    _pool: Option<PortableRawPool>,
 }
 
 impl BorderBacking {
     fn create_1x1(
         color: Rgba8,
         ctx: &BorderSyncContext<'_>,
-    ) -> Result<(OwnedBorderWlBuffer, Option<RawPool>)> {
+    ) -> Result<(OwnedBorderWlBuffer, Option<PortableRawPool>)> {
         if let Some(spb_mgr) = ctx.single_pixel_manager {
             return Ok((
                 OwnedBorderWlBuffer::from_single_pixel(color, spb_mgr, ctx.qh),
                 None,
             ));
         }
-        let mut pool = RawPool::new(4, ctx.shm).context(
+        let mut pool = PortableRawPool::new(4, ctx.shm).context(
             loc!(),
             "Failed to create 1x1 wl_shm pool for window border.",
         )?;

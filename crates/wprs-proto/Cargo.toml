@@ -40,9 +40,11 @@ tracing-subscriber.workspace = true
 tracing-tracy = { workspace = true, optional = true }
 tracy-client = { workspace = true, optional = true }
 url.workspace = true
-vsock.workspace = true
 whoami.workspace = true
 zstd.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+vsock.workspace = true
 
 [build-dependencies]
 proc-macro2.workspace = true
