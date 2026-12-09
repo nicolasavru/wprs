@@ -191,6 +191,26 @@ pub struct SetDebugOverlayResponse {
     pub enabled: bool,
 }
 
+/// Action requested by [`WprscControlRequest::SetFullscreen`].
+#[derive(
+    Debug, Copy, Clone, Default, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FullscreenAction {
+    On,
+    Off,
+    #[default]
+    Toggle,
+}
+
+/// Response payload returned by `wprsc` for
+/// [`WprscControlRequest::SetFullscreen`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
+pub struct SetFullscreenResponse {
+    pub enabled: bool,
+    pub updated_toplevels: usize,
+}
+
 /// Live or final status snapshot of `wprsc`'s opt-in wire-stream recorder.
 #[derive(
     Debug, Clone, Default, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize,
@@ -231,6 +251,10 @@ pub enum WprscControlRequest {
     SetDebugOverlay {
         #[serde(default)]
         action: DebugOverlayAction,
+    },
+    SetFullscreen {
+        #[serde(default)]
+        action: FullscreenAction,
     },
     StartWireRecord {
         path: String,
@@ -444,6 +468,14 @@ pub struct WprscInfo {
     pub transport_kind: Option<String>,
     #[serde(default)]
     pub quic_used_0rtt: Option<bool>,
+    #[serde(default)]
+    pub fullscreen: bool,
+    #[serde(default)]
+    pub ungrab_chord: String,
+    #[serde(default)]
+    pub shortcuts_inhibited_toplevels: usize,
+    #[serde(default)]
+    pub escaped_toplevels: usize,
 }
 
 struct ControlReplySlot<T> {

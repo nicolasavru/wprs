@@ -87,6 +87,7 @@ use smithay_client_toolkit::registry::RegistryState;
 use smithay_client_toolkit::registry::SimpleGlobal;
 use smithay_client_toolkit::seat::SeatState;
 use smithay_client_toolkit::seat::pointer::CursorIcon;
+use smithay_client_toolkit::seat::keyboard::Modifiers;
 use smithay_client_toolkit::seat::pointer::PointerData;
 use smithay_client_toolkit::seat::pointer::PointerThemeError;
 use smithay_client_toolkit::seat::pointer::ThemedPointer;
@@ -115,13 +116,16 @@ use crate::proto_conv::CursorShapeExt;
 use crate::proto_conv::FromSctk;
 use crate::proto_conv::IntoSctk;
 use crate::proto_conv::RegionExt;
+use wprs_proto::args::UngrabChord;
 use wprs_proto::constants;
 use wprs_proto::control_server::ControlReplySender;
 use wprs_proto::control_server::DebugOverlayAction;
+use wprs_proto::control_server::FullscreenAction;
 use wprs_proto::control_server::LogLevels;
 use wprs_proto::control_server::LogScope;
 use wprs_proto::control_server::MAX_SERVER_INFO_JSON_BYTES;
 use wprs_proto::control_server::SetDebugOverlayResponse;
+use wprs_proto::control_server::SetFullscreenResponse;
 use wprs_proto::control_server::SetLogLevelResponse;
 use wprs_proto::control_server::SurfaceIdMapping;
 use wprs_proto::control_server::WireRecordStatus;
@@ -253,6 +257,7 @@ mod tests;
 mod text_input;
 mod toplevel_tag;
 mod touch;
+mod ungrab_chord;
 pub mod url_opener;
 mod window_border;
 pub(crate) mod xdg_dialog;
@@ -318,6 +323,9 @@ use text_input::HostTextInputManager;
 use toplevel_tag::HostToplevelTagManager;
 use touch::HostTouch;
 use touch::TouchTracker;
+use ungrab_chord::LocalGrabOverride;
+use ungrab_chord::LocalGrabOverrideTracker;
+use ungrab_chord::UngrabChordDetector;
 use url_opener::UrlOpenService;
 use window_border::BorderSyncContext;
 use window_border::effective_toplevel_border_rect;
@@ -336,6 +344,7 @@ use xdg_session::is_surface_session_key;
 use xdg_session::is_valid_session_string;
 use xdg_session::normalize_desktop_env;
 use xdg_session::unix_epoch_secs_now;
+use xdg_shell::GrabTitleStatus;
 use xdg_shell::RemoteXdgPopup;
 use xdg_shell::RemoteXdgToplevel;
 use xdg_toplevel_drag::ActiveHostDragMeta;
@@ -360,6 +369,8 @@ pub struct ClientOptions {
     pub open_url_command: Option<String>,
     pub allow_file_dnd: bool,
     pub debug_overlay: bool,
+    pub fullscreen: bool,
+    pub ungrab_chord: UngrabChord,
     pub record_wire: Option<PathBuf>,
 }
 
@@ -380,6 +391,8 @@ impl Default for ClientOptions {
             open_url_command: None,
             allow_file_dnd: false,
             debug_overlay: false,
+            fullscreen: false,
+            ungrab_chord: UngrabChord::default(),
             record_wire: None,
         }
     }
@@ -1227,6 +1240,8 @@ pub(crate) struct InputState {
     pub(crate) last_keymap: Option<String>,
     pub(crate) last_repeat_info: Option<RepeatInfo>,
     pub(crate) last_modifiers: Option<(u32, RawModifiers, u32)>,
+    pub(crate) current_modifiers: Modifiers,
+    pub(crate) ungrab_chord: UngrabChordDetector,
     pub(crate) last_enter_serial: Option<u32>,
     pub(crate) last_implicit_grab_serial: Option<u32>,
     pub(crate) last_mouse_down_serial: Option<u32>,
@@ -1244,14 +1259,19 @@ pub(crate) struct InputState {
 }
 
 impl InputState {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(crate) fn new(ungrab_chord: UngrabChord) -> Self {
+        Self {
+            ungrab_chord: UngrabChordDetector::new(ungrab_chord),
+            ..Self::default()
+        }
     }
 
     pub(crate) fn clear_cached_keyboard_state(&mut self) {
         self.last_keymap = None;
         self.last_repeat_info = None;
         self.last_modifiers = None;
+        self.current_modifiers = Modifiers::default();
+        self.ungrab_chord.reset();
     }
 
     pub(crate) fn clear_host_focus_for_surface(&mut self, target: ClientSurface) {
@@ -1308,6 +1328,8 @@ impl InputState {
         self.last_enter_serial = None;
         self.last_implicit_grab_serial = None;
         self.last_mouse_down_serial = None;
+        self.current_modifiers = Modifiers::default();
+        self.ungrab_chord.reset();
         self.pressed_buttons.clear();
         self.sent_pressed_keys.clear();
         self.sent_pressed_buttons.clear();
@@ -1977,6 +1999,10 @@ pub enum ClientControlCommand {
         action: DebugOverlayAction,
         reply_tx: ControlReplySender<SetDebugOverlayResponse>,
     },
+    SetFullscreen {
+        action: FullscreenAction,
+        reply_tx: ControlReplySender<SetFullscreenResponse>,
+    },
     StartWireRecord {
         path: String,
         reply_tx: ControlReplySender<WireRecordStatus>,
@@ -2059,6 +2085,15 @@ pub fn handle_wprsc_control_line(
             serde_json::to_string(&response)
                 .context(loc!(), "Failed to serialize debug-overlay response.")
         },
+        WprscControlRequest::SetFullscreen { action } => {
+            let (reply_tx, reply_rx) = control_reply_channel();
+            cmd_tx
+                .send(ClientControlCommand::SetFullscreen { action, reply_tx })
+                .map_err(|_| anyhow!("wprsc is shutting down."))?;
+            let response = reply_rx.recv_timeout(timeout)?;
+            serde_json::to_string(&response)
+                .context(loc!(), "Failed to serialize fullscreen response.")
+        },
         WprscControlRequest::StartWireRecord { path } => {
             let (reply_tx, reply_rx) = control_reply_channel();
             cmd_tx
@@ -2126,6 +2161,7 @@ pub struct WprsClientState {
     idle_notify: ClientIdleNotifyState<SctkObjectId, HostIdleNotification>,
     keyboard_shortcuts_inhibit:
         ClientKeyboardShortcutsInhibitState<SctkObjectId, HostKeyboardShortcutsInhibitor>,
+    local_grab_overrides: LocalGrabOverrideTracker,
     tablet: ClientTabletState,
     // Declared ahead of `globals` (and also cleared explicitly in `Drop` after
     // all per-toplevel `xdg_toplevel_session_v1` handles) so
@@ -2192,6 +2228,7 @@ pub struct WprsClientState {
     pending_log_level: HashMap<u64, PendingLogLevel>,
     log_reloader: LogReloader,
     debug_overlay: bool,
+    pub(crate) client_fullscreen: bool,
     pub(crate) pending_debug_overlay_refresh: bool,
 
     // Declared LAST so `wl_fixes.destroy_registry`, `wl_fixes.destroy`, and
@@ -2277,10 +2314,11 @@ impl WprsClientState {
             idle_inhibit: ClientIdleInhibitState::new(),
             idle_notify: ClientIdleNotifyState::new(),
             keyboard_shortcuts_inhibit: ClientKeyboardShortcutsInhibitState::new(),
+            local_grab_overrides: LocalGrabOverrideTracker::new(),
             tablet: ClientTabletState::new(),
             host_session: None,
             globals,
-            input: InputState::new(),
+            input: InputState::new(options.ungrab_chord),
             selection: SelectionState::new(),
             pipe_pump: PipePump::new(lh.clone()),
             loopback_forwarder: ClientLoopbackForwarder::new(lh.clone()),
@@ -2336,6 +2374,7 @@ impl WprsClientState {
             pending_log_level: HashMap::new(),
             log_reloader: LogReloader::global(),
             debug_overlay: options.debug_overlay,
+            client_fullscreen: options.fullscreen,
             pending_debug_overlay_refresh: false,
             _host_registry_teardown: host_registry_teardown,
         };
@@ -2506,6 +2545,13 @@ impl WprsClientState {
 
         let transport_kind = self.serializer.transport_kind();
         let quic_used_0rtt = (transport_kind == Some("quic")).then(|| self.serializer.used_0rtt());
+        let shortcuts_inhibited_toplevels = self
+            .keyboard_shortcuts_inhibit
+            .materialized_surfaces()
+            .into_iter()
+            .filter_map(|surface| self.resolve_root_toplevel(surface))
+            .collect::<HashSet<_>>()
+            .len();
 
         WprscInfo {
             build: crate::build_info(),
@@ -2529,6 +2575,10 @@ impl WprsClientState {
             wire_record: self.decode_pipeline.wire_record_status(),
             transport_kind: transport_kind.map(str::to_string),
             quic_used_0rtt,
+            fullscreen: self.client_fullscreen,
+            ungrab_chord: self.input.ungrab_chord.chord().to_string(),
+            shortcuts_inhibited_toplevels,
+            escaped_toplevels: self.local_grab_overrides.escaped_count(),
         }
     }
 
@@ -2606,6 +2656,65 @@ impl WprsClientState {
                     .send(Err(anyhow!("Timed out waiting for wprsd log-level reply.")));
             }
         }
+    }
+
+    fn apply_client_fullscreen_to_live_toplevels(&mut self, enabled: bool) -> usize {
+        let mut targets: Vec<ClientSurface> = self
+            .remote_display
+            .clients
+            .iter()
+            .flat_map(|(&client_id, client)| {
+                client
+                    .surfaces
+                    .iter()
+                    .filter_map(move |(&surface_id, surface)| {
+                        let Role::XdgToplevel(toplevel) = surface.role.as_ref()? else {
+                            return None;
+                        };
+                        ((surface.has_committed_buffer || toplevel.configured)
+                            && toplevel.local_window.wl_surface().is_alive())
+                        .then_some(ClientSurface {
+                            client: client_id,
+                            surface: surface_id,
+                        })
+                    })
+            })
+            .collect();
+        targets.sort_unstable_by_key(|cs| (cs.client.0, cs.surface.0));
+
+        let border_ctx = self.globals.border_sync_context(
+            self.resolved_border_color,
+            self.border_width.get(),
+            &self.qh,
+        );
+        let mut updated = 0usize;
+        for target in targets {
+            let Some(client) = self.remote_display.clients.get_mut(&target.client) else {
+                continue;
+            };
+            let Some(Role::XdgToplevel(toplevel)) = client
+                .surfaces
+                .get_mut(&target.surface)
+                .and_then(|surface| surface.role.as_mut())
+            else {
+                continue;
+            };
+            if enabled {
+                toplevel.on_fullscreen_request(true);
+                // Pass `None` so the host compositor keeps the window's current
+                // (or session-restored) monitor placement.
+                toplevel.local_window.set_fullscreen(None);
+            } else {
+                toplevel.on_fullscreen_request(false);
+                toplevel.local_window.unset_fullscreen();
+            }
+            sync_and_commit_toplevel_border_if_changed(client, target.surface, &border_ctx);
+            updated += 1;
+        }
+        if updated > 0 {
+            let _ = self.conn.flush();
+        }
+        updated
     }
 
     /// Dispatches a control command received from `wprsc`'s control socket.
@@ -2773,6 +2882,25 @@ impl WprsClientState {
                     self.pending_debug_overlay_refresh = true;
                 }
                 reply_tx.send(Ok(SetDebugOverlayResponse { enabled }));
+            },
+            ClientControlCommand::SetFullscreen { action, reply_tx } => {
+                let enabled = match action {
+                    FullscreenAction::On => true,
+                    FullscreenAction::Off => false,
+                    FullscreenAction::Toggle => !self.client_fullscreen,
+                };
+                self.client_fullscreen = enabled;
+                let updated_toplevels = self.apply_client_fullscreen_to_live_toplevels(enabled);
+                info!(
+                    enabled,
+                    ?action,
+                    updated_toplevels,
+                    "Control socket updated fullscreen mode.",
+                );
+                reply_tx.send(Ok(SetFullscreenResponse {
+                    enabled,
+                    updated_toplevels,
+                }));
             },
             ClientControlCommand::StartWireRecord { path, reply_tx } => {
                 if let Err(err) = wire_trace::validate_record_wire_path(Path::new(&path)) {
@@ -3177,6 +3305,8 @@ impl WprsClientState {
         self.preserved_surfaces.clear();
         self.preserved_live_children.clear();
         self.preserved_server_instance_id = None;
+        self.local_grab_overrides.clear();
+        self.keyboard_shortcuts_inhibit.clear();
         self.input.clear_all_host_focus();
         self.clear_all_host_window_borders();
         self.clear_all_host_alpha_modifiers();
@@ -3555,6 +3685,8 @@ impl WprsClientState {
             .send(SendType::Object(Event::SessionLocked(locked)));
         if locked {
             self.input.last_modifiers = None;
+            self.input.current_modifiers = Modifiers::default();
+            self.input.ungrab_chord.reset();
             self.cancel_all_pointer_gestures();
             self.cancel_all_touches();
             self.cancel_all_tablet_focus();
@@ -4013,6 +4145,9 @@ impl WprsClientState {
         let kind = desired.kind;
         let lifetime = desired.lifetime;
         let cursor_hint = desired.cursor_position_hint;
+        if self.is_surface_grab_escaped(surface) {
+            return Ok(());
+        }
 
         let Some(wl_surface) = self
             .remote_display
@@ -4481,11 +4616,221 @@ impl WprsClientState {
             .send(SendType::Object(Event::KeyboardShortcutsInhibit(event)));
     }
 
+    pub(crate) fn resolve_root_toplevel(&self, surface: ClientSurface) -> Option<ClientSurface> {
+        let client = self.remote_display.clients.get(&surface.client)?;
+        let mut cur = surface.surface;
+        let max_steps = client.surfaces.len();
+        for _ in 0..max_steps {
+            let remote_surface = client.surfaces.get(&cur)?;
+            match &remote_surface.role {
+                Some(Role::XdgToplevel(_)) => {
+                    return Some(ClientSurface {
+                        client: surface.client,
+                        surface: cur,
+                    });
+                },
+                Some(Role::SubSurface(sub)) => cur = sub.parent,
+                Some(Role::XdgPopup(popup)) => cur = popup.parent,
+                Some(Role::Cursor) | None => return None,
+            }
+        }
+        None
+    }
+
+    pub(crate) fn is_surface_grab_escaped(&self, surface: ClientSurface) -> bool {
+        self.resolve_root_toplevel(surface)
+            .is_some_and(|toplevel| self.local_grab_overrides.is_escaped(toplevel))
+    }
+
+    fn has_desired_pointer_constraint_under(&self, toplevel: ClientSurface) -> bool {
+        !self
+            .input
+            .pointer_constraints
+            .matching_ids_sorted(|surface| self.resolve_root_toplevel(surface) == Some(toplevel))
+            .is_empty()
+    }
+
+    fn has_materialized_pointer_constraint_under(&self, toplevel: ClientSurface) -> bool {
+        let ids = self
+            .input
+            .pointer_constraints
+            .matching_ids_sorted(|surface| self.resolve_root_toplevel(surface) == Some(toplevel));
+        ids.into_iter().any(|id| {
+            self.input
+                .pointer_constraints
+                .get(id)
+                .is_some_and(|entry| entry.active_pointer.is_some())
+                || self.input.seat_objects.iter().any(|seat_obj| {
+                    seat_obj
+                        .pointer
+                        .as_ref()
+                        .is_some_and(|hp| hp.has_constraint(id))
+                })
+        })
+    }
+
+    fn materialize_pointer_constraints_for_toplevel(&mut self, toplevel: ClientSurface) {
+        let ids = self
+            .input
+            .pointer_constraints
+            .matching_ids_sorted(|surface| self.resolve_root_toplevel(surface) == Some(toplevel));
+        for id in ids {
+            self.materialize_pointer_constraint(id)
+                .log_and_ignore(loc!());
+        }
+    }
+
+    fn set_toplevel_grab_title_status(&mut self, toplevel: ClientSurface, status: GrabTitleStatus) {
+        if let Some(remote_toplevel) = self
+            .remote_display
+            .clients
+            .get_mut(&toplevel.client)
+            .and_then(|client| client.surfaces.get_mut(&toplevel.surface))
+            .and_then(|surface| surface.role.as_mut())
+            .and_then(Role::as_xdg_toplevel_mut)
+        {
+            let _ = remote_toplevel.set_grab_title_status(status);
+        }
+    }
+
+    pub(crate) fn toggle_local_grab_for_focused_toplevel(&mut self) {
+        let Some((focused, _)) = self.input.host_keyboard_focus else {
+            return;
+        };
+        let Some(toplevel) = self.resolve_root_toplevel(focused) else {
+            return;
+        };
+
+        let prev = self.local_grab_overrides.get(toplevel);
+        let has_active_grab = self.local_grab_overrides.is_forced_grabbed(toplevel)
+            || self
+                .keyboard_shortcuts_inhibit
+                .any_materialized_matching(|s| self.resolve_root_toplevel(s) == Some(toplevel))
+            || self.has_materialized_pointer_constraint_under(toplevel);
+        let remote_desires_grab = self
+            .keyboard_shortcuts_inhibit
+            .any_remote_desired_matching(|s| self.resolve_root_toplevel(s) == Some(toplevel))
+            || self.has_desired_pointer_constraint_under(toplevel);
+        let next = self
+            .local_grab_overrides
+            .toggle(toplevel, has_active_grab, remote_desires_grab);
+        let chord = self.input.ungrab_chord.chord();
+
+        match next {
+            LocalGrabOverride::Escaped => {
+                let matching_inhibit: HashSet<ClientSurface> = self
+                    .keyboard_shortcuts_inhibit
+                    .desired_surfaces_sorted()
+                    .into_iter()
+                    .filter(|&s| self.resolve_root_toplevel(s) == Some(toplevel))
+                    .collect();
+                let deactivated_inhibit = self
+                    .keyboard_shortcuts_inhibit
+                    .escape_surfaces(|s| matching_inhibit.contains(&s));
+                for surface in deactivated_inhibit {
+                    self.send_keyboard_shortcuts_inhibit_event(KeyboardShortcutsInhibitEvent {
+                        surface,
+                        active: false,
+                    });
+                }
+
+                let matching_constraint_surfaces: HashSet<ClientSurface> = self
+                    .input
+                    .pointer_constraints
+                    .matching_ids_sorted(|s| self.resolve_root_toplevel(s) == Some(toplevel))
+                    .into_iter()
+                    .filter_map(|id| self.input.pointer_constraints.get(id).map(|c| c.surface))
+                    .collect();
+                let (all_constraint_ids, deactivated_constraint_ids) = self
+                    .input
+                    .pointer_constraints
+                    .deactivate_matching(|s| matching_constraint_surfaces.contains(&s));
+                for id in all_constraint_ids {
+                    self.destroy_host_constraint_proxies_and_pending(id);
+                }
+                for id in deactivated_constraint_ids {
+                    self.send_pointer_constraint_event(PointerConstraintEvent::Inactive { id });
+                }
+
+                self.set_toplevel_grab_title_status(toplevel, GrabTitleStatus::Ungrabbed);
+                info!(
+                    client = toplevel.client.0,
+                    surface = toplevel.surface.0,
+                    %chord,
+                    "Ungrabbed host shortcuts and pointer constraints on focused toplevel (press chord again to re-grab).",
+                );
+            },
+            LocalGrabOverride::None => {
+                self.keyboard_shortcuts_inhibit
+                    .set_local_override(toplevel, false);
+                if prev == LocalGrabOverride::Escaped {
+                    let to_materialize: Vec<ClientSurface> = self
+                        .keyboard_shortcuts_inhibit
+                        .desired_surfaces_sorted()
+                        .into_iter()
+                        .filter(|&s| self.resolve_root_toplevel(s) == Some(toplevel))
+                        .collect();
+                    for surface in to_materialize {
+                        self.materialize_keyboard_shortcuts_inhibitor_for_surface(surface);
+                    }
+                    self.materialize_pointer_constraints_for_toplevel(toplevel);
+                    info!(
+                        client = toplevel.client.0,
+                        surface = toplevel.surface.0,
+                        %chord,
+                        "Restored remote-driven host shortcuts and pointer constraints on focused toplevel.",
+                    );
+                } else {
+                    info!(
+                        client = toplevel.client.0,
+                        surface = toplevel.surface.0,
+                        %chord,
+                        "Released local host keyboard-shortcuts inhibit on focused toplevel.",
+                    );
+                }
+                self.set_toplevel_grab_title_status(toplevel, GrabTitleStatus::None);
+            },
+            LocalGrabOverride::ForcedGrabbed => {
+                self.keyboard_shortcuts_inhibit
+                    .set_local_override(toplevel, true);
+                self.materialize_keyboard_shortcuts_inhibitor_for_surface(toplevel);
+                self.materialize_pointer_constraints_for_toplevel(toplevel);
+                self.set_toplevel_grab_title_status(toplevel, GrabTitleStatus::Grabbed);
+                info!(
+                    client = toplevel.client.0,
+                    surface = toplevel.surface.0,
+                    %chord,
+                    "Engaged local host keyboard-shortcuts inhibit on focused toplevel (press chord again to release).",
+                );
+            },
+        }
+        let _ = self.conn.flush();
+    }
+
+    pub(crate) fn clear_local_grab_override_on_unmap(&mut self, toplevel: ClientSurface) {
+        self.keyboard_shortcuts_inhibit
+            .set_local_override(toplevel, false);
+        if self.local_grab_overrides.remove_surface(toplevel).is_some() {
+            self.set_toplevel_grab_title_status(toplevel, GrabTitleStatus::None);
+        }
+    }
+
+    pub(crate) fn remove_local_grab_override_for_surface(&mut self, target: ClientSurface) {
+        let _ = self.local_grab_overrides.remove_surface(target);
+    }
+
+    pub(crate) fn remove_local_grab_override_for_client(&mut self, client_id: ClientId) {
+        let _ = self.local_grab_overrides.remove_client(client_id);
+    }
+
     pub(crate) fn materialize_keyboard_shortcuts_inhibitor_for_surface(
         &mut self,
         surface: ClientSurface,
     ) {
-        if self.is_session_locked() || !self.keyboard_shortcuts_inhibit.is_desired(surface) {
+        if self.is_session_locked()
+            || !self.keyboard_shortcuts_inhibit.is_desired(surface)
+            || self.is_surface_grab_escaped(surface)
+        {
             return;
         }
         let Some(manager) = self.globals.keyboard_shortcuts_inhibit_manager.as_ref() else {
@@ -5823,6 +6168,7 @@ impl WprsClientState {
         self.idle_inhibit.clear();
         self.idle_notify.clear();
         self.keyboard_shortcuts_inhibit.clear();
+        self.local_grab_overrides.clear();
         self.tablet.reset_focus_for_disconnect();
         self.clear_all_host_syncobj_surfaces();
         self.disarm_all_staged_local_dmabuf_buffers();

@@ -77,8 +77,10 @@ use wprs_proto::args::AdaptiveHybridConfig;
 use wprs_proto::args::BorderWidth;
 use wprs_proto::args::DmabufConfig;
 use wprs_proto::args::DmabufMode;
+use wprs_proto::args::DoubleTapKey;
 use wprs_proto::args::FramerateSetting;
 use wprs_proto::args::HostColor;
+use wprs_proto::args::UngrabChord;
 use wprs_proto::args::VideoModeConfig;
 use wprsc::client::ClientOptions;
 use wprsc::client::HOST_FRAME_WITHHELD_THRESHOLD;
@@ -24236,4 +24238,975 @@ fn e2e_wp_presentation_time() {
         "144 Hz presented timestamp ({ts_144_ms} ms) must be >= frame callback ({cb_144_ms} ms)"
     );
     let _ = (seq_144, buf1, buf_a, buf_b, buf_144);
+}
+
+#[test]
+#[cfg(not(miri))]
+fn e2e_ungrab_chord_combo_and_double_tap_shortcuts_inhibit_and_pointer_constraints() {
+    use wprs_proto::control_server::WprscControlRequest;
+    use wprs_proto::control_server::WprscInfo;
+
+    const KEY_LEFTCTRL: u32 = 29;
+    const KEY_A: u32 = 30;
+    const KEY_G: u32 = 34;
+    const KEY_LEFTSHIFT: u32 = 42;
+    const KEY_B: u32 = 48;
+    const KEY_LEFTALT: u32 = 56;
+    const KEY_RIGHTCTRL: u32 = 97;
+
+    // Part 1: Default `Ctrl+Alt+Shift+G` chord toggles remote shortcuts inhibit
+    // + persistent pointer lock on toplevel A, and local forced-grab override
+    // on un-inhibited toplevel B without leaking swallowed keystrokes or
+    // emitting spurious `KeyboardShortcutsInhibitEvent`s for local overrides.
+    let mut h = E2eHarness::new("ungrab-chord-combo", ClientOptions::default());
+    let wprsc_ctrl = h.temp_dir_path().join("wprsc-ungrab-ctrl.sock");
+    let _wprsc_ctrl_guard = h.client.as_ref().unwrap().start_control_socket(&wprsc_ctrl);
+
+    let frame_a = make_pattern_frame(160, 120, 41);
+    let frame_b = make_pattern_frame(160, 120, 42);
+    let (tl_a, _buf_a) = map_initial_toplevel(
+        &mut h,
+        "Nested A",
+        "org.wprs.e2e.ungrab.a",
+        None,
+        160,
+        120,
+        &frame_a,
+    );
+    let (tl_b, _buf_b) = map_initial_toplevel(
+        &mut h,
+        "Nested B",
+        "org.wprs.e2e.ungrab.b",
+        None,
+        160,
+        120,
+        &frame_b,
+    );
+    let host_a = h.host.toplevel_surface(0);
+    let host_b = h.host.toplevel_surface(1);
+    let app_a_id = tl_a.surface.id();
+    let app_b_id = tl_b.surface.id();
+
+    let inh_a = h.app.inhibit_keyboard_shortcuts(&tl_a.surface, 1);
+    let lock_a = h.app.lock_pointer(
+        &tl_a.surface,
+        None,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        10,
+    );
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives shortcuts inhibitor and persistent pointer lock on toplevel A",
+        |h| {
+            h.host.is_surface_keyboard_shortcuts_inhibited(&host_a)
+                && h.host.pointer_constraint(&host_a).is_some_and(|rec| {
+                    rec.kind == PointerConstraintKind::Locked
+                        && rec.lifetime == PointerConstraintLifetime::Persistent
+                })
+        },
+    );
+    h.host.activate_keyboard_shortcuts_inhibitor(&host_a);
+    h.host
+        .pointer_enter_and_activate_constraint(&host_a, 40.0, 40.0);
+    h.host.keyboard_focus(Some(&host_a));
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app sees active shortcuts inhibit, active pointer lock, and keyboard focus on A",
+        |h| {
+            h.app.state.keyboard_shortcuts_inhibit_events
+                == vec![AppKeyboardShortcutsInhibitEvent {
+                    tag: 1,
+                    kind: AppKeyboardShortcutsInhibitEventKind::Active,
+                }]
+                && h.app.state.pointer_constraint_events.len() == 1
+                && h.app.state.pointer_constraint_events[0].kind
+                    == AppPointerConstraintEventKind::Locked
+                && h.app.state.keyboard_events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_a_id
+                    )
+                })
+        },
+    );
+    h.app.state.keyboard_shortcuts_inhibit_events.clear();
+    h.app.state.pointer_constraint_events.clear();
+    h.app.state.keyboard_events.clear();
+
+    // Trigger `Ctrl+Alt+Shift+G` (including a synthetic repeat of G) + sentinel `KEY_A`.
+    h.host.keyboard_key(KEY_LEFTCTRL, true);
+    h.host.keyboard_key(KEY_LEFTALT, true);
+    h.host.keyboard_key(KEY_LEFTSHIFT, true);
+    h.host.keyboard_key(KEY_G, true);
+    h.host.keyboard_repeat_key(&host_a, KEY_G);
+    h.host.keyboard_key(KEY_G, false);
+    h.host.keyboard_key(KEY_LEFTSHIFT, false);
+    h.host.keyboard_key(KEY_LEFTALT, false);
+    h.host.keyboard_key(KEY_LEFTCTRL, false);
+    h.host.keyboard_key(KEY_A, true);
+    h.host.keyboard_key(KEY_A, false);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "ungrab chord releases host inhibitor + pointer lock, updates title, and forwards sentinel",
+        |h| {
+            !h.host.is_surface_keyboard_shortcuts_inhibited(&host_a)
+                && h.host.pointer_constraint(&host_a).is_none()
+                && h.host.toplevel_title(0).as_deref() == Some("Nested A [ungrabbed]")
+                && h.app.state.keyboard_shortcuts_inhibit_events
+                    == vec![AppKeyboardShortcutsInhibitEvent {
+                        tag: 1,
+                        kind: AppKeyboardShortcutsInhibitEventKind::Inactive,
+                    }]
+                && h.app.state.pointer_constraint_events.len() == 1
+                && h.app.state.pointer_constraint_events[0].kind
+                    == AppPointerConstraintEventKind::Unlocked
+                && h.app.state.keyboard_events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        AppKeyboardEvent::Key {
+                            key: KEY_A,
+                            pressed: false,
+                            ..
+                        }
+                    )
+                })
+        },
+    );
+    assert!(
+        !h.app
+            .state
+            .keyboard_events
+            .iter()
+            .any(|ev| matches!(ev, AppKeyboardEvent::Key { key: KEY_G, .. })),
+        "swallowed chord key G (press/repeat/release) must never reach RemoteApp: {:?}",
+        h.app.state.keyboard_events
+    );
+
+    let info_escaped_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::Info {
+            include_server: false,
+        })
+        .unwrap(),
+    )
+    .expect("WprscControlRequest::Info while escaped must succeed");
+    let info_escaped: WprscInfo =
+        serde_json::from_str(&info_escaped_json).expect("WprscInfo JSON must deserialize");
+    assert_eq!(info_escaped.ungrab_chord, "Ctrl+Alt+Shift+G");
+    assert_eq!(info_escaped.escaped_toplevels, 1);
+    assert_eq!(info_escaped.shortcuts_inhibited_toplevels, 0);
+
+    // Session lock -> unlock must keep escaped toplevel A suppressed.
+    h.client.as_mut().unwrap().state.set_session_locked(true);
+    h.pump_until(DEFAULT_TIMEOUT, "server observes session lock", |h| {
+        h.server.state().is_session_locked()
+    });
+    h.client.as_mut().unwrap().state.set_session_locked(false);
+    h.pump_until(DEFAULT_TIMEOUT, "server observes session unlock", |h| {
+        !h.server.state().is_session_locked()
+    });
+    h.host.keyboard_key(KEY_B, true);
+    h.host.keyboard_key(KEY_B, false);
+    h.pump_until(DEFAULT_TIMEOUT, "post-unlock sentinel B arrives", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Key {
+                    key: KEY_B,
+                    pressed: false,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(!h.host.is_surface_keyboard_shortcuts_inhibited(&host_a));
+    assert!(h.host.pointer_constraint(&host_a).is_none());
+
+    // Trigger `Ctrl+Alt+Shift+G` again -> re-grabs remote inhibitor + persistent pointer lock.
+    h.app.state.keyboard_shortcuts_inhibit_events.clear();
+    h.app.state.pointer_constraint_events.clear();
+    h.app.state.keyboard_events.clear();
+    h.host.keyboard_key(KEY_LEFTCTRL, true);
+    h.host.keyboard_key(KEY_LEFTALT, true);
+    h.host.keyboard_key(KEY_LEFTSHIFT, true);
+    h.host.keyboard_key(KEY_G, true);
+    h.host.keyboard_key(KEY_G, false);
+    h.host.keyboard_key(KEY_LEFTSHIFT, false);
+    h.host.keyboard_key(KEY_LEFTALT, false);
+    h.host.keyboard_key(KEY_LEFTCTRL, false);
+    h.host.keyboard_key(KEY_A, true);
+    h.host.keyboard_key(KEY_A, false);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "re-grab restores host shortcuts inhibitor, persistent pointer lock, and clean title",
+        |h| {
+            h.host.is_surface_keyboard_shortcuts_inhibited(&host_a)
+                && h.host.pointer_constraint(&host_a).is_some()
+                && h.host.toplevel_title(0).as_deref() == Some("Nested A")
+                && h.app.state.keyboard_events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        AppKeyboardEvent::Key {
+                            key: KEY_A,
+                            pressed: false,
+                            ..
+                        }
+                    )
+                })
+        },
+    );
+    assert!(
+        !h.app
+            .state
+            .keyboard_events
+            .iter()
+            .any(|ev| matches!(ev, AppKeyboardEvent::Key { key: KEY_G, .. })),
+        "re-grab chord key G must also be swallowed"
+    );
+    h.host.activate_keyboard_shortcuts_inhibitor(&host_a);
+    h.host.activate_pointer_constraint(&host_a);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app sees re-activated shortcuts inhibit and pointer lock on A",
+        |h| {
+            h.app.state.keyboard_shortcuts_inhibit_events
+                == vec![AppKeyboardShortcutsInhibitEvent {
+                    tag: 1,
+                    kind: AppKeyboardShortcutsInhibitEventKind::Active,
+                }]
+                && h.app.state.pointer_constraint_events.len() == 1
+                && h.app.state.pointer_constraint_events[0].kind
+                    == AppPointerConstraintEventKind::Locked
+        },
+    );
+
+    // Focus un-inhibited toplevel B and engage local ForcedGrabbed via chord.
+    h.app.state.keyboard_shortcuts_inhibit_events.clear();
+    h.app.state.keyboard_events.clear();
+    h.host.keyboard_focus(Some(&host_b));
+    h.pump_until(DEFAULT_TIMEOUT, "keyboard focus moves to B", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_b_id
+            )
+        })
+    });
+    h.host.keyboard_key(KEY_LEFTCTRL, true);
+    h.host.keyboard_key(KEY_LEFTALT, true);
+    h.host.keyboard_key(KEY_LEFTSHIFT, true);
+    h.host.keyboard_key(KEY_G, true);
+    h.host.keyboard_key(KEY_G, false);
+    h.host.keyboard_key(KEY_LEFTSHIFT, false);
+    h.host.keyboard_key(KEY_LEFTALT, false);
+    h.host.keyboard_key(KEY_LEFTCTRL, false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "local ForcedGrabbed inhibits shortcuts on host B and appends [grabbed] title suffix",
+        |h| {
+            h.host.is_surface_keyboard_shortcuts_inhibited(&host_b)
+                && h.host.toplevel_title(1).as_deref() == Some("Nested B [grabbed]")
+        },
+    );
+    h.host.activate_keyboard_shortcuts_inhibitor(&host_b);
+    h.host.keyboard_key(KEY_A, true);
+    h.host.keyboard_key(KEY_A, false);
+    h.pump_until(DEFAULT_TIMEOUT, "sentinel A on locally grabbed B", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Key {
+                    key: KEY_A,
+                    pressed: false,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(
+        h.app.state.keyboard_shortcuts_inhibit_events.is_empty(),
+        "local ForcedGrabbed inhibitor must never emit KeyboardShortcutsInhibitEvent to RemoteApp"
+    );
+
+    let info_grabbed_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::Info {
+            include_server: false,
+        })
+        .unwrap(),
+    )
+    .expect("WprscControlRequest::Info while B is locally grabbed must succeed");
+    let info_grabbed: WprscInfo =
+        serde_json::from_str(&info_grabbed_json).expect("WprscInfo JSON must deserialize");
+    assert_eq!(info_grabbed.escaped_toplevels, 0);
+    assert_eq!(info_grabbed.shortcuts_inhibited_toplevels, 2);
+
+    // Toggle B off -> destroys local host inhibitor and restores clean title
+    // (does not leave a non-remote-grabbed window stuck in `Escaped`).
+    h.host.keyboard_key(KEY_LEFTCTRL, true);
+    h.host.keyboard_key(KEY_LEFTALT, true);
+    h.host.keyboard_key(KEY_LEFTSHIFT, true);
+    h.host.keyboard_key(KEY_G, true);
+    h.host.keyboard_key(KEY_G, false);
+    h.host.keyboard_key(KEY_LEFTSHIFT, false);
+    h.host.keyboard_key(KEY_LEFTALT, false);
+    h.host.keyboard_key(KEY_LEFTCTRL, false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "toggling locally grabbed B off releases host inhibitor and restores clean title",
+        |h| {
+            !h.host.is_surface_keyboard_shortcuts_inhibited(&host_b)
+                && h.host.toplevel_title(1).as_deref() == Some("Nested B")
+        },
+    );
+    assert!(h.app.state.keyboard_shortcuts_inhibit_events.is_empty());
+
+    // Pointer-constraint-only window B (no remote shortcuts inhibit):
+    // escape releases pointer lock -> `[ungrabbed]`, re-grab restores ONLY the
+    // pointer lock -> clean `"Nested B"` without creating a spurious shortcuts
+    // inhibitor.
+    let lock_b = h.app.lock_pointer(
+        &tl_b.surface,
+        None,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        11,
+    );
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives persistent pointer lock on un-inhibited toplevel B",
+        |h| {
+            h.host.pointer_constraint(&host_b).is_some_and(|rec| {
+                rec.kind == PointerConstraintKind::Locked
+                    && rec.lifetime == PointerConstraintLifetime::Persistent
+            })
+        },
+    );
+    h.host
+        .pointer_enter_and_activate_constraint(&host_b, 20.0, 20.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app observes active pointer lock on B",
+        |h| {
+            h.app
+                .state
+                .pointer_constraint_events
+                .iter()
+                .any(|ev| ev.tag == 11 && ev.kind == AppPointerConstraintEventKind::Locked)
+        },
+    );
+    h.app.state.pointer_constraint_events.clear();
+    h.host.keyboard_key(KEY_LEFTCTRL, true);
+    h.host.keyboard_key(KEY_LEFTALT, true);
+    h.host.keyboard_key(KEY_LEFTSHIFT, true);
+    h.host.keyboard_key(KEY_G, true);
+    h.host.keyboard_key(KEY_G, false);
+    h.host.keyboard_key(KEY_LEFTSHIFT, false);
+    h.host.keyboard_key(KEY_LEFTALT, false);
+    h.host.keyboard_key(KEY_LEFTCTRL, false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "escape chord releases pointer-lock-only B and sets [ungrabbed]",
+        |h| {
+            h.host.pointer_constraint(&host_b).is_none()
+                && !h.host.is_surface_keyboard_shortcuts_inhibited(&host_b)
+                && h.host.toplevel_title(1).as_deref() == Some("Nested B [ungrabbed]")
+                && h.app
+                    .state
+                    .pointer_constraint_events
+                    .iter()
+                    .any(|ev| ev.tag == 11 && ev.kind == AppPointerConstraintEventKind::Unlocked)
+        },
+    );
+    h.host.keyboard_key(KEY_LEFTCTRL, true);
+    h.host.keyboard_key(KEY_LEFTALT, true);
+    h.host.keyboard_key(KEY_LEFTSHIFT, true);
+    h.host.keyboard_key(KEY_G, true);
+    h.host.keyboard_key(KEY_G, false);
+    h.host.keyboard_key(KEY_LEFTSHIFT, false);
+    h.host.keyboard_key(KEY_LEFTALT, false);
+    h.host.keyboard_key(KEY_LEFTCTRL, false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "re-grab on pointer-lock-only B restores pointer lock and clean title without shortcuts inhibit",
+        |h| {
+            h.host.pointer_constraint(&host_b).is_some()
+                && !h.host.is_surface_keyboard_shortcuts_inhibited(&host_b)
+                && h.host.toplevel_title(1).as_deref() == Some("Nested B")
+        },
+    );
+    lock_b.destroy();
+
+    // Destroy B and disconnect client: all host proxies tear down cleanly with zero errors.
+    tl_b.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "toplevel B destroyed on host", |h| {
+        h.host.toplevel_count() == 1
+    });
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "client disconnect tears down remaining host inhibitor and pointer lock",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.host.active_keyboard_shortcuts_inhibitor_count() == 0
+                && h.host.state.pc_constraints.is_empty()
+        },
+    );
+    assert_eq!(h.host.state.ksi_destroyed_after_surface, 0);
+    assert_eq!(h.host.state.ksi_already_inhibited_errors, 0);
+    assert_eq!(h.host.state.pc_destroyed_after_surface, 0);
+    assert_eq!(h.host.state.pc_already_constrained_errors, 0);
+    drop((inh_a, lock_a, tl_a));
+
+    // Part 2: `Right-Ctrl` double-tap cancels on intervening keys, swallows
+    // the second tap + repeats, marks a `Oneshot` pointer lock defunct on
+    // escape, and restores only the remote shortcuts inhibitor on re-grab.
+    let mut h_dt = E2eHarness::new(
+        "ungrab-chord-double-tap",
+        ClientOptions {
+            ungrab_chord: UngrabChord::DoubleTap(DoubleTapKey::RightCtrl),
+            ..ClientOptions::default()
+        },
+    );
+    let frame_dt = make_pattern_frame(160, 120, 43);
+    let (tl_dt, _buf_dt) = map_initial_toplevel(
+        &mut h_dt,
+        "Double Tap",
+        "org.wprs.e2e.ungrab.dt",
+        None,
+        160,
+        120,
+        &frame_dt,
+    );
+    let host_dt = h_dt.host.toplevel_surface(0);
+    let app_dt_id = tl_dt.surface.id();
+
+    let inh_dt = h_dt.app.inhibit_keyboard_shortcuts(&tl_dt.surface, 20);
+    let lock_oneshot = h_dt.app.lock_pointer(
+        &tl_dt.surface,
+        None,
+        zwp_pointer_constraints_v1::Lifetime::Oneshot,
+        21,
+    );
+    h_dt.app.flush();
+
+    h_dt.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives inhibitor and oneshot pointer lock",
+        |h| {
+            h.host.is_surface_keyboard_shortcuts_inhibited(&host_dt)
+                && h.host.pointer_constraint(&host_dt).is_some_and(|rec| {
+                    rec.kind == PointerConstraintKind::Locked
+                        && rec.lifetime == PointerConstraintLifetime::Oneshot
+                })
+        },
+    );
+    h_dt.host.activate_keyboard_shortcuts_inhibitor(&host_dt);
+    h_dt.host
+        .pointer_enter_and_activate_constraint(&host_dt, 30.0, 30.0);
+    h_dt.host.keyboard_focus(Some(&host_dt));
+    h_dt.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app observes active inhibitor, active oneshot lock, and focus",
+        |h| {
+            h.app.state.keyboard_shortcuts_inhibit_events
+                == vec![AppKeyboardShortcutsInhibitEvent {
+                    tag: 20,
+                    kind: AppKeyboardShortcutsInhibitEventKind::Active,
+                }]
+                && h.app.state.pointer_constraint_events.len() == 1
+                && h.app.state.pointer_constraint_events[0].kind
+                    == AppPointerConstraintEventKind::Locked
+                && h.app.state.keyboard_events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_dt_id
+                    )
+                })
+        },
+    );
+    h_dt.app.state.keyboard_shortcuts_inhibit_events.clear();
+    h_dt.app.state.pointer_constraint_events.clear();
+    h_dt.app.state.keyboard_events.clear();
+
+    // Tap 1 + intervening KEY_B cancels pending tap; next single tap must NOT ungrab.
+    h_dt.host.keyboard_key(KEY_RIGHTCTRL, true);
+    h_dt.host.keyboard_key(KEY_RIGHTCTRL, false);
+    h_dt.host.keyboard_key(KEY_B, true);
+    h_dt.host.keyboard_key(KEY_B, false);
+    h_dt.host.keyboard_key(KEY_RIGHTCTRL, true);
+    h_dt.host.keyboard_key(KEY_RIGHTCTRL, false);
+    h_dt.pump_until(
+        DEFAULT_TIMEOUT,
+        "two single Right-Ctrl taps separated by B reach RemoteApp without ungrabbing",
+        |h| {
+            let rctrl_releases = h
+                .app
+                .state
+                .keyboard_events
+                .iter()
+                .filter(|ev| {
+                    matches!(
+                        ev,
+                        AppKeyboardEvent::Key {
+                            key: KEY_RIGHTCTRL,
+                            pressed: false,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            rctrl_releases == 2
+        },
+    );
+    assert!(h_dt.host.is_surface_keyboard_shortcuts_inhibited(&host_dt));
+    assert!(h_dt.host.pointer_constraint(&host_dt).is_some());
+
+    // Immediate second tap of Right-Ctrl (within 400 ms) + repeat + sentinel KEY_A.
+    h_dt.host.keyboard_key(KEY_RIGHTCTRL, true);
+    h_dt.host.keyboard_repeat_key(&host_dt, KEY_RIGHTCTRL);
+    h_dt.host.keyboard_key(KEY_RIGHTCTRL, false);
+    h_dt.host.keyboard_key(KEY_A, true);
+    h_dt.host.keyboard_key(KEY_A, false);
+    h_dt.pump_until(
+        DEFAULT_TIMEOUT,
+        "Right-Ctrl double-tap ungrabs, swallows second tap, and deactivates oneshot lock",
+        |h| {
+            !h.host.is_surface_keyboard_shortcuts_inhibited(&host_dt)
+                && h.host.pointer_constraint(&host_dt).is_none()
+                && h.host.toplevel_title(0).as_deref() == Some("Double Tap [ungrabbed]")
+                && h.app.state.keyboard_shortcuts_inhibit_events
+                    == vec![AppKeyboardShortcutsInhibitEvent {
+                        tag: 20,
+                        kind: AppKeyboardShortcutsInhibitEventKind::Inactive,
+                    }]
+                && h.app.state.pointer_constraint_events.len() == 1
+                && h.app.state.pointer_constraint_events[0].kind
+                    == AppPointerConstraintEventKind::Unlocked
+                && h.app.state.keyboard_events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        AppKeyboardEvent::Key {
+                            key: KEY_A,
+                            pressed: false,
+                            ..
+                        }
+                    )
+                })
+        },
+    );
+    let rctrl_presses = h_dt
+        .app
+        .state
+        .keyboard_events
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Key {
+                    key: KEY_RIGHTCTRL,
+                    pressed: true,
+                    ..
+                }
+            )
+        })
+        .count();
+    let rctrl_releases = h_dt
+        .app
+        .state
+        .keyboard_events
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Key {
+                    key: KEY_RIGHTCTRL,
+                    pressed: false,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        rctrl_presses, 2,
+        "triggering second tap press must be swallowed"
+    );
+    assert_eq!(
+        rctrl_releases, 2,
+        "triggering second tap repeat and release must be swallowed"
+    );
+
+    // Double-tap again -> restores shortcuts inhibitor, while defunct Oneshot stays gone.
+    h_dt.host.keyboard_key(KEY_RIGHTCTRL, true);
+    h_dt.host.keyboard_key(KEY_RIGHTCTRL, false);
+    h_dt.host.keyboard_key(KEY_RIGHTCTRL, true);
+    h_dt.host.keyboard_key(KEY_RIGHTCTRL, false);
+    h_dt.pump_until(
+        DEFAULT_TIMEOUT,
+        "second double-tap restores shortcuts inhibitor while oneshot lock remains defunct",
+        |h| {
+            h.host.is_surface_keyboard_shortcuts_inhibited(&host_dt)
+                && h.host.toplevel_title(0).as_deref() == Some("Double Tap")
+        },
+    );
+    assert!(
+        h_dt.host.pointer_constraint(&host_dt).is_none(),
+        "defunct Oneshot pointer lock must not re-materialize on re-grab"
+    );
+
+    h_dt.disconnect_client();
+    h_dt.pump_until(
+        DEFAULT_TIMEOUT,
+        "double-tap client disconnect cleans up host proxies",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.host.active_keyboard_shortcuts_inhibitor_count() == 0
+                && h.host.state.pc_constraints.is_empty()
+        },
+    );
+    assert_eq!(h_dt.host.state.ksi_destroyed_after_surface, 0);
+    assert_eq!(h_dt.host.state.ksi_already_inhibited_errors, 0);
+    assert_eq!(h_dt.host.state.pc_destroyed_after_surface, 0);
+    assert_eq!(h_dt.host.state.pc_already_constrained_errors, 0);
+    drop((inh_dt, lock_oneshot, tl_dt));
+}
+
+#[test]
+#[cfg(not(miri))]
+fn e2e_fullscreen_flag_ctl_and_xdg_session_per_monitor_placement() {
+    use wprs_proto::control_server::FullscreenAction;
+    use wprs_proto::control_server::SetFullscreenResponse;
+    use wprs_proto::control_server::WprscControlRequest;
+    use wprs_proto::control_server::WprscInfo;
+
+    let state_root = IsolatedStateDir::new("fullscreen-xdg-session");
+    let server_state_dir = state_root.path().join("wprsd-state");
+    let client_state_dir = state_root.path().join("wprsc-state");
+
+    let make_client_options = || ClientOptions {
+        fullscreen: true,
+        border_color: HostColor::Auto,
+        border_width: BorderWidth::new(4).unwrap(),
+        state_dir: Some(client_state_dir.clone()),
+        desktop_env: "GNOME".to_owned(),
+        ..ClientOptions::default()
+    };
+
+    // 1. Multi-output MockHost (`MOCK-1` 1920x1080, `MOCK-2` 1280x720) with
+    //    `--fullscreen` and auto-reconnect enabled.
+    let mut host = MockHost::new();
+    let (_out2, _out2_global) = host.add_extra_output("MOCK-2");
+    let mut h = E2eHarness::with_auto_reconnect_mock_host_and_state_dir(
+        "fullscreen-xdg-session",
+        make_client_options(),
+        true,
+        host,
+        Duration::from_millis(20),
+        Some(server_state_dir),
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc #1 receives xdg_session_v1.created",
+        |h| {
+            h.client
+                .as_ref()
+                .and_then(|c| c.state.host_session_id())
+                .is_some()
+        },
+    );
+    let session_id = h
+        .client
+        .as_ref()
+        .unwrap()
+        .state
+        .host_session_id()
+        .unwrap()
+        .to_owned();
+
+    let wprsc_ctrl = h.temp_dir_path().join("wprsc-fullscreen-ctrl.sock");
+    let wprsc_ctrl_guard = h.client.as_ref().unwrap().start_control_socket(&wprsc_ctrl);
+
+    // 2. Map W1: `restore_toplevel` runs before initial commit AND pre-commit
+    //    `set_fullscreen(None)` (output == None) puts W1 into Fullscreen with
+    //    host border strips suppressed.
+    let frame1 = make_pattern_frame(320, 200, 61);
+    let (w1, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Nested Desktop",
+        "org.wprs.e2e.fullscreen",
+        None,
+        320,
+        200,
+        &frame1,
+    );
+    let w1_xdg_id = w1.xdg_surface.id();
+    let host_w1_id = h.host.toplevel_surface_id(0);
+
+    assert_eq!(h.host.state.xdg_session_restore_toplevel_calls.len(), 1);
+    let (w1_key, before_initial_commit) =
+        h.host.state.xdg_session_restore_toplevel_calls[0].clone();
+    assert!(
+        before_initial_commit,
+        "restore_toplevel must precede initial wl_surface.commit()"
+    );
+    assert_eq!(
+        h.host.fullscreen_requests(),
+        &[(host_w1_id.clone(), None, true)],
+        "--fullscreen must pass output=None so the compositor chooses/restores monitor placement"
+    );
+    assert!(h.host.toplevel_is_fullscreen(0));
+    assert_eq!(h.host.toplevel_output_name(0).as_deref(), Some("MOCK-1"));
+    assert_eq!(
+        h.host.toplevel_child_surface_count(0),
+        0,
+        "fullscreen must suppress host border strips"
+    );
+    assert!(
+        h.app.state.toplevel_configures.iter().any(|cfg| {
+            cfg.xdg_surface_id == w1_xdg_id
+                && cfg.width == 1920
+                && cfg.height == 1080
+                && cfg.states.contains(&client_xdg_toplevel::State::Fullscreen)
+        }),
+        "remote app must receive initial fullscreen configure"
+    );
+
+    let info_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::Info {
+            include_server: false,
+        })
+        .unwrap(),
+    )
+    .expect("WprscControlRequest::Info must succeed");
+    let info: WprscInfo =
+        serde_json::from_str(&info_json).expect("WprscInfo JSON must deserialize");
+    assert!(info.fullscreen);
+
+    // 3. Runtime `wprs ctl` fullscreen Off -> Toggle (On) -> On (idempotent).
+    h.app.state.toplevel_configures.clear();
+    let off_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetFullscreen {
+            action: FullscreenAction::Off,
+        })
+        .unwrap(),
+    )
+    .expect("SetFullscreen Off must succeed");
+    let off_resp: SetFullscreenResponse =
+        serde_json::from_str(&off_json).expect("SetFullscreenResponse JSON must deserialize");
+    assert_eq!(
+        off_resp,
+        SetFullscreenResponse {
+            enabled: false,
+            updated_toplevels: 1,
+        }
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "SetFullscreen Off unfullscreens host toplevel, notifies RemoteApp, and shows border strips",
+        |h| {
+            !h.host.toplevel_is_fullscreen(0)
+                && h.host.toplevel_child_surface_count(0) == 4
+                && (0..4).all(|i| {
+                    let id = h.host.toplevel_child_surface(0, i).id();
+                    h.host
+                        .surface_record(&id)
+                        .is_some_and(|rec| rec.single_pixel_buffer.is_some())
+                })
+                && h.app.state.toplevel_configures.iter().any(|cfg| {
+                    cfg.xdg_surface_id == w1_xdg_id
+                        && !cfg.states.contains(&client_xdg_toplevel::State::Fullscreen)
+                })
+        },
+    );
+    let border_ids: Vec<_> = (0..4)
+        .map(|i| h.host.toplevel_child_surface(0, i).id())
+        .collect();
+
+    h.app.state.toplevel_configures.clear();
+    let toggle_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetFullscreen {
+            action: FullscreenAction::Toggle,
+        })
+        .unwrap(),
+    )
+    .expect("SetFullscreen Toggle (to On) must succeed");
+    let toggle_resp: SetFullscreenResponse =
+        serde_json::from_str(&toggle_json).expect("SetFullscreenResponse JSON must deserialize");
+    assert_eq!(
+        toggle_resp,
+        SetFullscreenResponse {
+            enabled: true,
+            updated_toplevels: 1,
+        }
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "SetFullscreen Toggle re-enables fullscreen on host, notifies RemoteApp, and hides borders",
+        |h| {
+            h.host.toplevel_is_fullscreen(0)
+                && border_ids.iter().all(|id| {
+                    h.host
+                        .surface_record(id)
+                        .is_some_and(|rec| rec.single_pixel_buffer.is_none())
+                })
+                && h.app.state.toplevel_configures.iter().any(|cfg| {
+                    cfg.xdg_surface_id == w1_xdg_id
+                        && cfg.states.contains(&client_xdg_toplevel::State::Fullscreen)
+                })
+        },
+    );
+    assert_eq!(
+        h.host.fullscreen_requests(),
+        &[
+            (host_w1_id.clone(), None, true),
+            (host_w1_id.clone(), None, false),
+            (host_w1_id.clone(), None, true),
+        ]
+    );
+
+    let on_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetFullscreen {
+            action: FullscreenAction::On,
+        })
+        .unwrap(),
+    )
+    .expect("SetFullscreen On (idempotent) must succeed");
+    let on_resp: SetFullscreenResponse =
+        serde_json::from_str(&on_json).expect("SetFullscreenResponse JSON must deserialize");
+    assert_eq!(
+        on_resp,
+        SetFullscreenResponse {
+            enabled: true,
+            updated_toplevels: 1,
+        }
+    );
+
+    // 4. In-place auto-reconnect across stall timeout: wprsd resyncs
+    //    `fullscreen: None`, and client-requested fullscreen MUST stay intact.
+    let fs_reqs_before_stall = h.host.fullscreen_requests().len();
+    let commits_before_stall = h.host.toplevel_buffer(0).unwrap().commit_count;
+    let t0 = BootTime::now();
+    assert_eq!(
+        h.client.as_mut().unwrap().state.drive_heartbeat_tick(t0),
+        HeartbeatTickAction::Continue,
+    );
+    assert_eq!(
+        h.client
+            .as_mut()
+            .unwrap()
+            .state
+            .drive_heartbeat_tick(t0 + constants::STALL_TIMEOUT),
+        HeartbeatTickAction::TimedOut,
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "in-place auto-reconnect completes and keeps client fullscreen intact",
+        |h| {
+            let client = h.client.as_ref().unwrap();
+            client.state.connected_sessions() == 2
+                && !client.state.is_transport_closed()
+                && client.state.initial_sync_completed_sessions() >= 2
+                && client.state.preserved_surface_count() == 0
+                && h.host.toplevel_count() == 1
+                && h.host.toplevel_surface_id(0) == host_w1_id
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|b| b.commit_count > commits_before_stall)
+        },
+    );
+    assert!(
+        h.host.toplevel_is_fullscreen(0),
+        "in-place reconnect must not undo client-requested fullscreen"
+    );
+    assert!(
+        !h.host.fullscreen_requests()[fs_reqs_before_stall..]
+            .iter()
+            .any(|(_, _, is_fs)| !*is_fs),
+        "reconnect resync must not emit unset_fullscreen"
+    );
+
+    // 5. Persist saved placement on `MOCK-2` (1280x720) with a compositor that
+    //    overrides pre-commit fullscreen during `restore_toplevel`, detach
+    //    wprsc #1, and start fresh wprsc #2 with `--fullscreen`.
+    h.host.set_saved_toplevel_output_placement(
+        &session_id,
+        &w1_key,
+        Some((800, 600)),
+        Some("MOCK-2"),
+        true,
+    );
+    drop(wprsc_ctrl_guard);
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc #1 detaches cleanly and closes host xdg_session_v1",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.host.state.xdg_session_destroyed_count == 1
+                && h.host.toplevel_count() == 0
+        },
+    );
+
+    h.app.state.toplevel_configures.clear();
+    let fs_reqs_before_restart = h.host.fullscreen_requests().len();
+    let restore_calls_before_restart = h.host.state.xdg_session_restore_toplevel_calls.len();
+    h.reconnect_client_on_same_host(make_client_options());
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc #2 restores W1 on MOCK-2 and re-applies fullscreen(None) onto MOCK-2 (1280x720)",
+        |h| {
+            let client = h.client.as_ref().unwrap();
+            client.state.initial_sync_completed_sessions() >= 1
+                && client.state.restored_toplevel_count() == 1
+                && h.host.toplevel_count() == 1
+                && h.host.state.xdg_session_restored_count == 1
+                && h.host.state.xdg_toplevel_session_restored_event_count == 1
+                && h.host.toplevel_is_fullscreen(0)
+                && h.host.toplevel_output_name(0).as_deref() == Some("MOCK-2")
+                && h.app.state.toplevel_configures.iter().any(|cfg| {
+                    cfg.xdg_surface_id == w1_xdg_id
+                        && cfg.width == 1280
+                        && cfg.height == 720
+                        && cfg.states.contains(&client_xdg_toplevel::State::Fullscreen)
+                })
+        },
+    );
+
+    let new_restore_calls =
+        &h.host.state.xdg_session_restore_toplevel_calls[restore_calls_before_restart..];
+    assert_eq!(new_restore_calls, &[(w1_key, true)]);
+
+    let host_w1_restarted_id = h.host.toplevel_surface_id(0);
+    let new_fs_reqs = &h.host.fullscreen_requests()[fs_reqs_before_restart..];
+    assert_eq!(
+        new_fs_reqs,
+        &[
+            (host_w1_restarted_id.clone(), None, true),
+            (host_w1_restarted_id, None, true),
+        ],
+        "wprsc #2 must issue initial set_fullscreen(None) plus exactly one post-restore retry without hardcoding an output"
+    );
+    assert_eq!(
+        h.host.toplevel_output_name(0).as_deref(),
+        Some("MOCK-2"),
+        "restored toplevel must stay on MOCK-2 rather than snapping back to MOCK-1"
+    );
+    assert_eq!(h.host.toplevel_child_surface_count(0), 0);
+    assert_eq!(h.host.total_xdg_session_protocol_errors(), 0);
+    drop(w1);
 }

@@ -758,3 +758,85 @@ fn test_wprsc_config_quic_ron_and_cli() {
             .is_err()
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_config_fullscreen_and_ungrab_chord_ron_and_cli() {
+    use std::str::FromStr;
+
+    use wprs_proto::args::DoubleTapKey;
+    use wprs_proto::args::UngrabChord;
+
+    let default_cfg = WprscConfig::default();
+    assert!(!default_cfg.fullscreen);
+    assert_eq!(default_cfg.ungrab_chord, UngrabChord::DEFAULT);
+
+    let printed =
+        ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
+    assert!(printed.contains("fullscreen: false"));
+    assert!(printed.contains(r#"ungrab_chord: "ctrl+alt+shift+g""#));
+
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let parsed_default: OptionalWprscConfig = opts.from_str(&printed).unwrap();
+    let mut applied = WprscConfig::default();
+    parsed_default.apply_to(&mut applied);
+    assert_eq!(applied, default_cfg);
+
+    // RON overrides apply and survive omitted CLI flags.
+    let ron_cfg: OptionalWprscConfig = opts
+        .from_str(r#"(fullscreen: true, ungrab_chord: "right-ctrl-double-tap")"#)
+        .unwrap();
+    let mut cfg = WprscConfig::default();
+    ron_cfg.apply_to(&mut cfg);
+    let empty: &[&str] = &[];
+    let empty_cli = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(empty)
+        .unwrap();
+    assert_eq!(empty_cli.fullscreen, None);
+    assert_eq!(empty_cli.ungrab_chord, None);
+    empty_cli.apply_to(&mut cfg);
+    assert!(cfg.fullscreen);
+    assert_eq!(
+        cfg.ungrab_chord,
+        UngrabChord::DoubleTap(DoubleTapKey::RightCtrl)
+    );
+
+    // CLI flags override RON settings cleanly.
+    let cli_override = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--no-fullscreen", "--ungrab-chord", "super+shift+escape"][..])
+        .unwrap();
+    cli_override.apply_to(&mut cfg);
+    assert!(!cfg.fullscreen);
+    assert_eq!(
+        cfg.ungrab_chord,
+        UngrabChord::from_str("super+shift+escape").unwrap()
+    );
+
+    let cli_on = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--fullscreen", "--ungrab-chord", "none"][..])
+        .unwrap();
+    cli_on.apply_to(&mut cfg);
+    assert!(cfg.fullscreen);
+    assert_eq!(cfg.ungrab_chord, UngrabChord::None);
+
+    // Conflicting fullscreen flags and invalid chords fail loudly.
+    assert!(
+        OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(&["--fullscreen", "--no-fullscreen"][..])
+            .is_err()
+    );
+    assert!(
+        OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(&["--ungrab-chord", "bogus"][..])
+            .is_err()
+    );
+    assert!(
+        opts.from_str::<OptionalWprscConfig>(r#"(ungrab_chord: "bogus")"#)
+            .is_err()
+    );
+}

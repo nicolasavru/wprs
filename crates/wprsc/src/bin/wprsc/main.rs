@@ -33,6 +33,7 @@ use wprs_proto::args::HostColor;
 use wprs_proto::args::JpegQuality;
 use wprs_proto::args::TileCacheL1MiB;
 use wprs_proto::args::TileCacheL2MiB;
+use wprs_proto::args::UngrabChord;
 use wprs_proto::control_server;
 use wprs_proto::prelude::*;
 use wprs_proto::serialization::ClientConnectOptions;
@@ -91,6 +92,8 @@ wprs_proto::define_bin_config! {
         pub open_url_command: Option<String> = None => args::open_url_command(),
         pub allow_file_dnd: bool = false => args::allow_file_dnd(),
         pub debug_overlay: bool = false => args::debug_overlay(),
+        pub fullscreen: bool = false => args::fullscreen(),
+        pub ungrab_chord: UngrabChord = UngrabChord::default() => args::ungrab_chord(),
         pub record_wire: Option<PathBuf> = None => args::record_wire(),
     }
 }
@@ -286,6 +289,8 @@ fn main() -> Result<()> {
         open_url_command: config.open_url_command,
         allow_file_dnd: config.allow_file_dnd,
         debug_overlay: config.debug_overlay,
+        fullscreen: config.fullscreen,
+        ungrab_chord: config.ungrab_chord,
         record_wire: config.record_wire,
     };
     let mut state = WprsClientState::new(

@@ -297,6 +297,10 @@ impl MockControlState {
             wire_record: None,
             transport_kind: Some("unix".to_string()),
             quic_used_0rtt: None,
+            fullscreen: false,
+            ungrab_chord: "Ctrl+Alt+Shift+G".to_string(),
+            shortcuts_inhibited_toplevels: 0,
+            escaped_toplevels: 0,
         };
         Self {
             info,
@@ -519,6 +523,7 @@ mod tests {
                         })?)
                     },
                     WprscControlRequest::Caps
+                    | WprscControlRequest::SetFullscreen { .. }
                     | WprscControlRequest::StartWireRecord { .. }
                     | WprscControlRequest::StopWireRecord => Ok("null".to_string()),
                 }
