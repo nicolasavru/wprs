@@ -24,6 +24,8 @@ use smithay::reexports::wayland_server::protocol::wl_output;
 use smithay::reexports::wayland_server::protocol::wl_seat;
 use smithay::reexports::wayland_server::protocol::wl_surface;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::Logical;
+use smithay::utils::Point;
 use smithay::utils::Serial;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::SurfaceData;
@@ -44,6 +46,7 @@ use crate::prelude::*;
 use crate::serialization;
 use crate::serialization::Request;
 use crate::serialization::SendType;
+use crate::serialization::geometry::Point as SerPoint;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::geometry::Size;
 use crate::serialization::wayland::ClientSurface;
@@ -618,7 +621,30 @@ impl XdgShellHandler for WprsServerState {
         }
     }
 
-    // TODO: show_window_menu
+    #[instrument(skip_all, level = "debug")]
+    fn show_window_menu(
+        &mut self,
+        surface: ToplevelSurface,
+        _seat: wl_seat::WlSeat,
+        serial: Serial,
+        location: Point<i32, Logical>,
+    ) {
+        let Some(client_serial) = self
+            .active_session()
+            .and_then(|session| session.serial_map.get(serial))
+        else {
+            warn!("Received show_window_menu request with unknown serial {serial:?}.");
+            return;
+        };
+
+        self.send_toplevel_request(
+            &surface,
+            ToplevelRequestPayload::ShowWindowMenu {
+                serial: client_serial,
+                location: SerPoint::from_smithay(location),
+            },
+        );
+    }
 }
 
 impl XdgDecorationHandler for WprsServerState {

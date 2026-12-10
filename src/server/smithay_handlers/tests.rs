@@ -4461,3 +4461,329 @@ fn test_subsurface_parent_z_order_and_nested_subsurfaces_wire() {
         vec![sp(gc_id, 7, 8), sp(c1_id, 0, 0)]
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use smithay::reexports::calloop::EventLoop;
+    use smithay_client_toolkit::reexports::client::WEnum;
+    use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+    use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+    use smithay_client_toolkit::reexports::client::protocol::wl_seat as client_seat;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::Serializer;
+    use crate::serialization::wayland::PointerEvent;
+    use crate::serialization::wayland::PointerEventKind;
+    use crate::serialization::xdg_shell::ToplevelRequest;
+
+    #[derive(Default)]
+    struct MenuClientData {
+        compositor: Option<WlCompositor>,
+        seat: Option<client_seat::WlSeat>,
+        pointer: Option<wl_pointer::WlPointer>,
+        last_button_serial: Option<u32>,
+        xdg_wm_base: Option<XdgWmBase>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for MenuClientData {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
+                    },
+                    "wl_seat" => {
+                        state.seat = Some(registry.bind::<client_seat::WlSeat, _, _>(
+                            name,
+                            version.min(7),
+                            qh,
+                            (),
+                        ));
+                    },
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base =
+                            Some(registry.bind::<XdgWmBase, _, _>(name, version.min(6), qh, ()));
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for MenuClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Dispatch<WlCompositor, ()> for MenuClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &WlCompositor,
+            _event: <WlCompositor as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ClientWlSurface, ()> for MenuClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &ClientWlSurface,
+            _event: <ClientWlSurface as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<client_seat::WlSeat, ()> for MenuClientData {
+        fn event(
+            state: &mut Self,
+            seat: &client_seat::WlSeat,
+            event: client_seat::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let client_seat::Event::Capabilities {
+                capabilities: WEnum::Value(caps),
+            } = event
+                && caps.contains(client_seat::Capability::Pointer)
+                && state.pointer.is_none()
+            {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+        }
+    }
+
+    impl Dispatch<wl_pointer::WlPointer, ()> for MenuClientData {
+        fn event(
+            state: &mut Self,
+            _proxy: &wl_pointer::WlPointer,
+            event: wl_pointer::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let wl_pointer::Event::Button { serial, .. } = event {
+                state.last_button_serial = Some(serial);
+            }
+        }
+    }
+
+    impl Dispatch<XdgWmBase, ()> for MenuClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &XdgWmBase,
+            _event: <XdgWmBase as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for MenuClientData {
+        fn event(
+            _state: &mut Self,
+            proxy: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                proxy.ack_configure(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for MenuClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &xdg_toplevel::XdgToplevel,
+            _event: xdg_toplevel::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let (serializer, rx) = Serializer::new_test();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    state.handle_event(RecvType::Connected);
+    while rx.try_recv().is_ok() {}
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+        )
+        .unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut eq = conn.new_event_queue::<MenuClientData>();
+    let qh = eq.handle();
+    let mut cd = MenuClientData::default();
+    let _reg = conn.display().get_registry(&qh, ());
+
+    let roundtrip = |display: &mut Display<WprsServerState>,
+                     state: &mut WprsServerState,
+                     conn: &Connection,
+                     eq: &mut EventQueue<MenuClientData>,
+                     cd: &mut MenuClientData| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&eq.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(state).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(cd).unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+        }
+    };
+    let drain_requests = || {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let SendType::Object(req) = msg {
+                out.push(req);
+            }
+        }
+        out
+    };
+    let server_sid = |state: &WprsServerState, surface: &ClientWlSurface| {
+        let pid = surface.id().protocol_id();
+        state
+            .object_map
+            .iter()
+            .find_map(|(&sid, oid)| (oid.protocol_id() == pid).then_some(sid))
+            .expect("surface registered")
+    };
+
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let compositor = cd.compositor.clone().unwrap();
+    let wm_base = cd.xdg_wm_base.clone().unwrap();
+    let seat = cd.seat.clone().unwrap();
+
+    let surface = compositor.create_surface(&qh, ());
+    let xdg_surf = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surf.get_toplevel(&qh, ());
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let sid = server_sid(&state, &surface);
+
+    // Deliver a pointer button press with host serial 777 so `serial_map`
+    // maps the client's server serial back to 777.
+    state.handle_event(RecvType::Object(Event::PointerFrame(vec![
+        PointerEvent {
+            surface_id: sid,
+            position: (120.0, 45.0).into(),
+            kind: PointerEventKind::Enter { serial: 776 },
+        },
+        PointerEvent {
+            surface_id: sid,
+            position: (120.0, 45.0).into(),
+            kind: PointerEventKind::Press {
+                button: 0x111,
+                serial: 777,
+            },
+        },
+    ])));
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let server_button_serial = cd
+        .last_button_serial
+        .expect("client must receive wl_pointer.button serial");
+
+    // 1. Pre-commit `show_window_menu` is suppressed by `is_surface_committed`.
+    toplevel.show_window_menu(&seat, server_button_serial, 120, 45);
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert!(drain_requests().is_empty());
+
+    // 2. Post-commit `show_window_menu` forwards mapped serial 777 + coords.
+    surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    drain_requests();
+
+    toplevel.show_window_menu(&seat, server_button_serial, 120, 45);
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let reqs = drain_requests();
+    assert!(
+        reqs.iter().any(|r| matches!(
+            r,
+            Request::Toplevel(ToplevelRequest {
+                surface,
+                payload: ToplevelRequestPayload::ShowWindowMenu {
+                    serial: 777,
+                    location,
+                },
+            }) if surface.surface == sid && *location == (120, 45).into()
+        )),
+        "expected ShowWindowMenu with serial 777 and location (120, 45), got {reqs:?}"
+    );
+
+    // 3. Unmapped serial is ignored.
+    toplevel.show_window_menu(&seat, 888_888, 10, 20);
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert!(drain_requests().is_empty());
+
+    // 4. Stale serial from prior session is ignored after reconnect.
+    state.handle_event(RecvType::Connected);
+    drain_requests();
+    toplevel.show_window_menu(&seat, server_button_serial, 30, 40);
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert!(drain_requests().is_empty());
+}

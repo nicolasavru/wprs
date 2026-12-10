@@ -50,6 +50,7 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup::XdgPop
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner::XdgPositioner as ServerXdgPositioner;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_surface as server_xdg_surface;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_surface::XdgSurface as ServerXdgSurface;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel as server_xdg_toplevel;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel as ServerXdgToplevel;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase as ServerXdgWmBase;
@@ -201,10 +202,27 @@ enum HostDataControlMode {
 
 #[derive(Debug, Eq, PartialEq)]
 enum HostXdgReq {
-    SurfaceCommit { surface_id: u32 },
-    PopupGrab { surface_id: u32, serial: u32 },
-    SubsurfacePlaceAbove { surface_id: u32, sibling_id: u32 },
-    SubsurfacePlaceBelow { surface_id: u32, sibling_id: u32 },
+    SurfaceCommit {
+        surface_id: u32,
+    },
+    PopupGrab {
+        surface_id: u32,
+        serial: u32,
+    },
+    SubsurfacePlaceAbove {
+        surface_id: u32,
+        sibling_id: u32,
+    },
+    SubsurfacePlaceBelow {
+        surface_id: u32,
+        sibling_id: u32,
+    },
+    ToplevelShowWindowMenu {
+        surface_id: u32,
+        serial: u32,
+        x: i32,
+        y: i32,
+    },
 }
 
 #[derive(Default)]
@@ -522,14 +540,22 @@ impl ServerDispatch<ServerXdgSurface, u32> for MockHostState {
 
 impl ServerDispatch<ServerXdgToplevel, u32> for MockHostState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &ServerClient,
         _resource: &ServerXdgToplevel,
-        _request: <ServerXdgToplevel as Resource>::Request,
-        _data: &u32,
+        request: server_xdg_toplevel::Request,
+        &surface_id: &u32,
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+        if let server_xdg_toplevel::Request::ShowWindowMenu { serial, x, y, .. } = request {
+            state.xdg_reqs.push(HostXdgReq::ToplevelShowWindowMenu {
+                surface_id,
+                serial,
+                x,
+                y,
+            });
+        }
     }
 }
 
@@ -2670,4 +2696,63 @@ fn test_wprsc_subsurface_z_order_above_below_parent_and_nested_wire() {
         r,
         HostXdgReq::SubsurfacePlaceAbove { .. } | HostXdgReq::SubsurfacePlaceBelow { .. }
     )));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_toplevel_show_window_menu_wire() {
+    use crate::serialization::xdg_shell::ToplevelRequest;
+    use crate::serialization::xdg_shell::ToplevelRequestPayload;
+
+    let mut h = ClientDndHarness::new();
+    let client_id = ClientId(1);
+    let tl_id = WlSurfaceId(300);
+
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: tl_id,
+            },
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                tl_id,
+                Some(wayland::Role::XdgToplevel(Default::default())),
+            )),
+        })));
+    h.sync();
+    h.host.xdg_reqs.clear();
+
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: tl_id,
+            },
+            payload: ToplevelRequestPayload::ShowWindowMenu {
+                serial: 777,
+                location: (120, 45).into(),
+            },
+        })));
+    h.sync();
+
+    let tl_proto = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&tl_id)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h.host.xdg_reqs,
+        vec![HostXdgReq::ToplevelShowWindowMenu {
+            surface_id: tl_proto,
+            serial: 777,
+            x: 120,
+            y: 45,
+        }]
+    );
 }
