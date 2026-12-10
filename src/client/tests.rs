@@ -42,10 +42,26 @@ fn test_reorder_children_list_deduplicates_and_never_moves_self() {
         position: (x, y).into(),
     };
 
-    // Even if `p` isn't at index 0 and `new_order` contains duplicate IDs
-    // or unknown IDs, `reorder_children_list` deduplicates cleanly and
-    // never emits `p` itself as a `wl_subsurface` move target.
+    let apply_moves = |stack: &mut Vec<WlSurfaceId>, moves: &[ZOrderMove]| {
+        for &mv in moves {
+            let (surface, sibling, above) = match mv {
+                ZOrderMove::PlaceAbove { surface, sibling } => (surface, sibling, true),
+                ZOrderMove::PlaceBelow { surface, sibling } => (surface, sibling, false),
+            };
+            assert_ne!(surface, p, "parent surface must never be moved");
+            assert_ne!(surface, sibling, "cannot place surface relative to itself");
+            let src = stack.iter().position(|&id| id == surface).unwrap();
+            let item = stack.remove(src);
+            let dst = stack.iter().position(|&id| id == sibling).unwrap();
+            stack.insert(if above { dst + 1 } else { dst }, item);
+        }
+    };
+
+    // `reorder_children_list` preserves canonical bottom-to-top order,
+    // deduplicates duplicate/unknown IDs, never moves `p`, and emits exact
+    // `PlaceAbove`/`PlaceBelow` operations matching the Wayland stack.
     let mut current = vec![pos(c1, 0, 0), pos(p, 0, 0), pos(c2, 0, 0)];
+    let mut host_stack = vec![c1, p, c2];
     let moves = reorder_children_list(
         p,
         &mut current,
@@ -57,11 +73,52 @@ fn test_reorder_children_list_deduplicates_and_never_moves_self() {
             pos(p, 0, 0),
         ],
     );
-    assert!(moves.iter().all(|&(moved, _)| moved != p));
+    apply_moves(&mut host_stack, &moves);
+    assert_eq!(host_stack, vec![c1, c2, p]);
     assert_eq!(
         current,
-        vec![pos(p, 0, 0), pos(c2, 99, 99), pos(c1, 10, 20)]
+        vec![pos(c1, 10, 20), pos(c2, 30, 40), pos(p, 0, 0)]
     );
+
+    // Exhaustively verify all 24 x 24 transitions of `[p, c1, c2, c3]`.
+    let c3 = WlSurfaceId(4);
+    let mut perms: Vec<Vec<WlSurfaceId>> = Vec::new();
+    let elems = [p, c1, c2, c3];
+    for i in 0..4 {
+        for j in 0..4 {
+            if j == i {
+                continue;
+            }
+            for k in 0..4 {
+                if k == i || k == j {
+                    continue;
+                }
+                let l = 6 - i - j - k;
+                perms.push(vec![elems[i], elems[j], elems[k], elems[l]]);
+            }
+        }
+    }
+    assert_eq!(perms.len(), 24);
+
+    for start in &perms {
+        for target in &perms {
+            let mut cur: Vec<_> = start.iter().map(|&id| pos(id, 0, 0)).collect();
+            let desired: Vec<_> = target
+                .iter()
+                .enumerate()
+                .map(|(idx, &id)| pos(id, idx as i32, idx as i32 * 2))
+                .collect();
+            let mut simulated_host = start.clone();
+            let moves = reorder_children_list(p, &mut cur, &desired);
+            apply_moves(&mut simulated_host, &moves);
+            assert_eq!(&simulated_host, target, "{start:?} -> {target:?}");
+            assert_eq!(cur, desired);
+
+            // Already-matching order must emit zero moves.
+            let noop_moves = reorder_children_list(p, &mut cur, &desired);
+            assert!(noop_moves.is_empty(), "expected 0 moves for {target:?}");
+        }
+    }
 }
 
 #[test]

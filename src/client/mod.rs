@@ -782,50 +782,110 @@ impl XdgSurface for RemoteXdgPopup {
     }
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum ZOrderMove {
+    PlaceAbove {
+        surface: WlSurfaceId,
+        sibling: WlSurfaceId,
+    },
+    PlaceBelow {
+        surface: WlSurfaceId,
+        sibling: WlSurfaceId,
+    },
+}
+
 fn reorder_children_list(
     self_id: WlSurfaceId,
     z_ordered_children: &mut Vec<SubsurfacePosition>,
     new_order: &[SubsurfacePosition],
-) -> Vec<(WlSurfaceId, WlSurfaceId)> {
-    let mut moves = Vec::new();
-
-    let mut new_order = new_order.to_vec();
-    new_order.reverse();
-
+) -> Vec<ZOrderMove> {
     debug!(
         "REORDER_CHILDREN, {:?}, {:?}, {:?}",
         &self_id, &z_ordered_children, &new_order
     );
 
-    let z_ordered_children_set: HashSet<WlSurfaceId> =
-        z_ordered_children.iter().map(|c| c.id).collect();
-    let mut seen = HashSet::with_capacity(new_order.len());
-
-    let new_order: Vec<SubsurfacePosition> = new_order
-        .into_iter()
-        .filter(|elem| z_ordered_children_set.contains(&elem.id) && seen.insert(elem.id))
+    let present_ids: HashSet<WlSurfaceId> = z_ordered_children.iter().map(|c| c.id).collect();
+    let mut seen = HashSet::with_capacity(z_ordered_children.len());
+    let mut target: Vec<SubsurfacePosition> = new_order
+        .iter()
+        .copied()
+        .filter(|elem| present_ids.contains(&elem.id) && seen.insert(elem.id))
         .collect();
-
-    for (idx, elem) in new_order.iter().enumerate() {
-        let current_elem = z_ordered_children[idx];
-        if current_elem.id == elem.id {
-            z_ordered_children[idx] = *elem; // position may have changed
-            continue;
-        }
-
-        let current_idx = z_ordered_children
-            .iter()
-            .position(|x| x.id == elem.id)
-            .unwrap(); // we already filtered and deduplicated present elements
-
-        z_ordered_children.remove(current_idx);
-        // Insert elem instead of child because position may have changed.
-        z_ordered_children.insert(idx, *elem);
-        if elem.id != self_id {
-            moves.push((elem.id, current_elem.id));
+    // Preserve any existing entries omitted from `new_order` so `target` is
+    // always a permutation of `z_ordered_children`.
+    for &existing in z_ordered_children.iter() {
+        if seen.insert(existing.id) {
+            target.push(existing);
         }
     }
 
+    let Some(parent_idx) = target.iter().position(|elem| elem.id == self_id) else {
+        *z_ordered_children = target;
+        return Vec::new();
+    };
+
+    let mut moves = Vec::new();
+    if !z_ordered_children
+        .iter()
+        .map(|c| c.id)
+        .eq(target.iter().map(|c| c.id))
+    {
+        // Both `z_ordered_children` and `target` are ordered bottom-to-top.
+        // Sweep upward from `self_id` using `place_above`, then downward below
+        // `self_id` using `place_below`, so `self_id` is never moved and every
+        // direct child lands in its exact stacking position.
+        for idx in (parent_idx + 1)..target.len() {
+            let anchor_id = target[idx - 1].id;
+            let elem = target[idx];
+            let anchor_pos = z_ordered_children
+                .iter()
+                .position(|c| c.id == anchor_id)
+                .unwrap();
+            let elem_pos = z_ordered_children
+                .iter()
+                .position(|c| c.id == elem.id)
+                .unwrap();
+            if elem_pos != anchor_pos + 1 {
+                let item = z_ordered_children.remove(elem_pos);
+                let new_anchor_pos = z_ordered_children
+                    .iter()
+                    .position(|c| c.id == anchor_id)
+                    .unwrap();
+                z_ordered_children.insert(new_anchor_pos + 1, item);
+                moves.push(ZOrderMove::PlaceAbove {
+                    surface: elem.id,
+                    sibling: anchor_id,
+                });
+            }
+        }
+
+        for idx in (0..parent_idx).rev() {
+            let anchor_id = target[idx + 1].id;
+            let elem = target[idx];
+            let anchor_pos = z_ordered_children
+                .iter()
+                .position(|c| c.id == anchor_id)
+                .unwrap();
+            let elem_pos = z_ordered_children
+                .iter()
+                .position(|c| c.id == elem.id)
+                .unwrap();
+            if elem_pos + 1 != anchor_pos {
+                let item = z_ordered_children.remove(elem_pos);
+                let new_anchor_pos = z_ordered_children
+                    .iter()
+                    .position(|c| c.id == anchor_id)
+                    .unwrap();
+                z_ordered_children.insert(new_anchor_pos, item);
+                moves.push(ZOrderMove::PlaceBelow {
+                    surface: elem.id,
+                    sibling: anchor_id,
+                });
+            }
+        }
+    }
+
+    *z_ordered_children = target;
     moves
 }
 
@@ -888,10 +948,7 @@ impl RemoteSurface {
         })
     }
 
-    fn reorder_children(
-        &mut self,
-        new_order: &[SubsurfacePosition],
-    ) -> Vec<(WlSurfaceId, WlSurfaceId)> {
+    fn reorder_children(&mut self, new_order: &[SubsurfacePosition]) -> Vec<ZOrderMove> {
         reorder_children_list(self.id, &mut self.z_ordered_children, new_order)
     }
 
