@@ -30,6 +30,7 @@ use std::process;
 use std::str;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::thread::Scope;
@@ -57,7 +58,6 @@ use rkyv::util::AlignedVec;
 use smithay::reexports::calloop::channel;
 use smithay::reexports::calloop::channel::Channel;
 use smithay::reexports::wayland_server::Client;
-use smithay::reexports::wayland_server::backend;
 use sysctl::Ctl;
 use sysctl::Sysctl;
 
@@ -65,6 +65,7 @@ use crate::arc_slice::ArcSlice;
 use crate::channel_utils::DiscardingSender;
 use crate::channel_utils::InfallibleSender;
 use crate::prelude::*;
+use crate::server::smithay_handlers::ClientState;
 use crate::sharding_compression::CompressedShards;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::ShardingDecompressor;
@@ -82,20 +83,18 @@ use framing::Framed;
 pub struct ClientId(pub u64);
 
 impl ClientId {
+    pub(crate) fn next() -> Self {
+        static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+        assert!(id != 0, "ClientId counter overflowed u64");
+        Self(id)
+    }
+
     pub fn new(client: &Client) -> Self {
-        Self(hash(&client.id()))
-    }
-}
-
-impl From<backend::ClientId> for ClientId {
-    fn from(client_id: backend::ClientId) -> Self {
-        (&client_id).into()
-    }
-}
-
-impl From<&backend::ClientId> for ClientId {
-    fn from(client_id: &backend::ClientId) -> Self {
-        Self(hash(client_id))
+        client
+            .get_data::<ClientState>()
+            .expect("Wayland client missing ClientState")
+            .id()
     }
 }
 
@@ -655,5 +654,20 @@ where
 
     pub fn set_other_end_connected(&mut self, state: bool) {
         self.other_end_connected.store(state, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_client_id_next_monotonic_nonzero() {
+        let id1 = ClientId::next();
+        let id2 = ClientId::next();
+        let id3 = ClientId::next();
+        assert!(id1.0 > 0);
+        assert!(id2.0 > id1.0);
+        assert!(id3.0 > id2.0);
     }
 }

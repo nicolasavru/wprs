@@ -106,14 +106,9 @@ pub struct WprsServerState {
 
     pub serializer: Serializer<Request, Event>,
     pub compressor: ShardingCompressor,
-    /// Reverse map from WlSurfaceId, which is the hash of ObjectId, back to its
-    /// source ObjectId. We can't put this in SurfaceState because is
-    /// serializable, while this only has meaning locally. We need this for
-    /// finding the local surface associated with a remote pointer/keyboard
-    /// event. Left is the serialized surface id and right is the local, native
-    /// surface id.
-    // object_map:
-    // left: serialized surface id, right: local native surface id
+    /// Reverse map from monotonic `WlSurfaceId` back to its local Wayland
+    /// `ObjectId`, used to look up the local surface for incoming remote
+    /// pointer, keyboard, and drag-and-drop events.
     pub object_map: HashMap<WlSurfaceId, ObjectId>,
     pub outputs: HashMap<u32, (Output, GlobalId)>,
     serial_map: SerialMap,
@@ -176,13 +171,13 @@ impl WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     pub fn insert_surface(&mut self, surface: &WlSurface) -> Result<()> {
-        self.object_map
-            .insert(WlSurfaceId::new(surface), surface.id());
+        let initial_state = SurfaceState::new(surface, None).location(loc!())?;
+        self.object_map.insert(initial_state.id, surface.id());
 
         let newly_inserted = compositor::with_states(surface, |surface_data| {
-            surface_data.data_map.insert_if_missing_threadsafe(|| {
-                LockedSurfaceState(Mutex::new(SurfaceState::new(surface, None).unwrap()))
-            })
+            surface_data
+                .data_map
+                .insert_if_missing_threadsafe(|| LockedSurfaceState(Mutex::new(initial_state)))
         });
         // TODO: https://github.com/Smithay/smithay/issues/538 - move into block
         // above.
