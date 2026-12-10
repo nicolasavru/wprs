@@ -1419,3 +1419,23 @@ fn test_idle_inhibit_wire_roundtrip() {
         assert_eq!(decoded, req);
     }
 }
+
+#[test]
+fn test_system_bell_wire_roundtrip() {
+    use crate::serialization::Request;
+
+    let surface = ClientSurface {
+        client: ClientId(7),
+        surface: WlSurfaceId(42),
+    };
+    let with_surface = Request::SystemBell(SystemBellRequest {
+        surface: Some(surface),
+    });
+    let unassociated = Request::SystemBell(SystemBellRequest { surface: None });
+
+    for req in [with_surface, unassociated] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, req);
+    }
+}

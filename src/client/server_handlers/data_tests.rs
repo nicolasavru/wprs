@@ -92,6 +92,8 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel as s
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel as ServerXdgToplevel;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase as ServerXdgWmBase;
+use smithay::reexports::wayland_protocols::xdg::system_bell::v1::server::xdg_system_bell_v1 as server_sb;
+use smithay::reexports::wayland_protocols::xdg::system_bell::v1::server::xdg_system_bell_v1::XdgSystemBellV1 as ServerSystemBell;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1 as server_icon_mgr;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1 as ServerToplevelIconManager;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_v1 as server_icon;
@@ -422,6 +424,12 @@ enum HostIdleInhibitLifecycleReq {
     SurfaceDestroy(u32),
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostSystemBellReq {
+    Ring(Option<u32>),
+    Destroy,
+}
+
 #[derive(Default)]
 struct MockHostState {
     client: Option<ServerClient>,
@@ -449,6 +457,8 @@ struct MockHostState {
     ti_reqs: Vec<HostTextInputReq>,
     ii_global: Option<ServerGlobalId>,
     ii_lifecycle: Vec<HostIdleInhibitLifecycleReq>,
+    sb_global: Option<ServerGlobalId>,
+    sb_reqs: Vec<HostSystemBellReq>,
     regions_created: usize,
     regions_destroyed: usize,
     cursor_set_has_surface: Vec<bool>,
@@ -1885,6 +1895,42 @@ impl ServerDispatch<ServerIi, u32> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ServerSystemBell, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerSystemBell>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerSystemBell, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerSystemBell,
+        request: server_sb::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_sb::Request::Ring { surface } => {
+                let surface_id = surface.map(|s| s.id().protocol_id());
+                state.sb_reqs.push(HostSystemBellReq::Ring(surface_id));
+            },
+            server_sb::Request::Destroy => {
+                state.sb_reqs.push(HostSystemBellReq::Destroy);
+            },
+            _ => {},
+        }
+    }
+}
+
 impl GlobalDispatch<ServerWlDataDeviceManager, ()> for MockHostState {
     fn bind(
         _state: &mut Self,
@@ -2350,6 +2396,7 @@ impl ClientDndHarness {
         advertise_pointer_constraints: bool,
         advertise_text_input: bool,
         advertise_idle_inhibit: bool,
+        advertise_system_bell: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
@@ -2398,6 +2445,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerTiManager, _>(1, ()));
         let ii_global = advertise_idle_inhibit
             .then(|| dh.create_global::<MockHostState, ServerIiManager, _>(1, ()));
+        let sb_global = advertise_system_bell
+            .then(|| dh.create_global::<MockHostState, ServerSystemBell, _>(1, ()));
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 1);
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 2);
 
@@ -2413,6 +2462,7 @@ impl ClientDndHarness {
             pc_global,
             ti_global,
             ii_global,
+            sb_global,
             ..Default::default()
         };
 
@@ -2493,6 +2543,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2506,6 +2557,7 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -2527,6 +2579,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2540,6 +2593,7 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -2561,6 +2615,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
         );
         (h, initial_sizes)
     }
@@ -2578,6 +2633,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2591,6 +2647,7 @@ impl ClientDndHarness {
             None,
             false,
             version,
+            false,
             false,
             false,
             false,
@@ -2615,6 +2672,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2635,6 +2693,7 @@ impl ClientDndHarness {
             advertise_pointer_constraints,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2651,6 +2710,7 @@ impl ClientDndHarness {
             false,
             false,
             advertise_text_input,
+            false,
             false,
         )
         .0
@@ -2669,8 +2729,45 @@ impl ClientDndHarness {
             false,
             false,
             advertise_idle_inhibit,
+            false,
         )
         .0
+    }
+
+    fn new_with_system_bell(advertise_system_bell: bool) -> Self {
+        Self::new_with_options(
+            HostDataControlMode::None,
+            5,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            advertise_system_bell,
+        )
+        .0
+    }
+
+    fn publish_system_bell_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerSystemBell, _>(1, ());
+        self.host.sb_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_system_bell_global(&mut self) {
+        if let Some(global) = self.host.sb_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
     }
 
     fn publish_idle_inhibit_global(&mut self) {
@@ -7228,4 +7325,158 @@ fn test_wprsc_idle_inhibit_missing_global_and_dynamic_global_lifecycle() {
         vec![HostIdleInhibitLifecycleReq::Create(proto_a)]
     );
     assert_eq!(h.client.active_idle_inhibitor_count(), 1);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_system_bell_ring_destroyed_surface_and_drop() {
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::SystemBellRequest;
+
+    let mut h = ClientDndHarness::new_with_system_bell(true);
+    let surf_a = h.create_remote_surface(1, 1020);
+    let proto_a = surf_a.id().protocol_id();
+    let cs_a = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1020),
+    };
+    let cs_unknown = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1021),
+    };
+    h.host.sb_reqs.clear();
+    h.host.xdg_reqs.clear();
+
+    // 1. Forwards both `Some(surface)` and `None` without issuing `wl_surface.commit()`.
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: Some(cs_a),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: None,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.sb_reqs,
+        vec![
+            HostSystemBellReq::Ring(Some(proto_a)),
+            HostSystemBellReq::Ring(None),
+        ]
+    );
+    assert!(
+        !h.host.xdg_reqs.iter().any(
+            |req| matches!(req, HostXdgReq::SurfaceCommit { surface_id } if *surface_id == proto_a)
+        ),
+        "Ringing the system bell must not issue an unsolicited wl_surface.commit: {:?}",
+        h.host.xdg_reqs
+    );
+
+    // 2. Unknown or already-destroyed surface falls back cleanly to
+    //    `ring(None)` without passing a dead proxy.
+    h.host.sb_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: Some(cs_unknown),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_a,
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: Some(cs_a),
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.sb_reqs,
+        vec![HostSystemBellReq::Ring(None), HostSystemBellReq::Ring(None)]
+    );
+
+    // 3. `WprsClientState::drop` sends `xdg_system_bell_v1.destroy` via RAII.
+    h.host.sb_reqs.clear();
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+    drop(client);
+    let _ = conn.flush();
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    assert_eq!(host.sb_reqs, vec![HostSystemBellReq::Destroy]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_system_bell_missing_global_and_dynamic_global_lifecycle() {
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::SystemBellRequest;
+
+    // 1. Missing global at startup is a clean no-op.
+    let mut h = ClientDndHarness::new_with_system_bell(false);
+    let surf_a = h.create_remote_surface(1, 1025);
+    let proto_a = surf_a.id().protocol_id();
+    let cs_a = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1025),
+    };
+    assert!(h.client.globals.system_bell.is_none());
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: Some(cs_a),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: None,
+        })));
+    h.sync();
+    assert!(h.host.sb_reqs.is_empty());
+
+    // 2. Dynamic global advertisement binds v1 and enables forwarding.
+    h.publish_system_bell_global();
+    assert!(h.client.globals.system_bell.is_some());
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: Some(cs_a),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: None,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.sb_reqs,
+        vec![
+            HostSystemBellReq::Ring(Some(proto_a)),
+            HostSystemBellReq::Ring(None),
+        ]
+    );
+
+    // 3. Dynamic global removal destroys the proxy via RAII and returns to no-op.
+    h.host.sb_reqs.clear();
+    h.remove_system_bell_global();
+    assert!(h.client.globals.system_bell.is_none());
+    assert_eq!(h.host.sb_reqs, vec![HostSystemBellReq::Destroy]);
+
+    h.host.sb_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: Some(cs_a),
+        })));
+    h.sync();
+    assert!(h.host.sb_reqs.is_empty());
+
+    // 4. Re-advertising binds cleanly again and resumes forwarding.
+    h.publish_system_bell_global();
+    assert!(h.client.globals.system_bell.is_some());
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: Some(cs_a),
+        })));
+    h.sync();
+    assert_eq!(h.host.sb_reqs, vec![HostSystemBellReq::Ring(Some(proto_a))]);
 }

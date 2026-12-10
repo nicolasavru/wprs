@@ -134,6 +134,7 @@ use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplev
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+use smithay_client_toolkit::reexports::protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
@@ -452,6 +453,7 @@ pub struct AppClientState {
     pointer_constraints: Option<ZwpPointerConstraintsV1>,
     text_input_manager: Option<ZwpTextInputManagerV3>,
     idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
+    system_bell: Option<XdgSystemBellV1>,
     single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     viewporter: Option<WpViewporter>,
     outputs: Vec<WlOutput>,
@@ -565,6 +567,7 @@ impl AppClientState {
             && self.pointer_constraints.is_some()
             && self.text_input_manager.is_some()
             && self.idle_inhibit_manager.is_some()
+            && self.system_bell.is_some()
             && self.single_pixel_buffer_manager.is_some()
             && self.viewporter.is_some()
     }
@@ -655,6 +658,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 },
                 "zwp_idle_inhibit_manager_v1" => {
                     state.idle_inhibit_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "xdg_system_bell_v1" => {
+                    state.system_bell = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "wp_single_pixel_buffer_manager_v1" => {
                     state.single_pixel_buffer_manager =
@@ -2056,6 +2062,18 @@ impl Dispatch<ZwpIdleInhibitorV1, ()> for AppClientState {
     }
 }
 
+impl Dispatch<XdgSystemBellV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgSystemBellV1,
+        _event: <XdgSystemBellV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 impl Dispatch<ZwpTextInputV3, u32> for AppClientState {
     fn event(
         state: &mut Self,
@@ -2414,6 +2432,16 @@ impl RemoteApp {
             .flush()
             .expect("Failed to flush create_inhibitor.");
         inhibitor
+    }
+
+    pub fn ring_system_bell(&self, surface: Option<&WlSurface>) {
+        let bell = self
+            .state
+            .system_bell
+            .as_ref()
+            .expect("Remote app has not bound xdg_system_bell_v1.");
+        bell.ring(surface);
+        self.conn.flush().expect("Failed to flush ring.");
     }
 
     pub fn get_fractional_scale(&self, surface: &WlSurface) -> WpFractionalScaleV1 {

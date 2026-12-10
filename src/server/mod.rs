@@ -50,6 +50,7 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::viewporter::ViewporterState;
+use smithay::wayland::xdg_system_bell::XdgSystemBellState;
 
 use crate::compositor_utils;
 use crate::pipe_pump::PipePump;
@@ -346,6 +347,7 @@ pub struct WprsServerState {
     pub pointer_constraints_state: PointerConstraintsManagerState,
     pub text_input_manager_state: TextInputManagerState,
     pub idle_inhibit_manager_state: IdleInhibitManagerState,
+    pub xdg_system_bell_state: XdgSystemBellState,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub toplevel_icon_manager_state: XdgToplevelIconManagerState,
@@ -426,6 +428,7 @@ impl WprsServerState {
             pointer_constraints_state: PointerConstraintsManagerState::new(&dh),
             text_input_manager_state: TextInputManagerState::new(&dh),
             idle_inhibit_manager_state: IdleInhibitManagerState::new(&dh),
+            xdg_system_bell_state: XdgSystemBellState::new::<Self>(&dh),
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             single_pixel_buffer_state: SinglePixelBufferState::new::<Self>(&dh),
             toplevel_icon_manager_state: XdgToplevelIconManagerState::new(&dh),
