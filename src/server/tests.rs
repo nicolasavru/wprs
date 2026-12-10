@@ -2021,3 +2021,43 @@ fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
     roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
     roundtrip_app(&mut display, &mut state, &conn_b, &mut queue_b, &mut app_b);
 }
+
+#[test]
+fn test_order_toplevels_parents_first_preserves_independent_and_topologically_sorts_chains() {
+    use crate::server::client_handlers::order_toplevels_parents_first;
+
+    let s = WlSurfaceId;
+
+    assert_eq!(order_toplevels_parents_first(&[]), Vec::<usize>::new());
+
+    // Independent toplevels preserve input order.
+    let independent = [(s(1), None), (s(2), None), (s(3), None)];
+    assert_eq!(order_toplevels_parents_first(&independent), vec![0, 1, 2]);
+
+    // Child created before parent is reordered after parent.
+    let reversed = [(s(20), Some(s(10))), (s(10), None)];
+    assert_eq!(order_toplevels_parents_first(&reversed), vec![1, 0]);
+
+    // 3-hop chain (e.g., cross-client A -> B -> C) given in reverse order.
+    let chain = [(s(30), Some(s(20))), (s(20), Some(s(10))), (s(10), None)];
+    assert_eq!(order_toplevels_parents_first(&chain), vec![2, 1, 0]);
+
+    // Two children sharing one parent appearing later: parent comes first,
+    // siblings preserve relative order.
+    let shared_parent = [(s(2), Some(s(9))), (s(3), Some(s(9))), (s(9), None)];
+    assert_eq!(order_toplevels_parents_first(&shared_parent), vec![2, 0, 1]);
+
+    // Missing/dead parent does not block or drop the child.
+    let missing_parent = [(s(5), Some(s(999))), (s(6), None)];
+    assert_eq!(order_toplevels_parents_first(&missing_parent), vec![0, 1]);
+
+    // Self-cycle and 2-node cycle terminate and emit every node exactly once.
+    let self_cycle = [(s(1), Some(s(1)))];
+    assert_eq!(order_toplevels_parents_first(&self_cycle), vec![0]);
+
+    let two_cycle = [(s(1), Some(s(2))), (s(2), Some(s(1)))];
+    let cycle_order = order_toplevels_parents_first(&two_cycle);
+    assert_eq!(cycle_order.len(), 2);
+    assert!(cycle_order.contains(&0));
+    assert!(cycle_order.contains(&1));
+}

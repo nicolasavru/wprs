@@ -127,6 +127,54 @@ use crate::server::smithay_handlers::get_surface_z_order;
 use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::touch::ServerTouchState;
 
+/// Orders toplevel indices so every parent toplevel appears before its children
+/// (including cross-client `xdg_foreign` parents), preserving input order among
+/// independent toplevels and breaking any cycle without infinite recursion.
+pub(crate) fn order_toplevels_parents_first(
+    nodes: &[(WlSurfaceId, Option<WlSurfaceId>)],
+) -> Vec<usize> {
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    enum Visit {
+        Unvisited,
+        Visiting,
+        Visited,
+    }
+
+    let index_by_id: HashMap<WlSurfaceId, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, &(id, _))| (id, idx))
+        .collect();
+    let mut state = vec![Visit::Unvisited; nodes.len()];
+    let mut order = Vec::with_capacity(nodes.len());
+    let mut stack = Vec::new();
+
+    for start in 0..nodes.len() {
+        if state[start] != Visit::Unvisited {
+            continue;
+        }
+        let mut current = start;
+        loop {
+            state[current] = Visit::Visiting;
+            stack.push(current);
+            let next_parent = nodes[current]
+                .1
+                .and_then(|parent_id| index_by_id.get(&parent_id).copied())
+                .filter(|&parent_idx| state[parent_idx] == Visit::Unvisited);
+            match next_parent {
+                Some(parent_idx) => current = parent_idx,
+                None => break,
+            }
+        }
+        while let Some(idx) = stack.pop() {
+            state[idx] = Visit::Visited;
+            order.push(idx);
+        }
+    }
+
+    order
+}
+
 pub(crate) enum UnknownSurfaceErr {
     ObjectId(WlSurfaceId),
     Client(ObjectId),
@@ -1334,19 +1382,36 @@ impl WprsServerState {
                 xwayland: self.xwayland_enabled,
             })));
 
-        let roots: Vec<WlSurface> = self
+        let toplevel_surfaces: Vec<WlSurface> = self
             .xdg_shell_state
             .toplevel_surfaces()
             .iter()
             .map(|surface| surface.wl_surface().clone())
-            .chain(
-                self.xdg_shell_state
-                    .popup_surfaces()
-                    .iter()
-                    .map(|surface| surface.wl_surface().clone()),
-            )
             .collect();
-        for root in &roots {
+        let toplevel_nodes: Vec<(WlSurfaceId, Option<WlSurfaceId>)> = self
+            .xdg_shell_state
+            .toplevel_surfaces()
+            .iter()
+            .map(|toplevel| {
+                let id = WlSurfaceId::from_surface(toplevel.wl_surface());
+                let parent_id = toplevel
+                    .parent()
+                    .filter(Resource::is_alive)
+                    .map(|parent| WlSurfaceId::from_surface(&parent));
+                (id, parent_id)
+            })
+            .collect();
+        let toplevel_order = order_toplevels_parents_first(&toplevel_nodes);
+        let popup_surfaces: Vec<WlSurface> = self
+            .xdg_shell_state
+            .popup_surfaces()
+            .iter()
+            .map(|surface| surface.wl_surface().clone())
+            .collect();
+        for idx in toplevel_order {
+            self.sync_surface_tree(&toplevel_surfaces[idx]);
+        }
+        for root in &popup_surfaces {
             self.sync_surface_tree(root);
         }
 

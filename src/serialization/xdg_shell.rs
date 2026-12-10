@@ -88,7 +88,7 @@ pub fn normalize_toplevel_tag_string(value: String) -> Option<String> {
 
 #[derive(Debug, Default, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct XdgToplevelState {
-    pub parent: Option<WlSurfaceId>,
+    pub parent: Option<ClientSurface>,
     pub title: Option<String>,
     pub app_id: Option<String>,
     pub tag: Option<String>,
@@ -248,6 +248,10 @@ pub enum ToplevelRequestPayload {
     /// host `xdg_dialog_v1`; `Dialog` keeps a modeless dialog; `Modal` marks it
     /// modal).
     SetDialogHint(DialogHint),
+    /// Immediate `xdg_toplevel.set_parent` or `zxdg_imported_v2.set_parent_of`
+    /// parent update (may reference a toplevel owned by another remote client;
+    /// `None` clears the parent).
+    SetParent(Option<ClientSurface>),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]

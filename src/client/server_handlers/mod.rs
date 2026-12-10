@@ -49,6 +49,7 @@ impl WprsClientState {
         self.remove_idle_inhibitors_for_client(client);
         self.remove_keyboard_shortcuts_inhibit_for_client(client);
         self.input.clear_cursor_for_client(client);
+        self.clear_toplevel_children_of_client(client);
         if let Some(mut remote_client) = self.remote_display.clients.remove(&client) {
             subsurface::detach_all_subsurfaces(&mut remote_client.surfaces);
         }

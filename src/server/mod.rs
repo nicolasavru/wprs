@@ -73,6 +73,7 @@ use crate::serialization::wayland::ToplevelIcon;
 use crate::serialization::wayland::ToplevelIconUpdate;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::server::proto_conv::SurfaceStateExt;
+use crate::server::proto_conv::WlSurfaceIdExt;
 use crate::sharding_compression::ShardingCompressor;
 use crate::utils::SerialMap;
 
@@ -94,6 +95,7 @@ use smithay_handlers::TabletManagerState;
 use smithay_handlers::TextInputManagerState;
 use smithay_handlers::XdgActivationManagerState;
 use smithay_handlers::XdgDialogManagerState;
+use smithay_handlers::XdgForeignManagerState;
 use smithay_handlers::XdgToplevelIconManagerState;
 pub(crate) use sync_tree::DrainedDirtySync;
 pub(crate) use sync_tree::SyncTreeTracker;
@@ -295,6 +297,10 @@ pub(crate) fn fallback_fractional_scale(
 }
 
 fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface) {
+    // Revoke any `xdg_foreign` exports and clear invalidated foreign child
+    // parents before entering `with_states` (avoiding nested surface locks) and
+    // before emitting `SurfaceRequestPayload::Destroyed`.
+    state.on_xdg_foreign_surface_destroyed(WlSurfaceId::from_surface(surface));
     let surface_id = compositor::with_states(surface, |surface_data| {
         let surface_state = &surface_data
             .data_map
@@ -375,6 +381,7 @@ pub struct WprsServerState {
     pub toplevel_icon_manager_state: XdgToplevelIconManagerState,
     pub xdg_toplevel_tag_manager: XdgToplevelTagManager,
     pub xdg_dialog_manager_state: XdgDialogManagerState,
+    pub xdg_foreign_state: XdgForeignManagerState,
     pub activation_manager_state: XdgActivationManagerState,
     pub fixes_state: FixesState,
     pub(crate) pipe_pump: PipePump<Self>,
@@ -465,6 +472,7 @@ impl WprsServerState {
             toplevel_icon_manager_state: XdgToplevelIconManagerState::new(&dh),
             xdg_toplevel_tag_manager: XdgToplevelTagManager::new::<Self>(&dh),
             xdg_dialog_manager_state: XdgDialogManagerState::new(&dh),
+            xdg_foreign_state: XdgForeignManagerState::new(&dh),
             activation_manager_state: XdgActivationManagerState::new(&dh),
             fixes_state: FixesState::new::<Self>(&dh),
             pipe_pump,

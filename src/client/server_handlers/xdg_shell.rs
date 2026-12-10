@@ -14,9 +14,13 @@
 
 //! XDG toplevel and popup request handlers.
 
+use smithay_client_toolkit::shell::xdg::window::Window;
+
 use crate::client::Role;
 use crate::client::WprsClientState;
 use crate::prelude::*;
+use crate::serialization::ClientId;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::xdg_shell;
 use crate::serialization::xdg_shell::PopupRequest;
 use crate::serialization::xdg_shell::PopupRequestPayload;
@@ -24,6 +28,91 @@ use crate::serialization::xdg_shell::ToplevelRequest;
 use crate::serialization::xdg_shell::ToplevelRequestPayload;
 
 impl WprsClientState {
+    pub(super) fn resolve_toplevel_parent(
+        &self,
+        child: ClientSurface,
+        parent: Option<ClientSurface>,
+    ) -> (Option<ClientSurface>, Option<Window>) {
+        let Some(parent) = parent else {
+            return (None, None);
+        };
+        if parent == child || self.remote_display.would_create_parent_cycle(child, parent) {
+            return (None, None);
+        }
+        let parent_window = self.remote_display.toplevel_window(parent);
+        (Some(parent), parent_window)
+    }
+
+    pub(super) fn materialize_pending_children_for_parent(&mut self, parent: ClientSurface) {
+        let Some(parent_window) = self.remote_display.toplevel_window(parent) else {
+            return;
+        };
+        let waiting_children: Vec<ClientSurface> = self
+            .remote_display
+            .clients
+            .iter()
+            .flat_map(|(&client_id, client)| {
+                client
+                    .surfaces
+                    .iter()
+                    .filter_map(move |(&surface_id, surface)| {
+                        let toplevel = surface.xdg_toplevel().ok()?;
+                        (toplevel.desired_parent == Some(parent)
+                            && toplevel.applied_parent != Some(parent))
+                        .then_some(ClientSurface {
+                            client: client_id,
+                            surface: surface_id,
+                        })
+                    })
+            })
+            .collect();
+
+        for child in waiting_children {
+            if child == parent || self.remote_display.would_create_parent_cycle(child, parent) {
+                continue;
+            }
+            if let Some(client) = self.remote_display.clients.get_mut(&child.client)
+                && let Some(surface) = client.surfaces.get_mut(&child.surface)
+                && let Some(Role::XdgToplevel(toplevel)) = &mut surface.role
+            {
+                toplevel.apply_parent_update(Some(parent), Some(&parent_window));
+            }
+        }
+    }
+
+    pub(super) fn clear_toplevel_children_of_surface(&mut self, destroyed: ClientSurface) {
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role
+                    && (toplevel.desired_parent == Some(destroyed)
+                        || toplevel.applied_parent == Some(destroyed))
+                {
+                    toplevel.apply_parent_update(None, None);
+                }
+            }
+        }
+    }
+
+    pub(super) fn clear_toplevel_children_of_client(&mut self, disconnected: ClientId) {
+        for (&client_id, client) in &mut self.remote_display.clients {
+            if client_id == disconnected {
+                continue;
+            }
+            for surface in client.surfaces.values_mut() {
+                if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role
+                    && (toplevel
+                        .desired_parent
+                        .is_some_and(|parent| parent.client == disconnected)
+                        || toplevel
+                            .applied_parent
+                            .is_some_and(|parent| parent.client == disconnected))
+                {
+                    toplevel.apply_parent_update(None, None);
+                }
+            }
+        }
+    }
+
     #[instrument(skip(self), level = "debug")]
     pub(super) fn handle_toplevel(&mut self, request: ToplevelRequest) -> Result<()> {
         if matches!(request.payload, ToplevelRequestPayload::Destroyed) {
@@ -33,6 +122,22 @@ impl WprsClientState {
             // `surface.role` before `handle_surface_destroy`: child
             // `wl_subsurface`s must be destroyed before the parent `wl_surface`.
             self.handle_surface_destroy(request.surface);
+            return Ok(());
+        }
+
+        if let ToplevelRequestPayload::SetParent(parent) = request.payload {
+            let child = request.surface;
+            let (desired_parent, parent_window) = self.resolve_toplevel_parent(child, parent);
+            let Some(client) = self.remote_display.clients.get_mut(&child.client) else {
+                return Ok(());
+            };
+            let Ok(surface) = client.surface(&child.surface) else {
+                warn!("Received SetParent request for unknown surface.");
+                return Ok(());
+            };
+            if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
+                toplevel.apply_parent_update(desired_parent, parent_window.as_ref());
+            }
             return Ok(());
         }
 
@@ -53,7 +158,9 @@ impl WprsClientState {
 
         if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
             match request.payload {
-                ToplevelRequestPayload::Destroyed => unreachable!(),
+                ToplevelRequestPayload::Destroyed | ToplevelRequestPayload::SetParent(_) => {
+                    unreachable!()
+                },
                 ToplevelRequestPayload::SetMaximized => {
                     toplevel.local_window.set_maximized();
                 },
