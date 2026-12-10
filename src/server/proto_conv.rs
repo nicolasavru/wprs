@@ -217,6 +217,7 @@ impl XdgPopupStateExt for XdgPopupState {
             ),
             positioner: XdgPositioner::from_smithay(positioner),
             grab_requested: false,
+            reposition_token: None,
         })
     }
 }

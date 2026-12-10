@@ -1448,6 +1448,13 @@ impl MockHost {
         self.state.popups[idx].with_pending_state(|state| state.geometry)
     }
 
+    pub fn dismiss_popup(&mut self, idx: usize) {
+        self.state.popups[idx].send_popup_done();
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
     pub fn pointer_motion(&mut self, surface: &WlSurface, x: f64, y: f64) {
         let pointer = self
             .state

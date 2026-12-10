@@ -377,8 +377,18 @@ impl popup::PopupHandler for WprsClientState {
             ))));
     }
 
-    fn done(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _popup: &popup::Popup) {
-        // TODO?
+    #[instrument(skip_all, level = "debug")]
+    fn done(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, popup: &popup::Popup) {
+        let Some(&ClientSurface {
+            surface: surface_id,
+            ..
+        }) = self.object_bimap.get_by_right(&popup.wl_surface().id())
+        else {
+            return;
+        };
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::Popup(PopupEvent::Done(surface_id))));
     }
 }
 
