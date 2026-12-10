@@ -40,7 +40,9 @@ use crate::compositor_utils;
 use crate::prelude::*;
 use crate::serialization::Request;
 use crate::serialization::SendType;
+use crate::serialization::geometry::Point;
 use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::Region;
 use crate::serialization::wayland::Role;
 use crate::serialization::wayland::SubSurfaceState;
 use crate::serialization::wayland::SubsurfacePosition;
@@ -48,10 +50,15 @@ use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::Transform;
+use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::server::DrainedDirtySync;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
+use crate::server::proto_conv::FromSmithay;
+use crate::server::proto_conv::IntoSmithay;
+use crate::server::proto_conv::SurfaceStateExt;
+use crate::server::proto_conv::WlSurfaceIdExt;
 
 impl CompositorHandler for WprsServerState {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -75,12 +82,13 @@ pub fn get_child_positions(surface: &WlSurface) -> Vec<SubsurfacePosition> {
         .map(|child| {
             compositor::with_states(child, |surface_data| SubsurfacePosition {
                 id: WlSurfaceId::from_surface_data(surface_data),
-                position: surface_data
-                    .cached_state
-                    .get::<SubsurfaceCachedState>()
-                    .pending()
-                    .location
-                    .into(),
+                position: Point::from_smithay(
+                    surface_data
+                        .cached_state
+                        .get::<SubsurfaceCachedState>()
+                        .pending()
+                        .location,
+                ),
             })
         })
         .collect()
@@ -93,8 +101,8 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     // TODO: https://github.com/Smithay/smithay/issues/538 - move into commit.
     let parent = compositor::get_parent(surface);
     let sync = parent.is_some() && compositor::is_sync_subsurface(surface);
-    let parent_id = parent.as_ref().map(WlSurfaceId::new);
-    let surface_id = WlSurfaceId::new(surface);
+    let parent_id = parent.as_ref().map(WlSurfaceId::from_surface);
+    let surface_id = WlSurfaceId::from_surface(surface);
 
     // Smithay's `Transaction::apply` commits synchronized descendants before
     // their desynchronized parent: each sync descendant sends its buffer/Commit
@@ -150,8 +158,14 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
 
 #[instrument(skip_all, level = "debug")]
 pub fn set_regions(surface_attributes: &SurfaceAttributes, surface_state: &mut SurfaceState) {
-    surface_state.input_region = surface_attributes.input_region.as_ref().map(Into::into);
-    surface_state.opaque_region = surface_attributes.opaque_region.as_ref().map(Into::into);
+    surface_state.input_region = surface_attributes
+        .input_region
+        .as_ref()
+        .map(Region::from_smithay);
+    surface_state.opaque_region = surface_attributes
+        .opaque_region
+        .as_ref()
+        .map(Region::from_smithay);
 }
 
 #[instrument(skip_all, level = "debug")]
@@ -160,11 +174,12 @@ pub fn set_transformation(
     surface_state: &mut SurfaceState,
 ) {
     surface_state.buffer_scale = surface_attributes.buffer_scale;
-    surface_state.buffer_transform = Some(surface_attributes.buffer_transform.into());
+    surface_state.buffer_transform =
+        Some(Transform::from_smithay(surface_attributes.buffer_transform));
 }
 
 pub fn set_viewport_state(viewport_state: &ViewportCachedState, surface_state: &mut SurfaceState) {
-    surface_state.viewport_state = Some(viewport_state.into());
+    surface_state.viewport_state = Some(ViewportState::from_smithay(viewport_state));
 }
 
 #[allow(clippy::iter_with_drain)]
@@ -261,12 +276,13 @@ pub fn commit_impl(
         Some(Role::Cursor(_)) => {},
         Some(Role::SubSurface(subsurface_state)) => {
             subsurface_state.sync = sync;
-            subsurface_state.location = surface_data
-                .cached_state
-                .get::<SubsurfaceCachedState>()
-                .pending()
-                .location
-                .into();
+            subsurface_state.location = Point::from_smithay(
+                surface_data
+                    .cached_state
+                    .get::<SubsurfaceCachedState>()
+                    .pending()
+                    .location,
+            );
         },
         Some(Role::XdgToplevel(toplevel_state)) => {
             set_xdg_toplevel_attributes(surface_data, toplevel_state).location(loc!())?;
@@ -284,7 +300,7 @@ pub fn commit_impl(
     match &surface_attributes.buffer {
         Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
             compositor_utils::with_buffer_contents(buffer, |data, spec| {
-                surface_state.set_buffer(&spec, data, &mut state.compressor)
+                surface_state.set_smithay_buffer(&spec, data, &mut state.compressor)
             })
             .location(loc!())?
             .location(loc!())?;
@@ -321,7 +337,7 @@ pub fn commit_impl(
         surface_state
             .buffer_transform
             .unwrap_or(Transform::Normal)
-            .into(),
+            .into_smithay(),
         surface_state.viewport_state.as_ref(),
         buffer_size,
     );

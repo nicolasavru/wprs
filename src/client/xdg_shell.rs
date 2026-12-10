@@ -26,6 +26,7 @@ use smithay_client_toolkit::shell::xdg::window::WindowDecorations;
 use crate::client::RemoteSurface;
 use crate::client::Role;
 use crate::client::WprsClientState;
+use crate::client::proto_conv::IntoSctk;
 use crate::prelude::*;
 use crate::serialization::geometry::Size;
 use crate::serialization::wayland::SurfaceState;
@@ -132,7 +133,7 @@ impl RemoteXdgToplevel {
         if self.decoration_mode != mode {
             self.decoration_mode = mode;
             self.local_window
-                .request_decoration_mode(mode.map(Into::into));
+                .request_decoration_mode(mode.map(IntoSctk::into_sctk));
         }
     }
 

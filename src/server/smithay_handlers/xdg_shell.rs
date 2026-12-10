@@ -43,6 +43,8 @@ use crate::prelude::*;
 use crate::serialization;
 use crate::serialization::Request;
 use crate::serialization::SendType;
+use crate::serialization::geometry::Rectangle;
+use crate::serialization::geometry::Size;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::Role;
 use crate::serialization::wayland::SurfaceRequest;
@@ -62,6 +64,11 @@ use crate::serialization::xdg_shell::XdgSurfaceState;
 use crate::serialization::xdg_shell::XdgToplevelState;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
+use crate::server::proto_conv::ClientIdExt;
+use crate::server::proto_conv::FromSmithay;
+use crate::server::proto_conv::TryFromSmithay;
+use crate::server::proto_conv::WlSurfaceIdExt;
+use crate::server::proto_conv::XdgPopupStateExt;
 
 #[instrument(skip_all, level = "debug")]
 pub fn set_xdg_surface_attributes(surface_data: &SurfaceData, surface_state: &mut SurfaceState) {
@@ -70,12 +77,9 @@ pub fn set_xdg_surface_attributes(surface_data: &SurfaceData, surface_state: &mu
         let surface_cached_state = guard.current();
 
         let xdg_surface_state = XdgSurfaceState {
-            window_geometry: surface_cached_state
-                .geometry
-                .as_ref()
-                .map(|geometry| (*geometry).into()),
-            max_size: surface_cached_state.max_size.into(),
-            min_size: surface_cached_state.min_size.into(),
+            window_geometry: surface_cached_state.geometry.map(Rectangle::from_smithay),
+            max_size: Size::from_smithay(surface_cached_state.max_size),
+            min_size: Size::from_smithay(surface_cached_state.min_size),
         };
         surface_state.xdg_surface_state = Some(xdg_surface_state);
     }
@@ -94,7 +98,10 @@ pub fn set_xdg_toplevel_attributes(
         .unwrap();
     // Be careful about not moving objects out of
     // toplevel_attributes here.
-    toplevel_state.parent = toplevel_attributes.parent.as_ref().map(WlSurfaceId::new);
+    toplevel_state.parent = toplevel_attributes
+        .parent
+        .as_ref()
+        .map(WlSurfaceId::from_surface);
     toplevel_state.title.clone_from(&toplevel_attributes.title);
     toplevel_state
         .app_id
@@ -123,8 +130,8 @@ impl WprsServerState {
             .writer()
             .send(SendType::Object(Request::Toplevel(ToplevelRequest {
                 surface: ClientSurface {
-                    client: serialization::ClientId::new(&client),
-                    surface: WlSurfaceId::new(surface),
+                    client: serialization::ClientId::from_client(&client),
+                    surface: WlSurfaceId::from_surface(surface),
                 },
                 payload,
             })))
@@ -247,7 +254,7 @@ impl XdgShellHandler for WprsServerState {
             .or_insert_with(|| popup.clone());
 
         // Uses with_states internally and with_states is not reentrant.
-        let popup_state = log_and_return!(XdgPopupState::new(&popup, &positioner));
+        let popup_state = log_and_return!(XdgPopupState::from_popup(&popup, &positioner));
         compositor::with_states(popup.wl_surface(), |surface_data| {
             let surface_state = &mut surface_data
                 .data_map
@@ -304,8 +311,8 @@ impl XdgShellHandler for WprsServerState {
                 .writer()
                 .send(SendType::Object(Request::Popup(PopupRequest {
                     surface: ClientSurface {
-                        client: serialization::ClientId::new(&client),
-                        surface: WlSurfaceId::new(popup.wl_surface()),
+                        client: serialization::ClientId::from_client(&client),
+                        surface: WlSurfaceId::from_surface(popup.wl_surface()),
                     },
                     payload: PopupRequestPayload::Destroyed,
                 })));
@@ -416,7 +423,7 @@ impl XdgShellHandler for WprsServerState {
         popup.send_repositioned(token);
 
         let surface = popup.wl_surface();
-        let xdg_positioner = XdgPositioner::new(&positioner);
+        let xdg_positioner = XdgPositioner::from_smithay(&positioner);
         compositor::with_states(surface, |surface_data| {
             let locked_state = surface_data
                 .data_map
@@ -451,7 +458,7 @@ impl XdgDecorationHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: XdgDecorationMode) {
-        let mode: Option<DecorationMode> = mode.try_into().log(loc!()).ok();
+        let mode: Option<DecorationMode> = DecorationMode::try_from_smithay(mode).log(loc!()).ok();
         if mode.is_some() {
             self.set_decoration_mode(toplevel.wl_surface(), mode);
         };
@@ -488,7 +495,8 @@ impl KdeDecorationHandler for WprsServerState {
             decoration.mode(mode);
         }
 
-        let mode: Option<DecorationMode> = mode.and_then(|m| m.try_into().log(loc!()).ok());
+        let mode: Option<DecorationMode> =
+            mode.and_then(|m| DecorationMode::try_from_smithay(m).log(loc!()).ok());
         if mode.is_some() {
             self.set_decoration_mode(surface, mode);
         };

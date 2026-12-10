@@ -124,6 +124,8 @@ use tracing::Span;
 
 use crate::args;
 use crate::buffer_pointer::BufferPointer;
+use crate::client::proto_conv::FromSctk;
+use crate::client::proto_conv::IntoSctk;
 use crate::client_utils::FrameDamage;
 use crate::client_utils::SeatObject;
 use crate::prelude::*;
@@ -131,6 +133,8 @@ use crate::serialization;
 use crate::serialization::geometry::Point;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::KeyState;
+use crate::serialization::wayland::OutputInfo;
+use crate::server::proto_conv::TryFromSmithay;
 use crate::xwayland_xdg_shell::compositor::DecorationBehavior;
 use crate::xwayland_xdg_shell::compositor::X11Parent;
 use crate::xwayland_xdg_shell::compositor::X11ParentForPopup;
@@ -310,19 +314,22 @@ impl OutputHandler for WprsState {
     #[instrument(skip(self, _conn, _qh), level = "debug")]
     fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: WlOutput) {
         let output_info = self.output_state().info(&output).unwrap();
-        self.compositor_state.new_output(output_info.into());
+        self.compositor_state
+            .new_output(OutputInfo::from_sctk(output_info));
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
     fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: WlOutput) {
         let output_info = self.output_state().info(&output).unwrap();
-        self.compositor_state.update_output(output_info.into());
+        self.compositor_state
+            .update_output(OutputInfo::from_sctk(output_info));
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
     fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: WlOutput) {
         let output_info = self.output_state().info(&output).unwrap();
-        self.compositor_state.destroy_output(output_info.into());
+        self.compositor_state
+            .destroy_output(OutputInfo::from_sctk(output_info));
     }
 }
 
@@ -987,7 +994,7 @@ impl XWaylandBuffer {
                 metadata.width,
                 metadata.height,
                 metadata.stride,
-                metadata.format.into(),
+                metadata.format.into_sctk(),
             )
             .location(loc!())?
             .0;
@@ -1012,7 +1019,7 @@ impl XWaylandBuffer {
                         self.metadata.width,
                         self.metadata.height,
                         self.metadata.stride,
-                        self.metadata.format.into(),
+                        self.metadata.format.into_sctk(),
                     )
                     .location(loc!())?
                     .0;
@@ -1033,7 +1040,7 @@ impl XWaylandSurface {
         pool: &mut SlotPool,
     ) -> Result<()> {
         let metadata =
-            serialization::wayland::BufferMetadata::try_from(metadata).location(loc!())?;
+            serialization::wayland::BufferMetadata::try_from_smithay(metadata).location(loc!())?;
         let buffer = match &mut self.buffer {
             // Surface was previously committed.
             Some(buffer) => {

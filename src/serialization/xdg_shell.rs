@@ -14,23 +14,12 @@
 
 use std::fmt::Debug;
 use std::num::NonZeroU32;
+use std::ops::BitOr;
 
 use rkyv::Archive;
 use rkyv::Deserialize;
 use rkyv::Serialize;
-use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
-use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
-use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::Mode as KdeDecorationMode;
-use smithay::wayland::shell::xdg::PopupSurface;
-use smithay::wayland::shell::xdg::PositionerState;
-use smithay::wayland::shell::xdg::ToplevelStateSet;
-use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
-use smithay_client_toolkit::shell::xdg::popup::ConfigureKind;
-use smithay_client_toolkit::shell::xdg::popup::PopupConfigure as SctkPopupConfigure;
-use smithay_client_toolkit::shell::xdg::window::DecorationMode as SctkDecorationMode;
-use smithay_client_toolkit::shell::xdg::window::WindowConfigure;
 
-use crate::prelude::*;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::geometry::Size;
@@ -51,23 +40,6 @@ pub struct XdgPositioner {
     pub parent_configure: Option<u32>,
 }
 
-impl XdgPositioner {
-    pub fn new(positioner: &PositionerState) -> Self {
-        Self {
-            width: positioner.rect_size.w,
-            height: positioner.rect_size.h,
-            anchor_rect: positioner.anchor_rect.into(),
-            anchor_edges: positioner.anchor_edges.into(),
-            gravity: positioner.gravity.into(),
-            constraint_adjustment: positioner.constraint_adjustment.into(),
-            offset: positioner.offset.into(),
-            reactive: positioner.reactive,
-            parent_size: positioner.parent_size.map(Into::into),
-            parent_configure: positioner.parent_configure.map(Into::into),
-        }
-    }
-}
-
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct XdgSurfaceState {
     pub window_geometry: Option<Rectangle<i32>>,
@@ -79,55 +51,6 @@ pub struct XdgSurfaceState {
 pub enum DecorationMode {
     Client,
     Server,
-}
-
-impl From<DecorationMode> for XdgDecorationMode {
-    fn from(decoration_mode: DecorationMode) -> Self {
-        match decoration_mode {
-            DecorationMode::Client => Self::ClientSide,
-            DecorationMode::Server => Self::ServerSide,
-        }
-    }
-}
-
-impl From<DecorationMode> for SctkDecorationMode {
-    fn from(decoration_mode: DecorationMode) -> Self {
-        match decoration_mode {
-            DecorationMode::Client => Self::Client,
-            DecorationMode::Server => Self::Server,
-        }
-    }
-}
-
-impl From<SctkDecorationMode> for DecorationMode {
-    fn from(decoration_mode: SctkDecorationMode) -> Self {
-        match decoration_mode {
-            SctkDecorationMode::Client => Self::Client,
-            SctkDecorationMode::Server => Self::Server,
-        }
-    }
-}
-
-impl TryFrom<XdgDecorationMode> for DecorationMode {
-    type Error = anyhow::Error;
-    fn try_from(decoration_mode: XdgDecorationMode) -> Result<Self> {
-        match decoration_mode {
-            XdgDecorationMode::ClientSide => Ok(Self::Client),
-            XdgDecorationMode::ServerSide => Ok(Self::Server),
-            _ => Err(anyhow!("unknown decoration mode {decoration_mode:?}")),
-        }
-    }
-}
-
-impl TryFrom<KdeDecorationMode> for DecorationMode {
-    type Error = anyhow::Error;
-    fn try_from(decoration_mode: KdeDecorationMode) -> Result<Self> {
-        match decoration_mode {
-            KdeDecorationMode::Client => Ok(Self::Client),
-            KdeDecorationMode::Server => Ok(Self::Server),
-            _ => Err(anyhow!("unknown decoration mode {decoration_mode:?}")),
-        }
-    }
 }
 
 #[derive(Debug, Default, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
@@ -147,48 +70,68 @@ pub struct XdgPopupState {
     pub grab_requested: bool,
 }
 
-impl XdgPopupState {
-    pub fn new(popup: &PopupSurface, positioner: &PositionerState) -> Result<Self> {
-        Ok(Self {
-            parent_surface_id: WlSurfaceId::new(&popup.get_parent_surface().location(loc!())?),
-            positioner: XdgPositioner::new(positioner),
-            grab_requested: false,
-        })
+/// Wire bitmask matching `wayland_csd_frame::WindowState` bits.
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct WindowState(u16);
+
+impl WindowState {
+    pub const EMPTY: Self = Self(0);
+    pub const MAXIMIZED: Self = Self(1 << 0);
+    pub const FULLSCREEN: Self = Self(1 << 1);
+    pub const RESIZING: Self = Self(1 << 2);
+    pub const ACTIVATED: Self = Self(1 << 3);
+    pub const TILED_LEFT: Self = Self(1 << 4);
+    pub const TILED_RIGHT: Self = Self(1 << 5);
+    pub const TILED_TOP: Self = Self(1 << 6);
+    pub const TILED_BOTTOM: Self = Self(1 << 7);
+    pub const SUSPENDED: Self = Self(1 << 8);
+
+    const ALL_KNOWN_BITS: u16 = Self::MAXIMIZED.0
+        | Self::FULLSCREEN.0
+        | Self::RESIZING.0
+        | Self::ACTIVATED.0
+        | Self::TILED_LEFT.0
+        | Self::TILED_RIGHT.0
+        | Self::TILED_TOP.0
+        | Self::TILED_BOTTOM.0
+        | Self::SUSPENDED.0;
+
+    #[inline]
+    pub const fn from_bits(bits: u16) -> Option<Self> {
+        if (bits & !Self::ALL_KNOWN_BITS) == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn from_bits_truncate(bits: u16) -> Self {
+        Self(bits & Self::ALL_KNOWN_BITS)
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
-pub struct WindowState(u16);
+impl BitOr for WindowState {
+    type Output = Self;
 
-impl From<WindowState> for ToplevelStateSet {
-    fn from(window_state: WindowState) -> Self {
-        let mut states = Self::default();
-        let window_states = CsdWindowState::from_bits(window_state.0).unwrap();
-        if window_states.contains(CsdWindowState::MAXIMIZED) {
-            states.set(State::Maximized);
-        };
-        if window_states.contains(CsdWindowState::FULLSCREEN) {
-            states.set(State::Fullscreen);
-        };
-        if window_states.contains(CsdWindowState::RESIZING) {
-            states.set(State::Resizing);
-        };
-        if window_states.contains(CsdWindowState::ACTIVATED) {
-            states.set(State::Activated);
-        };
-        if window_states.contains(CsdWindowState::TILED_LEFT) {
-            states.set(State::TiledLeft);
-        };
-        if window_states.contains(CsdWindowState::TILED_RIGHT) {
-            states.set(State::TiledRight);
-        };
-        if window_states.contains(CsdWindowState::TILED_TOP) {
-            states.set(State::TiledTop);
-        };
-        if window_states.contains(CsdWindowState::TILED_BOTTOM) {
-            states.set(State::TiledBottom);
-        };
-        states
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
     }
 }
 
@@ -199,18 +142,6 @@ pub struct ToplevelConfigure {
     pub suggested_bounds: Option<Size<u32>>,
     pub decoration_mode: DecorationMode,
     pub state: WindowState,
-}
-
-impl ToplevelConfigure {
-    pub fn from_smithay(surface_id: &WlSurfaceId, configure: WindowConfigure) -> Self {
-        Self {
-            surface_id: *surface_id,
-            new_size: configure.new_size.into(),
-            suggested_bounds: configure.suggested_bounds.map(Into::into),
-            decoration_mode: configure.decoration_mode.into(),
-            state: WindowState(configure.state.bits()),
-        }
-    }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
@@ -225,17 +156,6 @@ pub enum PopupConfigureKind {
     Reposition { token: u32 },
 }
 
-impl From<ConfigureKind> for PopupConfigureKind {
-    fn from(kind: ConfigureKind) -> Self {
-        match kind {
-            ConfigureKind::Initial => Self::Initial,
-            ConfigureKind::Reactive => Self::Reactive,
-            ConfigureKind::Reposition { token } => Self::Reposition { token },
-            other => unreachable!("unexpected smithay-client-toolkit ConfigureKind: {other:?}"),
-        }
-    }
-}
-
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct PopupConfigure {
     pub surface_id: WlSurfaceId,
@@ -243,18 +163,6 @@ pub struct PopupConfigure {
     pub width: i32,
     pub height: i32,
     pub kind: PopupConfigureKind,
-}
-
-impl PopupConfigure {
-    pub fn from_smithay(surface_id: &WlSurfaceId, configure: SctkPopupConfigure) -> Self {
-        Self {
-            surface_id: *surface_id,
-            position: configure.position.into(),
-            width: configure.width,
-            height: configure.height,
-            kind: configure.kind.into(),
-        }
-    }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]

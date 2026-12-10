@@ -29,7 +29,13 @@ impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
     pub(super) fn handle_cursor_image(&mut self, cursor_image: CursorImage) -> Result<()> {
         // TODO: support multiple seats
-        let Some(themed_pointer) = self.seat_objects.last().location(loc!())?.pointer.as_ref()
+        let Some(themed_pointer) = self
+            .input
+            .seat_objects
+            .last()
+            .location(loc!())?
+            .pointer
+            .as_ref()
         else {
             warn!("State has no pointer capability, ignoring cursor image.");
             return Ok(());
@@ -61,7 +67,7 @@ impl WprsClientState {
                         RemoteSurface::new(
                             client.id,
                             surface,
-                            &self.compositor_state,
+                            &self.globals.compositor_state,
                             &self.qh,
                             &mut self.object_bimap,
                         )
@@ -69,7 +75,7 @@ impl WprsClientState {
                     .location(loc!())?;
                 remote_surface.role = Some(Role::Cursor);
                 themed_pointer.pointer().set_cursor(
-                    self.last_enter_serial,
+                    self.input.last_enter_serial,
                     Some(remote_surface.wl_surface()),
                     hotspot.x,
                     hotspot.y,

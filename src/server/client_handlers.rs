@@ -85,6 +85,7 @@ use crate::serialization::xdg_shell::ToplevelEvent;
 use crate::server::ClientSession;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
+use crate::server::proto_conv::IntoSmithay;
 use crate::server::smithay_handlers::DndGrab;
 use crate::server::smithay_handlers::RemoteDndSource;
 
@@ -154,7 +155,7 @@ impl WprsServerState {
                         self,
                         Some((surface, (0 as f64, 0 as f64).into())),
                         &MotionEvent {
-                            location: event.position.into(),
+                            location: event.position.into_smithay(),
                             serial,
                             time,
                         },
@@ -192,7 +193,7 @@ impl WprsServerState {
                         self,
                         None,
                         &MotionEvent {
-                            location: event.position.into(),
+                            location: event.position.into_smithay(),
                             serial,
                             time,
                         },
@@ -204,7 +205,7 @@ impl WprsServerState {
                         self,
                         Some((surface, (0 as f64, 0 as f64).into())),
                         &MotionEvent {
-                            location: event.position.into(),
+                            location: event.position.into_smithay(),
                             serial: 0.into(), // unused
                             time,
                         },
@@ -253,7 +254,7 @@ impl WprsServerState {
                         .v120(Axis::Vertical, vertical.discrete);
 
                     if let Some(source) = source {
-                        axis_frame = axis_frame.source(source.into());
+                        axis_frame = axis_frame.source(source.into_smithay());
                     }
                     if horizontal.stop {
                         axis_frame = axis_frame.stop(Axis::Horizontal);
@@ -497,11 +498,11 @@ impl WprsServerState {
             );
             surface.with_pending_state(|ref mut state| {
                 state.size = size;
-                state.states = configure.state.into();
+                state.states = configure.state.into_smithay();
                 // TODO: probably set this, see also other TODO related to
                 // fullscreen output.
                 state.fullscreen_output = None;
-                state.decoration_mode = Some(configure.decoration_mode.into());
+                state.decoration_mode = Some(configure.decoration_mode.into_smithay());
             });
             surface.send_configure();
             debug!("sent configure to surface {surface:?}");
@@ -534,7 +535,7 @@ impl WprsServerState {
         debug!("matched surface {surface_id:?}");
         surface.with_pending_state(|ref mut state| {
             state.geometry = Rectangle::new(
-                configure.position.into(),
+                configure.position.into_smithay(),
                 (configure.width, configure.height).into(),
             );
         });
@@ -601,8 +602,8 @@ impl WprsServerState {
                             output.name.clone().unwrap_or("None".to_string())
                         ),
                         PhysicalProperties {
-                            size: output.physical_size.into(),
-                            subpixel: output.subpixel.into(),
+                            size: output.physical_size.into_smithay(),
+                            subpixel: output.subpixel.into_smithay(),
                             make: output.make.clone(),
                             model: output.model.clone(),
                             serial_number: String::new(),
@@ -947,7 +948,7 @@ impl WprsServerState {
                             (0 as f64, 0 as f64).into(),
                         )),
                         &MotionEvent {
-                            location: drag_motion.into(),
+                            location: drag_motion.into_smithay(),
                             serial: 0.into(), // unused
                             time: InputTime::from_millis(
                                 self.start_time.elapsed().as_millis() as u32

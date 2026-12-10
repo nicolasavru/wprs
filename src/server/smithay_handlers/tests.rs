@@ -47,6 +47,9 @@ use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell::Move;
 use crate::serialization::xdg_shell::Resize;
 use crate::serialization::xdg_shell::ToplevelRequestPayload;
+use crate::server::proto_conv::ClientIdExt;
+use crate::server::proto_conv::ClientSurfaceExt;
+use crate::server::proto_conv::WlSurfaceIdExt;
 
 struct MiniServer {
     compositor_state: CompositorState,
@@ -63,7 +66,7 @@ impl CompositorHandler for MiniServer {
     }
 
     fn commit(&mut self, surface: &ServerWlSurface) {
-        let cs = ClientSurface::new(surface).unwrap();
+        let cs = ClientSurface::from_surface(surface).unwrap();
         let data_id = compositor::with_states(surface, WlSurfaceId::from_surface_data);
         assert_eq!(data_id, cs.surface);
         self.committed
@@ -289,7 +292,7 @@ fn test_client_id_new_panics_without_client_state() {
         .handle()
         .insert_client(server_sock, Arc::new(NoClientState))
         .unwrap();
-    let _ = WireClientId::new(&client);
+    let _ = WireClientId::from_client(&client);
 }
 
 #[test]

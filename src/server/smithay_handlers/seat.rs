@@ -32,6 +32,7 @@ use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use crate::prelude::*;
 use crate::serialization::Request;
 use crate::serialization::SendType;
+use crate::serialization::geometry::Point;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
@@ -43,6 +44,8 @@ use crate::serialization::wayland::Role;
 use crate::serialization::wayland::SourceMetadata;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
+use crate::server::proto_conv::ClientSurfaceExt;
+use crate::server::proto_conv::FromSmithay;
 
 impl SeatHandler for WprsServerState {
     type KeyboardFocus = WlSurface;
@@ -78,14 +81,14 @@ impl SeatHandler for WprsServerState {
                             .0
                             .lock()
                             .unwrap();
-                        surface_state.role = Some(Role::Cursor(hotspot.into()));
+                        surface_state.role = Some(Role::Cursor(Point::from_smithay(hotspot)));
 
                         hotspot
                     });
 
                     CursorImageStatus::Surface {
-                        client_surface: log_and_return!(ClientSurface::new(&surface)),
-                        hotspot: hotspot.into(),
+                        client_surface: log_and_return!(ClientSurface::from_surface(&surface)),
+                        hotspot: Point::from_smithay(hotspot),
                     }
                 },
                 SmithayCursorImageStatus::Named(name) => {

@@ -20,6 +20,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor;
 
 use crate::serialization::wayland::WlSurfaceId;
+use crate::server::proto_conv::WlSurfaceIdExt;
 
 /// Synchronized-subsurface dirty marks drained from a desynchronized ancestor's
 /// subtree before attempting a parent commit.
@@ -133,7 +134,7 @@ impl SyncTreeTracker {
             surface,
             &compositor::get_children,
             &compositor::is_sync_subsurface,
-            &WlSurfaceId::new,
+            &WlSurfaceId::from_surface,
         )
     }
 
