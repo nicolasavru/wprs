@@ -210,6 +210,30 @@ fn main() -> Result<()> {
 
     let (globals, event_queue) = registry_queue_init(&conn)?;
 
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    let (hw_video_decode_ctx, supported_video_codecs) = {
+        let ctx = client::probe_host_dmabuf_caps(&conn, &globals).and_then(|host_caps| {
+            match video::vulkan_decode::VulkanVideoDecodeContext::try_new(&host_caps) {
+                Ok(ctx) => ctx,
+                Err(err) => {
+                    warn!(
+                        ?err,
+                        "Vulkan Video hardware decode initialization failed; falling back to software decoding."
+                    );
+                    None
+                },
+            }
+        });
+        let hw_codecs = ctx
+            .as_ref()
+            .map(video::vulkan_decode::VulkanVideoDecodeContext::supported_codecs)
+            .unwrap_or_default();
+        let advertised = video::client_video_codecs(&hw_codecs);
+        (ctx, advertised)
+    };
+    #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+    let supported_video_codecs = video::supported_video_codecs();
+
     if let Some(parent) = config.socket.unix_path().and_then(Path::parent)
         && !parent.as_os_str().is_empty()
     {
@@ -219,7 +243,7 @@ fn main() -> Result<()> {
         force: config.force,
         tile_cache_l2: tile_cache_l2.clamped(),
         cache_resume: TileCacheResumeToken::NONE,
-        supported_video_codecs: video::supported_video_codecs(),
+        supported_video_codecs,
         ..ClientConnectOptions::default()
     };
     let quic_dialer: Option<Arc<dyn MultiStreamDialer>> = match config.socket.as_quic() {
@@ -293,6 +317,8 @@ fn main() -> Result<()> {
         fullscreen: config.fullscreen,
         ungrab_chord: config.ungrab_chord,
         record_wire: config.record_wire,
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        hw_video_decode_ctx,
     };
     let mut state = WprsClientState::new(
         event_queue.handle(),

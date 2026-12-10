@@ -230,6 +230,7 @@ fn sample_client_info() -> WprscInfo {
         ungrab_chord: "Ctrl+Alt+Shift+G".to_string(),
         shortcuts_inhibited_toplevels: 0,
         escaped_toplevels: 0,
+        hw_video_decode_codecs: Vec::new(),
     }
 }
 

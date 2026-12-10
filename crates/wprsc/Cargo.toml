@@ -9,6 +9,7 @@ default = ["av1", "rav1d-asm", "dbus"]
 av1 = ["dep:rav1d", "dep:yuv"]
 rav1d-asm = ["av1", "rav1d/asm", "rav1d/asm_arm64_dotprod", "rav1d/asm_arm64_i8mm"]
 dbus = ["dep:zbus"]
+vulkan = ["dep:ash"]
 quic = ["wprs-proto/quic"]
 tracy = ["wprs-proto/tracy"]
 tracy-allocator = ["tracy", "wprs-proto/tracy-allocator"]
@@ -37,6 +38,7 @@ wprs-proto = { path = "../wprs-proto" }
 yuv = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ash = { workspace = true, optional = true }
 zbus = { workspace = true, optional = true }
 
 [target.'cfg(loom)'.dependencies]

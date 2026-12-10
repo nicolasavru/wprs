@@ -74,10 +74,13 @@ use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::clie
 use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
 use smithay_client_toolkit::reexports::protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
+#[cfg(target_os = "linux")]
 use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1;
 use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1;
 use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1;
+#[cfg(target_os = "linux")]
 use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1;
+#[cfg(target_os = "linux")]
 use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1;
@@ -163,7 +166,9 @@ use crate::client::window_border::BorderSyncContext;
 use crate::client::xdg_shell::should_retry_post_restore_fullscreen;
 use wprs_proto::file_dnd;
 use crate::local_dmabuf::DmabufV3SyncData;
+#[cfg(target_os = "linux")]
 use crate::local_dmabuf::HostDmabufParamsData;
+#[cfg(target_os = "linux")]
 use crate::local_dmabuf::HostDmabufParamsFactoryData;
 use crate::local_dmabuf::HostSyncobjManager;
 use crate::local_dmabuf::host_caps_from_dmabuf_feedback;
@@ -1739,6 +1744,7 @@ impl DmabufHandler for WprsClientState {
     fn released(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _buffer: &WlBuffer) {}
 }
 
+#[cfg(target_os = "linux")]
 impl Dispatch<ZwpLinuxDmabufV1, HostDmabufParamsFactoryData> for WprsClientState {
     fn event(
         _state: &mut Self,
@@ -1752,6 +1758,7 @@ impl Dispatch<ZwpLinuxDmabufV1, HostDmabufParamsFactoryData> for WprsClientState
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Dispatch<ZwpLinuxBufferParamsV1, HostDmabufParamsData> for WprsClientState {
     fn event(
         state: &mut Self,
@@ -1762,11 +1769,21 @@ impl Dispatch<ZwpLinuxBufferParamsV1, HostDmabufParamsData> for WprsClientState 
         _qh: &QueueHandle<Self>,
     ) {
         if matches!(event, zwp_linux_buffer_params_v1::Event::Failed) {
-            warn!(
-                local_buf_id = data.local_buf_id,
-                "Host compositor reported zwp_linux_buffer_params_v1.failed for local dmabuf import.",
-            );
-            state.local_dmabuf.destroy_buffer(data.local_buf_id);
+            match *data {
+                HostDmabufParamsData::Local { local_buf_id } => {
+                    warn!(
+                        local_buf_id,
+                        "Host compositor reported zwp_linux_buffer_params_v1.failed for local dmabuf import.",
+                    );
+                    state.local_dmabuf.destroy_buffer(local_buf_id);
+                },
+                #[cfg(feature = "vulkan")]
+                HostDmabufParamsData::HwVideo => {
+                    warn!(
+                        "Host compositor reported zwp_linux_buffer_params_v1.failed for hardware-decoded NV12 dmabuf import.",
+                    );
+                },
+            }
         }
     }
 }

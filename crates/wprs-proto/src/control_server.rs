@@ -484,6 +484,8 @@ pub struct WprscInfo {
     pub shortcuts_inhibited_toplevels: usize,
     #[serde(default)]
     pub escaped_toplevels: usize,
+    #[serde(default)]
+    pub hw_video_decode_codecs: Vec<String>,
 }
 
 struct ControlReplySlot<T> {
