@@ -392,11 +392,6 @@ impl XdgShellHandler for WprsServerState {
             tracked.has_committed = false;
             tracked.dirty = true;
         });
-
-        // TODO: this sometimes sends duplicate configures and causes "The popup
-        // positioner is not reactive" errors, but without this popups break
-        // completely.
-        popup.send_configure().log_and_ignore(loc!());
     }
 
     #[instrument(skip(self), level = "debug")]
@@ -558,7 +553,10 @@ impl XdgShellHandler for WprsServerState {
     }
 
     fn reposition_request(&mut self, popup: PopupSurface, positioner: PositionerState, token: u32) {
-        popup.send_repositioned(token);
+        popup.with_pending_state(|state| {
+            state.positioner = positioner;
+            state.geometry = positioner.get_geometry();
+        });
 
         let surface = popup.wl_surface();
         let surface_id = WlSurfaceId::from_surface(surface);
@@ -576,6 +574,7 @@ impl XdgShellHandler for WprsServerState {
 
             if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
                 popup_state.positioner = xdg_positioner;
+                popup_state.reposition_token = Some(token);
             } else {
                 error!("reposition called on surface that wasn't a popup");
                 return;
@@ -598,6 +597,10 @@ impl XdgShellHandler for WprsServerState {
                 tracked.dirty = true;
             }
         });
+
+        if !is_committed {
+            popup.send_repositioned(token);
+        }
     }
 
     // TODO: show_window_menu

@@ -546,11 +546,11 @@ impl WprsServerState {
             (configure.width, configure.height).into(),
         );
         match configure.kind {
-            PopupConfigureKind::Reposition { .. } => {
+            PopupConfigureKind::Reposition { token } => {
                 surface.with_pending_state(|state| {
                     state.geometry = geometry;
                 });
-                surface.send_configure().log_and_ignore(loc!());
+                surface.send_repositioned(token);
             },
             PopupConfigureKind::Initial | PopupConfigureKind::Reactive => {
                 let can_configure = compositor::with_states(surface.wl_surface(), |states| {
@@ -597,6 +597,11 @@ impl WprsServerState {
         match &popup {
             PopupEvent::Configure(configure) => {
                 self.handle_popup_configure(configure).location(loc!())?;
+            },
+            PopupEvent::Done(surface_id) => {
+                if let Some(surface) = self.find_popup_surface(*surface_id) {
+                    surface.send_popup_done();
+                }
             },
         }
         Ok(())

@@ -900,6 +900,12 @@ fn e2e_popup_configure_pixels_and_reposition() {
         h.host.popup_buffer(0).expect("Popup buffer #2.").pixels,
         popup_pixels2,
     );
+
+    // Host dismissal (`xdg_popup.popup_done`) reaches the remote app.
+    h.host.dismiss_popup(0);
+    h.pump_until(DEFAULT_TIMEOUT, "popup_done reaches remote app", |h| {
+        h.app.state.popup_done_surfaces.contains(&popup_xdg_id)
+    });
 }
 
 #[test]

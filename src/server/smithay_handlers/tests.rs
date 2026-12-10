@@ -2008,6 +2008,22 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
         &mut client_data,
     );
     let nonreactive_sid = server_surface_id(&state, &nonreactive_surface);
+    state.handle_event(RecvType::Object(Event::Popup(PopupEvent::Configure(
+        PopupConfigure {
+            surface_id: nonreactive_sid,
+            position: (10, 10).into(),
+            width: 200,
+            height: 150,
+            kind: PopupConfigureKind::Initial,
+        },
+    ))));
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
     nonreactive_surface.attach(Some(&shm_buf), 0, 0);
     nonreactive_surface.commit();
     roundtrip(
@@ -2095,6 +2111,22 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
         &mut client_data,
     );
     let reactive_sid = server_surface_id(&state, &reactive_surface);
+    state.handle_event(RecvType::Object(Event::Popup(PopupEvent::Configure(
+        PopupConfigure {
+            surface_id: reactive_sid,
+            position: (10, 10).into(),
+            width: 180,
+            height: 90,
+            kind: PopupConfigureKind::Initial,
+        },
+    ))));
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
     reactive_surface.attach(Some(&shm_buf), 0, 0);
     reactive_surface.commit();
     roundtrip(
@@ -3232,4 +3264,399 @@ fn test_xdg_output_forwards_multi_monitor_and_fractional_layout() {
             .values()
             .all(|snap| snap.wl_name.as_deref() != Some("2_DP-2"))
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire() {
+    use smithay::reexports::calloop::EventLoop;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::Request;
+    use crate::serialization::SendType;
+    use crate::serialization::Serializer;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+    use crate::serialization::xdg_shell::PopupConfigure;
+    use crate::serialization::xdg_shell::PopupConfigureKind;
+    use crate::serialization::xdg_shell::PopupEvent;
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum PopupWireEvent {
+        Popup {
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+        },
+        PopupRepositioned(u32),
+        PopupDone,
+        SurfaceConfigure,
+    }
+
+    #[derive(Default)]
+    struct PopupClientData {
+        compositor: Option<wl_compositor::WlCompositor>,
+        xdg_wm_base: Option<XdgWmBase>,
+        configures: Vec<PopupWireEvent>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for PopupClientData {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                    },
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for PopupClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    delegate_noop!(PopupClientData: ignore wl_compositor::WlCompositor);
+    delegate_noop!(PopupClientData: ignore wl_surface::WlSurface);
+    delegate_noop!(PopupClientData: ignore XdgWmBase);
+    delegate_noop!(PopupClientData: ignore xdg_toplevel::XdgToplevel);
+    delegate_noop!(PopupClientData: ignore xdg_positioner::XdgPositioner);
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for PopupClientData {
+        fn event(
+            state: &mut Self,
+            proxy: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                proxy.ack_configure(serial);
+                state.configures.push(PopupWireEvent::SurfaceConfigure);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_popup::XdgPopup, ()> for PopupClientData {
+        fn event(
+            state: &mut Self,
+            _proxy: &xdg_popup::XdgPopup,
+            event: xdg_popup::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            match event {
+                xdg_popup::Event::Configure {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    state.configures.push(PopupWireEvent::Popup {
+                        x,
+                        y,
+                        width,
+                        height,
+                    });
+                },
+                xdg_popup::Event::Repositioned { token } => {
+                    state
+                        .configures
+                        .push(PopupWireEvent::PopupRepositioned(token));
+                },
+                xdg_popup::Event::PopupDone => {
+                    state.configures.push(PopupWireEvent::PopupDone);
+                },
+                _ => {},
+            }
+        }
+    }
+
+    let run = |connected: bool| {
+        let mut display: Display<WprsServerState> = Display::new().unwrap();
+        let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+        let (serializer, rx) = Serializer::new_test();
+        let mut state = WprsServerState::new(
+            display.handle(),
+            event_loop.handle(),
+            serializer,
+            false,
+            Duration::from_millis(16),
+            false,
+        )
+        .unwrap();
+        if connected {
+            state.handle_event(RecvType::Connected);
+        }
+
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        display
+            .handle()
+            .insert_client(
+                server_sock,
+                Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            )
+            .unwrap();
+        let conn = Connection::from_socket(client_sock).unwrap();
+        let mut eq: EventQueue<PopupClientData> = conn.new_event_queue();
+        let qh = eq.handle();
+        let mut cd = PopupClientData::default();
+        let _registry = conn.display().get_registry(&qh, ());
+
+        let roundtrip = |display: &mut Display<WprsServerState>,
+                         state: &mut WprsServerState,
+                         conn: &Connection,
+                         eq: &mut EventQueue<PopupClientData>,
+                         cd: &mut PopupClientData| {
+            let done = Arc::new(AtomicBool::new(false));
+            let _cb = conn.display().sync(&eq.handle(), Arc::clone(&done));
+            conn.flush().unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+            while !done.load(Ordering::Acquire) {
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                eq.dispatch_pending(cd).unwrap();
+                display.dispatch_clients(state).unwrap();
+                display.flush_clients().unwrap();
+            }
+        };
+
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        let compositor = cd.compositor.clone().unwrap();
+        let wm_base = cd.xdg_wm_base.clone().unwrap();
+
+        let parent_surface = compositor.create_surface(&qh, ());
+        let parent_xdg = wm_base.get_xdg_surface(&parent_surface, &qh, ());
+        let _parent_toplevel = parent_xdg.get_toplevel(&qh, ());
+        parent_surface.commit();
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        while rx.try_recv().is_ok() {}
+        cd.configures.clear();
+
+        if connected {
+            // Create a non-reactive popup with slide/flip constraints.
+            let popup_surface = compositor.create_surface(&qh, ());
+            let popup_xdg = wm_base.get_xdg_surface(&popup_surface, &qh, ());
+            let pos = wm_base.create_positioner(&qh, ());
+            pos.set_size(200, 150);
+            pos.set_anchor_rect(100, 100, 1, 1);
+            pos.set_anchor(xdg_positioner::Anchor::TopLeft);
+            pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+            let constraints = xdg_positioner::ConstraintAdjustment::SlideX
+                | xdg_positioner::ConstraintAdjustment::SlideY
+                | xdg_positioner::ConstraintAdjustment::FlipX
+                | xdg_positioner::ConstraintAdjustment::FlipY;
+            pos.set_constraint_adjustment(constraints);
+            let popup = popup_xdg.get_popup(Some(&parent_xdg), &pos, &qh, ());
+            roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+            assert!(cd.configures.is_empty());
+
+            popup_surface.commit();
+            roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+            assert!(
+                cd.configures.is_empty(),
+                "connected popup must wait for host compositor configure"
+            );
+            let popup_pid = popup_surface.id().protocol_id();
+            let popup_sid = *state
+                .object_map
+                .iter()
+                .find_map(|(sid, oid)| (oid.protocol_id() == popup_pid).then_some(sid))
+                .expect("popup registered");
+            let mut reqs = Vec::new();
+            while let Ok(SendType::Object(req)) = rx.try_recv() {
+                reqs.push(req);
+            }
+            let popup_state = reqs
+                .iter()
+                .find_map(|req| match req {
+                    Request::Surface(SurfaceRequest {
+                        surface,
+                        payload: SurfaceRequestPayload::Commit(state),
+                    }) if surface.surface == popup_sid => state.xdg_popup().ok().copied(),
+                    _ => None,
+                })
+                .expect("popup commit must be forwarded to wprsc");
+            assert_eq!(
+                popup_state.positioner.constraint_adjustment,
+                constraints.bits()
+            );
+            assert_eq!(popup_state.reposition_token, None);
+
+            // Host compositor replies with slid/flipped coordinates.
+            state.handle_event(RecvType::Object(Event::Popup(PopupEvent::Configure(
+                PopupConfigure {
+                    surface_id: popup_sid,
+                    position: (40, 20).into(),
+                    width: 200,
+                    height: 150,
+                    kind: PopupConfigureKind::Initial,
+                },
+            ))));
+            roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+            assert_eq!(
+                cd.configures,
+                vec![
+                    PopupWireEvent::Popup {
+                        x: 40,
+                        y: 20,
+                        width: 200,
+                        height: 150,
+                    },
+                    PopupWireEvent::SurfaceConfigure,
+                ]
+            );
+            cd.configures.clear();
+
+            // Reposition request forwards the token and waits for host reply.
+            let pos2 = wm_base.create_positioner(&qh, ());
+            pos2.set_size(220, 160);
+            pos2.set_anchor_rect(120, 80, 1, 1);
+            pos2.set_anchor(xdg_positioner::Anchor::TopLeft);
+            pos2.set_gravity(xdg_positioner::Gravity::BottomRight);
+            popup.reposition(&pos2, 42);
+            roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+            assert!(
+                cd.configures.is_empty(),
+                "connected reposition must wait for host constrained configure"
+            );
+            let mut reqs = Vec::new();
+            while let Ok(SendType::Object(req)) = rx.try_recv() {
+                reqs.push(req);
+            }
+            let repositioned_state = reqs
+                .iter()
+                .find_map(|req| match req {
+                    Request::Surface(SurfaceRequest {
+                        surface,
+                        payload: SurfaceRequestPayload::Commit(state),
+                    }) if surface.surface == popup_sid => state.xdg_popup().ok().copied(),
+                    _ => None,
+                })
+                .expect("reposition must forward updated XdgPopupState");
+            assert_eq!(repositioned_state.reposition_token, Some(42));
+            assert_eq!(repositioned_state.positioner.width, 220);
+            assert_eq!(repositioned_state.positioner.height, 160);
+
+            state.handle_event(RecvType::Object(Event::Popup(PopupEvent::Configure(
+                PopupConfigure {
+                    surface_id: popup_sid,
+                    position: (10, 15).into(),
+                    width: 220,
+                    height: 160,
+                    kind: PopupConfigureKind::Reposition { token: 42 },
+                },
+            ))));
+            roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+            assert_eq!(
+                cd.configures,
+                vec![
+                    PopupWireEvent::PopupRepositioned(42),
+                    PopupWireEvent::Popup {
+                        x: 10,
+                        y: 15,
+                        width: 220,
+                        height: 160,
+                    },
+                    PopupWireEvent::SurfaceConfigure,
+                ]
+            );
+            cd.configures.clear();
+
+            // Host dismissal forwards `xdg_popup.popup_done`.
+            state.handle_event(RecvType::Object(Event::Popup(PopupEvent::Done(popup_sid))));
+            roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+            assert_eq!(cd.configures, vec![PopupWireEvent::PopupDone]);
+        } else {
+            let popup_surface = compositor.create_surface(&qh, ());
+            let popup_xdg = wm_base.get_xdg_surface(&popup_surface, &qh, ());
+            let pos = wm_base.create_positioner(&qh, ());
+            pos.set_size(180, 90);
+            pos.set_anchor_rect(50, 60, 1, 1);
+            pos.set_anchor(xdg_positioner::Anchor::TopLeft);
+            pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+            let popup = popup_xdg.get_popup(Some(&parent_xdg), &pos, &qh, ());
+            roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+            assert!(cd.configures.is_empty());
+
+            popup_surface.commit();
+            roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+            assert_eq!(
+                cd.configures,
+                vec![
+                    PopupWireEvent::Popup {
+                        x: 50,
+                        y: 60,
+                        width: 180,
+                        height: 90,
+                    },
+                    PopupWireEvent::SurfaceConfigure,
+                ]
+            );
+            cd.configures.clear();
+
+            // Detached reposition immediately answers with the UPDATED geometry.
+            let pos2 = wm_base.create_positioner(&qh, ());
+            pos2.set_size(240, 120);
+            pos2.set_anchor_rect(75, 85, 1, 1);
+            pos2.set_anchor(xdg_positioner::Anchor::TopLeft);
+            pos2.set_gravity(xdg_positioner::Gravity::BottomRight);
+            popup.reposition(&pos2, 7);
+            roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+            assert_eq!(
+                cd.configures,
+                vec![
+                    PopupWireEvent::PopupRepositioned(7),
+                    PopupWireEvent::Popup {
+                        x: 75,
+                        y: 85,
+                        width: 240,
+                        height: 120,
+                    },
+                    PopupWireEvent::SurfaceConfigure,
+                ]
+            );
+        }
+    };
+
+    run(true);
+    run(false);
 }

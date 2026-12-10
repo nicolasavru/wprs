@@ -196,18 +196,21 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     }
     on_commit_buffer_handler::<WprsServerState>(surface);
     // When no `wprsc` is connected to supply a host configure, answer the
-    // initial (or post-unmap remap) toplevel commit directly so applications
-    // receive both `zxdg_toplevel_decoration_v1.configure` and
-    // `xdg_surface.configure` instead of blocking indefinitely. Skip the unmap
-    // (`attach(NULL)`) commit itself: Smithay resets `initial_configure_sent`
-    // in its pre-commit hook on unmap, and the fresh configure belongs on the
-    // subsequent bufferless remap commit.
-    if !state.is_connected()
-        && !outcome.unmapped_xdg_surface
-        && let Some(toplevel) = state.toplevel_surfaces.get(&surface.id()).cloned()
-        && !toplevel.is_initial_configure_sent()
-    {
-        state.send_detached_toplevel_configure(&toplevel);
+    // initial (or post-unmap remap) xdg-shell commit directly so applications
+    // receive their initial configure instead of blocking indefinitely. Skip
+    // the unmap (`attach(NULL)`) commit itself: Smithay resets
+    // `initial_configure_sent` in its pre-commit hook on unmap, and the fresh
+    // configure belongs on the subsequent bufferless remap commit.
+    if !state.is_connected() && !outcome.unmapped_xdg_surface {
+        if let Some(toplevel) = state.toplevel_surfaces.get(&surface.id()).cloned()
+            && !toplevel.is_initial_configure_sent()
+        {
+            state.send_detached_toplevel_configure(&toplevel);
+        } else if let Some(popup) = state.popup_surfaces.get(&surface.id()).cloned()
+            && !popup.is_initial_configure_sent()
+        {
+            popup.send_configure().log_and_ignore(loc!());
+        }
     }
     Ok(())
 }

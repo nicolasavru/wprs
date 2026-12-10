@@ -68,6 +68,7 @@ pub struct XdgPopupState {
     pub parent_surface_id: WlSurfaceId,
     pub positioner: XdgPositioner,
     pub grab_requested: bool,
+    pub reposition_token: Option<u32>,
 }
 
 /// Wire bitmask matching `wayland_csd_frame::WindowState` bits.
@@ -224,4 +225,5 @@ pub struct PopupRequest {
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum PopupEvent {
     Configure(PopupConfigure),
+    Done(WlSurfaceId),
 }
