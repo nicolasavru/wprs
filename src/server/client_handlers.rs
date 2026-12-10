@@ -24,9 +24,7 @@ use smithay::backend::input::InputTime;
 use smithay::backend::input::KeyState as SmithayKeyState;
 use smithay::input::keyboard::FilterResult;
 use smithay::input::keyboard::KeysymHandle;
-use smithay::input::keyboard::Layout;
 use smithay::input::keyboard::ModifiersState;
-use smithay::input::keyboard::XkbContext;
 use smithay::input::pointer::ButtonEvent;
 use smithay::input::pointer::MotionEvent;
 use smithay::output::Output;
@@ -68,6 +66,7 @@ use crate::serialization::wayland::KeyboardEvent;
 use crate::serialization::wayland::OutputEvent;
 use crate::serialization::wayland::PointerEvent;
 use crate::serialization::wayland::PointerEventKind;
+use crate::serialization::wayland::RawModifiers;
 use crate::serialization::wayland::RepeatInfo;
 use crate::serialization::wayland::Role;
 use crate::serialization::wayland::SelectionId;
@@ -286,10 +285,51 @@ impl WprsServerState {
 
         // our keycode is getting offset by 8 for reasons
         // see https://github.com/Smithay/smithay/pull/1536
-        let x11_keycode = (keycode + 8).into();
+        let x11_keycode = keycode
+            .checked_add(8)
+            .context(loc!(), "keycode overflow")?
+            .into();
         let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
         match state {
             KeyState::Pressed => {
+                if !self.session_mut().pressed_keys.insert(keycode) {
+                    return Ok(());
+                }
+                keyboard.input::<(), _>(
+                    self,
+                    x11_keycode,
+                    SmithayKeyState::Pressed,
+                    serial,
+                    time,
+                    filter,
+                );
+            },
+            KeyState::Released => {
+                if !self.session_mut().pressed_keys.remove(&keycode) {
+                    return Ok(());
+                }
+                keyboard.input::<(), _>(
+                    self,
+                    x11_keycode,
+                    SmithayKeyState::Released,
+                    serial,
+                    time,
+                    filter,
+                );
+            },
+            KeyState::Repeated => {
+                // Map repeated to released + pressed since Smithay keystates
+                // don't support repetition.
+                if self.session_mut().pressed_keys.contains(&keycode) {
+                    keyboard.input::<(), _>(
+                        self,
+                        x11_keycode,
+                        SmithayKeyState::Released,
+                        serial,
+                        time,
+                        filter,
+                    );
+                }
                 keyboard.input::<(), _>(
                     self,
                     x11_keycode,
@@ -300,40 +340,65 @@ impl WprsServerState {
                 );
                 self.session_mut().pressed_keys.insert(keycode);
             },
-            KeyState::Released => {
-                keyboard.input::<(), _>(
-                    self,
-                    x11_keycode,
-                    SmithayKeyState::Released,
-                    serial,
-                    time,
-                    filter,
-                );
-                self.session_mut().pressed_keys.remove(&keycode);
-            },
-            KeyState::Repeated => {
-                // Map repeated to released + pressed since Smithay keystates
-                // don't support repetition.
-                keyboard.input::<(), _>(
-                    self,
-                    x11_keycode,
-                    SmithayKeyState::Released,
-                    serial,
-                    time,
-                    filter,
-                );
-                keyboard.input::<(), _>(
-                    self,
-                    x11_keycode,
-                    SmithayKeyState::Pressed,
-                    serial,
-                    time,
-                    filter,
-                );
-            },
         }
 
         Ok(())
+    }
+
+    fn release_all_pressed_keys(&mut self) -> Result<()> {
+        let pressed: Vec<u32> = self.session_mut().pressed_keys.iter().copied().collect();
+        for keycode in pressed {
+            self.set_key_state(keycode, KeyState::Released, SERIAL_COUNTER.next_serial())
+                .location(loc!())?;
+        }
+        Ok(())
+    }
+
+    fn reset_input_state(&mut self, pressed_keys: Vec<u32>, pressed_buttons: Vec<u32>) {
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+            let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
+            for keycode in pressed_keys {
+                if let Some(x11_keycode) = keycode.checked_add(8) {
+                    keyboard.input::<(), _>(
+                        self,
+                        x11_keycode.into(),
+                        SmithayKeyState::Released,
+                        SERIAL_COUNTER.next_serial(),
+                        time,
+                        |_, _, _| FilterResult::Forward,
+                    );
+                }
+            }
+        }
+        self.data_device_state.set_selection_focus(&self.dh, None);
+        let seat = self.seat.clone();
+        compositor_utils::sync_keyboard_modifiers(&seat, self, RawModifiers::default(), 0);
+
+        if let Some(pointer) = self.seat.get_pointer() {
+            let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
+            for button in pressed_buttons {
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        time,
+                        button,
+                        serial: SERIAL_COUNTER.next_serial(),
+                        state: ButtonState::Released,
+                    },
+                );
+            }
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: (0.0, 0.0).into(),
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            pointer.frame(self);
+        }
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -346,24 +411,37 @@ impl WprsServerState {
                 keycodes,
                 keysyms: _,
             } => {
+                // Validate the target surface before mutating focus or pressed keys so
+                // stale/unknown `Enter` events never leak stuck keys into Smithay.
+                let (_, client, surface) = self
+                    .object_client_surface_from_id(&surface_id)
+                    .map_err(|err| match err {
+                        UnknownSurfaceErr::ObjectId(surface_id) => {
+                            anyhow!("Ignoring keyboard event for unknown object {surface_id:?}")
+                        },
+                        UnknownSurfaceErr::Client(object_id) => {
+                            anyhow!("Ignoring keyboard event for unknown client {object_id:?}")
+                        },
+                        UnknownSurfaceErr::Surface(client) => {
+                            anyhow!("Ignoring keyboard event for unknown surface {client:?}")
+                        },
+                    })
+                    .warn(loc!())?;
+
+                // Clear any stale focus and pressed keys (e.g. if a previous focused
+                // surface was destroyed without a host `Leave`) before simulating the
+                // entered surface's held keys while unfocused.
                 if keyboard.is_focused() {
                     keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
                 }
                 self.data_device_state.set_selection_focus(&self.dh, None);
-
-                // see linux/input-event-codes.h for keycodes
-                let modifier_keycodes = HashSet::from([
-                    /* KEY_LEFTCTRL */ 29, /* KEY_RIGHTCTRL */ 97,
-                    /* KEY_LEFTALT */ 56, /* KEY_RIGHTALT */ 100,
-                    /* KEY_LEFTMETA	*/ 125, /* KEY_RIGHTMETA */ 126,
-                    /* KEY_LEFTSHIFT */ 42, /* KEY_RIGHTSHIFT */ 54,
-                ]);
+                self.release_all_pressed_keys().location(loc!())?;
 
                 // We simulate keycodes before focusing since that is what a normal wayland application would see.
                 // Process modifier keys first so that they apply to other held keys.
                 let mut delayed_keycodes = Vec::new();
                 for keycode in keycodes {
-                    if modifier_keycodes.contains(&keycode) {
+                    if compositor_utils::is_modifier_keycode(keycode) {
                         self.set_key_state(
                             keycode,
                             KeyState::Pressed,
@@ -381,21 +459,6 @@ impl WprsServerState {
 
                 let serial = self.session_mut().serial_map.insert(serial);
 
-                let (_, client, surface) = self
-                    .object_client_surface_from_id(&surface_id)
-                    .map_err(|err| match err {
-                        UnknownSurfaceErr::ObjectId(surface_id) => {
-                            anyhow!("Ignoring keyboard event for unknown object {surface_id:?}")
-                        },
-                        UnknownSurfaceErr::Client(object_id) => {
-                            anyhow!("Ignoring keyboard event for unknown client {object_id:?}")
-                        },
-                        UnknownSurfaceErr::Surface(client) => {
-                            anyhow!("Ignoring keyboard event for unknown surface {client:?}")
-                        },
-                    })
-                    .warn(loc!())?;
-
                 debug!("setting keyboard focus to surface {surface:?}");
                 // Send selection offers immediately before `wl_keyboard.enter`
                 // per wayland.xml so clients inspecting selection state on
@@ -408,13 +471,7 @@ impl WprsServerState {
                 let serial = self.session_mut().serial_map.insert(serial);
                 keyboard.set_focus(self, None, serial);
                 self.data_device_state.set_selection_focus(&self.dh, None);
-
-                let pressed_keys: Vec<u32> =
-                    self.session_mut().pressed_keys.iter().copied().collect();
-                for keycode in pressed_keys {
-                    self.set_key_state(keycode, KeyState::Released, SERIAL_COUNTER.next_serial())
-                        .location(loc!())?;
-                }
+                self.release_all_pressed_keys().location(loc!())?;
             },
             KeyboardEvent::Key(KeyInner {
                 serial,
@@ -433,48 +490,20 @@ impl WprsServerState {
                         i32::try_from(delay).location(loc!())?,
                     );
                 },
-                RepeatInfo::Disable => {},
+                RepeatInfo::Disable => {
+                    keyboard.change_repeat_info(0, 0);
+                },
             },
             KeyboardEvent::Keymap(keymap) => keyboard
                 .set_keymap_from_string(self, keymap)
                 .location(loc!())?,
             KeyboardEvent::Modifiers {
-                modifier_state,
+                serial: _,
+                raw_modifiers,
                 layout_index,
             } => {
-                keyboard.with_xkb_state(self, |mut context: XkbContext| {
-                    context.set_layout(Layout(layout_index));
-                });
-
-                // see linux/input-event-codes.h for keycodes
-                let mod_state = keyboard.modifier_state();
-                for (new_modifier, current_modifier, keycode) in [
-                    (
-                        modifier_state.caps_lock,
-                        mod_state.caps_lock,
-                        /* KEY_CAPSLOCK */ 58,
-                    ),
-                    (
-                        modifier_state.num_lock,
-                        mod_state.num_lock,
-                        /* KEY_NUMLOCK */ 69,
-                    ),
-                ] {
-                    if new_modifier != current_modifier {
-                        self.set_key_state(
-                            keycode,
-                            KeyState::Pressed,
-                            SERIAL_COUNTER.next_serial(),
-                        )
-                        .location(loc!())?;
-                        self.set_key_state(
-                            keycode,
-                            KeyState::Released,
-                            SERIAL_COUNTER.next_serial(),
-                        )
-                        .location(loc!())?;
-                    }
-                }
+                let seat = self.seat.clone();
+                compositor_utils::sync_keyboard_modifiers(&seat, self, raw_modifiers, layout_index);
             },
         }
 
@@ -712,34 +741,11 @@ impl WprsServerState {
         let Some(mut session) = self.session.take() else {
             return;
         };
-        let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
-        if let Some(keyboard) = self.seat.get_keyboard() {
-            for keycode in mem::take(&mut session.pressed_keys) {
-                let x11_keycode = (keycode + 8).into();
-                keyboard.input::<(), _>(
-                    self,
-                    x11_keycode,
-                    SmithayKeyState::Released,
-                    SERIAL_COUNTER.next_serial(),
-                    time,
-                    |_, _, _| FilterResult::Forward,
-                );
-            }
-        }
-        if let Some(pointer) = self.seat.get_pointer() {
-            for button in mem::take(&mut session.pressed_buttons) {
-                pointer.button(
-                    self,
-                    &ButtonEvent {
-                        time,
-                        button,
-                        serial: SERIAL_COUNTER.next_serial(),
-                        state: ButtonState::Released,
-                    },
-                );
-            }
-            pointer.frame(self);
-        }
+        let pressed_keys: Vec<u32> = mem::take(&mut session.pressed_keys).into_iter().collect();
+        let pressed_buttons: Vec<u32> = mem::take(&mut session.pressed_buttons)
+            .into_iter()
+            .collect();
+        self.reset_input_state(pressed_keys, pressed_buttons);
         // Dropping `session` closes any pending transfer pipes and discards all
         // remaining per-session state (`surfaces`, `serial_map`).
     }
@@ -829,7 +835,11 @@ impl WprsServerState {
         for (_, (_, global_id)) in old_outputs {
             self.dh.remove_global::<Self>(global_id);
         }
-        self.end_session();
+        if self.session.is_some() {
+            self.end_session();
+        } else {
+            self.reset_input_state(Vec::new(), Vec::new());
+        }
         self.reset_dnd_state();
         self.session = Some(ClientSession::new());
         self.serializer.set_other_end_connected(true);

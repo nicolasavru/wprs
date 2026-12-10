@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -22,8 +21,6 @@ use sctk_adwaita::FrameConfig;
 use sctk_adwaita::theme::ColorTheme;
 use smithay::backend::input::ButtonState;
 use smithay::backend::input::InputTime;
-use smithay::input::keyboard::Layout;
-use smithay::input::keyboard::XkbContext;
 use smithay::input::pointer::ButtonEvent;
 use smithay::input::pointer::MotionEvent;
 use smithay::input::pointer::PointerTarget;
@@ -134,6 +131,7 @@ use crate::serialization::wayland::AxisSource;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::KeyState;
 use crate::serialization::wayland::OutputInfo;
+use crate::serialization::wayland::RawModifiers as SerRawModifiers;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::TryFromSmithay;
@@ -892,27 +890,6 @@ impl KeyboardHandler for WprsState {
         raw: &[u32],
         _keysyms: &[Keysym],
     ) {
-        let Some(compositor_surface_id) = self.surface_bimap.get_by_right(&surface.id()).cloned()
-        else {
-            // surface was already destroyed
-            return;
-        };
-        self.client_state.last_keyboard_surface = Some(compositor_surface_id.clone());
-        let Some(xwayland_surface) = self.surfaces.get(&compositor_surface_id) else {
-            return;
-        };
-        let x11_surface = log_and_return!(xwayland_surface.get_x11_surface()).clone();
-        let Some(client) = x11_surface.wl_surface().and_then(|s| s.client()) else {
-            return;
-        };
-
-        // see linux/input-event-codes.h for keycodes
-        let modifier_keycodes = HashSet::from([
-            /* KEY_LEFTCTRL */ 29, /* KEY_RIGHTCTRL */ 97, /* KEY_LEFTALT */ 56,
-            /* KEY_RIGHTALT */ 100, /* KEY_LEFTMETA	*/ 125, /* KEY_RIGHTMETA */ 126,
-            /* KEY_LEFTSHIFT */ 42, /* KEY_RIGHTSHIFT */ 54,
-        ]);
-
         let keyboard = log_and_return!(
             self.compositor_state
                 .seat
@@ -920,9 +897,23 @@ impl KeyboardHandler for WprsState {
                 .ok_or("seat has no keyboard")
         );
 
-        // Clear any stale focus, simulate held keys while unfocused (modifiers
-        // first), and deliver selection offers immediately before
-        // `wl_keyboard.enter` per wayland.xml.
+        let Some(compositor_surface_id) = self.surface_bimap.get_by_right(&surface.id()).cloned()
+        else {
+            // surface was already destroyed
+            return;
+        };
+        let Some(xwayland_surface) = self.surfaces.get(&compositor_surface_id) else {
+            return;
+        };
+        let x11_surface = log_and_return!(xwayland_surface.get_x11_surface()).clone();
+        let Some(client) = x11_surface.wl_surface().and_then(|s| s.client()) else {
+            return;
+        };
+        self.client_state.last_keyboard_surface = Some(compositor_surface_id);
+
+        // Clear any stale focus and pressed keys, simulate held keys while
+        // unfocused (modifiers first), and deliver selection offers immediately
+        // before `wl_keyboard.enter` per wayland.xml.
         let dh = self.compositor_state.dh.clone();
         let seat = self.compositor_state.seat.clone();
         let x11_for_activate = x11_surface.clone();
@@ -934,16 +925,18 @@ impl KeyboardHandler for WprsState {
             x11_surface,
             client,
             |state| {
+                state.release_all_pressed_keys()?;
+
                 let mut delayed_keycodes = Vec::new();
-                for keycode in raw {
-                    if modifier_keycodes.contains(keycode) {
+                for &keycode in raw {
+                    if compositor_utils::is_modifier_keycode(keycode) {
                         state.set_key_state(
-                            *keycode,
+                            keycode,
                             KeyState::Pressed,
                             SERIAL_COUNTER.next_serial(),
                         )?;
                     } else {
-                        delayed_keycodes.push(*keycode);
+                        delayed_keycodes.push(keycode);
                     }
                 }
                 for keycode in delayed_keycodes {
@@ -984,11 +977,7 @@ impl KeyboardHandler for WprsState {
         let dh = self.compositor_state.dh.clone();
         let seat = self.compositor_state.seat.clone();
         clear_seat_focus_and_selection(&dh, &seat, self);
-
-        let serial = SERIAL_COUNTER.next_serial();
-        for keycode in self.compositor_state.pressed_keys.clone() {
-            log_and_return!(self.set_key_state(keycode, KeyState::Released, serial));
-        }
+        log_and_return!(self.release_all_pressed_keys());
     }
 
     // INTENTIONALLY NOT LOGGING KEY EVENTS
@@ -1115,47 +1104,17 @@ impl KeyboardHandler for WprsState {
         _qh: &QueueHandle<Self>,
         _keyboard: &WlKeyboard,
         _serial: u32,
-        modifiers: Modifiers,
-        _raw_modifiers: RawModifiers,
+        _modifiers: Modifiers,
+        raw_modifiers: RawModifiers,
         variant: u32,
     ) {
-        let keyboard = log_and_return!(
-            self.compositor_state
-                .seat
-                .get_keyboard()
-                .ok_or("seat has no keyboard")
+        let seat = self.compositor_state.seat.clone();
+        compositor_utils::sync_keyboard_modifiers(
+            &seat,
+            self,
+            SerRawModifiers::from_sctk(raw_modifiers),
+            variant,
         );
-        keyboard.with_xkb_state(self, |mut context: XkbContext| {
-            context.set_layout(Layout(variant));
-        });
-
-        // see linux/input-event-codes.h for keycodes
-        let mod_state = keyboard.modifier_state();
-        for (new_modifier, current_modifier, keycode) in [
-            (
-                modifiers.caps_lock,
-                mod_state.caps_lock,
-                /* KEY_CAPSLOCK */ 58,
-            ),
-            (
-                modifiers.num_lock,
-                mod_state.num_lock,
-                /* KEY_NUMLOCK */ 69,
-            ),
-        ] {
-            if new_modifier != current_modifier {
-                log_and_return!(self.set_key_state(
-                    keycode,
-                    KeyState::Pressed,
-                    SERIAL_COUNTER.next_serial(),
-                ));
-                log_and_return!(self.set_key_state(
-                    keycode,
-                    KeyState::Released,
-                    SERIAL_COUNTER.next_serial(),
-                ));
-            }
-        }
     }
 }
 

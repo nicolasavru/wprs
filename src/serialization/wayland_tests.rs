@@ -335,3 +335,19 @@ fn test_output_info_wire_roundtrip() {
     let decoded = rkyv::from_bytes::<Vec<OutputEvent>, rkyv::rancor::Error>(&bytes).unwrap();
     assert_eq!(decoded, events);
 }
+
+#[test]
+fn test_keyboard_modifiers_wire_roundtrip() {
+    let event = KeyboardEvent::Modifiers {
+        serial: 77,
+        raw_modifiers: RawModifiers {
+            depressed: 0x05,
+            latched: 0x02,
+            locked: 0x12,
+        },
+        layout_index: 2,
+    };
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&event).unwrap();
+    let decoded = rkyv::from_bytes::<KeyboardEvent, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, event);
+}

@@ -18,7 +18,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisRelativeDirection as SctkAxisRelativeDirection;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm::Format as SctkBufferFormat;
 use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
-use smithay_client_toolkit::seat::keyboard::Modifiers as SctkModifiers;
+use smithay_client_toolkit::seat::keyboard::RawModifiers as SctkRawModifiers;
 use smithay_client_toolkit::seat::keyboard::RepeatInfo as SctkRepeatInfo;
 use smithay_client_toolkit::seat::pointer::AxisScroll as SctkAxisScroll;
 use smithay_client_toolkit::shell::xdg::popup::ConfigureKind;
@@ -82,23 +82,17 @@ fn test_input_transform_and_decoration_from_sctk() {
         RepeatInfo::Disable
     );
 
-    let mods = ModifierState::from_sctk(SctkModifiers {
-        ctrl: true,
-        alt: false,
-        shift: true,
-        caps_lock: false,
-        logo: true,
-        num_lock: false,
+    let mods = RawModifiers::from_sctk(SctkRawModifiers {
+        depressed: 0x05,
+        latched: 0x02,
+        locked: 0x12,
     });
     assert_eq!(
         mods,
-        ModifierState {
-            ctrl: true,
-            alt: false,
-            shift: true,
-            caps_lock: false,
-            logo: true,
-            num_lock: false,
+        RawModifiers {
+            depressed: 0x05,
+            latched: 0x02,
+            locked: 0x12,
         }
     );
 

@@ -1727,7 +1727,7 @@ fn e2e_disconnect_and_reconnect_resyncs_toplevel_subsurface_and_input() {
 
     h.pump_until(
         DEFAULT_TIMEOUT,
-        "toplevel + subsurface resynced to fresh host after reconnect",
+        "toplevel + subsurface resynced to fresh host and prior keyboard focus cleared",
         |h| {
             h.host.toplevel_count() == 1
                 && h.host.toplevel_z_order(0).len() == 2
@@ -1735,6 +1735,12 @@ fn e2e_disconnect_and_reconnect_resyncs_toplevel_subsurface_and_input() {
                     h.host
                         .surface_record(id)
                         .is_some_and(|rec| rec.buffer.is_some())
+                })
+                && h.app.state.keyboard_events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        AppKeyboardEvent::Leave { surface_id, .. } if *surface_id == app_surface_id
+                    )
                 })
         },
     );
@@ -1850,7 +1856,7 @@ fn e2e_disconnect_and_reconnect_resyncs_toplevel_subsurface_and_input() {
     });
 
     h.host.keyboard_focus(Some(&new_host_surface));
-    h.pump_until(DEFAULT_TIMEOUT, "post-reconnect keyboard key", |h| {
+    h.pump_until(DEFAULT_TIMEOUT, "post-reconnect keyboard enter", |h| {
         h.app
             .state
             .keyboard_events
@@ -1859,7 +1865,7 @@ fn e2e_disconnect_and_reconnect_resyncs_toplevel_subsurface_and_input() {
                 matches!(ev, AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface_id)
             })
             .count()
-            >= 1
+            >= 2
     });
     h.host.keyboard_key(KEY_B, true);
     h.host.keyboard_key(KEY_B, false);
