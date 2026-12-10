@@ -496,8 +496,19 @@ impl WprsServerState {
                 )
                     .into(),
             );
+            let bounds = configure
+                .suggested_bounds
+                .filter(|bounds| bounds.w != 0 || bounds.h != 0)
+                .map(|bounds| {
+                    (
+                        bounds.w.min(i32::MAX as u32) as i32,
+                        bounds.h.min(i32::MAX as u32) as i32,
+                    )
+                        .into()
+                });
             surface.with_pending_state(|ref mut state| {
                 state.size = size;
+                state.bounds = bounds;
                 state.states = configure.state.into_smithay();
                 // TODO: probably set this, see also other TODO related to
                 // fullscreen output.

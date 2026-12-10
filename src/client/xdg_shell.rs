@@ -16,6 +16,7 @@ use std::collections::HashMap;
 
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
 use smithay_client_toolkit::shell::xdg;
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::XdgSurface;
@@ -28,11 +29,55 @@ use crate::client::Role;
 use crate::client::WprsClientState;
 use crate::client::proto_conv::IntoSctk;
 use crate::prelude::*;
+use crate::serialization::geometry::Rectangle;
 use crate::serialization::geometry::Size;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell::DecorationMode;
 use crate::serialization::xdg_shell::XdgPositioner;
+
+/// Tracks desired vs. host-applied `xdg_surface.set_window_geometry` state.
+///
+/// Host compositors ignore or clamp `set_window_geometry` committed before an
+/// `xdg_surface` is configured and mapped with a buffer, and do not recalculate
+/// it when a buffer is later attached. Staging desired geometry here and
+/// flushing it right before committing a configured, mapped `wl_surface` keeps
+/// `set_window_geometry` atomic with the first mapped buffer (including
+/// reconnect sync and unmap/remap) while skipping unchanged steady-state
+/// commits.
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+struct WindowGeometryTracker {
+    applied: Option<Rectangle<i32>>,
+    pending: Option<Rectangle<i32>>,
+}
+
+impl WindowGeometryTracker {
+    fn stage(&mut self, geometry: Rectangle<i32>) {
+        if self.applied == Some(geometry) {
+            self.pending = None;
+        } else {
+            self.pending = Some(geometry);
+        }
+    }
+
+    fn flush(&mut self, xdg_surface: &xdg_surface::XdgSurface) {
+        let Some(geometry) = self.pending.take() else {
+            return;
+        };
+        xdg_surface.set_window_geometry(
+            geometry.loc.x,
+            geometry.loc.y,
+            geometry.size.w,
+            geometry.size.h,
+        );
+        self.applied = Some(geometry);
+    }
+
+    fn reset(&mut self) {
+        self.applied = None;
+        self.pending = None;
+    }
+}
 
 #[derive(Debug)]
 pub struct RemoteXdgToplevel {
@@ -43,6 +88,7 @@ pub struct RemoteXdgToplevel {
     pub title_prefix: String,
     pub app_id: Option<String>,
     pub decoration_mode: Option<DecorationMode>,
+    window_geometry: WindowGeometryTracker,
     pub max_size: Size<i32>,
     pub min_size: Size<i32>,
 }
@@ -113,6 +159,7 @@ impl RemoteXdgToplevel {
             title_prefix: title_prefix.to_owned(),
             app_id: None,
             decoration_mode: None,
+            window_geometry: WindowGeometryTracker::default(),
             max_size: (0, 0).into(),
             min_size: (0, 0).into(),
         };
@@ -147,6 +194,17 @@ impl RemoteXdgToplevel {
             self.local_window
                 .request_decoration_mode(mode.map(IntoSctk::into_sctk));
         }
+    }
+
+    pub(crate) fn flush_pending_window_geometry(&mut self) {
+        if self.configured {
+            self.window_geometry.flush(self.local_window.xdg_surface());
+        }
+    }
+
+    pub(crate) fn reset_on_unmap(&mut self) {
+        self.configured = false;
+        self.window_geometry.reset();
     }
 
     fn set_max_size(&mut self, max_size: Size<i32>) {
@@ -216,12 +274,7 @@ impl RemoteXdgToplevel {
 
         if let Some(xdg_surface_state) = &surface_state.xdg_surface_state {
             if let Some(window_geometry) = xdg_surface_state.window_geometry {
-                remote_toplevel.set_window_geometry(
-                    window_geometry.loc.x as u32,
-                    window_geometry.loc.y as u32,
-                    window_geometry.size.w as u32,
-                    window_geometry.size.h as u32,
-                );
+                remote_toplevel.window_geometry.stage(window_geometry);
             }
             remote_toplevel.set_max_size(xdg_surface_state.max_size);
             remote_toplevel.set_min_size(xdg_surface_state.min_size);
@@ -259,6 +312,7 @@ impl RemoteXdgToplevel {
 pub struct RemoteXdgPopup {
     pub local_popup: popup::Popup,
     pub configured: bool,
+    window_geometry: WindowGeometryTracker,
     pub positioner: XdgPositioner,
 }
 
@@ -356,11 +410,23 @@ impl RemoteXdgPopup {
         let new_popup = Self {
             local_popup,
             configured: false,
+            window_geometry: WindowGeometryTracker::default(),
             positioner: popup_state.positioner,
         };
         let surface = surfaces.get_mut(&surface_id).location(loc!())?;
         surface.role = Some(Role::XdgPopup(new_popup));
         Ok(())
+    }
+
+    pub(crate) fn flush_pending_window_geometry(&mut self) {
+        if self.configured {
+            self.window_geometry.flush(self.local_popup.xdg_surface());
+        }
+    }
+
+    pub(crate) fn reset_on_unmap(&mut self) {
+        self.configured = false;
+        self.window_geometry.reset();
     }
 
     pub fn update(
@@ -369,17 +435,10 @@ impl RemoteXdgPopup {
         xdg_shell_state: &XdgShell,
     ) -> Result<()> {
         let remote_popup = surface.xdg_popup_mut().location(loc!())?;
-        // TODO: why isn't this always set?
-        // let xdg_surface_state = surface_state.xdg_surface_state.as_ref().location(loc!())?;
         if let Some(xdg_surface_state) = surface_state.xdg_surface_state
             && let Some(window_geometry) = xdg_surface_state.window_geometry
         {
-            remote_popup.set_window_geometry(
-                window_geometry.loc.x as u32,
-                window_geometry.loc.y as u32,
-                window_geometry.size.w as u32,
-                window_geometry.size.h as u32,
-            );
+            remote_popup.window_geometry.stage(window_geometry);
         }
 
         let popup_state = surface_state.xdg_popup().location(loc!())?;

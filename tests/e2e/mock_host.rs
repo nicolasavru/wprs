@@ -143,6 +143,7 @@ pub struct HostSurfaceRecord {
     pub subsurface_sync: Option<bool>,
     pub z_order: Vec<ObjectId>,
     pub window_geometry: Option<Rectangle<i32, Logical>>,
+    pub window_geometry_on_bufferless_commit: Option<Rectangle<i32, Logical>>,
 }
 
 #[derive(Default)]
@@ -295,6 +296,8 @@ pub struct MockHostState {
     data_device_state: DataDeviceState,
     primary_selection_state: PrimarySelectionState,
     _viewporter_state: ViewporterState,
+    initial_toplevel_bounds: Option<(i32, i32)>,
+    ignore_unmapped_window_geometry: bool,
     pub seat: Seat<Self>,
 
     pub created_surfaces: usize,
@@ -344,14 +347,6 @@ impl MockHostState {
                     record.subsurface_location = Some((loc.x, loc.y));
                 }
 
-                if surface_data.cached_state.has::<SurfaceCachedState>() {
-                    record.window_geometry = surface_data
-                        .cached_state
-                        .get::<SurfaceCachedState>()
-                        .current()
-                        .geometry;
-                }
-
                 let mut attrs_guard = surface_data.cached_state.get::<SurfaceAttributes>();
                 let attrs = attrs_guard.current();
 
@@ -375,6 +370,20 @@ impl MockHostState {
                     None => {},
                 }
 
+                if surface_data.cached_state.has::<SurfaceCachedState>() {
+                    let mut xdg_guard = surface_data.cached_state.get::<SurfaceCachedState>();
+                    let xdg_state = xdg_guard.current();
+                    if record.active_buffer.is_none() {
+                        if let Some(geom) = xdg_state.geometry {
+                            record.window_geometry_on_bufferless_commit = Some(geom);
+                        }
+                        if self.ignore_unmapped_window_geometry {
+                            xdg_state.geometry = None;
+                        }
+                    }
+                    record.window_geometry = xdg_state.geometry;
+                }
+
                 for callback in attrs.frame_callbacks.drain(..) {
                     callback.done(now_ms);
                 }
@@ -391,10 +400,14 @@ impl MockHostState {
             && !toplevel.is_initial_configure_sent()
         {
             let requested = self.requested_decoration_modes.get(&surface.id()).copied();
+            let initial_bounds = self.initial_toplevel_bounds;
             toplevel.with_pending_state(|state| {
                 if state.decoration_mode.is_none() {
                     state.decoration_mode =
                         Some(requested.unwrap_or(XdgDecorationMode::ClientSide));
+                }
+                if state.bounds.is_none() {
+                    state.bounds = initial_bounds.map(Into::into);
                 }
             });
             toplevel.send_configure();
@@ -665,6 +678,8 @@ impl MockHost {
             data_device_state: DataDeviceState::new::<MockHostState>(&dh),
             primary_selection_state: PrimarySelectionState::new::<MockHostState>(&dh),
             _viewporter_state: ViewporterState::new::<MockHostState>(&dh),
+            initial_toplevel_bounds: None,
+            ignore_unmapped_window_geometry: false,
             seat,
             created_surfaces: 0,
             surfaces: HashMap::new(),
@@ -755,9 +770,28 @@ impl MockHost {
         self.state.surfaces.get(&id)?.buffer.as_ref()
     }
 
+    pub fn set_initial_toplevel_bounds(&mut self, bounds: Option<(i32, i32)>) {
+        self.state.initial_toplevel_bounds = bounds;
+    }
+
+    pub fn set_ignore_unmapped_window_geometry(&mut self, ignore: bool) {
+        self.state.ignore_unmapped_window_geometry = ignore;
+    }
+
     pub fn toplevel_window_geometry(&self, idx: usize) -> Option<Rectangle<i32, Logical>> {
         let id = self.state.toplevels[idx].wl_surface().id();
         self.state.surfaces.get(&id)?.window_geometry
+    }
+
+    pub fn toplevel_window_geometry_on_bufferless_commit(
+        &self,
+        idx: usize,
+    ) -> Option<Rectangle<i32, Logical>> {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)?
+            .window_geometry_on_bufferless_commit
     }
 
     pub fn toplevel_z_order(&self, idx: usize) -> &[ObjectId] {
@@ -781,6 +815,28 @@ impl MockHost {
         let toplevel = self.state.toplevels[idx].clone();
         toplevel.with_pending_state(|state| {
             state.size = size.map(Into::into);
+            state.states = Default::default();
+            for &s in states {
+                state.states.set(s);
+            }
+        });
+        toplevel.send_configure();
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn send_toplevel_configure_with_bounds(
+        &mut self,
+        idx: usize,
+        size: Option<(i32, i32)>,
+        bounds: Option<(i32, i32)>,
+        states: &[xdg_toplevel::State],
+    ) {
+        let toplevel = self.state.toplevels[idx].clone();
+        toplevel.with_pending_state(|state| {
+            state.size = size.map(Into::into);
+            state.bounds = bounds.map(Into::into);
             state.states = Default::default();
             for &s in states {
                 state.states.set(s);
