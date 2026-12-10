@@ -141,14 +141,18 @@ impl WprsCompositorState {
         decoration_behavior: DecorationBehavior,
         xwayland_options: XwaylandOptions<K, V, I>,
         registration_tokens: &mut Vec<RegistrationToken>,
-    ) -> Self
+    ) -> Result<Self>
     where
         I: IntoIterator<Item = (K, V)>,
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
         let mut seat_state = SeatState::new();
-        let seat = seat_state.new_wl_seat(&dh, "wprs");
+        let mut seat = seat_state.new_wl_seat(&dh, "wprs");
+        let _keyboard = seat
+            .add_keyboard(Default::default(), 200, 200)
+            .location(loc!())?;
+        let _pointer = seat.add_pointer();
 
         let (xwayland, client) = XWayland::spawn(
             &dh,
@@ -198,7 +202,7 @@ impl WprsCompositorState {
             },
         }
 
-        Self {
+        Ok(Self {
             dh: dh.clone(),
             compositor_state: CompositorState::new::<WprsState>(&dh),
             start_time: Instant::now(),
@@ -215,7 +219,7 @@ impl WprsCompositorState {
             xwm: None,
             x11_screen_offset: None,
             x11_surfaces: Vec::new(),
-        }
+        })
     }
 
     #[instrument(skip(self), level = "debug")]
@@ -681,7 +685,6 @@ impl SeatHandler for WprsState {
             .unwrap();
         let pointer = themed_pointer.pointer();
 
-        // TODO: move to a fn on serialization::CursorImaveStatus
         match image {
             CursorImageStatus::Hidden => {
                 themed_pointer.hide_cursor().log_and_ignore(loc!());
