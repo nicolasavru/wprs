@@ -85,6 +85,7 @@ use smithay::reexports::wayland_server::backend::DisconnectReason;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+use smithay::reexports::wayland_server::protocol::wl_keyboard;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -1590,6 +1591,40 @@ impl MockHost {
             time,
             |_, _, _| FilterResult::Forward,
         );
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn keyboard_set_repeat_info(&mut self, rate: i32, delay: i32) {
+        let keyboard = self
+            .state
+            .seat
+            .get_keyboard()
+            .expect("Mock host seat missing keyboard.");
+        keyboard.change_repeat_info(rate, delay);
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn keyboard_repeat_key(&mut self, surface: &WlSurface, evdev_keycode: u32) {
+        let keyboard = self
+            .state
+            .seat
+            .get_keyboard()
+            .expect("Mock host seat missing keyboard.");
+        let client = surface
+            .client()
+            .expect("Mock host surface missing owning client.");
+        let serial = u32::from(SERIAL_COUNTER.next_serial());
+        let time = self.state.start_time.elapsed().as_millis() as u32;
+        let mut sent = false;
+        for kbd in keyboard.client_keyboards(&client) {
+            kbd.key(serial, time, evdev_keycode, wl_keyboard::KeyState::Repeated);
+            sent = true;
+        }
+        assert!(sent, "Mock host client has no bound wl_keyboard.");
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");

@@ -45,6 +45,7 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 
+use crate::compositor_utils;
 use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
@@ -272,7 +273,11 @@ impl WprsServerState {
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "wprs");
         let _keyboard = seat
-            .add_keyboard(Default::default(), 200, 200)
+            .add_keyboard(
+                Default::default(),
+                compositor_utils::DEFAULT_KEYBOARD_REPEAT_DELAY_MS,
+                compositor_utils::DEFAULT_KEYBOARD_REPEAT_RATE_HZ,
+            )
             .location(loc!())?;
         let _pointer = seat.add_pointer();
         let kde_default_decoration_mode = if kde_server_side_decorations {

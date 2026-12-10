@@ -318,8 +318,21 @@ impl WprsServerState {
                 );
             },
             KeyState::Repeated => {
-                // Map repeated to released + pressed since Smithay keystates
-                // don't support repetition.
+                // TODO(smithay): Forward `wl_keyboard::KeyState::Repeated`
+                // directly to `wl_keyboard` v10+ clients once Smithay supports
+                // per-binding fallback for `wl_keyboard` < 10 and atomic
+                // `repeat_info` + `compositor_side_repeat` updates. Smithay
+                // advertises `wl_seat` v10 and offers
+                // `KeyboardHandle::input_repeat`, but `WlSurface::key_repeat`
+                // silently skips `wl_keyboard` < 10 and `RepeatInfo::Disable`
+                // (rate 0) neither carries a fallback rate nor distinguishes
+                // compositor-side repeat from disabled repeat, so
+                // `change_repeat_info(0, 0)` + `input_repeat` would drop
+                // repeats for v4..9 (and mixed-version) clients. Also,
+                // `input_repeat` is a no-op unless `set_compositor_side_repeat`
+                // is enabled, and toggling it alongside `change_repeat_info`
+                // emits duplicate `repeat_info` events. Synthesize `Released` +
+                // `Pressed` so both v4..9 and v10+ clients receive repeats.
                 if self.session_mut().pressed_keys.contains(&keycode) {
                     keyboard.input::<(), _>(
                         self,

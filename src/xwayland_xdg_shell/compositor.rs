@@ -313,6 +313,29 @@ pub struct WprsCompositorState {
     pub xwm: Option<X11Wm>,
 }
 
+pub(crate) fn init_default_seat<D>(dh: &DisplayHandle) -> Result<(SeatState<D>, Seat<D>)>
+where
+    D: smithay::reexports::wayland_server::GlobalDispatch<
+            smithay::reexports::wayland_server::protocol::wl_seat::WlSeat,
+            smithay::wayland::seat::SeatGlobalData<D>,
+        > + SeatHandler
+        + 'static,
+    <D as SeatHandler>::PointerFocus: smithay::wayland::seat::WaylandFocus,
+    <D as SeatHandler>::KeyboardFocus: smithay::wayland::seat::WaylandFocus,
+{
+    let mut seat_state = SeatState::new();
+    let mut seat = seat_state.new_wl_seat(dh, "wprs");
+    let _keyboard = seat
+        .add_keyboard(
+            Default::default(),
+            compositor_utils::DEFAULT_KEYBOARD_REPEAT_DELAY_MS,
+            compositor_utils::DEFAULT_KEYBOARD_REPEAT_RATE_HZ,
+        )
+        .location(loc!())?;
+    let _pointer = seat.add_pointer();
+    Ok((seat_state, seat))
+}
+
 impl WprsCompositorState {
     /// # Panics
     /// On failure launching xwayland.
@@ -328,12 +351,7 @@ impl WprsCompositorState {
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
-        let mut seat_state = SeatState::new();
-        let mut seat = seat_state.new_wl_seat(&dh, "wprs");
-        let _keyboard = seat
-            .add_keyboard(Default::default(), 200, 200)
-            .location(loc!())?;
-        let _pointer = seat.add_pointer();
+        let (seat_state, seat) = init_default_seat(&dh)?;
 
         let (xwayland, client) = XWayland::spawn(
             &dh,
