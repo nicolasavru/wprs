@@ -205,3 +205,61 @@ fn test_ron_config_loading_errors_and_precedence() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_xwayland_backend_cli_and_ron_parsing() {
+    assert_eq!(
+        XwaylandBackend::default(),
+        XwaylandBackend::XwaylandXdgShell
+    );
+    for (s, expected, enabled, binary) in [
+        ("disabled", XwaylandBackend::Disabled, false, None),
+        (
+            "xwayland-xdg-shell",
+            XwaylandBackend::XwaylandXdgShell,
+            true,
+            Some("xwayland-xdg-shell"),
+        ),
+        (
+            "xwayland-satellite",
+            XwaylandBackend::XwaylandSatellite,
+            true,
+            Some("xwayland-satellite"),
+        ),
+    ] {
+        assert_eq!(XwaylandBackend::from_str(s).unwrap(), expected);
+        assert_eq!(expected.to_string(), s);
+        assert_eq!(expected.is_enabled(), enabled);
+        assert_eq!(expected.default_binary(), binary);
+
+        let serialized = ron::to_string(&expected).unwrap();
+        assert_eq!(
+            ron::from_str::<XwaylandBackend>(&serialized).unwrap(),
+            expected
+        );
+    }
+    for bad in ["", "none", "true", "false", "XwaylandSatellite", "xwayland"] {
+        assert!(XwaylandBackend::from_str(bad).is_err());
+    }
+
+    let empty: &[&str] = &[];
+    let xw_opts = xwayland().to_options();
+    assert_eq!(xw_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        xw_opts.run_inner(&["--xwayland", "disabled"][..]).unwrap(),
+        Some(XwaylandBackend::Disabled)
+    );
+    assert_eq!(
+        xw_opts
+            .run_inner(&["--xwayland", "xwayland-xdg-shell"][..])
+            .unwrap(),
+        Some(XwaylandBackend::XwaylandXdgShell)
+    );
+    assert_eq!(
+        xw_opts
+            .run_inner(&["--xwayland", "xwayland-satellite"][..])
+            .unwrap(),
+        Some(XwaylandBackend::XwaylandSatellite)
+    );
+    assert!(xw_opts.run_inner(&["--xwayland", "none"][..]).is_err());
+}

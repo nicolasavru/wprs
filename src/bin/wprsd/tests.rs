@@ -1,0 +1,249 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::ffi::OsStr;
+
+use optional_struct::Applicable;
+use ron::Options;
+use ron::extensions::Extensions;
+
+use super::*;
+
+fn command_envs(cmd: &Command) -> Vec<(&OsStr, Option<&OsStr>)> {
+    cmd.get_envs().collect()
+}
+
+fn command_args(cmd: &Command) -> Vec<&OsStr> {
+    cmd.get_args().collect()
+}
+
+#[test]
+fn test_wprsd_config_xwayland_ron_and_cli() {
+    let default_cfg = WprsdConfig::default();
+    assert_eq!(default_cfg.xwayland, XwaylandBackend::XwaylandXdgShell);
+    assert_eq!(default_cfg.xwayland_display, 100);
+    assert_eq!(default_cfg.xwayland_path, None);
+    assert!(!default_cfg.xwayland_wayland_debug);
+    assert!(default_cfg.xwayland_args.is_empty());
+    assert!(default_cfg.xwayland.is_enabled());
+
+    // `--print-default-config-and-exit` output must roundtrip through `OptionalWprsdConfig`.
+    let printed =
+        ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
+    let parsed_opt: OptionalWprsdConfig = Options::default()
+        .with_default_extension(Extensions::IMPLICIT_SOME)
+        .from_str(&printed)
+        .unwrap();
+    let mut applied = WprsdConfig::default();
+    parsed_opt.apply_to(&mut applied);
+    assert_eq!(applied, default_cfg);
+
+    // RON overrides for all three XWayland variants, including `Disabled`
+    // under `Extensions::IMPLICIT_SOME`, plus preserving `xwayland_args`
+    // when the CLI omits `--xwayland-args`.
+    let sat_ron = r#"(
+        xwayland: XwaylandSatellite,
+        xwayland_display: 105,
+        xwayland_path: "/opt/bin/xwayland-satellite",
+        xwayland_wayland_debug: true,
+        xwayland_args: ["--extra", "foo"],
+    )"#;
+    let sat_opt: OptionalWprsdConfig = Options::default()
+        .with_default_extension(Extensions::IMPLICIT_SOME)
+        .from_str(sat_ron)
+        .unwrap();
+    let mut sat_cfg = WprsdConfig::default();
+    sat_opt.apply_to(&mut sat_cfg);
+    let empty: &[&str] = &[];
+    let empty_cli = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(empty)
+        .unwrap();
+    assert_eq!(empty_cli.xwayland_args, None);
+    empty_cli.apply_to(&mut sat_cfg);
+    assert_eq!(sat_cfg.xwayland, XwaylandBackend::XwaylandSatellite);
+    assert_eq!(sat_cfg.xwayland_display, 105);
+    assert_eq!(
+        sat_cfg.xwayland_path.as_deref(),
+        Some("/opt/bin/xwayland-satellite")
+    );
+    assert!(sat_cfg.xwayland_wayland_debug);
+    assert_eq!(sat_cfg.xwayland_args, vec!["--extra", "foo"]);
+    assert!(sat_cfg.xwayland.is_enabled());
+
+    let disabled_opt: OptionalWprsdConfig = Options::default()
+        .with_default_extension(Extensions::IMPLICIT_SOME)
+        .from_str("(xwayland: Disabled)")
+        .unwrap();
+    let mut disabled_cfg = WprsdConfig::default();
+    disabled_opt.apply_to(&mut disabled_cfg);
+    assert_eq!(disabled_cfg.xwayland, XwaylandBackend::Disabled);
+    assert!(!disabled_cfg.xwayland.is_enabled());
+
+    assert!(
+        Options::default()
+            .with_default_extension(Extensions::IMPLICIT_SOME)
+            .from_str::<OptionalWprsdConfig>("(xwayland: Unknown)")
+            .is_err()
+    );
+
+    // CLI flag parsing via `OptionalWprsdConfig::args_parser`.
+    let cli_opt = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(
+            &[
+                "--xwayland",
+                "xwayland-satellite",
+                "--xwayland-display",
+                "102",
+                "--xwayland-path",
+                "/usr/local/bin/xwayland-satellite",
+                "--xwayland-wayland-debug",
+                "true",
+                "--xwayland-args=--arg1,--arg2",
+                "--xwayland-args=--arg3",
+            ][..],
+        )
+        .unwrap();
+    let mut cli_cfg = WprsdConfig::default();
+    cli_opt.apply_to(&mut cli_cfg);
+    assert_eq!(cli_cfg.xwayland, XwaylandBackend::XwaylandSatellite);
+    assert_eq!(cli_cfg.xwayland_display, 102);
+    assert_eq!(
+        cli_cfg.xwayland_path.as_deref(),
+        Some("/usr/local/bin/xwayland-satellite")
+    );
+    assert!(cli_cfg.xwayland_wayland_debug);
+    assert_eq!(cli_cfg.xwayland_args, vec!["--arg1", "--arg2", "--arg3"]);
+
+    let cli_disabled = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(&["--xwayland", "disabled"][..])
+        .unwrap();
+    let mut cli_disabled_cfg = WprsdConfig::default();
+    cli_disabled.apply_to(&mut cli_disabled_cfg);
+    assert_eq!(cli_disabled_cfg.xwayland, XwaylandBackend::Disabled);
+    assert!(!cli_disabled_cfg.xwayland.is_enabled());
+
+    assert!(
+        OptionalWprsdConfig::args_parser()
+            .to_options()
+            .run_inner(&["--xwayland", "invalid"][..])
+            .is_err()
+    );
+}
+
+#[test]
+fn test_build_xwayland_command_all_backends() {
+    // Disabled -> None (no child process, Capabilities.xwayland == false).
+    let disabled = WprsdConfig {
+        xwayland: XwaylandBackend::Disabled,
+        ..WprsdConfig::default()
+    };
+    assert!(!disabled.xwayland.is_enabled());
+    assert!(build_xwayland_command(&disabled).is_none());
+
+    // Default XwaylandXdgShell.
+    let xdg_default = WprsdConfig::default();
+    assert!(xdg_default.xwayland.is_enabled());
+    let cmd = build_xwayland_command(&xdg_default).unwrap();
+    assert_eq!(cmd.get_program(), OsStr::new("xwayland-xdg-shell"));
+    assert_eq!(
+        command_envs(&cmd),
+        vec![
+            (OsStr::new("WAYLAND_DEBUG"), Some(OsStr::new("0"))),
+            (OsStr::new("WAYLAND_DISPLAY"), Some(OsStr::new("wprs-0"))),
+        ]
+    );
+    assert_eq!(
+        command_args(&cmd),
+        vec![OsStr::new("--display"), OsStr::new("100")]
+    );
+
+    // Customized XwaylandXdgShell.
+    let xdg_custom = WprsdConfig {
+        wayland_display: "wprs-custom".to_string(),
+        xwayland: XwaylandBackend::XwaylandXdgShell,
+        xwayland_display: 107,
+        xwayland_path: Some("/custom/xwayland-xdg-shell".to_string()),
+        xwayland_wayland_debug: true,
+        xwayland_args: vec![
+            "--decoration-behavior".to_string(),
+            "AlwaysEnabled".to_string(),
+        ],
+        ..WprsdConfig::default()
+    };
+    let cmd = build_xwayland_command(&xdg_custom).unwrap();
+    assert_eq!(cmd.get_program(), OsStr::new("/custom/xwayland-xdg-shell"));
+    assert_eq!(
+        command_envs(&cmd),
+        vec![
+            (OsStr::new("WAYLAND_DEBUG"), Some(OsStr::new("1"))),
+            (
+                OsStr::new("WAYLAND_DISPLAY"),
+                Some(OsStr::new("wprs-custom"))
+            ),
+        ]
+    );
+    assert_eq!(
+        command_args(&cmd),
+        vec![
+            OsStr::new("--display"),
+            OsStr::new("107"),
+            OsStr::new("--decoration-behavior"),
+            OsStr::new("AlwaysEnabled"),
+        ]
+    );
+
+    // Default XwaylandSatellite.
+    let sat_default = WprsdConfig {
+        xwayland: XwaylandBackend::XwaylandSatellite,
+        ..WprsdConfig::default()
+    };
+    assert!(sat_default.xwayland.is_enabled());
+    let cmd = build_xwayland_command(&sat_default).unwrap();
+    assert_eq!(cmd.get_program(), OsStr::new("xwayland-satellite"));
+    assert_eq!(
+        command_envs(&cmd),
+        vec![
+            (OsStr::new("WAYLAND_DEBUG"), Some(OsStr::new("0"))),
+            (OsStr::new("WAYLAND_DISPLAY"), Some(OsStr::new("wprs-0"))),
+        ]
+    );
+    assert_eq!(command_args(&cmd), vec![OsStr::new(":100")]);
+
+    // Customized XwaylandSatellite.
+    let sat_custom = WprsdConfig {
+        wayland_display: "wprs-1".to_string(),
+        xwayland: XwaylandBackend::XwaylandSatellite,
+        xwayland_display: 103,
+        xwayland_path: Some("/opt/xwayland-satellite".to_string()),
+        xwayland_wayland_debug: true,
+        xwayland_args: vec!["--extra-flag".to_string()],
+        ..WprsdConfig::default()
+    };
+    let cmd = build_xwayland_command(&sat_custom).unwrap();
+    assert_eq!(cmd.get_program(), OsStr::new("/opt/xwayland-satellite"));
+    assert_eq!(
+        command_envs(&cmd),
+        vec![
+            (OsStr::new("WAYLAND_DEBUG"), Some(OsStr::new("1"))),
+            (OsStr::new("WAYLAND_DISPLAY"), Some(OsStr::new("wprs-1"))),
+        ]
+    );
+    assert_eq!(
+        command_args(&cmd),
+        vec![OsStr::new(":103"), OsStr::new("--extra-flag")]
+    );
+}
