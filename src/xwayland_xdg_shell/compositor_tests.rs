@@ -767,3 +767,170 @@ fn test_would_create_parent_cycle() {
     let deep: HashMap<u32, u32> = (1..=70).map(|i| (i + 1, i)).collect();
     assert!(would_create_parent_cycle(&999, &71, |id| deep.get(id)));
 }
+
+#[cfg(not(miri))]
+#[test]
+fn test_xwayland_compositor_initial_keyboard_repeat_info_wire() {
+    use smithay::input::SeatHandler;
+    use smithay::input::SeatState;
+    use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerWlSurface;
+    use smithay_client_toolkit::reexports::client::protocol::wl_keyboard;
+    use smithay_client_toolkit::reexports::client::protocol::wl_seat;
+
+    struct SeatTestServer {
+        compositor_state: CompositorState,
+        seat_state: SeatState<Self>,
+    }
+
+    impl CompositorHandler for SeatTestServer {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor_state
+        }
+
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client
+                .get_data::<TestClientState>()
+                .unwrap()
+                .compositor_state
+        }
+
+        fn commit(&mut self, _surface: &WlSurface) {}
+    }
+
+    impl PointerConstraintsHandler for SeatTestServer {}
+
+    impl SeatHandler for SeatTestServer {
+        type KeyboardFocus = ServerWlSurface;
+        type PointerFocus = ServerWlSurface;
+        type TouchFocus = ServerWlSurface;
+
+        fn seat_state(&mut self) -> &mut SeatState<Self> {
+            &mut self.seat_state
+        }
+    }
+
+    smithay::delegate_dispatch2!(SeatTestServer);
+
+    #[derive(Default)]
+    struct RepeatInfoClient {
+        seat: Option<wl_seat::WlSeat>,
+        keyboard: Option<wl_keyboard::WlKeyboard>,
+        repeat_infos: Vec<(i32, i32)>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for RepeatInfoClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+                && interface == "wl_seat"
+            {
+                state.seat =
+                    Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(9), qh, ()));
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for RepeatInfoClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Dispatch<wl_seat::WlSeat, ()> for RepeatInfoClient {
+        fn event(
+            state: &mut Self,
+            seat: &wl_seat::WlSeat,
+            event: wl_seat::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(caps),
+            } = event
+                && caps.contains(wl_seat::Capability::Keyboard)
+                && state.keyboard.is_none()
+            {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+        }
+    }
+
+    impl Dispatch<wl_keyboard::WlKeyboard, ()> for RepeatInfoClient {
+        fn event(
+            state: &mut Self,
+            _proxy: &wl_keyboard::WlKeyboard,
+            event: wl_keyboard::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let wl_keyboard::Event::RepeatInfo { rate, delay } = event {
+                state.repeat_infos.push((rate, delay));
+            }
+        }
+    }
+
+    let do_roundtrip = |display: &mut Display<SeatTestServer>,
+                        state: &mut SeatTestServer,
+                        conn: &Connection,
+                        queue: &mut EventQueue<RepeatInfoClient>,
+                        client: &mut RepeatInfoClient| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&queue.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(state).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            queue.blocking_dispatch(client).unwrap();
+        }
+    };
+
+    let mut display: Display<SeatTestServer> = Display::new().unwrap();
+    let compositor_state = CompositorState::new::<SeatTestServer>(&display.handle());
+    let (seat_state, _seat) = init_default_seat::<SeatTestServer>(&display.handle()).unwrap();
+    let mut state = SeatTestServer {
+        compositor_state,
+        seat_state,
+    };
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(server_sock, Arc::new(TestClientState::default()))
+        .unwrap();
+
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut queue: EventQueue<RepeatInfoClient> = conn.new_event_queue();
+    let qh = queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut client = RepeatInfoClient::default();
+
+    // Roundtrip 1 binds `wl_seat`; roundtrip 2 receives keyboard capability and
+    // calls `get_keyboard`; roundtrip 3 delivers initial `repeat_info`.
+    do_roundtrip(&mut display, &mut state, &conn, &mut queue, &mut client);
+    do_roundtrip(&mut display, &mut state, &conn, &mut queue, &mut client);
+    assert!(client.keyboard.is_some());
+    do_roundtrip(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+    assert_eq!(client.repeat_infos, vec![(25, 600)]);
+}

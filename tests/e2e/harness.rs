@@ -374,6 +374,35 @@ impl E2eHarness {
         Self::new(tag, ClientOptions::default())
     }
 
+    /// Starts `wprsd` and `RemoteApp` before any `wprsc` connects so tests can
+    /// inspect initial server defaults prior to receiving host state, then
+    /// attach a host via [`Self::reconnect_client_on_host`].
+    pub fn without_client(tag: &str) -> Self {
+        let temp_dir = TempSocketDir::new(tag);
+        let socket_path = temp_dir.path().join("wprs.sock");
+        let server = WprsdNode::new(socket_path);
+
+        let (server_app_sock, client_app_sock) =
+            UnixStream::pair().expect("Failed to create UnixStream pair for app <-> wprsd.");
+        server.insert_app_client(server_app_sock);
+        let app = RemoteApp::from_socket(client_app_sock, temp_dir.path().to_path_buf());
+
+        let mut harness = Self {
+            client: None,
+            app,
+            extra_apps: Vec::new(),
+            server,
+            host: MockHost::new(),
+            host_client: None,
+            temp_dir,
+        };
+        harness.pump_until(DEFAULT_TIMEOUT, "remote app initial globals", |h| {
+            h.app.state.is_ready()
+        });
+        harness.roundtrip_app();
+        harness
+    }
+
     fn wait_for_session_ready(&mut self, focus_host_data_device: bool) {
         self.pump_until(
             DEFAULT_TIMEOUT,
