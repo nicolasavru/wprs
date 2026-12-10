@@ -780,6 +780,10 @@ pub(crate) fn find_toplevel_border_z_anchor(
     }
     for entry in parent.z_ordered_children.iter().rev() {
         if entry.id == surface_id {
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            if let Some(hw_sub) = parent.hw_video.subsurface_wl_surface() {
+                return Some(hw_sub.clone());
+            }
             return Some(parent.wl_surface().clone());
         }
         if let Some(child) = surfaces.get(&entry.id)
@@ -787,6 +791,10 @@ pub(crate) fn find_toplevel_border_z_anchor(
         {
             return Some(child.wl_surface().clone());
         }
+    }
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    if let Some(hw_sub) = parent.hw_video.subsurface_wl_surface() {
+        return Some(hw_sub.clone());
     }
     Some(parent.wl_surface().clone())
 }

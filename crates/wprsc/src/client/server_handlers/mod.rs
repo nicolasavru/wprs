@@ -33,6 +33,8 @@ use std::collections::HashSet;
 use std::mem;
 use std::time::Instant;
 
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform;
 use wprs_proto::fallible_entry::FallibleEntryExt;
 use wprs_proto::loopback_forward::EnsureForwardOutcome;
 use wprs_proto::prelude::*;
@@ -44,6 +46,8 @@ use wprs_proto::serialization::OpenUrlResult;
 use wprs_proto::serialization::RecvType;
 use wprs_proto::serialization::Request;
 use wprs_proto::serialization::SendType;
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+use wprs_proto::serialization::VideoCodec;
 use wprs_proto::serialization::VideoFrame;
 use wprs_proto::serialization::framing::CompressedTileStream;
 use wprs_proto::serialization::wayland::ClientSurface;
@@ -60,6 +64,7 @@ use crate::client::DecodeResult;
 use crate::client::RemoteSurface;
 use crate::client::Role;
 use crate::client::WprsClientState;
+use crate::client::decode_worker::DecodedFramePayload;
 use crate::client::decode_worker::TileCacheDecodeOutcome;
 use crate::client::subsurface;
 
@@ -403,15 +408,28 @@ impl WprsClientState {
         let surface_id = video_frame.surface;
         let frame_seq = video_frame.frame_seq;
 
-        let (prev_buffer, overlay_eligible) = if let Some(client) =
+        let (prev_buffer, overlay_eligible, hw_decode_eligible) = if let Some(client) =
             self.remote_display.clients.get_mut(&client_id)
             && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
         {
             remote_surface.decoding = true;
             let eligible = !matches!(remote_surface.role, Some(Role::Cursor));
-            (remote_surface.buffer.take(), eligible)
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            let hw_eligible = self.globals.dmabuf_params_factory.is_some()
+                && eligible
+                && (video_frame.codec != VideoCodec::Av1
+                    || !cfg!(feature = "av1")
+                    || (remote_surface.buffer_transform == Transform::Normal
+                        && remote_surface.current_viewport_state.src.is_none()));
+            #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+            let hw_eligible = false;
+            (remote_surface.buffer.take(), eligible, hw_eligible)
         } else {
-            (None, true)
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            let hw_eligible = self.globals.dmabuf_params_factory.is_some();
+            #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+            let hw_eligible = false;
+            (None, true, hw_eligible)
         };
 
         if let Err(err) = self.decode_pipeline.decode_video_frame(
@@ -421,6 +439,7 @@ impl WprsClientState {
             video_frame,
             prev_buffer,
             overlay_eligible,
+            hw_decode_eligible,
         ) {
             if let Some(client) = self.remote_display.clients.get_mut(&client_id)
                 && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
@@ -669,6 +688,7 @@ impl WprsClientState {
             frame_seq,
             outcome,
             cache_outcome,
+            evicted_video,
         } = result;
         if !self.decode_pipeline.finish_in_flight(session_gen) {
             debug!("Discarding stale decode result from a disconnected session.");
@@ -715,7 +735,32 @@ impl WprsClientState {
                         .frame_damage
                         .merge_decoded_commit(uncommitted, None);
                 }
-                remote_surface.buffer = Some(decoded.buffer);
+                match decoded.payload {
+                    DecodedFramePayload::Shm(buffer) => {
+                        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+                        if evicted_video {
+                            remote_surface.hw_video.mark_teardown_pending();
+                        }
+                        #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+                        let _ = evicted_video;
+                        remote_surface.buffer = Some(buffer);
+                    },
+                    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+                    DecodedFramePayload::HwVideo {
+                        preserved_shm,
+                        frame,
+                    } => {
+                        remote_surface.buffer = preserved_shm;
+                        remote_surface
+                            .hw_video
+                            .import_and_stage(
+                                frame,
+                                self.globals.dmabuf_params_factory.as_ref(),
+                                &self.qh,
+                            )
+                            .location(loc!())?;
+                    },
+                }
                 Ok(())
             })(),
             Err(err) => {

@@ -504,6 +504,8 @@ pub struct WprscInfo {
     #[serde(default)]
     pub escaped_toplevels: usize,
     #[serde(default)]
+    pub hw_video_decode_codecs: Vec<String>,
+    #[serde(default)]
     pub standby: bool,
     #[serde(default)]
     pub output_count: usize,

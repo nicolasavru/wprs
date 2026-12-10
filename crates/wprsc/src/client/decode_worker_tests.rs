@@ -50,6 +50,8 @@ fn test_decode_worker_lazy_reclaim_wake_and_clean_shutdown() {
         filtering::ClientTileCache::default(),
         false,
         None,
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        None,
     )
     .unwrap();
 
@@ -179,6 +181,8 @@ fn test_decode_worker_debug_overlay_clean_backing_cache_isolation_and_toggle() {
         tile_cache,
         true,
         None,
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        None,
     )
     .unwrap();
 
@@ -245,10 +249,10 @@ fn test_decode_worker_debug_overlay_clean_backing_cache_isolation_and_toggle() {
     assert!(pipeline.finish_in_flight(res1.session_gen));
     let frame1 = res1.outcome.unwrap();
     assert_eq!(frame1.damage, DecodedDamage::full());
-    assert!(frame1.buffer.has_clean_pixels());
-    let stride = frame1.buffer.active_buffer.stride() as usize;
+    assert!(frame1.shm_buffer().has_clean_pixels());
+    let stride = frame1.shm_buffer().active_buffer.stride() as usize;
 
-    let clean1 = frame1.buffer.clean_pixels.as_ref().unwrap();
+    let clean1 = frame1.shm_buffer().clean_pixels.as_ref().unwrap();
     assert_eq!(clean1[4 * (stride / 4) + 4], Vec4u8(40, 80, 120, 0xFF));
     assert_eq!(clean1[4 * (stride / 4) + 20], Vec4u8(100, 140, 180, 0xFF));
 
@@ -261,7 +265,7 @@ fn test_decode_worker_debug_overlay_clean_backing_cache_isolation_and_toggle() {
                 (buf, bytes)
             })
         };
-    let (buf1, active1) = read_active_bytes(&pipeline, frame1.buffer);
+    let (buf1, active1) = read_active_bytes(&pipeline, frame1.into_shm_buffer());
     let px1_left = &active1[4 * stride + 4 * 4..4 * stride + 4 * 4 + 4];
     assert_ne!(px1_left, &c_left, "overlay ON must tint Solid tile pixels");
 
@@ -307,13 +311,13 @@ fn test_decode_worker_debug_overlay_clean_backing_cache_isolation_and_toggle() {
     assert!(pipeline.finish_in_flight(res2.session_gen));
     let frame2 = res2.outcome.unwrap();
     assert_eq!(frame2.damage, DecodedDamage::full());
-    let clean2 = frame2.buffer.clean_pixels.as_ref().unwrap();
+    let clean2 = frame2.shm_buffer().clean_pixels.as_ref().unwrap();
     assert_eq!(
         clean2[4 * (stride / 4) + 20],
         Vec4u8(40, 80, 120, 0xFF),
         "CacheHit must decode untinted clean pixels into clean_pixels",
     );
-    let (buf2, active2) = read_active_bytes(&pipeline, frame2.buffer);
+    let (buf2, active2) = read_active_bytes(&pipeline, frame2.into_shm_buffer());
     let px2_left = active2[4 * stride + 4 * 4..4 * stride + 4 * 4 + 4].to_vec();
     let px2_right = active2[4 * stride + 20 * 4..4 * stride + 20 * 4 + 4].to_vec();
     // Unchanged `left` is dimmed; `right` has distinct CacheHit tint.
@@ -358,7 +362,7 @@ fn test_decode_worker_debug_overlay_clean_backing_cache_isolation_and_toggle() {
         .unwrap();
     let res3 = pipeline.recv_result_for_test().unwrap();
     assert!(pipeline.finish_in_flight(res3.session_gen));
-    let (buf3, active3) = read_active_bytes(&pipeline, res3.outcome.unwrap().buffer);
+    let (buf3, active3) = read_active_bytes(&pipeline, res3.outcome.unwrap().into_shm_buffer());
     assert_eq!(
         &active3[4 * stride + 4 * 4..4 * stride + 4 * 4 + 4],
         px2_left.as_slice(),
@@ -459,9 +463,9 @@ fn test_decode_worker_debug_overlay_clean_backing_cache_isolation_and_toggle() {
     assert!(pipeline.finish_in_flight(res4.session_gen));
     let frame4 = res4.outcome.unwrap();
     assert_eq!(frame4.damage, DecodedDamage::full());
-    assert!(!frame4.buffer.has_clean_pixels());
-    assert!(!frame4.buffer.has_back_buffer());
-    let (buf4, active4) = read_active_bytes(&pipeline, frame4.buffer);
+    assert!(!frame4.shm_buffer().has_clean_pixels());
+    assert!(!frame4.shm_buffer().has_back_buffer());
+    let (buf4, active4) = read_active_bytes(&pipeline, frame4.into_shm_buffer());
     assert_eq!(
         &active4[4 * stride + 4 * 4..4 * stride + 4 * 4 + 4],
         &c_left
@@ -517,11 +521,11 @@ fn test_decode_worker_debug_overlay_clean_backing_cache_isolation_and_toggle() {
     assert!(pipeline.finish_in_flight(res_cur.session_gen));
     let frame_cur = res_cur.outcome.unwrap();
     assert!(
-        !frame_cur.buffer.has_clean_pixels(),
+        !frame_cur.shm_buffer().has_clean_pixels(),
         "cursor buffer must never allocate clean_pixels",
     );
-    let cur_stride = frame_cur.buffer.active_buffer.stride() as usize;
-    let (buf_cur, cur_bytes) = read_active_bytes(&pipeline, frame_cur.buffer);
+    let cur_stride = frame_cur.shm_buffer().active_buffer.stride() as usize;
+    let (buf_cur, cur_bytes) = read_active_bytes(&pipeline, frame_cur.into_shm_buffer());
     assert_eq!(&cur_bytes[0..4], &c_right);
     assert_eq!(
         &cur_bytes[4 * cur_stride + 4 * 4..4 * cur_stride + 4 * 4 + 4],
@@ -571,6 +575,8 @@ fn test_decode_worker_mid_session_wire_record_sync_seed_and_replay_parity() {
         ShardingDecompressor::new(NonZeroUsize::MIN).unwrap(),
         tile_cache,
         true,
+        None,
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
         None,
     )
     .unwrap();
@@ -637,7 +643,7 @@ fn test_decode_worker_mid_session_wire_record_sync_seed_and_replay_parity() {
         .unwrap();
     let res1 = pipeline.recv_result_for_test().unwrap();
     assert!(pipeline.finish_in_flight(res1.session_gen));
-    let buf1 = res1.outcome.unwrap().buffer;
+    let buf1 = res1.outcome.unwrap().into_shm_buffer();
 
     // Start recording mid-session: `occupied_slots() > 0` must arm `awaiting_sync`.
     let trace_path = std::env::temp_dir().join(format!(
@@ -686,7 +692,7 @@ fn test_decode_worker_mid_session_wire_record_sync_seed_and_replay_parity() {
         .unwrap();
     let res2 = pipeline.recv_result_for_test().unwrap();
     assert!(pipeline.finish_in_flight(res2.session_gen));
-    let buf2 = res2.outcome.unwrap().buffer;
+    let buf2 = res2.outcome.unwrap().into_shm_buffer();
     assert!(pipeline.wire_record_status().unwrap().awaiting_sync);
 
     // Frame 3: in-band `reset_tile_cache` arrives on an incremental update for
@@ -725,7 +731,7 @@ fn test_decode_worker_mid_session_wire_record_sync_seed_and_replay_parity() {
         .unwrap();
     let res3 = pipeline.recv_result_for_test().unwrap();
     assert!(pipeline.finish_in_flight(res3.session_gen));
-    let _buf3 = res3.outcome.unwrap().buffer;
+    let _buf3 = res3.outcome.unwrap().into_shm_buffer();
     assert!(!pipeline.wire_record_status().unwrap().awaiting_sync);
 
     // Emit ResetTileCache and SurfaceDestroyed before stopping.
@@ -810,7 +816,7 @@ fn test_decode_worker_mid_session_wire_record_sync_seed_and_replay_parity() {
     drop(pipeline);
 }
 
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", all(target_os = "linux", feature = "vulkan")))]
 #[test]
 fn test_tile_rects_intersect_disjoint_vs_overlapping() {
     let video = TileRect {
@@ -892,6 +898,8 @@ fn test_decode_video_frame_rejects_unnegotiated_h264_and_h265() {
         filtering::ClientTileCache::default(),
         false,
         None,
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        None,
     )
     .unwrap();
     let meta = BufferMetadata {
@@ -918,7 +926,7 @@ fn test_decode_video_frame_rejects_unnegotiated_h264_and_h265() {
             payload: vec![0x00, 0x00, 0x00, 0x01, 0x67],
         };
         pipeline
-            .decode_video_frame(ClientId(1), WlSurfaceId(1), seq, vf, None, true)
+            .decode_video_frame(ClientId(1), WlSurfaceId(1), seq, vf, None, true, false)
             .unwrap();
         let res = pipeline.recv_result_for_test().unwrap();
         assert!(pipeline.finish_in_flight(res.session_gen));

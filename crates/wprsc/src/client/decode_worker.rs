@@ -19,7 +19,7 @@
 //! frame decodes never stall `wprsc`'s main Wayland `calloop` thread while
 //! preserving strict wire commit order and connection-wide tile-cache lockstep.
 
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", all(target_os = "linux", feature = "vulkan")))]
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -57,7 +57,7 @@ use wprs_proto::serialization::VideoCodec;
 use wprs_proto::serialization::VideoFrame;
 use wprs_proto::serialization::framing::CompressedTileStream;
 use wprs_proto::serialization::framing::RawBufferHeader;
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", all(target_os = "linux", feature = "vulkan")))]
 use wprs_proto::serialization::framing::TileRect;
 use wprs_proto::serialization::wayland::BufferFormat;
 use wprs_proto::serialization::wayland::BufferMetadata;
@@ -78,10 +78,50 @@ use crate::client_utils::DecodedDamage;
 use crate::proto_conv::IntoSctk;
 #[cfg(feature = "av1")]
 use crate::video::rav1d_dec::Av1Decoder;
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+use crate::video::vulkan_decode::HwDecodedVideoFrame;
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+use crate::video::vulkan_decode::VideoDecoderSessionKey;
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+use crate::video::vulkan_decode::VulkanVideoDecodeContext;
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+use crate::video::vulkan_decode::VulkanVideoDecoderSession;
+
+pub(crate) enum DecodedFramePayload {
+    Shm(RemoteBuffer),
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    HwVideo {
+        preserved_shm: Option<RemoteBuffer>,
+        frame: HwDecodedVideoFrame,
+    },
+}
 
 pub(crate) struct DecodedFrame {
-    pub(crate) buffer: RemoteBuffer,
+    pub(crate) payload: DecodedFramePayload,
     pub(crate) damage: DecodedDamage,
+}
+
+#[cfg(test)]
+impl DecodedFrame {
+    pub(crate) fn shm_buffer(&self) -> &RemoteBuffer {
+        match &self.payload {
+            DecodedFramePayload::Shm(buf) => buf,
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            DecodedFramePayload::HwVideo { .. } => {
+                panic!("Expected SHM DecodedFramePayload in test.")
+            },
+        }
+    }
+
+    pub(crate) fn into_shm_buffer(self) -> RemoteBuffer {
+        match self.payload {
+            DecodedFramePayload::Shm(buf) => buf,
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            DecodedFramePayload::HwVideo { .. } => {
+                panic!("Expected SHM DecodedFramePayload in test.")
+            },
+        }
+    }
 }
 
 /// How a decoded frame affected `wprsc`'s connection-wide L2 tile cache state.
@@ -107,6 +147,10 @@ pub struct DecodeResult {
     pub(crate) frame_seq: u64,
     pub(crate) outcome: Result<DecodedFrame>,
     pub(crate) cache_outcome: TileCacheDecodeOutcome,
+    /// True when a `speshka` frame was non-disjoint with (or superseded) any
+    /// active video decoder on this surface so the main thread should tear down
+    /// any live hardware video subsurface atomically on commit.
+    pub(crate) evicted_video: bool,
 }
 
 enum DecodeCommand {
@@ -133,6 +177,7 @@ enum DecodeCommand {
         video_frame: VideoFrame,
         prev_buffer: Option<RemoteBuffer>,
         overlay_eligible: bool,
+        hw_decode_eligible: bool,
     },
     SetDebugOverlay(bool),
     RefreshDebugOverlay {
@@ -494,7 +539,7 @@ fn decode_frame(
             &copy_rects,
         );
         return Ok(DecodedFrame {
-            buffer,
+            payload: DecodedFramePayload::Shm(buffer),
             damage: DecodedDamage::full(),
         });
     }
@@ -557,7 +602,7 @@ fn decode_frame(
         }
         buffer.clear_back_buffer();
         return Ok(DecodedFrame {
-            buffer,
+            payload: DecodedFramePayload::Shm(buffer),
             damage: DecodedDamage::full(),
         });
     }
@@ -612,10 +657,13 @@ fn decode_frame(
         .location(loc!())?;
     }
 
-    Ok(DecodedFrame { buffer, damage })
+    Ok(DecodedFrame {
+        payload: DecodedFramePayload::Shm(buffer),
+        damage,
+    })
 }
 
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", all(target_os = "linux", feature = "vulkan")))]
 #[inline]
 fn tile_rects_intersect(a: TileRect, b: TileRect) -> bool {
     let ax2 = a.x.saturating_add(a.w);
@@ -633,21 +681,80 @@ struct ActiveSurfaceVideoDecoder {
     decoder: Av1Decoder,
 }
 
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", all(target_os = "linux", feature = "vulkan")))]
 struct VideoDecoderMap {
+    #[cfg(feature = "av1")]
     decoders: HashMap<ClientSurface, ActiveSurfaceVideoDecoder>,
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    hw_ctx: Option<VulkanVideoDecodeContext>,
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    hw_sessions: HashMap<ClientSurface, VulkanVideoDecoderSession>,
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    hw_codecs_snapshot: Arc<Mutex<Vec<String>>>,
 }
 
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", all(target_os = "linux", feature = "vulkan")))]
 impl VideoDecoderMap {
-    fn new() -> Self {
+    fn new(
+        #[cfg(all(target_os = "linux", feature = "vulkan"))] hw_ctx: Option<
+            VulkanVideoDecodeContext,
+        >,
+        #[cfg(all(target_os = "linux", feature = "vulkan"))] hw_codecs_snapshot: Arc<
+            Mutex<Vec<String>>,
+        >,
+    ) -> Self {
         Self {
+            #[cfg(feature = "av1")]
             decoders: HashMap::new(),
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            hw_ctx,
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            hw_sessions: HashMap::new(),
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            hw_codecs_snapshot,
         }
     }
 
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    fn supports_hw_codec(&self, codec: VideoCodec) -> bool {
+        self.hw_ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.caps_for(codec).is_some())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    fn destroy_hw_session(&mut self, key: &ClientSurface) {
+        if let Some(mut session) = self.hw_sessions.remove(key)
+            && let Some(ctx) = self.hw_ctx.as_ref()
+        {
+            session.destroy(ctx);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    fn clear_hw_sessions(&mut self) {
+        if let Some(ctx) = self.hw_ctx.as_ref() {
+            for (_, mut session) in self.hw_sessions.drain() {
+                session.destroy(ctx);
+            }
+        } else {
+            self.hw_sessions.clear();
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    fn disable_hw_context(&mut self) {
+        self.clear_hw_sessions();
+        self.hw_ctx = None;
+        self.hw_codecs_snapshot.lock().unwrap().clear();
+    }
+
     fn remove(&mut self, client: ClientId, surface: WlSurfaceId) {
-        self.decoders.remove(&ClientSurface { client, surface });
+        let key = ClientSurface { client, surface };
+        #[cfg(feature = "av1")]
+        self.decoders.remove(&key);
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        self.destroy_hw_session(&key);
     }
 
     /// Reclaims the per-surface video decoder unless `header` is a strictly
@@ -662,7 +769,18 @@ impl VideoDecoderMap {
         header: &RawBufferHeader,
     ) -> bool {
         let key = ClientSurface { client, surface };
-        let Some(active) = self.decoders.get(&key) else {
+        let mut active_rect: Option<TileRect> = None;
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        if let Some(session) = self.hw_sessions.get(&key) {
+            active_rect = Some(session.last_dst_rect);
+        }
+        #[cfg(feature = "av1")]
+        if active_rect.is_none()
+            && let Some(active) = self.decoders.get(&key)
+        {
+            active_rect = Some(active.last_dst_rect);
+        }
+        let Some(last_dst_rect) = active_rect else {
             return true;
         };
         let disjoint_overlay = header.incremental
@@ -671,28 +789,55 @@ impl VideoDecoderMap {
             && header
                 .tile_rects
                 .iter()
-                .all(|&rect| !tile_rects_intersect(rect, active.last_dst_rect));
+                .all(|&rect| !tile_rects_intersect(rect, last_dst_rect));
         if disjoint_overlay {
             false
         } else {
+            #[cfg(feature = "av1")]
             self.decoders.remove(&key);
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            self.destroy_hw_session(&key);
             true
         }
     }
 
     fn drop_client(&mut self, client: ClientId) {
+        #[cfg(feature = "av1")]
         self.decoders.retain(|cs, _| cs.client != client);
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        {
+            let keys: Vec<ClientSurface> = self
+                .hw_sessions
+                .keys()
+                .copied()
+                .filter(|cs| cs.client == client)
+                .collect();
+            for key in keys {
+                self.destroy_hw_session(&key);
+            }
+        }
     }
 
     fn clear(&mut self) {
+        #[cfg(feature = "av1")]
         self.decoders.clear();
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        self.clear_hw_sessions();
     }
 }
 
-#[cfg(not(feature = "av1"))]
+#[cfg(any(feature = "av1", all(target_os = "linux", feature = "vulkan")))]
+impl Drop for VideoDecoderMap {
+    fn drop(&mut self) {
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        self.clear_hw_sessions();
+    }
+}
+
+#[cfg(not(any(feature = "av1", all(target_os = "linux", feature = "vulkan"))))]
 struct VideoDecoderMap;
 
-#[cfg(not(feature = "av1"))]
+#[cfg(not(any(feature = "av1", all(target_os = "linux", feature = "vulkan"))))]
 impl VideoDecoderMap {
     fn new() -> Self {
         Self
@@ -714,7 +859,63 @@ impl VideoDecoderMap {
     fn clear(&mut self) {}
 }
 
-#[cfg(feature = "av1")]
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+fn try_decode_video_frame_hw(
+    video_frame: &VideoFrame,
+    key: ClientSurface,
+    video_decoders: &mut VideoDecoderMap,
+) -> Result<HwDecodedVideoFrame> {
+    let session_key = VideoDecoderSessionKey {
+        codec: video_frame.codec,
+        encoded_width: video_frame.encoded_width,
+        encoded_height: video_frame.encoded_height,
+    };
+    let needs_new = video_decoders
+        .hw_sessions
+        .get(&key)
+        .is_none_or(|s| s.key != session_key || s.poisoned);
+    if needs_new {
+        video_decoders.destroy_hw_session(&key);
+        let ctx = video_decoders
+            .hw_ctx
+            .as_ref()
+            .context(loc!(), "Vulkan Video decode context unavailable.")?;
+        let session = VulkanVideoDecoderSession::new(ctx, session_key, video_frame.dst_rect())
+            .location(loc!())?;
+        video_decoders.hw_sessions.insert(key, session);
+    }
+    #[cfg(feature = "av1")]
+    video_decoders.decoders.remove(&key);
+
+    let decode_res = {
+        let ctx = video_decoders
+            .hw_ctx
+            .as_ref()
+            .context(loc!(), "Vulkan Video decode context unavailable.")?;
+        let session = video_decoders
+            .hw_sessions
+            .get_mut(&key)
+            .expect("hardware video session inserted above");
+        let res = session.decode_frame(ctx, video_frame);
+        let poisoned = session.poisoned;
+        (res, poisoned)
+    };
+    match decode_res {
+        (Ok(hw_frame), _) => Ok(hw_frame),
+        (Err(err), poisoned) => {
+            video_decoders.destroy_hw_session(&key);
+            if poisoned {
+                error!(
+                    ?err,
+                    "Vulkan Video hardware decode session poisoned; disabling hardware video decode for this client session."
+                );
+                video_decoders.disable_hw_context();
+            }
+            Err(err)
+        },
+    }
+}
+
 #[instrument(
     skip_all,
     fields(
@@ -729,9 +930,11 @@ impl VideoDecoderMap {
         encoded_h = video_frame.encoded_height,
         payload_len = video_frame.payload.len(),
         overlay_enabled,
+        hw_decode_eligible,
     ),
     level = "debug"
 )]
+#[allow(unused_variables)]
 fn decode_video_frame(
     video_frame: &VideoFrame,
     prev_buffer: Option<RemoteBuffer>,
@@ -739,6 +942,7 @@ fn decode_video_frame(
     decompressor: &mut ShardingDecompressor,
     video_decoders: &mut VideoDecoderMap,
     overlay_enabled: bool,
+    hw_decode_eligible: bool,
 ) -> Result<DecodedFrame> {
     video_frame.validate().location(loc!())?;
     let key = ClientSurface {
@@ -746,204 +950,242 @@ fn decode_video_frame(
         surface: video_frame.surface,
     };
     let metadata = video_frame.metadata;
-    let display_w = metadata.width as u32;
-    let display_h = metadata.height as u32;
     let dst_rect = video_frame.dst_rect();
     let is_full = video_frame.is_full_surface();
 
-    let mut buffer = match prev_buffer {
-        Some(mut buffer) if buffer.metadata == metadata => {
-            buffer.state = RemoteBufferState::Prepared;
-            buffer
-        },
-        other => {
-            if !is_full {
-                let prev_meta = other.as_ref().map(|b| b.metadata);
-                drop(other);
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    {
+        let prefer_cpu_for_overlay =
+            overlay_enabled && cfg!(feature = "av1") && video_frame.codec == VideoCodec::Av1;
+        if hw_decode_eligible
+            && !prefer_cpu_for_overlay
+            && video_decoders.supports_hw_codec(video_frame.codec)
+        {
+            if !is_full
+                && !prev_buffer
+                    .as_ref()
+                    .is_some_and(|buf| buf.metadata == metadata)
+            {
+                let prev_meta = prev_buffer.as_ref().map(|b| b.metadata);
+                drop(prev_buffer);
                 bail!(
                     "received sub-rect video update without a matching buffer ({prev_meta:?} -> {metadata:?})",
                 );
             }
-            drop(other);
-            RemoteBuffer::new(metadata, pool).location(loc!())?
-        },
-    };
-
-    let decode_into = |dst_full: &mut [u8],
-                       dst_stride: usize,
-                       video_decoders: &mut VideoDecoderMap|
-     -> Result<()> {
-        let offset = (dst_rect.y as usize) * dst_stride + (dst_rect.x as usize) * 4;
-        let decode_res = match video_frame.codec {
-            VideoCodec::Av1 => {
-                let needs_new = video_decoders.decoders.get(&key).is_none_or(|active| {
-                    active.encoded_width != video_frame.encoded_width
-                        || active.encoded_height != video_frame.encoded_height
-                });
-                if needs_new {
-                    let n_threads = default_worker_count().get().min(4) as u32;
-                    let decoder = Av1Decoder::new(n_threads).location(loc!())?;
-                    video_decoders.decoders.insert(
-                        key,
-                        ActiveSurfaceVideoDecoder {
-                            encoded_width: video_frame.encoded_width,
-                            encoded_height: video_frame.encoded_height,
-                            last_dst_rect: dst_rect,
-                            decoder,
+            match try_decode_video_frame_hw(video_frame, key, video_decoders) {
+                Ok(frame) => {
+                    let preserved_shm = if is_full {
+                        drop(prev_buffer);
+                        None
+                    } else {
+                        prev_buffer
+                    };
+                    let damage = if is_full {
+                        DecodedDamage::full()
+                    } else {
+                        DecodedDamage::from_incremental(&[], &[dst_rect])
+                    };
+                    return Ok(DecodedFrame {
+                        payload: DecodedFramePayload::HwVideo {
+                            preserved_shm,
+                            frame,
                         },
+                        damage,
+                    });
+                },
+                Err(err) => {
+                    if video_frame.codec == VideoCodec::Av1 && cfg!(feature = "av1") {
+                        warn!(
+                            ?err,
+                            "Vulkan Video AV1 hardware decode failed; falling back to CPU rav1d."
+                        );
+                    } else {
+                        return Err(err).location(loc!());
+                    }
+                },
+            }
+        }
+    }
+
+    #[cfg(feature = "av1")]
+    {
+        let display_w = metadata.width as u32;
+        let display_h = metadata.height as u32;
+
+        let mut buffer = match prev_buffer {
+            Some(mut buffer) if buffer.metadata == metadata => {
+                buffer.state = RemoteBufferState::Prepared;
+                buffer
+            },
+            other => {
+                if !is_full {
+                    let prev_meta = other.as_ref().map(|b| b.metadata);
+                    drop(other);
+                    bail!(
+                        "received sub-rect video update without a matching buffer ({prev_meta:?} -> {metadata:?})",
                     );
                 }
-                let active = video_decoders
-                    .decoders
-                    .get_mut(&key)
-                    .expect("video decoder inserted above");
-                active.last_dst_rect = dst_rect;
-                active.decoder.decode_to_bgra(
-                    &video_frame.payload,
-                    video_frame.encoded_width,
-                    video_frame.encoded_height,
-                    video_frame.color_space,
-                    &mut dst_full[offset..],
-                    dst_stride,
-                    dst_rect.w,
-                    dst_rect.h,
-                )
-            },
-            VideoCodec::H264 | VideoCodec::H265 => {
-                bail!(
-                    "Received unnegotiated {:?} VideoFrame; this wprsc build only supports AV1 decoding.",
-                    video_frame.codec
-                );
+                drop(other);
+                RemoteBuffer::new(metadata, pool).location(loc!())?
             },
         };
-        if let Err(err) = decode_res {
-            video_decoders.decoders.remove(&key);
-            return Err(err).location(loc!());
-        }
-        Ok(())
-    };
 
-    if overlay_enabled {
-        let stride = buffer.active_buffer.stride() as usize;
-        let stride_px = stride / 4;
-        let pixel_count = (display_h as usize) * stride_px;
-        if buffer.clean_pixels.is_none() {
-            let clean = if is_full {
-                vec![Vec4u8(0, 0, 0, 0); pixel_count]
-            } else {
-                snapshot_active_buffer_clean_pixels(&buffer, pool).location(loc!())?
+        let decode_into = |dst_full: &mut [u8],
+                           dst_stride: usize,
+                           video_decoders: &mut VideoDecoderMap|
+         -> Result<()> {
+            let offset = (dst_rect.y as usize) * dst_stride + (dst_rect.x as usize) * 4;
+            let decode_res = match video_frame.codec {
+                VideoCodec::Av1 => {
+                    let needs_new = video_decoders.decoders.get(&key).is_none_or(|active| {
+                        active.encoded_width != video_frame.encoded_width
+                            || active.encoded_height != video_frame.encoded_height
+                    });
+                    if needs_new {
+                        let n_threads = default_worker_count().get().min(4) as u32;
+                        let decoder = Av1Decoder::new(n_threads).location(loc!())?;
+                        video_decoders.decoders.insert(
+                            key,
+                            ActiveSurfaceVideoDecoder {
+                                encoded_width: video_frame.encoded_width,
+                                encoded_height: video_frame.encoded_height,
+                                last_dst_rect: dst_rect,
+                                decoder,
+                            },
+                        );
+                    }
+                    let active = video_decoders
+                        .decoders
+                        .get_mut(&key)
+                        .expect("video decoder inserted above");
+                    active.last_dst_rect = dst_rect;
+                    active.decoder.decode_to_bgra(
+                        &video_frame.payload,
+                        video_frame.encoded_width,
+                        video_frame.encoded_height,
+                        video_frame.color_space,
+                        &mut dst_full[offset..],
+                        dst_stride,
+                        dst_rect.w,
+                        dst_rect.h,
+                    )
+                },
+                VideoCodec::H264 | VideoCodec::H265 => {
+                    bail!(
+                        "Received unnegotiated {:?} VideoFrame; this wprsc build only supports AV1 decoding on CPU.",
+                        video_frame.codec
+                    );
+                },
             };
-            buffer.clean_pixels = Some(clean);
-        }
-        let clean = buffer
-            .clean_pixels
-            .as_mut()
-            .expect("clean_pixels initialized above");
-        assert_eq!(
-            clean.len(),
-            pixel_count,
-            "clean_pixels length must match buffer stride * height",
-        );
-        decode_into(bytemuck::cast_slice_mut(clean), stride, video_decoders)?;
+            if let Err(err) = decode_res {
+                video_decoders.decoders.remove(&key);
+                return Err(err).location(loc!());
+            }
+            Ok(())
+        };
 
-        let (canvas, canvas_stride) = buffer
-            .canvas(None, &[], pool, decompressor)
-            .location(loc!())?;
-        assert_eq!(canvas_stride, stride);
-        let av1_span = [TileOverlaySpan {
-            rect: dst_rect,
-            kind: TileOverlayKind::Av1,
-        }];
-        debug_overlay::render_debug_overlay(
-            buffer
+        if overlay_enabled {
+            let stride = buffer.active_buffer.stride() as usize;
+            let stride_px = stride / 4;
+            let pixel_count = (display_h as usize) * stride_px;
+            if buffer.clean_pixels.is_none() {
+                let clean = if is_full {
+                    vec![Vec4u8(0, 0, 0, 0); pixel_count]
+                } else {
+                    snapshot_active_buffer_clean_pixels(&buffer, pool).location(loc!())?
+                };
+                buffer.clean_pixels = Some(clean);
+            }
+            let clean = buffer
                 .clean_pixels
-                .as_deref()
-                .expect("clean_pixels initialized above"),
-            stride_px,
-            canvas,
-            canvas_stride,
-            display_w as usize,
-            display_h as usize,
-            metadata.format,
-            &av1_span,
-            &[],
-        );
-        return Ok(DecodedFrame {
-            buffer,
-            damage: DecodedDamage::full(),
-        });
-    }
+                .as_mut()
+                .expect("clean_pixels initialized above");
+            assert_eq!(
+                clean.len(),
+                pixel_count,
+                "clean_pixels length must match buffer stride * height",
+            );
+            decode_into(bytemuck::cast_slice_mut(clean), stride, video_decoders)?;
 
-    if let Some(clean) = buffer.clean_pixels.take() {
-        let (canvas, canvas_stride) = buffer
-            .canvas(None, &[], pool, decompressor)
-            .location(loc!())?;
-        if !is_full {
-            let clean_bytes: &[u8] = bytemuck::cast_slice(&clean);
-            let byte_len = (display_h as usize) * canvas_stride;
-            assert_eq!(clean_bytes.len(), byte_len);
-            canvas[..byte_len].copy_from_slice(clean_bytes);
+            let (canvas, canvas_stride) = buffer
+                .canvas(None, &[], pool, decompressor)
+                .location(loc!())?;
+            assert_eq!(canvas_stride, stride);
+            let av1_span = [TileOverlaySpan {
+                rect: dst_rect,
+                kind: TileOverlayKind::Av1,
+            }];
+            debug_overlay::render_debug_overlay(
+                buffer
+                    .clean_pixels
+                    .as_deref()
+                    .expect("clean_pixels initialized above"),
+                stride_px,
+                canvas,
+                canvas_stride,
+                display_w as usize,
+                display_h as usize,
+                metadata.format,
+                &av1_span,
+                &[],
+            );
+            return Ok(DecodedFrame {
+                payload: DecodedFramePayload::Shm(buffer),
+                damage: DecodedDamage::full(),
+            });
         }
-        decode_into(canvas, canvas_stride, video_decoders)?;
-        buffer.clear_back_buffer();
-        return Ok(DecodedFrame {
-            buffer,
-            damage: DecodedDamage::full(),
-        });
+
+        if let Some(clean) = buffer.clean_pixels.take() {
+            let (canvas, canvas_stride) = buffer
+                .canvas(None, &[], pool, decompressor)
+                .location(loc!())?;
+            if !is_full {
+                let clean_bytes: &[u8] = bytemuck::cast_slice(&clean);
+                let byte_len = (display_h as usize) * canvas_stride;
+                assert_eq!(clean_bytes.len(), byte_len);
+                canvas[..byte_len].copy_from_slice(clean_bytes);
+            }
+            decode_into(canvas, canvas_stride, video_decoders)?;
+            buffer.clear_back_buffer();
+            return Ok(DecodedFrame {
+                payload: DecodedFramePayload::Shm(buffer),
+                damage: DecodedDamage::full(),
+            });
+        }
+
+        if is_full {
+            let (canvas, canvas_stride) = buffer
+                .canvas(None, &[], pool, decompressor)
+                .location(loc!())?;
+            decode_into(canvas, canvas_stride, video_decoders)?;
+            Ok(DecodedFrame {
+                payload: DecodedFramePayload::Shm(buffer),
+                damage: DecodedDamage::full(),
+            })
+        } else {
+            let rects = [dst_rect];
+            let (canvas, canvas_stride) = buffer
+                .canvas(Some(&rects), &[], pool, decompressor)
+                .location(loc!())?;
+            decode_into(canvas, canvas_stride, video_decoders)?;
+            Ok(DecodedFrame {
+                payload: DecodedFramePayload::Shm(buffer),
+                damage: DecodedDamage::from_incremental(&[], &rects),
+            })
+        }
     }
 
-    if is_full {
-        let (canvas, canvas_stride) = buffer
-            .canvas(None, &[], pool, decompressor)
-            .location(loc!())?;
-        decode_into(canvas, canvas_stride, video_decoders)?;
-        Ok(DecodedFrame {
-            buffer,
-            damage: DecodedDamage::full(),
-        })
-    } else {
-        let rects = [dst_rect];
-        let (canvas, canvas_stride) = buffer
-            .canvas(Some(&rects), &[], pool, decompressor)
-            .location(loc!())?;
-        decode_into(canvas, canvas_stride, video_decoders)?;
-        Ok(DecodedFrame {
-            buffer,
-            damage: DecodedDamage::from_incremental(&[], &rects),
-        })
-    }
-}
-
-#[cfg(not(feature = "av1"))]
-#[instrument(
-    skip_all,
-    fields(
-        client = video_frame.client.0,
-        surface = video_frame.surface.0,
-        frame_seq = video_frame.frame_seq,
-        encoded_w = video_frame.encoded_width,
-        encoded_h = video_frame.encoded_height,
-        payload_len = video_frame.payload.len(),
-    ),
-    level = "debug"
-)]
-fn decode_video_frame(
-    video_frame: &VideoFrame,
-    _prev_buffer: Option<RemoteBuffer>,
-    _pool: &mut ShmSlotPool,
-    _decompressor: &mut ShardingDecompressor,
-    _video_decoders: &mut VideoDecoderMap,
-    _overlay_enabled: bool,
-) -> Result<DecodedFrame> {
-    video_frame.validate().location(loc!())?;
-    match video_frame.codec {
-        VideoCodec::Av1 => bail!(
-            "Received unexpected AV1 VideoFrame, but this wprsc build does not include the `av1` feature."
-        ),
-        VideoCodec::H264 | VideoCodec::H265 => bail!(
-            "Received unnegotiated {:?} VideoFrame; this wprsc build does not support hardware video decoding.",
-            video_frame.codec
-        ),
+    #[cfg(not(feature = "av1"))]
+    {
+        match video_frame.codec {
+            VideoCodec::Av1 => bail!(
+                "Received unexpected AV1 VideoFrame, but this wprsc build does not include the `av1` feature (and hardware AV1 decode is unavailable)."
+            ),
+            VideoCodec::H264 | VideoCodec::H265 => bail!(
+                "Received unnegotiated {:?} VideoFrame; hardware video decoding is unavailable.",
+                video_frame.codec
+            ),
+        }
     }
 }
 
@@ -993,6 +1235,7 @@ fn snapshot_client_tile_cache(cache: &filtering::ClientTileCache) -> ClientTileC
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_worker_loop(
     cmd_rx: Receiver<DecodeCommand>,
     result_tx: channel::Sender<DecodeResult>,
@@ -1004,8 +1247,19 @@ fn decode_worker_loop(
     mut active_recorder: Option<ActiveWireRecorder>,
     wire_record_slot: Arc<Mutex<Option<WireRecordStatusHandle>>>,
     wire_record_active: Arc<AtomicBool>,
+    #[cfg(all(target_os = "linux", feature = "vulkan"))] hw_video_ctx: Option<
+        VulkanVideoDecodeContext,
+    >,
+    #[cfg(all(target_os = "linux", feature = "vulkan"))] hw_codecs_snapshot: Arc<
+        Mutex<Vec<String>>,
+    >,
 ) {
-    let mut video_decoders = VideoDecoderMap::new();
+    let mut video_decoders = VideoDecoderMap::new(
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        hw_video_ctx,
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        hw_codecs_snapshot,
+    );
     loop {
         let cmd = match pool.next_reclaim_deadline() {
             None => match cmd_rx.recv() {
@@ -1101,6 +1355,7 @@ fn decode_worker_loop(
                         frame_seq,
                         outcome,
                         cache_outcome,
+                        evicted_video,
                     })
                     .is_err()
                 {
@@ -1124,6 +1379,7 @@ fn decode_worker_loop(
                 video_frame,
                 prev_buffer,
                 overlay_eligible,
+                hw_decode_eligible,
             } => {
                 let pending_seed = if let Some(rec) = active_recorder.as_ref()
                     && !rec.recorder.has_failed()
@@ -1153,6 +1409,7 @@ fn decode_worker_loop(
                     &mut decompressor,
                     &mut video_decoders,
                     debug_overlay && overlay_eligible,
+                    hw_decode_eligible,
                 );
                 if outcome.is_ok()
                     && let Some(rec) = active_recorder.as_mut()
@@ -1204,6 +1461,7 @@ fn decode_worker_loop(
                         frame_seq,
                         outcome,
                         cache_outcome: TileCacheDecodeOutcome::Unchanged,
+                        evicted_video: false,
                     })
                     .is_err()
                 {
@@ -1377,6 +1635,8 @@ pub(crate) struct DecodePipeline {
     cmd_tx: Option<Arc<Sender<DecodeCommand>>>,
     result_rx: Option<Channel<DecodeResult>>,
     tile_cache_snapshot: Arc<Mutex<ClientTileCacheSummary>>,
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    hw_codecs_snapshot: Arc<Mutex<Vec<String>>>,
     wire_record_slot: Arc<Mutex<Option<WireRecordStatusHandle>>>,
     wire_record_active: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
@@ -1389,6 +1649,9 @@ impl DecodePipeline {
         tile_cache: filtering::ClientTileCache,
         debug_overlay: bool,
         record_wire: Option<&Path>,
+        #[cfg(all(target_os = "linux", feature = "vulkan"))] hw_video_ctx: Option<
+            VulkanVideoDecodeContext,
+        >,
     ) -> Result<Self> {
         let initial_recorder = match record_wire {
             Some(path) => {
@@ -1411,6 +1674,20 @@ impl DecodePipeline {
 
         let tile_cache_snapshot = Arc::new(Mutex::new(snapshot_client_tile_cache(&tile_cache)));
         let worker_snapshot = Arc::clone(&tile_cache_snapshot);
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        let hw_codecs_snapshot = Arc::new(Mutex::new(
+            hw_video_ctx
+                .as_ref()
+                .map(|ctx| {
+                    ctx.supported_codecs()
+                        .into_iter()
+                        .map(|c| c.as_str().to_string())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        ));
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        let worker_hw_codecs = Arc::clone(&hw_codecs_snapshot);
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
         let cmd_tx = Arc::new(cmd_tx);
         let weak_cmd_tx = Arc::downgrade(&cmd_tx);
@@ -1435,6 +1712,10 @@ impl DecodePipeline {
                     initial_recorder,
                     worker_record_slot,
                     worker_record_active,
+                    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+                    hw_video_ctx,
+                    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+                    worker_hw_codecs,
                 );
             })
             .context(loc!(), "failed to spawn wprsc-decode worker thread")?;
@@ -1446,10 +1727,23 @@ impl DecodePipeline {
             cmd_tx: Some(cmd_tx),
             result_rx: Some(result_rx),
             tile_cache_snapshot,
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            hw_codecs_snapshot,
             wire_record_slot,
             wire_record_active,
             worker: Some(worker),
         })
+    }
+
+    pub(crate) fn hw_video_decode_codecs(&self) -> Vec<String> {
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        {
+            self.hw_codecs_snapshot.lock().unwrap().clone()
+        }
+        #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+        {
+            Vec::new()
+        }
     }
 
     pub(crate) fn tile_cache_summary(&self) -> ClientTileCacheSummary {
@@ -1658,6 +1952,7 @@ impl DecodePipeline {
             .location(loc!())?
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_video_frame(
         &mut self,
         client_id: ClientId,
@@ -1666,6 +1961,7 @@ impl DecodePipeline {
         video_frame: VideoFrame,
         prev_buffer: Option<RemoteBuffer>,
         overlay_eligible: bool,
+        hw_decode_eligible: bool,
     ) -> Result<()> {
         assert!(
             !self.in_flight,
@@ -1682,6 +1978,7 @@ impl DecodePipeline {
                 video_frame,
                 prev_buffer,
                 overlay_eligible,
+                hw_decode_eligible,
             })
             .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
             .location(loc!())?;

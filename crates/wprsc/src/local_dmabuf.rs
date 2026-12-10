@@ -263,14 +263,20 @@ impl Drop for HostDmabufBuffer {
 /// [`LocalDmabufBufferData`] `ObjectData`.
 // TODO: Use `smithay_client_toolkit::dmabuf::DmabufParams` directly once SCTK
 // exposes custom `ObjectData` for `create_immed` `wl_buffer` release callbacks.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct HostDmabufParamsFactoryData;
 
 /// Marker user data for `zwp_linux_buffer_params_v1` created by
 /// [`HostDmabufParamsFactory`].
+#[cfg(target_os = "linux")]
 #[derive(Debug, Copy, Clone)]
-pub(crate) struct HostDmabufParamsData {
-    pub(crate) local_buf_id: u64,
+pub(crate) enum HostDmabufParamsData {
+    Local {
+        local_buf_id: u64,
+    },
+    #[cfg(feature = "vulkan")]
+    HwVideo,
 }
 
 /// RAII wrapper around a bound host `zwp_linux_dmabuf_v1` proxy used to create
@@ -295,7 +301,15 @@ impl HostDmabufParamsFactory {
         qh: &QueueHandle<WprsClientState>,
     ) -> zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1 {
         self.0
-            .create_params(qh, HostDmabufParamsData { local_buf_id })
+            .create_params(qh, HostDmabufParamsData::Local { local_buf_id })
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn create_hw_video_params(
+        &self,
+        qh: &QueueHandle<WprsClientState>,
+    ) -> zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1 {
+        self.0.create_params(qh, HostDmabufParamsData::HwVideo)
     }
 }
 

@@ -470,6 +470,40 @@ impl WprsClientState {
                 &self.globals.wp_viewporter,
                 &self.qh,
             );
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            if remote_surface.hw_video.is_active() {
+                let wl_surface = remote_surface.wl_surface().clone();
+                let buffer_scale = remote_surface.buffer_scale;
+                let buffer_transform = remote_surface.buffer_transform;
+                let parent_vp = remote_surface.current_viewport_state;
+                let wp_vp = self
+                    .globals
+                    .wp_viewporter
+                    .as_ref()
+                    .and_then(|vp| vp.get().ok());
+                match remote_surface.hw_video.prepare_presentation_for_commit(
+                    &wl_surface,
+                    buffer_scale,
+                    buffer_transform,
+                    parent_vp,
+                    &self.globals.compositor_state,
+                    &self.globals.subcompositor,
+                    wp_vp,
+                    &self.qh,
+                ) {
+                    Ok(vp_override) => {
+                        remote_surface.apply_parent_viewport_override(
+                            vp_override,
+                            &self.globals.wp_viewporter,
+                            &self.qh,
+                        );
+                    },
+                    Err(err) => {
+                        self.request_buffer_resync(client_id, surface_id);
+                        return Err(err).location(loc!());
+                    },
+                }
+            }
             remote_surface.set_content_type(
                 surface_state.content_type,
                 &self.globals.wp_content_type_manager,
@@ -538,6 +572,12 @@ impl WprsClientState {
         )
         .location(loc!())?;
         subsurface::reorder_subsurfaces(surface_id, &surface_state, surfaces).location(loc!())?;
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        if let Some(remote_surface) = surfaces.get(&surface_id) {
+            remote_surface
+                .hw_video
+                .ensure_subsurface_above_parent(remote_surface.wl_surface());
+        }
 
         let mut toplevel_icon_updated = false;
         let mut registered_session_key = None;

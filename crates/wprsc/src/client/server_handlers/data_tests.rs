@@ -16655,6 +16655,8 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
         tile_cache,
         false,
         None,
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        None,
     )
     .unwrap();
 
@@ -16729,7 +16731,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
         .unwrap();
     let res1 = pipeline.recv_result_for_test().unwrap();
     pipeline.finish_in_flight(res1.session_gen);
-    let buf = res1.outcome.unwrap().buffer;
+    let buf = res1.outcome.unwrap().into_shm_buffer();
     let stride = buf.active_buffer.stride() as usize;
 
     let make_subrect_vf = |seq: u64, dst_x: u32, dst_y: u32, dst_w: u32, dst_h: u32| VideoFrame {
@@ -16758,6 +16760,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
             make_subrect_vf(2, 64, 48, 64, 64),
             None,
             true,
+            false,
         )
         .unwrap();
     let res_err = pipeline.recv_result_for_test().unwrap();
@@ -16781,6 +16784,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
             make_subrect_vf(3, interior.x, interior.y, interior.w, interior.h),
             Some(buf),
             true,
+            false,
         )
         .unwrap();
     let res2 = pipeline.recv_result_for_test().unwrap();
@@ -16791,10 +16795,10 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
         DecodedDamage::from_incremental(&[], &[interior]),
     );
     assert!(
-        frame2.buffer.has_back_buffer(),
+        frame2.shm_buffer().has_back_buffer(),
         "compositor-held active_buffer must trigger swapchain back-buffer allocation",
     );
-    let (buf2, bytes2) = read_active_bytes(&pipeline, frame2.buffer);
+    let (buf2, bytes2) = read_active_bytes(&pipeline, frame2.into_shm_buffer());
     assert_eq!(&bytes2[0..4], &c_left);
     assert_eq!(
         &bytes2[4 * stride + 200 * 4..4 * stride + 200 * 4 + 4],
@@ -16825,6 +16829,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
             make_subrect_vf(4, top_left.x, top_left.y, top_left.w, top_left.h),
             Some(buf2),
             true,
+            false,
         )
         .unwrap();
     let res3 = pipeline.recv_result_for_test().unwrap();
@@ -16834,7 +16839,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
         frame3.damage,
         DecodedDamage::from_incremental(&[], &[top_left]),
     );
-    let (buf3, bytes3) = read_active_bytes(&pipeline, frame3.buffer);
+    let (buf3, bytes3) = read_active_bytes(&pipeline, frame3.into_shm_buffer());
     assert_eq!(
         &bytes3[180 * stride + 4 * 4..180 * stride + 4 * 4 + 4],
         &c_left
@@ -16867,6 +16872,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
             ),
             Some(buf3),
             true,
+            false,
         )
         .unwrap();
     let res4 = pipeline.recv_result_for_test().unwrap();
@@ -16876,7 +16882,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
         frame4.damage,
         DecodedDamage::from_incremental(&[], &[bottom_right]),
     );
-    let (_buf4, bytes4) = read_active_bytes(&pipeline, frame4.buffer);
+    let (_buf4, bytes4) = read_active_bytes(&pipeline, frame4.into_shm_buffer());
     assert_eq!(
         &bytes4[180 * stride + 4 * 4..180 * stride + 4 * 4 + 4],
         &c_left
