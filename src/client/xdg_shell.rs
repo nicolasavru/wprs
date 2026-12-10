@@ -214,6 +214,60 @@ impl RemoteXdgToplevel {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct ValidatedPositioner {
+    anchor: xdg_positioner::Anchor,
+    gravity: xdg_positioner::Gravity,
+    constraint_adjustment: xdg_positioner::ConstraintAdjustment,
+}
+
+fn validate_positioner(positioner: &XdgPositioner) -> Result<ValidatedPositioner> {
+    // Reject incomplete or non-positive positioners before creating a host
+    // xdg_positioner; sending zero/negative size or an incomplete positioner
+    // raises a fatal host protocol error and disconnects wprsc.
+    if positioner.width <= 0 || positioner.height <= 0 {
+        return Err(anyhow!(
+            "Invalid xdg_positioner size: {}x{}.",
+            positioner.width,
+            positioner.height,
+        ))
+        .location(loc!());
+    }
+    if positioner.anchor_rect.size.w <= 0 || positioner.anchor_rect.size.h <= 0 {
+        return Err(anyhow!(
+            "Invalid xdg_positioner anchor_rect size: {}x{}.",
+            positioner.anchor_rect.size.w,
+            positioner.anchor_rect.size.h,
+        ))
+        .location(loc!());
+    }
+    let anchor = xdg_positioner::Anchor::try_from(positioner.anchor_edges)
+        // The error type is (). :(
+        .map_err(|_| anyhow!("Invalid anchor."))
+        .location(loc!())?;
+    let gravity = xdg_positioner::Gravity::try_from(positioner.gravity)
+        // The error type is (). :(
+        .map_err(|_| anyhow!("Invalid gravity."))
+        .location(loc!())?;
+    let constraint_adjustment =
+        xdg_positioner::ConstraintAdjustment::from_bits_truncate(positioner.constraint_adjustment);
+    if constraint_adjustment.bits() != positioner.constraint_adjustment {
+        warn!(
+            raw_bits = format_args!("{:#x}", positioner.constraint_adjustment),
+            dropped_bits = format_args!(
+                "{:#x}",
+                positioner.constraint_adjustment & !constraint_adjustment.bits()
+            ),
+            "Dropping unknown xdg_positioner constraint_adjustment bits.",
+        );
+    }
+    Ok(ValidatedPositioner {
+        anchor,
+        gravity,
+        constraint_adjustment,
+    })
+}
+
 #[derive(Debug)]
 pub struct RemoteXdgPopup {
     pub local_popup: popup::Popup,
@@ -226,6 +280,7 @@ impl RemoteXdgPopup {
         xdg_shell_state: &XdgShell,
         positioner: &XdgPositioner,
     ) -> Result<xdg::XdgPositioner> {
+        let validated = validate_positioner(positioner).location(loc!())?;
         let new_positioner = xdg::XdgPositioner::new(xdg_shell_state).location(loc!())?;
         new_positioner.set_size(positioner.width, positioner.height);
         new_positioner.set_anchor_rect(
@@ -234,33 +289,19 @@ impl RemoteXdgPopup {
             positioner.anchor_rect.size.w,
             positioner.anchor_rect.size.h,
         );
-        new_positioner.set_anchor(
-            xdg_positioner::Anchor::try_from(positioner.anchor_edges)
-                // The error type is (). :(
-                .map_err(|_| anyhow!("invalid anchor"))
-                .location(loc!())?,
-        );
-        new_positioner.set_gravity(
-            xdg_positioner::Gravity::try_from(positioner.gravity)
-                // The error type is (). :(
-                .map_err(|_| anyhow!("invalid anchor"))
-                .location(loc!())?,
-        );
-        new_positioner.set_constraint_adjustment(
-            xdg_positioner::ConstraintAdjustment::from_bits_retain(
-                positioner.constraint_adjustment,
-            ),
-        );
+        new_positioner.set_anchor(validated.anchor);
+        new_positioner.set_gravity(validated.gravity);
+        new_positioner.set_constraint_adjustment(validated.constraint_adjustment);
         new_positioner.set_offset(positioner.offset.x, positioner.offset.y);
         if positioner.reactive {
             new_positioner.set_reactive();
         }
         if let Some(parent_size) = &positioner.parent_size {
             new_positioner.set_parent_size(parent_size.w, parent_size.h);
-        };
+        }
         if let Some(parent_configure) = positioner.parent_configure {
             new_positioner.set_parent_configure(parent_configure);
-        };
+        }
         Ok(new_positioner)
     }
 
@@ -315,15 +356,10 @@ impl RemoteXdgPopup {
 
     pub fn update(
         surface_state: SurfaceState,
-        surface: &RemoteSurface,
+        surface: &mut RemoteSurface,
         xdg_shell_state: &XdgShell,
     ) -> Result<()> {
-        let remote_popup = surface
-            .role
-            .as_ref()
-            .location(loc!())?
-            .as_xdg_popup()
-            .location(loc!())?;
+        let remote_popup = surface.xdg_popup_mut().location(loc!())?;
         // TODO: why isn't this always set?
         // let xdg_surface_state = surface_state.xdg_surface_state.as_ref().location(loc!())?;
         if let Some(xdg_surface_state) = surface_state.xdg_surface_state
@@ -342,6 +378,7 @@ impl RemoteXdgPopup {
             let positioner =
                 Self::new_positioner(xdg_shell_state, &popup_state.positioner).location(loc!())?;
             remote_popup.local_popup.reposition(&positioner, 0);
+            remote_popup.positioner = popup_state.positioner;
         }
 
         Ok(())
@@ -360,3 +397,7 @@ impl RemoteXdgPopup {
         Self::update(surface_state, surface, xdg_shell_state)
     }
 }
+
+#[cfg(test)]
+#[path = "xdg_shell_tests.rs"]
+mod tests;
