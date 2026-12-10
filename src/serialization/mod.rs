@@ -114,7 +114,6 @@ pub enum Request {
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub enum Event {
-    WprsClientConnect,
     Output(wayland::OutputEvent),
     PointerFrame(Vec<wayland::PointerEvent>),
     KeyboardEvent(wayland::KeyboardEvent),
@@ -233,6 +232,7 @@ where
     RT::Archived: Deserialize<RT, HighDeserializer<RancorError>>
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
+    Connected,
     Object(RT),
     RawBuffer(Vec<u8>),
 }
@@ -245,6 +245,7 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Connected => write!(f, "Connected"),
             Self::Object(obj) => write!(f, "Object({obj:?})"),
             Self::RawBuffer(vec) => write!(f, "RawBuffer([{:?}])", vec.len()),
         }
@@ -475,6 +476,15 @@ fn accept_loop<ST, RT>(
             debug!("waiting for client connection");
             let (stream, _) = listener.accept().unwrap();
             info!("wprs client connected");
+            other_end_connected.store(true, Ordering::Release);
+            // Notify the server event loop immediately on `accept()` rather than
+            // waiting for a client-initiated packet: over `ssh -L`, OpenSSH holds
+            // client writes until remote `sshd` connects and confirms the channel,
+            // so activating on `accept()` saves a full WAN round-trip on attach.
+            if read_channel_tx.send(RecvType::Connected).is_err() {
+                other_end_connected.store(false, Ordering::Release);
+                break;
+            }
             let (read_thread, write_thread) = spawn_rw_loops(
                 scope,
                 stream.try_clone().unwrap(),
@@ -659,5 +669,73 @@ mod tests {
         assert!(id1.0 > 0);
         assert!(id2.0 > id1.0);
         assert!(id3.0 > id2.0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_server_accept_and_reconnect_teardown() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "wprs_accept_test_{}_{}.sock",
+            process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut server: Serializer<Request, Event> = Serializer::new_server(&sock_path).unwrap();
+        let reader = server.reader().unwrap();
+
+        let mut stream = UnixStream::connect(&sock_path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let msg = reader.recv().unwrap();
+        assert!(matches!(msg, RecvType::Connected));
+        assert!(server.other_end_connected());
+
+        // Drain the initial handshake version frame, then exercise server
+        // `write_loop` framing + per-message `flush()`.
+        assert_eq!(Version::framed_read(&mut stream).unwrap(), Version::new());
+        let expected_req = Request::ClientDisconnected(ClientId(7));
+        server.writer().send(SendType::Object(expected_req.clone()));
+        assert_eq!(
+            MessageType::framed_read(&mut stream).unwrap(),
+            MessageType::Object
+        );
+        let mut decompressor = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+        let mut decoded_req = None;
+        CompressedShards::streaming_framed_decompress_with(&mut stream, &mut decompressor, |buf| {
+            decoded_req = Some(rkyv::from_bytes::<Request, RancorError>(buf).location(loc!())?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(decoded_req, Some(expected_req));
+
+        // Dropping `stream` ends `read_loop` and tears down `write_loop`,
+        // allowing `accept_loop` to accept a reconnect.
+        drop(stream);
+
+        let mut stream2 = UnixStream::connect(&sock_path).unwrap();
+        let msg2 = reader.recv().unwrap();
+        assert!(matches!(msg2, RecvType::Connected));
+        assert!(server.other_end_connected());
+
+        Version::new().framed_write(&mut stream2).unwrap();
+        let expected_event = Event::Surface(wayland::SurfaceEvent {
+            surface_id: wayland::WlSurfaceId(11),
+            payload: wayland::SurfaceEventPayload::OutputsChanged(vec![wayland::Output { id: 3 }]),
+        });
+        let serialized_event =
+            ArcSlice::new(rkyv::to_bytes::<RancorError>(&expected_event).unwrap());
+        MessageType::Object.framed_write(&mut stream2).unwrap();
+        let mut compressor = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+        let shards = compressor.compress(NonZeroUsize::new(1).unwrap(), serialized_event);
+        shards.framed_write(&mut stream2).unwrap();
+
+        let event_msg = reader.recv().unwrap();
+        assert!(matches!(event_msg, RecvType::Object(ev) if ev == expected_event));
+
+        drop(stream2);
+        _ = std::fs::remove_file(&sock_path);
     }
 }

@@ -1751,7 +1751,6 @@ mod tests {
         use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
         use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base;
 
-        use crate::serialization::Event;
         use crate::serialization::RecvType;
         use crate::serialization::Serializer;
 
@@ -1847,7 +1846,7 @@ mod tests {
             false,
         )
         .unwrap();
-        state.handle_event(RecvType::Object(Event::WprsClientConnect));
+        state.handle_event(RecvType::Connected);
 
         let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
         let writer = state.serializer.writer().into_inner();
