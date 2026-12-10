@@ -29,37 +29,40 @@ use smithay::reexports::wayland_server::Display;
 use smithay::wayland::socket::ListeningSocketSource;
 use wprs::args;
 use wprs::args::Config;
+use wprs::args::XwaylandBackend;
 use wprs::prelude::*;
 use wprs::serialization::Serializer;
 use wprs::server::WprsServerState;
 use wprs::server::smithay_handlers::ClientState;
 use wprs::utils;
 
-fn enable_xwayland() -> impl Parser<Option<bool>> {
-    bpaf::long("enable-xwayland")
-        .argument::<bool>("BOOL")
+fn xwayland_display() -> impl Parser<Option<u32>> {
+    bpaf::long("xwayland-display")
+        .argument::<u32>("NUM")
+        .help("X11 display number for the XWayland backend (default 100, i.e., :100).")
         .optional()
 }
 
-fn xwayland_xdg_shell_path() -> impl Parser<Option<String>> {
-    bpaf::long("xwayland-xdg-shell-path")
+fn xwayland_path() -> impl Parser<Option<Option<String>>> {
+    bpaf::long("xwayland-path")
         .argument::<String>("PATH")
+        .help("Override the XWayland backend executable path.")
         .optional()
+        .map(|path| path.map(Some))
 }
 
-fn xwayland_xdg_shell_wayland_debug() -> impl Parser<Option<bool>> {
-    bpaf::long("xwayland-xdg-shell-wayland-debug")
+fn xwayland_wayland_debug() -> impl Parser<Option<bool>> {
+    bpaf::long("xwayland-wayland-debug")
         .argument::<bool>("BOOL")
         .optional()
 }
 
-fn xwayland_xdg_shell_args() -> impl Parser<Option<Vec<String>>> {
-    bpaf::long("xwayland-xdg-shell-args")
+fn xwayland_args() -> impl Parser<Option<Vec<String>>> {
+    bpaf::long("xwayland-args")
         .argument::<String>("ARG1,ARG2,...,ARGN")
         .map(|s| s.split(',').map(str::to_string).collect::<Vec<_>>())
         .many()
-        .map(|nested| nested.into_iter().flatten().collect())
-        .optional()
+        .map(|nested| (!nested.is_empty()).then(|| nested.into_iter().flatten().collect()))
 }
 
 fn kde_server_side_decorations() -> impl Parser<Option<bool>> {
@@ -78,10 +81,11 @@ wprs::define_bin_config! {
         wayland_display: String = "wprs-0".to_string() => args::wayland_display(),
         socket: PathBuf = args::default_socket_path() => args::socket(),
         framerate: u32 = 60 => args::framerate(),
-        enable_xwayland: bool = true => enable_xwayland(),
-        xwayland_xdg_shell_path: String = "xwayland-xdg-shell".to_string() => xwayland_xdg_shell_path(),
-        xwayland_xdg_shell_wayland_debug: bool = false => xwayland_xdg_shell_wayland_debug(),
-        xwayland_xdg_shell_args: Vec<String> = Vec::new() => xwayland_xdg_shell_args(),
+        xwayland: XwaylandBackend = XwaylandBackend::default() => args::xwayland(),
+        xwayland_display: u32 = 100 => xwayland_display(),
+        xwayland_path: Option<String> = None => xwayland_path(),
+        xwayland_wayland_debug: bool = false => xwayland_wayland_debug(),
+        xwayland_args: Vec<String> = Vec::new() => xwayland_args(),
         kde_server_side_decorations: bool = false => kde_server_side_decorations(),
     }
 }
@@ -122,28 +126,44 @@ fn init_wayland_listener(
     Ok(())
 }
 
-fn start_xwayland_xdg_shell(
-    wayland_display: &str,
-    xwayland_xdg_shell_path: &str,
-    xwayland_xdg_shell_wayland_debug: bool,
-    xwayland_xdg_shell_args: &[String],
-) {
-    let mut child = Command::new(xwayland_xdg_shell_path)
-        .env("WAYLAND_DISPLAY", wayland_display)
-        .env(
-            "WAYLAND_DEBUG",
-            if xwayland_xdg_shell_wayland_debug {
-                "1"
-            } else {
-                "0"
-            },
-        )
-        .args(xwayland_xdg_shell_args)
+fn build_xwayland_command(config: &WprsdConfig) -> Option<Command> {
+    let default_binary = config.xwayland.default_binary()?;
+    let program = config.xwayland_path.as_deref().unwrap_or(default_binary);
+    let mut cmd = Command::new(program);
+    cmd.env("WAYLAND_DISPLAY", &config.wayland_display).env(
+        "WAYLAND_DEBUG",
+        if config.xwayland_wayland_debug {
+            "1"
+        } else {
+            "0"
+        },
+    );
+    match config.xwayland {
+        XwaylandBackend::Disabled => unreachable!("default_binary returned Some"),
+        XwaylandBackend::XwaylandXdgShell => {
+            cmd.args(["--display", &config.xwayland_display.to_string()]);
+        },
+        XwaylandBackend::XwaylandSatellite => {
+            cmd.arg(format!(":{}", config.xwayland_display));
+        },
+    }
+    cmd.args(&config.xwayland_args);
+    Some(cmd)
+}
+
+fn start_xwayland(config: &WprsdConfig) {
+    let Some(mut cmd) = build_xwayland_command(config) else {
+        return;
+    };
+    let backend = config.xwayland;
+    let mut child = cmd
         .spawn()
-        .expect("failed executing xwayland-xdg-shell");
+        .unwrap_or_else(|err| panic!("failed executing {backend}: {err}"));
 
     std::thread::spawn(move || {
-        child.wait().expect("failed waiting xwayland-xdg-shell");
+        child
+            .wait()
+            .unwrap_or_else(|err| panic!("failed waiting {backend}: {err}"));
     });
 }
 
@@ -166,7 +186,7 @@ pub fn main() -> Result<()> {
         display.handle(),
         event_loop.handle(),
         serializer,
-        config.enable_xwayland,
+        config.xwayland.is_enabled(),
         frame_interval,
         config.kde_server_side_decorations,
     )
@@ -175,14 +195,7 @@ pub fn main() -> Result<()> {
     init_wayland_listener(&config.wayland_display, display, &mut state, &event_loop)
         .location(loc!())?;
 
-    if config.enable_xwayland {
-        start_xwayland_xdg_shell(
-            &config.wayland_display,
-            &config.xwayland_xdg_shell_path,
-            config.xwayland_xdg_shell_wayland_debug,
-            &config.xwayland_xdg_shell_args,
-        );
-    }
+    start_xwayland(&config);
 
     event_loop
         .handle()
@@ -203,3 +216,6 @@ pub fn main() -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::env;
+use std::fmt;
 use std::fmt::Debug;
 use std::fs;
 use std::io;
@@ -486,6 +487,62 @@ pub fn title_prefix() -> impl Parser<Option<String>> {
     bpaf::long("title-prefix")
         .argument::<String>("STRING")
         .help("Prefix windows titles with a string.")
+        .optional()
+}
+
+/// CLI/config selector for `wprsd`'s XWayland backend.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+pub enum XwaylandBackend {
+    Disabled,
+    #[default]
+    XwaylandXdgShell,
+    XwaylandSatellite,
+}
+
+impl XwaylandBackend {
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    pub const fn default_binary(self) -> Option<&'static str> {
+        match self {
+            Self::Disabled => None,
+            Self::XwaylandXdgShell => Some("xwayland-xdg-shell"),
+            Self::XwaylandSatellite => Some("xwayland-satellite"),
+        }
+    }
+}
+
+impl fmt::Display for XwaylandBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Disabled => "disabled",
+            Self::XwaylandXdgShell => "xwayland-xdg-shell",
+            Self::XwaylandSatellite => "xwayland-satellite",
+        })
+    }
+}
+
+impl FromStr for XwaylandBackend {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "disabled" => Ok(Self::Disabled),
+            "xwayland-xdg-shell" => Ok(Self::XwaylandXdgShell),
+            "xwayland-satellite" => Ok(Self::XwaylandSatellite),
+            _ => bail!(
+                "invalid XWayland backend {s:?}: expected \"disabled\", \"xwayland-xdg-shell\", or \"xwayland-satellite\""
+            ),
+        }
+    }
+}
+
+pub fn xwayland() -> impl Parser<Option<XwaylandBackend>> {
+    bpaf::long("xwayland")
+        .argument::<String>("BACKEND")
+        .help("XWayland backend: xwayland-xdg-shell (default), xwayland-satellite, or disabled.")
+        .parse(|s| XwaylandBackend::from_str(&s))
         .optional()
 }
 
