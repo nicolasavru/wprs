@@ -30,6 +30,7 @@ use smithay::input::Seat;
 use smithay::input::SeatHandler;
 use smithay::input::SeatState;
 use smithay::input::dnd::DndGrabHandler;
+use smithay::input::keyboard::KeyboardHandle;
 use smithay::input::pointer::CursorImageStatus;
 use smithay::input::pointer::CursorImageSurfaceData;
 use smithay::output::Output;
@@ -42,6 +43,7 @@ use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::BufferAssignment;
@@ -55,9 +57,11 @@ use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
 use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::selection::SelectionSource;
 use smithay::wayland::selection::SelectionTarget;
+use smithay::wayland::selection::data_device;
 use smithay::wayland::selection::data_device::DataDeviceHandler;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
+use smithay::wayland::selection::primary_selection;
 use smithay::wayland::selection::primary_selection::PrimarySelectionHandler;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::shm::ShmHandler;
@@ -87,6 +91,45 @@ use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::XWaylandSurface;
 use crate::xwayland_xdg_shell::client::Role;
 use crate::xwayland_xdg_shell::wmname;
+
+/// Clears keyboard, clipboard, and primary selection focus on `seat`.
+pub(crate) fn clear_seat_focus_and_selection<D>(dh: &DisplayHandle, seat: &Seat<D>, state: &mut D)
+where
+    D: SeatHandler + DataDeviceHandler + PrimarySelectionHandler + 'static,
+{
+    if let Some(keyboard) = seat.get_keyboard()
+        && keyboard.is_focused()
+    {
+        keyboard.set_focus(state, None, SERIAL_COUNTER.next_serial());
+    }
+    data_device::set_data_device_focus(dh, seat, None);
+    primary_selection::set_primary_focus(dh, seat, None);
+}
+
+/// Applies a keyboard focus enter with `wayland.xml` selection ordering:
+/// clears stale keyboard/selection focus, runs `prepare_unfocused` while
+/// unfocused, and sends clipboard and primary selection offers immediately
+/// before `wl_keyboard.enter`.
+pub(crate) fn focus_seat_with_selection<D, F>(
+    dh: &DisplayHandle,
+    seat: &Seat<D>,
+    state: &mut D,
+    keyboard: &KeyboardHandle<D>,
+    target: F,
+    client: Client,
+    prepare_unfocused: impl FnOnce(&mut D) -> Result<()>,
+) -> Result<()>
+where
+    D: SeatHandler<KeyboardFocus = F> + DataDeviceHandler + PrimarySelectionHandler + 'static,
+    F: Clone,
+{
+    clear_seat_focus_and_selection(dh, seat, state);
+    prepare_unfocused(state)?;
+    data_device::set_data_device_focus(dh, seat, Some(client.clone()));
+    primary_selection::set_primary_focus(dh, seat, Some(client));
+    keyboard.set_focus(state, Some(target), SERIAL_COUNTER.next_serial());
+    Ok(())
+}
 
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
 pub enum DecorationBehavior {

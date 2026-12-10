@@ -55,6 +55,7 @@ use smithay_client_toolkit::reexports::client::EventQueue;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::WEnum as ClientWEnum;
+use smithay_client_toolkit::reexports::client::backend::ObjectId as ClientObjectId;
 use smithay_client_toolkit::reexports::client::event_created_child;
 use smithay_client_toolkit::reexports::client::protocol::wl_callback::WlCallback;
 use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
@@ -66,6 +67,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_data_offer as client
 use smithay_client_toolkit::reexports::client::protocol::wl_data_offer::WlDataOffer as ClientWlDataOffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_source as client_data_source;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource as ClientWlDataSource;
+use smithay_client_toolkit::reexports::client::protocol::wl_keyboard as client_keyboard;
 use smithay_client_toolkit::reexports::client::protocol::wl_keyboard::WlKeyboard as ClientWlKeyboard;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer as client_pointer;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer as ClientWlPointer;
@@ -102,6 +104,8 @@ enum RecordedEvent {
         button: u32,
         pressed: bool,
     },
+    KeyboardEnter(ClientObjectId),
+    KeyboardLeave(ClientObjectId),
     SourceTarget(Option<String>),
     SourceAction(ClientDndAction),
     SourceDropPerformed,
@@ -257,13 +261,26 @@ impl ClientDispatch<ClientWlSeat, ()> for WireClientData {
 
 impl ClientDispatch<ClientWlKeyboard, ()> for WireClientData {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _proxy: &ClientWlKeyboard,
-        _event: <ClientWlKeyboard as Proxy>::Event,
+        event: client_keyboard::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        match event {
+            client_keyboard::Event::Enter { surface, .. } => {
+                state
+                    .events
+                    .push(RecordedEvent::KeyboardEnter(surface.id()));
+            },
+            client_keyboard::Event::Leave { surface, .. } => {
+                state
+                    .events
+                    .push(RecordedEvent::KeyboardLeave(surface.id()));
+            },
+            _ => {},
+        }
     }
 }
 
@@ -831,6 +848,26 @@ impl DndHarness {
             surface,
             surface_id,
         }
+    }
+
+    fn create_surface(&mut self, client: &mut WireClient) -> (ClientWlSurface, WlSurfaceId) {
+        let existing_surfaces: std::collections::HashSet<WlSurfaceId> =
+            self.state.object_map.keys().copied().collect();
+        let surface = client
+            .data
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&client.qh, ());
+        surface.commit();
+        self.roundtrip(client);
+        let surface_id = *self
+            .state
+            .object_map
+            .keys()
+            .find(|sid| !existing_surfaces.contains(*sid))
+            .expect("new client surface must be registered in object_map");
+        (surface, surface_id)
     }
 
     fn roundtrip_parts(
@@ -3042,4 +3079,204 @@ fn test_wprsd_data_control_protocol_errors() {
             "expected wlr UsedSource protocol error, got {err}"
         );
     }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_selection_before_keyboard_enter_missed_leave_and_surface_destruction() {
+    let mut h = DndHarness::new(true);
+    let mut client = h.add_client();
+    let (surface2, surface2_id) = h.create_surface(&mut client);
+    let (surface3, _surface3_id) = h.create_surface(&mut client);
+
+    // 1. Host advertises clipboard & primary while unfocused: client receives
+    //    nothing yet, then receives BOTH `wl_data_device.selection` and
+    //    `zwp_primary_selection_device_v1.selection` strictly BEFORE
+    //    `wl_keyboard.enter`.
+    client.data.events.clear();
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Clipboard,
+        selection_id: SelectionId(101),
+        serial: None,
+        mime_types: vec!["text/plain;charset=utf-8".to_string()],
+    }));
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Primary,
+        selection_id: SelectionId(102),
+        serial: None,
+        mime_types: vec!["text/x-primary".to_string()],
+    }));
+    h.roundtrip(&mut client);
+    assert!(
+        client.data.events.is_empty(),
+        "Unfocused client must not receive selection offers before enter: {:?}",
+        client.data.events,
+    );
+
+    h.send_event(Event::KeyboardEvent(KeyboardEvent::Enter {
+        serial: 10,
+        surface_id: client.surface_id,
+        keycodes: Vec::new(),
+        keysyms: Vec::new(),
+    }));
+    h.roundtrip(&mut client);
+    let clip_idx = client
+        .data
+        .events
+        .iter()
+        .position(|e| *e == RecordedEvent::DeviceSelection(true))
+        .expect("wl_data_device.selection must be delivered on enter.");
+    let prim_idx = client
+        .data
+        .events
+        .iter()
+        .position(|e| *e == RecordedEvent::PrimarySelection(true))
+        .expect("zwp_primary_selection_device_v1.selection must be delivered on enter.");
+    let enter_idx = client
+        .data
+        .events
+        .iter()
+        .position(|e| *e == RecordedEvent::KeyboardEnter(client.surface.id()))
+        .expect("wl_keyboard.enter must be delivered.");
+    assert!(
+        clip_idx < enter_idx,
+        "wl_data_device.selection must arrive strictly before wl_keyboard.enter: {:?}",
+        client.data.events,
+    );
+    assert!(
+        prim_idx < enter_idx,
+        "zwp_primary_selection_device_v1.selection must arrive strictly before wl_keyboard.enter: {:?}",
+        client.data.events,
+    );
+
+    // 2. Missed `Leave` -> `KeyboardEvent::Enter` on a second surface of the
+    //    same client: fresh selection offers must still be re-sent strictly
+    //    before `wl_keyboard.enter`.
+    client.data.events.clear();
+    h.send_event(Event::KeyboardEvent(KeyboardEvent::Enter {
+        serial: 11,
+        surface_id: surface2_id,
+        keycodes: Vec::new(),
+        keysyms: Vec::new(),
+    }));
+    h.roundtrip(&mut client);
+    let clip_idx2 = client
+        .data
+        .events
+        .iter()
+        .position(|e| *e == RecordedEvent::DeviceSelection(true))
+        .expect("Missed-leave enter must still re-send wl_data_device.selection.");
+    let prim_idx2 = client
+        .data
+        .events
+        .iter()
+        .position(|e| *e == RecordedEvent::PrimarySelection(true))
+        .expect("Missed-leave enter must still re-send primary selection.");
+    let enter_idx2 = client
+        .data
+        .events
+        .iter()
+        .position(|e| *e == RecordedEvent::KeyboardEnter(surface2.id()))
+        .expect("wl_keyboard.enter for surface2 must be delivered.");
+    assert!(
+        clip_idx2 < enter_idx2,
+        "Missed-leave wl_data_device.selection must arrive before wl_keyboard.enter: {:?}",
+        client.data.events,
+    );
+    assert!(
+        prim_idx2 < enter_idx2,
+        "Missed-leave primary selection must arrive before wl_keyboard.enter: {:?}",
+        client.data.events,
+    );
+
+    // 3. Destroying an unrelated unfocused surface (`surface3`) must NOT
+    //    disturb the focused client's `selection_focus`.
+    client.data.events.clear();
+    surface3.destroy();
+    h.roundtrip(&mut client);
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Clipboard,
+        selection_id: SelectionId(103),
+        serial: None,
+        mime_types: vec!["text/html".to_string()],
+    }));
+    h.roundtrip(&mut client);
+    assert!(
+        client
+            .data
+            .events
+            .contains(&RecordedEvent::OfferMime("text/html".to_string())),
+        "Destroying unrelated surface must preserve focused client's selection_focus: {:?}",
+        client.data.events,
+    );
+    assert!(
+        client
+            .data
+            .events
+            .contains(&RecordedEvent::DeviceSelection(true)),
+        "Focused client must still receive live selection updates after unrelated surface destroy.",
+    );
+
+    // 4. Destroying the focused surface (`surface2`) must clear
+    //    `selection_focus` so updates while unfocused are NOT pushed, and a
+    //    subsequent `Enter` on another surface of the same client delivers the
+    //    fresh selection strictly before `wl_keyboard.enter`.
+    client.data.events.clear();
+    surface2.destroy();
+    h.roundtrip(&mut client);
+    client.data.events.clear();
+
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Clipboard,
+        selection_id: SelectionId(104),
+        serial: None,
+        mime_types: vec!["text/x-while-unfocused".to_string()],
+    }));
+    h.roundtrip(&mut client);
+    assert!(
+        !client.data.events.iter().any(|e| matches!(
+            e,
+            RecordedEvent::DeviceSelection(_) | RecordedEvent::OfferMime(_)
+        )),
+        "Unfocused client after focused surface destruction must not receive pushed selections: {:?}",
+        client.data.events,
+    );
+
+    client.data.events.clear();
+    h.send_event(Event::KeyboardEvent(KeyboardEvent::Enter {
+        serial: 12,
+        surface_id: client.surface_id,
+        keycodes: Vec::new(),
+        keysyms: Vec::new(),
+    }));
+    h.roundtrip(&mut client);
+    let mime_idx3 = client
+        .data
+        .events
+        .iter()
+        .position(|e| *e == RecordedEvent::OfferMime("text/x-while-unfocused".to_string()))
+        .expect("Fresh clipboard MIME must arrive on re-enter after focused surface destroy.");
+    let clip_idx3 = client
+        .data
+        .events
+        .iter()
+        .position(|e| *e == RecordedEvent::DeviceSelection(true))
+        .expect("Fresh wl_data_device.selection must arrive on re-enter.");
+    let prim_idx3 = client
+        .data
+        .events
+        .iter()
+        .position(|e| *e == RecordedEvent::PrimarySelection(true))
+        .expect("Fresh primary selection must arrive on re-enter.");
+    let enter_idx3 = client
+        .data
+        .events
+        .iter()
+        .position(|e| *e == RecordedEvent::KeyboardEnter(client.surface.id()))
+        .expect("wl_keyboard.enter must arrive on re-enter.");
+    assert!(
+        mime_idx3 < clip_idx3 && clip_idx3 < enter_idx3 && prim_idx3 < enter_idx3,
+        "Fresh clipboard & primary selections must arrive strictly before wl_keyboard.enter: {:?}",
+        client.data.events,
+    );
 }
