@@ -12,39 +12,43 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use cfg_if::cfg_if;
-
-cfg_if! {
-    if #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))] {
+cfg_select! {
+    all(target_arch = "x86_64", target_feature = "avx2") => {
         mod avx2;
         pub use crate::simd::avx2::*;
-    } else if #[cfg(all(target_arch = "x86_64", target_feature = "avx"))] {
+    },
+    all(target_arch = "x86_64", target_feature = "avx") => {
         mod avx;
         pub use crate::simd::avx::*;
-    } else if #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))] {
+    },
+    all(target_arch = "x86_64", target_feature = "sse4.1") => {
         #[macro_use]
         mod sse2_base;
         mod ssse3;
         mod sse41;
         pub use crate::simd::sse41::*;
-    } else if #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))] {
+    },
+    all(target_arch = "x86_64", target_feature = "ssse3") => {
         #[macro_use]
         mod sse2_base;
         mod sse2;
         mod ssse3;
         pub use crate::simd::ssse3::*;
-    } else if #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))] {
+    },
+    all(target_arch = "x86_64", target_feature = "sse2") => {
         #[macro_use]
         mod sse2_base;
         mod sse2;
         pub use crate::simd::sse2::*;
-    } else if #[cfg(target_arch = "aarch64")] {
+    },
+    target_arch = "aarch64" => {
         // The aarch64 filtering pipeline uses NEON structure load/store
         // instructions (vld4q/vst4q) directly, bypassing this abstraction
         // layer entirely. See filtering/neon.rs.
-    } else {
+    },
+    _ => {
         compile_error!("Requires x86_64 (SSE2+) or aarch64 (NEON).");
-    }
+    },
 }
 
 // Debug helpers for x86 vector types. These use the x86 SIMD types re-exported

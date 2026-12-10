@@ -43,8 +43,8 @@ jobs:
           channel: nightly
       - run: cargo +nightly fmt -- --check
 
-  cranky:
-    name: cargo +nightly cranky --all-targets -- -D warnings
+  clippy:
+    name: cargo +nightly clippy --all-targets -- -D warnings
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
@@ -52,10 +52,9 @@ jobs:
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
         with:
           components: clippy
-          bins: cargo-cranky@0.3.0
           channel: nightly
       - run: sudo apt-get install libwayland-dev libxkbcommon-dev
-      - run: cargo +nightly cranky --all-targets -- -D warnings
+      - run: cargo +nightly clippy --all-targets -- -D warnings
 
   test-aarch64:
     name: cargo test --all-features (aarch64)

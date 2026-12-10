@@ -2388,7 +2388,6 @@ dependencies = [
  "bpaf",
  "bytemuck",
  "calloop",
- "cfg-if",
  "criterion",
  "crossbeam-channel",
  "divbuf",
