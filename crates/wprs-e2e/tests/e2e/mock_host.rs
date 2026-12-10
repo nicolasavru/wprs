@@ -14,6 +14,7 @@
 
 //! Minimal in-process Smithay mock host compositor for `tests/e2e`.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::mem;
@@ -107,6 +108,8 @@ use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zw
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use smithay::reexports::wayland_protocols::wp::pointer_warp::v1::server::wp_pointer_warp_v1;
 use smithay::reexports::wayland_protocols::wp::pointer_warp::v1::server::wp_pointer_warp_v1::WpPointerWarpV1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_manager_v1;
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1;
@@ -133,6 +136,9 @@ use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ZwpTextInputV3;
+use smithay::reexports::wayland_protocols::wp::viewporter::server::wp_viewport;
+use smithay::reexports::wayland_protocols::wp::viewporter::server::wp_viewport::WpViewport;
+use smithay::reexports::wayland_protocols::wp::viewporter::server::wp_viewporter;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1::XdgActivationTokenV1;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_v1;
@@ -142,7 +148,16 @@ use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_dialog_v
 use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_dialog_v1::XdgDialogV1;
 use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_wm_dialog_v1;
 use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_wm_dialog_v1::XdgWmDialogV1;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup::XdgPopup;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner::XdgPositioner;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_surface;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_surface::XdgSurface;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase;
 use smithay::reexports::wayland_protocols::xdg::system_bell::v1::server::xdg_system_bell_v1;
 use smithay::reexports::wayland_protocols::xdg::system_bell::v1::server::xdg_system_bell_v1::XdgSystemBellV1;
 use smithay::reexports::wayland_protocols::xdg::toplevel_drag::v1::server::xdg_toplevel_drag_manager_v1;
@@ -179,11 +194,16 @@ use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
+use smithay::reexports::wayland_server::protocol::wl_data_device;
 use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_keyboard;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_shm;
+use smithay::reexports::wayland_server::protocol::wl_subcompositor;
+use smithay::reexports::wayland_server::protocol::wl_subsurface;
+use smithay::reexports::wayland_server::protocol::wl_subsurface::WlSubsurface;
+use smithay::reexports::wayland_server::protocol::wl_surface;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Buffer as BufferCoords;
 use smithay::utils::IsAlive;
@@ -194,6 +214,8 @@ use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::Serial;
 use smithay::utils::Size;
 use smithay::utils::Transform;
+use smithay::wayland::Dispatch2;
+use smithay::wayland::GlobalDispatch2;
 use smithay::wayland::alpha_modifier::AlphaModifierState;
 use smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState;
 use smithay::wayland::background_effect::BackgroundEffectState;
@@ -208,6 +230,7 @@ use smithay::wayland::compositor::CompositorHandler;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::compositor::Damage;
 use smithay::wayland::compositor::SubsurfaceCachedState;
+use smithay::wayland::compositor::SubsurfaceUserData;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::content_type::ContentTypeState;
@@ -252,6 +275,11 @@ use smithay::wayland::single_pixel_buffer;
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::viewporter::ViewportCachedState;
 use smithay::wayland::viewporter::ViewporterState;
+use wprs_e2e::wayland_oracle::BufferSpec;
+use wprs_e2e::wayland_oracle::PositionerSpec;
+use wprs_e2e::wayland_oracle::ViewportSourceFixed;
+use wprs_e2e::wayland_oracle::WaylandHostError;
+use wprs_e2e::wayland_oracle::WaylandHostOracle;
 use wprsd::compositor_utils;
 use wprs_proto::serialization::geometry::Rectangle as WireRectangle;
 use wprs_proto::serialization::wayland::BufferFormat;
@@ -281,14 +309,16 @@ use wprsd::xdg_session_protocol::server::xdg_toplevel_session_v1::XdgToplevelSes
 use crate::pipe_io::AsyncPipeReader;
 use crate::pipe_io::AsyncPipeWriter;
 
-#[derive(Default)]
 struct MockClientData {
     compositor_state: CompositorClientState,
+    disconnected_clients: Arc<Mutex<Vec<ClientId>>>,
 }
 
 impl ClientData for MockClientData {
     fn initialized(&self, _client_id: ClientId) {}
-    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+    fn disconnected(&self, client_id: ClientId, _reason: DisconnectReason) {
+        self.disconnected_clients.lock().unwrap().push(client_id);
+    }
 }
 
 /// Snapshot of the latest committed `wl_shm` buffer on a mock host surface.
@@ -464,6 +494,7 @@ impl MockDndHandle {
 struct ActiveHostDnd {
     payload: Vec<u8>,
     inner: Arc<Mutex<MockDndSourceInner>>,
+    grab_active: bool,
 }
 
 fn snapshot_shm_buffer(
@@ -776,6 +807,708 @@ fn is_valid_mock_session_string(s: &str) -> bool {
     !s.is_empty() && s.len() <= 3840 && !s.contains('\0')
 }
 
+fn extract_oracle_buffer_spec(buffer: &WlBuffer) -> Option<BufferSpec> {
+    if single_pixel_buffer::get_single_pixel_buffer(buffer).is_ok() {
+        return Some(BufferSpec {
+            width: 1,
+            height: 1,
+        });
+    }
+    if let Ok(dmabuf) = get_dmabuf(buffer) {
+        let size = dmabuf.size();
+        return Some(BufferSpec {
+            width: size.w,
+            height: size.h,
+        });
+    }
+    compositor_utils::with_buffer_contents(buffer, |_ptr, spec| BufferSpec {
+        width: spec.width,
+        height: spec.height,
+    })
+    .ok()
+}
+
+fn find_new_client_object<V>(
+    dhandle: &DisplayHandle,
+    client: &Client,
+    iface: &str,
+    known: &HashMap<ObjectId, V>,
+) -> Option<ObjectId> {
+    let mut found = None;
+    let _ = dhandle
+        .backend_handle()
+        .with_all_objects_for(client.id(), |obj| {
+            if obj.interface().name == iface && !known.contains_key(&obj) {
+                found = Some(obj);
+            }
+        });
+    found
+}
+
+/// Live Wayland protocol-contract monitor feeding real host-bound requests into
+/// [`WaylandHostOracle`].
+struct LiveProtocolMonitor {
+    oracle: WaylandHostOracle,
+    next_id: u32,
+    observed_request_count: usize,
+    disconnected_clients: Arc<Mutex<Vec<ClientId>>>,
+    surface_ids: HashMap<ObjectId, (ClientId, u32)>,
+    xdg_surfaces: HashMap<ObjectId, (ClientId, u32)>,
+    xdg_toplevels: HashMap<ObjectId, (ClientId, u32)>,
+    xdg_popups: HashMap<ObjectId, (ClientId, u32)>,
+    wm_base_surfaces: HashMap<ObjectId, (ClientId, HashSet<ObjectId>)>,
+    positioners: HashMap<ObjectId, (ClientId, PositionerSpec)>,
+    viewports: HashMap<ObjectId, (ClientId, u32)>,
+    session_str_ids: HashMap<String, u32>,
+    session_name_ids: HashMap<String, u32>,
+    session_res_ids: HashMap<ObjectId, (ClientId, u32)>,
+}
+
+impl LiveProtocolMonitor {
+    fn new() -> Self {
+        Self {
+            oracle: WaylandHostOracle::new(),
+            next_id: 1,
+            observed_request_count: 0,
+            disconnected_clients: Arc::new(Mutex::new(Vec::new())),
+            surface_ids: HashMap::new(),
+            xdg_surfaces: HashMap::new(),
+            xdg_toplevels: HashMap::new(),
+            xdg_popups: HashMap::new(),
+            wm_base_surfaces: HashMap::new(),
+            positioners: HashMap::new(),
+            viewports: HashMap::new(),
+            session_str_ids: HashMap::new(),
+            session_name_ids: HashMap::new(),
+            session_res_ids: HashMap::new(),
+        }
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .expect("LiveProtocolMonitor oracle ID counter overflowed.");
+        id
+    }
+
+    fn disconnected_clients_handle(&self) -> Arc<Mutex<Vec<ClientId>>> {
+        Arc::clone(&self.disconnected_clients)
+    }
+
+    fn oracle(&self) -> &WaylandHostOracle {
+        &self.oracle
+    }
+
+    fn first_error(&self) -> Option<WaylandHostError> {
+        self.oracle.first_error()
+    }
+
+    fn observed_request_count(&self) -> usize {
+        self.observed_request_count
+    }
+
+    fn surface_oracle_id(&self, id: &ObjectId) -> Option<u32> {
+        self.surface_ids.get(id).map(|(_, sid)| *sid)
+    }
+
+    fn session_id_for_str(&mut self, session_id: &str) -> u32 {
+        if let Some(&id) = self.session_str_ids.get(session_id) {
+            return id;
+        }
+        let id = self.alloc_id();
+        self.session_str_ids.insert(session_id.to_owned(), id);
+        id
+    }
+
+    fn session_name_id_for_str(&mut self, name: &str) -> u32 {
+        if !is_valid_mock_session_string(name) {
+            return 0;
+        }
+        if let Some(&id) = self.session_name_ids.get(name) {
+            return id;
+        }
+        let id = self.alloc_id();
+        self.session_name_ids.insert(name.to_owned(), id);
+        id
+    }
+
+    fn reap_disconnected_clients(&mut self) {
+        let disconnected = mem::take(&mut *self.disconnected_clients.lock().unwrap());
+        for client_id in disconnected {
+            let mut removed_viewports = Vec::new();
+            self.viewports.retain(|_, (cid, vid)| {
+                if *cid == client_id {
+                    removed_viewports.push(*vid);
+                    false
+                } else {
+                    true
+                }
+            });
+            for vid in removed_viewports {
+                self.oracle.destroy_viewport(vid);
+            }
+
+            let mut removed_sessions = Vec::new();
+            self.session_res_ids.retain(|_, (cid, sid)| {
+                if *cid == client_id {
+                    removed_sessions.push(*sid);
+                    false
+                } else {
+                    true
+                }
+            });
+            for sid in removed_sessions {
+                self.oracle.destroy_session(sid);
+            }
+
+            let mut removed_surfaces = Vec::new();
+            self.surface_ids.retain(|_, (cid, sid)| {
+                if *cid == client_id {
+                    removed_surfaces.push(*sid);
+                    false
+                } else {
+                    true
+                }
+            });
+            for sid in removed_surfaces {
+                self.oracle.force_remove_surface(sid);
+            }
+
+            self.xdg_surfaces.retain(|_, (cid, _)| *cid != client_id);
+            self.xdg_toplevels.retain(|_, (cid, _)| *cid != client_id);
+            self.xdg_popups.retain(|_, (cid, _)| *cid != client_id);
+            self.wm_base_surfaces
+                .retain(|_, (cid, _)| *cid != client_id);
+            self.positioners.retain(|_, (cid, _)| *cid != client_id);
+        }
+    }
+
+    fn on_new_surface(&mut self, surface: &WlSurface) {
+        let Some(client) = surface.client() else {
+            return;
+        };
+        let sid = self.alloc_id();
+        self.surface_ids.insert(surface.id(), (client.id(), sid));
+        self.oracle.create_surface(sid);
+    }
+
+    fn on_send_xdg_configure(&mut self, surface: &WlSurface, serial: Serial) {
+        if let Some(sid) = self.surface_oracle_id(&surface.id()) {
+            self.oracle.send_xdg_configure(sid, u32::from(serial));
+        }
+    }
+
+    fn on_keyboard_focus_transition(
+        &mut self,
+        before: Option<&WlSurface>,
+        after: Option<&WlSurface>,
+    ) {
+        if before == after {
+            return;
+        }
+        if let Some(prev) = before
+            && let Some(prev_sid) = self.surface_oracle_id(&prev.id())
+            && self.oracle.keyboard_focus() == Some(prev_sid)
+        {
+            let _ = self.oracle.seat_keyboard_leave(prev_sid);
+        }
+        if let Some(next) = after
+            && let Some(next_sid) = self.surface_oracle_id(&next.id())
+        {
+            let _ = self.oracle.seat_keyboard_enter(next_sid);
+        }
+    }
+
+    fn on_pointer_focus_transition(
+        &mut self,
+        before: Option<&WlSurface>,
+        after: Option<&WlSurface>,
+    ) {
+        if before == after {
+            return;
+        }
+        if let Some(prev) = before
+            && let Some(prev_sid) = self.surface_oracle_id(&prev.id())
+            && self.oracle.pointer_focus() == Some(prev_sid)
+        {
+            let _ = self.oracle.seat_pointer_leave(prev_sid);
+        }
+        if let Some(next) = after
+            && let Some(next_sid) = self.surface_oracle_id(&next.id())
+        {
+            let _ = self.oracle.seat_pointer_enter(next_sid);
+        }
+    }
+
+    fn seed_persisted_session_name(&mut self, session_id: &str, name: &str) {
+        let sid = self.session_id_for_str(session_id);
+        let nid = self.session_name_id_for_str(name);
+        self.oracle.seed_persisted_session_name(sid, nid);
+    }
+
+    fn on_session_invalid_reason(&mut self) {
+        let _ = self.oracle.get_session_checked(0, false, true);
+    }
+
+    fn on_session_invalid_id(&mut self) {
+        let _ = self.oracle.get_session_checked(0, true, false);
+    }
+
+    fn on_session_in_use_conflict(&mut self, session_id: &str) {
+        let sid = self.session_id_for_str(session_id);
+        let _ = self.oracle.get_session_checked(sid, true, true);
+    }
+
+    fn on_session_replaced(&mut self, session_res_id: &ObjectId) {
+        if let Some((_, sid)) = self.session_res_ids.remove(session_res_id) {
+            self.oracle.destroy_session(sid);
+        }
+    }
+
+    fn on_session_created(
+        &mut self,
+        client_id: ClientId,
+        session_res_id: ObjectId,
+        session_id: &str,
+    ) {
+        let sid = self.session_id_for_str(session_id);
+        let _ = self.oracle.get_session_checked(sid, true, true);
+        self.session_res_ids
+            .insert(session_res_id, (client_id, sid));
+    }
+
+    fn on_session_destroyed(&mut self, session_res_id: &ObjectId) {
+        if let Some((_, sid)) = self.session_res_ids.remove(session_res_id) {
+            self.oracle.destroy_session(sid);
+        }
+    }
+
+    fn on_session_removed(&mut self, session_res_id: &ObjectId) {
+        if let Some((_, sid)) = self.session_res_ids.remove(session_res_id) {
+            self.oracle.remove_session(sid);
+        }
+    }
+
+    fn on_session_bind_toplevel(
+        &mut self,
+        session_res_id: &ObjectId,
+        name: &str,
+        surface_id: &ObjectId,
+        is_restore: bool,
+    ) {
+        let Some(&(_, sid)) = self.session_res_ids.get(session_res_id) else {
+            return;
+        };
+        let nid = self.session_name_id_for_str(name);
+        let surf_sid = self.surface_oracle_id(surface_id).unwrap_or(0);
+        if is_restore {
+            let _ = self.oracle.session_restore_toplevel(sid, nid, surf_sid);
+        } else {
+            let _ = self.oracle.session_add_toplevel(sid, nid, surf_sid);
+        }
+    }
+
+    fn on_session_unbind_toplevel(&mut self, surface_id: &ObjectId) {
+        if let Some(surf_sid) = self.surface_oracle_id(surface_id) {
+            self.oracle.session_unbind_toplevel(surf_sid);
+        }
+    }
+
+    fn on_session_remove_toplevel(&mut self, session_res_id: &ObjectId, name: &str) {
+        let Some(&(_, sid)) = self.session_res_ids.get(session_res_id) else {
+            return;
+        };
+        let nid = self.session_name_id_for_str(name);
+        if nid != 0 {
+            self.oracle.session_remove_toplevel(sid, nid);
+        }
+    }
+
+    fn on_session_rename_toplevel(
+        &mut self,
+        session_res_id: &ObjectId,
+        surface_id: &ObjectId,
+        new_name: &str,
+    ) {
+        let Some(&(_, sid)) = self.session_res_ids.get(session_res_id) else {
+            return;
+        };
+        let surf_sid = self.surface_oracle_id(surface_id).unwrap_or(0);
+        let new_nid = self.session_name_id_for_str(new_name);
+        let _ = self.oracle.session_rename_toplevel(sid, surf_sid, new_nid);
+    }
+
+    fn observe_request<I>(
+        &mut self,
+        client: &Client,
+        resource: &I,
+        request: &I::Request,
+        dhandle: &DisplayHandle,
+    ) where
+        I: Resource + 'static,
+        I::Request: 'static,
+    {
+        let req_any: &dyn Any = request;
+        let res_any: &dyn Any = resource;
+
+        if let (Some(surface), Some(req)) = (
+            res_any.downcast_ref::<WlSurface>(),
+            req_any.downcast_ref::<wl_surface::Request>(),
+        ) {
+            self.observed_request_count += 1;
+            let sid = self.surface_oracle_id(&surface.id()).unwrap_or(0);
+            match req {
+                wl_surface::Request::Attach { buffer, x, y } => {
+                    let spec = buffer.as_ref().and_then(extract_oracle_buffer_spec);
+                    let _ = self
+                        .oracle
+                        .attach(sid, spec, *x, *y, surface.version() >= 5);
+                },
+                wl_surface::Request::SetBufferScale { scale } => {
+                    let _ = self.oracle.set_buffer_scale(sid, *scale);
+                },
+                wl_surface::Request::SetBufferTransform { transform } => {
+                    let raw = match *transform {
+                        WEnum::Value(val) => val as i32,
+                        WEnum::Unknown(u) => u as i32,
+                    };
+                    let _ = self.oracle.set_buffer_transform(sid, raw);
+                },
+                wl_surface::Request::Commit => {
+                    let _ = self.oracle.commit(sid);
+                },
+                wl_surface::Request::Destroy => {
+                    let _ = self.oracle.destroy_surface(sid);
+                    self.surface_ids.remove(&surface.id());
+                },
+                _ => {},
+            }
+            return;
+        }
+
+        if let Some(wl_subcompositor::Request::GetSubsurface {
+            surface, parent, ..
+        }) = req_any.downcast_ref::<wl_subcompositor::Request>()
+        {
+            self.observed_request_count += 1;
+            let sid = self.surface_oracle_id(&surface.id()).unwrap_or(0);
+            let pid = self.surface_oracle_id(&parent.id()).unwrap_or(0);
+            let _ = self.oracle.get_subsurface(sid, pid);
+            return;
+        }
+
+        if let (Some(subsurface), Some(req)) = (
+            res_any.downcast_ref::<WlSubsurface>(),
+            req_any.downcast_ref::<wl_subsurface::Request>(),
+        ) {
+            self.observed_request_count += 1;
+            let sid = subsurface
+                .data::<SubsurfaceUserData>()
+                .and_then(|d| self.surface_oracle_id(&d.surface().id()))
+                .unwrap_or(0);
+            match req {
+                wl_subsurface::Request::PlaceAbove { sibling }
+                | wl_subsurface::Request::PlaceBelow { sibling } => {
+                    let sib = self.surface_oracle_id(&sibling.id()).unwrap_or(0);
+                    let _ = self.oracle.place_subsurface(sid, sib);
+                },
+                wl_subsurface::Request::Destroy => {
+                    let _ = self.oracle.destroy_subsurface(sid);
+                },
+                _ => {},
+            }
+            return;
+        }
+
+        if let (Some(wm_base), Some(req)) = (
+            res_any.downcast_ref::<XdgWmBase>(),
+            req_any.downcast_ref::<xdg_wm_base::Request>(),
+        ) {
+            self.observed_request_count += 1;
+            match req {
+                xdg_wm_base::Request::CreatePositioner { .. } => {
+                    if let Some(oid) =
+                        find_new_client_object(dhandle, client, "xdg_positioner", &self.positioners)
+                    {
+                        self.positioners.insert(
+                            oid,
+                            (
+                                client.id(),
+                                PositionerSpec {
+                                    width: 0,
+                                    height: 0,
+                                    anchor_w: 0,
+                                    anchor_h: 0,
+                                },
+                            ),
+                        );
+                    }
+                },
+                xdg_wm_base::Request::GetXdgSurface { surface, .. } => {
+                    let sid = self.surface_oracle_id(&surface.id()).unwrap_or(0);
+                    if let Some(oid) =
+                        find_new_client_object(dhandle, client, "xdg_surface", &self.xdg_surfaces)
+                    {
+                        self.xdg_surfaces.insert(oid.clone(), (client.id(), sid));
+                        self.wm_base_surfaces
+                            .entry(wm_base.id())
+                            .or_insert_with(|| (client.id(), HashSet::new()))
+                            .1
+                            .insert(oid);
+                    }
+                    let _ = self.oracle.get_xdg_surface(sid);
+                },
+                xdg_wm_base::Request::Destroy => {
+                    let has_live_children = self
+                        .wm_base_surfaces
+                        .remove(&wm_base.id())
+                        .is_some_and(|(_, children)| !children.is_empty());
+                    if has_live_children {
+                        let _ = self.oracle.destroy_xdg_wm_base();
+                    }
+                },
+                _ => {},
+            }
+            return;
+        }
+
+        if let (Some(positioner), Some(req)) = (
+            res_any.downcast_ref::<XdgPositioner>(),
+            req_any.downcast_ref::<xdg_positioner::Request>(),
+        ) {
+            self.observed_request_count += 1;
+            match req {
+                xdg_positioner::Request::SetSize { width, height } => {
+                    if let Some((_, spec)) = self.positioners.get_mut(&positioner.id()) {
+                        spec.width = *width;
+                        spec.height = *height;
+                    }
+                },
+                xdg_positioner::Request::SetAnchorRect { width, height, .. } => {
+                    if let Some((_, spec)) = self.positioners.get_mut(&positioner.id()) {
+                        spec.anchor_w = *width;
+                        spec.anchor_h = *height;
+                    }
+                },
+                xdg_positioner::Request::Destroy => {
+                    self.positioners.remove(&positioner.id());
+                },
+                _ => {},
+            }
+            return;
+        }
+
+        if let (Some(xdg_surf), Some(req)) = (
+            res_any.downcast_ref::<XdgSurface>(),
+            req_any.downcast_ref::<xdg_surface::Request>(),
+        ) {
+            self.observed_request_count += 1;
+            let xdg_oid = xdg_surf.id();
+            let sid = self
+                .xdg_surfaces
+                .get(&xdg_oid)
+                .map(|(_, sid)| *sid)
+                .unwrap_or(0);
+            match req {
+                xdg_surface::Request::GetToplevel { .. } => {
+                    if let Some(oid) =
+                        find_new_client_object(dhandle, client, "xdg_toplevel", &self.xdg_toplevels)
+                    {
+                        self.xdg_toplevels.insert(oid, (client.id(), sid));
+                    }
+                    let _ = self.oracle.get_toplevel(sid);
+                },
+                xdg_surface::Request::GetPopup {
+                    parent, positioner, ..
+                } => {
+                    if let Some(oid) =
+                        find_new_client_object(dhandle, client, "xdg_popup", &self.xdg_popups)
+                    {
+                        self.xdg_popups.insert(oid, (client.id(), sid));
+                    }
+                    let parent_sid = parent
+                        .as_ref()
+                        .and_then(|p| self.xdg_surfaces.get(&p.id()).map(|(_, ps)| *ps))
+                        .unwrap_or(0);
+                    let pos = self
+                        .positioners
+                        .get(&positioner.id())
+                        .map(|(_, spec)| *spec)
+                        .unwrap_or(PositionerSpec {
+                            width: 0,
+                            height: 0,
+                            anchor_w: 0,
+                            anchor_h: 0,
+                        });
+                    let _ = self.oracle.get_popup(sid, parent_sid, pos);
+                },
+                xdg_surface::Request::AckConfigure { serial } => {
+                    let _ = self.oracle.ack_configure(sid, *serial);
+                },
+                xdg_surface::Request::SetWindowGeometry {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    let _ = self
+                        .oracle
+                        .set_window_geometry(sid, *x, *y, *width, *height);
+                },
+                xdg_surface::Request::Destroy => {
+                    self.xdg_surfaces.remove(&xdg_oid);
+                    for (_, children) in self.wm_base_surfaces.values_mut() {
+                        children.remove(&xdg_oid);
+                    }
+                    let _ = self.oracle.destroy_xdg_surface(sid);
+                },
+                _ => {},
+            }
+            return;
+        }
+
+        if let (Some(toplevel), Some(req)) = (
+            res_any.downcast_ref::<XdgToplevel>(),
+            req_any.downcast_ref::<xdg_toplevel::Request>(),
+        ) {
+            self.observed_request_count += 1;
+            let sid = self
+                .xdg_toplevels
+                .get(&toplevel.id())
+                .map(|(_, sid)| *sid)
+                .unwrap_or(0);
+            match req {
+                xdg_toplevel::Request::SetParent { parent } => {
+                    let parent_sid = parent.as_ref().map(|p| {
+                        self.xdg_toplevels
+                            .get(&p.id())
+                            .map(|(_, ps)| *ps)
+                            .unwrap_or(0)
+                    });
+                    let _ = self.oracle.set_toplevel_parent(sid, parent_sid);
+                },
+                xdg_toplevel::Request::SetMinSize { width, height } => {
+                    let _ = self.oracle.set_toplevel_min_size(sid, *width, *height);
+                },
+                xdg_toplevel::Request::SetMaxSize { width, height } => {
+                    let _ = self.oracle.set_toplevel_max_size(sid, *width, *height);
+                },
+                xdg_toplevel::Request::Resize { edges, .. } => {
+                    let edge_raw = match *edges {
+                        WEnum::Value(val) => val as u32,
+                        WEnum::Unknown(u) => u,
+                    };
+                    let _ = self.oracle.toplevel_resize(edge_raw);
+                },
+                xdg_toplevel::Request::Destroy => {
+                    self.xdg_toplevels.remove(&toplevel.id());
+                    let _ = self.oracle.destroy_toplevel(sid);
+                },
+                _ => {},
+            }
+            return;
+        }
+
+        if let (Some(popup), Some(req)) = (
+            res_any.downcast_ref::<XdgPopup>(),
+            req_any.downcast_ref::<xdg_popup::Request>(),
+        ) {
+            self.observed_request_count += 1;
+            let sid = self
+                .xdg_popups
+                .get(&popup.id())
+                .map(|(_, sid)| *sid)
+                .unwrap_or(0);
+            match req {
+                xdg_popup::Request::Grab { .. } => {
+                    let _ = self.oracle.popup_grab(sid);
+                },
+                xdg_popup::Request::Reposition { positioner, .. } => {
+                    let pos = self
+                        .positioners
+                        .get(&positioner.id())
+                        .map(|(_, spec)| *spec)
+                        .unwrap_or(PositionerSpec {
+                            width: 0,
+                            height: 0,
+                            anchor_w: 0,
+                            anchor_h: 0,
+                        });
+                    let _ = self.oracle.popup_reposition(sid, pos);
+                },
+                xdg_popup::Request::Destroy => {
+                    self.xdg_popups.remove(&popup.id());
+                    let _ = self.oracle.destroy_popup(sid);
+                },
+                _ => {},
+            }
+            return;
+        }
+
+        if let Some(wp_viewporter::Request::GetViewport { surface, .. }) =
+            req_any.downcast_ref::<wp_viewporter::Request>()
+        {
+            self.observed_request_count += 1;
+            let sid = self.surface_oracle_id(&surface.id()).unwrap_or(0);
+            let vid = self.alloc_id();
+            if let Some(oid) =
+                find_new_client_object(dhandle, client, "wp_viewport", &self.viewports)
+            {
+                self.viewports.insert(oid, (client.id(), vid));
+            }
+            let _ = self.oracle.get_viewport(vid, sid);
+            return;
+        }
+
+        if let (Some(viewport), Some(req)) = (
+            res_any.downcast_ref::<WpViewport>(),
+            req_any.downcast_ref::<wp_viewport::Request>(),
+        ) {
+            self.observed_request_count += 1;
+            let vid = self
+                .viewports
+                .get(&viewport.id())
+                .map(|(_, vid)| *vid)
+                .unwrap_or(0);
+            match req {
+                wp_viewport::Request::SetSource {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    let src = if *x == -1.0 && *y == -1.0 && *width == -1.0 && *height == -1.0 {
+                        None
+                    } else {
+                        Some(ViewportSourceFixed {
+                            x256: (*x * 256.0).round() as i32,
+                            y256: (*y * 256.0).round() as i32,
+                            w256: (*width * 256.0).round() as i32,
+                            h256: (*height * 256.0).round() as i32,
+                        })
+                    };
+                    let _ = self.oracle.viewport_set_source(vid, src);
+                },
+                wp_viewport::Request::SetDestination { width, height } => {
+                    let dst = if *width == -1 && *height == -1 {
+                        None
+                    } else {
+                        Some((*width, *height))
+                    };
+                    let _ = self.oracle.viewport_set_destination(vid, dst);
+                },
+                wp_viewport::Request::Destroy => {
+                    self.viewports.remove(&viewport.id());
+                    self.oracle.destroy_viewport(vid);
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
 /// Inner state driven by Smithay's `Display<MockHostState>`.
 pub struct MockHostState {
     dh: DisplayHandle,
@@ -989,6 +1722,10 @@ pub struct MockHostState {
     pub popup_grabs: Vec<(ObjectId, u32)>,
     pub client_clipboard_mimes: Option<Vec<String>>,
     pub client_primary_mimes: Option<Vec<String>>,
+    active_client_clipboard_source: Option<ObjectId>,
+    active_client_primary_source: Option<ObjectId>,
+    clipboard_new_selection_seq: u64,
+    primary_new_selection_seq: u64,
     pub client_clipboard_set_count: usize,
     pub client_primary_set_count: usize,
     pub dc_ext_set_count: usize,
@@ -1005,9 +1742,33 @@ pub struct MockHostState {
     active_writers: Vec<AsyncPipeWriter>,
     withhold_frame_callbacks: bool,
     held_frame_callbacks: Vec<WlCallback>,
+    protocol_monitor: LiveProtocolMonitor,
 }
 
 impl MockHostState {
+    fn send_toplevel_configure_tracked(&mut self, toplevel: &ToplevelSurface) -> Serial {
+        let serial = toplevel.send_configure();
+        self.protocol_monitor
+            .on_send_xdg_configure(toplevel.wl_surface(), serial);
+        serial
+    }
+
+    fn send_popup_configure_tracked(&mut self, popup: &PopupSurface) -> Serial {
+        let serial = popup
+            .send_configure()
+            .expect("Popup configure should succeed.");
+        self.protocol_monitor
+            .on_send_xdg_configure(popup.wl_surface(), serial);
+        serial
+    }
+
+    fn send_popup_repositioned_tracked(&mut self, popup: &PopupSurface, token: u32) -> Serial {
+        let serial = popup.send_repositioned(token);
+        self.protocol_monitor
+            .on_send_xdg_configure(popup.wl_surface(), serial);
+        serial
+    }
+
     fn now_input_time(&self) -> InputTime {
         InputTime::from_millis(self.start_time.elapsed().as_millis() as u32)
     }
@@ -1323,7 +2084,7 @@ impl MockHostState {
                     state.bounds = initial_bounds.map(Into::into);
                 }
             });
-            toplevel.send_configure();
+            self.send_toplevel_configure_tracked(&toplevel);
         }
 
         if let Some(popup) = self
@@ -1333,9 +2094,7 @@ impl MockHostState {
             .cloned()
             && !popup.is_initial_configure_sent()
         {
-            popup
-                .send_configure()
-                .expect("Initial popup configure should succeed.");
+            self.send_popup_configure_tracked(&popup);
         }
     }
 
@@ -1445,18 +2204,24 @@ impl MockHostState {
             old.cancelled();
         }
         let mimes = source.as_ref().map(MockHostDcSource::mime_types);
+        let source_id = source.as_ref().map(|s| match s {
+            MockHostDcSource::Ext(r) => r.id(),
+            MockHostDcSource::Wlr(r) => r.id(),
+        });
         match kind {
             SelectionKind::Clipboard => {
                 if mimes.is_some() {
                     self.client_clipboard_set_count += 1;
                 }
                 self.client_clipboard_mimes = mimes;
+                self.active_client_clipboard_source = source_id;
             },
             SelectionKind::Primary => {
                 if mimes.is_some() {
                     self.client_primary_set_count += 1;
                 }
                 self.client_primary_mimes = mimes;
+                self.active_client_primary_source = source_id;
             },
         }
         match source {
@@ -1485,6 +2250,7 @@ impl CompositorHandler for MockHostState {
     fn new_surface(&mut self, surface: &WlSurface) {
         self.created_surfaces += 1;
         self.surfaces.entry(surface.id()).or_default();
+        self.protocol_monitor.on_new_surface(surface);
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -1747,6 +2513,10 @@ impl XdgShellHandler for MockHostState {
             .push((surface.wl_surface().id(), serial.into()));
     }
 
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        self.send_toplevel_configure_tracked(&surface);
+    }
+
     fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
         let wl_surface = surface.wl_surface().clone();
         let surface_id = wl_surface.id();
@@ -1766,7 +2536,7 @@ impl XdgShellHandler for MockHostState {
             }
         });
         if surface.is_initial_configure_sent() {
-            surface.send_configure();
+            self.send_toplevel_configure_tracked(&surface);
         }
     }
 
@@ -1778,7 +2548,7 @@ impl XdgShellHandler for MockHostState {
             state.size = None;
         });
         if surface.is_initial_configure_sent() {
-            surface.send_configure();
+            self.send_toplevel_configure_tracked(&surface);
         }
     }
 
@@ -1800,7 +2570,7 @@ impl XdgShellHandler for MockHostState {
         });
         self.popup_reposition_requests
             .push((surface.wl_surface().id(), geometry, token));
-        surface.send_repositioned(token);
+        self.send_popup_repositioned_tracked(&surface, token);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
@@ -1837,7 +2607,7 @@ impl XdgDecorationHandler for MockHostState {
             state.decoration_mode = Some(mode);
         });
         if toplevel.is_initial_configure_sent() {
-            toplevel.send_configure();
+            self.send_toplevel_configure_tracked(&toplevel);
         }
     }
 
@@ -1848,7 +2618,7 @@ impl XdgDecorationHandler for MockHostState {
             state.decoration_mode = Some(XdgDecorationMode::ClientSide);
         });
         if toplevel.is_initial_configure_sent() {
-            toplevel.send_configure();
+            self.send_toplevel_configure_tracked(&toplevel);
         }
     }
 
@@ -1908,12 +2678,14 @@ impl SelectionHandler for MockHostState {
         let mimes = source.map(|s| s.mime_types());
         match ty {
             SelectionTarget::Clipboard => {
+                self.clipboard_new_selection_seq += 1;
                 if mimes.is_some() {
                     self.client_clipboard_set_count += 1;
                 }
                 self.client_clipboard_mimes = mimes;
             },
             SelectionTarget::Primary => {
+                self.primary_new_selection_seq += 1;
                 if mimes.is_some() {
                     self.client_primary_set_count += 1;
                 }
@@ -1960,8 +2732,12 @@ impl WaylandDndGrabHandler for MockHostState {
                     entry.active = true;
                 }
             }
+            let before_focus = pointer.current_focus();
             let grab = DnDGrab::new_pointer(&self.dh, start_data, source, seat);
             pointer.set_grab(self, grab, serial, Focus::Clear);
+            let after_focus = pointer.current_focus();
+            self.protocol_monitor
+                .on_pointer_focus_transition(before_focus.as_ref(), after_focus.as_ref());
         } else {
             source.cancel();
         }
@@ -1977,6 +2753,12 @@ impl DndGrabHandler for MockHostState {
         _location: smithay::utils::Point<f64, Logical>,
     ) {
         self.last_dnd_drop_validated = Some(validated);
+        // Keep `self.active_dnd` alive across drop so `poll_transfers` can
+        // still satisfy post-drop `wl_data_offer.receive` requests, while
+        // marking the pointer drag grab itself ended.
+        if let Some(active) = &mut self.active_dnd {
+            active.grab_active = false;
+        }
         for entry in self.xdg_toplevel_drags.values_mut() {
             if entry.active {
                 entry.active = false;
@@ -1987,6 +2769,7 @@ impl DndGrabHandler for MockHostState {
     }
 
     fn cancelled(&mut self, _seat: Seat<Self>, _location: smithay::utils::Point<f64, Logical>) {
+        self.active_dnd = None;
         for entry in self.xdg_toplevel_drags.values_mut() {
             if entry.active {
                 entry.active = false;
@@ -2070,6 +2853,24 @@ impl Dispatch<ExtDataControlSourceV1, MockDcSourceData> for MockHostState {
                 data.alive.store(false, Ordering::Release);
             },
             _ => {},
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ExtDataControlSourceV1,
+        data: &MockDcSourceData,
+    ) {
+        data.alive.store(false, Ordering::Release);
+        let id = resource.id();
+        if state.active_client_clipboard_source.as_ref() == Some(&id) {
+            state.active_client_clipboard_source = None;
+            state.dc_clipboard = None;
+        }
+        if state.active_client_primary_source.as_ref() == Some(&id) {
+            state.active_client_primary_source = None;
+            state.dc_primary = None;
         }
     }
 }
@@ -2200,6 +3001,24 @@ impl Dispatch<ZwlrDataControlSourceV1, MockDcSourceData> for MockHostState {
                 data.alive.store(false, Ordering::Release);
             },
             _ => {},
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ZwlrDataControlSourceV1,
+        data: &MockDcSourceData,
+    ) {
+        data.alive.store(false, Ordering::Release);
+        let id = resource.id();
+        if state.active_client_clipboard_source.as_ref() == Some(&id) {
+            state.active_client_clipboard_source = None;
+            state.dc_clipboard = None;
+        }
+        if state.active_client_primary_source.as_ref() == Some(&id) {
+            state.active_client_primary_source = None;
+            state.dc_primary = None;
         }
     }
 }
@@ -3703,6 +4522,7 @@ impl Dispatch<XdgSessionManagerV1, ()> for MockHostState {
                     WEnum::Value(val) => val,
                     WEnum::Unknown(_) => {
                         state.xdg_session_invalid_reason_errors += 1;
+                        state.protocol_monitor.on_session_invalid_reason();
                         resource.post_error(
                             xdg_session_manager_v1::Error::InvalidReason,
                             "Invalid xdg_session_manager_v1 reason.",
@@ -3715,6 +4535,7 @@ impl Dispatch<XdgSessionManagerV1, ()> for MockHostState {
                     && !is_valid_mock_session_string(sid)
                 {
                     state.xdg_session_invalid_session_id_errors += 1;
+                    state.protocol_monitor.on_session_invalid_id();
                     resource.post_error(
                         xdg_session_manager_v1::Error::InvalidSessionId,
                         "Invalid xdg_session_manager_v1 session_id.",
@@ -3735,6 +4556,9 @@ impl Dispatch<XdgSessionManagerV1, ()> for MockHostState {
                     if let Some((conflict_oid, conflict_client)) = conflicting_id {
                         if conflict_client == caller_client_id {
                             state.xdg_session_in_use_errors += 1;
+                            state
+                                .protocol_monitor
+                                .on_session_in_use_conflict(requested_sid);
                             resource.post_error(
                                 xdg_session_manager_v1::Error::InUse,
                                 "Session is already in use by this client.",
@@ -3747,6 +4571,7 @@ impl Dispatch<XdgSessionManagerV1, ()> for MockHostState {
                             old.resource.replaced();
                             state.xdg_session_replaced_count += 1;
                         }
+                        state.protocol_monitor.on_session_replaced(&conflict_oid);
                         for ts in state.xdg_toplevel_sessions.values_mut() {
                             if ts.session_res_id == conflict_oid {
                                 ts.inert = true;
@@ -3774,6 +4599,11 @@ impl Dispatch<XdgSessionManagerV1, ()> for MockHostState {
                     session_res.created(resolved_sid.clone());
                     state.xdg_session_created_count += 1;
                 }
+                state.protocol_monitor.on_session_created(
+                    caller_client_id.clone(),
+                    session_res.id(),
+                    &resolved_sid,
+                );
                 state.xdg_sessions_active.insert(
                     session_res.id(),
                     MockHostActiveSession {
@@ -3804,6 +4634,7 @@ impl Dispatch<XdgSessionV1, ()> for MockHostState {
         match request {
             xdg_session_v1::Request::Destroy => {
                 state.xdg_session_destroyed_count += 1;
+                state.protocol_monitor.on_session_destroyed(&session_res_id);
                 state.xdg_sessions_active.remove(&session_res_id);
                 for ts in state.xdg_toplevel_sessions.values_mut() {
                     if ts.session_res_id == session_res_id {
@@ -3813,6 +4644,7 @@ impl Dispatch<XdgSessionV1, ()> for MockHostState {
             },
             xdg_session_v1::Request::Remove => {
                 state.xdg_session_removed_count += 1;
+                state.protocol_monitor.on_session_removed(&session_res_id);
                 if let Some(session) = state.xdg_sessions_active.remove(&session_res_id)
                     && !session.inert
                 {
@@ -3838,6 +4670,18 @@ impl Dispatch<XdgSessionV1, ()> for MockHostState {
                 }
                 let session_id = active_session.session_id.clone();
 
+                let surface_id = state
+                    .xdg_shell_state
+                    .get_toplevel(&toplevel)
+                    .expect("MockHost xdg_session_v1 received unknown xdg_toplevel.")
+                    .wl_surface()
+                    .id();
+                state.protocol_monitor.on_session_bind_toplevel(
+                    &session_res_id,
+                    &name,
+                    &surface_id,
+                    is_restore,
+                );
                 if !is_valid_mock_session_string(&name) {
                     state.xdg_session_invalid_name_errors += 1;
                     resource.post_error(
@@ -3847,12 +4691,6 @@ impl Dispatch<XdgSessionV1, ()> for MockHostState {
                     data_init.init(id, ());
                     return;
                 }
-                let surface_id = state
-                    .xdg_shell_state
-                    .get_toplevel(&toplevel)
-                    .expect("MockHost xdg_session_v1 received unknown xdg_toplevel.")
-                    .wl_surface()
-                    .id();
                 if state
                     .xdg_toplevel_session_by_surface
                     .contains_key(&surface_id)
@@ -3945,6 +4783,9 @@ impl Dispatch<XdgSessionV1, ()> for MockHostState {
                     return;
                 }
                 let session_id = active_session.session_id.clone();
+                state
+                    .protocol_monitor
+                    .on_session_remove_toplevel(&session_res_id, &name);
                 state.xdg_session_remove_toplevel_calls.push(name.clone());
                 if let Some(persisted) = state.xdg_sessions_persisted.get_mut(&session_id) {
                     persisted.toplevels.remove(&name);
@@ -3966,6 +4807,7 @@ impl Dispatch<XdgSessionV1, ()> for MockHostState {
 
     fn destroyed(state: &mut Self, _client: ClientId, resource: &XdgSessionV1, _data: &()) {
         let session_res_id = resource.id();
+        state.protocol_monitor.on_session_destroyed(&session_res_id);
         state.xdg_sessions_active.remove(&session_res_id);
         for ts in state.xdg_toplevel_sessions.values_mut() {
             if ts.session_res_id == session_res_id {
@@ -3989,18 +4831,22 @@ impl Dispatch<XdgToplevelSessionV1, ()> for MockHostState {
         match request {
             xdg_toplevel_session_v1::Request::Destroy => {
                 state.xdg_toplevel_session_destroyed_count += 1;
-                if let Some(ts) = state.xdg_toplevel_sessions.remove(&ts_id)
-                    && state.xdg_toplevel_session_by_surface.get(&ts.surface_id) == Some(&ts_id)
-                {
-                    state.xdg_toplevel_session_by_surface.remove(&ts.surface_id);
+                if let Some(ts) = state.xdg_toplevel_sessions.remove(&ts_id) {
+                    state
+                        .protocol_monitor
+                        .on_session_unbind_toplevel(&ts.surface_id);
+                    if state.xdg_toplevel_session_by_surface.get(&ts.surface_id) == Some(&ts_id) {
+                        state.xdg_toplevel_session_by_surface.remove(&ts.surface_id);
+                    }
                 }
             },
             xdg_toplevel_session_v1::Request::Rename { name } => {
-                let Some((session_res_id, session_id, old_name, inert)) =
+                let Some((session_res_id, session_id, surface_id, old_name, inert)) =
                     state.xdg_toplevel_sessions.get(&ts_id).map(|ts| {
                         (
                             ts.session_res_id.clone(),
                             ts.session_id.clone(),
+                            ts.surface_id.clone(),
                             ts.name.clone(),
                             ts.inert,
                         )
@@ -4013,6 +4859,11 @@ impl Dispatch<XdgToplevelSessionV1, ()> for MockHostState {
                     state.xdg_session_requests_on_inert += 1;
                     return;
                 }
+                state.protocol_monitor.on_session_rename_toplevel(
+                    &session_res_id,
+                    &surface_id,
+                    &name,
+                );
                 if !is_valid_mock_session_string(&name) {
                     state.xdg_session_invalid_name_errors += 1;
                     if let Some(parent) = state.xdg_sessions_active.get(&session_res_id) {
@@ -4060,10 +4911,13 @@ impl Dispatch<XdgToplevelSessionV1, ()> for MockHostState {
 
     fn destroyed(state: &mut Self, _client: ClientId, resource: &XdgToplevelSessionV1, _data: &()) {
         let ts_id = resource.id();
-        if let Some(ts) = state.xdg_toplevel_sessions.remove(&ts_id)
-            && state.xdg_toplevel_session_by_surface.get(&ts.surface_id) == Some(&ts_id)
-        {
-            state.xdg_toplevel_session_by_surface.remove(&ts.surface_id);
+        if let Some(ts) = state.xdg_toplevel_sessions.remove(&ts_id) {
+            state
+                .protocol_monitor
+                .on_session_unbind_toplevel(&ts.surface_id);
+            if state.xdg_toplevel_session_by_surface.get(&ts.surface_id) == Some(&ts_id) {
+                state.xdg_toplevel_session_by_surface.remove(&ts.surface_id);
+            }
         }
     }
 }
@@ -4315,7 +5169,91 @@ impl ExtBackgroundEffectHandler for MockHostState {
     }
 }
 
-smithay::delegate_dispatch2!(MockHostState);
+impl<I, UserData> Dispatch<I, UserData> for MockHostState
+where
+    I: Resource + 'static,
+    I::Request: 'static,
+    UserData: Dispatch2<I, Self>,
+{
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &I,
+        request: I::Request,
+        data: &UserData,
+        dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let pending_clip_source = (&request as &dyn Any)
+            .downcast_ref::<wl_data_device::Request>()
+            .and_then(|req| match req {
+                wl_data_device::Request::SetSelection { source, .. } => {
+                    Some(source.as_ref().map(Resource::id))
+                },
+                _ => None,
+            });
+        let pending_prim_source = (&request as &dyn Any)
+            .downcast_ref::<zwp_primary_selection_device_v1::Request>()
+            .and_then(|req| match req {
+                zwp_primary_selection_device_v1::Request::SetSelection { source, .. } => {
+                    Some(source.as_ref().map(Resource::id))
+                },
+                _ => None,
+            });
+        let prev_clip_seq = state.clipboard_new_selection_seq;
+        let prev_prim_seq = state.primary_new_selection_seq;
+        state
+            .protocol_monitor
+            .observe_request(client, resource, &request, dhandle);
+        data.request(state, client, resource, request, dhandle, data_init);
+        if let Some(src_id) = pending_clip_source
+            && state.clipboard_new_selection_seq != prev_clip_seq
+        {
+            state.active_client_clipboard_source = src_id;
+        }
+        if let Some(src_id) = pending_prim_source
+            && state.primary_new_selection_seq != prev_prim_seq
+        {
+            state.active_client_primary_source = src_id;
+        }
+    }
+
+    fn destroyed(state: &mut Self, client: ClientId, resource: &I, data: &UserData) {
+        if let Some(src) = (resource as &dyn Any).downcast_ref::<WlDataSource>()
+            && state.active_client_clipboard_source.as_ref() == Some(&src.id())
+        {
+            state.active_client_clipboard_source = None;
+        }
+        if let Some(src) = (resource as &dyn Any).downcast_ref::<ZwpPrimarySelectionSourceV1>()
+            && state.active_client_primary_source.as_ref() == Some(&src.id())
+        {
+            state.active_client_primary_source = None;
+        }
+        state.protocol_monitor.reap_disconnected_clients();
+        data.destroyed(state, client, resource);
+    }
+}
+
+impl<I, UserData> GlobalDispatch<I, UserData> for MockHostState
+where
+    I: Resource + 'static,
+    UserData: GlobalDispatch2<I, Self>,
+{
+    fn bind(
+        state: &mut Self,
+        dhandle: &DisplayHandle,
+        client: &Client,
+        resource: New<I>,
+        data: &UserData,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data.bind(state, dhandle, client, resource, data_init);
+    }
+
+    fn can_view(client: Client, data: &UserData) -> bool {
+        data.can_view(&client)
+    }
+}
 
 /// Minimal Smithay mock host compositor driving the host end of `wprsc`.
 pub struct MockHost {
@@ -5061,6 +5999,10 @@ impl MockHost {
             popup_grabs: Vec::new(),
             client_clipboard_mimes: None,
             client_primary_mimes: None,
+            active_client_clipboard_source: None,
+            active_client_primary_source: None,
+            clipboard_new_selection_seq: 0,
+            primary_new_selection_seq: 0,
             client_clipboard_set_count: 0,
             client_primary_set_count: 0,
             dc_ext_set_count: 0,
@@ -5075,15 +6017,23 @@ impl MockHost {
             active_writers: Vec::new(),
             withhold_frame_callbacks: false,
             held_frame_callbacks: Vec::new(),
+            protocol_monitor: LiveProtocolMonitor::new(),
         };
 
         Self { display, state }
     }
 
     pub fn insert_client(&mut self, stream: UnixStream) -> Client {
+        let disconnected_clients = self.state.protocol_monitor.disconnected_clients_handle();
         self.display
             .handle()
-            .insert_client(stream, Arc::new(MockClientData::default()))
+            .insert_client(
+                stream,
+                Arc::new(MockClientData {
+                    compositor_state: CompositorClientState::default(),
+                    disconnected_clients,
+                }),
+            )
             .expect("Failed to insert client into mock host display.")
     }
 
@@ -5091,10 +6041,79 @@ impl MockHost {
         self.display
             .dispatch_clients(&mut self.state)
             .expect("Mock host dispatch_clients failed.");
+        self.state.protocol_monitor.reap_disconnected_clients();
         self.state.poll_transfers();
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn protocol_oracle(&self) -> &WaylandHostOracle {
+        self.state.protocol_monitor.oracle()
+    }
+
+    pub fn protocol_oracle_error(&self) -> Option<WaylandHostError> {
+        self.state.protocol_monitor.first_error()
+    }
+
+    pub fn observed_protocol_requests(&self) -> usize {
+        self.state.protocol_monitor.observed_request_count()
+    }
+
+    pub fn active_pointer_constraint_count(&self) -> usize {
+        self.state.pc_constraints.len()
+    }
+
+    pub fn active_dnd_grab_count(&self) -> usize {
+        let host_dnd = usize::from(
+            self.state
+                .active_dnd
+                .as_ref()
+                .is_some_and(|active| active.grab_active),
+        );
+        let pointer_grabbed = usize::from(
+            self.state
+                .seat
+                .get_pointer()
+                .is_some_and(|p| p.is_grabbed()),
+        );
+        let toplevel_drags = self
+            .state
+            .xdg_toplevel_drags
+            .values()
+            .filter(|entry| entry.active)
+            .count();
+        host_dnd.max(pointer_grabbed) + toplevel_drags
+    }
+
+    pub fn has_active_client_selection(&self) -> bool {
+        self.state.active_client_clipboard_source.is_some()
+            || self.state.active_client_primary_source.is_some()
+    }
+
+    pub fn live_surface_count(&self) -> usize {
+        self.state.protocol_monitor.oracle().live_surface_count()
+    }
+
+    pub fn live_subsurface_count(&self) -> usize {
+        self.state.protocol_monitor.oracle().live_subsurface_count()
+    }
+
+    pub fn total_host_protocol_errors(&self) -> usize {
+        usize::from(self.protocol_oracle_error().is_some())
+            + self.total_xdg_session_protocol_errors()
+            + self.state.pc_already_constrained_errors
+            + self.state.pc_destroyed_after_surface
+            + self.state.ksi_already_inhibited_errors
+            + self.state.ksi_destroyed_after_surface
+            + self.state.ii_destroyed_after_surface
+            + self.state.xdg_dialog_already_used_errors
+            + self.state.xdg_dialog_destroyed_after_toplevel
+            + self.state.xdg_toplevel_drag_invalid_source_errors
+            + self.state.xdg_toplevel_drag_toplevel_attached_errors
+            + self.state.xdg_toplevel_drag_ongoing_drag_errors
+            + self.state.syncobj_protocol_violations
+            + self.state.syncobj_surface_destroyed_after_surface
     }
 
     pub fn client_has_bound_seat_devices(&self, client: &Client) -> bool {
@@ -5617,8 +6636,9 @@ impl MockHost {
             .seat
             .get_pointer()
             .expect("Mock host seat missing pointer.");
+        let before_focus = pointer.current_focus();
         let serial = SERIAL_COUNTER.next_serial();
-        if pointer.current_focus().as_ref() != Some(surface) {
+        if before_focus.as_ref() != Some(surface) {
             self.state.last_pointer_enter_serial = Some(serial.into());
         }
         let time = self.state.now_input_time();
@@ -5631,6 +6651,10 @@ impl MockHost {
                 time,
             },
         );
+        let after_focus = pointer.current_focus();
+        self.state
+            .protocol_monitor
+            .on_pointer_focus_transition(before_focus.as_ref(), after_focus.as_ref());
         self.emit_relative_motion_unflushed(surface, utime, dx, dy, dx_unaccel, dy_unaccel);
         pointer.frame(&mut self.state);
         self.display
@@ -6189,6 +7213,7 @@ impl MockHost {
             session.resource.replaced();
             self.state.xdg_session_replaced_count += 1;
         }
+        self.state.protocol_monitor.on_session_replaced(&target_oid);
         for ts in self.state.xdg_toplevel_sessions.values_mut() {
             if ts.session_res_id == target_oid {
                 ts.inert = true;
@@ -6207,6 +7232,9 @@ impl MockHost {
         restored_size: Option<(i32, i32)>,
         restored_maximized: bool,
     ) {
+        self.state
+            .protocol_monitor
+            .seed_persisted_session_name(session_id, name);
         let session = self
             .state
             .xdg_sessions_persisted
@@ -6231,6 +7259,9 @@ impl MockHost {
         restored_output_name: Option<&str>,
         override_fullscreen_on_restore: bool,
     ) {
+        self.state
+            .protocol_monitor
+            .seed_persisted_session_name(session_id, name);
         let session = self
             .state
             .xdg_sessions_persisted
@@ -6398,8 +7429,9 @@ impl MockHost {
             .seat
             .get_pointer()
             .expect("Mock host seat missing pointer.");
+        let before_focus = pointer.current_focus();
         let serial = SERIAL_COUNTER.next_serial();
-        if pointer.current_focus().as_ref() != Some(surface) {
+        if before_focus.as_ref() != Some(surface) {
             self.state.last_pointer_enter_serial = Some(serial.into());
         }
         let time = self.state.now_input_time();
@@ -6412,6 +7444,10 @@ impl MockHost {
                 time,
             },
         );
+        let after_focus = pointer.current_focus();
+        self.state
+            .protocol_monitor
+            .on_pointer_focus_transition(before_focus.as_ref(), after_focus.as_ref());
         self.emit_constraint_active_unflushed(surface);
         pointer.frame(&mut self.state);
         self.display
@@ -6682,7 +7718,7 @@ impl MockHost {
                 state.states.set(s);
             }
         });
-        toplevel.send_configure();
+        self.state.send_toplevel_configure_tracked(&toplevel);
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
@@ -6704,7 +7740,7 @@ impl MockHost {
                 state.states.set(s);
             }
         });
-        toplevel.send_configure();
+        self.state.send_toplevel_configure_tracked(&toplevel);
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
@@ -6753,9 +7789,7 @@ impl MockHost {
                 .expect("Popup must be mapped before sending an extra configure.");
             mem::replace(&mut last_acked.state.positioner.reactive, true)
         });
-        popup
-            .send_configure()
-            .expect("Extra host popup configure should succeed.");
+        self.state.send_popup_configure_tracked(&popup);
         compositor::with_states(popup.wl_surface(), |states| {
             let mut cached = states.cached_state.get::<PopupCachedState>();
             if let Some(last_acked) = cached.current().last_acked.as_mut() {
@@ -6788,8 +7822,9 @@ impl MockHost {
             .seat
             .get_pointer()
             .expect("Mock host seat missing pointer.");
+        let before_focus = pointer.current_focus();
         let serial = SERIAL_COUNTER.next_serial();
-        if pointer.current_focus().as_ref() != Some(surface) {
+        if before_focus.as_ref() != Some(surface) {
             self.state.last_pointer_enter_serial = Some(serial.into());
         }
         let time = self.state.now_input_time();
@@ -6802,6 +7837,10 @@ impl MockHost {
                 time,
             },
         );
+        let after_focus = pointer.current_focus();
+        self.state
+            .protocol_monitor
+            .on_pointer_focus_transition(before_focus.as_ref(), after_focus.as_ref());
         pointer.frame(&mut self.state);
         self.display
             .flush_clients()
@@ -6814,6 +7853,7 @@ impl MockHost {
             .seat
             .get_pointer()
             .expect("Mock host seat missing pointer.");
+        let before_focus = pointer.current_focus();
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.state.now_input_time();
         pointer.motion(
@@ -6825,6 +7865,10 @@ impl MockHost {
                 time,
             },
         );
+        let after_focus = pointer.current_focus();
+        self.state
+            .protocol_monitor
+            .on_pointer_focus_transition(before_focus.as_ref(), after_focus.as_ref());
         pointer.frame(&mut self.state);
         self.display
             .flush_clients()
@@ -6883,6 +7927,7 @@ impl MockHost {
             .seat
             .get_keyboard()
             .expect("Mock host seat missing keyboard.");
+        let before_focus = keyboard.current_focus();
         let client = surface.and_then(Resource::client);
         let serial = SERIAL_COUNTER.next_serial();
         if client.is_some() {
@@ -6896,6 +7941,10 @@ impl MockHost {
             data_device::set_data_device_focus(&self.state.dh, &self.state.seat, None);
             primary_selection::set_primary_focus(&self.state.dh, &self.state.seat, None);
         }
+        let after_focus = keyboard.current_focus();
+        self.state
+            .protocol_monitor
+            .on_keyboard_focus_transition(before_focus.as_ref(), after_focus.as_ref());
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
@@ -7032,6 +8081,8 @@ impl MockHost {
         }
         self.state.dc_clipboard = None;
         self.state.dc_primary = None;
+        self.state.active_client_clipboard_source = None;
+        self.state.active_client_primary_source = None;
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
@@ -7089,6 +8140,7 @@ impl MockHost {
             mime_types,
             payload,
         );
+        self.state.active_client_clipboard_source = None;
         self.state.broadcast_dc_selection(SelectionKind::Clipboard);
         self.display
             .flush_clients()
@@ -7102,6 +8154,7 @@ impl MockHost {
             old.cancelled();
         }
         data_device::clear_data_device_selection(&self.state.dh, &self.state.seat);
+        self.state.active_client_clipboard_source = None;
         self.state.broadcast_dc_selection(SelectionKind::Clipboard);
         self.display
             .flush_clients()
@@ -7124,6 +8177,7 @@ impl MockHost {
             mime_types,
             payload,
         );
+        self.state.active_client_primary_source = None;
         self.state.broadcast_dc_selection(SelectionKind::Primary);
         self.display
             .flush_clients()
@@ -7137,6 +8191,7 @@ impl MockHost {
             old.cancelled();
         }
         primary_selection::clear_primary_selection(&self.state.dh, &self.state.seat);
+        self.state.active_client_primary_source = None;
         self.state.broadcast_dc_selection(SelectionKind::Primary);
         self.display
             .flush_clients()
@@ -7186,8 +8241,14 @@ impl MockHost {
         self.state.active_dnd = Some(ActiveHostDnd {
             payload,
             inner: Arc::clone(&inner),
+            grab_active: true,
         });
+        let before_focus = pointer.current_focus();
         pointer.set_grab(&mut self.state, grab, press_serial, Focus::Clear);
+        let after_focus = pointer.current_focus();
+        self.state
+            .protocol_monitor
+            .on_pointer_focus_transition(before_focus.as_ref(), after_focus.as_ref());
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");

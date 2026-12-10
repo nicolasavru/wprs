@@ -18,6 +18,8 @@
 mod harness;
 mod mock_host;
 mod pipe_io;
+#[cfg(test)]
+mod protocol_fuzzer;
 mod remote_app;
 #[cfg(test)]
 mod tests;

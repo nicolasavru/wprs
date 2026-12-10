@@ -485,3 +485,106 @@ fn test_viewporter_session_management_and_seat_balance_named_errors() {
         )),
     );
 }
+
+#[test]
+fn test_extended_session_reposition_min_max_and_disconnect_reap() {
+    let mut o = WaylandHostOracle::new();
+
+    // Session manager validation: InvalidReason, InvalidSessionId.
+    assert_eq!(
+        o.get_session_checked(1, false, true),
+        Err(WaylandHostError::XdgSessionManager(
+            xdg_session_manager_v1::Error::InvalidReason
+        )),
+    );
+    assert_eq!(
+        o.get_session_checked(1, true, false),
+        Err(WaylandHostError::XdgSessionManager(
+            xdg_session_manager_v1::Error::InvalidSessionId
+        )),
+    );
+
+    // Late add_toplevel on an already-mapped toplevel is legal, whereas
+    // restore_toplevel after initial commit triggers AlreadyMapped.
+    let mut o = WaylandHostOracle::new();
+    o.get_session(10).unwrap();
+    o.create_surface(1);
+    o.get_xdg_surface(1).unwrap();
+    o.get_toplevel(1).unwrap();
+    o.send_xdg_configure(1, 1);
+    o.ack_configure(1, 1).unwrap();
+    o.attach(
+        1,
+        Some(BufferSpec {
+            width: 100,
+            height: 80,
+        }),
+        0,
+        0,
+        true,
+    )
+    .unwrap();
+    o.set_toplevel_min_size(1, 50, 40).unwrap();
+    o.set_toplevel_max_size(1, 200, 160).unwrap();
+    o.commit(1).unwrap();
+    assert_eq!(o.live_toplevel_count(), 1);
+
+    o.session_add_toplevel(10, 1, 1).unwrap();
+    o.session_rename_toplevel(10, 1, 2).unwrap();
+    assert_eq!(
+        o.session_rename_toplevel(10, 1, 0),
+        Err(WaylandHostError::XdgSession(
+            xdg_session_v1::Error::InvalidName
+        )),
+    );
+    o.session_unbind_toplevel(1);
+    // Persisted name `2` still conflicts with add_toplevel until removed.
+    assert_eq!(
+        o.session_add_toplevel(10, 2, 1),
+        Err(WaylandHostError::XdgSession(
+            xdg_session_v1::Error::NameInUse
+        )),
+    );
+    o.session_remove_toplevel(10, 2);
+    o.session_add_toplevel(10, 2, 1).unwrap();
+
+    // Popup reposition validates positioner spec.
+    o.create_surface(2);
+    o.get_xdg_surface(2).unwrap();
+    o.get_popup(2, 1, valid_positioner()).unwrap();
+    assert_eq!(o.live_popup_count(), 1);
+    o.popup_reposition(2, valid_positioner()).unwrap();
+    assert_eq!(
+        o.popup_reposition(
+            2,
+            PositionerSpec {
+                width: 0,
+                height: 10,
+                anchor_w: 10,
+                anchor_h: 10,
+            }
+        ),
+        Err(WaylandHostError::XdgWmBase(
+            xdg_wm_base::Error::InvalidPositioner
+        )),
+    );
+
+    // Implicit client disconnect reap cleans surfaces/popups without error.
+    let mut clean = WaylandHostOracle::new();
+    clean.create_surface(1);
+    clean.get_xdg_surface(1).unwrap();
+    clean.get_toplevel(1).unwrap();
+    clean.create_surface(2);
+    clean.get_xdg_surface(2).unwrap();
+    clean.get_popup(2, 1, valid_positioner()).unwrap();
+    clean.popup_grab(2).unwrap();
+    clean.seat_keyboard_enter(1).unwrap();
+    clean.force_remove_surface(1);
+    clean.force_remove_surface(2);
+    assert_eq!(clean.first_error(), None);
+    assert_eq!(clean.live_surface_count(), 0);
+    assert_eq!(clean.live_toplevel_count(), 0);
+    assert_eq!(clean.live_popup_count(), 0);
+    assert_eq!(clean.popup_grab_depth(), 0);
+    assert_eq!(clean.keyboard_focus(), None);
+}

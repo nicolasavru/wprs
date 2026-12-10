@@ -1912,3 +1912,15 @@ impl E2eHarness {
         self.reconnect_client_on_host(options, MockHost::new());
     }
 }
+
+impl Drop for E2eHarness {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            assert_eq!(
+                self.host.protocol_oracle_error(),
+                None,
+                "MockHost live WaylandHostOracle recorded a fatal host protocol violation",
+            );
+        }
+    }
+}

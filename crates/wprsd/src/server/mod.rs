@@ -1702,19 +1702,14 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
         state.flush_ready_deferred_sync_ancestors();
     }
     state.maybe_emit_initial_sync_complete();
-    state.cancel_active_pointer_gesture_for_surface(surface_id);
-    state.on_seat_surface_destroyed(surface, surface_id);
+    // Active pointer gestures, seat focus, and selection focus were already
+    // cleaned up in `CompositorHandler::destroyed` before Smithay cloned
+    // `destruction_hooks`.
     state.on_touch_surface_destroyed(surface_id);
     state.on_tablet_surface_destroyed(surface, surface_id);
     state.on_dnd_surface_destroyed(surface, surface_id);
     state.on_xdg_toplevel_drag_surface_destroyed(surface_id);
     state.on_session_surface_destroyed(surface_id);
-    if state.seat.get_keyboard().is_some_and(|kbd| {
-        kbd.current_focus()
-            .is_none_or(|f| &f == surface || !f.is_alive())
-    }) {
-        state.data_device_state.set_selection_focus(&state.dh, None);
-    }
 }
 
 /// Tile-cache mutation requested while [`ServerTileCache`] is checked out to
