@@ -1063,3 +1063,124 @@ fn test_activation_wire_roundtrip() {
         assert_eq!(decoded, ev);
     }
 }
+
+#[test]
+fn test_pointer_constraint_wire_validation_and_events() {
+    use crate::serialization::Event;
+
+    let surface = ClientSurface {
+        client: ClientId(3),
+        surface: WlSurfaceId(9),
+    };
+    let id1 = PointerConstraintId(1);
+    let id2 = PointerConstraintId(2);
+
+    let reqs = [
+        PointerConstraintRequest::Create {
+            id: id1,
+            surface,
+            kind: PointerConstraintKind::Locked,
+            lifetime: PointerConstraintLifetime::Persistent,
+            region: None,
+        },
+        PointerConstraintRequest::SetRegion {
+            id: id1,
+            region: None,
+        },
+        PointerConstraintRequest::SetCursorPositionHint {
+            id: id1,
+            x: 12.5,
+            y: -3.25,
+        },
+        PointerConstraintRequest::Destroy { id: id1 },
+    ];
+    for req in reqs {
+        assert!(req.has_finite_floats());
+    }
+
+    for bad in [
+        PointerConstraintRequest::SetCursorPositionHint {
+            id: id1,
+            x: f64::NAN,
+            y: 0.0,
+        },
+        PointerConstraintRequest::SetCursorPositionHint {
+            id: id1,
+            x: 0.0,
+            y: f64::INFINITY,
+        },
+        PointerConstraintRequest::SetCursorPositionHint {
+            id: id1,
+            x: f64::NEG_INFINITY,
+            y: 1.0,
+        },
+    ] {
+        assert!(!bad.has_finite_floats());
+    }
+
+    let events = [
+        PointerConstraintEvent::Active { id: id1 },
+        PointerConstraintEvent::Inactive { id: id2 },
+    ];
+    assert_eq!(events[0].id(), id1);
+    assert_eq!(events[1].id(), id2);
+    for ev in events {
+        let wire = Event::PointerConstraint(ev);
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&wire).unwrap();
+        let decoded = rkyv::from_bytes::<Event, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, wire);
+    }
+}
+
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedVec` (inside
+// `Region`) dereferences `RelPtr` outside `&self`'s Stacked Borrows tag
+// (passes under `-Zmiri-tree-borrows`).
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_pointer_constraint_request_rkyv_roundtrip() {
+    use crate::serialization::Request;
+
+    let surface = ClientSurface {
+        client: ClientId(7),
+        surface: WlSurfaceId(42),
+    };
+    let region = Region::from_rects(vec![
+        (RectangleKind::Add, Rectangle::new(0, 0, 100, 80)),
+        (RectangleKind::Subtract, Rectangle::new(10, 10, 20, 20)),
+    ]);
+    let requests = vec![
+        Request::PointerConstraint(PointerConstraintRequest::Create {
+            id: PointerConstraintId(1),
+            surface,
+            kind: PointerConstraintKind::Locked,
+            lifetime: PointerConstraintLifetime::Persistent,
+            region: Some(region.clone()),
+        }),
+        Request::PointerConstraint(PointerConstraintRequest::Create {
+            id: PointerConstraintId(2),
+            surface,
+            kind: PointerConstraintKind::Confined,
+            lifetime: PointerConstraintLifetime::Oneshot,
+            region: None,
+        }),
+        Request::PointerConstraint(PointerConstraintRequest::SetRegion {
+            id: PointerConstraintId(1),
+            region: Some(region),
+        }),
+        Request::PointerConstraint(PointerConstraintRequest::SetRegion {
+            id: PointerConstraintId(1),
+            region: None,
+        }),
+        Request::PointerConstraint(PointerConstraintRequest::SetCursorPositionHint {
+            id: PointerConstraintId(1),
+            x: 15.25,
+            y: 28.75,
+        }),
+        Request::PointerConstraint(PointerConstraintRequest::Destroy {
+            id: PointerConstraintId(1),
+        }),
+    ];
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&requests).unwrap();
+    let decoded = rkyv::from_bytes::<Vec<Request>, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, requests);
+}

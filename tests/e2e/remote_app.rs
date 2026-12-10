@@ -58,6 +58,7 @@ use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::WEnum;
 use smithay_client_toolkit::reexports::client::backend::ObjectId;
 use smithay_client_toolkit::reexports::client::backend::WaylandError;
+use smithay_client_toolkit::reexports::client::backend::protocol::ProtocolError;
 use smithay_client_toolkit::reexports::client::event_created_child;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::Event as WlBufferEvent;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
@@ -76,6 +77,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_keyboard::WlKeyboard
 use smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer;
+use smithay_client_toolkit::reexports::client::protocol::wl_region::WlRegion;
 use smithay_client_toolkit::reexports::client::protocol::wl_registry;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
@@ -92,6 +94,12 @@ use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_hold_v1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1;
@@ -245,6 +253,23 @@ pub struct AppRelativePointerEvent {
     pub pointer_events_seen: usize,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AppPointerConstraintEventKind {
+    Locked,
+    Unlocked,
+    Confined,
+    Unconfined,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AppPointerConstraintEvent {
+    pub tag: u32,
+    pub kind: AppPointerConstraintEventKind,
+    /// Snapshot of `AppClientState::pointer_events.len()` when this event
+    /// arrived, verifying ordering against `wl_pointer` events.
+    pub pointer_events_seen: usize,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AppKeyboardEvent {
     Enter {
@@ -388,6 +413,7 @@ pub struct AppClientState {
     hold_gesture: Option<ZwpPointerGestureHoldV1>,
     relative_pointer_manager: Option<ZwpRelativePointerManagerV1>,
     relative_pointer: Option<ZwpRelativePointerV1>,
+    pointer_constraints: Option<ZwpPointerConstraintsV1>,
     single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     viewporter: Option<WpViewporter>,
     outputs: Vec<WlOutput>,
@@ -402,6 +428,7 @@ pub struct AppClientState {
     pub pointer_events: Vec<AppPointerEvent>,
     pub pointer_gesture_events: Vec<AppPointerGestureEvent>,
     pub relative_pointer_events: Vec<AppRelativePointerEvent>,
+    pub pointer_constraint_events: Vec<AppPointerConstraintEvent>,
     pub keyboard_events: Vec<AppKeyboardEvent>,
     pub selection_focus_events: Vec<AppSelectionFocusEvent>,
 
@@ -496,6 +523,7 @@ impl AppClientState {
             && self.hold_gesture.is_some()
             && self.relative_pointer_manager.is_some()
             && self.relative_pointer.is_some()
+            && self.pointer_constraints.is_some()
             && self.single_pixel_buffer_manager.is_some()
             && self.viewporter.is_some()
     }
@@ -577,6 +605,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                     state.relative_pointer_manager =
                         Some(registry.bind(name, version.min(1), qh, ()));
                     state.maybe_create_relative_pointer(qh);
+                },
+                "zwp_pointer_constraints_v1" => {
+                    state.pointer_constraints = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "wp_single_pixel_buffer_manager_v1" => {
                     state.single_pixel_buffer_manager =
@@ -1089,6 +1120,78 @@ impl Dispatch<ZwpRelativePointerV1, ()> for AppClientState {
                 pointer_events_seen: state.pointer_events.len(),
             });
         }
+    }
+}
+
+impl Dispatch<WlRegion, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlRegion,
+        _event: <WlRegion as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpPointerConstraintsV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpPointerConstraintsV1,
+        _event: <ZwpPointerConstraintsV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpLockedPointerV1, u32> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpLockedPointerV1,
+        event: zwp_locked_pointer_v1::Event,
+        &tag: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let kind = match event {
+            zwp_locked_pointer_v1::Event::Locked => AppPointerConstraintEventKind::Locked,
+            zwp_locked_pointer_v1::Event::Unlocked => AppPointerConstraintEventKind::Unlocked,
+            _ => return,
+        };
+        state
+            .pointer_constraint_events
+            .push(AppPointerConstraintEvent {
+                tag,
+                kind,
+                pointer_events_seen: state.pointer_events.len(),
+            });
+    }
+}
+
+impl Dispatch<ZwpConfinedPointerV1, u32> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpConfinedPointerV1,
+        event: zwp_confined_pointer_v1::Event,
+        &tag: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let kind = match event {
+            zwp_confined_pointer_v1::Event::Confined => AppPointerConstraintEventKind::Confined,
+            zwp_confined_pointer_v1::Event::Unconfined => AppPointerConstraintEventKind::Unconfined,
+            _ => return,
+        };
+        state
+            .pointer_constraint_events
+            .push(AppPointerConstraintEvent {
+                tag,
+                kind,
+                pointer_events_seen: state.pointer_events.len(),
+            });
     }
 }
 
@@ -1940,6 +2043,8 @@ pub struct RemoteApp {
     qh: QueueHandle<AppClientState>,
     pub state: AppClientState,
     shm_dir: PathBuf,
+    pub allow_protocol_error: bool,
+    pub protocol_error: Option<ProtocolError>,
 }
 
 impl RemoteApp {
@@ -1959,11 +2064,24 @@ impl RemoteApp {
                 ..AppClientState::default()
             },
             shm_dir,
+            allow_protocol_error: false,
+            protocol_error: None,
         }
     }
 
     pub fn pump(&mut self) {
-        self.conn.flush().expect("Remote app Wayland flush failed.");
+        if self.protocol_error.is_some() {
+            return;
+        }
+        if let Err(err) = self.conn.flush() {
+            if self.allow_protocol_error
+                && let Some(proto_err) = self.conn.protocol_error()
+            {
+                self.protocol_error = Some(proto_err);
+                return;
+            }
+            panic!("Remote app Wayland flush failed: {err}");
+        }
         self.event_queue
             .dispatch_pending(&mut self.state)
             .expect("Remote app dispatch_pending failed.");
@@ -1971,7 +2089,19 @@ impl RemoteApp {
             match guard.read() {
                 Ok(_) => {},
                 Err(WaylandError::Io(err)) if err.kind() == ErrorKind::WouldBlock => {},
-                Err(err) => panic!("Remote app Wayland read failed: {err}"),
+                Err(WaylandError::Protocol(proto_err)) if self.allow_protocol_error => {
+                    self.protocol_error = Some(proto_err);
+                    return;
+                },
+                Err(err) => {
+                    if self.allow_protocol_error
+                        && let Some(proto_err) = self.conn.protocol_error()
+                    {
+                        self.protocol_error = Some(proto_err);
+                        return;
+                    }
+                    panic!("Remote app Wayland read failed: {err}");
+                },
             }
         }
         self.event_queue
@@ -1980,9 +2110,15 @@ impl RemoteApp {
         self.state
             .active_writers
             .retain_mut(|writer| !writer.poll());
-        self.conn
-            .flush()
-            .expect("Remote app Wayland post-dispatch flush failed.");
+        if let Err(err) = self.conn.flush() {
+            if self.allow_protocol_error
+                && let Some(proto_err) = self.conn.protocol_error()
+            {
+                self.protocol_error = Some(proto_err);
+                return;
+            }
+            panic!("Remote app Wayland post-dispatch flush failed: {err}");
+        }
     }
 
     pub fn start_sync(&self) -> Arc<AtomicBool> {
@@ -1999,6 +2135,59 @@ impl RemoteApp {
             .as_ref()
             .expect("Remote app has not bound wl_compositor.");
         compositor.create_surface(&self.qh, ())
+    }
+
+    pub fn create_region(&self) -> WlRegion {
+        let compositor = self
+            .state
+            .compositor
+            .as_ref()
+            .expect("Remote app has not bound wl_compositor.");
+        compositor.create_region(&self.qh, ())
+    }
+
+    pub fn lock_pointer(
+        &self,
+        surface: &WlSurface,
+        region: Option<&WlRegion>,
+        lifetime: zwp_pointer_constraints_v1::Lifetime,
+        tag: u32,
+    ) -> ZwpLockedPointerV1 {
+        let pc = self
+            .state
+            .pointer_constraints
+            .as_ref()
+            .expect("Remote app has not bound zwp_pointer_constraints_v1.");
+        let pointer = self
+            .state
+            .pointer
+            .as_ref()
+            .expect("Remote app has not received wl_pointer.");
+        let locked = pc.lock_pointer(surface, pointer, region, lifetime, &self.qh, tag);
+        self.conn.flush().expect("Failed to flush lock_pointer.");
+        locked
+    }
+
+    pub fn confine_pointer(
+        &self,
+        surface: &WlSurface,
+        region: Option<&WlRegion>,
+        lifetime: zwp_pointer_constraints_v1::Lifetime,
+        tag: u32,
+    ) -> ZwpConfinedPointerV1 {
+        let pc = self
+            .state
+            .pointer_constraints
+            .as_ref()
+            .expect("Remote app has not bound zwp_pointer_constraints_v1.");
+        let pointer = self
+            .state
+            .pointer
+            .as_ref()
+            .expect("Remote app has not received wl_pointer.");
+        let confined = pc.confine_pointer(surface, pointer, region, lifetime, &self.qh, tag);
+        self.conn.flush().expect("Failed to flush confine_pointer.");
+        confined
     }
 
     pub fn get_cursor_shape_device(&self) -> WpCursorShapeDeviceV1 {

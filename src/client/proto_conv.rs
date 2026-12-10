@@ -27,6 +27,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_shm::Format as SctkB
 use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::Type as SctkContentType;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape as SctkCursorShape;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime as SctkPointerConstraintLifetime;
 use smithay_client_toolkit::seat::keyboard::RawModifiers as SctkRawModifiers;
 use smithay_client_toolkit::seat::keyboard::RepeatInfo as SctkRepeatInfo;
 use smithay_client_toolkit::seat::pointer::AxisScroll as SctkAxisScroll;
@@ -47,6 +48,7 @@ use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::CursorShape;
 use crate::serialization::wayland::Mode;
 use crate::serialization::wayland::OutputInfo;
+use crate::serialization::wayland::PointerConstraintLifetime;
 use crate::serialization::wayland::PointerEvent;
 use crate::serialization::wayland::PointerEventKind;
 use crate::serialization::wayland::RawModifiers;
@@ -408,6 +410,15 @@ impl IntoSctk<SctkContentType> for ContentType {
             Self::Photo => SctkContentType::Photo,
             Self::Video => SctkContentType::Video,
             Self::Game => SctkContentType::Game,
+        }
+    }
+}
+
+impl IntoSctk<SctkPointerConstraintLifetime> for PointerConstraintLifetime {
+    fn into_sctk(self) -> SctkPointerConstraintLifetime {
+        match self {
+            Self::Oneshot => SctkPointerConstraintLifetime::Oneshot,
+            Self::Persistent => SctkPointerConstraintLifetime::Persistent,
         }
     }
 }

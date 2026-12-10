@@ -103,6 +103,7 @@ pub enum Request {
     Selection(wayland::SelectionMessage),
     Data(wayland::DataRequest),
     Activation(wayland::ActivationRequest),
+    PointerConstraint(wayland::PointerConstraintRequest),
     ClientDisconnected(ClientId),
     Capabilities(Capabilities),
 }
@@ -113,6 +114,7 @@ pub enum Event {
     PointerFrame(Vec<wayland::PointerEvent>),
     PointerRelativeMotion(wayland::PointerRelativeMotionEvent),
     PointerGesture(wayland::PointerGestureEvent),
+    PointerConstraint(wayland::PointerConstraintEvent),
     KeyboardEvent(wayland::KeyboardEvent),
     Toplevel(xdg_shell::ToplevelEvent),
     Popup(xdg_shell::PopupEvent),

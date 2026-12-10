@@ -21,6 +21,7 @@ use smithay::input::pointer::CursorIcon as SmithayCursorIcon;
 use smithay::output::Subpixel as SmithaySubpixel;
 use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as SmithayContentType;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::Shape as SmithayCursorShape;
+use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_pointer_constraints_v1::Lifetime as SmithayPointerConstraintLifetime;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgToplevelState;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::Mode as KdeDecorationMode;
@@ -57,6 +58,7 @@ use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::CursorShape;
+use crate::serialization::wayland::PointerConstraintLifetime;
 use crate::serialization::wayland::RectangleKind;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::RegionRect;
@@ -634,6 +636,16 @@ impl IntoSmithay<SmithayContentType> for ContentType {
             Self::Photo => SmithayContentType::Photo,
             Self::Video => SmithayContentType::Video,
             Self::Game => SmithayContentType::Game,
+        }
+    }
+}
+
+impl TryFromSmithay<SmithayPointerConstraintLifetime> for PointerConstraintLifetime {
+    fn try_from_smithay(lifetime: SmithayPointerConstraintLifetime) -> Result<Self> {
+        match lifetime {
+            SmithayPointerConstraintLifetime::Oneshot => Ok(Self::Oneshot),
+            SmithayPointerConstraintLifetime::Persistent => Ok(Self::Persistent),
+            _ => bail!("Unknown pointer constraint lifetime {lifetime:?}."),
         }
     }
 }

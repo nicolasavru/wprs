@@ -64,6 +64,12 @@ use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_da
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::ExtDataControlOfferV1;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1;
+use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1;
+use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
+use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_locked_pointer_v1;
+use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_locked_pointer_v1::ZwpLockedPointerV1;
+use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_pointer_constraints_v1;
+use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_hold_v1;
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1;
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_pinch_v1;
@@ -102,6 +108,7 @@ use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::GlobalDispatch;
 use smithay::reexports::wayland_server::New;
 use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::WEnum;
 use smithay::reexports::wayland_server::backend::ClientData;
 use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::backend::DisconnectReason;
@@ -169,6 +176,9 @@ use smithay::wayland::viewporter::ViewporterState;
 use wprs::compositor_utils;
 use wprs::serialization::wayland::BufferFormat;
 use wprs::serialization::wayland::ContentType;
+use wprs::serialization::wayland::PointerConstraintKind;
+use wprs::serialization::wayland::PointerConstraintLifetime;
+use wprs::serialization::wayland::Region;
 use wprs::serialization::wayland::SelectionKind;
 use wprs::serialization::wayland::SinglePixelBuffer;
 use wprs::serialization::wayland::ToplevelIcon;
@@ -523,6 +533,20 @@ pub struct MockHostActivationTokenCommit {
     pub app_id: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostPointerConstraintRecord {
+    pub surface_id: ObjectId,
+    pub kind: PointerConstraintKind,
+    pub lifetime: PointerConstraintLifetime,
+    pub active: bool,
+    pub committed_region: Option<Region>,
+    pub pending_region: Option<Option<Region>>,
+    pub committed_cursor_position_hint: Option<(f64, f64)>,
+    pub pending_cursor_position_hint: Option<(f64, f64)>,
+    locked_resource: Option<ZwpLockedPointerV1>,
+    confined_resource: Option<ZwpConfinedPointerV1>,
+}
+
 /// Inner state driven by Smithay's `Display<MockHostState>`.
 pub struct MockHostState {
     dh: DisplayHandle,
@@ -548,6 +572,7 @@ pub struct MockHostState {
     pointer_gestures_global: Option<GlobalId>,
     pointer_gestures_version: Option<u32>,
     relative_pointer_global: Option<GlobalId>,
+    pointer_constraints_global: Option<GlobalId>,
     initial_fractional_scale: Option<f64>,
     initial_toplevel_bounds: Option<(i32, i32)>,
     ignore_unmapped_window_geometry: bool,
@@ -584,6 +609,13 @@ pub struct MockHostState {
     pub rp_created: usize,
     pub rp_destroyed: usize,
     pub rp_manager_destroyed: usize,
+    pc_managers: Vec<ZwpPointerConstraintsV1>,
+    pub pc_constraints: HashMap<ObjectId, HostPointerConstraintRecord>,
+    pub pc_created: usize,
+    pub pc_destroyed: usize,
+    pub pc_manager_destroyed: usize,
+    pub pc_already_constrained_errors: usize,
+    pub pc_destroyed_after_surface: usize,
     pub last_pointer_button_serial: Option<u32>,
     pub cursor_events: Vec<HostCursorEvent>,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
@@ -917,11 +949,22 @@ impl CompositorHandler for MockHostState {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        if let Some(constraint) = self.pc_constraints.get_mut(&surface.id()) {
+            if let Some(pending_region) = constraint.pending_region.take() {
+                constraint.committed_region = pending_region;
+            }
+            if let Some(pending_hint) = constraint.pending_cursor_position_hint.take() {
+                constraint.committed_cursor_position_hint = Some(pending_hint);
+            }
+        }
         self.snapshot_committed_tree(surface);
         self.send_initial_configure_if_needed(surface);
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        if self.pc_constraints.remove(&surface.id()).is_some() {
+            self.pc_destroyed_after_surface += 1;
+        }
         self.surfaces.remove(&surface.id());
         self.requested_decoration_modes.remove(&surface.id());
         self.pending_toplevel_icons.remove(&surface.id());
@@ -1816,6 +1859,205 @@ impl Dispatch<ZwpRelativePointerV1, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ZwpPointerConstraintsV1, ()> for MockHostState {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwpPointerConstraintsV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        state.pc_managers.push(data_init.init(resource, ()));
+    }
+}
+
+impl Dispatch<ZwpPointerConstraintsV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwpPointerConstraintsV1,
+        request: zwp_pointer_constraints_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_pointer_constraints_v1::Request::LockPointer {
+                id,
+                surface,
+                region,
+                lifetime,
+                ..
+            } => {
+                let surface_id = surface.id();
+                if state.pc_constraints.contains_key(&surface_id) {
+                    state.pc_already_constrained_errors += 1;
+                    resource.post_error(
+                        zwp_pointer_constraints_v1::Error::AlreadyConstrained,
+                        "Surface already has a pointer constraint.",
+                    );
+                    data_init.init(id, surface_id);
+                    return;
+                }
+                let lifetime = match lifetime {
+                    WEnum::Value(val) => PointerConstraintLifetime::try_from_smithay(val).unwrap(),
+                    WEnum::Unknown(raw) => panic!("Unknown pointer constraint lifetime {raw}"),
+                };
+                let region = region
+                    .as_ref()
+                    .map(|r| Region::from_smithay(&compositor::get_region_attributes(r)));
+                let locked = data_init.init(id, surface_id.clone());
+                state.pc_created += 1;
+                state.pc_constraints.insert(
+                    surface_id.clone(),
+                    HostPointerConstraintRecord {
+                        surface_id,
+                        kind: PointerConstraintKind::Locked,
+                        lifetime,
+                        active: false,
+                        committed_region: region,
+                        pending_region: None,
+                        committed_cursor_position_hint: None,
+                        pending_cursor_position_hint: None,
+                        locked_resource: Some(locked),
+                        confined_resource: None,
+                    },
+                );
+            },
+            zwp_pointer_constraints_v1::Request::ConfinePointer {
+                id,
+                surface,
+                region,
+                lifetime,
+                ..
+            } => {
+                let surface_id = surface.id();
+                if state.pc_constraints.contains_key(&surface_id) {
+                    state.pc_already_constrained_errors += 1;
+                    resource.post_error(
+                        zwp_pointer_constraints_v1::Error::AlreadyConstrained,
+                        "Surface already has a pointer constraint.",
+                    );
+                    data_init.init(id, surface_id);
+                    return;
+                }
+                let lifetime = match lifetime {
+                    WEnum::Value(val) => PointerConstraintLifetime::try_from_smithay(val).unwrap(),
+                    WEnum::Unknown(raw) => panic!("Unknown pointer constraint lifetime {raw}"),
+                };
+                let region = region
+                    .as_ref()
+                    .map(|r| Region::from_smithay(&compositor::get_region_attributes(r)));
+                let confined = data_init.init(id, surface_id.clone());
+                state.pc_created += 1;
+                state.pc_constraints.insert(
+                    surface_id.clone(),
+                    HostPointerConstraintRecord {
+                        surface_id,
+                        kind: PointerConstraintKind::Confined,
+                        lifetime,
+                        active: false,
+                        committed_region: region,
+                        pending_region: None,
+                        committed_cursor_position_hint: None,
+                        pending_cursor_position_hint: None,
+                        locked_resource: None,
+                        confined_resource: Some(confined),
+                    },
+                );
+            },
+            zwp_pointer_constraints_v1::Request::Destroy => {
+                state.pc_manager_destroyed += 1;
+                state.pc_managers.retain(|mgr| mgr != resource);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpLockedPointerV1, ObjectId> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwpLockedPointerV1,
+        request: zwp_locked_pointer_v1::Request,
+        surface_id: &ObjectId,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_locked_pointer_v1::Request::SetRegion { region } => {
+                if let Some(rec) = state.pc_constraints.get_mut(surface_id)
+                    && rec.locked_resource.as_ref() == Some(resource)
+                {
+                    let region = region
+                        .as_ref()
+                        .map(|r| Region::from_smithay(&compositor::get_region_attributes(r)));
+                    rec.pending_region = Some(region);
+                }
+            },
+            zwp_locked_pointer_v1::Request::SetCursorPositionHint {
+                surface_x,
+                surface_y,
+            } => {
+                if let Some(rec) = state.pc_constraints.get_mut(surface_id)
+                    && rec.locked_resource.as_ref() == Some(resource)
+                {
+                    rec.pending_cursor_position_hint = Some((surface_x, surface_y));
+                }
+            },
+            zwp_locked_pointer_v1::Request::Destroy => {
+                state.pc_destroyed += 1;
+                if state
+                    .pc_constraints
+                    .get(surface_id)
+                    .is_some_and(|rec| rec.locked_resource.as_ref() == Some(resource))
+                {
+                    state.pc_constraints.remove(surface_id);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpConfinedPointerV1, ObjectId> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwpConfinedPointerV1,
+        request: zwp_confined_pointer_v1::Request,
+        surface_id: &ObjectId,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_confined_pointer_v1::Request::SetRegion { region } => {
+                if let Some(rec) = state.pc_constraints.get_mut(surface_id)
+                    && rec.confined_resource.as_ref() == Some(resource)
+                {
+                    let region = region
+                        .as_ref()
+                        .map(|r| Region::from_smithay(&compositor::get_region_attributes(r)));
+                    rec.pending_region = Some(region);
+                }
+            },
+            zwp_confined_pointer_v1::Request::Destroy => {
+                state.pc_destroyed += 1;
+                if state
+                    .pc_constraints
+                    .get(surface_id)
+                    .is_some_and(|rec| rec.confined_resource.as_ref() == Some(resource))
+                {
+                    state.pc_constraints.remove(surface_id);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
 smithay::delegate_dispatch2!(MockHostState);
 
 /// Minimal Smithay mock host compositor driving the host end of `wprsc`.
@@ -1840,6 +2082,7 @@ impl MockHost {
             true,
             Some(3),
             true,
+            true,
             None,
         )
     }
@@ -1854,6 +2097,7 @@ impl MockHost {
             Some(vec![24, 48]),
             true,
             Some(3),
+            true,
             true,
             None,
         )
@@ -1873,6 +2117,7 @@ impl MockHost {
             true,
             Some(3),
             true,
+            true,
             initial_scale120,
         )
     }
@@ -1887,6 +2132,7 @@ impl MockHost {
             Some(vec![24, 48]),
             true,
             Some(3),
+            true,
             true,
             None,
         )
@@ -1903,6 +2149,7 @@ impl MockHost {
             true,
             Some(3),
             true,
+            true,
             None,
         )
     }
@@ -1917,6 +2164,7 @@ impl MockHost {
             Some(vec![24, 48]),
             advertise_xdg_activation,
             Some(3),
+            true,
             true,
             None,
         )
@@ -1933,6 +2181,7 @@ impl MockHost {
             true,
             pointer_gestures_version,
             true,
+            true,
             None,
         )
     }
@@ -1948,6 +2197,23 @@ impl MockHost {
             true,
             Some(3),
             advertise_relative_pointer,
+            true,
+            None,
+        )
+    }
+
+    pub fn with_pointer_constraints(advertise_pointer_constraints: bool) -> Self {
+        Self::with_options(
+            MockHostDataControl::None,
+            true,
+            true,
+            true,
+            true,
+            Some(vec![24, 48]),
+            true,
+            Some(3),
+            true,
+            advertise_pointer_constraints,
             None,
         )
     }
@@ -1970,6 +2236,7 @@ impl MockHost {
             true,
             Some(3),
             true,
+            true,
             None,
         )
     }
@@ -1985,6 +2252,7 @@ impl MockHost {
         advertise_xdg_activation: bool,
         pointer_gestures_version: Option<u32>,
         advertise_relative_pointer: bool,
+        advertise_pointer_constraints: bool,
         initial_fractional_scale120: Option<u32>,
     ) -> Self {
         let display: Display<MockHostState> =
@@ -2075,6 +2343,8 @@ impl MockHost {
             pointer_gestures_version,
             relative_pointer_global: advertise_relative_pointer
                 .then(|| dh.create_global::<MockHostState, ZwpRelativePointerManagerV1, _>(1, ())),
+            pointer_constraints_global: advertise_pointer_constraints
+                .then(|| dh.create_global::<MockHostState, ZwpPointerConstraintsV1, _>(1, ())),
             initial_fractional_scale: initial_fractional_scale120.map(|scale120| {
                 fractional_scale_to_f64(scale120).expect("Non-zero initial fractional scale.")
             }),
@@ -2112,6 +2382,13 @@ impl MockHost {
             rp_created: 0,
             rp_destroyed: 0,
             rp_manager_destroyed: 0,
+            pc_managers: Vec::new(),
+            pc_constraints: HashMap::new(),
+            pc_created: 0,
+            pc_destroyed: 0,
+            pc_manager_destroyed: 0,
+            pc_already_constrained_errors: 0,
+            pc_destroyed_after_surface: 0,
             last_pointer_button_serial: None,
             cursor_events: Vec::new(),
             surfaces: HashMap::new(),
@@ -2504,6 +2781,88 @@ impl MockHost {
             },
         );
         self.emit_relative_motion_unflushed(surface, utime, dx, dy, dx_unaccel, dy_unaccel);
+        pointer.frame(&mut self.state);
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn advertises_pointer_constraints(&self) -> bool {
+        self.state.pointer_constraints_global.is_some()
+    }
+
+    pub fn client_has_bound_pointer_constraints(&self, client: &Client) -> bool {
+        if self.state.pointer_constraints_global.is_none() {
+            return true;
+        }
+        self.state
+            .pc_managers
+            .iter()
+            .any(|mgr| mgr.is_alive() && mgr.client().as_ref() == Some(client))
+    }
+
+    pub fn pointer_constraint(&self, surface: &WlSurface) -> Option<&HostPointerConstraintRecord> {
+        self.state.pc_constraints.get(&surface.id())
+    }
+
+    fn emit_constraint_active_unflushed(&mut self, surface: &WlSurface) {
+        let rec = self
+            .state
+            .pc_constraints
+            .get_mut(&surface.id())
+            .expect("Mock host missing pointer constraint for surface.");
+        rec.active = true;
+        if let Some(locked) = &rec.locked_resource {
+            locked.locked();
+        } else if let Some(confined) = &rec.confined_resource {
+            confined.confined();
+        }
+    }
+
+    pub fn activate_pointer_constraint(&mut self, surface: &WlSurface) {
+        self.emit_constraint_active_unflushed(surface);
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn deactivate_pointer_constraint(&mut self, surface: &WlSurface) {
+        let rec = self
+            .state
+            .pc_constraints
+            .get_mut(&surface.id())
+            .expect("Mock host missing pointer constraint for surface.");
+        rec.active = false;
+        if let Some(locked) = &rec.locked_resource {
+            locked.unlocked();
+        } else if let Some(confined) = &rec.confined_resource {
+            confined.unconfined();
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    /// Sends `wl_pointer.enter` (or `motion`), then `locked`/`confined`, then
+    /// `wl_pointer.frame` in one atomic Wayland frame.
+    pub fn pointer_enter_and_activate_constraint(&mut self, surface: &WlSurface, x: f64, y: f64) {
+        let pointer = self
+            .state
+            .seat
+            .get_pointer()
+            .expect("Mock host seat missing pointer.");
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = self.state.now_input_time();
+        pointer.motion(
+            &mut self.state,
+            Some((surface.clone(), (0.0, 0.0).into())),
+            &MotionEvent {
+                location: (x, y).into(),
+                serial,
+                time,
+            },
+        );
+        self.emit_constraint_active_unflushed(surface);
         pointer.frame(&mut self.state);
         self.display
             .flush_clients()

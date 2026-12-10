@@ -86,6 +86,7 @@ use crate::serialization::wayland::KeyInner;
 use crate::serialization::wayland::KeyState;
 use crate::serialization::wayland::KeyboardEvent;
 use crate::serialization::wayland::OutputEvent;
+use crate::serialization::wayland::PointerConstraintEvent;
 use crate::serialization::wayland::PointerEvent;
 use crate::serialization::wayland::PointerEventKind;
 use crate::serialization::wayland::PointerGestureEvent;
@@ -204,6 +205,7 @@ impl WprsServerState {
             match event.kind {
                 PointerEventKind::Enter { serial } => {
                     debug!("pointer entered at {:?}", event.position);
+                    self.deactivate_pointer_constraints_other_than(event.surface_id);
                     if self
                         .session_ref()
                         .active_pointer_gesture
@@ -231,6 +233,7 @@ impl WprsServerState {
                 PointerEventKind::Leave { serial } => {
                     debug!("pointer left");
                     self.cancel_active_pointer_gesture();
+                    self.deactivate_pointer_constraint_for_surface(event.surface_id);
                     self.session_mut().last_pointer_pos = None;
 
                     // During a proxied drag/drop, the host compositor sends
@@ -1167,6 +1170,7 @@ impl WprsServerState {
         self.toplevel_icon_manager_state.clear_host_icon_sizes();
         self.activation_manager_state
             .complete_all_pending_with_fallback();
+        self.deactivate_all_pointer_constraints();
         if self.session.is_none() {
             return;
         }
@@ -1337,6 +1341,7 @@ impl WprsServerState {
         if let Some(cursor_status) = self.cursor_status.clone() {
             self.send_cursor_status(&cursor_status);
         }
+        self.resync_pointer_constraints();
 
         Ok(())
     }
@@ -1751,6 +1756,12 @@ impl WprsServerState {
         Ok(())
     }
 
+    #[instrument(skip_all, level = "debug")]
+    fn handle_pointer_constraint(&mut self, event: PointerConstraintEvent) -> Result<()> {
+        self.handle_pointer_constraint_event(event);
+        Ok(())
+    }
+
     #[instrument(skip(self), level = "debug")]
     pub fn handle_event(&mut self, event: RecvType<Event>) {
         if matches!(event, RecvType::Disconnected) {
@@ -1776,6 +1787,9 @@ impl WprsServerState {
                 self.handle_pointer_relative_motion(event)
             },
             RecvType::Object(Event::PointerGesture(event)) => self.handle_pointer_gesture(event),
+            RecvType::Object(Event::PointerConstraint(event)) => {
+                self.handle_pointer_constraint(event)
+            },
             RecvType::Object(Event::Output(output_event)) => self.handle_output(output_event),
             RecvType::Object(Event::Selection(selection_event)) => {
                 self.handle_selection_event(selection_event)

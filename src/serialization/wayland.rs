@@ -876,6 +876,80 @@ impl Default for Region {
     }
 }
 
+/// Monotonic identifier for a `zwp_pointer_constraints_v1` lock or confinement
+/// object, preventing stale host activation/deactivation events from affecting
+/// a destroyed or replaced constraint on the same surface.
+#[derive(
+    Debug, Copy, Clone, Hash, Eq, PartialEq, Ord, PartialOrd, Archive, Deserialize, Serialize,
+)]
+pub struct PointerConstraintId(pub u64);
+
+/// Whether a `zwp_pointer_constraints_v1` constraint locks the pointer in place
+/// or confines it to a region.
+#[derive(Debug, Copy, Clone, Hash, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum PointerConstraintKind {
+    Locked,
+    Confined,
+}
+
+/// Lifetime policy for a `zwp_pointer_constraints_v1` constraint.
+#[derive(Debug, Copy, Clone, Hash, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum PointerConstraintLifetime {
+    Oneshot,
+    Persistent,
+}
+
+/// `zwp_pointer_constraints_v1` requests forwarded from `wprsd` to `wprsc`.
+#[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
+pub enum PointerConstraintRequest {
+    Create {
+        id: PointerConstraintId,
+        surface: ClientSurface,
+        kind: PointerConstraintKind,
+        lifetime: PointerConstraintLifetime,
+        region: Option<Region>,
+    },
+    SetRegion {
+        id: PointerConstraintId,
+        region: Option<Region>,
+    },
+    SetCursorPositionHint {
+        id: PointerConstraintId,
+        x: f64,
+        y: f64,
+    },
+    Destroy {
+        id: PointerConstraintId,
+    },
+}
+
+impl PointerConstraintRequest {
+    #[inline]
+    pub const fn has_finite_floats(&self) -> bool {
+        match *self {
+            Self::SetCursorPositionHint { x, y, .. } => x.is_finite() && y.is_finite(),
+            Self::Create { .. } | Self::SetRegion { .. } | Self::Destroy { .. } => true,
+        }
+    }
+}
+
+/// `zwp_pointer_constraints_v1` activation and deactivation events forwarded
+/// from `wprsc` to `wprsd`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum PointerConstraintEvent {
+    Active { id: PointerConstraintId },
+    Inactive { id: PointerConstraintId },
+}
+
+impl PointerConstraintEvent {
+    #[inline]
+    pub const fn id(&self) -> PointerConstraintId {
+        match *self {
+            Self::Active { id } | Self::Inactive { id } => id,
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum Transform {
     Normal,

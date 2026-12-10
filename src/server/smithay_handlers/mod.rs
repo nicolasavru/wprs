@@ -14,6 +14,7 @@
 
 //! Handlers for events from Smithay.
 
+pub(crate) mod pointer_constraints;
 mod seat;
 mod surface;
 #[cfg(test)]
@@ -23,6 +24,7 @@ pub(crate) mod xdg_activation;
 mod xdg_shell;
 
 use crossbeam_channel::Sender;
+pub use pointer_constraints::PointerConstraintsManagerState;
 use smithay::reexports::wayland_server::backend::ClientData;
 use smithay::reexports::wayland_server::backend::ClientId as BackendClientId;
 use smithay::reexports::wayland_server::backend::DisconnectReason;
