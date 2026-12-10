@@ -32,6 +32,7 @@ use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplev
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::window::DecorationMode;
+use smithay_client_toolkit::shell::xdg::window::Window;
 
 use crate::prelude::*;
 use crate::server::proto_conv::FromSmithay;
@@ -54,6 +55,30 @@ pub(crate) fn x11_resize_edge_to_xdg(edge: X11ResizeEdge) -> SctkResizeEdge {
         X11ResizeEdge::Right => SctkResizeEdge::Right,
         X11ResizeEdge::TopRight => SctkResizeEdge::TopRight,
         X11ResizeEdge::BottomRight => SctkResizeEdge::BottomRight,
+    }
+}
+
+fn handle_toplevel_state_request(
+    state: &mut WprsState,
+    window: &X11Surface,
+    request_name: &str,
+    forward: impl FnOnce(&Window),
+    record: impl FnOnce(&X11Surface),
+) {
+    match xsurface_from_x11_surface(&mut state.surfaces, window)
+        .and_then(|xwayland_surface| xwayland_surface.role.as_ref())
+    {
+        Some(Role::XdgToplevel(toplevel)) => forward(&toplevel.local_window),
+        None => {
+            debug!(
+                window_id = window.window_id(),
+                "Recording pre-association {request_name} request on X11 surface."
+            );
+            record(window);
+        },
+        Some(Role::Cursor | Role::XdgPopup(_)) => {
+            warn!("Received {request_name} request for non-XdgToplevel surface.");
+        },
     }
 }
 
@@ -326,60 +351,46 @@ impl XwmHandler for WprsState {
         }
     }
 
-    // For maximize and fullscreeen: send the appropriate request to the wayland
+    // For maximize and fullscreen: send the appropriate request to the wayland
     // compositor we're running in and let the subsequent configure trigger the
-    // appropriate X11 configures.
+    // appropriate X11 configures. Requests arriving before Xwayland associates
+    // a `wl_surface` and toplevel role are recorded on `window` so
+    // `XWaylandXdgToplevel::set_role` forwards them on the initial commit.
     //
     // For unmaximize and unfullscreen: the wayland compositor we're running in
     // will follow up with a configure with the geometry to use, so we don't
-    // need to worry about that saving the old geometry and restoring it here.
+    // need to worry about saving the old geometry and restoring it here.
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
-            if let Some(Role::XdgToplevel(toplevel)) = &xwayland_surface.role {
-                toplevel.local_window.set_maximized();
-            } else {
-                warn!("Received maximize request for non-XdgToplevel surface.");
-            }
-        } else {
-            warn!("Received maximize request for unknown surface.");
-        }
+        handle_toplevel_state_request(self, &window, "maximize", Window::set_maximized, |w| {
+            w.set_maximized(true).log_and_ignore(loc!())
+        });
     }
 
     fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
-            if let Some(Role::XdgToplevel(toplevel)) = &xwayland_surface.role {
-                toplevel.local_window.unset_maximized();
-            } else {
-                warn!("Received unmaximize request for non-XdgToplevel surface.");
-            }
-        } else {
-            warn!("Received unmaximize request for unknown surface.");
-        }
+        handle_toplevel_state_request(self, &window, "unmaximize", Window::unset_maximized, |w| {
+            w.set_maximized(false).log_and_ignore(loc!())
+        });
     }
 
     fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
-            if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
-                toplevel.local_window.set_fullscreen(None);
-            } else {
-                warn!("Received fullscreen request for non-XdgToplevel surface.");
-            }
-        } else {
-            warn!("Received fullscreen request for unknown surface.");
-        }
+        handle_toplevel_state_request(
+            self,
+            &window,
+            "fullscreen",
+            |local_window| local_window.set_fullscreen(None),
+            |w| w.set_fullscreen(true).log_and_ignore(loc!()),
+        );
     }
 
     fn unfullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
-            if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
-                toplevel.local_window.unset_fullscreen();
-            } else {
-                warn!("Received unfullscreen request for non-XdgToplevel surface.");
-            }
-        } else {
-            warn!("Received unfullscreen request for unknown surface.");
-        }
+        handle_toplevel_state_request(
+            self,
+            &window,
+            "unfullscreen",
+            Window::unset_fullscreen,
+            |w| w.set_fullscreen(false).log_and_ignore(loc!()),
+        );
     }
 
     fn modal_request(&mut self, _xwm: XwmId, window: X11Surface) {
