@@ -63,3 +63,38 @@ fn test_toplevel_tag_wire_roundtrip() {
         assert_eq!(decoded, req);
     }
 }
+
+#[test]
+fn test_dialog_hint_default_and_wire_roundtrip() {
+    assert_eq!(DialogHint::default(), DialogHint::None);
+    assert_eq!(XdgToplevelState::default().dialog_hint, DialogHint::None);
+
+    let surface = ClientSurface {
+        client: ClientId(5),
+        surface: WlSurfaceId(21),
+    };
+    for hint in [DialogHint::None, DialogHint::Dialog, DialogHint::Modal] {
+        let hint_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&hint).unwrap();
+        let decoded_hint =
+            rkyv::from_bytes::<DialogHint, rkyv::rancor::Error>(&hint_bytes).unwrap();
+        assert_eq!(decoded_hint, hint);
+
+        let req = Request::Toplevel(ToplevelRequest {
+            surface,
+            payload: ToplevelRequestPayload::SetDialogHint(hint),
+        });
+        let req_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+        let decoded_req = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&req_bytes).unwrap();
+        assert_eq!(decoded_req, req);
+    }
+
+    let state = XdgToplevelState {
+        parent: Some(WlSurfaceId(10)),
+        dialog_hint: DialogHint::Modal,
+        ..Default::default()
+    };
+    let state_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&state).unwrap();
+    let decoded_state =
+        rkyv::from_bytes::<XdgToplevelState, rkyv::rancor::Error>(&state_bytes).unwrap();
+    assert_eq!(decoded_state, state);
+}

@@ -60,6 +60,19 @@ pub enum FullscreenState {
     Set(Option<u32>),
 }
 
+/// `xdg_dialog_v1` dialog hint attached to an `xdg_toplevel`.
+///
+/// `None` means no `xdg_dialog_v1` object is attached; `Dialog` means an
+/// `xdg_dialog_v1` object exists without the modal hint; `Modal` means
+/// `xdg_dialog_v1.set_modal` is active.
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum DialogHint {
+    #[default]
+    None,
+    Dialog,
+    Modal,
+}
+
 /// Normalizes an `xdg_toplevel_tag_v1` tag or description string to canonical
 /// wire form.
 ///
@@ -80,6 +93,7 @@ pub struct XdgToplevelState {
     pub app_id: Option<String>,
     pub tag: Option<String>,
     pub description: Option<String>,
+    pub dialog_hint: DialogHint,
     pub decoration_mode: Option<DecorationMode>,
     pub maximized: Option<bool>,
     pub fullscreen: Option<FullscreenState>,
@@ -230,6 +244,10 @@ pub enum ToplevelRequestPayload {
     /// Immediate `xdg_toplevel_tag_manager_v1.set_toplevel_description` update
     /// (`None` clears a previously set description by sending `""` on the host).
     SetDescription(Option<String>),
+    /// Immediate `xdg_dialog_v1` dialog/modal hint update (`None` destroys the
+    /// host `xdg_dialog_v1`; `Dialog` keeps a modeless dialog; `Modal` marks it
+    /// modal).
+    SetDialogHint(DialogHint),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]

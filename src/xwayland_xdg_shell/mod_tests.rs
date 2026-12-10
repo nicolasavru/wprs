@@ -52,7 +52,8 @@ fn test_classify_wayland_window_type() {
     }
 
     // Managed normal/dialog/utility/splash/desktop/dock and untyped windows
-    // always map to Toplevel (transient relationships use `set_parent`).
+    // always map to Toplevel (transient relationships use `set_parent` +
+    // `xdg_dialog_v1`).
     for window_type in [
         None,
         Some(WmWindowType::Desktop),
@@ -67,5 +68,59 @@ fn test_classify_wayland_window_type() {
             WaylandWindowType::Toplevel,
             "managed non-OR {window_type:?}"
         );
+    }
+}
+
+#[test]
+fn test_classify_dialog_hint() {
+    // Modal always wins regardless of window type or WM_TRANSIENT_FOR.
+    for window_type in [
+        None,
+        Some(WmWindowType::Desktop),
+        Some(WmWindowType::Dialog),
+        Some(WmWindowType::Dock),
+        Some(WmWindowType::Normal),
+        Some(WmWindowType::Splash),
+        Some(WmWindowType::Utility),
+    ] {
+        for has_transient in [false, true] {
+            assert_eq!(
+                classify_dialog_hint(window_type, has_transient, true),
+                DialogHint::Modal,
+                "modal {window_type:?} transient={has_transient}"
+            );
+        }
+    }
+
+    // Explicit Dialog type yields Dialog whether transient or standalone.
+    assert_eq!(
+        classify_dialog_hint(Some(WmWindowType::Dialog), false, false),
+        DialogHint::Dialog
+    );
+    assert_eq!(
+        classify_dialog_hint(Some(WmWindowType::Dialog), true, false),
+        DialogHint::Dialog
+    );
+
+    // Untyped windows with WM_TRANSIENT_FOR are dialogs per EWMH; without it
+    // they are normal toplevels.
+    assert_eq!(classify_dialog_hint(None, true, false), DialogHint::Dialog);
+    assert_eq!(classify_dialog_hint(None, false, false), DialogHint::None);
+
+    // Explicit non-Dialog managed types stay non-dialog unless modal.
+    for window_type in [
+        WmWindowType::Desktop,
+        WmWindowType::Dock,
+        WmWindowType::Normal,
+        WmWindowType::Splash,
+        WmWindowType::Utility,
+    ] {
+        for has_transient in [false, true] {
+            assert_eq!(
+                classify_dialog_hint(Some(window_type), has_transient, false),
+                DialogHint::None,
+                "non-modal {window_type:?} transient={has_transient}"
+            );
+        }
     }
 }

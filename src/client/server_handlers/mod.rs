@@ -58,10 +58,11 @@ impl WprsClientState {
             for surface_id in surface_ids {
                 if let Some(surface) = remote_client.surfaces.get_mut(&surface_id) {
                     surface.clear_host_alpha_modifier();
-                    if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role
-                        && toplevel.parent.take().is_some()
-                    {
-                        toplevel.local_window.set_parent(None);
+                    if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
+                        if toplevel.parent.take().is_some() {
+                            toplevel.local_window.set_parent(None);
+                        }
+                        toplevel.clear_host_dialog();
                     }
                 }
             }

@@ -153,6 +153,8 @@ use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::x
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
+use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
+use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup::XdgPopup;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
@@ -626,6 +628,8 @@ pub struct AppClientState {
     pub toplevel_icon_sizes_done: bool,
     toplevel_tag_global: Option<(u32, u32)>,
     toplevel_tag_manager: Option<XdgToplevelTagManagerV1>,
+    xdg_dialog_global: Option<(u32, u32)>,
+    xdg_wm_dialog: Option<XdgWmDialogV1>,
     xdg_activation: Option<XdgActivationV1>,
     content_type_manager: Option<WpContentTypeManagerV1>,
     alpha_modifier: Option<WpAlphaModifierV1>,
@@ -768,6 +772,7 @@ impl AppClientState {
             && self.xdg_decoration_manager.is_some()
             && self.toplevel_icon_global.is_some()
             && self.toplevel_tag_manager.is_some()
+            && self.xdg_wm_dialog.is_some()
             && self.xdg_activation.is_some()
             && self.content_type_manager.is_some()
             && self.alpha_modifier.is_some()
@@ -915,6 +920,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 "xdg_toplevel_tag_manager_v1" => {
                     state.toplevel_tag_global = Some((name, version));
                     state.toplevel_tag_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "xdg_wm_dialog_v1" => {
+                    state.xdg_dialog_global = Some((name, version));
+                    state.xdg_wm_dialog = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "wp_single_pixel_buffer_manager_v1" => {
                     state.single_pixel_buffer_manager =
@@ -1073,6 +1082,30 @@ impl Dispatch<XdgToplevelTagManagerV1, ()> for AppClientState {
         _state: &mut Self,
         _proxy: &XdgToplevelTagManagerV1,
         _event: <XdgToplevelTagManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgWmDialogV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgWmDialogV1,
+        _event: <XdgWmDialogV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgDialogV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgDialogV1,
+        _event: <XdgDialogV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
@@ -3732,6 +3765,83 @@ impl RemoteApp {
         self.conn
             .flush()
             .expect("Failed to flush xdg_toplevel_tag_manager_v1 bind.");
+    }
+
+    pub fn xdg_dialog_global_version(&self) -> Option<u32> {
+        self.state.xdg_dialog_global.map(|(_, version)| version)
+    }
+
+    pub fn get_xdg_dialog(&self, toplevel: &AppToplevel) -> XdgDialogV1 {
+        let mgr = self
+            .state
+            .xdg_wm_dialog
+            .as_ref()
+            .expect("Remote app does not have a bound xdg_wm_dialog_v1.");
+        let dialog = mgr.get_xdg_dialog(&toplevel.xdg_toplevel, &self.qh, ());
+        self.conn
+            .flush()
+            .expect("Failed to flush xdg_wm_dialog_v1.get_xdg_dialog.");
+        dialog
+    }
+
+    pub fn destroy_xdg_wm_dialog(&mut self) {
+        if let Some(mgr) = self.state.xdg_wm_dialog.take() {
+            mgr.destroy();
+            self.conn
+                .flush()
+                .expect("Failed to flush xdg_wm_dialog_v1.destroy.");
+        }
+    }
+
+    pub fn create_toplevel_dialog(
+        &self,
+        title: &str,
+        app_id: &str,
+        parent: Option<&AppToplevel>,
+        modal: bool,
+    ) -> (AppToplevel, XdgDialogV1) {
+        let compositor = self
+            .state
+            .compositor
+            .as_ref()
+            .expect("Remote app has not bound wl_compositor.");
+        let xdg_wm_base = self
+            .state
+            .xdg_wm_base
+            .as_ref()
+            .expect("Remote app has not bound xdg_wm_base.");
+        let wm_dialog = self
+            .state
+            .xdg_wm_dialog
+            .as_ref()
+            .expect("Remote app has not bound xdg_wm_dialog_v1.");
+        let surface = compositor.create_surface(&self.qh, ());
+        let xdg_surface = xdg_wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let xdg_id = xdg_surface.id();
+        let xdg_toplevel = xdg_surface.get_toplevel(&self.qh, xdg_id);
+        xdg_toplevel.set_title(title.to_string());
+        xdg_toplevel.set_app_id(app_id.to_string());
+        if let Some(parent) = parent {
+            xdg_toplevel.set_parent(Some(&parent.xdg_toplevel));
+        }
+        let dialog = wm_dialog.get_xdg_dialog(&xdg_toplevel, &self.qh, ());
+        if modal {
+            dialog.set_modal();
+        }
+        surface.commit();
+        self.conn
+            .flush()
+            .expect("Failed to flush dialog toplevel creation.");
+
+        (
+            AppToplevel {
+                surface,
+                xdg_surface,
+                xdg_toplevel,
+                decoration: None,
+            },
+            dialog,
+        )
     }
 
     pub fn request_activation_token(
