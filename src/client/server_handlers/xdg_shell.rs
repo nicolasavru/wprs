@@ -1,0 +1,97 @@
+// Copyright 2024 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! XDG toplevel and popup request handlers.
+
+use crate::client::Role;
+use crate::client::WprsClientState;
+use crate::prelude::*;
+use crate::serialization::xdg_shell;
+use crate::serialization::xdg_shell::PopupRequest;
+use crate::serialization::xdg_shell::PopupRequestPayload;
+use crate::serialization::xdg_shell::ToplevelRequest;
+use crate::serialization::xdg_shell::ToplevelRequestPayload;
+
+impl WprsClientState {
+    #[instrument(skip(self), level = "debug")]
+    pub(super) fn handle_toplevel(&mut self, request: ToplevelRequest) -> Result<()> {
+        let Some(client) = self.remote_display.clients.get_mut(&request.surface.client) else {
+            return Ok(());
+        };
+        let Ok(surface) = client.surface(&request.surface.surface) else {
+            warn!("received request for unknown surface");
+            return Ok(());
+        };
+
+        if let Some(Role::XdgToplevel(toplevel)) = &surface.role {
+            match request.payload {
+                ToplevelRequestPayload::Destroyed => {
+                    surface.role = None;
+                    // TODO(https://github.com/wayland-transpositor/wprs/pull/114):
+                    // remove this workaround.
+                    self.handle_surface_destroy(request.surface);
+                },
+                ToplevelRequestPayload::SetMaximized => {
+                    toplevel.local_window.set_maximized();
+                },
+                ToplevelRequestPayload::UnsetMaximized => {
+                    toplevel.local_window.unset_maximized();
+                },
+                ToplevelRequestPayload::SetFullscreen => {
+                    toplevel.local_window.set_fullscreen(None);
+                },
+                ToplevelRequestPayload::UnsetFullscreen => {
+                    toplevel.local_window.unset_fullscreen();
+                },
+                ToplevelRequestPayload::SetMinimized => {
+                    toplevel.local_window.set_minimized();
+                },
+                ToplevelRequestPayload::Move(xdg_shell::Move { serial }) => {
+                    toplevel
+                        .local_window
+                        .xdg_toplevel()
+                        ._move(&self.seat_state.seats().next().location(loc!())?, serial);
+                },
+                ToplevelRequestPayload::Resize(xdg_shell::Resize { serial, edge }) => {
+                    toplevel.local_window.xdg_toplevel().resize(
+                        &self.seat_state.seats().next().location(loc!())?,
+                        serial,
+                        // The error type is (). :(
+                        edge.try_into()
+                            .map_err(|_| anyhow!("invalid edge"))
+                            .location(loc!())?,
+                    );
+                },
+            }
+        }
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(super) fn handle_popup(&mut self, request: PopupRequest) -> Result<()> {
+        let Some(client) = self.remote_display.clients.get_mut(&request.surface.client) else {
+            return Ok(());
+        };
+        let surface = client.surface(&request.surface.surface).location(loc!())?;
+        match request.payload {
+            PopupRequestPayload::Destroyed => {
+                surface.role = None;
+                // TODO(https://github.com/wayland-transpositor/wprs/pull/114):
+                // remove this workaround.
+                self.handle_surface_destroy(request.surface);
+            },
+        }
+        Ok(())
+    }
+}
