@@ -2272,6 +2272,7 @@ dependencies = [
  "bimap",
  "bpaf",
  "bytemuck",
+ "bytes",
  "calloop",
  "criterion",
  "crossbeam-channel",

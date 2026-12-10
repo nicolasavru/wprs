@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 use anyhow::Error;
 use enum_as_inner::EnumAsInner;
+use num_enum::IntoPrimitive;
+use num_enum::TryFromPrimitive;
 use rkyv::Archive;
 use rkyv::Deserialize;
 use rkyv::Serialize;
@@ -106,10 +108,23 @@ impl SubSurfaceId {
     }
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, EnumAsInner, Archive, Deserialize, Serialize)]
+#[derive(
+    Debug,
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    EnumAsInner,
+    Archive,
+    Deserialize,
+    Serialize,
+    IntoPrimitive,
+    TryFromPrimitive,
+)]
+#[repr(u8)]
 pub enum BufferFormat {
-    Argb8888,
-    Xrgb8888,
+    Argb8888 = 0,
+    Xrgb8888 = 1,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
