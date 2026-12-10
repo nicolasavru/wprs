@@ -301,12 +301,12 @@ pub(super) fn is_bimodal_text_safe(
 /// 2-slot Misra-Gries frequency summary maintaining `n0 == 0 <=> c0 == 0`,
 /// `n1 == 0 <=> c1 == 0`, `n0 > 0 && n1 > 0 => c0 != c1`, and
 /// `n0 + n1 + 3 * decrements == total_pixels`.
-#[derive(Copy, Clone, Default)]
-struct MgState {
-    c0: u32,
-    n0: usize,
-    c1: u32,
-    n1: usize,
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(in crate::filtering) struct MgState {
+    pub(in crate::filtering) c0: u32,
+    pub(in crate::filtering) n0: usize,
+    pub(in crate::filtering) c1: u32,
+    pub(in crate::filtering) n1: usize,
 }
 
 impl MgState {
@@ -386,12 +386,12 @@ impl MgState {
 
 /// Validated suffix region `(ovf_ry, ovf_x)..end` of a `TileRect` inside `img`.
 #[derive(Copy, Clone)]
-struct MgSuffix<'a> {
-    img: ImagePointer<'a, Vec4u8>,
-    rect: TileRect,
-    ovf_ry: usize,
-    ovf_x: usize,
-    pf_rows: bool,
+pub(in crate::filtering) struct MgSuffix<'a> {
+    pub(in crate::filtering) img: ImagePointer<'a, Vec4u8>,
+    pub(in crate::filtering) rect: TileRect,
+    pub(in crate::filtering) ovf_ry: usize,
+    pub(in crate::filtering) ovf_x: usize,
+    pub(in crate::filtering) pf_rows: bool,
 }
 
 /// Portable scalar Misra-Gries Pass-1 suffix scan.
@@ -406,7 +406,11 @@ struct MgSuffix<'a> {
 /// pointing to initialized `Vec4u8` values valid for reads for the duration of
 /// the call.
 #[inline]
-unsafe fn mg_pass1_scalar(suffix: MgSuffix<'_>, threshold: usize, state: &mut MgState) -> bool {
+pub(in crate::filtering) unsafe fn mg_pass1_scalar(
+    suffix: MgSuffix<'_>,
+    threshold: usize,
+    state: &mut MgState,
+) -> bool {
     let x0 = suffix.rect.x as usize;
     let y0 = suffix.rect.y as usize;
     let tw = suffix.rect.w as usize;
@@ -498,7 +502,7 @@ unsafe fn mg_count_suffix(suffix: MgSuffix<'_>, c0: u32, c1: u32, check1: bool) 
 }
 
 #[cfg(target_arch = "x86_64")]
-mod mg_avx2 {
+pub(in crate::filtering) mod mg_avx2 {
     use std::arch::x86_64::__m256i;
     use std::arch::x86_64::_mm_add_epi32;
     use std::arch::x86_64::_mm_cvtsi128_si32;
@@ -611,7 +615,7 @@ mod mg_avx2 {
     /// `# Safety` preconditions of [`super::mg_pass1_scalar`] on `suffix`.
     #[inline]
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn pass1(
+    pub(in crate::filtering) unsafe fn pass1(
         suffix: MgSuffix<'_>,
         threshold: usize,
         state: &mut MgState,

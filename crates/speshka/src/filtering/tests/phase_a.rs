@@ -23,12 +23,14 @@ use crate::filtering::ClientTileCache;
 use crate::filtering::FrameHints;
 use crate::filtering::MIN_DORMANT_COMPRESS_BYTES;
 use crate::filtering::RowDiffKernel;
+use crate::filtering::RowKernel;
 use crate::filtering::ScalarKernel;
 use crate::filtering::ServerTileCache;
 use crate::filtering::ShadowBuffer;
 use crate::filtering::ValidatedTileStream;
 use crate::filtering::apply_copy_rects_in_place;
 use crate::filtering::arch;
+use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::filtering::compute_partial_row_bands;
 use crate::filtering::decompress_and_unfilter_streaming;
 use crate::filtering::encode::STACK_HOME_TILES_CAP;
@@ -36,6 +38,7 @@ use crate::filtering::encode::filter_and_compress_full_streaming_with_tier;
 use crate::filtering::encode::filter_and_compress_incremental_streaming_impl;
 use crate::filtering::filter_and_compress_full_streaming;
 use crate::filtering::filter_and_compress_incremental_streaming;
+use crate::filtering::phase_a::ActiveRowBandCtx;
 use crate::filtering::phase_a::BaseScanEntry;
 use crate::filtering::phase_a::CROP_CACHE_LOOKUP_MIN_PIXELS;
 use crate::filtering::phase_a::CROP_MAX_AREA_PCT;
@@ -65,6 +68,7 @@ use crate::filtering::phase_a::sub_band_idx_for_rect;
 use crate::filtering::phase_a::zero_shadow_row_padding;
 use crate::filtering::scroll;
 use crate::filtering::tile_cache;
+use crate::filtering::tile_cache::SlotScans;
 use crate::filtering::tile_hash;
 use crate::filtering::tile_hash::RectScanMeta;
 use crate::filtering::validate_tile_rects;
@@ -2959,5 +2963,294 @@ fn test_dormant_shadow_zstd_roundtrip_hashes_prescreen_incompressible_and_resize
         drop(st_sm);
         assert!(!shadow.is_compressed());
         assert_eq!(shadow.pixels(), f_small.as_slice());
+    }
+}
+
+struct TestScreenRowBand2d<'a, const HAS_ALPHA: bool> {
+    ctx: ActiveRowBandCtx<'a>,
+    scans: &'a SlotScans,
+    prev_hashes: &'a mut [tile_hash::TileHash],
+}
+
+impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for TestScreenRowBand2d<'_, HAS_ALPHA> {
+    type Output = bool;
+
+    unsafe fn call<K: RowKernel>(self, kernel: K) -> bool {
+        // SAFETY: Caller upholds `screen_and_diff_row_band_2d` invariants.
+        unsafe {
+            kernel.screen_and_diff_row_band_2d::<HAS_ALPHA>(&self.ctx, self.scans, self.prev_hashes)
+        }
+    }
+}
+
+/// Fast Miri-safe parity test for [`RowDiffKernel::screen_and_diff_row_band_2d`],
+/// directly exercising the `x86` `aes` and `vaes` row-band screening and
+/// bailout paths (without Zstd FFI) across `Xrgb8888` and `Argb8888`.
+#[test]
+fn test_screen_and_diff_row_band_2d_miri_safe() {
+    #[cfg(all(target_arch = "x86_64", target_feature = "aes"))]
+    assert!(tile_hash::has_hw_aes());
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "vaes",
+        target_feature = "aes",
+    ))]
+    assert!(tile_hash::has_hw_vaes());
+
+    // 3 full 128-px quadrants (hitting the inline 512 B/row AES/VAES screening
+    // loop) + 1 clipped 13-px right-edge quadrant (hitting `hash_rect_only_raw`),
+    // with non-zero `y0 = 1`, `ch = 4`, and padded row stride.
+    let width = 3 * SUBTILE_W + 13;
+    let y0 = 1usize;
+    let ch = 4usize;
+    let y1 = y0 + ch;
+    let total_h = y1 + 1;
+    let stride_px = width + 3;
+    let stride = stride_px * 4;
+    let len = total_h * stride;
+    let n_qx = width.div_ceil(SUBTILE_W);
+    assert_eq!(n_qx, 4);
+
+    let key = tile_hash::TileHashKey::from_seed(0x5C7E_E412_3456_789A);
+    let tiers = arch::Tier::supported_tiers();
+    assert!(!tiers.is_empty());
+
+    let run_screen = |tier: Option<arch::Tier>,
+                      has_alpha: bool,
+                      src: &[u8],
+                      shadow: &mut [u8],
+                      prev_hashes: &mut [tile_hash::TileHash]|
+     -> (bool, Vec<SlotDirty>, Vec<tile_hash::TileHashResult>) {
+        let slots: Vec<AtomicU32> = (0..n_qx)
+            .map(|_| AtomicU32::new(SlotDirty::CLEAN_RAW))
+            .collect();
+        let mut scans = SlotScans::new(n_qx, key);
+        let src_ptr = src.as_ptr();
+        // SAFETY: `src` stays live and immutable for the duration of this scope.
+        let bp = unsafe { BufferPointer::new(&src_ptr, len) };
+        // SAFETY: `Vec4u8` is `repr(C, packed)` with size 4 and align 1.
+        let aos = unsafe { bp.cast::<Vec4u8>() };
+        let src_img = ImagePointer::new(aos, width, total_h, stride_px);
+        let shadow_rows = DisjointImageMut::from_slice(shadow, stride);
+        let ctx = ActiveRowBandCtx {
+            data: bp,
+            src: src_img,
+            shadow: shadow_rows,
+            stride,
+            y0,
+            y1,
+            slot_base: 0,
+            dirty_slots: &slots,
+            slot_scans: Some(&scans),
+            cache_non_empty: true,
+        };
+        // SAFETY: Single-threaded test owns all rows `[y0, y1)` of `shadow`,
+        // `ctx.slot_scans` matches `&scans`, and `prev_hashes.len() == n_qx`.
+        let valid = unsafe {
+            match (tier, has_alpha) {
+                (None, false) => {
+                    ScalarKernel.screen_and_diff_row_band_2d::<false>(&ctx, &scans, prev_hashes)
+                },
+                (None, true) => {
+                    ScalarKernel.screen_and_diff_row_band_2d::<true>(&ctx, &scans, prev_hashes)
+                },
+                (Some(t), false) => t.dispatch_unsafe(TestScreenRowBand2d::<false> {
+                    ctx,
+                    scans: &scans,
+                    prev_hashes,
+                }),
+                (Some(t), true) => t.dispatch_unsafe(TestScreenRowBand2d::<true> {
+                    ctx,
+                    scans: &scans,
+                    prev_hashes,
+                }),
+            }
+        };
+        let decoded = slots
+            .iter()
+            .map(|s| SlotDirty::decode(s.load(Ordering::Relaxed)))
+            .collect();
+        (valid, decoded, scans.as_slice().to_vec())
+    };
+
+    for has_alpha in [false, true] {
+        let mut base = vec![0xA5u8; len];
+        for y in 0..total_h {
+            for x in 0..width {
+                let off = y * stride + x * 4;
+                base[off] = ((x * 13 + y * 7 + 11) & 0xFF) as u8;
+                base[off + 1] = ((x * 5 + y * 17 + 23) & 0xFF) as u8;
+                base[off + 2] = ((x * 19 + y * 3 + 37) & 0xFF) as u8;
+                base[off + 3] = if has_alpha {
+                    0x80u8.wrapping_add(((x + y * 5) & 0x7F) as u8)
+                } else {
+                    ((x * 29 + y) & 0xFF) as u8
+                };
+            }
+        }
+        let mut init_hashes = vec![[0u8; 16]; n_qx];
+        for (qx, slot_hash) in init_hashes.iter_mut().enumerate() {
+            let x0 = qx * SUBTILE_W;
+            let cw = (width - x0).min(SUBTILE_W);
+            let qrect = TileRect {
+                x: x0 as u32,
+                y: y0 as u32,
+                w: cw as u32,
+                h: ch as u32,
+            };
+            // SAFETY: `qrect` lies strictly within `base`.
+            *slot_hash = unsafe {
+                if has_alpha {
+                    tile_hash::hash_rect_from_shadow::<true>(&key, base.as_ptr(), stride, qrect)
+                        .hash
+                } else {
+                    tile_hash::hash_rect_from_shadow::<false>(&key, base.as_ptr(), stride, qrect)
+                        .hash
+                }
+            };
+        }
+
+        // Case 1: Mixed unchanged + solid opaque + clipped translucent (no bailout),
+        // followed by a clean re-screen using the updated `prev_hashes`.
+        let mut src_mixed = base.clone();
+        if !has_alpha {
+            // X-byte perturbation in Q0 must be ignored on `Xrgb8888`.
+            for y in y0..y1 {
+                src_mixed[y * stride + 9 * 4 + 3] ^= 0x55;
+            }
+        }
+        for y in y0..y1 {
+            for x in SUBTILE_W..(2 * SUBTILE_W) {
+                let off = y * stride + x * 4;
+                src_mixed[off..off + 4].copy_from_slice(&[0x22, 0x44, 0x66, 0xFF]);
+            }
+            for x in (3 * SUBTILE_W)..width {
+                let off = y * stride + x * 4;
+                src_mixed[off..off + 4].copy_from_slice(&[0x10, 0x20, 0x30, 0x80]);
+            }
+        }
+
+        let mut sh_ref = base.clone();
+        let mut h_ref = init_hashes.clone();
+        let (v_ref, d_ref, sc_ref) =
+            run_screen(None, has_alpha, &src_mixed, &mut sh_ref, &mut h_ref);
+        assert!(v_ref);
+        assert_eq!(d_ref[0], SlotDirty::Clean);
+        assert_eq!(d_ref[1], SlotDirty::Full);
+        assert_eq!(d_ref[2], SlotDirty::Clean);
+        assert_eq!(d_ref[3], SlotDirty::Full);
+        assert_eq!(
+            sc_ref[1].meta,
+            RectScanMeta {
+                solid_px: Some([0x22, 0x44, 0x66, 0xFF]),
+                all_opaque: true,
+            }
+        );
+        assert_eq!(
+            sc_ref[3].meta,
+            RectScanMeta {
+                solid_px: Some([0x10, 0x20, 0x30, if has_alpha { 0x80 } else { 0xFF }]),
+                all_opaque: !has_alpha,
+            }
+        );
+
+        for &tier in &tiers {
+            let mut sh_k = base.clone();
+            let mut h_k = init_hashes.clone();
+            let (v_k, d_k, sc_k) =
+                run_screen(Some(tier), has_alpha, &src_mixed, &mut sh_k, &mut h_k);
+            assert_eq!(
+                v_k, v_ref,
+                "mixed valid mismatch tier={tier:?} alpha={has_alpha}"
+            );
+            assert_eq!(
+                d_k, d_ref,
+                "mixed dirty mismatch tier={tier:?} alpha={has_alpha}"
+            );
+            assert_eq!(
+                h_k, h_ref,
+                "mixed hashes mismatch tier={tier:?} alpha={has_alpha}"
+            );
+            assert_eq!(
+                sc_k, sc_ref,
+                "mixed scans mismatch tier={tier:?} alpha={has_alpha}"
+            );
+            assert_eq!(
+                sh_k, sh_ref,
+                "mixed shadow mismatch tier={tier:?} alpha={has_alpha}"
+            );
+
+            // Follow-up screen pass on identical frame must observe all Clean.
+            let sh_before = sh_k.clone();
+            let (v2, d2, _) = run_screen(Some(tier), has_alpha, &src_mixed, &mut sh_k, &mut h_k);
+            assert!(v2);
+            assert!(d2.iter().all(|&d| d == SlotDirty::Clean));
+            assert_eq!(sh_k, sh_before);
+        }
+
+        // Case 2: 3 dirty quadrants (`> SCREEN_MAX_MISMATCHES`) with Q3 remaining
+        // -> triggers `finish_screen_bailout_impl` (`shifted_shadow` + `sync_band_quad_hashes`).
+        let mut src_bail = base.clone();
+        // Q0: small 1-pixel crop.
+        src_bail[y0 * stride + 5 * 4] ^= 0x33;
+        // Q1: solid opaque full quadrant.
+        for y in y0..y1 {
+            for x in SUBTILE_W..(2 * SUBTILE_W) {
+                let off = y * stride + x * 4;
+                src_bail[off..off + 4].copy_from_slice(&[0x31, 0x52, 0x73, 0xFF]);
+            }
+        }
+        // Q2: single-pixel diff (alpha-only on Argb, RGB on Xrgb) -> triggers bailout after Q2.
+        let q2_off = (y0 + 1) * stride + (2 * SUBTILE_W + 7) * 4;
+        if has_alpha {
+            src_bail[q2_off + 3] ^= 0x40;
+        } else {
+            src_bail[q2_off + 1] ^= 0x40;
+        }
+        // Q3: solid translucent edit handled by bailout's `diff_and_update_row_band_2d_impl`.
+        for y in y0..y1 {
+            for x in (3 * SUBTILE_W)..width {
+                let off = y * stride + x * 4;
+                src_bail[off..off + 4].copy_from_slice(&[0x11, 0x88, 0xCC, 0x40]);
+            }
+        }
+
+        let mut sh_bref = base.clone();
+        let mut h_bref = init_hashes.clone();
+        let (vb_ref, db_ref, scb_ref) =
+            run_screen(None, has_alpha, &src_bail, &mut sh_bref, &mut h_bref);
+        assert!(vb_ref);
+        assert_eq!(db_ref[1], SlotDirty::Full);
+        assert_eq!(db_ref[3], SlotDirty::Full);
+
+        for &tier in &tiers {
+            let mut sh_bk = base.clone();
+            let mut h_bk = init_hashes.clone();
+            let (vb_k, db_k, scb_k) =
+                run_screen(Some(tier), has_alpha, &src_bail, &mut sh_bk, &mut h_bk);
+            assert_eq!(
+                vb_k, vb_ref,
+                "bailout valid mismatch tier={tier:?} alpha={has_alpha}"
+            );
+            assert_eq!(
+                db_k, db_ref,
+                "bailout dirty mismatch tier={tier:?} alpha={has_alpha}"
+            );
+            assert_eq!(
+                h_bk, h_bref,
+                "bailout hashes mismatch tier={tier:?} alpha={has_alpha}"
+            );
+            assert_eq!(
+                scb_k, scb_ref,
+                "bailout scans mismatch tier={tier:?} alpha={has_alpha}"
+            );
+            assert_eq!(
+                sh_bk, sh_bref,
+                "bailout shadow mismatch tier={tier:?} alpha={has_alpha}"
+            );
+        }
     }
 }

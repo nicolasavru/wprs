@@ -55,8 +55,12 @@ use crate::sharding_compression::ShardingDecompressor;
 mod decode;
 #[cfg(all(feature = "encode", feature = "decode", feature = "jpeg"))]
 mod encode;
+#[cfg(all(target_os = "linux", not(miri)))]
+pub(in crate::filtering) mod guard_page;
 #[cfg(all(feature = "encode", feature = "decode", feature = "jpeg"))]
 mod phase_a;
+#[cfg(not(miri))]
+mod proptest_simd;
 #[cfg(all(feature = "encode", feature = "decode", feature = "jpeg"))]
 mod scroll;
 #[cfg(all(feature = "encode", feature = "decode", feature = "jpeg"))]
@@ -131,6 +135,262 @@ impl DerefMut for AlignedBuf64 {
             )
         };
         &mut bytes[..self.len]
+    }
+}
+
+pub(super) const SENTINEL_BYTE: u8 = 0xA5;
+const GUARD_BYTES: usize = 64;
+
+#[repr(C, align(64))]
+#[derive(Copy, Clone)]
+struct Align64Uninit([MaybeUninit<u8>; 64]);
+
+/// 64-byte-aligned output buffer that keeps its active payload slice genuinely
+/// [`MaybeUninit::uninit`] before a kernel call while flanking it with
+/// 64-byte [`SENTINEL_BYTE`] guard zones on both sides.
+pub(super) struct GuardedUninitBuf {
+    // Safety invariant: `self.total <= self.blocks.len() * 64`,
+    // `self.start + self.len <= self.total`, and after any `prepare_*` call
+    // every byte in `[0..self.start)` and `[self.start + self.len..self.total)`
+    // is initialized to `SENTINEL_BYTE`.
+    blocks: Vec<Align64Uninit>,
+    start: usize,
+    len: usize,
+    total: usize,
+}
+
+impl GuardedUninitBuf {
+    pub(super) fn new() -> Self {
+        Self {
+            blocks: Vec::new(),
+            start: 0,
+            len: 0,
+            total: 0,
+        }
+    }
+
+    fn all_bytes(&self) -> &[MaybeUninit<u8>] {
+        const { assert!(std::mem::size_of::<Align64Uninit>() == 64) };
+        // SAFETY:
+        // Operation: `slice::from_raw_parts` over `self.blocks`.
+        // Contract: non-null, aligned for `MaybeUninit<u8>` (align 1), valid
+        // for reads of `self.total` bytes in one live allocation, no concurrent
+        // mutation during `'_`.
+        // Evidence: `Vec::as_ptr` is non-null, `Align64Uninit` is `repr(C, align(64))`
+        // over `[MaybeUninit<u8>; 64]` with size 64, `self.total <= self.blocks.len() * 64`
+        // by type invariant, `MaybeUninit<u8>` permits any byte state, and `&self`
+        // prevents mutation for the returned lifetime.
+        unsafe { slice::from_raw_parts(self.blocks.as_ptr().cast::<MaybeUninit<u8>>(), self.total) }
+    }
+
+    fn all_bytes_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+        const { assert!(std::mem::size_of::<Align64Uninit>() == 64) };
+        // SAFETY:
+        // Operation: `slice::from_raw_parts_mut` over `self.blocks`.
+        // Contract: non-null, aligned for `MaybeUninit<u8>` (align 1), valid
+        // for reads and writes of `self.total` bytes in one live allocation,
+        // exclusive access for `'_`.
+        // Evidence: `Vec::as_mut_ptr` is non-null, `Align64Uninit` is `repr(C, align(64))`
+        // over `[MaybeUninit<u8>; 64]` with size 64, `self.total <= self.blocks.len() * 64`
+        // by type invariant, and `&mut self` grants exclusive access for `'_`.
+        unsafe {
+            slice::from_raw_parts_mut(
+                self.blocks.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                self.total,
+            )
+        }
+    }
+
+    fn prepare_raw(&mut self, byte_len: usize, misalign: usize) {
+        let start = GUARD_BYTES + (misalign & 63);
+        let total = (start + byte_len + GUARD_BYTES).next_multiple_of(64);
+        let needed_blocks = total / 64;
+        if self.blocks.len() < needed_blocks {
+            self.blocks
+                .resize(needed_blocks, Align64Uninit([MaybeUninit::uninit(); 64]));
+        }
+        // Maintain safety invariant: `total <= self.blocks.len() * 64` and
+        // `start + byte_len <= total`; prefix/suffix initialized immediately below.
+        self.start = start;
+        self.len = byte_len;
+        self.total = total;
+        let all = self.all_bytes_mut();
+        all[..start].fill(MaybeUninit::new(SENTINEL_BYTE));
+        all[start..start + byte_len].fill(MaybeUninit::uninit());
+        all[start + byte_len..total].fill(MaybeUninit::new(SENTINEL_BYTE));
+    }
+
+    /// Prepares an uninitialized byte target slice of length `byte_len` whose
+    /// start address satisfies `(ptr as usize) & 63 == misalign & 63`, flanked
+    /// by initialized [`SENTINEL_BYTE`] guards.
+    pub(super) fn prepare_bytes(
+        &mut self,
+        byte_len: usize,
+        misalign: usize,
+    ) -> &mut [MaybeUninit<u8>] {
+        self.prepare_raw(byte_len, misalign);
+        let start = self.start;
+        let len = self.len;
+        let slice = &mut self.all_bytes_mut()[start..start + len];
+        assert_eq!((slice.as_ptr() as usize) & 63, misalign & 63);
+        slice
+    }
+
+    /// Prepares an uninitialized pixel target slice of length `tw` whose start
+    /// address satisfies `(ptr as usize) & 63 == misalign & 63`, flanked by
+    /// initialized [`SENTINEL_BYTE`] guards.
+    pub(super) fn prepare_pixels(
+        &mut self,
+        tw: usize,
+        misalign: usize,
+    ) -> &mut [MaybeUninit<Vec4u8>] {
+        const {
+            assert!(std::mem::size_of::<MaybeUninit<Vec4u8>>() == 4);
+            assert!(std::mem::align_of::<MaybeUninit<Vec4u8>>() == 1);
+        }
+        let bytes = self.prepare_bytes(tw * 4, misalign);
+        // SAFETY:
+        // Operation: `slice::from_raw_parts_mut` reinterpreting `tw * 4`
+        // `MaybeUninit<u8>` bytes as `tw` `MaybeUninit<Vec4u8>` elements.
+        // Contract: non-null, aligned for `MaybeUninit<Vec4u8>` (align 1), valid
+        // for reads/writes of `tw * 4` bytes in one allocation, exclusive for `'_`.
+        // Evidence: `bytes` is a live `&mut [MaybeUninit<u8>]` of length `tw * 4`,
+        // `MaybeUninit<Vec4u8>` has size 4 and align 1 (const-asserted), and
+        // `bytes` is exclusively borrowed for `'_`.
+        unsafe { slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<MaybeUninit<Vec4u8>>(), tw) }
+    }
+
+    fn assert_guards(&self, ctx: &str) {
+        let all = self.all_bytes();
+        for (i, slot) in all[..self.start].iter().enumerate() {
+            // SAFETY: By `GuardedUninitBuf`'s safety invariant, every byte in
+            // `[0..self.start)` was initialized to `SENTINEL_BYTE` in `prepare_raw`
+            // and never exposed to the kernel.
+            let b = unsafe { slot.assume_init() };
+            assert_eq!(
+                b, SENTINEL_BYTE,
+                "{ctx}: prefix sentinel clobbered at byte {i} (got {b:#x}, expected {SENTINEL_BYTE:#x})"
+            );
+        }
+        for (i, slot) in all[self.start + self.len..self.total].iter().enumerate() {
+            // SAFETY: By `GuardedUninitBuf`'s safety invariant, every byte in
+            // `[self.start + self.len..self.total)` was initialized to
+            // `SENTINEL_BYTE` in `prepare_raw` and never exposed to the kernel.
+            let b = unsafe { slot.assume_init() };
+            assert_eq!(
+                b, SENTINEL_BYTE,
+                "{ctx}: suffix sentinel clobbered at byte +{i} (got {b:#x}, expected {SENTINEL_BYTE:#x})"
+            );
+        }
+    }
+
+    /// Verifies both prefix and suffix sentinels and returns the initialized
+    /// payload bytes.
+    ///
+    /// # Safety
+    /// The caller must have initialized all `self.len` bytes returned by the
+    /// most recent [`Self::prepare_bytes`] or [`Self::prepare_pixels`] call.
+    pub(super) unsafe fn assume_init_bytes_and_check_guards(&self, ctx: &str) -> &[u8] {
+        self.assert_guards(ctx);
+        let all = self.all_bytes();
+        // SAFETY:
+        // Operation: `slice::from_raw_parts` over `all[self.start..self.start + self.len]`.
+        // Contract: non-null, aligned for `u8`, valid for reads of `self.len`
+        // initialized `u8` values in one allocation, no concurrent mutation for `'_`.
+        // Evidence: `all` has length `self.total >= self.start + self.len`, caller's
+        // `# Safety` precondition guarantees all `self.len` bytes are initialized,
+        // and `&self` prevents mutation for `'_`.
+        unsafe { slice::from_raw_parts(all.as_ptr().add(self.start).cast::<u8>(), self.len) }
+    }
+
+    /// Verifies both prefix and suffix sentinels and returns the initialized
+    /// payload pixels.
+    ///
+    /// # Safety
+    /// The caller must have initialized all `self.len` bytes (`self.len % 4 == 0`)
+    /// returned by the most recent [`Self::prepare_pixels`] call.
+    pub(super) unsafe fn assume_init_pixels_and_check_guards(&self, ctx: &str) -> &[Vec4u8] {
+        assert!(self.len.is_multiple_of(4));
+        // SAFETY: Caller's `# Safety` precondition guarantees all `self.len` bytes are initialized.
+        let bytes = unsafe { self.assume_init_bytes_and_check_guards(ctx) };
+        bytemuck::cast_slice(bytes)
+    }
+}
+
+/// Sentinel-flanked initialized byte buffer for `&mut [u8]` and `&mut [Vec4u8]`
+/// kernel destinations, verifying exact alignment and zero prefix/suffix overwrites.
+pub(super) struct GuardedBytes {
+    buf: Vec<u8>,
+    start: usize,
+    len: usize,
+}
+
+impl GuardedBytes {
+    pub(super) fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            start: 0,
+            len: 0,
+        }
+    }
+
+    fn prepare_slot(&mut self, len: usize, misalign: usize) -> &mut [u8] {
+        let needed = GUARD_BYTES + 64 + 64 + len + GUARD_BYTES;
+        if self.buf.len() < needed {
+            self.buf.resize(needed, SENTINEL_BYTE);
+        }
+        let base_align = (64 - (self.buf.as_ptr() as usize & 63)) & 63;
+        let start = GUARD_BYTES + base_align + (misalign & 63);
+        self.start = start;
+        self.len = len;
+        self.buf[..start].fill(SENTINEL_BYTE);
+        self.buf[start + len..].fill(SENTINEL_BYTE);
+        let slice = &mut self.buf[start..start + len];
+        assert_eq!((slice.as_ptr() as usize) & 63, misalign & 63);
+        slice
+    }
+
+    pub(super) fn prepare_filled(&mut self, len: usize, misalign: usize, fill: u8) -> &mut [u8] {
+        let slice = self.prepare_slot(len, misalign);
+        slice.fill(fill);
+        slice
+    }
+
+    pub(super) fn prepare_from(&mut self, src: &[u8], misalign: usize) -> &mut [u8] {
+        let slice = self.prepare_slot(src.len(), misalign);
+        slice.copy_from_slice(src);
+        slice
+    }
+
+    pub(super) fn prepare_pixels_from(&mut self, src: &[Vec4u8], misalign: usize) -> &mut [Vec4u8] {
+        let bytes = self.prepare_from(bytemuck::cast_slice(src), misalign);
+        bytemuck::cast_slice_mut(bytes)
+    }
+
+    pub(super) fn check_guards(&self, ctx: &str) -> &[u8] {
+        if let Some((i, &b)) = self.buf[..self.start]
+            .iter()
+            .enumerate()
+            .find(|&(_, &b)| b != SENTINEL_BYTE)
+        {
+            panic!(
+                "{ctx}: prefix sentinel clobbered at byte {i} (got {b:#x}, expected {SENTINEL_BYTE:#x})"
+            );
+        }
+        if let Some((i, &b)) = self.buf[self.start + self.len..]
+            .iter()
+            .enumerate()
+            .find(|&(_, &b)| b != SENTINEL_BYTE)
+        {
+            panic!(
+                "{ctx}: suffix sentinel clobbered at byte +{i} (got {b:#x}, expected {SENTINEL_BYTE:#x})"
+            );
+        }
+        &self.buf[self.start..self.start + self.len]
+    }
+
+    pub(super) fn check_guards_pixels(&self, ctx: &str) -> &[Vec4u8] {
+        bytemuck::cast_slice(self.check_guards(ctx))
     }
 }
 
@@ -349,12 +609,12 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
     // (varying & constant alpha, aligned STREAM=true & unaligned STREAM=false)
     // and `merge_bgrx_alpha_row_in_place` against `ScalarKernel`.
     let merge_widths: Vec<usize> = if cfg!(miri) {
-        vec![0, 1, 7, 16, 33]
+        vec![0, 1, 7, 16, 33, 64, 65]
     } else {
         (0..=256).chain([300]).collect()
     };
-    let mut merge_dst_bytes = vec![0xAAu8; (300 + 17) * 4];
-    let merge_aligned_off = (64 - (merge_dst_bytes.as_ptr() as usize & 63)) & 63;
+    let mut merge_dst_buf = GuardedUninitBuf::new();
+    let mut merge_ip_buf = GuardedBytes::new();
     for tw in merge_widths {
         let bgrx_src: Vec<Vec4u8> = (0..tw)
             .map(|i| {
@@ -368,28 +628,35 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
             })
             .collect();
         let merge_alpha: Vec<u8> = (0..tw).map(|i| ((i * 37 + tw * 5) & 0xFF) as u8).collect();
-        let mut ref_var = vec![Vec4u8(0, 0, 0, 0); tw];
-        let mut ref_const = vec![Vec4u8(0, 0, 0, 0); tw];
+        let mut ref_var_buf = GuardedUninitBuf::new();
+        let mut ref_const_buf = GuardedUninitBuf::new();
+        // SAFETY: `bgrx_src`, `merge_alpha`, and the prepared destination slices
+        // have matching length `tw`; `STREAM = false` requires no extra alignment.
         unsafe {
             ScalarKernel.merge_bgrx_alpha_row::<false, false>(
                 &bgrx_src,
                 &merge_alpha,
                 0,
-                slice::from_raw_parts_mut(ref_var.as_mut_ptr().cast(), tw),
+                ref_var_buf.prepare_pixels(tw, 0),
             );
             ScalarKernel.merge_bgrx_alpha_row::<false, true>(
                 &bgrx_src,
                 &[],
                 0x7E,
-                slice::from_raw_parts_mut(ref_const.as_mut_ptr().cast(), tw),
+                ref_const_buf.prepare_pixels(tw, 0),
             );
         }
-        for (stream, byte_off) in [(true, merge_aligned_off), (false, merge_aligned_off + 4)] {
-            let dst: &mut [Vec4u8] =
-                bytemuck::cast_slice_mut(&mut merge_dst_bytes[byte_off..byte_off + tw * 4]);
-            dst.fill(Vec4u8(0, 0, 0, 0));
-            let dst_uninit: &mut [MaybeUninit<Vec4u8>] =
-                unsafe { slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), tw) };
+        // SAFETY: `ScalarKernel::merge_bgrx_alpha_row` initialized all `tw` pixels above.
+        let ref_var =
+            unsafe { ref_var_buf.assume_init_pixels_and_check_guards("scalar merge var") };
+        // SAFETY: `ScalarKernel::merge_bgrx_alpha_row` initialized all `tw` pixels above.
+        let ref_const =
+            unsafe { ref_const_buf.assume_init_pixels_and_check_guards("scalar merge const") };
+        for (stream, misalign) in [(true, 0usize), (false, 4usize)] {
+            let dst_uninit = merge_dst_buf.prepare_pixels(tw, misalign);
+            // SAFETY: `bgrx_src`, `merge_alpha`, and `dst_uninit` have length `tw`;
+            // when `stream` is `true`, `misalign == 0` guarantees 64-byte alignment
+            // (`>= K::STREAM_ALIGN`).
             unsafe {
                 if stream && K::STREAM_ALIGN > 1 {
                     kernel.merge_bgrx_alpha_row::<true, false>(
@@ -408,15 +675,14 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
                 }
             }
             kernel.fence_stream();
-            assert_eq!(
-                dst,
-                &ref_var[..],
-                "[{tier_name}] merge_bgrx_alpha_row varying tw={tw} stream={stream}"
-            );
+            let ctx = format!("[{tier_name}] merge_bgrx_alpha_row varying tw={tw} stream={stream}");
+            // SAFETY: `merge_bgrx_alpha_row` initialized all `tw` destination pixels above.
+            let got = unsafe { merge_dst_buf.assume_init_pixels_and_check_guards(&ctx) };
+            assert_eq!(got, ref_var, "{ctx}");
 
-            dst.fill(Vec4u8(0, 0, 0, 0));
-            let dst_uninit: &mut [MaybeUninit<Vec4u8>] =
-                unsafe { slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), tw) };
+            let dst_uninit = merge_dst_buf.prepare_pixels(tw, misalign);
+            // SAFETY: `bgrx_src` and `dst_uninit` have length `tw`; when `stream` is
+            // `true`, `misalign == 0` guarantees 64-byte alignment (`>= K::STREAM_ALIGN`).
             unsafe {
                 if stream && K::STREAM_ALIGN > 1 {
                     kernel.merge_bgrx_alpha_row::<true, true>(&bgrx_src, &[], 0x7E, dst_uninit);
@@ -425,32 +691,25 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
                 }
             }
             kernel.fence_stream();
-            assert_eq!(
-                dst,
-                &ref_const[..],
-                "[{tier_name}] merge_bgrx_alpha_row const tw={tw} stream={stream}"
-            );
+            let ctx = format!("[{tier_name}] merge_bgrx_alpha_row const tw={tw} stream={stream}");
+            // SAFETY: `merge_bgrx_alpha_row` initialized all `tw` destination pixels above.
+            let got = unsafe { merge_dst_buf.assume_init_pixels_and_check_guards(&ctx) };
+            assert_eq!(got, ref_const, "{ctx}");
 
-            dst.copy_from_slice(&bgrx_src);
-            kernel.merge_bgrx_alpha_row_in_place::<false>(dst, &merge_alpha, 0);
-            assert_eq!(
-                dst,
-                &ref_var[..],
-                "[{tier_name}] merge_bgrx_alpha_row_in_place varying tw={tw}"
-            );
+            let dst_ip = merge_ip_buf.prepare_pixels_from(&bgrx_src, misalign);
+            kernel.merge_bgrx_alpha_row_in_place::<false>(dst_ip, &merge_alpha, 0);
+            let ctx = format!("[{tier_name}] merge_bgrx_alpha_row_in_place varying tw={tw}");
+            assert_eq!(merge_ip_buf.check_guards_pixels(&ctx), ref_var, "{ctx}");
 
-            dst.copy_from_slice(&bgrx_src);
-            kernel.merge_bgrx_alpha_row_in_place::<true>(dst, &[], 0x7E);
-            assert_eq!(
-                dst,
-                &ref_const[..],
-                "[{tier_name}] merge_bgrx_alpha_row_in_place const tw={tw}"
-            );
+            let dst_ip = merge_ip_buf.prepare_pixels_from(&bgrx_src, misalign);
+            kernel.merge_bgrx_alpha_row_in_place::<true>(dst_ip, &[], 0x7E);
+            let ctx = format!("[{tier_name}] merge_bgrx_alpha_row_in_place const tw={tw}");
+            assert_eq!(merge_ip_buf.check_guards_pixels(&ctx), ref_const, "{ctx}");
         }
     }
 
     let widths: Vec<usize> = if cfg!(miri) {
-        vec![1, 7, 16, 17, 33]
+        vec![1, 7, 16, 17, 33, 64, 65]
     } else {
         (1..=65)
             .chain([127, 128, 129, 192, 205, 255, 256, 300])
@@ -602,85 +861,73 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
         assert_eq!(a_inv, alp1_s, "[{tier_name}] alpha up inv tw={tw}");
 
         // Unpack BGR3 -> BGRA (constant alpha and varying alpha, both alignments)
-        let mut dst_bytes = vec![MaybeUninit::<u8>::uninit(); (tw + 17) * 4];
-        let aligned_off = (64 - (dst_bytes.as_ptr() as usize & 63)) & 63;
-        for (stream, byte_off) in [(true, aligned_off), (false, aligned_off + 4)] {
-            // SAFETY: `byte_off + tw * 4 <= (tw + 17) * 4` (`aligned_off <= 63`,
-            // `63 + 4 = 67 <= 68 = 17 * 4`), and `Vec4u8` has alignment 1 and size 4.
-            let dst: &mut [MaybeUninit<Vec4u8>] = unsafe {
-                std::slice::from_raw_parts_mut(
-                    dst_bytes
-                        .as_mut_ptr()
-                        .add(byte_off)
-                        .cast::<MaybeUninit<Vec4u8>>(),
-                    tw,
-                )
-            };
-            dst.fill(MaybeUninit::new(Vec4u8(0, 0, 0, 0)));
-            // SAFETY: `aligned_off` aligns `dst` to 64 bytes >= `STREAM_ALIGN`.
+        let mut dst_buf = GuardedUninitBuf::new();
+        for (stream, misalign) in [(true, 0usize), (false, 4usize)] {
+            let dst_uninit = dst_buf.prepare_pixels(tw, misalign);
+            // SAFETY: `bgr0_a` has `tw * 3` bytes, `alp0_a` has `tw` bytes, and
+            // `misalign == 0` guarantees 64-byte alignment when `stream` is `true`.
             unsafe {
                 if stream && K::STREAM_ALIGN > 1 {
-                    kernel.subgreen_bgr3_to_bgra::<true, false>(&bgr0_a, &alp0_a, 0, dst);
+                    kernel.subgreen_bgr3_to_bgra::<true, false>(&bgr0_a, &alp0_a, 0, dst_uninit);
                 } else {
-                    kernel.subgreen_bgr3_to_bgra::<false, false>(&bgr0_a, &alp0_a, 0, dst);
+                    kernel.subgreen_bgr3_to_bgra::<false, false>(&bgr0_a, &alp0_a, 0, dst_uninit);
                 }
             }
-            // SAFETY: `subgreen_bgr3_to_bgra` initialized all `tw` pixels of `dst`.
-            let dst_init = unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<Vec4u8>(), tw) };
-            assert_eq!(
-                dst_init,
-                &raw0[..],
-                "[{tier_name}] unpack varying alpha tw={tw} stream={stream}"
-            );
+            kernel.fence_stream();
+            let ctx = format!("[{tier_name}] unpack varying alpha tw={tw} stream={stream}");
+            // SAFETY: `subgreen_bgr3_to_bgra` initialized all `tw` pixels above.
+            let dst_init = unsafe { dst_buf.assume_init_pixels_and_check_guards(&ctx) };
+            assert_eq!(dst_init, &raw0[..], "{ctx}");
 
             for ca in [0x00u8, 0x7E, 0xFF] {
-                dst.fill(MaybeUninit::new(Vec4u8(0, 0, 0, 0)));
-                // SAFETY: `aligned_off` aligns `dst` to 64 bytes >= `STREAM_ALIGN`.
+                let dst_uninit = dst_buf.prepare_pixels(tw, misalign);
+                // SAFETY: `bgr0_a` has `tw * 3` bytes and `misalign == 0` guarantees
+                // 64-byte alignment when `stream` is `true`.
                 unsafe {
                     if stream && K::STREAM_ALIGN > 1 {
-                        kernel.subgreen_bgr3_to_bgra::<true, true>(&bgr0_a, &[], ca, dst);
+                        kernel.subgreen_bgr3_to_bgra::<true, true>(&bgr0_a, &[], ca, dst_uninit);
                     } else {
-                        kernel.subgreen_bgr3_to_bgra::<false, true>(&bgr0_a, &[], ca, dst);
+                        kernel.subgreen_bgr3_to_bgra::<false, true>(&bgr0_a, &[], ca, dst_uninit);
                     }
                 }
-                // SAFETY: `subgreen_bgr3_to_bgra` initialized all `tw` pixels of `dst`.
-                let dst_init =
-                    unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<Vec4u8>(), tw) };
+                kernel.fence_stream();
+                let ctx =
+                    format!("[{tier_name}] unpack const alpha {ca:#04x} tw={tw} stream={stream}");
+                // SAFETY: `subgreen_bgr3_to_bgra` initialized all `tw` pixels above.
+                let dst_init = unsafe { dst_buf.assume_init_pixels_and_check_guards(&ctx) };
                 for (got, exp) in dst_init.iter().zip(&raw0) {
-                    assert_eq!(
-                        *got,
-                        Vec4u8(exp.0, exp.1, exp.2, ca),
-                        "[{tier_name}] unpack const alpha {ca:#04x} tw={tw}"
-                    );
+                    assert_eq!(*got, Vec4u8(exp.0, exp.1, exp.2, ca), "{ctx}");
                 }
             }
 
             // Splat row
             let px = Vec4u8(0x11, 0x22, 0x33, 0x44);
-            // SAFETY: `aligned_off` aligns `dst` to 64 bytes >= `STREAM_ALIGN`.
+            let dst_uninit = dst_buf.prepare_pixels(tw, misalign);
+            // SAFETY: `misalign == 0` guarantees 64-byte alignment when `stream` is `true`.
             unsafe {
                 if stream && K::STREAM_ALIGN > 1 {
-                    kernel.splat_row::<true>(dst, px);
+                    kernel.splat_row::<true>(dst_uninit, px);
                 } else {
-                    kernel.splat_row::<false>(dst, px);
+                    kernel.splat_row::<false>(dst_uninit, px);
                 }
             }
-            // SAFETY: `splat_row` initialized all `tw` pixels of `dst`.
-            let dst_init = unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<Vec4u8>(), tw) };
-            assert!(
-                dst_init.iter().all(|&p| p == px),
-                "[{tier_name}] splat_row tw={tw}"
-            );
+            kernel.fence_stream();
+            let ctx = format!("[{tier_name}] splat_row tw={tw} stream={stream}");
+            // SAFETY: `splat_row` initialized all `tw` pixels above.
+            let dst_init = unsafe { dst_buf.assume_init_pixels_and_check_guards(&ctx) };
+            assert!(dst_init.iter().all(|&p| p == px), "{ctx}");
 
             // Streaming row copy (`tw % 16 == 0` and aligned `dst`)
             if stream && tw.is_multiple_of(16) {
-                dst.fill(MaybeUninit::new(Vec4u8(0, 0, 0, 0)));
-                // SAFETY: `aligned_off` aligns `dst` to 64 bytes >= `STREAM_ALIGN` and `tw % 16 == 0`.
-                unsafe { kernel.copy_row_stream(&raw0, dst) };
-                // SAFETY: `copy_row_stream` initialized all `tw` pixels of `dst`.
-                let dst_init =
-                    unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<Vec4u8>(), tw) };
-                assert_eq!(dst_init, &raw0[..], "[{tier_name}] copy_row_stream tw={tw}");
+                let dst_uninit = dst_buf.prepare_pixels(tw, misalign);
+                // SAFETY: `raw0.len() == tw`, `tw % 16 == 0`, and `misalign == 0`
+                // guarantees 64-byte alignment (`>= K::STREAM_ALIGN`).
+                unsafe { kernel.copy_row_stream(&raw0, dst_uninit) };
+                kernel.fence_stream();
+                let ctx = format!("[{tier_name}] copy_row_stream tw={tw}");
+                // SAFETY: `copy_row_stream` initialized all `tw` pixels above.
+                let dst_init = unsafe { dst_buf.assume_init_pixels_and_check_guards(&ctx) };
+                assert_eq!(dst_init, &raw0[..], "{ctx}");
             }
         }
         kernel.fence_stream();
@@ -711,7 +958,7 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
     // Verify `row_sub3_inverse` on arbitrary (including non-multiple-of-3) byte
     // lengths across `0..=65` and the `192 B` / `48 B` AVX-512 loop boundaries.
     let inv_lens: Vec<usize> = if cfg!(miri) {
-        vec![0, 1, 2, 3, 7, 15, 16, 17, 48, 65]
+        vec![0, 1, 2, 3, 7, 15, 16, 17, 48, 65, 192, 195]
     } else {
         (0..=65usize)
             .chain([
@@ -770,10 +1017,10 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
     // `row_sub3_inverse`, `row_subup3_inverse`, `subgreen_bgr3_to_bgra`, and
     // fused `row_up_subgreen_bgr3_to_bgra` (all `STREAM`/`CONST_ALPHA`/
     // `WRITE_DEC` combinations + aligned/unaligned `dst`).
-    let mut sweep_dst_bytes = vec![0xAAu8; (300 + 17) * 4];
-    let sweep_aligned_off = (64 - (sweep_dst_bytes.as_ptr() as usize & 63)) & 63;
+    let mut sweep_dst_buf = GuardedUninitBuf::new();
+    let mut sweep_dec_buf = GuardedBytes::new();
     let sweep_widths: Vec<usize> = if cfg!(miri) {
-        vec![0, 1, 2, 7, 15, 16, 17, 33]
+        vec![0, 1, 2, 7, 15, 16, 17, 33, 64, 65]
     } else {
         (0..=256usize).chain([300]).collect()
     };
@@ -863,18 +1110,13 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
         // `subgreen_bgr3_to_bgra` and fused `row_up_subgreen_bgr3_to_bgra`
         // across all `STREAM`/`CONST_ALPHA`/`WRITE_DEC` combinations and both
         // aligned and unaligned destinations.
-        let mut dec_buf = vec![0x77u8; row_b];
-        for (stream, byte_off) in [(true, sweep_aligned_off), (false, sweep_aligned_off + 4)] {
-            let dst: &mut [Vec4u8] =
-                bytemuck::cast_slice_mut(&mut sweep_dst_bytes[byte_off..byte_off + tw * 4]);
+        for (stream, misalign) in [(true, 0usize), (false, 4usize)] {
             let do_stream = stream && K::STREAM_ALIGN > 1;
 
             // 1. `subgreen_bgr3_to_bgra` varying alpha & const alpha
-            dst.fill(Vec4u8(0, 0, 0, 0));
-            // SAFETY: `dst` is valid for `tw` `Vec4u8` values.
-            let dst_u: &mut [MaybeUninit<Vec4u8>] =
-                unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), tw) };
-            // SAFETY: `sweep_aligned_off` aligns `dst_u` to 64 bytes >= `STREAM_ALIGN`.
+            let dst_u = sweep_dst_buf.prepare_pixels(tw, misalign);
+            // SAFETY: Input slices match `tw`; `misalign == 0` guarantees
+            // 64-byte alignment when `do_stream` is `true`.
             unsafe {
                 if do_stream {
                     kernel.subgreen_bgr3_to_bgra::<true, false>(&bgr1_s, &alp1_s, 0, dst_u);
@@ -882,20 +1124,19 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
                     kernel.subgreen_bgr3_to_bgra::<false, false>(&bgr1_s, &alp1_s, 0, dst_u);
                 }
             }
-            assert_eq!(
-                dst,
-                &raw1[..],
-                "[{tier_name}] sweep subgreen_bgr3_to_bgra var tw={tw} stream={stream}"
-            );
+            kernel.fence_stream();
+            let ctx =
+                format!("[{tier_name}] sweep subgreen_bgr3_to_bgra var tw={tw} stream={stream}");
+            // SAFETY: `subgreen_bgr3_to_bgra` initialized all `tw` pixels above.
+            let dst = unsafe { sweep_dst_buf.assume_init_pixels_and_check_guards(&ctx) };
+            assert_eq!(dst, &raw1[..], "{ctx}");
 
             // Alternate `const_alpha` between `0x00` (even `tw`, catching any
             // leaked non-zero alpha byte from unmasked 64 B loads) and `0xC3`.
             let ca_unpack = if tw.is_multiple_of(2) { 0x00u8 } else { 0xC3u8 };
-            dst.fill(Vec4u8(0, 0, 0, 0));
-            // SAFETY: `dst` is valid for `tw` `Vec4u8` values.
-            let dst_u: &mut [MaybeUninit<Vec4u8>] =
-                unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), tw) };
-            // SAFETY: `sweep_aligned_off` aligns `dst_u` to 64 bytes >= `STREAM_ALIGN`.
+            let dst_u = sweep_dst_buf.prepare_pixels(tw, misalign);
+            // SAFETY: Input slices match `tw`; `misalign == 0` guarantees
+            // 64-byte alignment when `do_stream` is `true`.
             unsafe {
                 if do_stream {
                     kernel.subgreen_bgr3_to_bgra::<true, true>(&bgr1_s, &[], ca_unpack, dst_u);
@@ -903,32 +1144,26 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
                     kernel.subgreen_bgr3_to_bgra::<false, true>(&bgr1_s, &[], ca_unpack, dst_u);
                 }
             }
+            kernel.fence_stream();
+            let ctx =
+                format!("[{tier_name}] sweep subgreen_bgr3_to_bgra const tw={tw} stream={stream}");
+            // SAFETY: `subgreen_bgr3_to_bgra` initialized all `tw` pixels above.
+            let dst = unsafe { sweep_dst_buf.assume_init_pixels_and_check_guards(&ctx) };
             for (got, exp) in dst.iter().zip(&raw1) {
-                assert_eq!(
-                    *got,
-                    Vec4u8(exp.0, exp.1, exp.2, ca_unpack),
-                    "[{tier_name}] sweep subgreen_bgr3_to_bgra const tw={tw} stream={stream}"
-                );
+                assert_eq!(*got, Vec4u8(exp.0, exp.1, exp.2, ca_unpack), "{ctx}");
             }
 
             // 2. Fused `row_up_subgreen_bgr3_to_bgra` (`WRITE_DEC = true/false`,
             //    `CONST_ALPHA = true/false`, `STREAM = true/false`).
             for write_dec in [true, false] {
-                dec_buf.fill(0x77);
-                dst.fill(Vec4u8(0, 0, 0, 0));
-                // SAFETY: `dst` is valid for `tw` `Vec4u8` values.
-                let dst_u: &mut [MaybeUninit<Vec4u8>] =
-                    unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), tw) };
-                // SAFETY: `sweep_aligned_off` aligns `dst_u` to 64 bytes >= `STREAM_ALIGN`.
+                let dec_buf = sweep_dec_buf.prepare_filled(row_b, misalign, 0x77);
+                let dst_u = sweep_dst_buf.prepare_pixels(tw, misalign);
+                // SAFETY: Input/output slices match `tw`/`row_b`; `misalign == 0`
+                // guarantees 64-byte alignment when `do_stream` is `true`.
                 unsafe {
                     match (do_stream, write_dec) {
                         (true, true) => kernel.row_up_subgreen_bgr3_to_bgra::<true, false, true>(
-                            &up_s,
-                            &bgr0_s,
-                            &mut dec_buf,
-                            &alp1_s,
-                            0,
-                            dst_u,
+                            &up_s, &bgr0_s, dec_buf, &alp1_s, 0, dst_u,
                         ),
                         (true, false) => kernel.row_up_subgreen_bgr3_to_bgra::<true, false, false>(
                             &up_s,
@@ -939,12 +1174,7 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
                             dst_u,
                         ),
                         (false, true) => kernel.row_up_subgreen_bgr3_to_bgra::<false, false, true>(
-                            &up_s,
-                            &bgr0_s,
-                            &mut dec_buf,
-                            &alp1_s,
-                            0,
-                            dst_u,
+                            &up_s, &bgr0_s, dec_buf, &alp1_s, 0, dst_u,
                         ),
                         (false, false) => kernel
                             .row_up_subgreen_bgr3_to_bgra::<false, false, false>(
@@ -957,36 +1187,34 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
                             ),
                     }
                 }
-                assert_eq!(
-                    dst,
-                    &raw1[..],
+                kernel.fence_stream();
+                let ctx = format!(
                     "[{tier_name}] sweep fused up var tw={tw} stream={stream} wd={write_dec}"
                 );
+                // SAFETY: `row_up_subgreen_bgr3_to_bgra` initialized all `tw` pixels above.
+                let dst = unsafe { sweep_dst_buf.assume_init_pixels_and_check_guards(&ctx) };
+                assert_eq!(dst, &raw1[..], "{ctx}");
+                let dec_checked = sweep_dec_buf.check_guards(&ctx);
                 if write_dec {
-                    assert_eq!(
-                        dec_buf, bgr1_s,
-                        "[{tier_name}] sweep fused up var cur_dec tw={tw} stream={stream}"
-                    );
+                    assert_eq!(dec_checked, bgr1_s.as_slice(), "{ctx} cur_dec");
                 } else {
                     assert!(
-                        dec_buf.iter().all(|&b| b == 0x77),
-                        "[{tier_name}] sweep fused up var touched cur_dec when wd=false tw={tw}"
+                        dec_checked.iter().all(|&b| b == 0x77),
+                        "{ctx}: touched cur_dec when wd=false"
                     );
                 }
 
                 let ca_up = if tw.is_multiple_of(2) { 0x00u8 } else { 0x9Du8 };
-                dec_buf.fill(0x77);
-                dst.fill(Vec4u8(0, 0, 0, 0));
-                // SAFETY: `dst` is valid for `tw` `Vec4u8` values.
-                let dst_u: &mut [MaybeUninit<Vec4u8>] =
-                    unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), tw) };
-                // SAFETY: `sweep_aligned_off` aligns `dst_u` to 64 bytes >= `STREAM_ALIGN`.
+                let dec_buf = sweep_dec_buf.prepare_filled(row_b, misalign, 0x77);
+                let dst_u = sweep_dst_buf.prepare_pixels(tw, misalign);
+                // SAFETY: Input/output slices match `tw`/`row_b`; `misalign == 0`
+                // guarantees 64-byte alignment when `do_stream` is `true`.
                 unsafe {
                     match (do_stream, write_dec) {
                         (true, true) => kernel.row_up_subgreen_bgr3_to_bgra::<true, true, true>(
                             &up_s,
                             &bgr0_s,
-                            &mut dec_buf,
+                            dec_buf,
                             &[],
                             ca_up,
                             dst_u,
@@ -1002,7 +1230,7 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
                         (false, true) => kernel.row_up_subgreen_bgr3_to_bgra::<false, true, true>(
                             &up_s,
                             &bgr0_s,
-                            &mut dec_buf,
+                            dec_buf,
                             &[],
                             ca_up,
                             dst_u,
@@ -1018,18 +1246,18 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
                             ),
                     }
                 }
+                kernel.fence_stream();
+                let ctx = format!(
+                    "[{tier_name}] sweep fused up const tw={tw} stream={stream} wd={write_dec}"
+                );
+                // SAFETY: `row_up_subgreen_bgr3_to_bgra` initialized all `tw` pixels above.
+                let dst = unsafe { sweep_dst_buf.assume_init_pixels_and_check_guards(&ctx) };
                 for (got, exp) in dst.iter().zip(&raw1) {
-                    assert_eq!(
-                        *got,
-                        Vec4u8(exp.0, exp.1, exp.2, ca_up),
-                        "[{tier_name}] sweep fused up const tw={tw} stream={stream} wd={write_dec}"
-                    );
+                    assert_eq!(*got, Vec4u8(exp.0, exp.1, exp.2, ca_up), "{ctx}");
                 }
+                let dec_checked = sweep_dec_buf.check_guards(&ctx);
                 if write_dec {
-                    assert_eq!(
-                        dec_buf, bgr1_s,
-                        "[{tier_name}] sweep fused up const cur_dec tw={tw} stream={stream}"
-                    );
+                    assert_eq!(dec_checked, bgr1_s.as_slice(), "{ctx} cur_dec");
                 }
             }
         }
@@ -1173,7 +1401,7 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
     // single-pixel RGB and alpha-only diffs across all 1/4/8/16/32/64 vector
     // boundaries, and multi-chunk dirty spans.
     let diff_widths: Vec<usize> = if cfg!(miri) {
-        vec![0, 1, 7, 16, 17, 33, 65]
+        vec![0, 1, 7, 16, 17, 33, 64, 65]
     } else {
         (0..=256usize).chain([300]).collect()
     };
@@ -1330,10 +1558,12 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
     }
 
     let scan_widths: &[usize] = if cfg!(miri) {
-        &[1, 2, 7, 16, 17, 33]
+        &[1, 2, 7, 16, 17, 33, 64, 65]
     } else {
         &[1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 128]
     };
+    let mut scan_dst_s = GuardedUninitBuf::new();
+    let mut scan_dst_k = GuardedUninitBuf::new();
     for &tw in scan_widths {
         // `copy_and_scan_row` parity with `ScalarKernel` across solid,
         // garbage-X, translucent, and single-pixel diff inputs.
@@ -1343,26 +1573,33 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
         for (i, px) in row_xrgb.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             *px = [0x12, 0x34, 0x56, (i.wrapping_mul(29) & 0xFF) as u8];
         }
-        let (mut dst_s, mut dst_k) = (vec![0xAAu8; tw * 4], vec![0xAAu8; tw * 4]);
         let r_s = unsafe {
             ScalarKernel.copy_and_scan_row::<false>(
                 row_xrgb.as_ptr(),
-                dst_s.as_mut_ptr(),
+                scan_dst_s.prepare_bytes(tw * 4, 0).as_mut_ptr().cast(),
                 tw,
                 first_opq,
             )
         };
         let r_k = unsafe {
-            kernel.copy_and_scan_row::<false>(row_xrgb.as_ptr(), dst_k.as_mut_ptr(), tw, first_opq)
+            kernel.copy_and_scan_row::<false>(
+                row_xrgb.as_ptr(),
+                scan_dst_k.prepare_bytes(tw * 4, 4).as_mut_ptr().cast(),
+                tw,
+                first_opq,
+            )
         };
         assert_eq!(r_s, (true, true));
         assert_eq!(
             r_k, r_s,
             "[{tier_name}] copy_and_scan_row xrgb solid tw={tw}"
         );
+        let ctx = format!("[{tier_name}] copy_and_scan_row raw X bytes tw={tw}");
+        // SAFETY: `copy_and_scan_row` initialized all `tw * 4` bytes above.
         assert_eq!(
-            dst_k, row_xrgb,
-            "[{tier_name}] copy_and_scan_row raw X bytes tw={tw}"
+            unsafe { scan_dst_k.assume_init_bytes_and_check_guards(&ctx) },
+            row_xrgb.as_slice(),
+            "{ctx}"
         );
 
         let mut row_argb = vec![0u8; tw * 4];
@@ -1375,40 +1612,62 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
             let r_s = unsafe {
                 ScalarKernel.copy_and_scan_row::<true>(
                     alt.as_ptr(),
-                    dst_s.as_mut_ptr(),
+                    scan_dst_s.prepare_bytes(tw * 4, 0).as_mut_ptr().cast(),
                     tw,
                     first_opq,
                 )
             };
             let r_k = unsafe {
-                kernel.copy_and_scan_row::<true>(alt.as_ptr(), dst_k.as_mut_ptr(), tw, first_opq)
+                kernel.copy_and_scan_row::<true>(
+                    alt.as_ptr(),
+                    scan_dst_k.prepare_bytes(tw * 4, 4).as_mut_ptr().cast(),
+                    tw,
+                    first_opq,
+                )
             };
             assert_eq!(r_s, (false, false));
             assert_eq!(
                 r_k, r_s,
                 "[{tier_name}] copy_and_scan_row argb fe tw={tw} pos={pos}"
             );
-            assert_eq!(dst_k, alt);
+            let ctx = format!("[{tier_name}] copy_and_scan_row argb fe tw={tw} pos={pos}");
+            // SAFETY: `copy_and_scan_row` initialized all `tw * 4` bytes above.
+            assert_eq!(
+                unsafe { scan_dst_k.assume_init_bytes_and_check_guards(&ctx) },
+                alt.as_slice(),
+                "{ctx}"
+            );
 
             alt[pos * 4 + 3] = 0xFF;
             alt[pos * 4] ^= 0x01;
             let r_s = unsafe {
                 ScalarKernel.copy_and_scan_row::<true>(
                     alt.as_ptr(),
-                    dst_s.as_mut_ptr(),
+                    scan_dst_s.prepare_bytes(tw * 4, 0).as_mut_ptr().cast(),
                     tw,
                     first_opq,
                 )
             };
             let r_k = unsafe {
-                kernel.copy_and_scan_row::<true>(alt.as_ptr(), dst_k.as_mut_ptr(), tw, first_opq)
+                kernel.copy_and_scan_row::<true>(
+                    alt.as_ptr(),
+                    scan_dst_k.prepare_bytes(tw * 4, 4).as_mut_ptr().cast(),
+                    tw,
+                    first_opq,
+                )
             };
             assert_eq!(r_s, (false, true));
             assert_eq!(
                 r_k, r_s,
                 "[{tier_name}] copy_and_scan_row argb rgb diff tw={tw} pos={pos}"
             );
-            assert_eq!(dst_k, alt);
+            let ctx = format!("[{tier_name}] copy_and_scan_row argb rgb diff tw={tw} pos={pos}");
+            // SAFETY: `copy_and_scan_row` initialized all `tw * 4` bytes above.
+            assert_eq!(
+                unsafe { scan_dst_k.assume_init_bytes_and_check_guards(&ctx) },
+                alt.as_slice(),
+                "{ctx}"
+            );
         }
         let mut row_tr = vec![0u8; tw * 4];
         for px in row_tr.as_chunks_mut::<4>().0 {
@@ -1417,20 +1676,31 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
         let r_s = unsafe {
             ScalarKernel.copy_and_scan_row::<true>(
                 row_tr.as_ptr(),
-                dst_s.as_mut_ptr(),
+                scan_dst_s.prepare_bytes(tw * 4, 0).as_mut_ptr().cast(),
                 tw,
                 first_tr,
             )
         };
         let r_k = unsafe {
-            kernel.copy_and_scan_row::<true>(row_tr.as_ptr(), dst_k.as_mut_ptr(), tw, first_tr)
+            kernel.copy_and_scan_row::<true>(
+                row_tr.as_ptr(),
+                scan_dst_k.prepare_bytes(tw * 4, 4).as_mut_ptr().cast(),
+                tw,
+                first_tr,
+            )
         };
         assert_eq!(r_s, (true, false));
         assert_eq!(
             r_k, r_s,
             "[{tier_name}] copy_and_scan_row argb solid tr tw={tw}"
         );
-        assert_eq!(dst_k, row_tr);
+        let ctx = format!("[{tier_name}] copy_and_scan_row argb solid tr tw={tw}");
+        // SAFETY: `copy_and_scan_row` initialized all `tw * 4` bytes above.
+        assert_eq!(
+            unsafe { scan_dst_k.assume_init_bytes_and_check_guards(&ctx) },
+            row_tr.as_slice(),
+            "{ctx}"
+        );
     }
 
     // Palette SIMD validation, packing, and 1/2/4/8-bpp row decoding
@@ -1467,7 +1737,7 @@ fn verify_bimodal_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str
     //    all-smooth, all-sharp, and pseudo-random multi-band rows.
     let mut rng = 0xB10D_A17E_575A_FE01u64;
     let bimodal_widths: Vec<usize> = if cfg!(miri) {
-        vec![2, 3, 4, 5, 8, 9, 16, 17, 33]
+        vec![2, 3, 4, 5, 8, 9, 16, 17, 33, 64, 65]
     } else {
         (2..=129usize).collect()
     };
@@ -1787,15 +2057,15 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
     }
 
     // 2. `copy_bytes_stream` across lengths `0..=65, 127, 128, 129, 255, 256, 300`
-    //    and 64B-relative destination alignments with sentinel guard bytes.
+    //    and all 64B-relative destination alignments with genuinely uninitialized
+    //    destinations and sentinel guard bytes.
     let mut src_buf = vec![0u8; 512];
     for (i, b) in src_buf.iter_mut().enumerate() {
         *b = ((i * 53 + 17) & 0xFF) as u8;
     }
-    let mut dst_buf = vec![0xA5u8; 640];
-    let base_align = (64 - (dst_buf.as_ptr() as usize & 63)) & 63;
+    let mut dst_buf = GuardedUninitBuf::new();
     let lengths: Vec<usize> = if cfg!(miri) {
-        vec![0, 1, 7, 16, 31, 63, 64, 65, 128, 256, 300]
+        vec![0, 1, 7, 15, 16, 17, 32, 33, 64, 65, 128, 300]
     } else {
         (0..=65).chain([127, 128, 129, 255, 256, 300]).collect()
     };
@@ -1805,32 +2075,23 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
         &[0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63]
     };
     for &dst_misalign in align_offsets {
-        let dst_off = 64 + base_align + dst_misalign;
         let src_off = (dst_misalign * 7) % 61;
         for &len in &lengths {
-            dst_buf.fill(0xA5);
-            // SAFETY: `src_off + len <= 512`, `dst_off + len <= 640`, non-overlapping.
+            let dst_uninit = dst_buf.prepare_bytes(len, dst_misalign);
+            // SAFETY: `src_off + len <= 512`, `dst_uninit` is writable for `len`
+            // bytes, and `src_buf` and `dst_buf` are disjoint allocations.
             unsafe {
                 kernel.copy_bytes_stream(
                     src_buf.as_ptr().add(src_off),
-                    dst_buf.as_mut_ptr().add(dst_off),
+                    dst_uninit.as_mut_ptr().cast(),
                     len,
                 );
             }
             kernel.fence_stream();
-            assert!(
-                dst_buf[..dst_off].iter().all(|&b| b == 0xA5),
-                "[{tier_name}] copy_bytes_stream clobbered prefix len={len} misalign={dst_misalign}"
-            );
-            assert_eq!(
-                &dst_buf[dst_off..dst_off + len],
-                &src_buf[src_off..src_off + len],
-                "[{tier_name}] copy_bytes_stream payload mismatch len={len} misalign={dst_misalign}"
-            );
-            assert!(
-                dst_buf[dst_off + len..].iter().all(|&b| b == 0xA5),
-                "[{tier_name}] copy_bytes_stream clobbered suffix len={len} misalign={dst_misalign}"
-            );
+            let ctx = format!("[{tier_name}] copy_bytes_stream len={len} misalign={dst_misalign}");
+            // SAFETY: `copy_bytes_stream` initialized all `len` destination bytes above.
+            let got = unsafe { dst_buf.assume_init_bytes_and_check_guards(&ctx) };
+            assert_eq!(got, &src_buf[src_off..src_off + len], "{ctx}");
         }
     }
 }
@@ -1838,7 +2099,7 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
 #[inline(always)]
 fn verify_palette_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str) {
     let widths: Vec<usize> = if cfg!(miri) {
-        vec![1, 7, 16, 17, 33]
+        vec![1, 7, 16, 17, 33, 64, 65]
     } else {
         (1..=65).chain([127, 128, 129, 255, 256, 300]).collect()
     };
@@ -1850,7 +2111,7 @@ fn verify_palette_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str
         &[2, 3, 4, 5, 15, 16, 17, 128, 255, 256]
     };
     let val_lens: &[usize] = if cfg!(miri) {
-        &[0, 1, 16, 33]
+        &[0, 1, 16, 33, 64, 129]
     } else {
         &[0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 131]
     };
@@ -1975,8 +2236,7 @@ fn verify_palette_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str
             // Decode with both aligned (`idx_pos = 0`) and unaligned (`idx_pos = 1..=7`)
             // offsets, and both aligned+streaming (`STREAM = true` when `tw % 16 == 0`)
             // and unaligned (`STREAM = false`) output buffers.
-            let mut dst_bytes = vec![0xAAu8; (tw + 17) * 4];
-            let aligned_off = (64 - (dst_bytes.as_ptr() as usize & 63)) & 63;
+            let mut dst_buf = GuardedUninitBuf::new();
             let mut exp_row = vec![MaybeUninit::uninit(); tw];
 
             let idx_offsets: &[usize] = if cfg!(miri) {
@@ -2028,21 +2288,15 @@ fn verify_palette_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str
                 let can_stream =
                     K::STREAM_ALIGN > 1 && tw.is_multiple_of(16) && idx_pos.is_multiple_of(8);
                 let modes: &[(bool, usize)] = if can_stream {
-                    &[(true, aligned_off), (false, aligned_off + 4)]
+                    &[(true, 0usize), (false, 4usize)]
                 } else {
-                    &[(false, aligned_off), (false, aligned_off + 4)]
+                    &[(false, 0usize), (false, 4usize)]
                 };
-                for &(stream, byte_off) in modes {
-                    let dst: &mut [Vec4u8] =
-                        bytemuck::cast_slice_mut(&mut dst_bytes[byte_off..byte_off + tw * 4]);
-                    dst.fill(Vec4u8(0, 0, 0, 0));
-                    // SAFETY: Reinterpreting `&mut [Vec4u8]` as `&mut [MaybeUninit<Vec4u8>]`
-                    // where every slot is written with an initialized `Vec4u8` below.
-                    let dst_uninit: &mut [MaybeUninit<Vec4u8>] = unsafe {
-                        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len())
-                    };
+                for &(stream, misalign) in modes {
+                    let dst_uninit = dst_buf.prepare_pixels(tw, misalign);
                     // SAFETY: `packed_k` holds `total_px >= idx_pos + tw` valid indices,
-                    // and `aligned_off` aligns `dst_uninit` to 64 B >= `K::STREAM_ALIGN`.
+                    // and when `stream` is `true`, `misalign == 0` guarantees 64-byte
+                    // alignment, `tw % 16 == 0`, and `idx_pos % 8 == 0`.
                     unsafe {
                         if n_colors <= 2 {
                             if stream {
@@ -2091,11 +2345,12 @@ fn verify_palette_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str
                     if stream {
                         kernel.fence_stream();
                     }
-                    assert_eq!(
-                        dst,
-                        &exp_init[..],
+                    let ctx = format!(
                         "[{tier_name}] decode_palette n_colors={n_colors} tw={tw} idx_pos={idx_pos} stream={stream}"
                     );
+                    // SAFETY: `decode_palette_*bpp_row` initialized all `tw` pixels above.
+                    let dst = unsafe { dst_buf.assume_init_pixels_and_check_guards(&ctx) };
+                    assert_eq!(dst, &exp_init[..], "{ctx}");
                 }
             }
         }
@@ -2230,6 +2485,12 @@ fn verify_palette_tile_decode<K: RowKernel>(kernel: K, tier_name: &str) {
                             )
                         };
                         dst_px.fill(MaybeUninit::new(sentinel));
+                        // Leave the destination tile interior genuinely uninitialized so Miri
+                        // catches any uninitialized read inside palette tile decode.
+                        for ry in y0..(y0 + th) {
+                            let row_start = ry * stride_px + x0;
+                            dst_px[row_start..row_start + tw].fill(MaybeUninit::uninit());
+                        }
                         let dst_base_addr = dst_px.as_ptr() as usize + (y0 * stride_px + x0) * 4;
                         let mut full_view =
                             TileViewMut::from_slice(dst_px, stride_px, y0 + th + 1, stride_px);
