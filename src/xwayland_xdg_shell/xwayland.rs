@@ -145,6 +145,7 @@ impl XwmHandler for WprsState {
             let dh = self.compositor_state.dh.clone();
             let seat = self.compositor_state.seat.clone();
             clear_seat_focus_and_selection(&dh, &seat, self);
+            self.release_all_pressed_keys().log_and_ignore(loc!());
         }
 
         if !window.is_override_redirect() && window.alive() {

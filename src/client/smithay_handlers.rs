@@ -103,7 +103,7 @@ use crate::serialization::wayland::DragEnter;
 use crate::serialization::wayland::KeyInner;
 use crate::serialization::wayland::KeyState;
 use crate::serialization::wayland::KeyboardEvent;
-use crate::serialization::wayland::ModifierState;
+use crate::serialization::wayland::RawModifiers as SerRawModifiers;
 use crate::serialization::wayland::Output;
 use crate::serialization::wayland::OutputEvent;
 use crate::serialization::wayland::OutputInfo;
@@ -628,25 +628,23 @@ impl KeyboardHandler for WprsClientState {
             )));
     }
 
-    #[instrument(
-        skip(self, _conn, _qh, _keyboard, _serial, _raw_modifiers),
-        level = "debug"
-    )]
+    #[instrument(skip(self, _conn, _qh, _keyboard, _modifiers), level = "debug")]
     fn update_modifiers(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _keyboard: &WlKeyboard,
-        _serial: u32,
-        modifiers: Modifiers,
-        _raw_modifiers: RawModifiers,
+        serial: u32,
+        _modifiers: Modifiers,
+        raw_modifiers: RawModifiers,
         variant: u32,
     ) {
         self.serializer
             .writer()
             .send(SendType::Object(Event::KeyboardEvent(
                 KeyboardEvent::Modifiers {
-                    modifier_state: ModifierState::from_sctk(modifiers),
+                    serial,
+                    raw_modifiers: SerRawModifiers::from_sctk(raw_modifiers),
                     layout_index: variant,
                 },
             )));

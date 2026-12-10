@@ -31,6 +31,7 @@ use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::compositor::SurfaceData;
@@ -195,13 +196,9 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
             session.remove_surface(surface_state.id);
         }
     });
+    // Seat and selection focus were already cleared in
+    // `CompositorHandler::destroyed` before Smithay cloned `destruction_hooks`.
     state.on_dnd_surface_destroyed(surface);
-    if state.seat.get_keyboard().is_some_and(|kbd| {
-        kbd.current_focus()
-            .is_none_or(|f| &f == surface || !f.is_alive())
-    }) {
-        state.data_device_state.set_selection_focus(&state.dh, None);
-    }
 }
 
 pub struct WprsServerState {
@@ -245,6 +242,21 @@ pub struct WprsServerState {
 impl PipePumpHost for WprsServerState {
     fn pipe_pump_mut(&mut self) -> &mut PipePump<Self> {
         &mut self.pipe_pump
+    }
+}
+
+impl Drop for WprsServerState {
+    fn drop(&mut self) {
+        // Break Smithay's `Seat <-> WlSurface` focus reference cycle:
+        // `smithay::wayland::seat::keyboard::enter_internal` registers a
+        // surface destruction hook capturing a strong `Seat` clone while
+        // `KeyboardHandle` and `TextInputHandle` retain the focused
+        // `WlSurface`, leaking `Seat` and its `xkb_keymap` if a surface is
+        // still focused when `WprsServerState` drops.
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+        }
+        self.data_device_state.set_selection_focus(&self.dh, None);
     }
 }
 

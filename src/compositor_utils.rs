@@ -18,6 +18,10 @@ use std::time::Duration;
 
 use smithay::backend::input::Axis;
 use smithay::backend::input::InputTime;
+use smithay::input::Seat;
+use smithay::input::SeatHandler;
+use smithay::input::keyboard::KeyboardTarget;
+use smithay::input::keyboard::XkbContext;
 use smithay::input::pointer::AxisFrame;
 use smithay::output::Mode;
 use smithay::output::Output;
@@ -45,6 +49,7 @@ use crate::serialization::geometry::Rectangle as SerRectangle;
 use crate::serialization::wayland::AxisScroll;
 use crate::serialization::wayland::AxisSource;
 use crate::serialization::wayland::OutputInfo;
+use crate::serialization::wayland::RawModifiers;
 use crate::serialization::wayland::ViewportState;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
@@ -365,6 +370,40 @@ pub fn build_axis_frame(
         }
     }
     axis_frame
+}
+
+/// Evdev keycodes for standard modifier keys (see `linux/input-event-codes.h`).
+const MODIFIER_KEYCODES: [u32; 8] = [
+    /* KEY_LEFTCTRL */ 29, /* KEY_RIGHTCTRL */ 97, /* KEY_LEFTALT */ 56,
+    /* KEY_RIGHTALT */ 100, /* KEY_LEFTMETA */ 125, /* KEY_RIGHTMETA */ 126,
+    /* KEY_LEFTSHIFT */ 42, /* KEY_RIGHTSHIFT */ 54,
+];
+
+/// Returns whether an evdev keycode is a standard modifier key that should be
+/// applied before non-modifier held keys during `wl_keyboard.enter`.
+pub fn is_modifier_keycode(keycode: u32) -> bool {
+    MODIFIER_KEYCODES.contains(&keycode)
+}
+
+/// Synchronizes Smithay's keyboard modifier and layout state from host
+/// `wl_keyboard.modifiers` raw bitmasks without injecting synthetic
+/// `KEY_CAPSLOCK`/`KEY_NUMLOCK` keypresses.
+pub fn sync_keyboard_modifiers<D>(
+    seat: &Seat<D>,
+    data: &mut D,
+    raw: RawModifiers,
+    layout_index: u32,
+) where
+    D: SeatHandler + 'static,
+    D::KeyboardFocus: KeyboardTarget<D> + Clone,
+{
+    let Some(keyboard) = seat.get_keyboard() else {
+        return;
+    };
+
+    keyboard.with_xkb_state(data, |mut ctx: XkbContext<'_>| {
+        ctx.set_modifier_mask(raw.depressed, raw.latched, raw.locked, layout_index);
+    });
 }
 
 #[cfg(test)]

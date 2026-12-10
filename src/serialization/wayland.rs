@@ -269,14 +269,11 @@ impl fmt::Debug for KeyInner {
     }
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
-pub struct ModifierState {
-    pub ctrl: bool,
-    pub alt: bool,
-    pub shift: bool,
-    pub caps_lock: bool,
-    pub logo: bool,
-    pub num_lock: bool,
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct RawModifiers {
+    pub depressed: u32,
+    pub latched: u32,
+    pub locked: u32,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
@@ -294,7 +291,8 @@ pub enum KeyboardEvent {
     RepeatInfo(RepeatInfo),
     Keymap(String),
     Modifiers {
-        modifier_state: ModifierState,
+        serial: u32,
+        raw_modifiers: RawModifiers,
         layout_index: u32,
     },
 }

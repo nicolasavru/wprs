@@ -25,7 +25,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisRelativ
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisSource as SctkAxisSource;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm::Format as SctkBufferFormat;
 use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
-use smithay_client_toolkit::seat::keyboard::Modifiers as SctkModifiers;
+use smithay_client_toolkit::seat::keyboard::RawModifiers as SctkRawModifiers;
 use smithay_client_toolkit::seat::keyboard::RepeatInfo as SctkRepeatInfo;
 use smithay_client_toolkit::seat::pointer::AxisScroll as SctkAxisScroll;
 use smithay_client_toolkit::seat::pointer::PointerEvent as SctkPointerEvent;
@@ -41,10 +41,10 @@ use crate::serialization::wayland::AxisScroll;
 use crate::serialization::wayland::AxisSource;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::Mode;
-use crate::serialization::wayland::ModifierState;
 use crate::serialization::wayland::OutputInfo;
 use crate::serialization::wayland::PointerEvent;
 use crate::serialization::wayland::PointerEventKind;
+use crate::serialization::wayland::RawModifiers;
 use crate::serialization::wayland::RectangleKind;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::RepeatInfo;
@@ -103,15 +103,12 @@ impl FromSctk<SctkRepeatInfo> for RepeatInfo {
     }
 }
 
-impl FromSctk<SctkModifiers> for ModifierState {
-    fn from_sctk(modifiers: SctkModifiers) -> Self {
+impl FromSctk<SctkRawModifiers> for RawModifiers {
+    fn from_sctk(modifiers: SctkRawModifiers) -> Self {
         Self {
-            ctrl: modifiers.ctrl,
-            alt: modifiers.alt,
-            shift: modifiers.shift,
-            caps_lock: modifiers.caps_lock,
-            logo: modifiers.logo,
-            num_lock: modifiers.num_lock,
+            depressed: modifiers.depressed,
+            latched: modifiers.latched,
+            locked: modifiers.locked,
         }
     }
 }
