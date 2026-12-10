@@ -24,6 +24,8 @@ use smithay::reexports::wayland_server::Client;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState;
+use smithay::wayland::background_effect::BackgroundEffectSurfaceCachedState;
+use smithay::wayland::background_effect::ExtBackgroundEffectHandler;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::BufferAssignment as SmithayBufferAssignment;
 use smithay::wayland::compositor::CompositorClientState;
@@ -62,6 +64,7 @@ use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::wayland::fractional_scale_to_f64;
 use crate::serialization::wayland::normalize_alpha_multiplier;
+use crate::serialization::wayland::normalize_blur_region;
 use crate::server::DrainedDirtySync;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
@@ -85,6 +88,8 @@ impl CompositorHandler for WprsServerState {
         commit(surface, self).log_and_ignore(loc!());
     }
 }
+
+impl ExtBackgroundEffectHandler for WprsServerState {}
 
 impl FractionalScaleHandler for WprsServerState {
     #[instrument(skip_all, level = "debug")]
@@ -326,6 +331,25 @@ pub fn set_alpha_multiplier(surface_data: &SurfaceData, surface_state: &mut Surf
     };
 }
 
+pub fn set_blur_region(surface_data: &SurfaceData, surface_state: &mut SurfaceState) {
+    surface_state.blur_region = if surface_data
+        .cached_state
+        .has::<BackgroundEffectSurfaceCachedState>()
+    {
+        normalize_blur_region(
+            surface_data
+                .cached_state
+                .get::<BackgroundEffectSurfaceCachedState>()
+                .current()
+                .blur_region
+                .as_ref()
+                .map(Region::from_smithay),
+        )
+    } else {
+        None
+    };
+}
+
 #[allow(clippy::iter_with_drain)]
 #[instrument(skip(state), level = "debug")]
 pub fn commit_impl(
@@ -417,6 +441,7 @@ pub fn commit_impl(
     set_viewport_state(viewport_state, surface_state);
     set_content_type(surface_data, surface_state);
     set_alpha_multiplier(surface_data, surface_state);
+    set_blur_region(surface_data, surface_state);
     set_xdg_surface_attributes(surface_data, surface_state);
 
     match &mut surface_state.role {

@@ -120,6 +120,14 @@ impl WprsClientState {
                 self.globals.alpha_modifier_manager.as_ref(),
                 &self.qh,
             );
+            remote_surface
+                .set_blur_region(
+                    surface_state.blur_region.take(),
+                    self.globals.background_effect_manager.as_ref(),
+                    &self.globals.compositor_state,
+                    &self.qh,
+                )
+                .location(loc!())?;
 
             remote_surface
                 .set_input_region(

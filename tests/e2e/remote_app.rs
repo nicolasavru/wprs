@@ -90,6 +90,9 @@ use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsur
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_touch;
 use smithay_client_toolkit::reexports::client::protocol::wl_touch::WlTouch;
+use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1;
+use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1;
+use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notification_v1;
 use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::ExtIdleNotificationV1;
 use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
@@ -633,6 +636,8 @@ pub struct AppClientState {
     xdg_activation: Option<XdgActivationV1>,
     content_type_manager: Option<WpContentTypeManagerV1>,
     alpha_modifier: Option<WpAlphaModifierV1>,
+    background_effect_manager: Option<ExtBackgroundEffectManagerV1>,
+    pub background_effect_capabilities: Vec<u32>,
     cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     pointer_gestures: Option<ZwpPointerGesturesV1>,
@@ -776,6 +781,7 @@ impl AppClientState {
             && self.xdg_activation.is_some()
             && self.content_type_manager.is_some()
             && self.alpha_modifier.is_some()
+            && self.background_effect_manager.is_some()
             && self.cursor_shape_manager.is_some()
             && self.fractional_scale_manager.is_some()
             && self.pointer_gestures.is_some()
@@ -866,6 +872,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 },
                 "wp_alpha_modifier_v1" => {
                     state.alpha_modifier = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "ext_background_effect_manager_v1" => {
+                    state.background_effect_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "wp_cursor_shape_manager_v1" => {
                     state.cursor_shape_manager = Some(registry.bind(name, version.min(2), qh, ()));
@@ -1070,6 +1080,37 @@ impl Dispatch<WpAlphaModifierSurfaceV1, ()> for AppClientState {
         _state: &mut Self,
         _proxy: &WpAlphaModifierSurfaceV1,
         _event: <WpAlphaModifierSurfaceV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtBackgroundEffectManagerV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtBackgroundEffectManagerV1,
+        event: ext_background_effect_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let ext_background_effect_manager_v1::Event::Capabilities { flags } = event {
+            let bits = match flags {
+                WEnum::Value(value) => value.bits(),
+                WEnum::Unknown(raw) => raw,
+            };
+            state.background_effect_capabilities.push(bits);
+        }
+    }
+}
+
+impl Dispatch<ExtBackgroundEffectSurfaceV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtBackgroundEffectSurfaceV1,
+        _event: <ExtBackgroundEffectSurfaceV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
@@ -3393,6 +3434,18 @@ impl RemoteApp {
             .as_ref()
             .expect("Remote app has not bound wp_alpha_modifier_v1.");
         mgr.get_surface(surface, &self.qh, ())
+    }
+
+    pub fn get_background_effect_surface(
+        &self,
+        surface: &WlSurface,
+    ) -> ExtBackgroundEffectSurfaceV1 {
+        let mgr = self
+            .state
+            .background_effect_manager
+            .as_ref()
+            .expect("Remote app has not bound ext_background_effect_manager_v1.");
+        mgr.get_background_effect(surface, &self.qh, ())
     }
 
     pub fn create_idle_inhibitor(&self, surface: &WlSurface) -> ZwpIdleInhibitorV1 {

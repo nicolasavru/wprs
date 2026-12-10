@@ -59,6 +59,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_touch::WlTouch;
+use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1;
 use smithay_client_toolkit::reexports::protocols::ext::data_control::v1::client::ext_data_control_source_v1::ExtDataControlSourceV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
@@ -140,9 +141,11 @@ use crate::serialization::wayland::UncompressedBufferData;
 use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::wayland::normalize_alpha_multiplier;
+use crate::serialization::wayland::normalize_blur_region;
 use crate::vec4u8::Vec4u8s;
 
 mod alpha_modifier;
+mod background_effect;
 mod data_control;
 mod idle_inhibit;
 mod idle_notify;
@@ -168,8 +171,12 @@ mod xdg_shell;
 use alpha_modifier::AlphaModifierAction;
 use alpha_modifier::HostAlphaModifierManager;
 use alpha_modifier::HostAlphaModifierSurface;
-use alpha_modifier::collect_alpha_modifier_commit_order;
 use alpha_modifier::plan_alpha_modifier_update;
+use background_effect::BackgroundEffectAction;
+use background_effect::BlurCapabilityTransition;
+use background_effect::HostBackgroundEffectManager;
+use background_effect::HostBackgroundEffectSurface;
+use background_effect::plan_background_effect_update;
 use data_control::HostDataControlDevice;
 use data_control::HostDataControlManager;
 use data_control::HostDataControlOffer;
@@ -414,6 +421,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) wp_viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
     pub(crate) wp_content_type_manager: Option<SimpleGlobal<WpContentTypeManagerV1, 1>>,
     pub(crate) alpha_modifier_manager: Option<HostAlphaModifierManager>,
+    pub(crate) background_effect_manager: Option<HostBackgroundEffectManager>,
     pub(crate) wp_fractional_scale_manager: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
     pub(crate) wp_single_pixel_buffer_manager:
         Option<SimpleGlobal<WpSinglePixelBufferManagerV1, 1>>,
@@ -462,6 +470,7 @@ impl WaylandGlobals {
                 .warn(loc!())
                 .ok(),
             alpha_modifier_manager: HostAlphaModifierManager::bind(globals, qh),
+            background_effect_manager: HostBackgroundEffectManager::bind(globals, qh),
             wp_fractional_scale_manager: SimpleGlobal::<WpFractionalScaleManagerV1, 1>::bind(
                 globals, qh,
             )
@@ -2357,6 +2366,44 @@ impl WprsClientState {
         }
     }
 
+    fn commit_updated_surfaces_bottom_up(client: &mut RemoteClient, updated: Vec<WlSurfaceId>) {
+        let committable_updated: Vec<WlSurfaceId> = updated
+            .into_iter()
+            .filter(|id| {
+                client
+                    .surfaces
+                    .get(id)
+                    .is_some_and(RemoteSurface::can_commit_surface_extension_update)
+            })
+            .collect();
+        if committable_updated.is_empty() {
+            return;
+        }
+        let max_depth = client.surfaces.len();
+        let commit_order = subsurface::collect_sync_subsurface_commit_order(
+            &committable_updated,
+            max_depth,
+            |id| {
+                client.surfaces.get(&id).and_then(|s| {
+                    if !s.can_commit_surface_extension_update() {
+                        return None;
+                    }
+                    match &s.role {
+                        Some(Role::SubSurface(sub)) if sub.sync => Some(sub.parent),
+                        _ => None,
+                    }
+                })
+            },
+        );
+        for surface_id in commit_order {
+            if let Some(surface) = client.surfaces.get_mut(&surface_id)
+                && surface.can_commit_surface_extension_update()
+            {
+                surface.commit();
+            }
+        }
+    }
+
     fn clear_all_host_alpha_modifiers(&mut self) {
         for client in self.remote_display.clients.values_mut() {
             for surface in client.surfaces.values_mut() {
@@ -2382,38 +2429,7 @@ impl WprsClientState {
                     updated.push(surface_id);
                 }
             }
-            let committable_updated: Vec<WlSurfaceId> = updated
-                .into_iter()
-                .filter(|id| {
-                    client
-                        .surfaces
-                        .get(id)
-                        .is_some_and(RemoteSurface::can_commit_alpha_modifier_update)
-                })
-                .collect();
-            if committable_updated.is_empty() {
-                continue;
-            }
-            let max_depth = client.surfaces.len();
-            let commit_order =
-                collect_alpha_modifier_commit_order(&committable_updated, max_depth, |id| {
-                    client.surfaces.get(&id).and_then(|s| {
-                        if !s.can_commit_alpha_modifier_update() {
-                            return None;
-                        }
-                        match &s.role {
-                            Some(Role::SubSurface(sub)) if sub.sync => Some(sub.parent),
-                            _ => None,
-                        }
-                    })
-                });
-            for surface_id in commit_order {
-                if let Some(surface) = client.surfaces.get_mut(&surface_id)
-                    && surface.can_commit_alpha_modifier_update()
-                {
-                    surface.commit();
-                }
-            }
+            Self::commit_updated_surfaces_bottom_up(client, updated);
         }
     }
 
@@ -2444,6 +2460,95 @@ impl WprsClientState {
         // surface's desired alpha multiplier for future re-advertisement.
         self.clear_all_host_alpha_modifiers();
         self.globals.alpha_modifier_manager = None;
+    }
+
+    fn clear_all_host_background_effects(&mut self) {
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                surface.clear_host_background_effect();
+            }
+        }
+    }
+
+    fn materialize_all_background_effects(&mut self) {
+        let Some(manager) = self
+            .globals
+            .background_effect_manager
+            .as_ref()
+            .filter(|mgr| mgr.supports_blur())
+        else {
+            return;
+        };
+        let compositor_state = &self.globals.compositor_state;
+        let qh = &self.qh;
+        for client in self.remote_display.clients.values_mut() {
+            let mut updated = Vec::new();
+            for (&surface_id, surface) in &mut client.surfaces {
+                let Some(desired) = surface.desired_blur_region.clone() else {
+                    continue;
+                };
+                match surface.set_blur_region(Some(desired), Some(manager), compositor_state, qh) {
+                    Ok(true) => updated.push(surface_id),
+                    Ok(false) => {},
+                    Err(err) => warn!(
+                        surface = surface_id.0,
+                        "Failed to materialize host background blur region: {err:?}",
+                    ),
+                }
+            }
+            Self::commit_updated_surfaces_bottom_up(client, updated);
+        }
+    }
+
+    #[instrument(skip(self, proxy), level = "debug")]
+    pub(crate) fn on_background_effect_capabilities(
+        &mut self,
+        proxy: &ExtBackgroundEffectManagerV1,
+        raw_bits: u32,
+    ) {
+        let Some(manager) = self.globals.background_effect_manager.as_mut() else {
+            return;
+        };
+        if manager.manager() != proxy {
+            return;
+        }
+        match manager.update_capabilities(raw_bits) {
+            BlurCapabilityTransition::Unchanged => {},
+            BlurCapabilityTransition::Enabled => self.materialize_all_background_effects(),
+            BlurCapabilityTransition::Disabled => self.clear_all_host_background_effects(),
+        }
+    }
+
+    #[instrument(skip(self, qh), level = "debug")]
+    pub(crate) fn on_background_effect_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.background_effect_manager.is_some() {
+            return;
+        }
+        let Some(manager) =
+            HostBackgroundEffectManager::bind_runtime(&self.globals.registry_state, qh, name)
+        else {
+            return;
+        };
+        self.globals.background_effect_manager = Some(manager);
+        // Surface blur regions materialize once the host delivers its
+        // `capabilities` event advertising `Capability::Blur`.
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(crate) fn on_background_effect_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .background_effect_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        // Destroy every per-surface `ext_background_effect_surface_v1` proxy
+        // strictly BEFORE dropping the manager global while remembering each
+        // surface's desired blur region for future re-advertisement.
+        self.clear_all_host_background_effects();
+        self.globals.background_effect_manager = None;
     }
 
     fn materialize_all_toplevel_tags(&mut self) {
@@ -2563,10 +2668,12 @@ impl Drop for WprsClientState {
         self.clear_all_host_idle_notifications();
         self.clear_all_host_keyboard_shortcuts_inhibitors();
         self.clear_all_host_tablet_seats();
-        // Destroy host `wp_alpha_modifier_surface_v1` and `xdg_dialog_v1`
-        // proxies strictly before `globals` destroys manager globals and before
+        // Destroy host `wp_alpha_modifier_surface_v1`,
+        // `ext_background_effect_surface_v1`, and `xdg_dialog_v1` proxies
+        // strictly before `globals` destroys manager globals and before
         // `remote_display` destroys host `xdg_toplevel`s and `wl_surface`s.
         self.clear_all_host_alpha_modifiers();
+        self.clear_all_host_background_effects();
         self.clear_all_host_xdg_dialogs();
         let seats: Vec<WlSeat> = self
             .input
@@ -2998,11 +3105,15 @@ pub struct RemoteSurface {
     pub buffer: Option<RemoteBuffer>,
     pub(crate) single_pixel_buffer: Option<SinglePixelSurfaceBuffer>,
     // Declared ahead of `local_surface` and `role` (and also dropped explicitly
-    // first in `Drop`) so `wp_alpha_modifier_surface_v1.destroy` always
-    // precedes `wl_surface.destroy`.
+    // first in `Drop`) so `wp_alpha_modifier_surface_v1.destroy` and
+    // `ext_background_effect_surface_v1.destroy` always precede
+    // `wl_surface.destroy`.
     pub(crate) alpha_modifier_surface: Option<HostAlphaModifierSurface>,
     pub(crate) desired_alpha_multiplier: Option<u32>,
     pub(crate) applied_alpha_multiplier: Option<u32>,
+    pub(crate) background_effect_surface: Option<HostBackgroundEffectSurface>,
+    pub(crate) desired_blur_region: Option<Region>,
+    pub(crate) applied_blur_region: Option<Region>,
     // None when the surface is owned by a role object (e.g., a Window).
     pub local_surface: Option<Surface>,
     pub role: Option<Role>,
@@ -3062,6 +3173,9 @@ impl RemoteSurface {
             alpha_modifier_surface: None,
             desired_alpha_multiplier: None,
             applied_alpha_multiplier: None,
+            background_effect_surface: None,
+            desired_blur_region: None,
+            applied_blur_region: None,
             local_surface: Some(local_surface),
             role: None,
             opaque_region: None,
@@ -3103,7 +3217,7 @@ impl RemoteSurface {
         !self.has_dirty_buffer() && self.pending_buffer_delta.is_none()
     }
 
-    pub(crate) fn can_commit_alpha_modifier_update(&self) -> bool {
+    pub(crate) fn can_commit_surface_extension_update(&self) -> bool {
         self.can_commit_constraint_update()
             && !matches!(&self.role, Some(Role::XdgToplevel(t)) if !t.configured)
             && !matches!(&self.role, Some(Role::XdgPopup(p)) if !p.configured)
@@ -3493,6 +3607,52 @@ impl RemoteSurface {
         self.applied_alpha_multiplier = None;
     }
 
+    pub(crate) fn set_blur_region(
+        &mut self,
+        blur_region: Option<Region>,
+        manager: Option<&HostBackgroundEffectManager>,
+        compositor_state: &CompositorState,
+        qh: &QueueHandle<WprsClientState>,
+    ) -> Result<bool> {
+        self.desired_blur_region = normalize_blur_region(blur_region);
+        let Some(manager) = manager.filter(|mgr| mgr.supports_blur()) else {
+            return Ok(false);
+        };
+        match plan_background_effect_update(
+            self.applied_blur_region.as_ref(),
+            self.desired_blur_region.as_ref(),
+        ) {
+            BackgroundEffectAction::Noop => Ok(false),
+            BackgroundEffectAction::SetBlurRegion => {
+                let desired = self
+                    .desired_blur_region
+                    .as_ref()
+                    .expect("SetBlurRegion requires non-empty desired_blur_region");
+                let compositor_region = desired
+                    .create_compositor_region(compositor_state)
+                    .location(loc!())?;
+                let wl_surface = self.wl_surface().clone();
+                let obj = self
+                    .background_effect_surface
+                    .get_or_insert_with(|| manager.get_background_effect(&wl_surface, qh));
+                obj.set_blur_region(Some(compositor_region.wl_region()));
+                drop(compositor_region);
+                self.applied_blur_region = Some(desired.clone());
+                Ok(true)
+            },
+            BackgroundEffectAction::DestroySurface => {
+                self.background_effect_surface = None;
+                self.applied_blur_region = None;
+                Ok(true)
+            },
+        }
+    }
+
+    pub(crate) fn clear_host_background_effect(&mut self) {
+        self.background_effect_surface = None;
+        self.applied_blur_region = None;
+    }
+
     pub fn set_input_region(
         &mut self,
         region: Option<Region>,
@@ -3591,6 +3751,7 @@ impl RemoteSurface {
 impl Drop for RemoteSurface {
     fn drop(&mut self) {
         self.alpha_modifier_surface = None;
+        self.background_effect_surface = None;
         if let Some(viewport) = &self.viewport {
             viewport.destroy();
         }
