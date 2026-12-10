@@ -227,8 +227,14 @@ impl WprsServerState {
         self.active_session().is_some()
     }
 
+    /// Inserts a live `surface` into `object_map` and initializes its
+    /// `LockedSurfaceState` (every surface in `object_map` has
+    /// `LockedSurfaceState`).
     #[instrument(skip(self), level = "debug")]
     pub fn insert_surface(&mut self, surface: &WlSurface) -> Result<()> {
+        if !surface.is_alive() {
+            bail!("Cannot insert destroyed wl_surface {:?}.", surface.id());
+        }
         let initial_state = SurfaceState::new(surface, None).location(loc!())?;
         self.object_map.insert(initial_state.id, surface.id());
 

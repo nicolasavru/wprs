@@ -149,16 +149,21 @@ impl BufferHandler for WprsServerState {
 impl WprsServerState {
     fn send_toplevel_request(&self, toplevel: &ToplevelSurface, payload: ToplevelRequestPayload) {
         let surface = toplevel.wl_surface();
+        if !surface.is_alive() {
+            return;
+        }
+        let Some(client) = surface.client() else {
+            return;
+        };
         self.serializer
             .writer()
             .send(SendType::Object(Request::Toplevel(ToplevelRequest {
-                client: serialization::ClientId::new(&surface.client().unwrap()),
+                client: serialization::ClientId::new(&client),
                 surface: WlSurfaceId::new(surface),
                 payload,
             })))
     }
 
-    #[allow(clippy::missing_panics_doc)]
     pub fn update_state_and_send_toplevel_request<F>(
         &mut self,
         surface: &ToplevelSurface,
@@ -167,18 +172,22 @@ impl WprsServerState {
     ) where
         F: FnMut(&mut XdgToplevelState),
     {
+        // Skip dead surfaces: `new_toplevel` returns early without inserting
+        // `LockedSurfaceState` when `surface` is already destroyed.
+        if !surface.wl_surface().is_alive() {
+            return;
+        }
+
         // Changing maximized/fullscreen is not idempotent, and can be ignored be the compositor,
         // so we must send every request we receive.  However, in case we need to resync the client surface
         // (e.g. if the client reconnects or a toplevel request is sent before the initial commit)
         // we also keep track of the current state.
         compositor::with_states(surface.wl_surface(), |surface_data| {
-            let surface_state = &mut surface_data
+            let locked_state = surface_data
                 .data_map
                 .get::<LockedSurfaceState>()
-                .unwrap()
-                .0
-                .lock()
-                .unwrap();
+                .expect("LockedSurfaceState inserted in new_toplevel");
+            let surface_state = &mut locked_state.0.lock().unwrap();
 
             if let Some(Role::XdgToplevel(toplevel_state)) = &mut surface_state.role {
                 toplevel_state_mutator(toplevel_state);
@@ -196,8 +205,7 @@ impl XdgShellHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn new_toplevel(&mut self, toplevel: ToplevelSurface) {
-        self.insert_surface(toplevel.wl_surface())
-            .log_and_ignore(loc!());
+        log_and_return!(self.insert_surface(toplevel.wl_surface()));
         compositor::with_states(toplevel.wl_surface(), |surface_data| {
             let surface_state = &mut surface_data
                 .data_map
@@ -217,19 +225,20 @@ impl XdgShellHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn toplevel_destroyed(&mut self, toplevel: ToplevelSurface) {
-        // If client() returns None, the surface was already destroyed and an
-        // appropriate message would have been sent to the client, so we don't
-        // need to worry about destroying the toplevel,
-        if toplevel.wl_surface().client().is_some() {
+        // If `is_alive()` returns false, the surface was already destroyed and an
+        // appropriate message was already sent (or `new_toplevel` returned early
+        // without inserting `LockedSurfaceState`), so we don't need to worry
+        // about destroying the toplevel.
+        if toplevel.wl_surface().is_alive() {
             compositor::with_states(toplevel.wl_surface(), |surface_data| {
-                let surface_state = &mut surface_data
+                surface_data
                     .data_map
                     .get::<LockedSurfaceState>()
-                    .unwrap()
+                    .expect("LockedSurfaceState inserted in new_toplevel")
                     .0
                     .lock()
-                    .unwrap();
-                surface_state.role = None;
+                    .unwrap()
+                    .role = None;
             });
 
             self.send_toplevel_request(&toplevel, ToplevelRequestPayload::Destroyed);
@@ -238,8 +247,7 @@ impl XdgShellHandler for WprsServerState {
 
     #[instrument(skip(self))]
     fn new_popup(&mut self, popup: PopupSurface, positioner: PositionerState) {
-        self.insert_surface(popup.wl_surface())
-            .log_and_ignore(loc!());
+        log_and_return!(self.insert_surface(popup.wl_surface()));
 
         // Uses with_states internally and with_states is not reentrant.
         let popup_state = log_and_return!(XdgPopupState::new(&popup, &positioner));
@@ -262,20 +270,23 @@ impl XdgShellHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn popup_destroyed(&mut self, popup: PopupSurface) {
-        // If client() returns None, the surface was already destroyed and an
-        // appropriate message would have been sent to the client, so we don't
-        // need to worry about destroying the popup,
-        if let Some(client) = popup.wl_surface().client() {
+        // If `is_alive()` returns false, the surface was already destroyed and an
+        // appropriate message was already sent (or `new_popup` returned early
+        // without inserting `LockedSurfaceState`), so we don't need to worry
+        // about destroying the popup.
+        if popup.wl_surface().is_alive()
+            && let Some(client) = popup.wl_surface().client()
+        {
             // Uses with_states internally and with_states is not reentrant.
             compositor::with_states(popup.wl_surface(), |surface_data| {
-                let surface_state = &mut surface_data
+                surface_data
                     .data_map
                     .get::<LockedSurfaceState>()
-                    .unwrap()
+                    .expect("LockedSurfaceState inserted in new_popup")
                     .0
                     .lock()
-                    .unwrap();
-                surface_state.role = None;
+                    .unwrap()
+                    .role = None;
             });
 
             self.serializer
@@ -285,7 +296,7 @@ impl XdgShellHandler for WprsServerState {
                     surface: WlSurfaceId::new(popup.wl_surface()),
                     payload: PopupRequestPayload::Destroyed,
                 })));
-        };
+        }
     }
 
     fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
@@ -389,18 +400,20 @@ impl XdgShellHandler for WprsServerState {
     }
 
     fn reposition_request(&mut self, popup: PopupSurface, positioner: PositionerState, token: u32) {
+        let surface = popup.wl_surface();
+        if !surface.is_alive() {
+            return;
+        }
+
         popup.send_repositioned(token);
 
-        let surface = popup.wl_surface();
         let xdg_positioner = XdgPositioner::new(&positioner);
         compositor::with_states(surface, |surface_data| {
-            let surface_state = &mut surface_data
+            let locked_state = surface_data
                 .data_map
                 .get::<LockedSurfaceState>()
-                .unwrap()
-                .0
-                .lock()
-                .unwrap();
+                .expect("LockedSurfaceState inserted in new_popup");
+            let surface_state = &mut locked_state.0.lock().unwrap();
 
             if let Some(Role::XdgPopup(popup_state)) = &mut surface_state.role {
                 popup_state.positioner = xdg_positioner;
@@ -669,7 +682,7 @@ pub fn commit(
         .as_ref()
         .map(WlSurfaceId::new);
 
-    state.insert_surface(surface).log_and_ignore(loc!());
+    state.insert_surface(surface).location(loc!())?;
 
     let dirty = compositor::with_states(surface, |surface_data| {
         commit_impl(
@@ -1019,13 +1032,10 @@ impl SeatHandler for WprsServerState {
 impl WprsServerState {
     fn set_decoration_mode(&self, surface: &WlSurface, mode: Option<DecorationMode>) {
         compositor::with_states(surface, |surface_data| {
-            let surface_state = &mut surface_data
-                .data_map
-                .get::<LockedSurfaceState>()
-                .unwrap()
-                .0
-                .lock()
-                .unwrap();
+            let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
+                return;
+            };
+            let surface_state = &mut locked_state.0.lock().unwrap();
 
             // even though the kde server decoration protocol can send decorations for any surface, only send them
             // for XdgTopLevel since that's what wprs currently expects
@@ -1305,6 +1315,13 @@ mod tests {
     use nix::sys::memfd::MFdFlags;
     use nix::unistd;
     use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_popup;
+    use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_positioner;
+    use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_surface;
+    use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_toplevel;
+    use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_wm_base;
+    use smithay::reexports::wayland_protocols_misc::server_decoration::client::org_kde_kwin_server_decoration;
+    use smithay::reexports::wayland_protocols_misc::server_decoration::client::org_kde_kwin_server_decoration_manager;
     use smithay::reexports::wayland_server::Display;
     use smithay::reexports::wayland_server::backend::ClientData;
     use smithay::reexports::wayland_server::backend::ClientId as BackendClientId;
@@ -1328,10 +1345,14 @@ mod tests {
     use smithay_client_toolkit::reexports::client::protocol::wl_registry;
     use smithay_client_toolkit::reexports::client::protocol::wl_shm as client_wl_shm;
     use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool;
-    use smithay_client_toolkit::reexports::client::protocol::wl_surface as client_wl_surface;
+    use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_subsurface;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface;
 
     use super::*;
     use crate::serialization::ClientId as WireClientId;
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
     use crate::serialization::Serializer;
 
     #[derive(Default)]
@@ -1385,7 +1406,7 @@ mod tests {
     }
 
     delegate_noop!(ShmTestClient: ignore wl_compositor::WlCompositor);
-    delegate_noop!(ShmTestClient: ignore client_wl_surface::WlSurface);
+    delegate_noop!(ShmTestClient: ignore wl_surface::WlSurface);
     delegate_noop!(ShmTestClient: ignore client_wl_shm::WlShm);
     delegate_noop!(ShmTestClient: ignore wl_shm_pool::WlShmPool);
     delegate_noop!(ShmTestClient: ignore client_wl_buffer::WlBuffer);
@@ -1570,7 +1591,7 @@ mod tests {
     }
 
     delegate_noop!(MiniClient: ignore wl_compositor::WlCompositor);
-    delegate_noop!(MiniClient: ignore client_wl_surface::WlSurface);
+    delegate_noop!(MiniClient: ignore wl_surface::WlSurface);
 
     fn roundtrip(
         display: &mut Display<MiniServer>,
@@ -1756,14 +1777,24 @@ mod tests {
             .unwrap();
         let _ = harness.rx.try_iter().count();
 
-        compositor::with_states(&server_surface, |data| {
-            data.cached_state
+        let err = compositor::with_states(&server_surface, |surface_data| {
+            surface_data
+                .cached_state
                 .get::<SurfaceAttributes>()
                 .current()
                 .buffer = pending_buf;
-        });
-        let err = commit(&server_surface, &mut harness.state, false, false)
-            .expect_err("commit with nullified shm pool map must return Err(BadMap)");
+            commit_impl(
+                &server_surface,
+                surface_data,
+                &mut harness.state,
+                false,
+                None,
+                Vec::new(),
+                false,
+                false,
+            )
+        })
+        .expect_err("commit_impl with nullified shm pool map must return Err(BadMap)");
         assert!(
             err.chain().any(|cause| matches!(
                 cause.downcast_ref::<BufferAccessError>(),
@@ -1940,5 +1971,370 @@ mod tests {
             .insert_client(server_sock, Arc::new(NoClientState))
             .unwrap();
         let _ = WireClientId::new(&client);
+    }
+
+    #[derive(Default)]
+    struct FullClient {
+        compositor: Option<wl_compositor::WlCompositor>,
+        subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+        xdg_wm_base: Option<xdg_wm_base::XdgWmBase>,
+        kde_deco_mgr:
+            Option<org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for FullClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            else {
+                return;
+            };
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                },
+                "wl_subcompositor" => {
+                    state.subcompositor = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "xdg_wm_base" => {
+                    state.xdg_wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                },
+                "org_kde_kwin_server_decoration_manager" => {
+                    state.kde_deco_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                _ => {},
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for FullClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    delegate_noop!(FullClient: ignore wl_compositor::WlCompositor);
+    delegate_noop!(FullClient: ignore wl_subcompositor::WlSubcompositor);
+    delegate_noop!(FullClient: ignore wl_subsurface::WlSubsurface);
+    delegate_noop!(FullClient: ignore wl_surface::WlSurface);
+    delegate_noop!(FullClient: ignore xdg_wm_base::XdgWmBase);
+    delegate_noop!(FullClient: ignore xdg_surface::XdgSurface);
+    delegate_noop!(FullClient: ignore xdg_toplevel::XdgToplevel);
+    delegate_noop!(FullClient: ignore xdg_popup::XdgPopup);
+    delegate_noop!(FullClient: ignore xdg_positioner::XdgPositioner);
+    delegate_noop!(FullClient: ignore org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager);
+    delegate_noop!(FullClient: ignore org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration);
+
+    struct ConnectedClient {
+        conn: Connection,
+        queue: EventQueue<FullClient>,
+        qh: QueueHandle<FullClient>,
+        _registry: wl_registry::WlRegistry,
+        data: FullClient,
+    }
+
+    impl ConnectedClient {
+        fn compositor(&self) -> &wl_compositor::WlCompositor {
+            self.data.compositor.as_ref().unwrap()
+        }
+
+        fn subcompositor(&self) -> &wl_subcompositor::WlSubcompositor {
+            self.data.subcompositor.as_ref().unwrap()
+        }
+
+        fn xdg_wm_base(&self) -> &xdg_wm_base::XdgWmBase {
+            self.data.xdg_wm_base.as_ref().unwrap()
+        }
+
+        fn kde_deco_mgr(
+            &self,
+        ) -> &org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager {
+            self.data.kde_deco_mgr.as_ref().unwrap()
+        }
+
+        fn make_positioner(&self) -> xdg_positioner::XdgPositioner {
+            let pos = self.xdg_wm_base().create_positioner(&self.qh, ());
+            pos.set_size(10, 10);
+            pos.set_anchor_rect(0, 0, 10, 10);
+            pos
+        }
+    }
+
+    struct ServerHarness {
+        display: Display<WprsServerState>,
+        _event_loop: EventLoop<'static, WprsServerState>,
+        state: WprsServerState,
+        rx: Receiver<SendType<Request>>,
+    }
+
+    impl ServerHarness {
+        fn new() -> Self {
+            let display: Display<WprsServerState> = Display::new().unwrap();
+            let event_loop: EventLoop<'static, WprsServerState> = EventLoop::try_new().unwrap();
+            let (serializer, rx) = Serializer::new_test();
+            let mut state = WprsServerState::new(
+                display.handle(),
+                event_loop.handle(),
+                serializer,
+                true,
+                Duration::from_millis(16),
+                false,
+            );
+            state
+                .seat
+                .add_keyboard(Default::default(), 200, 200)
+                .unwrap();
+            state.seat.add_pointer();
+            state.handle_event(RecvType::Object(Event::WprsClientConnect));
+            let _ = rx.try_iter().count();
+            Self {
+                display,
+                _event_loop: event_loop,
+                state,
+                rx,
+            }
+        }
+
+        fn connect_client(&mut self) -> ConnectedClient {
+            let (srv, cli) = UnixStream::pair().unwrap();
+            let writer = self.state.serializer.writer().into_inner();
+            self.display
+                .handle()
+                .insert_client(srv, Arc::new(ClientState::new(writer)))
+                .unwrap();
+            let conn = Connection::from_socket(cli).unwrap();
+            let queue: EventQueue<FullClient> = conn.new_event_queue();
+            let qh = queue.handle();
+            let registry = conn.display().get_registry(&qh, ());
+            let mut connected = ConnectedClient {
+                conn,
+                queue,
+                qh,
+                _registry: registry,
+                data: FullClient::default(),
+            };
+            self.roundtrip(&mut connected);
+            connected
+        }
+
+        fn roundtrip(&mut self, cli: &mut ConnectedClient) {
+            let done = Arc::new(AtomicBool::new(false));
+            let _cb = cli.conn.display().sync(&cli.qh, Arc::clone(&done));
+            cli.conn.flush().unwrap();
+            self.display.dispatch_clients(&mut self.state).unwrap();
+            self.display.flush_clients().unwrap();
+            for _ in 0..64 {
+                if let Some(guard) = cli.conn.prepare_read() {
+                    match guard.read() {
+                        Ok(_) => {},
+                        Err(WaylandError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => {},
+                        Err(err) => panic!("Wayland read failed during roundtrip: {err}."),
+                    }
+                }
+                cli.queue.dispatch_pending(&mut cli.data).unwrap();
+                self.display.dispatch_clients(&mut self.state).unwrap();
+                self.display.flush_clients().unwrap();
+                if done.load(Ordering::Acquire) {
+                    return;
+                }
+            }
+            panic!("Roundtrip did not complete within 64 iterations.");
+        }
+
+        fn drain_requests(&self) -> Vec<Request> {
+            self.rx
+                .try_iter()
+                .filter_map(|msg| match msg {
+                    SendType::Object(req) => Some(req),
+                    SendType::RawBuffer(_) => None,
+                })
+                .collect()
+        }
+
+        fn drain_surface_role_requests(&self) -> Vec<Request> {
+            self.drain_requests()
+                .into_iter()
+                .filter(|req| {
+                    matches!(
+                        req,
+                        Request::Surface(_) | Request::Toplevel(_) | Request::Popup(_)
+                    )
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_handle_connect_skips_uncommitted_child_subsurface() {
+        let mut harness = ServerHarness::new();
+        let mut cli = harness.connect_client();
+
+        let parent = cli.compositor().create_surface(&cli.qh, ());
+        let xdg_surface = cli.xdg_wm_base().get_xdg_surface(&parent, &cli.qh, ());
+        let _toplevel = xdg_surface.get_toplevel(&cli.qh, ());
+        parent.commit();
+
+        // Attach a child subsurface without committing it so it has no LockedSurfaceState.
+        let child = cli.compositor().create_surface(&cli.qh, ());
+        let _subsurface = cli
+            .subcompositor()
+            .get_subsurface(&child, &parent, &cli.qh, ());
+        harness.roundtrip(&mut cli);
+        let _ = harness.drain_requests();
+
+        let parent_id =
+            WlSurfaceId::new(harness.state.xdg_shell_state.toplevel_surfaces()[0].wl_surface());
+
+        harness
+            .state
+            .handle_event(RecvType::Object(Event::WprsClientConnect));
+
+        let committed_ids: Vec<WlSurfaceId> = harness
+            .drain_requests()
+            .into_iter()
+            .filter_map(|req| match req {
+                Request::Surface(SurfaceRequest {
+                    surface,
+                    payload: SurfaceRequestPayload::Commit(_),
+                    ..
+                }) => Some(surface),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(committed_ids, vec![parent_id]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_kde_decoration_on_uncommitted_surface_does_not_panic() {
+        let mut harness = ServerHarness::new();
+        let mut cli = harness.connect_client();
+
+        let bare_surface = cli.compositor().create_surface(&cli.qh, ());
+        let deco = cli.kde_deco_mgr().create(&bare_surface, &cli.qh, ());
+        deco.request_mode(org_kde_kwin_server_decoration::Mode::Server);
+        deco.release();
+        harness.roundtrip(&mut cli);
+
+        assert!(harness.state.object_map.is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_dead_surface_xdg_requests_do_not_panic_or_leak() {
+        let mut harness = ServerHarness::new();
+        let mut cli = harness.connect_client();
+
+        // Part A: destroy wl_surface before get_toplevel, then send toplevel requests and destroy.
+        let dead_tl_surf = cli.compositor().create_surface(&cli.qh, ());
+        let dead_tl_xdg = cli
+            .xdg_wm_base()
+            .get_xdg_surface(&dead_tl_surf, &cli.qh, ());
+        harness.roundtrip(&mut cli);
+        dead_tl_surf.destroy();
+        harness.roundtrip(&mut cli);
+        let _ = harness.drain_requests();
+
+        let dead_tl = dead_tl_xdg.get_toplevel(&cli.qh, ());
+        dead_tl.set_maximized();
+        dead_tl.set_minimized();
+        dead_tl.destroy();
+        dead_tl_xdg.destroy();
+        harness.roundtrip(&mut cli);
+
+        assert!(harness.state.object_map.is_empty());
+        let emitted = harness.drain_surface_role_requests();
+        assert!(
+            emitted.is_empty(),
+            "unexpected zombie requests: {emitted:?}"
+        );
+
+        // Part B: destroy wl_surface before get_popup, then send reposition and destroy.
+        let parent = cli.compositor().create_surface(&cli.qh, ());
+        let parent_xdg = cli.xdg_wm_base().get_xdg_surface(&parent, &cli.qh, ());
+        let _parent_tl = parent_xdg.get_toplevel(&cli.qh, ());
+        parent.commit();
+        harness.roundtrip(&mut cli);
+        let base_map_len = harness.state.object_map.len();
+        assert_eq!(base_map_len, 1);
+
+        let dead_pop_surf = cli.compositor().create_surface(&cli.qh, ());
+        let dead_pop_xdg = cli
+            .xdg_wm_base()
+            .get_xdg_surface(&dead_pop_surf, &cli.qh, ());
+        harness.roundtrip(&mut cli);
+        dead_pop_surf.destroy();
+        harness.roundtrip(&mut cli);
+        let _ = harness.drain_requests();
+
+        let pos = cli.make_positioner();
+        let dead_pop = dead_pop_xdg.get_popup(Some(&parent_xdg), &pos, &cli.qh, ());
+        dead_pop.reposition(&pos, 1);
+        dead_pop.destroy();
+        dead_pop_xdg.destroy();
+        harness.roundtrip(&mut cli);
+
+        assert_eq!(harness.state.object_map.len(), base_map_len);
+        let emitted = harness.drain_surface_role_requests();
+        assert!(
+            emitted.is_empty(),
+            "unexpected zombie requests: {emitted:?}"
+        );
+
+        // Part C: destroy live toplevel/popup wl_surface before role object; no zombie wire messages.
+        let live_tl_surf = cli.compositor().create_surface(&cli.qh, ());
+        let live_tl_xdg = cli
+            .xdg_wm_base()
+            .get_xdg_surface(&live_tl_surf, &cli.qh, ());
+        let live_tl = live_tl_xdg.get_toplevel(&cli.qh, ());
+        live_tl_surf.commit();
+
+        let live_pop_surf = cli.compositor().create_surface(&cli.qh, ());
+        let live_pop_xdg = cli
+            .xdg_wm_base()
+            .get_xdg_surface(&live_pop_surf, &cli.qh, ());
+        let live_pop = live_pop_xdg.get_popup(Some(&parent_xdg), &pos, &cli.qh, ());
+        live_pop_surf.commit();
+        harness.roundtrip(&mut cli);
+
+        live_tl_surf.destroy();
+        live_pop_surf.destroy();
+        harness.roundtrip(&mut cli);
+        let _ = harness.drain_requests();
+
+        live_tl.set_maximized();
+        live_tl.set_minimized();
+        live_tl.destroy();
+        live_tl_xdg.destroy();
+        live_pop.reposition(&pos, 2);
+        live_pop.destroy();
+        live_pop_xdg.destroy();
+        harness.roundtrip(&mut cli);
+
+        let emitted = harness.drain_surface_role_requests();
+        assert!(
+            emitted.is_empty(),
+            "unexpected zombie requests: {emitted:?}"
+        );
     }
 }
