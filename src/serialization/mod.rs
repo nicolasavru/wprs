@@ -652,7 +652,7 @@ where
         InfallibleSender::new(self.write_handle.clone(), self)
     }
 
-    pub fn other_end_connected(&mut self) -> bool {
+    pub fn other_end_connected(&self) -> bool {
         self.other_end_connected.load(Ordering::Acquire)
     }
 

@@ -346,7 +346,11 @@ impl XdgShellHandler for WprsServerState {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, serial: Serial) {
-        let Some(client_serial) = self.serial_map.remove(serial) else {
+        let Some(client_serial) = self
+            .session
+            .as_mut()
+            .and_then(|session| session.serial_map.remove(serial))
+        else {
             warn!("Received move request with unknown serial {serial:?}.");
             return;
         };
@@ -366,7 +370,11 @@ impl XdgShellHandler for WprsServerState {
         serial: Serial,
         edges: xdg_toplevel::ResizeEdge,
     ) {
-        let Some(client_serial) = self.serial_map.remove(serial) else {
+        let Some(client_serial) = self
+            .session
+            .as_mut()
+            .and_then(|session| session.serial_map.remove(serial))
+        else {
             warn!("Received resize request with unknown serial {serial:?}.");
             return;
         };
@@ -451,14 +459,17 @@ impl SelectionHandler for WprsServerState {
         _seat: Seat<Self>,
         _user_data: &Self::SelectionUserData,
     ) {
+        let Some(session) = self.active_session_mut() else {
+            return;
+        };
         let data_source = match ty {
             SelectionTarget::Clipboard => {
-                self.selection_pipe = Some(fd);
+                session.selection_pipe = Some(fd);
 
                 DataSource::Selection
             },
             SelectionTarget::Primary => {
-                self.primary_selection_pipe = Some(fd);
+                session.primary_selection_pipe = Some(fd);
 
                 DataSource::Primary
             },
@@ -499,25 +510,29 @@ impl WaylandDndGrabHandler for WprsServerState {
         _serial: Serial,
         _type: GrabType,
     ) {
-        if let Some(source_metadata) = source.metadata() {
-            debug!("START DRAG: {source_metadata:?}");
-            self.dnd_source = Some(Arc::new(source));
-            self.serializer
-                .writer()
-                .send(SendType::Object(Request::Data(DataRequest::SourceRequest(
-                    DataSourceRequest::StartDrag(
-                        source_metadata.into(),
-                        icon.map(|surface| {
-                            Tuple2(
-                                serialization::ClientId::new(&surface.client().unwrap()),
-                                WlSurfaceId::new(&surface),
-                            )
-                        }),
-                    ),
-                ))));
-        } else {
+        let Some(source_metadata) = source.metadata() else {
             source.cancel();
-        }
+            return;
+        };
+        let Some(session) = self.active_session_mut() else {
+            source.cancel();
+            return;
+        };
+        debug!("START DRAG: {source_metadata:?}");
+        session.dnd_source = Some(Arc::new(source));
+        self.serializer
+            .writer()
+            .send(SendType::Object(Request::Data(DataRequest::SourceRequest(
+                DataSourceRequest::StartDrag(
+                    source_metadata.into(),
+                    icon.map(|surface| {
+                        Tuple2(
+                            serialization::ClientId::new(&surface.client().unwrap()),
+                            WlSurfaceId::new(&surface),
+                        )
+                    }),
+                ),
+            ))));
     }
 }
 
@@ -812,7 +827,7 @@ pub fn commit_impl(
                         return TimeoutAction::Drop;
                     }
 
-                    if state.serializer.other_end_connected() {
+                    if state.is_connected() {
                         // We can't use into_iter() because we can't move
                         // frame_callbacks because this is a FnMut. However, this
                         // works because this branch will only ever be taken once.
