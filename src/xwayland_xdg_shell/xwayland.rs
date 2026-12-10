@@ -40,6 +40,7 @@ use crate::xwayland_xdg_shell::client::Role;
 use crate::xwayland_xdg_shell::compositor::clear_seat_focus_and_selection;
 use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
 use crate::xwayland_xdg_shell::compositor::resolve_toplevel_parent;
+use crate::xwayland_xdg_shell::decoration::MotifDecorationPolicy;
 use crate::xwayland_xdg_shell::x11_surface_dialog_hint;
 use crate::xwayland_xdg_shell::xsurface_from_x11_surface;
 
@@ -615,6 +616,7 @@ impl XwmHandler for WprsState {
                 }
             },
             WmWindowProperty::MotifHints => {
+                let policy = MotifDecorationPolicy::for_x11_surface(&window);
                 let committed_size = xwayland_surface
                     .buffer_attached
                     .then(|| {
@@ -625,40 +627,54 @@ impl XwmHandler for WprsState {
                     })
                     .flatten();
                 if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
-                    if !toplevel.sync_decoration_mode(window.is_decorated()) {
-                        return;
-                    }
+                    let mode_changed = toplevel.sync_decoration_mode(policy);
                     if !toplevel.configured {
                         return;
                     }
-                    let host_in_client_mode = toplevel
-                        .last_configure
+                    if mode_changed {
+                        let host_in_client_mode = toplevel
+                            .last_configure
+                            .as_ref()
+                            .is_some_and(|c| c.decoration_mode == DecorationMode::Client);
+                        if host_in_client_mode
+                            && (!has_xdg_decoration
+                                || toplevel.requested_decoration_mode == DecorationMode::Client)
+                        {
+                            let last_configure = toplevel.last_configure.clone();
+                            let cur_loc = window.geometry().loc;
+                            toplevel
+                                .apply_decoration(
+                                    &window,
+                                    last_configure.as_ref(),
+                                    xwayland_surface.buffer.as_ref().map(|b| &b.metadata),
+                                    committed_size,
+                                    client_state,
+                                    |_, _| {
+                                        crate::serialization::geometry::Point::from_smithay(cur_loc)
+                                    },
+                                )
+                                .log_and_ignore(loc!());
+                            if let Some(frame) = toplevel.window_frame.as_mut()
+                                && !frame.is_hidden()
+                                && frame.is_dirty()
+                            {
+                                frame.draw();
+                            }
+                        }
+                        toplevel.local_window.wl_surface().commit();
+                    } else if toplevel
+                        .window_frame
                         .as_ref()
-                        .is_some_and(|c| c.decoration_mode == DecorationMode::Client);
-                    if host_in_client_mode
-                        && (!has_xdg_decoration
-                            || toplevel.requested_decoration_mode == DecorationMode::Client)
+                        .is_some_and(|frame| !frame.is_hidden())
                     {
-                        let last_configure = toplevel.last_configure.clone();
-                        let cur_loc = window.geometry().loc;
-                        toplevel
-                            .apply_decoration(
-                                &window,
-                                last_configure.as_ref(),
-                                xwayland_surface.buffer.as_ref().map(|b| &b.metadata),
-                                committed_size,
-                                client_state,
-                                |_, _| crate::serialization::geometry::Point::from_smithay(cur_loc),
-                            )
-                            .log_and_ignore(loc!());
+                        toplevel.sync_frame_motif_policy(policy);
                         if let Some(frame) = toplevel.window_frame.as_mut()
-                            && !frame.is_hidden()
                             && frame.is_dirty()
                         {
                             frame.draw();
                         }
+                        toplevel.local_window.wl_surface().commit();
                     }
-                    toplevel.local_window.wl_surface().commit();
                 }
             },
             _ => {},
