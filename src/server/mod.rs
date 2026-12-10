@@ -368,7 +368,7 @@ mod tests {
         session.remove_surface(s1);
         assert!(!session.surfaces.contains_key(&s1));
         assert!(session.surfaces.contains_key(&s2));
-        assert_eq!(session.serial_map.remove(serial), Some(42));
+        assert_eq!(session.serial_map.get(serial), Some(42));
         assert!(session.pressed_keys.contains(&30));
         assert!(session.pressed_buttons.contains(&272));
 
@@ -431,7 +431,7 @@ mod tests {
         assert!(session.pressed_keys.is_empty());
         assert!(session.pressed_buttons.is_empty());
         assert!(session.dnd_source.is_none());
-        assert_eq!(session.serial_map.remove(serial), None);
+        assert_eq!(session.serial_map.get(serial), None);
 
         // If serializer drops connection, active_session/is_connected immediately report false.
         state.serializer.set_other_end_connected(false);

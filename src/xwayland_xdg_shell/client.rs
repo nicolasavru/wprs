@@ -562,7 +562,7 @@ impl KeyboardHandler for WprsState {
         _qh: &QueueHandle<Self>,
         _keyboard: &WlKeyboard,
         surface: &WlSurface,
-        serial: u32,
+        _serial: u32,
         raw: &[u32],
         _keysyms: &[Keysym],
     ) {
@@ -610,7 +610,7 @@ impl KeyboardHandler for WprsState {
         let x11_surface = log_and_return!(xwayland_surface.get_x11_surface()).clone();
         let client = x11_surface.wl_surface().unwrap().client();
         x11_surface.set_activated(true).unwrap();
-        let serial = self.compositor_state.serial_map.insert(serial);
+        let serial = SERIAL_COUNTER.next_serial();
         keyboard.set_focus(self, Some(x11_surface), serial);
         data_device::set_data_device_focus(
             &self.compositor_state.dh,
@@ -630,7 +630,7 @@ impl KeyboardHandler for WprsState {
         _qh: &QueueHandle<Self>,
         _keyboard: &WlKeyboard,
         surface: &WlSurface,
-        serial: u32,
+        _serial: u32,
     ) {
         let Some(xwayland_surface) =
             xsurface_from_client_surface(&self.surface_bimap, &mut self.surfaces, surface)
@@ -647,7 +647,7 @@ impl KeyboardHandler for WprsState {
                 .ok_or("seat has no keyboard")
         );
 
-        let serial = self.compositor_state.serial_map.insert(serial);
+        let serial = SERIAL_COUNTER.next_serial();
         keyboard.set_focus(self, None, serial);
         data_device::set_data_device_focus(
             &self.compositor_state.dh,
@@ -683,7 +683,7 @@ impl KeyboardHandler for WprsState {
             Span::current().record("event", field::debug(&event));
         }
         self.client_state.last_implicit_grab_serial = serial;
-        let serial = self.compositor_state.serial_map.insert(serial);
+        let serial = SERIAL_COUNTER.next_serial();
         log_and_return!(self.set_key_state(event.raw_code, KeyState::Pressed, serial));
     }
 
@@ -705,7 +705,7 @@ impl KeyboardHandler for WprsState {
             Span::current().record("event", field::debug(&event));
         }
         self.client_state.last_implicit_grab_serial = serial;
-        let serial = self.compositor_state.serial_map.insert(serial);
+        let serial = SERIAL_COUNTER.next_serial();
         log_and_return!(self.set_key_state(event.raw_code, KeyState::Repeated, serial));
     }
 
@@ -726,7 +726,7 @@ impl KeyboardHandler for WprsState {
         if args::get_log_priv_data() {
             Span::current().record("event", field::debug(&event));
         }
-        let serial = self.compositor_state.serial_map.insert(serial);
+        let serial = SERIAL_COUNTER.next_serial();
 
         log_and_return!(self.set_key_state(event.raw_code, KeyState::Released, serial));
     }
@@ -874,7 +874,7 @@ impl PointerHandler for WprsState {
                         .unwrap()
                         .raise_window(&x11_surface)
                         .unwrap();
-                    let serial = self.compositor_state.serial_map.insert(serial);
+                    let serial = SERIAL_COUNTER.next_serial();
                     compositor_pointer.motion(
                         self,
                         Some((x11_surface, (0 as f64, 0 as f64).into())),
@@ -885,8 +885,8 @@ impl PointerHandler for WprsState {
                         },
                     );
                 },
-                PointerEventKind::Leave { serial } => {
-                    let serial = self.compositor_state.serial_map.insert(serial);
+                PointerEventKind::Leave { serial: _ } => {
+                    let serial = SERIAL_COUNTER.next_serial();
                     compositor_pointer.motion(
                         self,
                         None,
@@ -911,9 +911,9 @@ impl PointerHandler for WprsState {
                 PointerEventKind::Press {
                     time,
                     button,
-                    serial,
+                    serial: _,
                 } => {
-                    let serial = self.compositor_state.serial_map.insert(serial);
+                    let serial = SERIAL_COUNTER.next_serial();
                     compositor_pointer.button(
                         self,
                         &ButtonEvent {
@@ -927,9 +927,9 @@ impl PointerHandler for WprsState {
                 PointerEventKind::Release {
                     time,
                     button,
-                    serial,
+                    serial: _,
                 } => {
-                    let serial = self.compositor_state.serial_map.insert(serial);
+                    let serial = SERIAL_COUNTER.next_serial();
                     compositor_pointer.button(
                         self,
                         &ButtonEvent {
