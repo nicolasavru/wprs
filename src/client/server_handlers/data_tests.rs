@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "commit_diff_tests.rs"]
+mod commit_diff;
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::File;
@@ -108,6 +111,10 @@ use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3::ZwpTextInputManagerV3 as ServerTiManager;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3 as server_ti;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ZwpTextInputV3 as ServerTi;
+use smithay::reexports::wayland_protocols::wp::viewporter::server::wp_viewport as server_viewport;
+use smithay::reexports::wayland_protocols::wp::viewporter::server::wp_viewport::WpViewport as ServerWpViewport;
+use smithay::reexports::wayland_protocols::wp::viewporter::server::wp_viewporter as server_viewporter;
+use smithay::reexports::wayland_protocols::wp::viewporter::server::wp_viewporter::WpViewporter as ServerWpViewporter;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1 as server_primary_mgr;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 as ServerPrimaryManager;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1 as server_primary_device;
@@ -666,6 +673,101 @@ enum HostTabletLifecycleReq {
     SeatRelease(u32),
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostXdgGeometryLifecycleReq {
+    AckConfigure {
+        surface_id: u32,
+        serial: u32,
+    },
+    SetWindowGeometry {
+        surface_id: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    SurfaceAttach {
+        surface_id: u32,
+        has_buffer: bool,
+    },
+    SurfaceCommit {
+        surface_id: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum HostCommitStateReq {
+    SetBufferScale {
+        surface_id: u32,
+        scale: i32,
+    },
+    SetBufferTransform {
+        surface_id: u32,
+        transform: server_output::Transform,
+    },
+    SetOpaqueRegion {
+        surface_id: u32,
+        region: Option<wayland::Region>,
+    },
+    SetInputRegion {
+        surface_id: u32,
+        region: Option<wayland::Region>,
+    },
+    GetViewport {
+        surface_id: u32,
+    },
+    ViewportSetSource {
+        surface_id: u32,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
+    ViewportSetDestination {
+        surface_id: u32,
+        width: i32,
+        height: i32,
+    },
+    SubsurfaceSetPosition {
+        surface_id: u32,
+        x: i32,
+        y: i32,
+    },
+    SubsurfacePlaceAbove {
+        surface_id: u32,
+        sibling_id: u32,
+    },
+    SubsurfacePlaceBelow {
+        surface_id: u32,
+        sibling_id: u32,
+    },
+    XdgSetWindowGeometry {
+        surface_id: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    ToplevelSetTitle {
+        surface_id: u32,
+        title: String,
+    },
+    ToplevelSetAppId {
+        surface_id: u32,
+        app_id: String,
+    },
+    ToplevelSetMinSize {
+        surface_id: u32,
+        width: i32,
+        height: i32,
+    },
+    ToplevelSetMaxSize {
+        surface_id: u32,
+        width: i32,
+        height: i32,
+    },
+}
+
 #[derive(Default)]
 struct MockHostState {
     client: Option<ServerClient>,
@@ -766,6 +868,8 @@ struct MockHostState {
     pending_frame_callbacks: Vec<ServerWlCallback>,
     subsurface_stacks: HashMap<u32, Vec<u32>>,
     subsurface_positions: HashMap<u32, (i32, i32)>,
+    xdg_surfaces: HashMap<u32, ServerXdgSurface>,
+    xdg_toplevels: HashMap<u32, ServerXdgToplevel>,
     xdg_popups: HashMap<u32, ServerXdgPopup>,
     last_source: Option<ServerWlDataSource>,
     last_primary_source: Option<ServerPrimarySource>,
@@ -777,6 +881,8 @@ struct MockHostState {
     wlr_dc_receive_fds: Vec<(String, OwnedFd)>,
     reqs: Vec<HostRecordedReq>,
     xdg_reqs: Vec<HostXdgReq>,
+    xdg_geometry_lifecycle: Vec<HostXdgGeometryLifecycleReq>,
+    commit_state_reqs: Vec<HostCommitStateReq>,
 }
 
 impl GlobalDispatch<ServerWlShm, ()> for MockHostState {
@@ -1190,6 +1296,12 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                     x,
                     y,
                 });
+                state
+                    .xdg_geometry_lifecycle
+                    .push(HostXdgGeometryLifecycleReq::SurfaceAttach {
+                        surface_id,
+                        has_buffer: buffer.is_some(),
+                    });
                 if let Some(buffer) = buffer {
                     state.pending_buffers.insert(surface_id, buffer);
                 } else {
@@ -1209,6 +1321,37 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
             } => {
                 state.damage_buffers.push((surface_id, x, y, width, height));
             },
+            server_surface::Request::SetOpaqueRegion { region } => {
+                state
+                    .commit_state_reqs
+                    .push(HostCommitStateReq::SetOpaqueRegion {
+                        surface_id,
+                        region: snapshot_mock_region(region),
+                    });
+            },
+            server_surface::Request::SetInputRegion { region } => {
+                state
+                    .commit_state_reqs
+                    .push(HostCommitStateReq::SetInputRegion {
+                        surface_id,
+                        region: snapshot_mock_region(region),
+                    });
+            },
+            server_surface::Request::SetBufferTransform {
+                transform: ServerWEnum::Value(transform),
+            } => {
+                state
+                    .commit_state_reqs
+                    .push(HostCommitStateReq::SetBufferTransform {
+                        surface_id,
+                        transform,
+                    });
+            },
+            server_surface::Request::SetBufferScale { scale } => {
+                state
+                    .commit_state_reqs
+                    .push(HostCommitStateReq::SetBufferScale { surface_id, scale });
+            },
             server_surface::Request::Frame { callback } => {
                 let cb = data_init.init(callback, ());
                 state.pending_frame_callbacks.push(cb);
@@ -1217,6 +1360,9 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                 state
                     .xdg_reqs
                     .push(HostXdgReq::SurfaceCommit { surface_id });
+                state
+                    .xdg_geometry_lifecycle
+                    .push(HostXdgGeometryLifecycleReq::SurfaceCommit { surface_id });
                 state
                     .am_lifecycle
                     .push(HostAlphaModifierLifecycleReq::WlSurfaceCommit(surface_id));
@@ -1450,6 +1596,9 @@ impl ServerDispatch<ServerWlSubsurface, (u32, u32)> for MockHostState {
         match request {
             server_subsurface::Request::SetPosition { x, y } => {
                 state.subsurface_positions.insert(surface_id, (x, y));
+                state
+                    .commit_state_reqs
+                    .push(HostCommitStateReq::SubsurfaceSetPosition { surface_id, x, y });
             },
             server_subsurface::Request::PlaceAbove { sibling } => {
                 let sibling_id = sibling.id().protocol_id();
@@ -1457,6 +1606,12 @@ impl ServerDispatch<ServerWlSubsurface, (u32, u32)> for MockHostState {
                     surface_id,
                     sibling_id,
                 });
+                state
+                    .commit_state_reqs
+                    .push(HostCommitStateReq::SubsurfacePlaceAbove {
+                        surface_id,
+                        sibling_id,
+                    });
                 let stack = state.subsurface_stacks.get_mut(&parent_id).unwrap();
                 let src = stack.iter().position(|&id| id == surface_id).unwrap();
                 stack.remove(src);
@@ -1469,6 +1624,12 @@ impl ServerDispatch<ServerWlSubsurface, (u32, u32)> for MockHostState {
                     surface_id,
                     sibling_id,
                 });
+                state
+                    .commit_state_reqs
+                    .push(HostCommitStateReq::SubsurfacePlaceBelow {
+                        surface_id,
+                        sibling_id,
+                    });
                 let stack = state.subsurface_stacks.get_mut(&parent_id).unwrap();
                 let src = stack.iter().position(|&id| id == surface_id).unwrap();
                 stack.remove(src);
@@ -1479,6 +1640,80 @@ impl ServerDispatch<ServerWlSubsurface, (u32, u32)> for MockHostState {
                 if let Some(stack) = state.subsurface_stacks.get_mut(&parent_id) {
                     stack.retain(|&id| id != surface_id);
                 }
+            },
+            _ => {},
+        }
+    }
+}
+
+impl GlobalDispatch<ServerWpViewporter, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerWpViewporter>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerWpViewporter, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerWpViewporter,
+        request: server_viewporter::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let server_viewporter::Request::GetViewport { id, surface } = request {
+            let surface_id = surface.id().protocol_id();
+            data_init.init(id, surface_id);
+            state
+                .commit_state_reqs
+                .push(HostCommitStateReq::GetViewport { surface_id });
+        }
+    }
+}
+
+impl ServerDispatch<ServerWpViewport, u32> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerWpViewport,
+        request: server_viewport::Request,
+        &surface_id: &u32,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_viewport::Request::SetSource {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                state
+                    .commit_state_reqs
+                    .push(HostCommitStateReq::ViewportSetSource {
+                        surface_id,
+                        x,
+                        y,
+                        width,
+                        height,
+                    });
+            },
+            server_viewport::Request::SetDestination { width, height } => {
+                state
+                    .commit_state_reqs
+                    .push(HostCommitStateReq::ViewportSetDestination {
+                        surface_id,
+                        width,
+                        height,
+                    });
             },
             _ => {},
         }
@@ -1500,7 +1735,7 @@ impl GlobalDispatch<ServerXdgWmBase, ()> for MockHostState {
 
 impl ServerDispatch<ServerXdgWmBase, ()> for MockHostState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &ServerClient,
         _resource: &ServerXdgWmBase,
         request: xdg_wm_base::Request,
@@ -1513,7 +1748,9 @@ impl ServerDispatch<ServerXdgWmBase, ()> for MockHostState {
                 data_init.init(id, ());
             },
             xdg_wm_base::Request::GetXdgSurface { id, surface } => {
-                data_init.init(id, surface.id().protocol_id());
+                let surface_id = surface.id().protocol_id();
+                let xdg_surface = data_init.init(id, surface_id);
+                state.xdg_surfaces.insert(surface_id, xdg_surface);
             },
             _ => {},
         }
@@ -1545,11 +1782,42 @@ impl ServerDispatch<ServerXdgSurface, u32> for MockHostState {
     ) {
         match request {
             server_xdg_surface::Request::GetToplevel { id } => {
-                data_init.init(id, surface_id);
+                let toplevel = data_init.init(id, surface_id);
+                state.xdg_toplevels.insert(surface_id, toplevel);
             },
             server_xdg_surface::Request::GetPopup { id, .. } => {
                 let popup = data_init.init(id, surface_id);
                 state.xdg_popups.insert(surface_id, popup);
+            },
+            server_xdg_surface::Request::SetWindowGeometry {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                state
+                    .commit_state_reqs
+                    .push(HostCommitStateReq::XdgSetWindowGeometry {
+                        surface_id,
+                        x,
+                        y,
+                        width,
+                        height,
+                    });
+                state
+                    .xdg_geometry_lifecycle
+                    .push(HostXdgGeometryLifecycleReq::SetWindowGeometry {
+                        surface_id,
+                        x,
+                        y,
+                        width,
+                        height,
+                    });
+            },
+            server_xdg_surface::Request::AckConfigure { serial } => {
+                state
+                    .xdg_geometry_lifecycle
+                    .push(HostXdgGeometryLifecycleReq::AckConfigure { surface_id, serial });
             },
             _ => {},
         }
@@ -1585,7 +1853,33 @@ impl ServerDispatch<ServerXdgToplevel, u32> for MockHostState {
                     .push(HostXdgToplevelDragLifecycleReq::ToplevelDestroy(surface_id));
             },
             server_xdg_toplevel::Request::SetTitle { title } => {
-                state.toplevel_titles.push((surface_id, title));
+                state.toplevel_titles.push((surface_id, title.clone()));
+                state
+                    .commit_state_reqs
+                    .push(HostCommitStateReq::ToplevelSetTitle { surface_id, title });
+            },
+            server_xdg_toplevel::Request::SetAppId { app_id } => {
+                state
+                    .commit_state_reqs
+                    .push(HostCommitStateReq::ToplevelSetAppId { surface_id, app_id });
+            },
+            server_xdg_toplevel::Request::SetMinSize { width, height } => {
+                state
+                    .commit_state_reqs
+                    .push(HostCommitStateReq::ToplevelSetMinSize {
+                        surface_id,
+                        width,
+                        height,
+                    });
+            },
+            server_xdg_toplevel::Request::SetMaxSize { width, height } => {
+                state
+                    .commit_state_reqs
+                    .push(HostCommitStateReq::ToplevelSetMaxSize {
+                        surface_id,
+                        width,
+                        height,
+                    });
             },
             server_xdg_toplevel::Request::ShowWindowMenu { serial, x, y, .. } => {
                 state.xdg_reqs.push(HostXdgReq::ToplevelShowWindowMenu {
@@ -3819,6 +4113,7 @@ impl ClientDndHarness {
         dh.create_global::<MockHostState, ServerWlShm, _>(1, ());
         dh.create_global::<MockHostState, ServerWlCompositor, _>(compositor_version, ());
         dh.create_global::<MockHostState, ServerWlSubcompositor, _>(1, ());
+        dh.create_global::<MockHostState, ServerWpViewporter, _>(1, ());
         dh.create_global::<MockHostState, ServerXdgWmBase, _>(5, ());
         dh.create_global::<MockHostState, ServerWlDataDeviceManager, _>(3, ());
         dh.create_global::<MockHostState, ServerPrimaryManager, _>(1, ());
