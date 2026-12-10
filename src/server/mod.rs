@@ -17,14 +17,12 @@ use std::collections::HashSet;
 use std::mem;
 use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
 use smithay::input::Seat;
 use smithay::input::SeatState;
-use smithay::input::dnd::Source as SmithayDndSource;
 use smithay::output::Output;
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeDecorationMode;
@@ -37,7 +35,6 @@ use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::TraversalAction;
-use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::xdg::PopupSurface;
@@ -61,12 +58,14 @@ use crate::sharding_compression::ShardingCompressor;
 use crate::utils::SerialMap;
 
 pub mod client_handlers;
+pub mod data_device;
 pub mod proto_conv;
 pub mod smithay_handlers;
 mod sync_tree;
 #[cfg(test)]
 mod tests;
 
+use data_device::WprsDataDeviceState;
 pub(crate) use sync_tree::DrainedDirtySync;
 pub(crate) use sync_tree::SyncTreeTracker;
 
@@ -113,10 +112,8 @@ pub(crate) struct ClientSession {
     pub(crate) serial_map: SerialMap,
     pub(crate) pressed_keys: HashSet<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,
-    pub(crate) selection_pipe: Option<OwnedFd>,
-    pub(crate) dnd_source: Option<Arc<dyn SmithayDndSource>>,
-    pub(crate) dnd_pipe: Arc<Mutex<Option<OwnedFd>>>,
-    pub(crate) primary_selection_pipe: Option<OwnedFd>,
+    pub(crate) next_transfer_id: u64,
+    pub(crate) pending_receive_pipes: HashMap<u64, OwnedFd>,
 }
 
 impl ClientSession {
@@ -127,10 +124,8 @@ impl ClientSession {
             serial_map: SerialMap::new(),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
-            selection_pipe: None,
-            dnd_source: None,
-            dnd_pipe: Arc::new(Mutex::new(None)),
-            primary_selection_pipe: None,
+            next_transfer_id: 1,
+            pending_receive_pipes: HashMap::new(),
         }
     }
 
@@ -187,6 +182,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
             session.remove_surface(surface_state.id);
         }
     });
+    state.on_dnd_surface_destroyed(surface);
 }
 
 pub struct WprsServerState {
@@ -204,7 +200,7 @@ pub struct WprsServerState {
     pub kde_decoration_state: KdeDecorationState,
     pub shm_state: ShmState,
     pub seat_state: SeatState<Self>,
-    pub data_device_state: DataDeviceState,
+    pub data_device_state: WprsDataDeviceState,
     pub primary_selection_state: PrimarySelectionState,
     pub viewporter_state: ViewporterState,
 
@@ -259,7 +255,7 @@ impl WprsServerState {
             kde_decoration_state: KdeDecorationState::new::<Self>(&dh, kde_default_decoration_mode),
             shm_state: ShmState::new::<Self>(&dh, Vec::new()),
             seat_state,
-            data_device_state: DataDeviceState::new::<Self>(&dh),
+            data_device_state: WprsDataDeviceState::new(&dh),
             primary_selection_state: PrimarySelectionState::new::<Self>(&dh),
             viewporter_state: ViewporterState::new::<Self>(&dh),
             seat,

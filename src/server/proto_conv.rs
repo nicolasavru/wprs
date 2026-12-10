@@ -17,8 +17,6 @@
 
 use smithay::backend::input::AxisRelativeDirection as SmithayAxisRelativeDirection;
 use smithay::backend::input::AxisSource as SmithayAxisSource;
-use smithay::input::dnd::DndAction as SmithayDndAction;
-use smithay::input::dnd::SourceMetadata as SmithaySourceMetadata;
 use smithay::output::Subpixel as SmithaySubpixel;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgToplevelState;
@@ -56,7 +54,6 @@ use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::RectangleKind;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::RegionRect;
-use crate::serialization::wayland::SourceMetadata;
 use crate::serialization::wayland::Subpixel;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::Transform;
@@ -425,24 +422,6 @@ impl IntoSmithay<SmithaySubpixel> for Subpixel {
             Self::HorizontalBgr => SmithaySubpixel::HorizontalBgr,
             Self::VerticalRgb => SmithaySubpixel::VerticalRgb,
             Self::VerticalBgr => SmithaySubpixel::VerticalBgr,
-        }
-    }
-}
-
-impl FromSmithay<SmithaySourceMetadata> for SourceMetadata {
-    fn from_smithay(source_metadata: SmithaySourceMetadata) -> Self {
-        let mut dnd_actions = 0u32;
-        for action in source_metadata.dnd_actions {
-            dnd_actions |= match action {
-                SmithayDndAction::None => 0,
-                SmithayDndAction::Copy => 1,
-                SmithayDndAction::Move => 2,
-                SmithayDndAction::Ask => 4,
-            };
-        }
-        Self {
-            mime_types: source_metadata.mime_types,
-            dnd_actions,
         }
     }
 }

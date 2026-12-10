@@ -220,6 +220,14 @@ impl MockDndHandle {
     pub fn chosen_action(&self) -> SmithayDndAction {
         self.inner.lock().unwrap().chosen_action
     }
+
+    pub fn dropped(&self) -> bool {
+        self.inner.lock().unwrap().dropped
+    }
+
+    pub fn finished(&self) -> bool {
+        self.inner.lock().unwrap().finished
+    }
 }
 
 struct ActiveHostDnd {
@@ -1106,5 +1114,10 @@ impl MockHost {
             .flush_clients()
             .expect("Mock host flush_clients failed.");
         MockDndHandle { inner }
+    }
+
+    pub fn dnd_drop(&mut self) {
+        const BTN_LEFT: u32 = 0x110;
+        self.pointer_button(BTN_LEFT, false);
     }
 }

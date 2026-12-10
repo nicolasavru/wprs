@@ -99,6 +99,103 @@ fn test_subsurface_id_bijective_and_wire_roundtrip() {
 }
 
 #[test]
+fn test_dnd_wire_roundtrip() {
+    let requests = vec![
+        DataRequest::SourceRequest(DataSourceRequest::StartDrag(StartDrag {
+            source_id: 7,
+            source: SourceMetadata {
+                mime_types: vec!["text/plain".to_string(), "text/uri-list".to_string()],
+                dnd_actions: 0b111,
+            },
+            origin: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2),
+            },
+            icon: Some(ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(3),
+            }),
+            serial: 42,
+        })),
+        DataRequest::SourceRequest(DataSourceRequest::CancelDrag(7)),
+        DataRequest::SourceRequest(DataSourceRequest::SetSelection(
+            DataSource::Selection,
+            SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
+        )),
+        DataRequest::DestinationRequest(DataDestinationRequest::DnDAcceptMimeType {
+            offer_id: 9,
+            mime_type: Some("text/plain".to_string()),
+        }),
+        DataRequest::DestinationRequest(DataDestinationRequest::RequestDataTransfer {
+            target: DataTransferTarget::DnD(9),
+            mime_type: "text/plain".to_string(),
+            transfer_id: 11,
+        }),
+        DataRequest::DestinationRequest(DataDestinationRequest::DnDSetDestinationActions {
+            offer_id: 9,
+            dnd_actions: 0b11,
+            preferred_action: 0b10,
+        }),
+        DataRequest::DestinationRequest(DataDestinationRequest::DnDFinish { offer_id: 9 }),
+        DataRequest::DestinationRequest(DataDestinationRequest::DnDCancel { offer_id: 9 }),
+        DataRequest::TransferData(11, DataToTransfer(b"hello".to_vec())),
+    ];
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&requests).unwrap();
+    let decoded = rkyv::from_bytes::<Vec<DataRequest>, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, requests);
+
+    let events = vec![
+        DataEvent::SourceEvent(DataSourceEvent::DnDMimeTypeAcceptedByDestination {
+            source_id: 7,
+            mime_type: Some("text/plain".to_string()),
+        }),
+        DataEvent::SourceEvent(DataSourceEvent::MimeTypeSendRequestedByDestination {
+            target: DataTransferTarget::DnD(7),
+            mime_type: "text/plain".to_string(),
+            transfer_id: 12,
+        }),
+        DataEvent::SourceEvent(DataSourceEvent::DnDActionSelected {
+            source_id: 7,
+            action: 2,
+        }),
+        DataEvent::SourceEvent(DataSourceEvent::DnDDropPerformed { source_id: 7 }),
+        DataEvent::SourceEvent(DataSourceEvent::DnDFinished { source_id: 7 }),
+        DataEvent::SourceEvent(DataSourceEvent::DnDCancelled { source_id: 7 }),
+        DataEvent::DestinationEvent(DataDestinationEvent::DnDEnter(DragEnter {
+            offer_id: 9,
+            serial: 99,
+            surface: WlSurfaceId(4),
+            loc: (12.5, 34.25).into(),
+            source_actions: 0b111,
+            selected_action: 0b100,
+            mime_types: vec!["text/uri-list".to_string()],
+        })),
+        DataEvent::DestinationEvent(DataDestinationEvent::DnDMotion {
+            offer_id: 9,
+            loc: (20.0, 40.0).into(),
+        }),
+        DataEvent::DestinationEvent(DataDestinationEvent::DnDSourceActions {
+            offer_id: 9,
+            actions: 0b11,
+        }),
+        DataEvent::DestinationEvent(DataDestinationEvent::DnDActionSelected {
+            offer_id: 9,
+            action: 0b10,
+        }),
+        DataEvent::DestinationEvent(DataDestinationEvent::DnDDrop { offer_id: 9 }),
+        DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave { offer_id: 9 }),
+        DataEvent::DestinationEvent(DataDestinationEvent::SelectionSet(
+            DataSource::Primary,
+            SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
+        )),
+        DataEvent::TransferData(12, DataToTransfer(b"world".to_vec())),
+    ];
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&events).unwrap();
+    let decoded = rkyv::from_bytes::<Vec<DataEvent>, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, events);
+}
+
+#[test]
 fn test_axis_scroll_wire_roundtrip() {
     let event = PointerEventKind::Axis {
         horizontal: AxisScroll {

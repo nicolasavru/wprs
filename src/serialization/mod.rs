@@ -693,4 +693,25 @@ where
             writer_rx,
         )
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_test_client() -> (Self, Receiver<SendType<ST>>) {
+        let (_reader_tx, reader_rx) = channel::sync_channel(CHANNEL_SIZE);
+        let (writer_tx, writer_rx) = crossbeam_channel::unbounded();
+        let other_end_connected = Arc::new(AtomicBool::new(true));
+        let writer_tx = DiscardingSender {
+            sender: writer_tx,
+            actually_send: other_end_connected.clone(),
+        };
+        (
+            Self {
+                read_handle: Some(reader_rx),
+                write_handle: writer_tx,
+                other_end_connected,
+                client_stream: None,
+                local_disconnect: Arc::new(AtomicBool::new(false)),
+            },
+            writer_rx,
+        )
+    }
 }
