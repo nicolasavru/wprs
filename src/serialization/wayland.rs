@@ -207,11 +207,44 @@ impl Buffer {
     }
 }
 
+/// Premultiplied 32-bit unsigned normalized RGBA color for
+/// `wp_single_pixel_buffer_v1` (`0` = 0%, `u32::MAX` = 100%).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Archive, Deserialize, Serialize)]
+pub struct SinglePixelBuffer {
+    pub r: u32,
+    pub g: u32,
+    pub b: u32,
+    pub a: u32,
+}
+
+impl SinglePixelBuffer {
+    /// Converts this premultiplied 32-bit RGBA color into a 1x1 `wl_shm` BGRA8
+    /// pixel and format (`Argb8888` when `a < u32::MAX`, otherwise `Xrgb8888`)
+    /// using exact rounded scaling.
+    #[inline]
+    pub const fn to_bgra8(&self) -> ([u8; 4], BufferFormat) {
+        const fn scale(v: u32) -> u8 {
+            ((v as u64 * 255 + (u32::MAX as u64 / 2)) / u32::MAX as u64) as u8
+        }
+
+        let format = if self.a < u32::MAX {
+            BufferFormat::Argb8888
+        } else {
+            BufferFormat::Xrgb8888
+        };
+        (
+            [scale(self.b), scale(self.g), scale(self.r), scale(self.a)],
+            format,
+        )
+    }
+}
+
 // TODO: consider splitting SurfaceState, this only really makes sense for the
 // surface state we're sending, not the one we're storing.
 #[derive(Debug, Clone, Eq, PartialEq, EnumAsInner, Archive, Deserialize, Serialize)]
 pub enum BufferAssignment {
     New(Buffer),
+    SinglePixel(SinglePixelBuffer),
     Removed,
 }
 
@@ -581,7 +614,7 @@ impl SurfaceState {
             Some(BufferAssignment::New(buffer)) => {
                 buffer.update(metadata, data, compressor).location(loc!())?;
             },
-            Some(BufferAssignment::Removed) | None => {
+            Some(BufferAssignment::SinglePixel(_) | BufferAssignment::Removed) | None => {
                 self.buffer = Some(BufferAssignment::New(
                     Buffer::new(metadata, data, compressor).location(loc!())?,
                 ));

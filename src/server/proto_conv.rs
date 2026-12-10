@@ -40,6 +40,7 @@ use smithay::wayland::shell::xdg::PopupSurface;
 use smithay::wayland::shell::xdg::PositionerState;
 use smithay::wayland::shell::xdg::ToplevelStateSet;
 use smithay::wayland::shm::BufferData as SmithayBufferData;
+use smithay::wayland::single_pixel_buffer::SinglePixelBufferUserData as SmithaySinglePixelBuffer;
 use smithay::wayland::viewporter::ViewportCachedState;
 
 use crate::buffer_pointer::BufferPointer;
@@ -59,6 +60,7 @@ use crate::serialization::wayland::CursorShape;
 use crate::serialization::wayland::RectangleKind;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::RegionRect;
+use crate::serialization::wayland::SinglePixelBuffer;
 use crate::serialization::wayland::Subpixel;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::Transform;
@@ -329,6 +331,17 @@ impl TryFromSmithay<&SmithayBufferData> for BufferMetadata {
         };
         metadata.validate().location(loc!())?;
         Ok(metadata)
+    }
+}
+
+impl FromSmithay<&SmithaySinglePixelBuffer> for SinglePixelBuffer {
+    fn from_smithay(spb: &SmithaySinglePixelBuffer) -> Self {
+        Self {
+            r: spb.r,
+            g: spb.g,
+            b: spb.b,
+            a: spb.a,
+        }
     }
 }
 

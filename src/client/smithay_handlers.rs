@@ -33,6 +33,8 @@ use smithay_client_toolkit::output::OutputHandler;
 use smithay_client_toolkit::output::OutputState;
 use smithay_client_toolkit::primary_selection::device::PrimarySelectionDeviceHandler;
 use smithay_client_toolkit::primary_selection::selection::PrimarySelectionSourceHandler;
+use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
+use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataDevice;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource;
@@ -56,6 +58,7 @@ use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::reexports::protocols_wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1;
 use smithay_client_toolkit::registry::ProvidesRegistryState;
 use smithay_client_toolkit::registry::RegistryState;
@@ -89,6 +92,7 @@ use crate::client::HostPointer;
 use crate::client::HostSelectionOffer;
 use crate::client::RemoteClient;
 use crate::client::Role;
+use crate::client::SinglePixelBufferData;
 use crate::client::WprsClientState;
 use crate::client::proto_conv::FromSctk;
 use crate::client::proto_conv::PointerEventExt;
@@ -1155,6 +1159,7 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpVie
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpFractionalScaleManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpSinglePixelBufferManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtDataControlManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwlrDataControlManagerV1);
 
@@ -1205,6 +1210,22 @@ impl Dispatch<WpViewport, ()> for WprsClientState {
         _qh: &QueueHandle<Self>,
     ) {
         unreachable!("There are no wp_viewport events")
+    }
+}
+
+impl Dispatch<WlBuffer, SinglePixelBufferData> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        _state: &mut Self,
+        proxy: &WlBuffer,
+        event: wl_buffer::Event,
+        data: &SinglePixelBufferData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_buffer::Event::Release) {
+            data.on_release(|| proxy.destroy());
+        }
     }
 }
 

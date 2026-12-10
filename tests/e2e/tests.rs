@@ -16,6 +16,8 @@
 
 #![cfg_attr(miri, allow(dead_code, unused_imports))]
 
+use std::sync::atomic::Ordering;
+
 use smithay::backend::input::Axis;
 use smithay::input::dnd::DndAction as SmithayDndAction;
 use smithay::input::pointer::CursorIcon;
@@ -37,6 +39,7 @@ use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplev
 use wprs::client::ClientOptions;
 use wprs::selection::DataControlProtocol;
 use wprs::serialization::wayland::ContentType;
+use wprs::serialization::wayland::SinglePixelBuffer;
 
 use crate::harness::DEFAULT_TIMEOUT;
 use crate::harness::E2eHarness;
@@ -3941,4 +3944,514 @@ fn e2e_wp_cursor_shape_v1_fallback_when_host_lacks_global() {
         |h| h.host.toplevel_count() == 0,
     );
     h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wp_single_pixel_buffer_v1_forwarding_transitions_and_reconnect() {
+    let mut h = E2eHarness::with_mock_host(
+        "single-pixel-forwarding",
+        ClientOptions::default(),
+        MockHost::with_single_pixel_buffer(true),
+    );
+
+    let toplevel = h.app.create_toplevel(
+        "Single Pixel Window",
+        "org.wprs.e2e.single_pixel.native",
+        None,
+    );
+    let xdg_id = toplevel.xdg_surface.id();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "single-pixel toplevel receives initial configure",
+        |h| {
+            h.app
+                .state
+                .toplevel_configures
+                .iter()
+                .any(|cfg| cfg.xdg_surface_id == xdg_id)
+        },
+    );
+    let init_serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == xdg_id)
+        .expect("Initial configure missing.")
+        .serial;
+    toplevel.xdg_surface.ack_configure(init_serial);
+
+    let viewport = h.app.get_viewport(&toplevel.surface);
+    viewport.set_source(0.0, 0.0, 1.0, 1.0);
+    viewport.set_destination(320, 240);
+    toplevel.xdg_surface.set_window_geometry(0, 0, 320, 240);
+
+    // 1. Translucent single-pixel buffer with `wp_viewport` source + destination.
+    let color1 = SinglePixelBuffer {
+        r: 0x8000_0000,
+        g: 0x4000_0000,
+        b: 0x2000_0000,
+        a: 0x8000_0000,
+    };
+    let (spb1, released1) = h
+        .app
+        .create_single_pixel_buffer(color1.r, color1.g, color1.b, color1.a);
+    toplevel.surface.attach(Some(&spb1), 0, 0);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes translucent SinglePixelBuffer color1 and remote wl_buffer released",
+        |h| {
+            released1.load(Ordering::Acquire)
+                && h.host
+                    .toplevel_single_pixel_buffer(0)
+                    .is_some_and(|snap| snap.color == color1)
+        },
+    );
+    assert!(
+        h.host.toplevel_buffer(0).is_none(),
+        "Native wp_single_pixel_buffer_v1 host must not receive a wl_shm buffer."
+    );
+    let snap1 = h
+        .host
+        .toplevel_single_pixel_buffer(0)
+        .expect("Missing color1 snapshot.");
+    assert_eq!(
+        snap1.buffer_damage,
+        vec![Rectangle::new((0, 0).into(), (1, 1).into())]
+    );
+    assert_eq!(
+        h.host.toplevel_viewport_src(0),
+        Some(Rectangle::new((0.0, 0.0).into(), (1.0, 1.0).into()))
+    );
+    assert_eq!(
+        h.host.toplevel_viewport_dst(0),
+        Some(Size::from((320, 240)))
+    );
+    assert_eq!(h.host.state.single_pixel_buffers_destroyed, 0);
+
+    // 2. Opaque single-pixel buffer with updated destination size -> replaces
+    //    `color1` and destroys the released host `wl_buffer`.
+    let color2 = SinglePixelBuffer {
+        r: 0,
+        g: u32::MAX,
+        b: 0x7FFF_FFFF,
+        a: u32::MAX,
+    };
+    let (spb2, released2) = h
+        .app
+        .create_single_pixel_buffer(color2.r, color2.g, color2.b, color2.a);
+    viewport.set_destination(480, 360);
+    toplevel.xdg_surface.set_window_geometry(0, 0, 480, 360);
+    toplevel.surface.attach(Some(&spb2), 0, 0);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes opaque SinglePixelBuffer color2 and destroys color1",
+        |h| {
+            released2.load(Ordering::Acquire)
+                && h.host
+                    .toplevel_single_pixel_buffer(0)
+                    .is_some_and(|snap| snap.color == color2)
+                && h.host.state.single_pixel_buffers_destroyed >= 1
+        },
+    );
+    assert!(h.host.toplevel_buffer(0).is_none());
+    assert_eq!(
+        h.host.toplevel_viewport_dst(0),
+        Some(Size::from((480, 360)))
+    );
+    assert_eq!(h.host.state.single_pixel_buffers_destroyed, 1);
+
+    // 3. Transition `SPB -> wl_shm`: full pattern frame renders bit-exact and
+    //    destroys the previous host single-pixel `wl_buffer`.
+    let frame_a = make_pattern_frame(320, 240, 107);
+    let shm_buf_a = h
+        .app
+        .create_shm_buffer(320, 240, wl_shm::Format::Argb8888, &frame_a);
+    viewport.set_source(-1.0, -1.0, -1.0, -1.0);
+    viewport.set_destination(-1, -1);
+    toplevel.xdg_surface.set_window_geometry(0, 0, 320, 240);
+    toplevel.surface.attach(Some(&shm_buf_a.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 320, 240);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes wl_shm frame_a and destroys color2",
+        |h| {
+            h.host.toplevel_buffer(0).is_some()
+                && h.host.toplevel_single_pixel_buffer(0).is_none()
+                && h.host.state.single_pixel_buffers_destroyed >= 2
+        },
+    );
+    assert_eq!(
+        h.host.toplevel_buffer(0).expect("Missing frame_a.").pixels,
+        frame_a
+    );
+    assert_eq!(h.host.state.single_pixel_buffers_destroyed, 2);
+
+    // 4. Transition `wl_shm -> SPB(color3)`.
+    let color3 = SinglePixelBuffer {
+        r: u32::MAX,
+        g: 0x8000_0000,
+        b: 0,
+        a: 0xC000_0000,
+    };
+    let (spb3, released3) = h
+        .app
+        .create_single_pixel_buffer(color3.r, color3.g, color3.b, color3.a);
+    viewport.set_destination(320, 240);
+    toplevel.surface.attach(Some(&spb3), 0, 0);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes SinglePixelBuffer color3 after wl_shm",
+        |h| {
+            released3.load(Ordering::Acquire)
+                && h.host
+                    .toplevel_single_pixel_buffer(0)
+                    .is_some_and(|snap| snap.color == color3)
+        },
+    );
+    assert!(h.host.toplevel_buffer(0).is_none());
+    assert_eq!(
+        h.host.toplevel_viewport_dst(0),
+        Some(Size::from((320, 240)))
+    );
+
+    // 5. Transition `SPB(color3) -> wl_shm(frame_a)` with the exact same pixels
+    //    as step 3 renders bit-exact and destroys `color3`.
+    let shm_buf_a2 = h
+        .app
+        .create_shm_buffer(320, 240, wl_shm::Format::Argb8888, &frame_a);
+    viewport.set_destination(-1, -1);
+    toplevel.surface.attach(Some(&shm_buf_a2.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 320, 240);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes returned identical wl_shm frame_a and destroys color3",
+        |h| {
+            h.host.toplevel_buffer(0).is_some()
+                && h.host.toplevel_single_pixel_buffer(0).is_none()
+                && h.host.state.single_pixel_buffers_destroyed >= 3
+        },
+    );
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Missing returned frame_a.")
+            .pixels,
+        frame_a
+    );
+    assert_eq!(h.host.state.single_pixel_buffers_destroyed, 3);
+
+    // 6. Switch back to `SPB(color3)` with viewport, then disconnect/reconnect
+    //    onto a fresh host: `wprsd` must replay `color3` + viewport cleanly.
+    let (spb3_again, released3_again) = h
+        .app
+        .create_single_pixel_buffer(color3.r, color3.g, color3.b, color3.a);
+    viewport.set_destination(320, 240);
+    toplevel.surface.attach(Some(&spb3_again), 0, 0);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes SinglePixelBuffer color3 before reconnect",
+        |h| {
+            released3_again.load(Ordering::Acquire)
+                && h.host
+                    .toplevel_single_pixel_buffer(0)
+                    .is_some_and(|snap| snap.color == color3)
+        },
+    );
+
+    h.disconnect_client();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd observes disconnect", |h| {
+        !h.server.state().serializer.other_end_connected()
+    });
+    h.roundtrip_app();
+
+    h.reconnect_client_on_host(
+        ClientOptions::default(),
+        MockHost::with_single_pixel_buffer(true),
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host replays SinglePixelBuffer color3 and viewport after reconnect",
+        |h| {
+            h.host.toplevel_count() == 1
+                && h.host
+                    .toplevel_single_pixel_buffer(0)
+                    .is_some_and(|snap| snap.color == color3)
+        },
+    );
+    assert!(h.host.toplevel_buffer(0).is_none());
+    assert_eq!(
+        h.host.toplevel_viewport_dst(0),
+        Some(Size::from((320, 240)))
+    );
+
+    // 7. `attach(NULL)` unmaps cleanly and destroys the host single-pixel `wl_buffer`.
+    toplevel.surface.attach(None, 0, 0);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes unmap and destroys detached single-pixel wl_buffer",
+        |h| {
+            h.host.toplevel_single_pixel_buffer(0).is_none()
+                && h.host.toplevel_buffer(0).is_none()
+                && h.host.state.single_pixel_buffers_destroyed >= 1
+        },
+    );
+    assert_eq!(h.host.state.single_pixel_buffers_destroyed, 1);
+
+    spb1.destroy();
+    spb2.destroy();
+    spb3.destroy();
+    spb3_again.destroy();
+    viewport.destroy();
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host tears down single-pixel toplevel cleanly",
+        |h| h.host.toplevel_count() == 0,
+    );
+    h.roundtrip_app();
+    drop((shm_buf_a, shm_buf_a2));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wp_single_pixel_buffer_v1_shm_fallback_when_host_lacks_global() {
+    let mut h = E2eHarness::with_mock_host(
+        "single-pixel-shm-fallback",
+        ClientOptions::default(),
+        MockHost::with_single_pixel_buffer(false),
+    );
+
+    let toplevel = h.app.create_toplevel(
+        "Single Pixel Fallback Window",
+        "org.wprs.e2e.single_pixel.fallback",
+        None,
+    );
+    let xdg_id = toplevel.xdg_surface.id();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fallback single-pixel toplevel receives initial configure",
+        |h| {
+            h.app
+                .state
+                .toplevel_configures
+                .iter()
+                .any(|cfg| cfg.xdg_surface_id == xdg_id)
+        },
+    );
+    let init_serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == xdg_id)
+        .expect("Initial configure missing.")
+        .serial;
+    toplevel.xdg_surface.ack_configure(init_serial);
+
+    let viewport = h.app.get_viewport(&toplevel.surface);
+    viewport.set_destination(320, 240);
+    toplevel.xdg_surface.set_window_geometry(0, 0, 320, 240);
+
+    // 1. Translucent single-pixel buffer -> 1x1 `Argb8888` `wl_shm` with exact
+    //    rounded BGRA bytes + `damage_buffer(0, 0, 1, 1)` + viewport destination.
+    let translucent = SinglePixelBuffer {
+        r: 0x8000_0000,
+        g: 0x7FFF_FFFF,
+        b: 0x4000_0000,
+        a: 0x8000_0000,
+    };
+    let (spb1, released1) = h.app.create_single_pixel_buffer(
+        translucent.r,
+        translucent.g,
+        translucent.b,
+        translucent.a,
+    );
+    toplevel.surface.attach(Some(&spb1), 0, 0);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "legacy host receives 1x1 Argb8888 fallback wl_shm buffer",
+        |h| released1.load(Ordering::Acquire) && h.host.toplevel_buffer(0).is_some(),
+    );
+    assert!(h.host.toplevel_single_pixel_buffer(0).is_none());
+    let snap1 = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Missing translucent fallback shm snapshot.");
+    assert_eq!((snap1.width, snap1.height), (1, 1));
+    assert_eq!(snap1.format, host_wl_shm::Format::Argb8888);
+    assert_eq!(snap1.pixels, vec![64, 127, 128, 128]);
+    assert_eq!(
+        snap1.buffer_damage,
+        vec![Rectangle::new((0, 0).into(), (1, 1).into())]
+    );
+    assert_eq!(
+        h.host.toplevel_viewport_dst(0),
+        Some(Size::from((320, 240)))
+    );
+
+    // 2. Opaque single-pixel buffer -> 1x1 `Xrgb8888` `wl_shm` with updated viewport.
+    let opaque = SinglePixelBuffer {
+        r: u32::MAX,
+        g: 0,
+        b: 0x8000_0000,
+        a: u32::MAX,
+    };
+    let (spb2, released2) = h
+        .app
+        .create_single_pixel_buffer(opaque.r, opaque.g, opaque.b, opaque.a);
+    viewport.set_destination(640, 480);
+    toplevel.xdg_surface.set_window_geometry(0, 0, 640, 480);
+    toplevel.surface.attach(Some(&spb2), 0, 0);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "legacy host receives 1x1 Xrgb8888 fallback wl_shm buffer",
+        |h| {
+            released2.load(Ordering::Acquire)
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|snap| snap.commit_count >= 2)
+        },
+    );
+    let snap2 = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Missing opaque fallback shm snapshot.");
+    assert_eq!((snap2.width, snap2.height), (1, 1));
+    assert_eq!(snap2.format, host_wl_shm::Format::Xrgb8888);
+    assert_eq!(snap2.pixels, vec![128, 0, 255, 255]);
+    assert_eq!(
+        snap2.buffer_damage,
+        vec![Rectangle::new((0, 0).into(), (1, 1).into())]
+    );
+    assert_eq!(
+        h.host.toplevel_viewport_dst(0),
+        Some(Size::from((640, 480)))
+    );
+
+    // 3. Transition to regular `wl_shm` frame and back to translucent SPB, then
+    //    reconnect onto another host lacking `wp_single_pixel_buffer_manager_v1`.
+    let frame = make_pattern_frame(160, 120, 109);
+    let shm_buf = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame);
+    viewport.set_destination(-1, -1);
+    toplevel.xdg_surface.set_window_geometry(0, 0, 160, 120);
+    toplevel.surface.attach(Some(&shm_buf.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 160, 120);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "legacy host receives full wl_shm frame after fallback SPB",
+        |h| {
+            h.host
+                .toplevel_buffer(0)
+                .is_some_and(|snap| snap.width == 160 && snap.height == 120)
+        },
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, frame);
+
+    let (spb3, released3) = h.app.create_single_pixel_buffer(
+        translucent.r,
+        translucent.g,
+        translucent.b,
+        translucent.a,
+    );
+    viewport.set_destination(320, 240);
+    toplevel.xdg_surface.set_window_geometry(0, 0, 320, 240);
+    toplevel.surface.attach(Some(&spb3), 0, 0);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "legacy host returns to 1x1 Argb8888 fallback wl_shm buffer",
+        |h| {
+            released3.load(Ordering::Acquire)
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|snap| snap.width == 1 && snap.height == 1)
+        },
+    );
+    let snap4 = h.host.toplevel_buffer(0).unwrap();
+    assert_eq!(snap4.format, host_wl_shm::Format::Argb8888);
+    assert_eq!(snap4.pixels, vec![64, 127, 128, 128]);
+
+    h.disconnect_client();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd observes fallback disconnect", |h| {
+        !h.server.state().serializer.other_end_connected()
+    });
+    h.roundtrip_app();
+
+    h.reconnect_client_on_host(
+        ClientOptions::default(),
+        MockHost::with_single_pixel_buffer(false),
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh legacy host replays 1x1 Argb8888 fallback wl_shm buffer and viewport",
+        |h| h.host.toplevel_count() == 1 && h.host.toplevel_buffer(0).is_some(),
+    );
+    let replayed = h.host.toplevel_buffer(0).unwrap();
+    assert_eq!((replayed.width, replayed.height), (1, 1));
+    assert_eq!(replayed.format, host_wl_shm::Format::Argb8888);
+    assert_eq!(replayed.pixels, vec![64, 127, 128, 128]);
+    assert_eq!(
+        h.host.toplevel_viewport_dst(0),
+        Some(Size::from((320, 240)))
+    );
+
+    // 4. `attach(NULL)` detaches cleanly.
+    toplevel.surface.attach(None, 0, 0);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "legacy host observes unmap after fallback SPB",
+        |h| h.host.toplevel_buffer(0).is_none(),
+    );
+
+    spb1.destroy();
+    spb2.destroy();
+    spb3.destroy();
+    viewport.destroy();
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "legacy host tears down fallback single-pixel toplevel cleanly",
+        |h| h.host.toplevel_count() == 0,
+    );
+    h.roundtrip_app();
+    drop(shm_buf);
 }

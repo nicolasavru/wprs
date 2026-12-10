@@ -41,6 +41,8 @@ use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_curs
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1 as ServerCursorShapeDevice;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1 as server_cursor_shape_mgr;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 as ServerCursorShapeManager;
+use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1 as server_spb_mgr;
+use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1 as ServerSinglePixelManager;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1 as server_primary_mgr;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 as ServerPrimaryManager;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1 as server_primary_device;
@@ -78,6 +80,7 @@ use smithay::reexports::wayland_server::WEnum as ServerWEnum;
 use smithay::reexports::wayland_server::backend::ClientData;
 use smithay::reexports::wayland_server::backend::ClientId as ServerClientId;
 use smithay::reexports::wayland_server::backend::DisconnectReason;
+use smithay::reexports::wayland_server::protocol::wl_buffer as server_wl_buffer;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer as ServerWlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback as ServerWlCallback;
 use smithay::reexports::wayland_server::protocol::wl_compositor;
@@ -266,6 +269,12 @@ struct MockHostState {
     wlr_dc_device: Option<ServerWlrDcDevice>,
     surfaces: Vec<ServerWlSurface>,
     pending_buffers: HashMap<u32, ServerWlBuffer>,
+    hold_committed_buffers: bool,
+    held_buffers: Vec<ServerWlBuffer>,
+    single_pixel_buffers_created: Vec<wayland::SinglePixelBuffer>,
+    single_pixel_buffers_destroyed: usize,
+    committed_buffers: Vec<(u32, Option<wayland::SinglePixelBuffer>)>,
+    damage_buffers: Vec<(u32, i32, i32, i32, i32)>,
     pending_frame_callbacks: Vec<ServerWlCallback>,
     subsurface_stacks: HashMap<u32, Vec<u32>>,
     subsurface_positions: HashMap<u32, (i32, i32)>,
@@ -342,6 +351,53 @@ impl ServerDispatch<ServerWlBuffer, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ServerSinglePixelManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerSinglePixelManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerSinglePixelManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerSinglePixelManager,
+        request: server_spb_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let server_spb_mgr::Request::CreateU32RgbaBuffer { id, r, g, b, a } = request {
+            let spb = wayland::SinglePixelBuffer { r, g, b, a };
+            state.single_pixel_buffers_created.push(spb);
+            data_init.init(id, spb);
+        }
+    }
+}
+
+impl ServerDispatch<ServerWlBuffer, wayland::SinglePixelBuffer> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerWlBuffer,
+        request: server_wl_buffer::Request,
+        _data: &wayland::SinglePixelBuffer,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, server_wl_buffer::Request::Destroy) {
+            state.single_pixel_buffers_destroyed += 1;
+        }
+    }
+}
+
 impl GlobalDispatch<ServerWlCompositor, ()> for MockHostState {
     fn bind(
         _state: &mut Self,
@@ -410,6 +466,14 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                     .xdg_reqs
                     .push(HostXdgReq::SurfaceOffset { surface_id, x, y });
             },
+            server_surface::Request::DamageBuffer {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                state.damage_buffers.push((surface_id, x, y, width, height));
+            },
             server_surface::Request::Frame { callback } => {
                 let cb = data_init.init(callback, ());
                 state.pending_frame_callbacks.push(cb);
@@ -419,7 +483,20 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                     .xdg_reqs
                     .push(HostXdgReq::SurfaceCommit { surface_id });
                 if let Some(buf) = state.pending_buffers.remove(&surface_id) {
-                    buf.release();
+                    state.committed_buffers.push((
+                        surface_id,
+                        buf.data::<wayland::SinglePixelBuffer>().copied(),
+                    ));
+                    if state.hold_committed_buffers {
+                        for old in state.held_buffers.drain(..) {
+                            if old != buf {
+                                old.release();
+                            }
+                        }
+                        state.held_buffers.push(buf);
+                    } else {
+                        buf.release();
+                    }
                 }
             },
             _ => {},
@@ -1285,6 +1362,7 @@ impl ClientDndHarness {
         data_control_mode: HostDataControlMode,
         compositor_version: u32,
         cursor_shape_version: Option<u32>,
+        advertise_single_pixel: bool,
     ) -> (Self, HashMap<String, u32>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
@@ -1313,6 +1391,9 @@ impl ClientDndHarness {
         dh.create_global::<MockHostState, ServerWlSeat, _>(7, ());
         if let Some(version) = cursor_shape_version {
             dh.create_global::<MockHostState, ServerCursorShapeManager, _>(version, ());
+        }
+        if advertise_single_pixel {
+            dh.create_global::<MockHostState, ServerSinglePixelManager, _>(1, ());
         }
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 1);
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 2);
@@ -1384,15 +1465,19 @@ impl ClientDndHarness {
     }
 
     fn new_with_data_control(data_control_mode: HostDataControlMode) -> Self {
-        Self::new_with_options(data_control_mode, 5, None).0
+        Self::new_with_options(data_control_mode, 5, None, false).0
     }
 
     fn new_with_compositor_version(compositor_version: u32) -> (Self, HashMap<String, u32>) {
-        Self::new_with_options(HostDataControlMode::None, compositor_version, None)
+        Self::new_with_options(HostDataControlMode::None, compositor_version, None, false)
     }
 
     fn new_with_cursor_shape(version: Option<u32>) -> Self {
-        Self::new_with_options(HostDataControlMode::None, 5, version).0
+        Self::new_with_options(HostDataControlMode::None, 5, version, false).0
+    }
+
+    fn new_with_single_pixel(advertise_single_pixel: bool) -> Self {
+        Self::new_with_options(HostDataControlMode::None, 5, None, advertise_single_pixel).0
     }
 
     fn new() -> Self {
@@ -3426,4 +3511,189 @@ fn test_wprsc_cursor_shape_v1_and_v2_set_shape_reenter_and_destroy() {
         assert_eq!(h.host.pointer_released, 1);
         assert_eq!(h.client.input.last_enter_serial, None);
     }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_single_pixel_native_reuse_and_destroy_no_leaks() {
+    use crate::serialization::wayland::BufferAssignment;
+    use crate::serialization::wayland::SinglePixelBuffer;
+
+    let mut h = ClientDndHarness::new_with_single_pixel(true);
+    h.host.hold_committed_buffers = true;
+    let client_id = ClientId(1);
+    let sid = WlSurfaceId(600);
+    let host_surf = h.create_remote_surface(client_id.0, sid.0);
+    let proto_id = host_surf.id().protocol_id();
+
+    let color1 = SinglePixelBuffer {
+        r: 0x8000_0000,
+        g: 0x4000_0000,
+        b: 0x2000_0000,
+        a: 0x8000_0000,
+    };
+    let color2 = SinglePixelBuffer {
+        r: 0,
+        g: u32::MAX,
+        b: 0,
+        a: u32::MAX,
+    };
+
+    // 1. First `SinglePixel(color1)` commit allocates a native host buffer and
+    //    damages `(0, 0, 1, 1)`.
+    let mut spb1_commit = make_client_surface_state(client_id, sid, None);
+    spb1_commit.buffer = Some(BufferAssignment::SinglePixel(color1));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
+            payload: SurfaceRequestPayload::Commit(spb1_commit.clone()),
+        })));
+    h.sync();
+    assert_eq!(h.host.single_pixel_buffers_created, vec![color1]);
+    assert_eq!(h.host.committed_buffers, vec![(proto_id, Some(color1))]);
+    assert_eq!(h.host.damage_buffers, vec![(proto_id, 0, 0, 1, 1)]);
+    assert_eq!(h.host.single_pixel_buffers_destroyed, 0);
+
+    // 2. Re-committing the SAME `(r, g, b, a)` reuses the cached host `WlBuffer`
+    //    without calling `create_u32_rgba_buffer` again.
+    h.fire_frame_callbacks();
+    h.host.damage_buffers.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
+            payload: SurfaceRequestPayload::Commit(spb1_commit),
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.single_pixel_buffers_created,
+        vec![color1],
+        "Identical SinglePixel color must reuse cached host WlBuffer"
+    );
+    assert_eq!(
+        h.host.committed_buffers.last(),
+        Some(&(proto_id, Some(color1)))
+    );
+    assert_eq!(h.host.damage_buffers, vec![(proto_id, 0, 0, 1, 1)]);
+    assert_eq!(h.host.single_pixel_buffers_destroyed, 0);
+
+    // 3. Replacing with `color2` allocates a new host `WlBuffer`; the host
+    //    releases `color1` on swap and `wprsc` destroys `color1` cleanly.
+    h.fire_frame_callbacks();
+    let mut spb2_commit = make_client_surface_state(client_id, sid, None);
+    spb2_commit.buffer = Some(BufferAssignment::SinglePixel(color2));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
+            payload: SurfaceRequestPayload::Commit(spb2_commit),
+        })));
+    h.sync();
+    assert_eq!(h.host.single_pixel_buffers_created, vec![color1, color2]);
+    assert_eq!(
+        h.host.committed_buffers.last(),
+        Some(&(proto_id, Some(color2)))
+    );
+    assert_eq!(
+        h.host.single_pixel_buffers_destroyed, 1,
+        "Released previous single-pixel WlBuffer must be destroyed"
+    );
+
+    // 4. Destroying the surface while `color2` is still held by the host
+    //    destroys `color2` cleanly after `wl_surface.destroy` (zero leaks).
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.single_pixel_buffers_destroyed, 2,
+        "RemoteSurface::drop must destroy active native single-pixel WlBuffer"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_single_pixel_shm_fallback_when_host_lacks_global() {
+    use crate::serialization::wayland::BufferAssignment;
+    use crate::serialization::wayland::SinglePixelBuffer;
+
+    let mut h = ClientDndHarness::new_with_single_pixel(false);
+    let client_id = ClientId(1);
+    let sid = WlSurfaceId(601);
+    let host_surf = h.create_remote_surface(client_id.0, sid.0);
+    let proto_id = host_surf.id().protocol_id();
+
+    let translucent = SinglePixelBuffer {
+        r: 0x8000_0000,
+        g: 0x7FFF_FFFF,
+        b: 0x4000_0000,
+        a: 0x8000_0000,
+    };
+    let opaque = SinglePixelBuffer {
+        r: u32::MAX,
+        g: 0,
+        b: 0,
+        a: u32::MAX,
+    };
+
+    for color in [translucent, translucent, opaque] {
+        let mut st = make_client_surface_state(client_id, sid, None);
+        st.buffer = Some(BufferAssignment::SinglePixel(color));
+        h.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                surface: ClientSurface {
+                    client: client_id,
+                    surface: sid,
+                },
+                payload: SurfaceRequestPayload::Commit(st),
+            })));
+        h.sync();
+        h.fire_frame_callbacks();
+    }
+
+    assert!(h.host.single_pixel_buffers_created.is_empty());
+    assert_eq!(
+        h.host.committed_buffers,
+        vec![(proto_id, None), (proto_id, None), (proto_id, None)]
+    );
+    assert_eq!(
+        h.host.damage_buffers,
+        vec![
+            (proto_id, 0, 0, 1, 1),
+            (proto_id, 0, 0, 1, 1),
+            (proto_id, 0, 0, 1, 1),
+        ]
+    );
+
+    // `BufferAssignment::Removed` detaches the fallback buffer cleanly.
+    h.host.xdg_reqs.clear();
+    let mut removed = make_client_surface_state(client_id, sid, None);
+    removed.buffer = Some(BufferAssignment::Removed);
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
+            payload: SurfaceRequestPayload::Commit(removed),
+        })));
+    h.sync();
+    assert!(h.host.xdg_reqs.contains(&HostXdgReq::SurfaceAttach {
+        surface_id: proto_id,
+        has_buffer: false,
+        x: 0,
+        y: 0,
+    }));
 }
