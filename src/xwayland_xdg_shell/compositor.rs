@@ -965,10 +965,7 @@ pub fn commit_inner(
                 .update_x11_surface(
                     x11_surface,
                     role_target,
-                    &state.client_state.xdg_shell_state,
-                    &state.client_state.shm_state,
-                    state.client_state.subcompositor_state.clone(),
-                    &state.client_state.qh,
+                    &state.client_state,
                     state.compositor_state.decoration_behavior,
                 )
                 .location(loc!())?;
@@ -1024,9 +1021,11 @@ pub fn commit_inner(
 
     if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role
         && toplevel.configured
-        && toplevel.window_frame.is_dirty()
+        && let Some(frame) = toplevel.window_frame.as_mut()
+        && !frame.is_hidden()
+        && frame.is_dirty()
     {
-        toplevel.window_frame.draw();
+        frame.draw();
     }
 
     let buffer_size = xwayland_surface

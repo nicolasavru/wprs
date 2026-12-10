@@ -25,6 +25,8 @@ use smithay::xwayland::xwm::Reorder;
 use smithay::xwayland::xwm::ResizeEdge as X11ResizeEdge;
 use smithay::xwayland::xwm::WmWindowProperty;
 use smithay::xwayland::xwm::XwmId;
+use smithay_client_toolkit::reexports::csd_frame::DecorationsFrame;
+use smithay_client_toolkit::shell::WaylandSurface;
 
 use crate::prelude::*;
 use crate::xwayland_xdg_shell::WprsState;
@@ -431,10 +433,33 @@ impl XwmHandler for WprsState {
             },
             WmWindowProperty::Title
                 if let Some(xwayland_surface) =
-                    xsurface_from_x11_surface(&mut self.surfaces, &window)
-                    && let Some(Role::XdgToplevel(toplevel)) = &xwayland_surface.role =>
+                    xsurface_from_x11_surface(&mut self.surfaces, &window) =>
             {
-                toplevel.local_window.set_title(window.title());
+                let title = window.title();
+                let committed_size = xwayland_surface
+                    .buffer_attached
+                    .then(|| {
+                        xwayland_surface
+                            .buffer
+                            .as_ref()
+                            .map(|b| (b.metadata.width, b.metadata.height))
+                    })
+                    .flatten();
+                if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
+                    toplevel.local_window.set_title(&title);
+                    let matches_committed = toplevel.frame_matches_size(committed_size);
+                    if let Some(frame) = toplevel.window_frame.as_mut() {
+                        frame.set_title(title);
+                        if toplevel.configured
+                            && !frame.is_hidden()
+                            && frame.is_dirty()
+                            && matches_committed
+                            && frame.draw()
+                        {
+                            toplevel.local_window.wl_surface().commit();
+                        }
+                    }
+                }
             },
             WmWindowProperty::Class
                 if let Some(xwayland_surface) =
