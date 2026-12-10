@@ -59,6 +59,7 @@ use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::clie
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
+use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
@@ -98,6 +99,7 @@ use crate::client::ActivationTokenData;
 use crate::client::HostDataControlDevice;
 use crate::client::HostPointer;
 use crate::client::HostPointerGesturesManager;
+use crate::client::HostRelativePointerManager;
 use crate::client::HostSelectionOffer;
 use crate::client::IconShmBufferData;
 use crate::client::RemoteClient;
@@ -460,7 +462,12 @@ impl SeatHandler for WprsClientState {
                         .pointer_gestures_manager
                         .as_ref()
                         .map(|mgr| mgr.create_gestures(&pointer, qh));
-                    HostPointer::with_shape(pointer, shape_device, gestures)
+                    let relative_pointer = self
+                        .globals
+                        .relative_pointer_manager
+                        .as_ref()
+                        .map(|mgr| mgr.create_relative_pointer(&pointer, qh));
+                    HostPointer::with_shape(pointer, shape_device, gestures, relative_pointer)
                 } else {
                     let themed_pointer = self
                         .globals
@@ -478,7 +485,12 @@ impl SeatHandler for WprsClientState {
                         .pointer_gestures_manager
                         .as_ref()
                         .map(|mgr| mgr.create_gestures(themed_pointer.pointer(), qh));
-                    HostPointer::with_themed(themed_pointer, gestures)
+                    let relative_pointer = self
+                        .globals
+                        .relative_pointer_manager
+                        .as_ref()
+                        .map(|mgr| mgr.create_relative_pointer(themed_pointer.pointer(), qh));
+                    HostPointer::with_themed(themed_pointer, gestures, relative_pointer)
                 };
             seat_obj.pointer.replace(host_pointer);
         }
@@ -731,13 +743,26 @@ impl PointerHandler for WprsClientState {
         let has_enter = events
             .iter()
             .any(|event| matches!(event.kind, PointerEventKind::Enter { .. }));
+        let mut focus_update: Option<Option<(ClientId, WlSurfaceId)>> = None;
         let mut serialized_events = Vec::with_capacity(events.len());
         for event in events {
-            let Some(&ClientSurface {
-                client: _,
-                surface: surface_id,
-            }) = self.object_bimap.get_by_right(&event.surface.id())
-            else {
+            let target = self
+                .object_bimap
+                .get_by_right(&event.surface.id())
+                .map(|cs| (cs.client, cs.surface));
+            match event.kind {
+                PointerEventKind::Enter { .. } => {
+                    focus_update = Some(target);
+                },
+                PointerEventKind::Leave { .. } => {
+                    focus_update = Some(None);
+                },
+                PointerEventKind::Motion { .. } if target.is_some() => {
+                    focus_update = Some(target);
+                },
+                _ => {},
+            }
+            let Some((_, surface_id)) = target else {
                 continue;
             };
 
@@ -783,6 +808,17 @@ impl PointerHandler for WprsClientState {
             self.serializer
                 .writer()
                 .send(SendType::Object(Event::PointerFrame(serialized_events)));
+        }
+
+        let pointer_id = pointer.id();
+        if let Some(pending_relative) = self
+            .input
+            .host_pointer_for_mut(&pointer_id)
+            .map(|hp| hp.on_pointer_frame(focus_update, false))
+        {
+            for rel_event in pending_relative {
+                self.send_pointer_relative_motion(rel_event);
+            }
         }
     }
 }
@@ -1197,6 +1233,7 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpCon
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpFractionalScaleManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpSinglePixelBufferManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpPointerGesturesV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpRelativePointerManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelIconV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgActivationV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtDataControlManagerV1);
@@ -1206,7 +1243,12 @@ impl ProvidesRegistryState for WprsClientState {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.globals.registry_state
     }
-    registry_handlers![OutputState, SeatState, HostPointerGesturesManager,];
+    registry_handlers![
+        OutputState,
+        SeatState,
+        HostPointerGesturesManager,
+        HostRelativePointerManager,
+    ];
 }
 
 pub(crate) struct SubCompositorData;

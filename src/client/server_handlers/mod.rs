@@ -35,6 +35,7 @@ impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
     fn handle_client_disconnected(&mut self, client: ClientId) -> Result<()> {
         self.cancel_pointer_gestures_for_client(client);
+        self.clear_relative_pointer_focus_for_client(client);
         self.input.clear_cursor_for_client(client);
         if let Some(mut remote_client) = self.remote_display.clients.remove(&client) {
             let mut surface_ids: Vec<WlSurfaceId> =

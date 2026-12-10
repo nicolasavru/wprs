@@ -720,6 +720,92 @@ impl PointerGestureEvent {
     }
 }
 
+/// Minimum exact `wl_fixed` 24.8 value (`i32::MIN / 256`).
+const WL_FIXED_MIN: f64 = -8_388_608.0;
+/// Maximum exact `wl_fixed` 24.8 value (`i32::MAX / 256`).
+const WL_FIXED_MAX: f64 = 8_388_607.996_093_75;
+
+#[inline]
+const fn is_wl_fixed_representable(v: f64) -> bool {
+    v.is_finite() && v >= WL_FIXED_MIN && v <= WL_FIXED_MAX
+}
+
+/// Host `zwp_relative_pointer_v1.relative_motion` event forwarded from `wprsc`
+/// to `wprsd`.
+#[derive(Debug, Copy, Clone, PartialEq, Archive, Deserialize, Serialize)]
+pub struct PointerRelativeMotionEvent {
+    /// 64-bit timestamp in microseconds (`(utime_hi << 32) | utime_lo`).
+    pub utime: u64,
+    pub dx: f64,
+    pub dy: f64,
+    pub dx_unaccel: f64,
+    pub dy_unaccel: f64,
+}
+
+impl PointerRelativeMotionEvent {
+    #[inline]
+    pub const fn from_parts(
+        utime_hi: u32,
+        utime_lo: u32,
+        dx: f64,
+        dy: f64,
+        dx_unaccel: f64,
+        dy_unaccel: f64,
+    ) -> Self {
+        Self {
+            utime: ((utime_hi as u64) << 32) | (utime_lo as u64),
+            dx,
+            dy,
+            dx_unaccel,
+            dy_unaccel,
+        }
+    }
+
+    #[inline]
+    pub const fn utime_hi(&self) -> u32 {
+        (self.utime >> 32) as u32
+    }
+
+    #[inline]
+    pub const fn utime_lo(&self) -> u32 {
+        self.utime as u32
+    }
+
+    #[inline]
+    pub const fn has_finite_floats(&self) -> bool {
+        self.dx.is_finite()
+            && self.dy.is_finite()
+            && self.dx_unaccel.is_finite()
+            && self.dy_unaccel.is_finite()
+    }
+
+    /// Merges `newer` into `self` by summing motion deltas and adopting
+    /// `newer.utime`, returning `None` if either event contains non-finite
+    /// floats or any summed delta would exceed the `wl_fixed` 24.8 range.
+    #[inline]
+    pub const fn try_merge(self, newer: Self) -> Option<Self> {
+        if !self.has_finite_floats() || !newer.has_finite_floats() {
+            return None;
+        }
+        let merged = Self {
+            utime: newer.utime,
+            dx: self.dx + newer.dx,
+            dy: self.dy + newer.dy,
+            dx_unaccel: self.dx_unaccel + newer.dx_unaccel,
+            dy_unaccel: self.dy_unaccel + newer.dy_unaccel,
+        };
+        if is_wl_fixed_representable(merged.dx)
+            && is_wl_fixed_representable(merged.dy)
+            && is_wl_fixed_representable(merged.dx_unaccel)
+            && is_wl_fixed_representable(merged.dy_unaccel)
+        {
+            Some(merged)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct SubSurfaceState {
     pub parent: WlSurfaceId,

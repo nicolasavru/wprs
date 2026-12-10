@@ -54,6 +54,7 @@ use crate::remote_app::AppDndEvent;
 use crate::remote_app::AppKeyboardEvent;
 use crate::remote_app::AppPointerEvent;
 use crate::remote_app::AppPointerGestureEvent;
+use crate::remote_app::AppRelativePointerEvent;
 use crate::remote_app::AppSelectionFocusEvent;
 use crate::remote_app::AppShmBuffer;
 use crate::remote_app::AppToplevel;
@@ -5336,4 +5337,289 @@ fn e2e_zwp_pointer_gestures_v1_v2_and_missing_global_degradation() {
         h.host.toplevel_count() == 0
     });
     h_absent.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_relative_pointer_v1_roundtrip_same_frame_and_reconnect() {
+    let mut h = E2eHarness::with_mock_host(
+        "relative-pointer-v1",
+        ClientOptions::default(),
+        MockHost::with_relative_pointer(true),
+    );
+    assert_eq!(h.host.state.rp_created, 1);
+
+    let frame = make_pattern_frame(160, 120, 173);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "Relative Pointer v1 Window",
+        "org.wprs.e2e.relative_pointer.v1",
+        None,
+        160,
+        120,
+        &frame,
+    );
+    let host_surface = h.host.toplevel_surface(0);
+    let app_surface_id = toplevel.surface.id();
+
+    // 1. Same-frame `wl_pointer.enter` + `relative_motion` (64-bit `utime > u32::MAX`)
+    //    + `wl_pointer.frame`: `Enter` must arrive strictly before the first
+    //    relative delta so the initial delta is never dropped.
+    let utime1: u64 = (0x0000_0005u64 << 32) | 0xCAFE_BABEu64;
+    h.host.pointer_motion_with_relative(
+        &host_surface,
+        40.0,
+        50.0,
+        utime1,
+        12.25,
+        -7.5,
+        13.0,
+        -8.25,
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives same-frame Enter followed by relative_motion",
+        |h| h.app.state.relative_pointer_events.len() == 1,
+    );
+    assert!(matches!(
+        &h.app.state.pointer_events[0],
+        AppPointerEvent::Enter {
+            surface_id,
+            x,
+            y,
+            ..
+        } if *surface_id == app_surface_id && *x == 40.0 && *y == 50.0
+    ));
+    let ev1 = h.app.state.relative_pointer_events[0];
+    assert_eq!(
+        ev1,
+        AppRelativePointerEvent {
+            utime_hi: 0x0000_0005,
+            utime_lo: 0xCAFE_BABE,
+            utime: utime1,
+            dx: 12.25,
+            dy: -7.5,
+            dx_unaccel: 13.0,
+            dy_unaccel: -8.25,
+            pointer_events_seen: ev1.pointer_events_seen,
+        }
+    );
+    assert!(
+        ev1.pointer_events_seen >= 1,
+        "wl_pointer.enter must precede same-frame relative_motion",
+    );
+
+    // 2. Standalone `relative_motion` with NO `wl_pointer.frame` forwards
+    //    immediately without stalling on a subsequent pointer frame.
+    let pointer_count_before_standalone = h.app.state.pointer_events.len();
+    let utime2: u64 = (0x0000_0006u64 << 32) | 0x0000_1234u64;
+    h.host
+        .send_relative_motion(&host_surface, utime2, -3.5, 4.75, -3.75, 5.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives standalone relative_motion without wl_pointer.frame",
+        |h| h.app.state.relative_pointer_events.len() == 2,
+    );
+    assert_eq!(
+        h.app.state.pointer_events.len(),
+        pointer_count_before_standalone,
+        "standalone relative_motion must not synthesize wl_pointer events",
+    );
+    assert_eq!(
+        h.app.state.relative_pointer_events[1],
+        AppRelativePointerEvent {
+            utime_hi: 0x0000_0006,
+            utime_lo: 0x0000_1234,
+            utime: utime2,
+            dx: -3.5,
+            dy: 4.75,
+            dx_unaccel: -3.75,
+            dy_unaccel: 5.0,
+            pointer_events_seen: pointer_count_before_standalone,
+        }
+    );
+
+    // 3. Same-frame `wl_pointer.button` + `relative_motion` + `wl_pointer.frame`
+    //    preserves button-before-relative ordering, interleaved absolute motion
+    //    continues normally, and `wl_pointer.leave` stops further deltas.
+    let utime3: u64 = (0x0000_0007u64 << 32) | 0x1111_2222u64;
+    h.host
+        .pointer_button_with_relative(&host_surface, 0x110, true, utime3, 2.5, -1.25, 2.75, -1.5);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives same-frame Button followed by relative_motion",
+        |h| h.app.state.relative_pointer_events.len() == 3,
+    );
+    let button_idx = h
+        .app
+        .state
+        .pointer_events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                AppPointerEvent::Button {
+                    button: 0x110,
+                    pressed: true,
+                    ..
+                }
+            )
+        })
+        .expect("Button press must arrive before same-frame relative_motion.");
+    assert!(
+        h.app.state.relative_pointer_events[2].pointer_events_seen > button_idx,
+        "same-frame relative_motion must arrive strictly after wl_pointer.button",
+    );
+
+    h.host.pointer_button(0x110, false);
+    h.host.pointer_motion(&host_surface, 60.0, 70.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives button release and absolute motion",
+        |h| {
+            h.app.state.pointer_events.iter().any(
+                |ev| matches!(ev, AppPointerEvent::Motion { x, y } if *x == 60.0 && *y == 70.0),
+            )
+        },
+    );
+    let utime4: u64 = (0x0000_0008u64 << 32) | 0x3333_4444u64;
+    h.host
+        .send_relative_motion(&host_surface, utime4, 1.5, 2.25, 1.75, 2.5);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives interleaved relative_motion after absolute motion",
+        |h| h.app.state.relative_pointer_events.len() == 4,
+    );
+
+    h.host.pointer_leave();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives wl_pointer.leave",
+        |h| {
+            h.app
+                .state
+                .pointer_events
+                .iter()
+                .any(|ev| matches!(ev, AppPointerEvent::Leave { surface_id, .. } if *surface_id == app_surface_id))
+        },
+    );
+    let utime5: u64 = (0x0000_0008u64 << 32) | 0x5555_6666u64;
+    h.host
+        .send_relative_motion(&host_surface, utime5, 99.0, 99.0, 99.0, 99.0);
+    h.roundtrip_app();
+    assert_eq!(
+        h.app.state.relative_pointer_events.len(),
+        4,
+        "relative_motion after wl_pointer.leave must be dropped",
+    );
+
+    // 4. Disconnect sends `zwp_relative_pointer_v1.destroy` and
+    //    `zwp_relative_pointer_manager_v1.destroy`; reconnect on a fresh host
+    //    restores full relative-pointer forwarding cleanly.
+    h.disconnect_client();
+    h.host.dispatch();
+    assert_eq!(h.host.state.rp_destroyed, 1);
+    assert_eq!(h.host.state.rp_manager_destroyed, 1);
+
+    h.reconnect_client_on_host(
+        ClientOptions::default(),
+        MockHost::with_relative_pointer(true),
+    );
+    assert_eq!(h.host.state.rp_created, 1);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host receives resynced toplevel after reconnect",
+        |h| h.host.toplevel_count() == 1 && h.host.toplevel_buffer(0).is_some(),
+    );
+    let host_surface2 = h.host.toplevel_surface(0);
+    let utime8: u64 = (0x0000_0009u64 << 32) | 0xDEAD_BEEFu64;
+    h.host
+        .pointer_motion_with_relative(&host_surface2, 15.0, 25.0, utime8, -5.25, 3.75, -5.5, 4.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives post-reconnect relative_motion",
+        |h| h.app.state.relative_pointer_events.len() == 5,
+    );
+    assert_eq!(h.app.state.relative_pointer_events[4].utime_hi, 0x0000_0009);
+    assert_eq!(h.app.state.relative_pointer_events[4].utime_lo, 0xDEAD_BEEF);
+    assert_eq!(h.app.state.relative_pointer_events[4].utime, utime8);
+    assert_eq!(h.app.state.relative_pointer_events[4].dx, -5.25);
+    assert_eq!(h.app.state.relative_pointer_events[4].dy, 3.75);
+    assert_eq!(h.app.state.relative_pointer_events[4].dx_unaccel, -5.5);
+    assert_eq!(h.app.state.relative_pointer_events[4].dy_unaccel, 4.0);
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_relative_pointer_v1_missing_global_graceful_noop() {
+    let mut h = E2eHarness::with_mock_host(
+        "relative-pointer-absent",
+        ClientOptions::default(),
+        MockHost::with_relative_pointer(false),
+    );
+    assert_eq!(h.host.state.rp_created, 0);
+
+    let frame = make_pattern_frame(160, 120, 179);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "No Relative Pointer Window",
+        "org.wprs.e2e.relative_pointer.absent",
+        None,
+        160,
+        120,
+        &frame,
+    );
+    let host_surface = h.host.toplevel_surface(0);
+    let app_surface_id = toplevel.surface.id();
+
+    h.host.pointer_motion(&host_surface, 30.0, 40.0);
+    h.host.pointer_button(0x110, true);
+    h.host.pointer_button(0x110, false);
+    h.host.pointer_axis_v120(Axis::Vertical, 15.0, 120);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "normal pointer events work when host omits zwp_relative_pointer_manager_v1",
+        |h| {
+            h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Enter { surface_id, .. } if *surface_id == app_surface_id
+                )
+            }) && h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Button {
+                        button: 0x110,
+                        pressed: false,
+                        ..
+                    }
+                )
+            }) && h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::AxisValue120 {
+                        axis: wl_pointer::Axis::VerticalScroll,
+                        value120: 120,
+                    }
+                )
+            })
+        },
+    );
+    assert!(h.app.state.relative_pointer_events.is_empty());
+    assert_eq!(h.host.state.rp_created, 0);
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
 }
