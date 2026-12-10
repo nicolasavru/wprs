@@ -92,6 +92,7 @@ use smithay::wayland::selection::data_device;
 use smithay::wayland::selection::data_device::DataDeviceHandler;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
+use smithay::wayland::selection::primary_selection;
 use smithay::wayland::selection::primary_selection::PrimarySelectionHandler;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::shell::xdg::PopupCachedState;
@@ -315,6 +316,9 @@ pub struct MockHostState {
     pub requested_decoration_modes: HashMap<ObjectId, XdgDecorationMode>,
     pub popup_reposition_requests: Vec<(ObjectId, Rectangle<i32, Logical>, u32)>,
     pub client_clipboard_mimes: Option<Vec<String>>,
+    pub client_primary_mimes: Option<Vec<String>>,
+    pub client_clipboard_set_count: usize,
+    pub client_primary_set_count: usize,
     pub last_dnd_drop_validated: Option<bool>,
 
     active_dnd: Option<ActiveHostDnd>,
@@ -583,23 +587,33 @@ impl SelectionHandler for MockHostState {
         source: Option<SelectionSource>,
         _seat: Seat<Self>,
     ) {
-        if ty == SelectionTarget::Clipboard {
-            self.client_clipboard_mimes = source.map(|s| s.mime_types());
+        let mimes = source.map(|s| s.mime_types());
+        match ty {
+            SelectionTarget::Clipboard => {
+                if mimes.is_some() {
+                    self.client_clipboard_set_count += 1;
+                }
+                self.client_clipboard_mimes = mimes;
+            },
+            SelectionTarget::Primary => {
+                if mimes.is_some() {
+                    self.client_primary_set_count += 1;
+                }
+                self.client_primary_mimes = mimes;
+            },
         }
     }
 
     fn send_selection(
         &mut self,
-        ty: SelectionTarget,
+        _ty: SelectionTarget,
         _mime_type: String,
         fd: OwnedFd,
         _seat: Seat<Self>,
         user_data: &Self::SelectionUserData,
     ) {
-        if ty == SelectionTarget::Clipboard {
-            self.active_writers
-                .push(AsyncPipeWriter::new(fd, user_data.clone()));
-        }
+        self.active_writers
+            .push(AsyncPipeWriter::new(fd, user_data.clone()));
     }
 }
 
@@ -696,6 +710,9 @@ impl MockHost {
             requested_decoration_modes: HashMap::new(),
             popup_reposition_requests: Vec::new(),
             client_clipboard_mimes: None,
+            client_primary_mimes: None,
+            client_clipboard_set_count: 0,
+            client_primary_set_count: 0,
             last_dnd_drop_validated: None,
             active_dnd: None,
             active_writers: Vec::new(),
@@ -728,7 +745,8 @@ impl MockHost {
     }
 
     pub fn set_data_device_focus(&mut self, client: Option<Client>) {
-        data_device::set_data_device_focus(&self.state.dh, &self.state.seat, client);
+        data_device::set_data_device_focus(&self.state.dh, &self.state.seat, client.clone());
+        primary_selection::set_primary_focus(&self.state.dh, &self.state.seat, client);
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
@@ -946,7 +964,8 @@ impl MockHost {
         let serial = SERIAL_COUNTER.next_serial();
         keyboard.set_focus(&mut self.state, surface.cloned(), serial);
         let client = surface.and_then(Resource::client);
-        data_device::set_data_device_focus(&self.state.dh, &self.state.seat, client);
+        data_device::set_data_device_focus(&self.state.dh, &self.state.seat, client.clone());
+        primary_selection::set_primary_focus(&self.state.dh, &self.state.seat, client);
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
@@ -1002,6 +1021,18 @@ impl MockHost {
         self.state.client_clipboard_mimes.as_deref()
     }
 
+    pub fn client_primary_mime_types(&self) -> Option<&[String]> {
+        self.state.client_primary_mimes.as_deref()
+    }
+
+    pub fn client_clipboard_set_count(&self) -> usize {
+        self.state.client_clipboard_set_count
+    }
+
+    pub fn client_primary_set_count(&self) -> usize {
+        self.state.client_primary_set_count
+    }
+
     pub fn request_client_clipboard(&mut self, mime_type: &str) -> AsyncPipeReader {
         let (reader, write_fd) = AsyncPipeReader::pipe();
         data_device::request_data_device_client_selection(
@@ -1010,6 +1041,20 @@ impl MockHost {
             write_fd,
         )
         .expect("Failed to request client clipboard selection on mock host.");
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+        reader
+    }
+
+    pub fn request_client_primary(&mut self, mime_type: &str) -> AsyncPipeReader {
+        let (reader, write_fd) = AsyncPipeReader::pipe();
+        primary_selection::request_primary_client_selection(
+            &self.state.seat,
+            mime_type.to_string(),
+            write_fd,
+        )
+        .expect("Failed to request client primary selection on mock host.");
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
@@ -1060,6 +1105,32 @@ impl MockHost {
             mime_types,
             payload,
         );
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn clear_host_clipboard(&mut self) {
+        data_device::clear_data_device_selection(&self.state.dh, &self.state.seat);
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn set_host_primary(&mut self, mime_types: Vec<String>, payload: Vec<u8>) {
+        primary_selection::set_primary_selection(
+            &self.state.dh,
+            &self.state.seat,
+            mime_types,
+            payload,
+        );
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn clear_host_primary(&mut self) {
+        primary_selection::clear_primary_selection(&self.state.dh, &self.state.seat);
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");

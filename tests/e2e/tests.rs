@@ -1270,6 +1270,381 @@ fn e2e_clipboard_bidirectional_and_dnd_roundtrip() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn e2e_primary_selection_bidirectional() {
+    const MIME_UTF8: &str = "text/plain;charset=utf-8";
+    const BTN_LEFT: u32 = 0x110;
+
+    let mut h = E2eHarness::with_default_options("primary-selection");
+
+    let pixels = make_pattern_frame(320, 240, 31);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "Primary Selection Window",
+        "org.wprs.e2e.primary",
+        None,
+        320,
+        240,
+        &pixels,
+    );
+    let app_surface_id = toplevel.surface.id();
+    let host_surface = h.host.toplevel_surface(0);
+
+    // Focus keyboard and click pointer so `wprsd` maps the pointer press serial
+    // and `wprsc` records an implicit grab serial for primary selection.
+    h.host.keyboard_focus(Some(&host_surface));
+    h.host.pointer_motion(&host_surface, 20.0, 20.0);
+    h.host.pointer_button(BTN_LEFT, true);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "pointer press serial for primary selection",
+        |h| {
+            h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface_id
+                )
+            }) && h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Button {
+                        button: BTN_LEFT,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        },
+    );
+    let press_serial = h
+        .app
+        .state
+        .pointer_events
+        .iter()
+        .find_map(|ev| match *ev {
+            AppPointerEvent::Button {
+                serial,
+                button: BTN_LEFT,
+                pressed: true,
+            } => Some(serial),
+            _ => None,
+        })
+        .expect("Pointer press serial missing.");
+    h.host.pointer_button(BTN_LEFT, false);
+
+    // 1. Primary selection: Remote App -> Mock Host (150 KiB multi-chunk payload).
+    let app_primary_payload: Vec<u8> = (0..150 * 1024)
+        .map(|i| b'A' + ((i * 13 + (i >> 7)) % 26) as u8)
+        .collect();
+    let _app_primary_source =
+        h.app
+            .set_primary_selection(MIME_UTF8, app_primary_payload.clone(), press_serial);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "mock host receives client primary selection",
+        |h| {
+            h.host
+                .client_primary_mime_types()
+                .is_some_and(|mimes| mimes.iter().any(|m| m == MIME_UTF8))
+        },
+    );
+    let mut host_reader = h.host.request_client_primary(MIME_UTF8);
+    let host_received = h.read_pipe_to_end(&mut host_reader, "host reads remote app primary");
+    assert_eq!(
+        host_received, app_primary_payload,
+        "Remote-to-host primary selection bytes mismatch.",
+    );
+
+    // 2. Primary selection: Mock Host -> Remote App (150 KiB multi-chunk payload).
+    h.app.state.primary_selection_offer = None;
+    let host_primary_payload: Vec<u8> = (0..150 * 1024)
+        .map(|i| b'a' + ((i * 17 + (i >> 6) + 5) % 26) as u8)
+        .collect();
+    h.host
+        .set_host_primary(vec![MIME_UTF8.to_string()], host_primary_payload.clone());
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives host primary offer",
+        |h| {
+            h.app
+                .state
+                .primary_selection_offer
+                .as_ref()
+                .is_some_and(|offer| offer.mime_types.iter().any(|m| m == MIME_UTF8))
+        },
+    );
+    let mut app_reader = h.app.receive_primary_offer(MIME_UTF8);
+    let app_received = h.read_pipe_to_end(&mut app_reader, "remote app reads host primary");
+    assert_eq!(
+        app_received, host_primary_payload,
+        "Host-to-remote primary selection bytes mismatch.",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_selection_offer_replacement_and_repeated_sets_with_mapped_serial() {
+    const MIME_UTF8: &str = "text/plain;charset=utf-8";
+    const BTN_LEFT: u32 = 0x110;
+
+    let mut h = E2eHarness::with_default_options("selection-replacement");
+
+    let pixels = make_pattern_frame(320, 240, 37);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "Selection Replacement Window",
+        "org.wprs.e2e.sel-replace",
+        None,
+        320,
+        240,
+        &pixels,
+    );
+    let app_surface_id = toplevel.surface.id();
+    let host_surface = h.host.toplevel_surface(0);
+
+    // Focus keyboard and click once (no key press) so both mapped serial and
+    // fallback implicit grab serial are established from one click.
+    h.host.keyboard_focus(Some(&host_surface));
+    h.host.pointer_motion(&host_surface, 25.0, 25.0);
+    h.host.pointer_button(BTN_LEFT, true);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "focus and click before repeated selections",
+        |h| {
+            h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface_id
+                )
+            }) && h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Button {
+                        button: BTN_LEFT,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        },
+    );
+    let press_serial = h
+        .app
+        .state
+        .pointer_events
+        .iter()
+        .find_map(|ev| match *ev {
+            AppPointerEvent::Button {
+                serial,
+                button: BTN_LEFT,
+                pressed: true,
+            } => Some(serial),
+            _ => None,
+        })
+        .expect("Pointer press serial missing.");
+    h.host.pointer_button(BTN_LEFT, false);
+
+    // 1. Repeated clipboard selections with mapped serial AND with unmapped
+    //    fallback serial (must NEVER consume `last_implicit_grab_serial`).
+    let _src_clip1 =
+        h.app
+            .set_clipboard_selection(MIME_UTF8, b"clip-mapped-1".to_vec(), press_serial);
+    h.pump_until(DEFAULT_TIMEOUT, "first mapped clipboard set", |h| {
+        h.host.client_clipboard_set_count() >= 1
+    });
+
+    let _src_clip2 =
+        h.app
+            .set_clipboard_selection(MIME_UTF8, b"clip-mapped-2".to_vec(), press_serial);
+    h.pump_until(DEFAULT_TIMEOUT, "second mapped clipboard set", |h| {
+        h.host.client_clipboard_set_count() >= 2
+    });
+    let mut r_clip2 = h.host.request_client_clipboard(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(&mut r_clip2, "host reads second mapped clipboard"),
+        b"clip-mapped-2",
+    );
+
+    // Unmapped client serial (`0xDEAD_BEEF`) exercises wprsc's fallback serial
+    // twice in a row without a new host input event.
+    let _src_clip3 =
+        h.app
+            .set_clipboard_selection(MIME_UTF8, b"clip-fallback-1".to_vec(), 0xDEAD_BEEF);
+    h.pump_until(DEFAULT_TIMEOUT, "first fallback clipboard set", |h| {
+        h.host.client_clipboard_set_count() >= 3
+    });
+    let _src_clip4 =
+        h.app
+            .set_clipboard_selection(MIME_UTF8, b"clip-fallback-2".to_vec(), 0xDEAD_BEEF);
+    h.pump_until(DEFAULT_TIMEOUT, "second fallback clipboard set", |h| {
+        h.host.client_clipboard_set_count() >= 4
+    });
+    let mut r_clip4 = h.host.request_client_clipboard(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(&mut r_clip4, "host reads second fallback clipboard"),
+        b"clip-fallback-2",
+    );
+
+    // Repeated primary selections within the same click also both succeed.
+    let _src_prim1 = h
+        .app
+        .set_primary_selection(MIME_UTF8, b"prim-1".to_vec(), press_serial);
+    h.pump_until(DEFAULT_TIMEOUT, "first primary set", |h| {
+        h.host.client_primary_set_count() >= 1
+    });
+    let _src_prim2 = h
+        .app
+        .set_primary_selection(MIME_UTF8, b"prim-2".to_vec(), 0xDEAD_BEEF);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "second primary set via fallback serial",
+        |h| h.host.client_primary_set_count() >= 2,
+    );
+    let mut r_prim2 = h.host.request_client_primary(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(&mut r_prim2, "host reads second primary"),
+        b"prim-2",
+    );
+
+    // 2. Stale selection offer replacement: old host clipboard & primary offers
+    //    return clean empty EOF once superseded, while new offers return fresh
+    //    bytes and clearing Clipboard does not disturb Primary.
+    h.app.state.selection_offer = None;
+    h.app.state.primary_selection_offer = None;
+    h.host
+        .set_host_clipboard(vec![MIME_UTF8.to_string()], b"host-clip-old".to_vec());
+    h.host
+        .set_host_primary(vec![MIME_UTF8.to_string()], b"host-prim-old".to_vec());
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives initial host clipboard and primary offers",
+        |h| h.app.state.selection_offer.is_some() && h.app.state.primary_selection_offer.is_some(),
+    );
+    let stale_clip_offer = h.app.state.selection_offer.as_ref().unwrap().offer.clone();
+    let stale_prim_offer = h
+        .app
+        .state
+        .primary_selection_offer
+        .as_ref()
+        .unwrap()
+        .offer
+        .clone();
+
+    h.host
+        .set_host_clipboard(vec![MIME_UTF8.to_string()], b"host-clip-new".to_vec());
+    h.host
+        .set_host_primary(vec![MIME_UTF8.to_string()], b"host-prim-new".to_vec());
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives replacement host clipboard and primary offers",
+        |h| {
+            h.app
+                .state
+                .selection_offer
+                .as_ref()
+                .is_some_and(|o| o.offer.id() != stale_clip_offer.id())
+                && h.app
+                    .state
+                    .primary_selection_offer
+                    .as_ref()
+                    .is_some_and(|o| o.offer.id() != stale_prim_offer.id())
+        },
+    );
+
+    let mut stale_clip_reader = h.app.receive_data_offer(&stale_clip_offer, MIME_UTF8);
+    assert!(
+        h.read_pipe_to_end(&mut stale_clip_reader, "stale clipboard offer returns EOF")
+            .is_empty(),
+        "Superseded clipboard offer must complete with empty EOF.",
+    );
+    let mut fresh_clip_reader = h.app.receive_selection_offer(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(&mut fresh_clip_reader, "fresh clipboard offer bytes"),
+        b"host-clip-new",
+    );
+
+    let mut stale_prim_reader = h
+        .app
+        .receive_primary_data_offer(&stale_prim_offer, MIME_UTF8);
+    assert!(
+        h.read_pipe_to_end(&mut stale_prim_reader, "stale primary offer returns EOF")
+            .is_empty(),
+        "Superseded primary offer must complete with empty EOF.",
+    );
+    let mut fresh_prim_reader = h.app.receive_primary_offer(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(&mut fresh_prim_reader, "fresh primary offer bytes"),
+        b"host-prim-new",
+    );
+
+    // Clearing host primary clears only Primary on remote app; Clipboard stays intact.
+    h.host.clear_host_primary();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app observes cleared primary",
+        |h| h.app.state.primary_selection_offer.is_none(),
+    );
+    assert!(
+        h.app.state.selection_offer.is_some(),
+        "Clearing host primary selection must not clear host clipboard.",
+    );
+    let mut still_clip_reader = h.app.receive_selection_offer(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(
+            &mut still_clip_reader,
+            "clipboard remains readable after primary clear"
+        ),
+        b"host-clip-new",
+    );
+
+    // Clearing host clipboard destroys the host offer (SCTK's wl_data_device
+    // does not invoke `DataDeviceHandler::selection` on NULL), so a subsequent
+    // read from the stale clipboard offer returns clean empty EOF.
+    h.host.clear_host_clipboard();
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    let mut cleared_clip_reader = h.app.receive_selection_offer(MIME_UTF8);
+    assert!(
+        h.read_pipe_to_end(
+            &mut cleared_clip_reader,
+            "cleared host clipboard returns EOF"
+        )
+        .is_empty(),
+        "Reading after host clipboard clear must return empty EOF.",
+    );
+
+    // Remote app setting then explicitly clearing Clipboard & Primary propagates
+    // empty clears cleanly to `MockHost`.
+    let _src_clip_clear =
+        h.app
+            .set_clipboard_selection(MIME_UTF8, b"to-clear-clip".to_vec(), press_serial);
+    let _src_prim_clear =
+        h.app
+            .set_primary_selection(MIME_UTF8, b"to-clear-prim".to_vec(), press_serial);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "mock host observes both remote selections before clear",
+        |h| {
+            h.host.client_clipboard_mime_types().is_some()
+                && h.host.client_primary_mime_types().is_some()
+        },
+    );
+    h.app.clear_clipboard_selection(press_serial);
+    h.app.clear_primary_selection(press_serial);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "mock host observes both remote selections cleared",
+        |h| {
+            h.host.client_clipboard_mime_types().is_none()
+                && h.host.client_primary_mime_types().is_none()
+        },
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn e2e_disconnect_and_reconnect_resyncs_toplevel_subsurface_and_input() {
     const KEY_B: u32 = 48;
 
