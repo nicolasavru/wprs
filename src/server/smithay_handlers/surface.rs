@@ -231,14 +231,21 @@ pub fn commit_impl(
     surface_order: Vec<SubsurfacePosition>,
     children_dirty: bool,
 ) -> Result<bool> {
-    let surface_state = &mut surface_data
+    let tracked = &mut surface_data
         .data_map
         .get::<LockedSurfaceState>()
         .location(loc!())?
         .0
         .lock()
         .unwrap();
-    let prev_without_buffer = surface_state.clone_without_buffer();
+    let connected = state.is_connected();
+    let surface_id = tracked.state.id;
+    let was_committed = state
+        .active_session()
+        .is_some_and(|session| session.is_surface_committed(surface_id));
+    let was_dirty = tracked.dirty;
+    let prev_without_buffer = connected.then(|| tracked.state.clone_without_buffer());
+    let surface_state = &mut tracked.state;
 
     sync_subsurface_role(
         surface_state,
@@ -318,12 +325,10 @@ pub fn commit_impl(
         None => {},
     }
 
-    // This needs to be a clone_without_buffer, the extra copy of the buffer
-    // data arc will cause a deadlock otherwise.
-    let mut surface_state_to_send = surface_state.clone_without_buffer();
-
     // TODO: make a function and dedupe with compositor.rs.
     debug!("buffer assignment: {:?}", &surface_attributes.buffer);
+    let mut has_new_buffer = false;
+    let mut buffer_removed = false;
     match &surface_attributes.buffer {
         Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
             compositor_utils::with_buffer_contents(buffer, |data, spec| {
@@ -331,41 +336,72 @@ pub fn commit_impl(
             })
             .location(loc!())?
             .location(loc!())?;
-
-            let raw_buffer_to_send = surface_state_to_send
-                .update_with_external_buffer(&surface_state.buffer)
-                .location(loc!())?;
-
-            state
-                .serializer
-                .writer()
-                .send(SendType::RawBuffer(raw_buffer_to_send));
+            has_new_buffer = true;
         },
         Some(SmithayBufferAssignment::Removed) => {
             surface_state.buffer = None;
-            surface_state_to_send.buffer = Some(BufferAssignment::Removed);
+            buffer_removed = true;
         },
-        None => {
-            if (surface_state_to_send == prev_without_buffer) && !children_dirty {
-                return Ok(false);
-            }
-        },
+        None => {},
     }
 
-    let buffer_size = surface_state
+    let raw_damage = mem::take(&mut surface_attributes.damage);
+    let unmapped_xdg_surface = buffer_removed
+        && matches!(
+            surface_state.role,
+            Some(Role::XdgToplevel(_) | Role::XdgPopup(_))
+        );
+    tracked.has_committed = true;
+
+    let Some(prev_without_buffer) = prev_without_buffer else {
+        if unmapped_xdg_surface {
+            tracked.dirty = true;
+        }
+        return Ok(false);
+    };
+
+    // This needs to be a clone_without_buffer, the extra copy of the buffer
+    // data arc will cause a deadlock otherwise.
+    let mut surface_state_to_send = tracked.state.clone_without_buffer();
+    if buffer_removed {
+        surface_state_to_send.buffer = Some(BufferAssignment::Removed);
+    }
+    if !has_new_buffer
+        && !buffer_removed
+        && was_committed
+        && !was_dirty
+        && surface_state_to_send == prev_without_buffer
+        && !children_dirty
+    {
+        return Ok(false);
+    }
+
+    if has_new_buffer {
+        let raw_buffer_to_send = surface_state_to_send
+            .update_with_external_buffer(&tracked.state.buffer)
+            .location(loc!())?;
+
+        state
+            .serializer
+            .writer()
+            .send(SendType::RawBuffer(raw_buffer_to_send));
+    }
+
+    let buffer_size = tracked
+        .state
         .buffer
         .as_ref()
         .and_then(BufferAssignment::as_new)
         .map(|buffer| (buffer.metadata.width, buffer.metadata.height));
-    let raw_damage = mem::take(&mut surface_attributes.damage);
     let damage = compositor_utils::damage_to_buffer_rects(
         &raw_damage,
-        surface_state.buffer_scale,
-        surface_state
+        tracked.state.buffer_scale,
+        tracked
+            .state
             .buffer_transform
             .unwrap_or(Transform::Normal)
             .into_smithay(),
-        surface_state.viewport_state.as_ref(),
+        tracked.state.viewport_state.as_ref(),
         buffer_size,
     );
     surface_state_to_send.damage = Some(damage);
@@ -378,5 +414,11 @@ pub fn commit_impl(
             surface,
             payload: SurfaceRequestPayload::Commit(surface_state_to_send),
         })));
+    if let Some(session) = state.active_session_mut() {
+        session.mark_surface_committed(surface_id);
+    }
+    // Keep `dirty = true` after an `xdg_shell` unmap (`attach(NULL)`) so the
+    // subsequent bufferless remap commit is not deduplicated away.
+    tracked.dirty = unmapped_xdg_surface;
     Ok(true)
 }
