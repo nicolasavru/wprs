@@ -129,6 +129,12 @@ pub(crate) fn sync_subsurface_role(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct CommitOutcome {
+    pub sent: bool,
+    pub unmapped_xdg_surface: bool,
+}
+
 #[instrument(skip_all, level = "debug")]
 pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     let surface_order = get_surface_z_order(surface);
@@ -172,8 +178,8 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
             })
             .location(loc!())
         });
-    let sent = match res {
-        Ok(sent) => sent,
+    let outcome = match res {
+        Ok(outcome) => outcome,
         Err(err) => {
             // Restore drained descendant marks so an errored parent commit does
             // not leave already-applied sync children unflushed.
@@ -186,9 +192,23 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     if let Some(session) = state.session.as_mut() {
         session
             .sync_tree
-            .record_commit_outcome(surface_id, sync, sent);
+            .record_commit_outcome(surface_id, sync, outcome.sent);
     }
     on_commit_buffer_handler::<WprsServerState>(surface);
+    // When no `wprsc` is connected to supply a host configure, answer the
+    // initial (or post-unmap remap) toplevel commit directly so applications
+    // receive both `zxdg_toplevel_decoration_v1.configure` and
+    // `xdg_surface.configure` instead of blocking indefinitely. Skip the unmap
+    // (`attach(NULL)`) commit itself: Smithay resets `initial_configure_sent`
+    // in its pre-commit hook on unmap, and the fresh configure belongs on the
+    // subsequent bufferless remap commit.
+    if !state.is_connected()
+        && !outcome.unmapped_xdg_surface
+        && let Some(toplevel) = state.toplevel_surfaces.get(&surface.id()).cloned()
+        && !toplevel.is_initial_configure_sent()
+    {
+        state.send_detached_toplevel_configure(&toplevel);
+    }
     Ok(())
 }
 
@@ -230,7 +250,7 @@ pub fn commit_impl(
     parent_id: Option<WlSurfaceId>,
     surface_order: Vec<SubsurfacePosition>,
     children_dirty: bool,
-) -> Result<bool> {
+) -> Result<CommitOutcome> {
     let tracked = &mut surface_data
         .data_map
         .get::<LockedSurfaceState>()
@@ -357,7 +377,10 @@ pub fn commit_impl(
         if unmapped_xdg_surface {
             tracked.dirty = true;
         }
-        return Ok(false);
+        return Ok(CommitOutcome {
+            sent: false,
+            unmapped_xdg_surface,
+        });
     };
 
     // Skip forwarding an uncommitted roleless surface with no attached buffer
@@ -376,7 +399,10 @@ pub fn commit_impl(
         && !has_new_buffer
     {
         tracked.dirty = true;
-        return Ok(false);
+        return Ok(CommitOutcome {
+            sent: false,
+            unmapped_xdg_surface,
+        });
     }
 
     // This needs to be a clone_without_buffer, the extra copy of the buffer
@@ -392,7 +418,10 @@ pub fn commit_impl(
         && surface_state_to_send == prev_without_buffer
         && !children_dirty
     {
-        return Ok(false);
+        return Ok(CommitOutcome {
+            sent: false,
+            unmapped_xdg_surface,
+        });
     }
 
     if has_new_buffer {
@@ -439,5 +468,8 @@ pub fn commit_impl(
     // Keep `dirty = true` after an `xdg_shell` unmap (`attach(NULL)`) so the
     // subsequent bufferless remap commit is not deduplicated away.
     tracked.dirty = unmapped_xdg_surface;
-    Ok(true)
+    Ok(CommitOutcome {
+        sent: true,
+        unmapped_xdg_surface,
+    })
 }

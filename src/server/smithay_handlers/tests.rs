@@ -1369,6 +1369,26 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
     let pool = shm.create_pool(shm_file.as_fd(), 4, &qh, ());
     let buffer = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &qh, ());
 
+    // Deliver the deferred host configure so attaching a buffer is valid.
+    state.handle_event(RecvType::Object(crate::serialization::Event::Toplevel(
+        crate::serialization::xdg_shell::ToplevelEvent::Configure(
+            crate::serialization::xdg_shell::ToplevelConfigure {
+                surface_id,
+                new_size: (None, None).into(),
+                suggested_bounds: None,
+                decoration_mode: DecorationMode::Client,
+                state: crate::serialization::xdg_shell::WindowState::ACTIVATED,
+            },
+        ),
+    )));
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+
     surface.attach(Some(&buffer), 0, 0);
     surface.commit();
     roundtrip(
@@ -1839,6 +1859,24 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
         &mut client_data,
     );
     let tl_sid = server_surface_id(&state, &tl_surface);
+    state.handle_event(RecvType::Object(Event::Toplevel(
+        crate::serialization::xdg_shell::ToplevelEvent::Configure(
+            crate::serialization::xdg_shell::ToplevelConfigure {
+                surface_id: tl_sid,
+                new_size: (None, None).into(),
+                suggested_bounds: None,
+                decoration_mode: crate::serialization::xdg_shell::DecorationMode::Client,
+                state: crate::serialization::xdg_shell::WindowState::ACTIVATED,
+            },
+        ),
+    )));
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
     tl_surface.attach(Some(&shm_buf), 0, 0);
     tl_surface.commit();
     roundtrip(
@@ -2088,4 +2126,502 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
 
     empty_vp.destroy();
     tl_vp.destroy();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire() {
+    use std::os::fd::AsFd;
+
+    use smithay::reexports::calloop::EventLoop;
+    use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+    use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
+    use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+    use crate::client::proto_conv::ToplevelConfigureExt;
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::Serializer;
+    use crate::serialization::xdg_shell::ToplevelConfigure;
+    use crate::serialization::xdg_shell::ToplevelEvent;
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum ClientConfigureEvent {
+        Decoration(zxdg_toplevel_decoration_v1::Mode),
+        Toplevel {
+            width: i32,
+            height: i32,
+            maximized: bool,
+            activated: bool,
+        },
+        SurfaceConfigure,
+    }
+
+    #[derive(Default)]
+    struct WireClientData {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        xdg_wm_base: Option<XdgWmBase>,
+        xdg_decoration_manager: Option<ZxdgDecorationManagerV1>,
+        configures: Vec<ClientConfigureEvent>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                                name,
+                                version.min(6),
+                                qh,
+                                (),
+                            ));
+                    },
+                    "wl_shm" => {
+                        state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                    },
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base =
+                            Some(registry.bind::<XdgWmBase, _, _>(name, version.min(6), qh, ()));
+                    },
+                    "zxdg_decoration_manager_v1" => {
+                        state.xdg_decoration_manager =
+                            Some(registry.bind::<ZxdgDecorationManagerV1, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ));
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for WireClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    delegate_noop!(WireClientData: ignore wl_compositor::WlCompositor);
+    delegate_noop!(WireClientData: ignore ClientWlSurface);
+    delegate_noop!(WireClientData: ignore wl_shm::WlShm);
+    delegate_noop!(WireClientData: ignore WlShmPool);
+    delegate_noop!(WireClientData: ignore WlBuffer);
+    delegate_noop!(WireClientData: ignore ZxdgDecorationManagerV1);
+
+    impl Dispatch<XdgWmBase, ()> for WireClientData {
+        fn event(
+            _state: &mut Self,
+            wm_base: &XdgWmBase,
+            event: <XdgWmBase as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for WireClientData {
+        fn event(
+            state: &mut Self,
+            xdg_surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                state
+                    .configures
+                    .push(ClientConfigureEvent::SurfaceConfigure);
+                xdg_surface.ack_configure(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WireClientData {
+        fn event(
+            state: &mut Self,
+            _proxy: &xdg_toplevel::XdgToplevel,
+            event: xdg_toplevel::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } = event
+            {
+                let mut maximized = false;
+                let mut activated = false;
+                for &chunk in states.as_chunks::<4>().0 {
+                    let raw = u32::from_ne_bytes(chunk);
+                    if raw == xdg_toplevel::State::Maximized as u32 {
+                        maximized = true;
+                    } else if raw == xdg_toplevel::State::Activated as u32 {
+                        activated = true;
+                    }
+                }
+                state.configures.push(ClientConfigureEvent::Toplevel {
+                    width,
+                    height,
+                    maximized,
+                    activated,
+                });
+            }
+        }
+    }
+
+    impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for WireClientData {
+        fn event(
+            state: &mut Self,
+            _proxy: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+            event: zxdg_toplevel_decoration_v1::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let zxdg_toplevel_decoration_v1::Event::Configure {
+                mode: smithay_client_toolkit::reexports::client::WEnum::Value(mode),
+            } = event
+            {
+                state
+                    .configures
+                    .push(ClientConfigureEvent::Decoration(mode));
+            }
+        }
+    }
+
+    let make_harness = |connected: bool| {
+        let mut display: Display<WprsServerState> = Display::new().unwrap();
+        let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+        let (serializer, rx) = Serializer::new_test();
+        let mut state = WprsServerState::new(
+            display.handle(),
+            event_loop.handle(),
+            serializer,
+            false,
+            Duration::from_millis(16),
+            false,
+        )
+        .unwrap();
+        if connected {
+            state.handle_event(RecvType::Connected);
+        }
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        display
+            .handle()
+            .insert_client(
+                server_sock,
+                Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            )
+            .unwrap();
+        let conn = Connection::from_socket(client_sock).unwrap();
+        let mut event_queue: EventQueue<WireClientData> = conn.new_event_queue();
+        let qh = event_queue.handle();
+        let mut client_data = WireClientData::default();
+        let _registry = conn.display().get_registry(&qh, ());
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&qh, Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            event_queue.dispatch_pending(&mut client_data).unwrap();
+            display.dispatch_clients(&mut state).unwrap();
+            display.flush_clients().unwrap();
+        }
+        (
+            display,
+            event_loop,
+            state,
+            conn,
+            event_queue,
+            qh,
+            client_data,
+            rx,
+        )
+    };
+
+    let roundtrip = |display: &mut Display<WprsServerState>,
+                     state: &mut WprsServerState,
+                     conn: &Connection,
+                     event_queue: &mut EventQueue<WireClientData>,
+                     client_data: &mut WireClientData| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn
+            .display()
+            .sync(&event_queue.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(state).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            event_queue.dispatch_pending(client_data).unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+        }
+    };
+    let server_surface_id = |state: &WprsServerState, surface: &ClientWlSurface| -> WlSurfaceId {
+        let protocol_id = surface.id().protocol_id();
+        *state
+            .object_map
+            .iter()
+            .find_map(|(sid, oid)| (oid.protocol_id() == protocol_id).then_some(sid))
+            .expect("surface not registered in object_map")
+    };
+
+    // Part A: Connected mode defers initial configure until host configure.
+    {
+        let (mut display, _el, mut state, conn, mut eq, qh, mut cd, _rx) = make_harness(true);
+        let compositor = cd.compositor.clone().unwrap();
+        let xdg_wm_base = cd.xdg_wm_base.clone().unwrap();
+        let dec_mgr = cd.xdg_decoration_manager.clone().unwrap();
+
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surf = xdg_wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surf.get_toplevel(&qh, ());
+        let dec = dec_mgr.get_toplevel_decoration(&toplevel, &qh, ());
+        dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        toplevel.unset_maximized();
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        assert!(cd.configures.is_empty());
+
+        surface.commit();
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        assert!(cd.configures.is_empty());
+
+        let surface_id = server_surface_id(&state, &surface);
+        let mut host_configure =
+            smithay_client_toolkit::shell::xdg::window::WindowConfigure::default();
+        host_configure.new_size = (
+            std::num::NonZeroU32::new(800),
+            std::num::NonZeroU32::new(600),
+        );
+        host_configure.decoration_mode =
+            smithay_client_toolkit::shell::xdg::window::DecorationMode::Server;
+        host_configure.state = smithay_client_toolkit::reexports::csd_frame::WindowState::ACTIVATED;
+        state.handle_event(RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+            ToplevelConfigure::from_sctk_configure(&surface_id, host_configure),
+        ))));
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        assert_eq!(
+            cd.configures,
+            vec![
+                ClientConfigureEvent::Decoration(zxdg_toplevel_decoration_v1::Mode::ServerSide),
+                ClientConfigureEvent::Toplevel {
+                    width: 800,
+                    height: 600,
+                    maximized: false,
+                    activated: true,
+                },
+                ClientConfigureEvent::SurfaceConfigure,
+            ]
+        );
+
+        // Post-commit no-op `set_mode(ServerSide)` still receives a configure.
+        cd.configures.clear();
+        dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        assert_eq!(
+            cd.configures.last(),
+            Some(&ClientConfigureEvent::SurfaceConfigure)
+        );
+
+        // Late `get_toplevel_decoration` created AFTER initial configure still
+        // receives its mandatory initial `zxdg_toplevel_decoration_v1.configure`.
+        let surf2 = compositor.create_surface(&qh, ());
+        let xdg2 = xdg_wm_base.get_xdg_surface(&surf2, &qh, ());
+        let tl2 = xdg2.get_toplevel(&qh, ());
+        surf2.commit();
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        let surf2_id = server_surface_id(&state, &surf2);
+        let mut host_configure2 =
+            smithay_client_toolkit::shell::xdg::window::WindowConfigure::default();
+        host_configure2.decoration_mode =
+            smithay_client_toolkit::shell::xdg::window::DecorationMode::Client;
+        host_configure2.state =
+            smithay_client_toolkit::reexports::csd_frame::WindowState::ACTIVATED;
+        state.handle_event(RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+            ToplevelConfigure::from_sctk_configure(&surf2_id, host_configure2),
+        ))));
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        cd.configures.clear();
+
+        let _dec2 = dec_mgr.get_toplevel_decoration(&tl2, &qh, ());
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        assert_eq!(
+            cd.configures,
+            vec![
+                ClientConfigureEvent::Decoration(zxdg_toplevel_decoration_v1::Mode::ClientSide),
+                ClientConfigureEvent::Toplevel {
+                    width: 0,
+                    height: 0,
+                    maximized: false,
+                    activated: true,
+                },
+                ClientConfigureEvent::SurfaceConfigure,
+            ]
+        );
+    }
+
+    // Part B: Detached mode answers initial commit, post-commit changes, and remap.
+    {
+        let (mut display, _el, mut state, conn, mut eq, qh, mut cd, _rx) = make_harness(false);
+        let compositor = cd.compositor.clone().unwrap();
+        let shm = cd.shm.clone().unwrap();
+        let xdg_wm_base = cd.xdg_wm_base.clone().unwrap();
+        let dec_mgr = cd.xdg_decoration_manager.clone().unwrap();
+
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surf = xdg_wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surf.get_toplevel(&qh, ());
+        let dec = dec_mgr.get_toplevel_decoration(&toplevel, &qh, ());
+        dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        toplevel.set_maximized();
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        assert!(cd.configures.is_empty());
+
+        surface.commit();
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        assert_eq!(
+            cd.configures,
+            vec![
+                ClientConfigureEvent::Decoration(zxdg_toplevel_decoration_v1::Mode::ServerSide),
+                ClientConfigureEvent::Toplevel {
+                    width: 0,
+                    height: 0,
+                    maximized: true,
+                    activated: true,
+                },
+                ClientConfigureEvent::SurfaceConfigure,
+            ]
+        );
+
+        cd.configures.clear();
+        dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        assert_eq!(
+            cd.configures,
+            vec![
+                ClientConfigureEvent::Decoration(zxdg_toplevel_decoration_v1::Mode::ClientSide),
+                ClientConfigureEvent::Toplevel {
+                    width: 0,
+                    height: 0,
+                    maximized: true,
+                    activated: true,
+                },
+                ClientConfigureEvent::SurfaceConfigure,
+            ]
+        );
+
+        cd.configures.clear();
+        toplevel.unset_maximized();
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        assert_eq!(
+            cd.configures,
+            vec![
+                ClientConfigureEvent::Toplevel {
+                    width: 0,
+                    height: 0,
+                    maximized: false,
+                    activated: true,
+                },
+                ClientConfigureEvent::SurfaceConfigure,
+            ]
+        );
+
+        let shm_path = std::env::temp_dir().join(format!(
+            "wprs_detached_shm_test_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shm_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&shm_path)
+            .unwrap();
+        shm_file.set_len(4).unwrap();
+        _ = std::fs::remove_file(&shm_path);
+        let pool = shm.create_pool(shm_file.as_fd(), 4, &qh, ());
+        let buffer = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &qh, ());
+
+        cd.configures.clear();
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        assert!(cd.configures.is_empty());
+
+        surface.attach(None, 0, 0);
+        surface.commit();
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        assert!(cd.configures.is_empty());
+
+        surface.commit();
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        assert_eq!(
+            cd.configures,
+            vec![
+                ClientConfigureEvent::Decoration(zxdg_toplevel_decoration_v1::Mode::ClientSide),
+                ClientConfigureEvent::Toplevel {
+                    width: 0,
+                    height: 0,
+                    maximized: false,
+                    activated: true,
+                },
+                ClientConfigureEvent::SurfaceConfigure,
+            ]
+        );
+    }
 }

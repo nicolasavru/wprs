@@ -67,6 +67,7 @@ use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
 use crate::server::proto_conv::ClientIdExt;
 use crate::server::proto_conv::FromSmithay;
+use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::TryFromSmithay;
 use crate::server::proto_conv::WlSurfaceIdExt;
 use crate::server::proto_conv::XdgPopupStateExt;
@@ -180,9 +181,56 @@ impl WprsServerState {
         if is_committed {
             self.send_toplevel_request(surface, payload_to_send);
         }
+
+        if !self.is_connected() && surface.is_initial_configure_sent() {
+            self.send_detached_toplevel_configure(surface);
+        }
     }
 
-    fn set_decoration_mode(&mut self, surface: &WlSurface, mode: Option<DecorationMode>) {
+    pub(super) fn send_detached_toplevel_configure(&self, toplevel: &ToplevelSurface) {
+        let (decoration_mode, maximized, fullscreen) =
+            compositor::with_states(toplevel.wl_surface(), |surface_data| {
+                surface_data
+                    .data_map
+                    .get::<LockedSurfaceState>()
+                    .and_then(|locked| match &locked.0.lock().unwrap().state.role {
+                        Some(Role::XdgToplevel(tl)) => {
+                            Some((tl.decoration_mode, tl.maximized, tl.fullscreen))
+                        },
+                        _ => None,
+                    })
+                    .unwrap_or((None, None, None))
+            });
+        toplevel.with_pending_state(|state| {
+            state.states.set(xdg_toplevel::State::Activated);
+            match maximized {
+                Some(true) => {
+                    state.states.set(xdg_toplevel::State::Maximized);
+                },
+                Some(false) => {
+                    state.states.unset(xdg_toplevel::State::Maximized);
+                },
+                None => {},
+            }
+            match fullscreen {
+                Some(true) => {
+                    state.states.set(xdg_toplevel::State::Fullscreen);
+                },
+                Some(false) => {
+                    state.states.unset(xdg_toplevel::State::Fullscreen);
+                },
+                None => {},
+            }
+            state.decoration_mode = Some(
+                decoration_mode
+                    .map(IntoSmithay::into_smithay)
+                    .unwrap_or(XdgDecorationMode::ClientSide),
+            );
+        });
+        toplevel.send_configure();
+    }
+
+    fn set_decoration_mode(&mut self, surface: &WlSurface, mode: Option<DecorationMode>) -> bool {
         let surface_id = WlSurfaceId::from_surface(surface);
         let is_committed = self
             .active_session()
@@ -190,7 +238,7 @@ impl WprsServerState {
         let surface_order = is_committed.then(|| get_surface_z_order(surface));
         compositor::with_states(surface, |surface_data| {
             let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
-                return;
+                return false;
             };
             let tracked = &mut locked_state.0.lock().unwrap();
 
@@ -198,7 +246,7 @@ impl WprsServerState {
             // decorations for any surface, only forward them for XdgToplevel
             // since that's what wprs currently expects.
             let Some(Role::XdgToplevel(toplevel_state)) = &mut tracked.state.role else {
-                return;
+                return false;
             };
             let changed = toplevel_state.decoration_mode != mode;
             toplevel_state.decoration_mode = mode;
@@ -220,11 +268,21 @@ impl WprsServerState {
                     if tracked.state.buffer.is_some() {
                         tracked.dirty = false;
                     }
+                    return true;
                 }
             } else {
                 tracked.dirty = true;
             }
-        });
+            false
+        })
+    }
+
+    fn send_post_commit_decoration_configure(&self, toplevel: &ToplevelSurface) {
+        if !self.is_connected() {
+            self.send_detached_toplevel_configure(toplevel);
+        } else {
+            toplevel.send_configure();
+        }
     }
 }
 
@@ -255,11 +313,11 @@ impl XdgShellHandler for WprsServerState {
             tracked.has_committed = false;
             tracked.dirty = true;
         });
-
-        toplevel.with_pending_state(|state| {
-            state.states.set(xdg_toplevel::State::Activated);
-        });
-        toplevel.send_configure();
+        // Defer the initial configure until the client performs its initial
+        // commit (per `xdg-shell` and `xdg-decoration-unstable-v1`): when
+        // `wprsc` is connected, `handle_toplevel_configure` forwards the host
+        // compositor's configure; when detached, `commit` emits the fallback
+        // configure after `zxdg_toplevel_decoration_v1` has been created.
     }
 
     #[instrument(skip(self), level = "debug")]
@@ -547,19 +605,33 @@ impl XdgShellHandler for WprsServerState {
 
 impl XdgDecorationHandler for WprsServerState {
     #[instrument(skip(self), level = "debug")]
-    fn new_decoration(&mut self, toplevel: ToplevelSurface) {}
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        // Wait for the initial commit before sending the initial configure.
+        // Only emit a configure here if the toplevel was already configured
+        // before creating its decoration object so the client still receives
+        // the mandatory initial `zxdg_toplevel_decoration_v1.configure`.
+        if toplevel.is_initial_configure_sent() {
+            self.send_post_commit_decoration_configure(&toplevel);
+        }
+    }
 
     #[instrument(skip(self), level = "debug")]
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: XdgDecorationMode) {
         let mode: Option<DecorationMode> = DecorationMode::try_from_smithay(mode).log(loc!()).ok();
         if mode.is_some() {
-            self.set_decoration_mode(toplevel.wl_surface(), mode);
-        };
+            let forwarded = self.set_decoration_mode(toplevel.wl_surface(), mode);
+            if !forwarded && toplevel.is_initial_configure_sent() {
+                self.send_post_commit_decoration_configure(&toplevel);
+            }
+        }
     }
 
     #[instrument(skip(self), level = "debug")]
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        self.set_decoration_mode(toplevel.wl_surface(), None);
+        let forwarded = self.set_decoration_mode(toplevel.wl_surface(), None);
+        if !forwarded && toplevel.is_initial_configure_sent() {
+            self.send_post_commit_decoration_configure(&toplevel);
+        }
     }
 
     #[instrument(skip(self), level = "debug")]
