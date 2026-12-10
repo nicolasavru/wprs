@@ -48,6 +48,22 @@ impl WprsClientState {
             .as_ref()
             .is_some_and(BufferAssignment::is_new);
         let buffer_removed = matches!(surface_state.buffer, Some(BufferAssignment::Removed));
+
+        let surface_exists = self
+            .remote_display
+            .clients
+            .get(&client_id)
+            .is_some_and(|client| client.surfaces.contains_key(&surface_id));
+        if !surface_exists
+            && surface_state.role.is_none()
+            && matches!(surface_state.buffer, None | Some(BufferAssignment::Removed))
+            && !surface_state
+                .z_ordered_children
+                .iter()
+                .any(|child| child.id != surface_id)
+        {
+            return Ok(());
+        }
         let client = self.remote_display.client(&client_id);
         let surfaces = &mut client.surfaces;
 

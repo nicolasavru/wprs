@@ -94,6 +94,7 @@ use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
 use smithay::wayland::selection::primary_selection::PrimarySelectionHandler;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
+use smithay::wayland::shell::xdg::PopupCachedState;
 use smithay::wayland::shell::xdg::PopupSurface;
 use smithay::wayland::shell::xdg::PositionerState;
 use smithay::wayland::shell::xdg::SurfaceCachedState;
@@ -296,7 +297,7 @@ pub struct MockHostState {
     _viewporter_state: ViewporterState,
     pub seat: Seat<Self>,
 
-    created_surfaces: usize,
+    pub created_surfaces: usize,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
     pub toplevels: Vec<ToplevelSurface>,
     pub popups: Vec<PopupSurface>,
@@ -949,6 +950,43 @@ impl MockHost {
             .flush_clients()
             .expect("Mock host flush_clients failed.");
         reader
+    }
+
+    /// Simulates a host compositor emitting an extra `xdg_popup.configure`
+    /// without `repositioned` for an already-mapped non-reactive popup.
+    pub fn send_spurious_popup_configure(
+        &mut self,
+        idx: usize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) {
+        let popup = self.state.popups[idx].clone();
+        popup.with_pending_state(|state| {
+            state.geometry = Rectangle::new((x, y).into(), (width, height).into());
+        });
+        let prev_reactive = compositor::with_states(popup.wl_surface(), |states| {
+            let mut cached = states.cached_state.get::<PopupCachedState>();
+            let last_acked = cached
+                .current()
+                .last_acked
+                .as_mut()
+                .expect("Popup must be mapped before sending an extra configure.");
+            mem::replace(&mut last_acked.state.positioner.reactive, true)
+        });
+        popup
+            .send_configure()
+            .expect("Extra host popup configure should succeed.");
+        compositor::with_states(popup.wl_surface(), |states| {
+            let mut cached = states.cached_state.get::<PopupCachedState>();
+            if let Some(last_acked) = cached.current().last_acked.as_mut() {
+                last_acked.state.positioner.reactive = prev_reactive;
+            }
+        });
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
     }
 
     pub fn set_host_clipboard(&mut self, mime_types: Vec<String>, payload: Vec<u8>) {

@@ -39,7 +39,9 @@ use smithay::input::pointer::Focus;
 use smithay::input::pointer::MotionEvent;
 use smithay::output::Output;
 use smithay::output::PhysicalProperties;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup;
 use smithay::reexports::wayland_server::Client;
+use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Rectangle;
@@ -50,6 +52,8 @@ use smithay::wayland::compositor::SubsurfaceCachedState;
 use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::selection::data_device;
 use smithay::wayland::selection::primary_selection;
+use smithay::wayland::shell::xdg::PopupCachedState;
+use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
 
 use crate::args;
 use crate::compositor_utils;
@@ -82,6 +86,7 @@ use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell::PopupConfigure;
+use crate::serialization::xdg_shell::PopupConfigureKind;
 use crate::serialization::xdg_shell::PopupEvent;
 use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::ToplevelEvent;
@@ -528,13 +533,53 @@ impl WprsServerState {
             .location(loc!())?;
         let surface_id = configure.surface_id;
         debug!("matched surface {surface_id:?}");
-        surface.with_pending_state(|ref mut state| {
-            state.geometry = Rectangle::new(
-                configure.position.into_smithay(),
-                (configure.width, configure.height).into(),
-            );
-        });
-        surface.send_configure().log_and_ignore(loc!());
+        let geometry = Rectangle::new(
+            configure.position.into_smithay(),
+            (configure.width, configure.height).into(),
+        );
+        match configure.kind {
+            PopupConfigureKind::Reposition { .. } => {
+                surface.with_pending_state(|state| {
+                    state.geometry = geometry;
+                });
+                surface.send_configure().log_and_ignore(loc!());
+            },
+            PopupConfigureKind::Initial | PopupConfigureKind::Reactive => {
+                let can_configure = compositor::with_states(surface.wl_surface(), |states| {
+                    let attrs = states
+                        .data_map
+                        .get::<XdgPopupSurfaceData>()
+                        .expect("popup surface missing XdgPopupSurfaceData")
+                        .lock()
+                        .unwrap();
+                    if !attrs.initial_configure_sent {
+                        return true;
+                    }
+                    if surface.xdg_popup().version() < xdg_popup::EVT_REPOSITIONED_SINCE {
+                        return false;
+                    }
+                    states
+                        .cached_state
+                        .get::<PopupCachedState>()
+                        .current()
+                        .last_acked
+                        .as_ref()
+                        .is_some_and(|c| c.state.positioner.reactive)
+                });
+                if !can_configure {
+                    debug!(
+                        surface_id = ?configure.surface_id,
+                        kind = ?configure.kind,
+                        "Ignoring host xdg_popup.configure for already-configured non-reactive or v<3 popup.",
+                    );
+                    return Ok(());
+                }
+                surface.with_pending_state(|state| {
+                    state.geometry = geometry;
+                });
+                surface.send_configure().log_and_ignore(loc!());
+            },
+        }
 
         Ok(())
     }

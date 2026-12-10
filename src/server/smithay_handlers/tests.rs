@@ -1525,3 +1525,567 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
         "destroying uncommitted toplevel sent premature Destroyed: {destroy_uncommitted_reqs:?}"
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
+    use std::os::fd::AsFd;
+
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
+    use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
+    use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+    use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
+    use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::XdgPositioner;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::Serializer;
+    use crate::serialization::wayland::Role;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+    use crate::serialization::xdg_shell::PopupConfigure;
+    use crate::serialization::xdg_shell::PopupConfigureKind;
+    use crate::serialization::xdg_shell::PopupEvent;
+    use crate::serialization::xdg_shell::PopupRequest;
+    use crate::serialization::xdg_shell::PopupRequestPayload;
+    use crate::serialization::xdg_shell::ToplevelRequest;
+
+    #[derive(Default)]
+    struct WireClientData {
+        compositor: Option<wl_compositor::WlCompositor>,
+        subcompositor: Option<WlSubcompositor>,
+        shm: Option<wl_shm::WlShm>,
+        viewporter: Option<WpViewporter>,
+        xdg_wm_base: Option<XdgWmBase>,
+        popup_configures: Vec<(i32, i32, i32, i32)>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                                name,
+                                version.min(6),
+                                qh,
+                                (),
+                            ));
+                    },
+                    "wl_subcompositor" => {
+                        state.subcompositor = Some(registry.bind::<WlSubcompositor, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                    },
+                    "wl_shm" => {
+                        state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                    },
+                    "wp_viewporter" => {
+                        state.viewporter =
+                            Some(registry.bind::<WpViewporter, _, _>(name, version.min(1), qh, ()));
+                    },
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base =
+                            Some(registry.bind::<XdgWmBase, _, _>(name, version.min(6), qh, ()));
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for WireClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    delegate_noop!(WireClientData: ignore wl_compositor::WlCompositor);
+    delegate_noop!(WireClientData: ignore WlSubcompositor);
+    delegate_noop!(WireClientData: ignore ClientWlSurface);
+    delegate_noop!(WireClientData: ignore WlSubsurface);
+    delegate_noop!(WireClientData: ignore wl_shm::WlShm);
+    delegate_noop!(WireClientData: ignore WlShmPool);
+    delegate_noop!(WireClientData: ignore WlBuffer);
+    delegate_noop!(WireClientData: ignore WpViewporter);
+    delegate_noop!(WireClientData: ignore WpViewport);
+    delegate_noop!(WireClientData: ignore XdgPositioner);
+    delegate_noop!(WireClientData: ignore xdg_toplevel::XdgToplevel);
+
+    impl Dispatch<XdgWmBase, ()> for WireClientData {
+        fn event(
+            _state: &mut Self,
+            wm_base: &XdgWmBase,
+            event: <XdgWmBase as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for WireClientData {
+        fn event(
+            _state: &mut Self,
+            xdg_surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                xdg_surface.ack_configure(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_popup::XdgPopup, ()> for WireClientData {
+        fn event(
+            state: &mut Self,
+            _popup: &xdg_popup::XdgPopup,
+            event: xdg_popup::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } = event
+            {
+                state.popup_configures.push((x, y, width, height));
+            }
+        }
+    }
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let (serializer, rx) = Serializer::new_test();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    state.handle_event(RecvType::Connected);
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+        )
+        .unwrap();
+
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut event_queue: EventQueue<WireClientData> = conn.new_event_queue();
+    let qh = event_queue.handle();
+    let mut client_data = WireClientData::default();
+    let _registry = conn.display().get_registry(&qh, ());
+
+    let roundtrip = |display: &mut Display<WprsServerState>,
+                     state: &mut WprsServerState,
+                     conn: &Connection,
+                     event_queue: &mut EventQueue<WireClientData>,
+                     client_data: &mut WireClientData| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn
+            .display()
+            .sync(&event_queue.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(state).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            event_queue.dispatch_pending(client_data).unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+        }
+    };
+    let drain_requests = || -> Vec<Request> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let SendType::Object(req) = msg {
+                out.push(req);
+            }
+        }
+        out
+    };
+    let server_surface_id = |state: &WprsServerState, surface: &ClientWlSurface| -> WlSurfaceId {
+        let protocol_id = surface.id().protocol_id();
+        *state
+            .object_map
+            .iter()
+            .find_map(|(sid, oid)| (oid.protocol_id() == protocol_id).then_some(sid))
+            .expect("surface not registered in object_map")
+    };
+
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    drain_requests();
+
+    let compositor = client_data.compositor.clone().unwrap();
+    let subcompositor = client_data.subcompositor.clone().unwrap();
+    let shm = client_data.shm.clone().unwrap();
+    let viewporter = client_data.viewporter.clone().unwrap();
+    let wm_base = client_data.xdg_wm_base.clone().unwrap();
+
+    let shm_path = std::env::temp_dir().join(format!(
+        "wprs_shm_zombie_test_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let shm_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&shm_path)
+        .unwrap();
+    shm_file.set_len(16).unwrap();
+    _ = std::fs::remove_file(&shm_path);
+    let pool = shm.create_pool(shm_file.as_fd(), 16, &qh, ());
+    let shm_buf = pool.create_buffer(0, 2, 2, 8, wl_shm::Format::Argb8888, &qh, ());
+
+    // 1. Initial empty roleless commit (even with `wp_viewport` attached) does
+    //    not emit a wire `Commit` or mark the surface committed.
+    let empty_surface = compositor.create_surface(&qh, ());
+    let empty_vp = viewporter.get_viewport(&empty_surface, &qh, ());
+    empty_vp.set_destination(120, 90);
+    empty_surface.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    let empty_sid = server_surface_id(&state, &empty_surface);
+    assert!(drain_requests().is_empty());
+    assert!(!state.session_mut().is_surface_committed(empty_sid));
+
+    // 2. Toplevel destroy + trailing roleless `attach(NULL)` + `commit()` with
+    //    `wp_viewport` still attached emits NO trailing `Commit`, while reuse
+    //    with a fresh `xdg_toplevel` preserves the updated `viewport_state`.
+    let tl_surface = compositor.create_surface(&qh, ());
+    let tl_xdg = wm_base.get_xdg_surface(&tl_surface, &qh, ());
+    let tl = tl_xdg.get_toplevel(&qh, ());
+    let tl_vp = viewporter.get_viewport(&tl_surface, &qh, ());
+    tl_vp.set_destination(640, 480);
+    tl_surface.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    let tl_sid = server_surface_id(&state, &tl_surface);
+    tl_surface.attach(Some(&shm_buf), 0, 0);
+    tl_surface.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    drain_requests();
+
+    tl.destroy();
+    tl_xdg.destroy();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    assert!(drain_requests().iter().any(|r| matches!(
+        r,
+        Request::Toplevel(ToplevelRequest {
+            surface,
+            payload: ToplevelRequestPayload::Destroyed,
+        }) if surface.surface == tl_sid
+    )));
+
+    tl_vp.set_destination(320, 240);
+    tl_surface.attach(None, 0, 0);
+    tl_surface.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    assert!(drain_requests().is_empty());
+    assert!(!state.session_mut().is_surface_committed(tl_sid));
+
+    let tl_xdg2 = wm_base.get_xdg_surface(&tl_surface, &qh, ());
+    let _tl2 = tl_xdg2.get_toplevel(&qh, ());
+    tl_surface.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    let reuse_reqs = drain_requests();
+    let reused_state = reuse_reqs
+        .iter()
+        .find_map(|r| match r {
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            }) if surface.surface == tl_sid => Some(st),
+            _ => None,
+        })
+        .expect("Reusing wl_surface with a new xdg_toplevel must forward Commit.");
+    assert!(matches!(reused_state.role, Some(Role::XdgToplevel(_))));
+    assert_eq!(
+        reused_state.viewport_state.and_then(|vp| vp.dst),
+        Some((320, 240).into()),
+    );
+
+    // 3. Roleless surface attaching a buffer or owning a subsurface child
+    //    still forwards normally.
+    let roleless_buf = compositor.create_surface(&qh, ());
+    roleless_buf.attach(Some(&shm_buf), 0, 0);
+    roleless_buf.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    let roleless_buf_sid = server_surface_id(&state, &roleless_buf);
+    assert!(drain_requests().iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == roleless_buf_sid && st.role.is_none() && st.buffer.is_some()
+    )));
+
+    let roleless_parent = compositor.create_surface(&qh, ());
+    let sub_child = compositor.create_surface(&qh, ());
+    let _sub = subcompositor.get_subsurface(&sub_child, &roleless_parent, &qh, ());
+    sub_child.commit();
+    roleless_parent.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    let roleless_parent_sid = server_surface_id(&state, &roleless_parent);
+    let sub_child_sid = server_surface_id(&state, &sub_child);
+    assert!(drain_requests().iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == roleless_parent_sid
+            && st.role.is_none()
+            && st.z_ordered_children.iter().any(|c| c.id == sub_child_sid)
+    )));
+
+    // 4. Non-reactive popup ignores extra host configures cleanly without
+    //    mutating pending geometry, while reactive popup forwards them; and
+    //    trailing attach(NULL)+commit after popup destroy emits no Commit.
+    let nonreactive_surface = compositor.create_surface(&qh, ());
+    let nonreactive_xdg = wm_base.get_xdg_surface(&nonreactive_surface, &qh, ());
+    let nonreactive_pos = wm_base.create_positioner(&qh, ());
+    nonreactive_pos.set_size(200, 150);
+    nonreactive_pos.set_anchor_rect(10, 10, 1, 1);
+    let nonreactive_popup = nonreactive_xdg.get_popup(Some(&tl_xdg2), &nonreactive_pos, &qh, ());
+    nonreactive_surface.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    let nonreactive_sid = server_surface_id(&state, &nonreactive_surface);
+    nonreactive_surface.attach(Some(&shm_buf), 0, 0);
+    nonreactive_surface.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    drain_requests();
+    client_data.popup_configures.clear();
+
+    for extra_kind in [PopupConfigureKind::Reactive, PopupConfigureKind::Initial] {
+        state.handle_event(RecvType::Object(Event::Popup(PopupEvent::Configure(
+            PopupConfigure {
+                surface_id: nonreactive_sid,
+                position: (99, 88).into(),
+                width: 300,
+                height: 250,
+                kind: extra_kind,
+            },
+        ))));
+        roundtrip(
+            &mut display,
+            &mut state,
+            &conn,
+            &mut event_queue,
+            &mut client_data,
+        );
+        assert!(client_data.popup_configures.is_empty());
+        let popup_handle = state.find_popup_surface(nonreactive_sid).unwrap();
+        let pending = compositor::with_states(popup_handle.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<XdgPopupSurfaceData>()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .server_pending
+        });
+        assert!(pending.is_none());
+    }
+
+    nonreactive_popup.destroy();
+    nonreactive_xdg.destroy();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    assert!(drain_requests().iter().any(|r| matches!(
+        r,
+        Request::Popup(PopupRequest {
+            surface,
+            payload: PopupRequestPayload::Destroyed,
+        }) if surface.surface == nonreactive_sid
+    )));
+    nonreactive_surface.attach(None, 0, 0);
+    nonreactive_surface.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    assert!(drain_requests().is_empty());
+
+    // Reactive v3+ popup forwards `PopupConfigureKind::Reactive`.
+    let reactive_surface = compositor.create_surface(&qh, ());
+    let reactive_xdg = wm_base.get_xdg_surface(&reactive_surface, &qh, ());
+    let reactive_pos = wm_base.create_positioner(&qh, ());
+    reactive_pos.set_size(180, 90);
+    reactive_pos.set_anchor_rect(10, 10, 1, 1);
+    reactive_pos.set_reactive();
+    let _reactive_popup = reactive_xdg.get_popup(Some(&tl_xdg2), &reactive_pos, &qh, ());
+    reactive_surface.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    let reactive_sid = server_surface_id(&state, &reactive_surface);
+    reactive_surface.attach(Some(&shm_buf), 0, 0);
+    reactive_surface.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    client_data.popup_configures.clear();
+
+    state.handle_event(RecvType::Object(Event::Popup(PopupEvent::Configure(
+        PopupConfigure {
+            surface_id: reactive_sid,
+            position: (30, 45).into(),
+            width: 210,
+            height: 110,
+            kind: PopupConfigureKind::Reactive,
+        },
+    ))));
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    assert_eq!(client_data.popup_configures, vec![(30, 45, 210, 110)]);
+
+    empty_vp.destroy();
+    tl_vp.destroy();
+}
