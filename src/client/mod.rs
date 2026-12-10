@@ -22,6 +22,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use bimap::BiMap;
 use enum_as_inner::EnumAsInner;
@@ -97,6 +98,7 @@ use crate::client_utils::HostRegistryTeardown;
 use crate::client_utils::SeatObject;
 use crate::filtering;
 use crate::pipe_pump::PipePump;
+use crate::constants;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
 use crate::selection;
@@ -794,6 +796,10 @@ impl HostPointer {
         )
     }
 
+    pub(crate) fn clear_pending_relative_motion(&mut self) {
+        self.relative_motion_state.clear_pending();
+    }
+
     pub(crate) fn clear_relative_pointer_focus_for_surface(
         &mut self,
         client_id: ClientId,
@@ -858,6 +864,8 @@ pub(crate) struct InputState {
     pub(crate) last_implicit_grab_serial: Option<u32>,
     pub(crate) last_mouse_down_serial: Option<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,
+    pub(crate) sent_pressed_keys: HashSet<u32>,
+    pub(crate) sent_pressed_buttons: HashSet<u32>,
     pub(crate) pointer_gestures: PointerGestureTracker<SctkObjectId>,
     pub(crate) pointer_constraints: ClientPointerConstraintState<SctkObjectId>,
     pub(crate) touch: TouchTracker<SctkObjectId>,
@@ -1141,6 +1149,73 @@ pub(crate) fn find_output(output_state: &OutputState, output_id: u32) -> Option<
     })
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum HeartbeatTickAction {
+    Continue,
+    TimedOut,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum ClientHeartbeatTick {
+    SendHeartbeat(u64),
+    TimedOut,
+}
+
+#[derive(Debug)]
+pub(crate) struct ClientHeartbeatState {
+    stale_input_threshold: Duration,
+    stall_timeout: Duration,
+    next_seq: u64,
+    oldest_unacked_sent_at: Option<Instant>,
+    input_stalled_logged: bool,
+}
+
+impl ClientHeartbeatState {
+    pub(crate) fn new(stale_input_threshold: Duration, stall_timeout: Duration) -> Self {
+        Self {
+            stale_input_threshold,
+            stall_timeout,
+            next_seq: 1,
+            oldest_unacked_sent_at: None,
+            input_stalled_logged: false,
+        }
+    }
+
+    pub(crate) fn on_server_activity(&mut self) {
+        self.oldest_unacked_sent_at = None;
+        if self.input_stalled_logged {
+            info!("Link to wprsd recovered; resuming input forwarding.");
+            self.input_stalled_logged = false;
+        }
+    }
+
+    pub(crate) fn is_input_stalled(&mut self, now: Instant) -> bool {
+        let stalled = self.oldest_unacked_sent_at.is_some_and(|sent_at| {
+            now.saturating_duration_since(sent_at) >= self.stale_input_threshold
+        });
+        if stalled && !self.input_stalled_logged {
+            warn!(
+                unacked_for = ?self.oldest_unacked_sent_at.map(|t| now.saturating_duration_since(t)),
+                "Link to wprsd appears stalled; suppressing new keyboard and pointer input until server responds.",
+            );
+            self.input_stalled_logged = true;
+        }
+        stalled
+    }
+
+    fn on_tick(&mut self, now: Instant) -> ClientHeartbeatTick {
+        if let Some(sent_at) = self.oldest_unacked_sent_at
+            && now.saturating_duration_since(sent_at) >= self.stall_timeout
+        {
+            return ClientHeartbeatTick::TimedOut;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        self.oldest_unacked_sent_at.get_or_insert(now);
+        ClientHeartbeatTick::SendHeartbeat(seq)
+    }
+}
+
 pub struct WprsClientState {
     qh: QueueHandle<Self>,
     conn: Connection,
@@ -1169,6 +1244,8 @@ pub struct WprsClientState {
 
     title_prefix: String,
     buffer_cache: Option<UncompressedBufferData>,
+    pub(crate) heartbeat: ClientHeartbeatState,
+    timed_out: bool,
 
     // Declared LAST so `wl_fixes.destroy_registry`, `wl_fixes.destroy`, and
     // the final `Connection::flush` run strictly after every child proxy,
@@ -1218,6 +1295,11 @@ impl WprsClientState {
             object_bimap: BiMap::new(),
             title_prefix: options.title_prefix,
             buffer_cache: None,
+            heartbeat: ClientHeartbeatState::new(
+                constants::STALE_INPUT_THRESHOLD,
+                constants::STALL_TIMEOUT,
+            ),
+            timed_out: false,
             _host_registry_teardown: host_registry_teardown,
         };
         let initial_seats: Vec<WlSeat> = state.globals.seat_state.seats().collect();
@@ -1225,6 +1307,63 @@ impl WprsClientState {
             state.ensure_seat_object(seat);
         }
         Ok(state)
+    }
+
+    pub(crate) fn record_server_activity(&mut self) {
+        self.heartbeat.on_server_activity();
+    }
+
+    pub(crate) fn is_input_stalled(&mut self, now: Instant) -> bool {
+        self.heartbeat.is_input_stalled(now)
+    }
+
+    pub(crate) fn is_input_suppressed(&mut self, now: Instant) -> bool {
+        self.is_input_stalled(now)
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub fn handle_heartbeat_tick(&mut self, now: Instant) -> HeartbeatTickAction {
+        match self.heartbeat.on_tick(now) {
+            ClientHeartbeatTick::SendHeartbeat(seq) => {
+                if self.is_input_stalled(now) {
+                    self.cancel_all_pointer_gestures();
+                    self.cancel_all_touches();
+                    self.cancel_all_tablet_focus();
+                    self.clear_pending_relative_motion();
+                }
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Event::Heartbeat { seq }));
+                HeartbeatTickAction::Continue
+            },
+            ClientHeartbeatTick::TimedOut => {
+                warn!(
+                    timeout = ?self.heartbeat.stall_timeout,
+                    "Connection to wprsd timed out waiting for heartbeat ack; disconnecting.",
+                );
+                self.timed_out = true;
+                self.serializer.disconnect_active_connection();
+                HeartbeatTickAction::TimedOut
+            },
+        }
+    }
+
+    pub fn timed_out(&self) -> bool {
+        self.timed_out
+    }
+
+    pub(crate) fn cancel_all_touches(&mut self) {
+        if let Some(cancel) = self.input.touch.cancel_all() {
+            self.send_touch_event(cancel);
+        }
+    }
+
+    pub(crate) fn clear_pending_relative_motion(&mut self) {
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_mut() {
+                host_pointer.clear_pending_relative_motion();
+            }
+        }
     }
 
     /// Ensures `seat` has an entry in `self.input.seat_objects` with its

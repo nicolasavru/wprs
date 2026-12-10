@@ -20,6 +20,7 @@ use std::mem;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use smithay::backend::input::ButtonState;
 use smithay::backend::input::InputTime;
@@ -104,7 +105,6 @@ use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
-use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::TextInputEvent;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::wayland::fractional_scale_to_f64;
@@ -116,7 +116,10 @@ use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::ToplevelEvent;
 use crate::server::ActivePointerGesture;
 use crate::server::ClientSession;
+use crate::server::DrainedDirtySync;
 use crate::server::LockedSurfaceState;
+use crate::server::PendingDamage;
+use crate::server::TrackedSurfaceState;
 use crate::server::WprsServerState;
 use crate::server::fallback_fractional_scale;
 use crate::server::proto_conv::ClientSurfaceExt;
@@ -1086,7 +1089,7 @@ impl WprsServerState {
 
     fn for_each_mapped_surface(
         &self,
-        mut f: impl FnMut(&WlSurface, &SurfaceData, &mut SurfaceState),
+        mut f: impl FnMut(&WlSurface, &SurfaceData, &mut TrackedSurfaceState),
     ) {
         for surface_id in self.object_map.keys() {
             let Ok((_, _, surface)) = self.object_client_surface_from_id(surface_id) else {
@@ -1100,13 +1103,14 @@ impl WprsServerState {
                     .0
                     .lock()
                     .unwrap();
-                f(&surface, surface_data, &mut tracked.state);
+                f(&surface, surface_data, &mut tracked);
             });
         }
     }
 
     fn remove_output_from_surfaces(&self, output_id: u32, output: Option<&Output>) {
-        self.for_each_mapped_surface(|surface, surface_data, surface_state| {
+        self.for_each_mapped_surface(|surface, surface_data, tracked| {
+            let surface_state = &mut tracked.state;
             if let Some(output) = output {
                 output.leave(surface);
             }
@@ -1130,7 +1134,8 @@ impl WprsServerState {
     }
 
     fn enter_surfaces_on_output(&self, output_id: u32, output: &Output) {
-        self.for_each_mapped_surface(|surface, surface_data, surface_state| {
+        self.for_each_mapped_surface(|surface, surface_data, tracked| {
+            let surface_state = &tracked.state;
             if surface_state.output_ids.contains(&output_id) {
                 output.enter(surface);
                 apply_fallback_fractional_scale(
@@ -1145,7 +1150,8 @@ impl WprsServerState {
     }
 
     fn refresh_fallback_fractional_scales_for_output(&self, output_id: u32) {
-        self.for_each_mapped_surface(|_, surface_data, surface_state| {
+        self.for_each_mapped_surface(|_, surface_data, tracked| {
+            let surface_state = &tracked.state;
             if surface_state.output_ids.contains(&output_id) {
                 apply_fallback_fractional_scale(
                     surface_data,
@@ -1249,10 +1255,276 @@ impl WprsServerState {
             mem::take(&mut session.touch),
         );
         self.seat.remove_touch();
+        self.for_each_mapped_surface(|_, _, tracked| {
+            tracked.pending_buffer_delta = None;
+            tracked.pending_damage = PendingDamage::None;
+        });
+        for (surface_id, surface_state) in session.surfaces {
+            if let Some(held) = surface_state.held_frame_callbacks {
+                self.schedule_or_fire_frame_callbacks(
+                    held.surface,
+                    surface_id,
+                    held.callbacks,
+                    held.ready_at,
+                );
+            }
+        }
         // Dropping `session` closes any pending transfer pipes and discards all
-        // remaining per-session state (`surfaces`, `serial_map`).
+        // remaining per-session state (`surfaces`, `frame_backpressure`,
+        // `heartbeat`, `sync_tree`, `serial_map`).
     }
 
+    #[instrument(skip_all, level = "debug")]
+    pub(crate) fn check_client_stall(&mut self, now: Instant) -> bool {
+        let Some(session) = self.active_session() else {
+            return false;
+        };
+        if !session.heartbeat.is_stalled(now) {
+            return false;
+        }
+        warn!(
+            "wprsc connection stalled for >= {:?} without client activity; disconnecting.",
+            session.heartbeat.stall_timeout()
+        );
+        self.serializer.disconnect_active_connection();
+        self.end_session();
+        true
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn flush_deferred_surface(&mut self, surface_id: WlSurfaceId) {
+        let Ok((_, _, surface)) = self.object_client_surface_from_id(&surface_id) else {
+            if let Some(session) = self.session.as_mut() {
+                let _ = session.take_held_frame_callbacks(surface_id);
+            }
+            return;
+        };
+        if !surface.is_alive() {
+            if let Some(session) = self.session.as_mut() {
+                let _ = session.take_held_frame_callbacks(surface_id);
+            }
+            return;
+        }
+
+        let surface_order = get_surface_z_order(&surface);
+        let parent = compositor::get_parent(&surface);
+        let sync = parent.is_some() && compositor::is_sync_subsurface(&surface);
+        let drained_dirty = if sync {
+            DrainedDirtySync::empty()
+        } else if let Some(session) = self.session.as_mut() {
+            session.sync_tree.drain_dirty_descendants(&surface)
+        } else {
+            DrainedDirtySync::empty()
+        };
+        let children_dirty = !drained_dirty.is_empty();
+
+        let res = compositor::with_states(&surface, |surface_data| -> Result<bool> {
+            let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
+                return Ok(false);
+            };
+            let mut tracked = locked_state.0.lock().unwrap();
+            if !tracked.has_committed {
+                return Ok(false);
+            }
+
+            sync_subsurface_role(
+                &mut tracked.state,
+                matches!(surface_data.role, Some("subsurface")),
+                parent.as_ref().map(WlSurfaceId::from_surface),
+            );
+            if let Some(Role::SubSurface(subsurface_state)) = &mut tracked.state.role {
+                subsurface_state.sync = sync;
+                subsurface_state.location = Point::from_smithay(
+                    surface_data
+                        .cached_state
+                        .get::<SubsurfaceCachedState>()
+                        .pending()
+                        .location,
+                );
+            }
+            tracked.state.z_ordered_children = surface_order;
+
+            let pending_damage_rects = tracked.pending_damage.take_rects();
+            let pending_buffer_delta = tracked.pending_buffer_delta.take();
+            let (was_committed, icon_dirty) = self.active_session().map_or((false, false), |s| {
+                (
+                    s.is_surface_committed(surface_id),
+                    s.is_toplevel_icon_dirty(surface_id),
+                )
+            });
+
+            let mut surface_state_to_send = tracked.state.clone_without_buffer();
+            surface_state_to_send.buffer_delta = pending_buffer_delta;
+            if let Some(Role::XdgToplevel(toplevel_state)) = &mut surface_state_to_send.role {
+                toplevel_state.icon = tracked.pending_icon_update(was_committed, icon_dirty);
+            }
+
+            let mut has_buffer_to_send = false;
+            match &tracked.state.buffer {
+                Some(BufferAssignment::New(_)) => {
+                    let raw_buffer_to_send = surface_state_to_send
+                        .update_with_external_buffer(&tracked.state.buffer)
+                        .location(loc!())?;
+                    let frame_seq = self.session_mut().frame_backpressure.allocate_seq();
+                    self.serializer.writer().send(SendType::RawBuffer {
+                        frame_seq,
+                        shards: raw_buffer_to_send,
+                    });
+                    surface_state_to_send.damage = pending_damage_rects;
+                    has_buffer_to_send = true;
+                },
+                Some(BufferAssignment::SinglePixel(spb)) => {
+                    surface_state_to_send.buffer = Some(BufferAssignment::SinglePixel(*spb));
+                    surface_state_to_send.damage = None;
+                    has_buffer_to_send = true;
+                },
+                Some(BufferAssignment::Removed) | None => {},
+            }
+
+            if was_committed
+                && !tracked.dirty
+                && !has_buffer_to_send
+                && pending_buffer_delta.is_none()
+                && !children_dirty
+            {
+                return Ok(false);
+            }
+
+            let client_surface = surface_state_to_send.client_surface();
+            if matches!(surface_state_to_send.role, Some(Role::XdgToplevel(_))) {
+                self.flush_pending_xdg_toplevel_drag_attach(surface_id);
+            }
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::Surface(SurfaceRequest {
+                    surface: client_surface,
+                    payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+                })));
+            {
+                let session = self.session_mut();
+                session.mark_surface_committed(surface_id);
+                session.clear_toplevel_icon_dirty(surface_id);
+            }
+            if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
+                popup_state.grab_serial = None;
+            }
+            tracked.dirty = false;
+            Ok(true)
+        });
+
+        let connected = self.is_connected();
+        match res {
+            Ok(sent) => {
+                if let Some(session) = self.session.as_mut() {
+                    session.sync_tree.record_commit(
+                        &surface,
+                        surface_id,
+                        sync,
+                        sent,
+                        connected,
+                        &session.frame_backpressure,
+                    );
+                }
+            },
+            Err(err) => {
+                if let Some(session) = self.session.as_mut() {
+                    session.sync_tree.restore_dirty(drained_dirty);
+                }
+                Err::<(), _>(err).log_and_ignore(loc!());
+            },
+        }
+        self.release_held_frame_callbacks(surface_id);
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    pub(crate) fn flush_ready_deferred_sync_ancestors(&mut self) {
+        let Some(candidates) = self
+            .active_session()
+            .map(|session| session.sync_tree.deferred_ancestor_candidates())
+        else {
+            return;
+        };
+        for ancestor_id in candidates {
+            if self
+                .active_session()
+                .is_none_or(|session| session.frame_backpressure.is_deferred(ancestor_id))
+            {
+                continue;
+            }
+            let Ok((_, _, ancestor)) = self.object_client_surface_from_id(&ancestor_id) else {
+                if let Some(session) = self.session.as_mut() {
+                    session.sync_tree.clear_deferred_ancestor(ancestor_id);
+                }
+                continue;
+            };
+            if !ancestor.is_alive() {
+                if let Some(session) = self.session.as_mut() {
+                    session.sync_tree.clear_deferred_ancestor(ancestor_id);
+                }
+                continue;
+            }
+            let Some(_drained) = self.session.as_mut().and_then(|session| {
+                session.sync_tree.try_drain_ready_ancestor(
+                    &ancestor,
+                    ancestor_id,
+                    &session.frame_backpressure,
+                )
+            }) else {
+                continue;
+            };
+            let surface_order = get_surface_z_order(&ancestor);
+            compositor::with_states(&ancestor, |surface_data| {
+                let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
+                    return;
+                };
+                let mut tracked = locked_state.0.lock().unwrap();
+                if !tracked.has_committed {
+                    return;
+                }
+                tracked.state.z_ordered_children = surface_order;
+                let surface_state_to_send = tracked.state.clone_without_buffer();
+                let client_surface = surface_state_to_send.client_surface();
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Request::Surface(SurfaceRequest {
+                        surface: client_surface,
+                        payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+                    })));
+                self.session_mut().mark_surface_committed(ancestor_id);
+            });
+        }
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn flush_deferred_surfaces(&mut self) {
+        while self.is_connected() && self.session_ref().frame_backpressure.has_credit() {
+            let Some(surface_id) = self.session_mut().frame_backpressure.pop_deferred() else {
+                break;
+            };
+            self.flush_deferred_surface(surface_id);
+        }
+        self.flush_ready_deferred_sync_ancestors();
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn handle_frame_ack(&mut self, seq: u64) -> Result<()> {
+        if !self.session_mut().frame_backpressure.ack(seq) {
+            debug!("ignoring stale or duplicate FrameAck({seq})");
+            return Ok(());
+        }
+        self.flush_deferred_surfaces();
+        Ok(())
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn handle_heartbeat(&self, seq: u64) -> Result<()> {
+        self.serializer
+            .writer()
+            .send(SendType::Object(Request::HeartbeatAck { seq }));
+        Ok(())
+    }
+
+    #[instrument(skip_all, level = "debug")]
     fn sync_surface_tree(&mut self, root: &WlSurface) {
         // Collect the tree first so `get_parent` and `get_surface_z_order`
         // never re-lock `PrivateSurfaceData` while `with_surface_tree_downward`
@@ -1304,17 +1576,26 @@ impl WprsServerState {
                 }
                 surface_state.z_ordered_children = z_ordered_children;
 
+                let surface_id = surface_state.id;
                 let mut surface_state_to_send = surface_state.clone_without_buffer();
 
                 match &surface_state.buffer {
                     Some(BufferAssignment::New(_)) => {
+                        if !self.session_ref().frame_backpressure.has_credit() {
+                            tracked.pending_damage.mark_full();
+                            tracked.dirty = true;
+                            self.session_mut().frame_backpressure.defer(surface_id);
+                            return;
+                        }
                         let raw_buffer_to_send = surface_state_to_send
                             .update_with_external_buffer(&surface_state.buffer)
                             .unwrap();
+                        let frame_seq = self.session_mut().frame_backpressure.allocate_seq();
 
-                        self.serializer
-                            .writer()
-                            .send(SendType::RawBuffer(raw_buffer_to_send));
+                        self.serializer.writer().send(SendType::RawBuffer {
+                            frame_seq,
+                            shards: raw_buffer_to_send,
+                        });
                     },
                     Some(BufferAssignment::SinglePixel(spb)) => {
                         surface_state_to_send.buffer = Some(BufferAssignment::SinglePixel(*spb));
@@ -1322,7 +1603,6 @@ impl WprsServerState {
                     Some(BufferAssignment::Removed) | None => {},
                 }
 
-                let surface_id = surface_state.id;
                 self.serializer
                     .writer()
                     .send(SendType::Object(Request::Surface(SurfaceRequest {
@@ -1339,6 +1619,11 @@ impl WprsServerState {
                 }
             });
         }
+        if let Some(session) = self.session.as_mut() {
+            session
+                .sync_tree
+                .mark_tree_root_if_deferred_sync_descendant(root, &session.frame_backpressure);
+        }
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -1346,8 +1631,12 @@ impl WprsServerState {
         let old_outputs: Vec<_> = self.outputs.drain().collect();
         // Clear all previous-session `output_ids` unconditionally (including IDs
         // recorded by `OutputsChanged` before `OutputEvent::New` arrived), and
-        // clear any pending popup grab serials captured in a previous session.
-        self.for_each_mapped_surface(|surface, _, surface_state| {
+        // clear any pending popup grab serials or deferred commit state from a
+        // previous session.
+        self.for_each_mapped_surface(|surface, _, tracked| {
+            tracked.pending_buffer_delta = None;
+            tracked.pending_damage = PendingDamage::None;
+            let surface_state = &mut tracked.state;
             for (_, (local_output, _)) in &old_outputs {
                 local_output.leave(surface);
             }
@@ -1480,10 +1769,10 @@ impl WprsServerState {
 
     pub(crate) fn sync_surface_if_unsynced(&mut self, surface: &WlSurface) {
         let surface_id = WlSurfaceId::from_surface(surface);
-        if self
-            .active_session()
-            .is_some_and(|session| !session.is_surface_committed(surface_id))
-        {
+        if self.active_session().is_some_and(|session| {
+            !session.is_surface_committed(surface_id)
+                && !session.frame_backpressure.is_deferred(surface_id)
+        }) {
             self.sync_surface_tree(surface);
         }
     }
@@ -1860,12 +2149,16 @@ impl WprsServerState {
             self.end_session();
             return;
         }
-        if !matches!(event, RecvType::Connected) && self.active_session().is_none() {
-            if self.session.is_some() {
-                self.end_session();
+        if !matches!(event, RecvType::Connected) {
+            if let Some(session) = self.active_session_mut() {
+                session.heartbeat.on_activity(Instant::now());
+            } else {
+                if self.session.is_some() {
+                    self.end_session();
+                }
+                debug!("ignoring event with no active wprsc session: {event:?}");
+                return;
             }
-            debug!("ignoring event with no active wprsc session: {event:?}");
-            return;
         }
 
         match event {
@@ -1904,7 +2197,9 @@ impl WprsServerState {
             RecvType::Object(Event::ActivationTokenDone { request_id, token }) => {
                 self.handle_activation_token_done(request_id, token)
             },
-            RecvType::RawBuffer(_) => unreachable!(),
+            RecvType::Object(Event::FrameAck { seq }) => self.handle_frame_ack(seq),
+            RecvType::Object(Event::Heartbeat { seq }) => self.handle_heartbeat(seq),
+            RecvType::RawBuffer { .. } => unreachable!(),
         }
         .log_and_ignore(loc!());
         // TODO: maybe send errors back to the client.

@@ -96,20 +96,111 @@ fn test_record_commit_outcome_and_remove_surface() {
     let s2 = WlSurfaceId(2);
 
     // Sync commit only marks dirty when `sent == true`.
-    tracker.record_commit_outcome(s1, true, false);
+    tracker.record_commit_outcome(s1, true, false, false);
     assert!(!tracker.is_dirty_sync(s1));
-    tracker.record_commit_outcome(s1, true, true);
+    tracker.record_commit_outcome(s1, true, true, false);
     assert!(tracker.is_dirty_sync(s1));
 
-    // Flipping to desync clears `dirty_sync`.
-    tracker.record_commit_outcome(s1, false, true);
+    // Desync commit clears `dirty_sync` and updates `deferred_ancestors`.
+    tracker.record_commit_outcome(s1, false, true, true);
     assert!(!tracker.is_dirty_sync(s1));
+    assert!(tracker.is_deferred_ancestor(s1));
+    tracker.record_commit_outcome(s1, false, false, false);
+    assert!(!tracker.is_deferred_ancestor(s1));
 
-    // `remove_surface` prunes `s1` without affecting `s2`.
+    // `remove_surface` prunes both sets for `s1` without affecting `s2`.
     tracker.mark_dirty_sync(s1);
+    tracker.mark_deferred_ancestor(s1);
     tracker.mark_dirty_sync(s2);
+    tracker.mark_deferred_ancestor(s2);
 
     tracker.remove_surface(s1);
     assert!(!tracker.is_dirty_sync(s1));
+    assert!(!tracker.is_deferred_ancestor(s1));
     assert!(tracker.is_dirty_sync(s2));
+    assert!(tracker.is_deferred_ancestor(s2));
+    assert_eq!(tracker.deferred_ancestor_candidates(), vec![s2]);
+}
+
+#[test]
+fn test_deferred_ancestors_ready_drain() {
+    // Tree:
+    //   10 (desync root)
+    //   ├─ 11 (sync)
+    //   │  └─ 12 (sync)
+    //   └─ 13 (desync)
+    //      └─ 14 (sync)
+    let children: HashMap<u64, Vec<u64>> =
+        HashMap::from([(10, vec![11, 13]), (11, vec![12]), (13, vec![14])]);
+    let sync_nodes: HashSet<u64> = HashSet::from([11, 12, 14]);
+    let mut deferred: HashSet<u64> = HashSet::from([12, 14]);
+
+    let mut tracker = SyncTreeTracker::default();
+    assert!(tracker.deferred_ancestor_candidates().is_empty());
+
+    tracker.mark_dirty_sync(WlSurfaceId(12));
+    tracker.mark_deferred_ancestor(WlSurfaceId(10));
+    tracker.mark_dirty_sync(WlSurfaceId(14));
+    tracker.mark_deferred_ancestor(WlSurfaceId(13));
+    assert_eq!(
+        tracker.deferred_ancestor_candidates(),
+        vec![WlSurfaceId(10), WlSurfaceId(13)]
+    );
+
+    // Root `10` is still blocked because sync grandchild `12` is deferred.
+    assert!(
+        tracker
+            .try_drain_ready_ancestor_in(
+                &10,
+                WlSurfaceId(10),
+                !deferred.is_empty(),
+                &|n| children.get(n).cloned().unwrap_or_default(),
+                &|n| sync_nodes.contains(n),
+                &|n| WlSurfaceId(*n),
+                &|n| deferred.contains(n),
+            )
+            .is_none()
+    );
+    assert!(tracker.is_deferred_ancestor(WlSurfaceId(10)));
+    assert!(tracker.is_dirty_sync(WlSurfaceId(12)));
+
+    // Unblocking `12` lets `10` drain `12`, even while `14` (under desync `13`)
+    // is still deferred.
+    deferred.remove(&12);
+    let drained_10 = tracker
+        .try_drain_ready_ancestor_in(
+            &10,
+            WlSurfaceId(10),
+            !deferred.is_empty(),
+            &|n| children.get(n).cloned().unwrap_or_default(),
+            &|n| sync_nodes.contains(n),
+            &|n| WlSurfaceId(*n),
+            &|n| deferred.contains(n),
+        )
+        .expect("root 10 must drain once its sync descendants flush");
+    assert_eq!(drained_10.into_vec(), vec![WlSurfaceId(12)]);
+    assert!(!tracker.is_deferred_ancestor(WlSurfaceId(10)));
+    assert!(!tracker.is_dirty_sync(WlSurfaceId(12)));
+    assert!(tracker.is_deferred_ancestor(WlSurfaceId(13)));
+    assert!(tracker.is_dirty_sync(WlSurfaceId(14)));
+
+    // Unblocking `14` when `14` is no longer dirty clears `13` and returns
+    // `None` (no redundant parent flush).
+    deferred.remove(&14);
+    tracker.clear_dirty_sync(WlSurfaceId(14));
+    assert!(
+        tracker
+            .try_drain_ready_ancestor_in(
+                &13,
+                WlSurfaceId(13),
+                !deferred.is_empty(),
+                &|n| children.get(n).cloned().unwrap_or_default(),
+                &|n| sync_nodes.contains(n),
+                &|n| WlSurfaceId(*n),
+                &|n| deferred.contains(n),
+            )
+            .is_none()
+    );
+    assert!(!tracker.is_deferred_ancestor(WlSurfaceId(13)));
+    assert!(tracker.deferred_ancestor_candidates().is_empty());
 }

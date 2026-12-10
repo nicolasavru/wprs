@@ -72,14 +72,23 @@ fn test_client_session_remove_surface_and_state_isolation() {
     let s1 = WlSurfaceId(10);
     let s2 = WlSurfaceId(20);
 
+    session.sync_tree.mark_dirty_sync(s1);
+    session.sync_tree.mark_deferred_ancestor(s1);
+    session.frame_backpressure.defer(s1);
     session.surfaces.insert(s1, SessionSurfaceState::default());
     session.surfaces.insert(s2, SessionSurfaceState::default());
     let serial = session.serial_map.insert(42);
     session.pressed_keys.insert(30);
     session.pressed_buttons.insert(272);
 
-    session.remove_surface(s1);
+    let removed = session.remove_surface(s1);
+    assert!(!removed.was_committed);
+    assert!(removed.was_deferred);
+    assert!(removed.held_frame_callbacks.is_none());
     assert!(!session.surfaces.contains_key(&s1));
+    assert!(!session.sync_tree.is_dirty_sync(s1));
+    assert!(!session.sync_tree.is_deferred_ancestor(s1));
+    assert!(!session.frame_backpressure.is_deferred(s1));
     assert!(session.surfaces.contains_key(&s2));
     assert_eq!(session.serial_map.get(serial), Some(42));
     assert!(session.pressed_keys.contains(&30));
@@ -2060,4 +2069,246 @@ fn test_order_toplevels_parents_first_preserves_independent_and_topologically_so
     assert_eq!(cycle_order.len(), 2);
     assert!(cycle_order.contains(&0));
     assert!(cycle_order.contains(&1));
+}
+
+#[test]
+fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
+    let mut bp = FrameBackpressure::new(3);
+    let s1 = WlSurfaceId(1);
+    let s2 = WlSurfaceId(2);
+    let s3 = WlSurfaceId(3);
+
+    assert!(bp.has_credit());
+    assert_eq!(bp.in_flight_count(), 0);
+
+    let seq1 = bp.allocate_seq();
+    let seq2 = bp.allocate_seq();
+    let seq3 = bp.allocate_seq();
+    assert_eq!((seq1, seq2, seq3), (1, 2, 3));
+    assert!(!bp.has_credit());
+    assert_eq!(bp.in_flight_count(), 3);
+
+    // Stale/unknown ack is ignored.
+    assert!(!bp.ack(999));
+    assert!(!bp.has_credit());
+
+    // Deferring deduplicates while preserving fair FIFO arrival order.
+    bp.defer(s1);
+    bp.defer(s2);
+    bp.defer(s1);
+    bp.defer(s3);
+    assert_eq!(bp.deferred_len(), 3);
+    assert!(bp.is_deferred(s1));
+    assert!(bp.remove_deferred(s2));
+    assert!(!bp.remove_deferred(s2));
+    assert_eq!(bp.deferred_len(), 2);
+    assert_eq!(bp.pop_deferred(), Some(s1));
+    assert_eq!(bp.pop_deferred(), Some(s3));
+    assert_eq!(bp.pop_deferred(), None);
+
+    // Valid ack frees credit once; duplicate ack is ignored.
+    assert!(bp.ack(seq2));
+    assert!(bp.has_credit());
+    assert_eq!(bp.in_flight_count(), 2);
+    assert!(!bp.ack(seq2));
+
+    // Reset clears in-flight and deferred state without reusing old seqs.
+    bp.defer(s1);
+    bp.reset();
+    assert_eq!(bp.in_flight_count(), 0);
+    assert_eq!(bp.deferred_len(), 0);
+    assert!(!bp.ack(seq1));
+    assert!(bp.allocate_seq() > seq3);
+}
+
+#[test]
+fn test_pending_damage_merge_cap_and_full() {
+    let mut damage = PendingDamage::default();
+    assert_eq!(damage.take_rects(), None);
+
+    let r1 = Rectangle::new(0, 0, 8, 8);
+    let r2 = Rectangle::new(8, 8, 8, 8);
+    damage.merge(vec![r1]);
+    damage.merge(vec![r2]);
+    assert_eq!(damage.take_rects(), Some(vec![r1, r2]));
+    assert_eq!(damage.take_rects(), None);
+
+    // Reaching `SENT_DAMAGE_LIMIT` promotes to `Full` (`None`).
+    damage.merge(vec![r1; constants::SENT_DAMAGE_LIMIT]);
+    assert_eq!(damage.take_rects(), None);
+
+    // Explicit `mark_full` stays full even after further merges.
+    damage.merge(vec![r1]);
+    damage.mark_full();
+    damage.merge(vec![r2]);
+    assert_eq!(damage.take_rects(), None);
+}
+
+#[test]
+fn test_server_heartbeat_state() {
+    let timeout = Duration::from_secs(20);
+    let t0 = Instant::now();
+    let mut hb = ServerHeartbeatState::new(timeout, t0);
+    assert!(!hb.is_stalled(t0 + timeout - Duration::from_millis(1)));
+    assert!(hb.is_stalled(t0 + timeout));
+
+    let t1 = t0 + Duration::from_secs(12);
+    hb.on_activity(t1);
+    assert!(!hb.is_stalled(t0 + timeout));
+    assert!(hb.is_stalled(t1 + timeout));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
+    let sock_path = std::env::temp_dir().join(format!(
+        "wprs_heartbeat_stall_test_{}_{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut serializer: Serializer<Request, Event> = Serializer::new_server(&sock_path).unwrap();
+    let reader = serializer.reader().unwrap();
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+        )
+        .unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut queue: EventQueue<TestWaylandApp> = conn.new_event_queue();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut app = TestWaylandApp::default();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let surf = app.compositor.as_ref().unwrap().create_surface(&qh, ());
+    surf.commit();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    let pid = surf.id().protocol_id();
+    let wid = *state
+        .object_map
+        .iter()
+        .find_map(|(sid, oid)| (oid.protocol_id() == pid).then_some(sid))
+        .unwrap();
+
+    // 1. Test Heartbeat -> HeartbeatAck on test serializer.
+    let (test_ser, test_rx) = Serializer::new_test();
+    let test_display: Display<WprsServerState> = Display::new().unwrap();
+    let test_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut test_state = WprsServerState::new(
+        test_display.handle(),
+        test_loop.handle(),
+        test_ser,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    test_state.handle_event(RecvType::Connected);
+    while test_rx.try_recv().is_ok() {}
+    test_state.handle_event(RecvType::Object(Event::Heartbeat { seq: 42 }));
+    let ack = test_rx.try_recv().unwrap();
+    assert!(matches!(
+        ack,
+        SendType::Object(Request::HeartbeatAck { seq: 42 })
+    ));
+
+    // 2. Real UnixStream peer with held key and pointer button stalls past
+    //    `STALL_TIMEOUT` -> server resets input, closes the dead stream,
+    //    and accepts a new connection cleanly.
+    let wprsc1 = UnixStream::connect(&sock_path).unwrap();
+    let msg1 = reader.recv().unwrap();
+    assert!(matches!(msg1, RecvType::Connected));
+    state.handle_event(msg1);
+
+    state.handle_event(RecvType::Object(Event::KeyboardEvent(
+        KeyboardEvent::Enter {
+            serial: 1,
+            surface_id: wid,
+            keycodes: Vec::new(),
+            keysyms: Vec::new(),
+        },
+    )));
+    state.handle_event(RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(
+        KeyInner {
+            serial: 2,
+            raw_code: 30,
+            state: KeyState::Pressed,
+        },
+    ))));
+    state.handle_event(RecvType::Object(Event::PointerFrame(vec![
+        PointerEvent {
+            surface_id: wid,
+            position: (5.0, 5.0).into(),
+            kind: PointerEventKind::Enter { serial: 3 },
+        },
+        PointerEvent {
+            surface_id: wid,
+            position: (5.0, 5.0).into(),
+            kind: PointerEventKind::Press {
+                button: 0x110,
+                serial: 4,
+            },
+        },
+    ])));
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    app.kbd_events.clear();
+    app.pointer_leaves.clear();
+    app.pointer_button_releases.clear();
+
+    // Heartbeat refreshes activity timestamp; before timeout no disconnect.
+    state.handle_event(RecvType::Object(Event::Heartbeat { seq: 1 }));
+    let now = Instant::now();
+    assert!(!state.check_client_stall(now + constants::STALL_TIMEOUT - Duration::from_secs(1)));
+    assert!(state.serializer.other_end_connected());
+
+    // Past `STALL_TIMEOUT`, watchdog disconnects stalled peer and releases held input.
+    assert!(state.check_client_stall(now + constants::STALL_TIMEOUT + Duration::from_secs(1)));
+    assert!(!state.serializer.other_end_connected());
+    assert!(state.session.is_none());
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert!(
+        app.kbd_events
+            .contains(&KbdWireEvent::Leave { surface_id: pid }),
+        "stalled disconnect must release keyboard focus: {:?}",
+        app.kbd_events
+    );
+    assert_eq!(app.pointer_button_releases, vec![0x110]);
+    assert_eq!(app.pointer_leaves, vec![pid]);
+
+    // Even while the vanished peer (`wprsc1`) still holds its fd open,
+    // shutting down the server's stream allows accept_loop to emit
+    // Disconnected and accept a replacement peer immediately.
+    let disc_msg1 = reader.recv().unwrap();
+    assert!(matches!(disc_msg1, RecvType::Disconnected));
+    state.handle_event(disc_msg1);
+
+    let wprsc2 = UnixStream::connect(&sock_path).unwrap();
+    let msg2 = reader.recv().unwrap();
+    assert!(matches!(msg2, RecvType::Connected));
+    state.handle_event(msg2);
+    assert!(state.serializer.other_end_connected());
+
+    drop(wprsc1);
+    drop(wprsc2);
+    _ = std::fs::remove_file(&sock_path);
 }

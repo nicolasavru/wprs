@@ -33,8 +33,10 @@ use crate::client::subsurface;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
 use crate::serialization::ClientId;
+use crate::serialization::Event;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
+use crate::serialization::SendType;
 use crate::serialization::wayland::UncompressedBufferData;
 
 impl WprsClientState {
@@ -65,13 +67,17 @@ impl WprsClientState {
     }
 
     #[instrument(skip_all, level = "debug")]
-    fn handle_buffer(&mut self, buffer: Vec<u8>) -> Result<()> {
+    fn handle_buffer(&mut self, frame_seq: u64, buffer: Vec<u8>) -> Result<()> {
         self.buffer_cache = Some(UncompressedBufferData(buffer.into()));
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::FrameAck { seq: frame_seq }));
         Ok(())
     }
 
     #[instrument(skip(self), level = "debug")]
     pub fn handle_request(&mut self, request: RecvType<Request>) {
+        self.record_server_activity();
         match request {
             RecvType::Connected => unreachable!("client never receives RecvType::Connected"),
             RecvType::Disconnected => unreachable!("client never receives RecvType::Disconnected"),
@@ -106,7 +112,8 @@ impl WprsClientState {
                 self.handle_client_disconnected(client)
             },
             RecvType::Object(Request::Capabilities(caps)) => self.handle_capabilities(caps),
-            RecvType::RawBuffer(buffer) => self.handle_buffer(buffer),
+            RecvType::Object(Request::HeartbeatAck { seq: _ }) => Ok(()),
+            RecvType::RawBuffer { frame_seq, data } => self.handle_buffer(frame_seq, data),
         }
         .log_and_ignore(loc!())
         // TODO: maybe send errors back to the server.

@@ -15,13 +15,12 @@
 //! Compositor surface commit and subsurface handlers.
 
 use std::mem;
-use std::time::Duration;
+use std::time::Instant;
 
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
-use smithay::reexports::calloop::timer::TimeoutAction;
-use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::wayland_server::Client;
 use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState;
 use smithay::wayland::background_effect::BackgroundEffectSurfaceCachedState;
@@ -67,6 +66,8 @@ use crate::serialization::wayland::normalize_alpha_multiplier;
 use crate::serialization::wayland::normalize_blur_region;
 use crate::server::DrainedDirtySync;
 use crate::server::LockedSurfaceState;
+use crate::server::PendingDamage;
+use crate::server::TrackedSurfaceState;
 use crate::server::WprsServerState;
 use crate::server::fallback_fractional_scale;
 use crate::server::proto_conv::FromSmithay;
@@ -214,6 +215,9 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     };
     let children_dirty = !drained_dirty.is_empty();
 
+    let was_deferred_before = state
+        .active_session()
+        .is_some_and(|session| session.frame_backpressure.is_deferred(surface_id));
     let res = state
         .insert_surface(surface)
         .location(loc!())
@@ -242,16 +246,29 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
             return Err(err);
         },
     };
+    let connected = state.is_connected();
     if let Some(session) = state.session.as_mut() {
-        session
-            .sync_tree
-            .record_commit_outcome(surface_id, sync, outcome.sent);
+        session.sync_tree.record_commit(
+            surface,
+            surface_id,
+            sync,
+            outcome.sent,
+            connected,
+            &session.frame_backpressure,
+        );
     }
     if outcome.unmapped_xdg_surface {
         state.on_xdg_foreign_child_unmapped(surface_id);
         state.on_xdg_toplevel_drag_surface_unmapped(surface_id);
     }
     on_commit_buffer_handler::<WprsServerState>(surface);
+    if was_deferred_before
+        && !state
+            .active_session()
+            .is_some_and(|session| session.frame_backpressure.is_deferred(surface_id))
+    {
+        state.flush_ready_deferred_sync_ancestors();
+    }
     state.commit_pointer_constraints(surface_id);
     // When no `wprsc` is connected to supply a host configure, answer the
     // initial (or post-unmap remap) xdg-shell commit directly so applications
@@ -354,7 +371,56 @@ pub fn set_blur_region(surface_data: &SurfaceData, surface_state: &mut SurfaceSt
     };
 }
 
-#[allow(clippy::iter_with_drain)]
+#[instrument(skip_all, level = "debug")]
+fn commit_single_pixel_buffer(
+    surface: &WlSurface,
+    surface_id: WlSurfaceId,
+    spb: SinglePixelBuffer,
+    tracked: &mut TrackedSurfaceState,
+    surface_attributes: &mut SurfaceAttributes,
+    state: &mut WprsServerState,
+    connected: bool,
+    frame_callbacks: Vec<WlCallback>,
+    frame_ready_at: Instant,
+) {
+    // Release the remote app's single-pixel `wl_buffer` immediately after
+    // copying its 4x `u32` RGBA channels, and mark `surface_attributes.buffer`
+    // as `Removed` so `on_commit_buffer_handler` drops/releases any prior
+    // `wl_shm` buffer held in `RendererSurfaceState` without retaining or
+    // double-releasing this single-pixel `wl_buffer`.
+    if let Some(SmithayBufferAssignment::NewBuffer(buffer)) = surface_attributes
+        .buffer
+        .replace(SmithayBufferAssignment::Removed)
+    {
+        buffer.release();
+    }
+    surface_attributes.damage.clear();
+    tracked.pending_damage = PendingDamage::None;
+    tracked.state.buffer = Some(BufferAssignment::SinglePixel(spb));
+
+    if connected {
+        let released = {
+            let session = state.session_mut();
+            session.frame_backpressure.remove_deferred(surface_id);
+            session.take_held_frame_callbacks(surface_id)
+        };
+        if let Some(held) = released {
+            state.schedule_or_fire_frame_callbacks(
+                held.surface,
+                surface_id,
+                held.callbacks,
+                held.ready_at,
+            );
+        }
+    }
+    state.schedule_or_fire_frame_callbacks(
+        surface.clone(),
+        surface_id,
+        frame_callbacks,
+        frame_ready_at,
+    );
+}
+
 #[instrument(skip(state), level = "debug")]
 pub fn commit_impl(
     surface: &WlSurface,
@@ -379,76 +445,43 @@ pub fn commit_impl(
         .is_some_and(|session| session.is_surface_committed(surface_id));
     let was_dirty = tracked.dirty;
     let prev_without_buffer = connected.then(|| tracked.state.clone_without_buffer());
-    let surface_state = &mut tracked.state;
 
     sync_subsurface_role(
-        surface_state,
+        &mut tracked.state,
         matches!(surface_data.role, Some("subsurface")),
         parent_id,
     );
 
-    surface_state.z_ordered_children = surface_order;
+    tracked.state.z_ordered_children = surface_order;
 
     let mut guard = surface_data.cached_state.get::<ViewportCachedState>();
     let viewport_state = guard.current();
 
     let mut guard = surface_data.cached_state.get::<SurfaceAttributes>();
     let surface_attributes = guard.current();
-    let mut frame_callbacks = mem::take(&mut surface_attributes.frame_callbacks);
+    let frame_callbacks = mem::take(&mut surface_attributes.frame_callbacks);
+    let frame_ready_at = state.frame_callback_ready_at(Instant::now());
     let buffer_delta = surface_attributes
         .buffer_delta
         .take()
         .filter(|delta| delta.x != 0 || delta.y != 0)
         .map(Point::from_smithay);
-
-    if !frame_callbacks.is_empty() {
-        let surface = surface.clone();
-        state
-            .lh
-            .insert_source(
-                Timer::from_duration(
-                    state
-                        .frame_interval
-                        // "The server should give some time for the client to
-                        // draw and commit after sending the frame callback
-                        // events to let it hit the next output refresh."
-                        .saturating_sub(Duration::from_millis(2)),
-                ),
-                move |_, _, state| {
-                    if !surface.is_alive() {
-                        return TimeoutAction::Drop;
-                    }
-
-                    if state.is_connected() {
-                        // We can't use into_iter() because we can't move
-                        // frame_callbacks because this is a FnMut. However, this
-                        // works because this branch will only ever be taken once.
-                        for callback in frame_callbacks.drain(..) {
-                            debug!(
-                                "Sending callback for surface {:?}: {:?}",
-                                surface.id(),
-                                callback.id()
-                            );
-                            callback.done(state.start_time.elapsed().as_millis() as u32);
-                        }
-                        TimeoutAction::Drop
-                    } else {
-                        TimeoutAction::ToDuration(state.frame_interval)
-                    }
-                },
-            )
-            .expect("timer registration should never fail");
+    if connected {
+        tracked.add_buffer_delta(buffer_delta);
+    } else {
+        tracked.pending_buffer_delta = None;
+        tracked.pending_damage = PendingDamage::None;
     }
 
-    set_regions(surface_attributes, surface_state);
-    set_transformation(surface_attributes, surface_state);
-    set_viewport_state(viewport_state, surface_state);
-    set_content_type(surface_data, surface_state);
-    set_alpha_multiplier(surface_data, surface_state);
-    set_blur_region(surface_data, surface_state);
-    set_xdg_surface_attributes(surface_data, surface_state);
+    set_regions(surface_attributes, &mut tracked.state);
+    set_transformation(surface_attributes, &mut tracked.state);
+    set_viewport_state(viewport_state, &mut tracked.state);
+    set_content_type(surface_data, &mut tracked.state);
+    set_alpha_multiplier(surface_data, &mut tracked.state);
+    set_blur_region(surface_data, &mut tracked.state);
+    set_xdg_surface_attributes(surface_data, &mut tracked.state);
 
-    match &mut surface_state.role {
+    match &mut tracked.state.role {
         Some(Role::Cursor(_)) => {},
         Some(Role::SubSurface(subsurface_state)) => {
             subsurface_state.sync = sync;
@@ -476,7 +509,6 @@ pub fn commit_impl(
             state.session_mut().mark_toplevel_icon_dirty(surface_id);
         }
     }
-    let surface_state = &mut tracked.state;
 
     // TODO: make a function and dedupe with compositor.rs.
     debug!("buffer assignment: {:?}", &surface_attributes.buffer);
@@ -491,42 +523,191 @@ pub fn commit_impl(
         _ => None,
     };
     if let Some(spb) = single_pixel {
-        // Release the remote app's single-pixel `wl_buffer` immediately after
-        // copying its 4x `u32` RGBA channels, and mark
-        // `surface_attributes.buffer` as `Removed` so `on_commit_buffer_handler`
-        // drops/releases any prior `wl_shm` buffer held in
-        // `RendererSurfaceState` without retaining or double-releasing this
-        // single-pixel `wl_buffer`.
-        if let Some(SmithayBufferAssignment::NewBuffer(buffer)) = surface_attributes
-            .buffer
-            .replace(SmithayBufferAssignment::Removed)
-        {
-            buffer.release();
-        }
-        surface_state.buffer = Some(BufferAssignment::SinglePixel(spb));
+        commit_single_pixel_buffer(
+            surface,
+            surface_id,
+            spb,
+            tracked,
+            surface_attributes,
+            state,
+            connected,
+            frame_callbacks,
+            frame_ready_at,
+        );
         has_new_buffer = true;
     } else {
         match &surface_attributes.buffer {
             Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
-                compositor_utils::with_buffer_contents(buffer, |data, spec| {
-                    surface_state.set_smithay_buffer(&spec, data, &mut state.compressor)
-                })
-                .location(loc!())?
-                .location(loc!())?;
-                has_new_buffer = true;
+                if !connected {
+                    let res = compositor_utils::with_buffer_contents(buffer, |data, spec| {
+                        tracked
+                            .state
+                            .set_smithay_buffer(&spec, data, &mut state.compressor)
+                    });
+                    state.schedule_or_fire_frame_callbacks(
+                        surface.clone(),
+                        surface_id,
+                        frame_callbacks,
+                        frame_ready_at,
+                    );
+                    res.location(loc!())?.location(loc!())?;
+                    has_new_buffer = true;
+                } else if !state.session_ref().frame_backpressure.has_credit()
+                    || state
+                        .session_ref()
+                        .frame_backpressure
+                        .is_deferred(surface_id)
+                {
+                    let prev_meta = match &tracked.state.buffer {
+                        Some(BufferAssignment::New(buf)) => Some(buf.metadata),
+                        _ => None,
+                    };
+                    let res = compositor_utils::with_buffer_contents(buffer, |data, spec| {
+                        tracked
+                            .state
+                            .set_smithay_buffer(&spec, data, &mut state.compressor)
+                    });
+                    if let Err(err) = res
+                        .location(loc!())
+                        .and_then(|inner| inner.location(loc!()))
+                    {
+                        state.schedule_or_fire_frame_callbacks(
+                            surface.clone(),
+                            surface_id,
+                            frame_callbacks,
+                            frame_ready_at,
+                        );
+                        return Err(err);
+                    }
+                    let metadata = match &tracked.state.buffer {
+                        Some(BufferAssignment::New(buf)) => buf.metadata,
+                        _ => unreachable!("set_smithay_buffer sets BufferAssignment::New"),
+                    };
+                    if prev_meta != Some(metadata) || surface_attributes.damage.is_empty() {
+                        tracked.pending_damage.mark_full();
+                    } else {
+                        let rects = compositor_utils::damage_to_buffer_rects(
+                            &surface_attributes.damage,
+                            tracked.state.buffer_scale,
+                            tracked
+                                .state
+                                .buffer_transform
+                                .unwrap_or(Transform::Normal)
+                                .into_smithay(),
+                            tracked.state.viewport_state.as_ref(),
+                            Some((metadata.width, metadata.height)),
+                        );
+                        tracked.pending_damage.merge(rects);
+                    }
+                    surface_attributes.damage.clear();
+                    tracked.has_committed = true;
+                    tracked.dirty = true;
+                    state.session_mut().frame_backpressure.defer(surface_id);
+                    state.hold_frame_callbacks(
+                        surface,
+                        surface_id,
+                        frame_callbacks,
+                        frame_ready_at,
+                    );
+                    return Ok(CommitOutcome {
+                        sent: false,
+                        unmapped_xdg_surface: false,
+                    });
+                } else {
+                    state.schedule_or_fire_frame_callbacks(
+                        surface.clone(),
+                        surface_id,
+                        frame_callbacks,
+                        frame_ready_at,
+                    );
+                    compositor_utils::with_buffer_contents(buffer, |data, spec| {
+                        tracked
+                            .state
+                            .set_smithay_buffer(&spec, data, &mut state.compressor)
+                    })
+                    .location(loc!())?
+                    .location(loc!())?;
+                    has_new_buffer = true;
+                }
             },
             Some(SmithayBufferAssignment::Removed) => {
-                surface_state.buffer = None;
+                surface_attributes.damage.clear();
+                tracked.pending_damage = PendingDamage::None;
+                tracked.pending_buffer_delta = None;
+                tracked.state.buffer = None;
+                let released = state.session.as_mut().and_then(|session| {
+                    session.frame_backpressure.remove_deferred(surface_id);
+                    session.take_held_frame_callbacks(surface_id)
+                });
+                if let Some(held) = released {
+                    state.schedule_or_fire_frame_callbacks(
+                        held.surface,
+                        surface_id,
+                        held.callbacks,
+                        held.ready_at,
+                    );
+                }
+                state.schedule_or_fire_frame_callbacks(
+                    surface.clone(),
+                    surface_id,
+                    frame_callbacks,
+                    frame_ready_at,
+                );
                 buffer_removed = true;
             },
-            None => {},
+            None => {
+                if connected
+                    && state
+                        .session_ref()
+                        .frame_backpressure
+                        .is_deferred(surface_id)
+                {
+                    if !surface_attributes.damage.is_empty() {
+                        if let Some(BufferAssignment::New(buf)) = &tracked.state.buffer {
+                            let rects = compositor_utils::damage_to_buffer_rects(
+                                &surface_attributes.damage,
+                                tracked.state.buffer_scale,
+                                tracked
+                                    .state
+                                    .buffer_transform
+                                    .unwrap_or(Transform::Normal)
+                                    .into_smithay(),
+                                tracked.state.viewport_state.as_ref(),
+                                Some((buf.metadata.width, buf.metadata.height)),
+                            );
+                            tracked.pending_damage.merge(rects);
+                        } else {
+                            tracked.pending_damage.mark_full();
+                        }
+                        surface_attributes.damage.clear();
+                    }
+                    tracked.has_committed = true;
+                    tracked.dirty = true;
+                    state.hold_frame_callbacks(
+                        surface,
+                        surface_id,
+                        frame_callbacks,
+                        frame_ready_at,
+                    );
+                    return Ok(CommitOutcome {
+                        sent: false,
+                        unmapped_xdg_surface: false,
+                    });
+                }
+                state.schedule_or_fire_frame_callbacks(
+                    surface.clone(),
+                    surface_id,
+                    frame_callbacks,
+                    frame_ready_at,
+                );
+            },
         }
     }
 
     let raw_damage = mem::take(&mut surface_attributes.damage);
     let unmapped_xdg_surface = buffer_removed
         && matches!(
-            surface_state.role,
+            tracked.state.role,
             Some(Role::XdgToplevel(_) | Role::XdgPopup(_))
         );
     tracked.has_committed = true;
@@ -569,7 +750,7 @@ pub fn commit_impl(
     // This needs to be a clone_without_buffer, the extra copy of the buffer
     // data arc will cause a deadlock otherwise.
     let mut surface_state_to_send = tracked.state.clone_without_buffer();
-    surface_state_to_send.buffer_delta = buffer_delta;
+    surface_state_to_send.buffer_delta = tracked.pending_buffer_delta.take();
     let icon_dirty = state
         .active_session()
         .is_some_and(|session| session.is_toplevel_icon_dirty(surface_id));
@@ -600,11 +781,12 @@ pub fn commit_impl(
             let raw_buffer_to_send = surface_state_to_send
                 .update_with_external_buffer(&tracked.state.buffer)
                 .location(loc!())?;
+            let frame_seq = state.session_mut().frame_backpressure.allocate_seq();
 
-            state
-                .serializer
-                .writer()
-                .send(SendType::RawBuffer(raw_buffer_to_send));
+            state.serializer.writer().send(SendType::RawBuffer {
+                frame_seq,
+                shards: raw_buffer_to_send,
+            });
         }
 
         let buffer_size = tracked

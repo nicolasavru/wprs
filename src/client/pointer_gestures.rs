@@ -15,6 +15,8 @@
 //! Host `zwp_pointer_gestures_v1` client wrappers, active-gesture state
 //! tracker, and Wayland dispatch handlers for `wprsc`.
 
+use std::time::Instant;
+
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::Proxy;
@@ -452,6 +454,7 @@ impl Dispatch<ZwpPointerGestureSwipeV1, PointerGestureProxyData> for WprsClientS
         if !state.matches_live_swipe_gesture(&data.pointer_id, proxy) {
             return;
         }
+        let suppressed = state.is_input_suppressed(Instant::now());
         let events = match event {
             zwp_pointer_gesture_swipe_v1::Event::Begin {
                 serial,
@@ -470,13 +473,13 @@ impl Dispatch<ZwpPointerGestureSwipeV1, PointerGestureProxyData> for WprsClientS
                     serial,
                     time,
                     fingers,
-                    false,
+                    suppressed,
                 )
             },
             zwp_pointer_gesture_swipe_v1::Event::Update { time, dx, dy } => state
                 .input
                 .pointer_gestures
-                .on_swipe_update(&data.pointer_id, time, dx, dy, false),
+                .on_swipe_update(&data.pointer_id, time, dx, dy, suppressed),
             zwp_pointer_gesture_swipe_v1::Event::End {
                 serial,
                 time,
@@ -487,7 +490,7 @@ impl Dispatch<ZwpPointerGestureSwipeV1, PointerGestureProxyData> for WprsClientS
                 serial,
                 time,
                 cancelled != 0,
-                false,
+                suppressed,
             ),
             _ => return,
         };
@@ -508,6 +511,7 @@ impl Dispatch<ZwpPointerGesturePinchV1, PointerGestureProxyData> for WprsClientS
         if !state.matches_live_pinch_gesture(&data.pointer_id, proxy) {
             return;
         }
+        let suppressed = state.is_input_suppressed(Instant::now());
         let events = match event {
             zwp_pointer_gesture_pinch_v1::Event::Begin {
                 serial,
@@ -526,7 +530,7 @@ impl Dispatch<ZwpPointerGesturePinchV1, PointerGestureProxyData> for WprsClientS
                     serial,
                     time,
                     fingers,
-                    false,
+                    suppressed,
                 )
             },
             zwp_pointer_gesture_pinch_v1::Event::Update {
@@ -542,7 +546,7 @@ impl Dispatch<ZwpPointerGesturePinchV1, PointerGestureProxyData> for WprsClientS
                 dy,
                 scale,
                 rotation,
-                false,
+                suppressed,
             ),
             zwp_pointer_gesture_pinch_v1::Event::End {
                 serial,
@@ -554,7 +558,7 @@ impl Dispatch<ZwpPointerGesturePinchV1, PointerGestureProxyData> for WprsClientS
                 serial,
                 time,
                 cancelled != 0,
-                false,
+                suppressed,
             ),
             _ => return,
         };
@@ -575,6 +579,7 @@ impl Dispatch<ZwpPointerGestureHoldV1, PointerGestureProxyData> for WprsClientSt
         if !state.matches_live_hold_gesture(&data.pointer_id, proxy) {
             return;
         }
+        let suppressed = state.is_input_suppressed(Instant::now());
         let events = match event {
             zwp_pointer_gesture_hold_v1::Event::Begin {
                 serial,
@@ -593,7 +598,7 @@ impl Dispatch<ZwpPointerGestureHoldV1, PointerGestureProxyData> for WprsClientSt
                     serial,
                     time,
                     fingers,
-                    false,
+                    suppressed,
                 )
             },
             zwp_pointer_gesture_hold_v1::Event::End {
@@ -606,7 +611,7 @@ impl Dispatch<ZwpPointerGestureHoldV1, PointerGestureProxyData> for WprsClientSt
                 serial,
                 time,
                 cancelled != 0,
-                false,
+                suppressed,
             ),
             _ => return,
         };

@@ -544,7 +544,9 @@ impl SeatHandler for WprsClientState {
         if let Some(seat_obj) = self.input.seat_objects.iter_mut().find(|s| s.seat == seat) {
             match capability {
                 Capability::Keyboard if let Some(k) = seat_obj.keyboard.take() => {
-                    k.release();
+                    if k.version() >= 3 {
+                        k.release();
+                    }
                 },
                 Capability::Pointer => {
                     if let Some(host_pointer) = seat_obj.pointer.take() {
@@ -641,14 +643,22 @@ impl KeyboardHandler for WprsClientState {
             return;
         };
 
+        let (keycodes, keysyms) = if self.is_input_suppressed(Instant::now()) {
+            self.input.sent_pressed_keys.clear();
+            (Vec::new(), Vec::new())
+        } else {
+            self.input.sent_pressed_keys = raw.iter().copied().collect();
+            (raw.into(), keysyms.iter().map(|k| k.raw()).collect())
+        };
+
         self.serializer
             .writer()
             .send(SendType::Object(Event::KeyboardEvent(
                 KeyboardEvent::Enter {
                     serial,
                     surface_id,
-                    keycodes: raw.into(),
-                    keysyms: keysyms.iter().map(|k| k.raw()).collect(),
+                    keycodes,
+                    keysyms,
                 },
             )));
     }
@@ -662,6 +672,7 @@ impl KeyboardHandler for WprsClientState {
         surface: &WlSurface,
         serial: u32,
     ) {
+        self.input.sent_pressed_keys.clear();
         self.serializer
             .writer()
             .send(SendType::Object(Event::KeyboardEvent(
@@ -683,7 +694,11 @@ impl KeyboardHandler for WprsClientState {
         serial: u32,
         event: KeyEvent,
     ) {
+        if self.is_input_suppressed(Instant::now()) {
+            return;
+        }
         self.input.last_implicit_grab_serial = Some(serial);
+        self.input.sent_pressed_keys.insert(event.raw_code);
         if args::get_log_priv_data() {
             Span::current().record("event", field::debug(&event));
         }
@@ -712,6 +727,9 @@ impl KeyboardHandler for WprsClientState {
         serial: u32,
         event: KeyEvent,
     ) {
+        if self.is_input_suppressed(Instant::now()) {
+            return;
+        }
         if args::get_log_priv_data() {
             Span::current().record("event", field::debug(&event));
         }
@@ -740,6 +758,10 @@ impl KeyboardHandler for WprsClientState {
         serial: u32,
         event: KeyEvent,
     ) {
+        let was_sent = self.input.sent_pressed_keys.remove(&event.raw_code);
+        if self.is_input_suppressed(Instant::now()) && !was_sent {
+            return;
+        }
         if args::get_log_priv_data() {
             Span::current().record("event", field::debug(&event));
         }
@@ -816,6 +838,7 @@ impl PointerHandler for WprsClientState {
         pointer: &WlPointer,
         events: &[PointerEvent],
     ) {
+        let suppressed = self.is_input_suppressed(Instant::now());
         let has_enter = events
             .iter()
             .any(|event| matches!(event.kind, PointerEventKind::Enter { .. }));
@@ -842,22 +865,34 @@ impl PointerHandler for WprsClientState {
                 continue;
             };
 
-            match event.kind {
+            let forward = match event.kind {
                 PointerEventKind::Enter { serial } => {
                     self.input.last_enter_serial = Some(serial);
                     self.apply_current_cursor_image(Some(pointer))
                         .log_and_ignore(loc!());
+                    !suppressed
                 },
                 PointerEventKind::Leave { .. } => {
                     self.cancel_pointer_gestures_for_surface_id(surface_id);
                     if !self.selection.has_dnd_source() && !has_enter {
                         self.input.pressed_buttons.clear();
                     }
+                    let had_sent_buttons = !self.input.sent_pressed_buttons.is_empty();
+                    if !has_enter {
+                        self.input.sent_pressed_buttons.clear();
+                    }
+                    !suppressed || had_sent_buttons
                 },
                 PointerEventKind::Press { button, serial, .. } => {
-                    self.input.last_implicit_grab_serial = Some(serial);
-                    self.input.last_mouse_down_serial = Some(serial);
                     self.input.pressed_buttons.insert(button);
+                    if suppressed {
+                        false
+                    } else {
+                        self.input.last_implicit_grab_serial = Some(serial);
+                        self.input.last_mouse_down_serial = Some(serial);
+                        self.input.sent_pressed_buttons.insert(button);
+                        true
+                    }
                 },
                 PointerEventKind::Release { button, .. } => {
                     self.input.pressed_buttons.remove(&button);
@@ -874,10 +909,14 @@ impl PointerHandler for WprsClientState {
                             DataEvent::SourceEvent(DataSourceEvent::DnDCancelled { source_id }),
                         )));
                     }
+                    let was_sent = self.input.sent_pressed_buttons.remove(&button);
+                    !suppressed || was_sent
                 },
-                _ => {},
+                _ => !suppressed,
+            };
+            if forward {
+                serialized_events.push(wayland::PointerEvent::from_sctk_event(&surface_id, event));
             }
-            serialized_events.push(wayland::PointerEvent::from_sctk_event(&surface_id, event));
         }
 
         if !serialized_events.is_empty() {
@@ -890,7 +929,7 @@ impl PointerHandler for WprsClientState {
         if let Some((pending_constraints, pending_relative)) =
             self.input.host_pointer_for_mut(&pointer_id).map(|hp| {
                 let constraints = hp.take_pending_constraint_events();
-                let relative = hp.on_pointer_frame(focus_update, false);
+                let relative = hp.on_pointer_frame(focus_update, suppressed);
                 (constraints, relative)
             })
         {

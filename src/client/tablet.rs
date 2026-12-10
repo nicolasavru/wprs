@@ -18,6 +18,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::time::Instant;
 
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Dispatch;
@@ -644,7 +645,6 @@ impl<S: Eq + Hash + Clone> ClientTabletTracker<S> {
 
     /// Tears down active tool strokes/proximity and pad focus across all
     /// devices while preserving paired devices.
-    #[cfg(test)]
     pub(crate) fn cancel_all_active_focus(&mut self) -> Vec<TabletEvent> {
         let mut out = Vec::new();
         let mut tool_ids: Vec<TabletToolId> = self.tools.keys().copied().collect();
@@ -2091,6 +2091,11 @@ impl WprsClientState {
         }
     }
 
+    pub(crate) fn cancel_all_tablet_focus(&mut self) {
+        let events = self.tablet.tracker.cancel_all_active_focus();
+        self.send_tablet_events(events);
+    }
+
     pub(crate) fn clear_all_host_tablet_seats(&mut self) {
         self.tablet.clear_all_proxies();
     }
@@ -2296,7 +2301,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for WprsClientState {
         let Some((seat_id, tool_id)) = state.tablet.tool_by_proxy.get(&proxy.id()).cloned() else {
             return;
         };
-        let suppress = false;
+        let suppress = state.is_input_suppressed(Instant::now());
         match event {
             zwp_tablet_tool_v2::Event::Type { tool_type } => {
                 if let WEnum::Value(tt) = tool_type
@@ -2482,7 +2487,7 @@ impl Dispatch<ZwpTabletPadV2, ()> for WprsClientState {
             }
             return;
         };
-        let suppress = false;
+        let suppress = state.is_input_suppressed(Instant::now());
         match event {
             zwp_tablet_pad_v2::Event::Group { pad_group } => {
                 let Some(group_idx) = state.tablet.tracker.on_pad_group_added(pad_id) else {
@@ -2609,7 +2614,7 @@ impl Dispatch<ZwpTabletPadGroupV2, ()> for WprsClientState {
             }
             return;
         };
-        let suppress = false;
+        let suppress = state.is_input_suppressed(Instant::now());
         match event {
             zwp_tablet_pad_group_v2::Event::Buttons { buttons } => {
                 let decoded = decode_u32_array(&buttons);
@@ -2733,7 +2738,7 @@ impl Dispatch<ZwpTabletPadRingV2, ()> for WprsClientState {
         else {
             return;
         };
-        let suppress = false;
+        let suppress = state.is_input_suppressed(Instant::now());
         match event {
             zwp_tablet_pad_ring_v2::Event::Source { source } => {
                 if let WEnum::Value(src) = source
@@ -2786,7 +2791,7 @@ impl Dispatch<ZwpTabletPadStripV2, ()> for WprsClientState {
         else {
             return;
         };
-        let suppress = false;
+        let suppress = state.is_input_suppressed(Instant::now());
         match event {
             zwp_tablet_pad_strip_v2::Event::Source { source } => {
                 if let WEnum::Value(src) = source
@@ -2839,7 +2844,7 @@ impl Dispatch<ZwpTabletPadDialV2, ()> for WprsClientState {
         else {
             return;
         };
-        let suppress = false;
+        let suppress = state.is_input_suppressed(Instant::now());
         match event {
             zwp_tablet_pad_dial_v2::Event::Delta { value120 } => {
                 let events = state

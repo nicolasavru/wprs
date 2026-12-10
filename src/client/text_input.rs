@@ -17,6 +17,7 @@
 
 use std::collections::VecDeque;
 use std::mem;
+use std::time::Instant;
 
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Dispatch;
@@ -756,6 +757,7 @@ impl Dispatch<ZwpTextInputV3, HostTextInputProxyData> for WprsClientState {
                     .on_host_delete_surrounding_text(before_length, after_length);
             },
             zwp_text_input_v3::Event::Done { serial } => {
+                let suppressed = state.is_input_suppressed(Instant::now());
                 let Some(host_ti) = state
                     .input
                     .host_text_input_for_mut(&data.seat_id)
@@ -763,7 +765,7 @@ impl Dispatch<ZwpTextInputV3, HostTextInputProxyData> for WprsClientState {
                 else {
                     return;
                 };
-                if let Some(ev) = host_ti.tracker.on_host_done(serial, false) {
+                if let Some(ev) = host_ti.tracker.on_host_done(serial, suppressed) {
                     state.send_text_input_event(ev);
                 }
             },

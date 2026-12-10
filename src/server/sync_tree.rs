@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Server-side synchronized subsurface dirty tracking for `wprsd`.
+//! Server-side synchronized subsurface dirty/deferred-ancestor tracking for
+//! `wprsd`.
 
 use std::collections::HashSet;
 
@@ -20,6 +21,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor;
 
 use crate::serialization::wayland::WlSurfaceId;
+use crate::server::FrameBackpressure;
 use crate::server::proto_conv::WlSurfaceIdExt;
 
 /// Synchronized-subsurface dirty marks drained from a desynchronized ancestor's
@@ -49,10 +51,11 @@ impl DrainedDirtySync {
     }
 }
 
-/// Tracks dirty synchronized subsurfaces for the active `wprsc` session.
+/// Tracks dirty synchronized subsurfaces and deferred desynchronized ancestors
+/// for the active `wprsc` session.
 ///
 /// Owned by [`crate::server::ClientSession`] so disconnect/reconnect resets
-/// dirty marks atomically, and pruned on surface destruction via
+/// both sets atomically, and pruned on surface destruction via
 /// [`Self::remove_surface`].
 #[derive(Debug, Default)]
 pub(crate) struct SyncTreeTracker {
@@ -60,6 +63,10 @@ pub(crate) struct SyncTreeTracker {
     /// desynchronized ancestor last committed, so a bufferless parent commit
     /// still forwards `Commit(parent)` to flush them on `wprsc`.
     dirty_sync: HashSet<WlSurfaceId>,
+    /// Desynchronized ancestors that committed while one or more of their
+    /// effectively-synchronized descendants were deferred under backpressure,
+    /// so a bufferless parent `Commit` is emitted once those descendants flush.
+    deferred_ancestors: HashSet<WlSurfaceId>,
 }
 
 impl SyncTreeTracker {
@@ -99,6 +106,25 @@ impl SyncTreeTracker {
         DrainedDirtySync(taken)
     }
 
+    pub(crate) fn has_deferred_sync_descendant_in<N>(
+        surface: &N,
+        children: &impl Fn(&N) -> Vec<N>,
+        is_sync: &impl Fn(&N) -> bool,
+        is_deferred: &impl Fn(&N) -> bool,
+    ) -> bool {
+        for child in children(surface) {
+            if !is_sync(&child) {
+                continue;
+            }
+            if is_deferred(&child)
+                || Self::has_deferred_sync_descendant_in(&child, children, is_sync, is_deferred)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     #[cfg(test)]
     #[inline]
     pub(crate) fn is_dirty_sync(&self, surface_id: WlSurfaceId) -> bool {
@@ -115,9 +141,26 @@ impl SyncTreeTracker {
         self.dirty_sync.remove(&surface_id);
     }
 
-    /// Removes `surface_id` from dirty-sync tracking.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_deferred_ancestor(&self, surface_id: WlSurfaceId) -> bool {
+        self.deferred_ancestors.contains(&surface_id)
+    }
+
+    #[inline]
+    pub(crate) fn mark_deferred_ancestor(&mut self, surface_id: WlSurfaceId) {
+        self.deferred_ancestors.insert(surface_id);
+    }
+
+    #[inline]
+    pub(crate) fn clear_deferred_ancestor(&mut self, surface_id: WlSurfaceId) {
+        self.deferred_ancestors.remove(&surface_id);
+    }
+
+    /// Removes `surface_id` from both dirty-sync and deferred-ancestor sets.
     pub(crate) fn remove_surface(&mut self, surface_id: WlSurfaceId) {
         self.dirty_sync.remove(&surface_id);
+        self.deferred_ancestors.remove(&surface_id);
     }
 
     /// Restores previously drained dirty-sync marks after a failed parent
@@ -138,12 +181,31 @@ impl SyncTreeTracker {
         )
     }
 
-    /// Updates dirty-sync tracking after a commit completes without error.
+    /// Returns whether any effectively-synchronized descendant of `surface` is
+    /// currently deferred in `frame_backpressure`.
+    pub(crate) fn has_deferred_sync_descendant(
+        surface: &WlSurface,
+        frame_backpressure: &FrameBackpressure,
+    ) -> bool {
+        if frame_backpressure.deferred_len() == 0 {
+            return false;
+        }
+        Self::has_deferred_sync_descendant_in(
+            surface,
+            &compositor::get_children,
+            &compositor::is_sync_subsurface,
+            &|child| frame_backpressure.is_deferred(WlSurfaceId::from_surface(child)),
+        )
+    }
+
+    /// Updates dirty-sync and deferred-ancestor tracking after a commit
+    /// completes without error.
     pub(crate) fn record_commit_outcome(
         &mut self,
         surface_id: WlSurfaceId,
         sync: bool,
         sent: bool,
+        has_deferred_descendant: bool,
     ) {
         if sync {
             if sent {
@@ -151,7 +213,97 @@ impl SyncTreeTracker {
             }
         } else {
             self.clear_dirty_sync(surface_id);
+            if has_deferred_descendant {
+                self.mark_deferred_ancestor(surface_id);
+            } else {
+                self.clear_deferred_ancestor(surface_id);
+            }
         }
+    }
+
+    /// Updates dirty-sync and deferred-ancestor tracking after a Wayland
+    /// surface commit (live or deferred flush) completes without error.
+    pub(crate) fn record_commit(
+        &mut self,
+        surface: &WlSurface,
+        surface_id: WlSurfaceId,
+        sync: bool,
+        sent: bool,
+        connected: bool,
+        frame_backpressure: &FrameBackpressure,
+    ) {
+        let has_deferred_descendant =
+            !sync && connected && Self::has_deferred_sync_descendant(surface, frame_backpressure);
+        self.record_commit_outcome(surface_id, sync, sent, has_deferred_descendant);
+    }
+
+    /// Marks `root` as a deferred sync ancestor after initial tree sync if it
+    /// is desynchronized and any effectively-synchronized descendant deferred.
+    pub(crate) fn mark_tree_root_if_deferred_sync_descendant(
+        &mut self,
+        root: &WlSurface,
+        frame_backpressure: &FrameBackpressure,
+    ) {
+        if !compositor::is_sync_subsurface(root)
+            && Self::has_deferred_sync_descendant(root, frame_backpressure)
+        {
+            self.mark_deferred_ancestor(WlSurfaceId::from_surface(root));
+        }
+    }
+
+    /// Returns a deterministic snapshot of tracked deferred sync ancestors in
+    /// `O(|deferred_ancestors| log |deferred_ancestors|)` time (and `O(1)`
+    /// without allocating when empty).
+    pub(crate) fn deferred_ancestor_candidates(&self) -> Vec<WlSurfaceId> {
+        if self.deferred_ancestors.is_empty() {
+            return Vec::new();
+        }
+        let mut ids: Vec<WlSurfaceId> = self.deferred_ancestors.iter().copied().collect();
+        ids.sort_unstable_by_key(|id| id.0);
+        ids
+    }
+
+    pub(crate) fn try_drain_ready_ancestor_in<N>(
+        &mut self,
+        ancestor: &N,
+        ancestor_id: WlSurfaceId,
+        has_any_deferred: bool,
+        children: &impl Fn(&N) -> Vec<N>,
+        is_sync: &impl Fn(&N) -> bool,
+        id: &impl Fn(&N) -> WlSurfaceId,
+        is_deferred: &impl Fn(&N) -> bool,
+    ) -> Option<DrainedDirtySync> {
+        if has_any_deferred
+            && Self::has_deferred_sync_descendant_in(ancestor, children, is_sync, is_deferred)
+        {
+            return None;
+        }
+        self.clear_deferred_ancestor(ancestor_id);
+        let taken = self.drain_dirty_descendants_in(ancestor, children, is_sync, id);
+        (!taken.is_empty()).then_some(taken)
+    }
+
+    /// If `ancestor` has no remaining deferred effectively-synchronized
+    /// descendants, clears its deferred-ancestor mark and drains its dirty
+    /// sync descendants.
+    ///
+    /// Returns `None` if `ancestor` is still waiting on a deferred sync
+    /// descendant or if no dirty sync descendants remain to flush.
+    pub(crate) fn try_drain_ready_ancestor(
+        &mut self,
+        ancestor: &WlSurface,
+        ancestor_id: WlSurfaceId,
+        frame_backpressure: &FrameBackpressure,
+    ) -> Option<DrainedDirtySync> {
+        self.try_drain_ready_ancestor_in(
+            ancestor,
+            ancestor_id,
+            frame_backpressure.deferred_len() > 0,
+            &compositor::get_children,
+            &compositor::is_sync_subsurface,
+            &WlSurfaceId::from_surface,
+            &|child| frame_backpressure.is_deferred(WlSurfaceId::from_surface(child)),
+        )
     }
 }
 

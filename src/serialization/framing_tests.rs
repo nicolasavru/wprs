@@ -92,3 +92,14 @@ fn test_wire_enum_tags_and_invalid_values() {
     assert!(read_tag::<MessageType, _>(&mut [2u8].as_slice(), "MessageType").is_err());
     assert!(read_tag::<MessageType, _>(&mut [].as_slice(), "MessageType").is_err());
 }
+
+#[test]
+fn test_u64_framed_roundtrip_and_short_read() {
+    for val in [0u64, 1, 123_456_789_012, u64::MAX] {
+        let mut wire = Vec::new();
+        val.framed_write(&mut wire).unwrap();
+        assert_eq!(wire.len(), 8);
+        assert_eq!(u64::framed_read(&mut wire.as_slice()).unwrap(), val);
+    }
+    assert!(u64::framed_read(&mut [0u8; 7].as_slice()).is_err());
+}

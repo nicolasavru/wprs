@@ -14,6 +14,8 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::mem;
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
@@ -26,11 +28,14 @@ use smithay::input::SeatState;
 use smithay::input::pointer::CursorImageStatus as SmithayCursorImageStatus;
 use smithay::output::Output;
 use smithay::reexports::calloop::LoopHandle;
+use smithay::reexports::calloop::timer::TimeoutAction;
+use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeDecorationMode;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::alpha_modifier::AlphaModifierState;
 use smithay::wayland::background_effect::BackgroundEffectState;
@@ -58,6 +63,7 @@ use smithay::wayland::xdg_system_bell::XdgSystemBellState;
 use smithay::wayland::xdg_toplevel_tag::XdgToplevelTagManager;
 
 use crate::compositor_utils;
+use crate::constants;
 use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
@@ -65,6 +71,8 @@ use crate::serialization::Event;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
+use crate::serialization::geometry::Point;
+use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::PointerGestureKind;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
@@ -102,6 +110,52 @@ pub(crate) use sync_tree::DrainedDirtySync;
 pub(crate) use sync_tree::SyncTreeTracker;
 use touch::ServerTouchState;
 
+/// Buffer-space damage accumulated across deferred buffer commits while a
+/// surface is waiting for a frame credit.
+#[derive(Debug, Default)]
+pub(crate) enum PendingDamage {
+    #[default]
+    None,
+    Rects(Vec<Rectangle<i32>>),
+    Full,
+}
+
+impl PendingDamage {
+    pub(crate) fn mark_full(&mut self) {
+        *self = Self::Full;
+    }
+
+    pub(crate) fn merge(&mut self, rects: Vec<Rectangle<i32>>) {
+        if rects.is_empty() {
+            return;
+        }
+        match self {
+            Self::Full => {},
+            Self::None => {
+                if rects.len() >= constants::SENT_DAMAGE_LIMIT {
+                    *self = Self::Full;
+                } else {
+                    *self = Self::Rects(rects);
+                }
+            },
+            Self::Rects(existing) => {
+                if existing.len().saturating_add(rects.len()) >= constants::SENT_DAMAGE_LIMIT {
+                    *self = Self::Full;
+                } else {
+                    existing.extend(rects);
+                }
+            },
+        }
+    }
+
+    pub(crate) fn take_rects(&mut self) -> Option<Vec<Rectangle<i32>>> {
+        match mem::take(self) {
+            Self::Rects(rects) if !rects.is_empty() => Some(rects),
+            Self::None | Self::Rects(_) | Self::Full => None,
+        }
+    }
+}
+
 pub(crate) struct TrackedSurfaceState {
     pub(crate) state: SurfaceState,
     /// Whether this surface has received at least one `wl_surface.commit` for
@@ -113,6 +167,11 @@ pub(crate) struct TrackedSurfaceState {
     /// awaiting a bufferless remap commit) that must not be deduplicated away
     /// on the next bufferless commit.
     pub(crate) dirty: bool,
+    /// Accumulated per-commit `wl_surface.offset` / `attach(dx, dy)` delta
+    /// waiting to be sent with the next forwarded `Commit`.
+    pub(crate) pending_buffer_delta: Option<Point<i32>>,
+    /// Buffer-space damage accumulated while this surface is deferred.
+    pub(crate) pending_damage: PendingDamage,
     /// Double-buffered `xdg_toplevel_icon_v1` update staged by
     /// `xdg_toplevel_icon_manager_v1.set_icon` awaiting `wl_surface.commit`.
     pub(crate) pending_toplevel_icon: Option<Option<ToplevelIcon>>,
@@ -122,6 +181,27 @@ pub(crate) struct TrackedSurfaceState {
 }
 
 impl TrackedSurfaceState {
+    pub(crate) fn add_buffer_delta(&mut self, delta: Option<Point<i32>>) {
+        let Some(delta) = delta else {
+            return;
+        };
+        if delta.x == 0 && delta.y == 0 {
+            return;
+        }
+        match &mut self.pending_buffer_delta {
+            Some(pending) => {
+                pending.x = pending.x.saturating_add(delta.x);
+                pending.y = pending.y.saturating_add(delta.y);
+                if pending.x == 0 && pending.y == 0 {
+                    self.pending_buffer_delta = None;
+                }
+            },
+            None => {
+                self.pending_buffer_delta = Some(delta);
+            },
+        }
+    }
+
     pub(crate) fn pending_icon_update(
         &self,
         was_committed: bool,
@@ -145,6 +225,123 @@ impl TrackedSurfaceState {
 
 struct LockedSurfaceState(Mutex<TrackedSurfaceState>);
 
+/// End-to-end in-flight `RawBuffer` credit cap and fair FIFO deferred surface
+/// queue for the active `wprsc` connection.
+#[derive(Debug)]
+pub(crate) struct FrameBackpressure {
+    next_frame_seq: u64,
+    max_in_flight: usize,
+    in_flight: HashSet<u64>,
+    deferred_queue: VecDeque<WlSurfaceId>,
+    deferred_set: HashSet<WlSurfaceId>,
+}
+
+impl FrameBackpressure {
+    pub(crate) fn new(max_in_flight: usize) -> Self {
+        Self {
+            next_frame_seq: 0,
+            max_in_flight,
+            in_flight: HashSet::with_capacity(max_in_flight),
+            deferred_queue: VecDeque::new(),
+            deferred_set: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn has_credit(&self) -> bool {
+        self.in_flight.len() < self.max_in_flight
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub(crate) fn allocate_seq(&mut self) -> u64 {
+        self.next_frame_seq += 1;
+        let seq = self.next_frame_seq;
+        self.in_flight.insert(seq);
+        seq
+    }
+
+    pub(crate) fn ack(&mut self, seq: u64) -> bool {
+        self.in_flight.remove(&seq)
+    }
+
+    pub(crate) fn defer(&mut self, surface_id: WlSurfaceId) {
+        if self.deferred_set.insert(surface_id) {
+            self.deferred_queue.push_back(surface_id);
+        }
+    }
+
+    pub(crate) fn is_deferred(&self, surface_id: WlSurfaceId) -> bool {
+        self.deferred_set.contains(&surface_id)
+    }
+
+    pub(crate) fn remove_deferred(&mut self, surface_id: WlSurfaceId) -> bool {
+        if self.deferred_set.remove(&surface_id) {
+            self.deferred_queue.retain(|id| *id != surface_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn pop_deferred(&mut self) -> Option<WlSurfaceId> {
+        while let Some(id) = self.deferred_queue.pop_front() {
+            if self.deferred_set.remove(&id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn deferred_len(&self) -> usize {
+        self.deferred_set.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset(&mut self) {
+        self.in_flight.clear();
+        self.deferred_queue.clear();
+        self.deferred_set.clear();
+    }
+}
+
+pub(crate) struct HeldFrameCallbacks {
+    pub(crate) surface: WlSurface,
+    pub(crate) ready_at: Instant,
+    pub(crate) callbacks: Vec<WlCallback>,
+}
+
+/// Tracks client activity timestamps on `wprsd` to detect silently stalled
+/// `wprsc` peers.
+#[derive(Debug)]
+pub(crate) struct ServerHeartbeatState {
+    stall_timeout: Duration,
+    last_client_activity: Instant,
+}
+
+impl ServerHeartbeatState {
+    pub(crate) fn new(stall_timeout: Duration, connected_at: Instant) -> Self {
+        Self {
+            stall_timeout,
+            last_client_activity: connected_at,
+        }
+    }
+
+    pub(crate) fn on_activity(&mut self, now: Instant) {
+        self.last_client_activity = now;
+    }
+
+    pub(crate) fn is_stalled(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_client_activity) >= self.stall_timeout
+    }
+
+    pub(crate) fn stall_timeout(&self) -> Duration {
+        self.stall_timeout
+    }
+}
+
 /// Per-surface state scoped to the active `wprsc` connection.
 #[derive(Default)]
 pub(crate) struct SessionSurfaceState {
@@ -153,6 +350,8 @@ pub(crate) struct SessionSurfaceState {
     /// and reposition requests are buffered into `SurfaceState` instead of
     /// targeting an unknown surface on `wprsc`.
     pub(crate) committed: bool,
+    /// Frame callbacks held while this surface is deferred under backpressure.
+    pub(crate) held_frame_callbacks: Option<HeldFrameCallbacks>,
     /// Latest host `wp_fractional_scale_v1.preferred_scale` numerator
     /// (`scale120 / 120`) received from the active `wprsc` connection.
     pub(crate) preferred_fractional_scale: Option<NonZeroU32>,
@@ -164,8 +363,19 @@ pub(crate) struct SessionSurfaceState {
 impl SessionSurfaceState {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        !self.committed && self.preferred_fractional_scale.is_none() && !self.toplevel_icon_dirty
+        !self.committed
+            && self.held_frame_callbacks.is_none()
+            && self.preferred_fractional_scale.is_none()
+            && !self.toplevel_icon_dirty
     }
+}
+
+/// Summary returned by [`ClientSession::remove_surface`] when tearing down a
+/// surface or shell role.
+pub(crate) struct RemovedSessionSurface {
+    pub(crate) was_committed: bool,
+    pub(crate) was_deferred: bool,
+    pub(crate) held_frame_callbacks: Option<HeldFrameCallbacks>,
 }
 
 /// Active forwarded `zwp_pointer_gestures_v1` gesture tracked by `wprsd` so
@@ -186,6 +396,8 @@ pub(crate) struct ActivePointerGesture {
 pub(crate) struct ClientSession {
     pub(crate) surfaces: HashMap<WlSurfaceId, SessionSurfaceState>,
     pub(crate) sync_tree: SyncTreeTracker,
+    pub(crate) frame_backpressure: FrameBackpressure,
+    pub(crate) heartbeat: ServerHeartbeatState,
     pub(crate) last_pointer_pos: Option<(WlSurfaceId, (f64, f64))>,
     /// Host `wl_pointer.enter` serial for the currently focused pointer
     /// surface in this session, forwarded on `CursorImage` updates.
@@ -202,6 +414,8 @@ impl ClientSession {
         Self {
             surfaces: HashMap::new(),
             sync_tree: SyncTreeTracker::default(),
+            frame_backpressure: FrameBackpressure::new(constants::MAX_IN_FLIGHT_FRAMES),
+            heartbeat: ServerHeartbeatState::new(constants::STALL_TIMEOUT, Instant::now()),
             last_pointer_pos: None,
             last_pointer_enter_serial: None,
             active_pointer_gesture: None,
@@ -210,6 +424,21 @@ impl ClientSession {
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
         }
+    }
+
+    fn clear_surface_field<T>(
+        &mut self,
+        surface_id: WlSurfaceId,
+        clear: impl FnOnce(&mut SessionSurfaceState) -> T,
+    ) -> Option<T> {
+        let Entry::Occupied(mut entry) = self.surfaces.entry(surface_id) else {
+            return None;
+        };
+        let value = clear(entry.get_mut());
+        if entry.get().is_empty() {
+            entry.remove();
+        }
+        Some(value)
     }
 
     #[inline]
@@ -222,20 +451,71 @@ impl ClientSession {
     }
 
     pub(crate) fn clear_surface_committed(&mut self, surface_id: WlSurfaceId) -> bool {
-        let Some(slot) = self.surfaces.get_mut(&surface_id) else {
-            return false;
-        };
-        let was_committed = mem::replace(&mut slot.committed, false);
-        if slot.is_empty() {
-            self.surfaces.remove(&surface_id);
-        }
-        was_committed
+        self.clear_surface_field(surface_id, |s| mem::replace(&mut s.committed, false))
+            .unwrap_or(false)
     }
 
-    /// Removes all session-scoped state for `surface_id`.
-    pub(crate) fn remove_surface(&mut self, surface_id: WlSurfaceId) {
+    pub(crate) fn hold_frame_callbacks(
+        &mut self,
+        surface: &WlSurface,
+        surface_id: WlSurfaceId,
+        callbacks: Vec<WlCallback>,
+        ready_at: Instant,
+    ) {
+        if callbacks.is_empty() {
+            return;
+        }
+        let slot = self.surfaces.entry(surface_id).or_default();
+        match &mut slot.held_frame_callbacks {
+            Some(held) => {
+                held.callbacks.extend(callbacks);
+                // Keep the earliest deadline so coalesced commits do not push
+                // back the callback deadline indefinitely.
+                held.ready_at = held.ready_at.min(ready_at);
+            },
+            None => {
+                slot.held_frame_callbacks = Some(HeldFrameCallbacks {
+                    surface: surface.clone(),
+                    ready_at,
+                    callbacks,
+                });
+            },
+        }
+    }
+
+    pub(crate) fn take_held_frame_callbacks(
+        &mut self,
+        surface_id: WlSurfaceId,
+    ) -> Option<HeldFrameCallbacks> {
+        self.clear_surface_field(surface_id, |s| s.held_frame_callbacks.take())
+            .flatten()
+    }
+
+    /// Removes all session-scoped state for `surface_id` (surface entry,
+    /// sync tree marks, deferred queue membership, and matching pointer focus)
+    /// and returns whether it was committed/deferred along with any held frame
+    /// callbacks.
+    pub(crate) fn remove_surface(&mut self, surface_id: WlSurfaceId) -> RemovedSessionSurface {
         self.sync_tree.remove_surface(surface_id);
-        self.surfaces.remove(&surface_id);
+        let was_deferred = self.frame_backpressure.remove_deferred(surface_id);
+        if self
+            .last_pointer_pos
+            .is_some_and(|(sid, _)| sid == surface_id)
+        {
+            self.last_pointer_pos = None;
+        }
+        let Some(removed) = self.surfaces.remove(&surface_id) else {
+            return RemovedSessionSurface {
+                was_committed: false,
+                was_deferred,
+                held_frame_callbacks: None,
+            };
+        };
+        RemovedSessionSurface {
+            was_committed: removed.committed,
+            was_deferred,
+            held_frame_callbacks: removed.held_frame_callbacks,
+        }
     }
 
     #[inline]
@@ -302,7 +582,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
     // parents before entering `with_states` (avoiding nested surface locks) and
     // before emitting `SurfaceRequestPayload::Destroyed`.
     state.on_xdg_foreign_surface_destroyed(WlSurfaceId::from_surface(surface));
-    let surface_id = compositor::with_states(surface, |surface_data| {
+    let (surface_id, was_deferred) = compositor::with_states(surface, |surface_data| {
         let surface_state = &surface_data
             .data_map
             .get::<LockedSurfaceState>()
@@ -328,11 +608,15 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
         let surface_obj_id = surface.id();
         state.toplevel_surfaces.remove(&surface_obj_id);
         state.popup_surfaces.remove(&surface_obj_id);
-        if let Some(session) = state.session.as_mut() {
-            session.remove_surface(surface_state.id);
-        }
-        surface_state.id
+        let was_deferred = state
+            .session
+            .as_mut()
+            .is_some_and(|session| session.remove_surface(surface_state.id).was_deferred);
+        (surface_state.id, was_deferred)
     });
+    if was_deferred {
+        state.flush_ready_deferred_sync_ancestors();
+    }
     state.cancel_active_pointer_gesture_for_surface(surface_id);
     state.on_touch_surface_destroyed(surface_id);
     state.on_tablet_surface_destroyed(surface, surface_id);
@@ -441,6 +725,15 @@ impl WprsServerState {
 
         let pipe_pump = PipePump::new(lh.clone());
 
+        lh.insert_source(
+            Timer::from_duration(constants::HEARTBEAT_INTERVAL),
+            |_, _, state| {
+                state.check_client_stall(Instant::now());
+                TimeoutAction::ToDuration(constants::HEARTBEAT_INTERVAL)
+            },
+        )
+        .expect("timer registration should never fail");
+
         Ok(Self {
             dh: dh.clone(),
             lh,
@@ -542,6 +835,98 @@ impl WprsServerState {
         self.active_session().is_some()
     }
 
+    pub(crate) fn frame_callback_ready_at(&self, now: Instant) -> Instant {
+        // "The server should give some time for the client to draw and commit
+        // after sending the frame callback events to let it hit the next output
+        // refresh."
+        now + self.frame_interval.saturating_sub(Duration::from_millis(2))
+    }
+
+    pub(crate) fn fire_frame_callbacks(&self, surface: &WlSurface, callbacks: Vec<WlCallback>) {
+        if !surface.is_alive() {
+            return;
+        }
+        let now_ms = self.start_time.elapsed().as_millis() as u32;
+        for callback in callbacks {
+            debug!(
+                "Sending callback for surface {:?}: {:?}",
+                surface.id(),
+                callback.id()
+            );
+            callback.done(now_ms);
+        }
+    }
+
+    pub(crate) fn hold_frame_callbacks(
+        &mut self,
+        surface: &WlSurface,
+        surface_id: WlSurfaceId,
+        callbacks: Vec<WlCallback>,
+        ready_at: Instant,
+    ) {
+        if callbacks.is_empty() {
+            return;
+        }
+        if let Some(session) = self.session.as_mut() {
+            session.hold_frame_callbacks(surface, surface_id, callbacks, ready_at);
+        } else {
+            self.schedule_or_fire_frame_callbacks(surface.clone(), surface_id, callbacks, ready_at);
+        }
+    }
+
+    pub(crate) fn schedule_or_fire_frame_callbacks(
+        &mut self,
+        surface: WlSurface,
+        surface_id: WlSurfaceId,
+        mut callbacks: Vec<WlCallback>,
+        ready_at: Instant,
+    ) {
+        if callbacks.is_empty() || !surface.is_alive() {
+            return;
+        }
+        let delay = ready_at.saturating_duration_since(Instant::now());
+        if delay.is_zero() {
+            self.fire_frame_callbacks(&surface, callbacks);
+            return;
+        }
+        self.lh
+            .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                if !surface.is_alive() {
+                    return TimeoutAction::Drop;
+                }
+                if state
+                    .active_session()
+                    .is_some_and(|session| session.frame_backpressure.is_deferred(surface_id))
+                {
+                    state.hold_frame_callbacks(
+                        &surface,
+                        surface_id,
+                        mem::take(&mut callbacks),
+                        Instant::now(),
+                    );
+                    return TimeoutAction::Drop;
+                }
+                state.fire_frame_callbacks(&surface, mem::take(&mut callbacks));
+                TimeoutAction::Drop
+            })
+            .expect("timer registration should never fail");
+    }
+
+    pub(crate) fn release_held_frame_callbacks(&mut self, surface_id: WlSurfaceId) {
+        if let Some(held) = self
+            .session
+            .as_mut()
+            .and_then(|session| session.take_held_frame_callbacks(surface_id))
+        {
+            self.schedule_or_fire_frame_callbacks(
+                held.surface,
+                surface_id,
+                held.callbacks,
+                held.ready_at,
+            );
+        }
+    }
+
     /// Returns the latest host `wp_fractional_scale_v1` numerator
     /// (`scale120 / 120`) stored for `surface_id` in the active session.
     pub fn surface_preferred_fractional_scale(&self, surface_id: WlSurfaceId) -> Option<u32> {
@@ -637,6 +1022,8 @@ impl WprsServerState {
                     state: initial_state,
                     has_committed: false,
                     dirty: true,
+                    pending_buffer_delta: None,
+                    pending_damage: PendingDamage::None,
                     pending_toplevel_icon: None,
                     toplevel_icon: None,
                 }))

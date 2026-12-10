@@ -89,6 +89,42 @@ fn test_server_accept_and_reconnect_teardown() {
     let event_msg = reader.recv().unwrap();
     assert!(matches!(event_msg, RecvType::Object(ev) if ev == expected_event));
 
+    // Force-disconnecting an active silent peer (`stream2` still open) via
+    // `disconnect_active_connection` shuts down the socket so `accept_loop`
+    // emits `Disconnected` and immediately accepts `stream3`.
+    assert!(server.disconnect_active_connection());
+    assert!(!server.disconnect_active_connection());
+    assert!(!server.other_end_connected());
+    let disc2 = reader.recv().unwrap();
+    assert!(matches!(disc2, RecvType::Disconnected));
+
+    let stream3 = UnixStream::connect(&sock_path).unwrap();
+    let msg3 = reader.recv().unwrap();
+    assert!(matches!(msg3, RecvType::Connected));
+
     drop(stream2);
+    drop(stream3);
     _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+fn test_frame_ack_and_heartbeat_wire_roundtrip() {
+    let requests = vec![
+        Request::HeartbeatAck { seq: 0 },
+        Request::HeartbeatAck { seq: 42 },
+        Request::HeartbeatAck { seq: u64::MAX },
+    ];
+    let req_bytes = rkyv::to_bytes::<RancorError>(&requests).unwrap();
+    let decoded_reqs = rkyv::from_bytes::<Vec<Request>, RancorError>(&req_bytes).unwrap();
+    assert_eq!(decoded_reqs, requests);
+
+    let events = vec![
+        Event::FrameAck { seq: 1 },
+        Event::FrameAck { seq: 999_999 },
+        Event::Heartbeat { seq: 1 },
+        Event::Heartbeat { seq: u64::MAX },
+    ];
+    let ev_bytes = rkyv::to_bytes::<RancorError>(&events).unwrap();
+    let decoded_evs = rkyv::from_bytes::<Vec<Event>, RancorError>(&ev_bytes).unwrap();
+    assert_eq!(decoded_evs, events);
 }
