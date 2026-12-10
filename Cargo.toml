@@ -62,7 +62,9 @@ x11rb = "0.14.0"
 zstd = { version = "0.14.4" }
 
 [build-dependencies]
-merkle_hash = "3.9.0"
+proc-macro2 = { version = "1.0.107", default-features = false }
+quote = { version = "1.0.47", default-features = false }
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing"] }
 
 [features]
 # Enables exporting data to the Tracy profiler.
@@ -76,7 +78,10 @@ tracy-allocator = ["tracy"]
 [dev-dependencies]
 criterion = { version = "0.8.2", features = ["html_reports"] }
 png = "0.18.1"
+proc-macro2 = { version = "1.0.107", default-features = false }
 proptest = "1.12.0"
+quote = { version = "1.0.47", default-features = false }
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing"] }
 trybuild = "1.0.122"
 
 # To run this benchmark, uncomment the block below and specify a directory of

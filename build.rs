@@ -12,17 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::env;
 use std::error::Error;
+use std::path::PathBuf;
 
-use merkle_hash::Algorithm;
-use merkle_hash::MerkleTree;
+#[path = "build_support/schema_hash.rs"]
+mod schema_hash;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let serialization_tree = MerkleTree::builder("./src/serialization")
-        .algorithm(Algorithm::Blake3)
-        .hash_names(false)
-        .build()?;
-    let serialization_hash = merkle_hash::bytes_to_hex(serialization_tree.root.item.hash);
-    println!("cargo:rustc-env=SERIALIZATION_TREE_HASH={serialization_hash}");
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    println!("cargo:rerun-if-changed=build_support/schema_hash.rs");
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
+    let schema = schema_hash::compute_schema_for_manifest_dir(&manifest_dir)?;
+    for rel_file in &schema.watched_files {
+        println!("cargo:rerun-if-changed={rel_file}");
+    }
+    if schema.digest.hashed_types.is_empty() {
+        return Err("Serialization schema extraction unexpectedly found 0 types.".into());
+    }
+    assert_eq!(
+        schema.digest.hash.len(),
+        64,
+        "Expected 64-char hex SHA-256 schema hash"
+    );
+    println!(
+        "cargo:rustc-env=SERIALIZATION_TREE_HASH={}",
+        schema.digest.hash
+    );
     Ok(())
 }
