@@ -27,13 +27,63 @@ use smithay::xwayland::xwm::WmWindowProperty;
 use smithay::xwayland::xwm::XwmId;
 
 use crate::prelude::*;
-use crate::serialization::geometry::Point;
-use crate::server::proto_conv::FromSmithay;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::client::Role;
 use crate::xwayland_xdg_shell::compositor::clear_seat_focus_and_selection;
 use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
+use crate::xwayland_xdg_shell::compositor::resolve_toplevel_parent;
 use crate::xwayland_xdg_shell::xsurface_from_x11_surface;
+
+fn sync_x11_transient_parent(state: &mut WprsState, window: &X11Surface) {
+    let Some(surface_id) = state.surfaces.iter().find_map(|(id, xws)| {
+        xws.x11_surface
+            .as_ref()
+            .is_some_and(|s| s == window)
+            .then(|| id.clone())
+    }) else {
+        return;
+    };
+    let is_toplevel = state
+        .surfaces
+        .get(&surface_id)
+        .is_some_and(|xws| matches!(xws.role, Some(Role::XdgToplevel(_))));
+    if !is_toplevel {
+        return;
+    }
+
+    let new_parent = resolve_toplevel_parent(state, &surface_id, window);
+    let new_parent_id = new_parent.as_ref().map(|p| p.surface_id.clone());
+    let old_parent_id = state
+        .surfaces
+        .get(&surface_id)
+        .and_then(|xws| xws.parent_id.clone());
+
+    if old_parent_id == new_parent_id {
+        return;
+    }
+
+    if let Some(old_pid) = &old_parent_id
+        && let Some(old_parent) = state.surfaces.get_mut(old_pid)
+    {
+        old_parent.children.remove(&surface_id);
+    }
+    if let Some(new_pid) = &new_parent_id
+        && let Some(parent_surface) = state.surfaces.get_mut(new_pid)
+    {
+        parent_surface.children.insert(surface_id.clone());
+    }
+
+    if let Some(xwayland_surface) = state.surfaces.get_mut(&surface_id) {
+        xwayland_surface.parent_id = new_parent_id;
+        if let Some(Role::XdgToplevel(toplevel)) = &xwayland_surface.role {
+            toplevel
+                .local_window
+                .xdg_toplevel()
+                .set_parent(new_parent.as_ref().map(|p| &p.xdg_toplevel));
+        }
+    }
+    let _ = state.client_state.conn.flush();
+}
 
 impl XwmHandler for WprsState {
     fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
@@ -184,43 +234,31 @@ impl XwmHandler for WprsState {
             return;
         };
 
-        let parent_origin = self
-            .surfaces
-            .get(&surface_id)
-            .and_then(|xws| match &xws.role {
-                Some(Role::XdgPopup(popup)) => popup_parent_origin(&self.surfaces, &popup.parent),
-                Some(Role::SubSurface(_)) => xws
-                    .parent_id
-                    .as_ref()
-                    .and_then(|pid| self.surfaces.get(pid))
-                    .and_then(|p| p.get_x11_surface().ok())
-                    .map(|s| (Point::from_smithay(s.geometry().loc), (0, 0).into())),
-                _ => None,
-            });
+        let Some((parent_x11_loc, parent_frame_offset)) =
+            self.surfaces
+                .get(&surface_id)
+                .and_then(|xws| match &xws.role {
+                    Some(Role::XdgPopup(popup)) => {
+                        popup_parent_origin(&self.surfaces, &popup.parent)
+                    },
+                    _ => None,
+                })
+        else {
+            return;
+        };
 
         let Some(xwayland_surface) = self.surfaces.get_mut(&surface_id) else {
             return;
         };
-        match &mut xwayland_surface.role {
-            Some(Role::SubSurface(subsurface)) if !subsurface.move_active => {
-                if let Some((parent_x11_loc, _)) = parent_origin {
-                    subsurface.offset = (-parent_x11_loc.x, -parent_x11_loc.y).into();
-                }
-                subsurface.move_(geometry.loc.x, geometry.loc.y, &self.client_state.qh);
-            },
-            Some(Role::XdgPopup(popup)) => {
-                if let Some((parent_x11_loc, parent_frame_offset)) = parent_origin {
-                    popup
-                        .reposition(
-                            &self.client_state.xdg_shell_state,
-                            geometry,
-                            parent_x11_loc,
-                            parent_frame_offset,
-                        )
-                        .log_and_ignore(loc!());
-                }
-            },
-            _ => {},
+        if let Some(Role::XdgPopup(popup)) = &mut xwayland_surface.role {
+            popup
+                .reposition(
+                    &self.client_state.xdg_shell_state,
+                    geometry,
+                    parent_x11_loc,
+                    parent_frame_offset,
+                )
+                .log_and_ignore(loc!());
         }
     }
 
@@ -388,6 +426,9 @@ impl XwmHandler for WprsState {
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
         match property {
+            WmWindowProperty::TransientFor => {
+                sync_x11_transient_parent(self, &window);
+            },
             WmWindowProperty::Title
                 if let Some(xwayland_surface) =
                     xsurface_from_x11_surface(&mut self.surfaces, &window)

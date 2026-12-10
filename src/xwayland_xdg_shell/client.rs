@@ -40,7 +40,6 @@ use smithay::xwayland::X11Surface;
 use smithay_client_toolkit::compositor::CompositorHandler;
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::compositor::FrameCallbackData;
-use smithay_client_toolkit::compositor::Surface;
 use smithay_client_toolkit::data_device_manager::data_device::DataDeviceHandler;
 use smithay_client_toolkit::data_device_manager::data_offer::DataOfferHandler;
 use smithay_client_toolkit::data_device_manager::data_offer::DragOffer;
@@ -65,22 +64,17 @@ use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
-use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::Event as WlSubcompositorEvent;
-use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
-use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::Event as WlSubsurfaceEvent;
-use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::client::Connection;
-use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::csd_frame::CursorIcon;
 use smithay_client_toolkit::reexports::csd_frame::DecorationsFrame;
-use smithay_client_toolkit::reexports::csd_frame::WindowManagerCapabilities;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::Anchor;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::ConstraintAdjustment;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::Gravity;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface::XdgSurface as SctkXdgSurface;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use smithay_client_toolkit::registry::ProvidesRegistryState;
 use smithay_client_toolkit::registry::RegistryState;
 use smithay_client_toolkit::registry_handlers;
@@ -139,7 +133,6 @@ use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::TryFromSmithay;
 use crate::xwayland_xdg_shell::compositor::DecorationBehavior;
 use crate::xwayland_xdg_shell::compositor::X11ParentForPopup;
-use crate::xwayland_xdg_shell::compositor::X11ParentForSubsurface;
 use crate::xwayland_xdg_shell::compositor::clear_seat_focus_and_selection;
 use crate::xwayland_xdg_shell::compositor::focus_seat_with_selection;
 use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
@@ -200,13 +193,13 @@ pub(crate) fn pointer_global_location(
 /// Returns whether entering an X11 surface should call `X11Wm::raise_window`.
 ///
 /// Override-redirect popups must never be pushed into `_NET_CLIENT_LIST_STACKING`,
-/// and a parent with mapped child popups/subsurfaces must not be raised above
-/// its own open children.
+/// and a parent with mapped child popups must not be raised above its own open
+/// popup menus.
 pub(crate) fn should_raise_window_on_enter(
     is_override_redirect: bool,
-    has_mapped_children: bool,
+    has_mapped_popup_children: bool,
 ) -> bool {
-    !is_override_redirect && !has_mapped_children
+    !is_override_redirect && !has_mapped_popup_children
 }
 
 fn configure_popup_positioner(
@@ -348,10 +341,7 @@ impl CompositorHandler for WprsState {
         time: u32,
     ) {
         if let Some(compositor_surface_id) = self.surface_bimap.get_by_right(&surface.id()) {
-            let xwayland_surface = self.surfaces.get_mut(compositor_surface_id).unwrap();
-            if let Some(Role::SubSurface(subsurface)) = &mut xwayland_surface.role {
-                subsurface.pending_frame_callback = false;
-            }
+            let xwayland_surface = self.surfaces.get(compositor_surface_id).unwrap();
             if let Some(x11_surface) = &xwayland_surface.x11_surface
                 && let Some(wl_surface) = x11_surface.wl_surface()
             {
@@ -970,11 +960,11 @@ impl KeyboardHandler for WprsState {
 }
 
 impl PointerHandler for WprsState {
-    #[instrument(skip(self, conn, qh, pointer), level = "debug")]
+    #[instrument(skip(self, conn, _qh, pointer), level = "debug")]
     fn pointer_frame(
         &mut self,
         conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<Self>,
         pointer: &WlPointer,
         events: &[PointerEvent],
     ) {
@@ -995,17 +985,17 @@ impl PointerHandler for WprsState {
                 .get_by_right(&event.surface.id())
                 .cloned()
             else {
-                handle_window_frame_pointer_event(self, conn, qh, pointer, event)
+                handle_window_frame_pointer_event(self, conn, pointer, event)
                     .log_and_ignore(loc!());
                 continue;
             };
+            let has_mapped_popup_children = self.has_mapped_popup_children(&compositor_surface_id);
             let Some(xwayland_surface) = self.surfaces.get(&compositor_surface_id) else {
                 continue;
             };
             let Ok(x11_surface) = xwayland_surface.get_x11_surface().cloned() else {
                 continue;
             };
-            let has_mapped_children = !xwayland_surface.children.is_empty();
             let surface_loc = x11_surface.geometry().loc;
             let global_loc = pointer_global_location(surface_loc, event.position);
             handled_xwayland_event = true;
@@ -1016,7 +1006,7 @@ impl PointerHandler for WprsState {
                     self.client_state.last_pointer_surface = Some(compositor_surface_id);
                     if should_raise_window_on_enter(
                         x11_surface.is_override_redirect(),
-                        has_mapped_children,
+                        has_mapped_popup_children,
                     ) && let Some(xwm) = self.compositor_state.xwm.as_mut()
                     {
                         xwm.raise_window(&x11_surface).log_and_ignore(loc!());
@@ -1281,7 +1271,6 @@ pub enum Role {
     Cursor,
     XdgToplevel(XWaylandXdgToplevel),
     XdgPopup(XWaylandXdgPopup),
-    SubSurface(XWaylandSubSurface),
 }
 
 #[derive(Debug)]
@@ -1472,6 +1461,7 @@ impl XWaylandXdgToplevel {
 
     pub fn set_role(
         surface: &mut XWaylandSurface,
+        parent: Option<&XdgToplevel>,
         xdg_shell_state: &XdgShell,
         shm_state: &Shm,
         subcompositor_state: Arc<SubcompositorState>,
@@ -1484,6 +1474,10 @@ impl XWaylandXdgToplevel {
 
         let x11_surface = surface.get_x11_surface().location(loc!())?;
         local_window.set_title(x11_surface.title());
+
+        if let Some(parent) = parent {
+            local_window.xdg_toplevel().set_parent(Some(parent));
+        }
 
         if let Some(max_size) = x11_surface.max_size() {
             local_window.set_max_size(Some((max_size.w as u32, max_size.h as u32)));
@@ -1523,133 +1517,6 @@ impl WaylandSurface for XWaylandXdgToplevel {
 impl XdgSurface for XWaylandXdgToplevel {
     fn xdg_surface(&self) -> &SctkXdgSurface {
         self.local_window.xdg_surface()
-    }
-}
-
-#[derive(Debug)]
-pub struct SubSurface {
-    pub subsurface: WlSubsurface,
-    pub surface: Surface,
-}
-
-impl WaylandSurface for SubSurface {
-    fn wl_surface(&self) -> &WlSurface {
-        self.surface.wl_surface()
-    }
-}
-
-impl Drop for SubSurface {
-    fn drop(&mut self) {
-        self.subsurface.destroy();
-    }
-}
-
-#[derive(Debug)]
-pub struct XWaylandSubSurface {
-    pub local_subsurface: SubSurface,
-    pub parent_surface: WlSurface,
-    pub offset: Point<i32>,
-    pub frame: Option<FallbackFrame<WprsState>>,
-    pub move_active: bool,
-    pub move_pointer_location: (f64, f64),
-    pub pending_frame_callback: bool,
-    pub buffer_attached: bool,
-}
-
-impl XWaylandSubSurface {
-    pub(crate) fn set_role(
-        surface: &mut XWaylandSurface,
-        parent: X11ParentForSubsurface,
-        shm_state: &Shm,
-        subcompositor_state: Arc<SubcompositorState>,
-        qh: &QueueHandle<WprsState>,
-    ) -> Result<()> {
-        let local_surface = surface.local_surface.take().unwrap();
-        let subsurface = subcompositor_state
-            .subsurface_from_surface(local_surface.wl_surface(), qh)
-            .unwrap();
-
-        let local_subsurface = SubSurface {
-            subsurface,
-            surface: local_surface,
-        };
-        local_subsurface.subsurface.set_desync();
-
-        let x11_surface = surface.get_x11_surface().location(loc!())?;
-        let geometry = x11_surface.geometry();
-
-        // is_decorated means that the surface is already decorated and does NOT want our decorations.
-        let frame = if !x11_surface.is_decorated() && !x11_surface.is_override_redirect() {
-            let mut frame = FallbackFrame::new(
-                &local_subsurface,
-                shm_state,
-                subcompositor_state,
-                qh.clone(),
-            )
-            .map_err(|e| anyhow!("failed to create client side decorations frame: {e:?}."))
-            .location(loc!())?;
-
-            // not an xdg-shell window, so we can't fullscreen/maximize/etc.
-            frame.update_wm_capabilities(WindowManagerCapabilities::empty());
-
-            //we want width and height to be inner dimensions.
-            let width = NonZeroU32::new(geometry.size.w.max(1) as u32).unwrap();
-            let height = NonZeroU32::new(geometry.size.h.max(1) as u32).unwrap();
-            frame.resize(width, height);
-
-            Some(frame)
-        } else {
-            None
-        };
-
-        x11_surface.configure(None).location(loc!())?;
-
-        let new_subsurface = Self {
-            local_subsurface,
-            parent_surface: parent.surface,
-            offset: (-parent.x11_loc.x, -parent.x11_loc.y).into(),
-            frame,
-            move_active: false,
-            move_pointer_location: (0 as f64, 0 as f64),
-            pending_frame_callback: false,
-            buffer_attached: false,
-        };
-        surface.role = Some(Role::SubSurface(new_subsurface));
-
-        // the initial commit must include both the subsurface position and the buffer
-        // to prevent desyncs
-        if let Some(Role::SubSurface(subsurface)) = &mut surface.role {
-            subsurface.move_without_commit(geometry.loc.x, geometry.loc.y, qh);
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn move_without_commit(&mut self, x: i32, y: i32, qh: &QueueHandle<WprsState>) {
-        if !self.pending_frame_callback {
-            let local_wl_surface = self.wl_surface();
-
-            self.local_subsurface
-                .subsurface
-                .set_position(x + self.offset.x, y + self.offset.y);
-            local_wl_surface.frame(qh, FrameCallbackData(local_wl_surface.clone()));
-            self.parent_surface.commit();
-
-            self.pending_frame_callback = true;
-        }
-    }
-
-    pub(crate) fn move_(&mut self, x: i32, y: i32, qh: &QueueHandle<WprsState>) {
-        if !self.pending_frame_callback {
-            self.move_without_commit(x, y, qh);
-            self.wl_surface().commit();
-        }
-    }
-}
-
-impl WaylandSurface for XWaylandSubSurface {
-    fn wl_surface(&self) -> &WlSurface {
-        self.local_subsurface.wl_surface()
     }
 }
 
@@ -2031,36 +1898,6 @@ impl ProvidesRegistryState for WprsState {
         &mut self.client_state.registry_state
     }
     registry_handlers![OutputState, SeatState,];
-}
-
-struct SubCompositorData;
-
-impl Dispatch<WlSubcompositor, SubCompositorData> for WprsState {
-    fn event(
-        _state: &mut Self,
-        _subcompositor: &WlSubcompositor,
-        _event: WlSubcompositorEvent,
-        _data: &SubCompositorData,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-        dbg!("SUBCOMPOSITOR DISPATCH");
-    }
-}
-
-struct SubSurfaceData;
-
-impl Dispatch<WlSubsurface, SubSurfaceData> for WprsState {
-    fn event(
-        _state: &mut Self,
-        _subsurface: &WlSubsurface,
-        _event: WlSubsurfaceEvent,
-        _data: &SubSurfaceData,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-        dbg!("SUBSURFACE DISPATCH");
-    }
 }
 
 #[cfg(test)]

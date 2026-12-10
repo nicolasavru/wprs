@@ -80,9 +80,9 @@ use smithay::xwayland::XWaylandClientData;
 use smithay::xwayland::XWaylandEvent;
 use smithay::xwayland::xwm::XwmId;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as SctkTransform;
-use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as SctkWlSurface;
 use smithay_client_toolkit::reexports::csd_frame::DecorationsFrame;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::XdgSurface;
 
@@ -555,6 +555,12 @@ pub fn commit(surface: &WlSurface, state: &mut WprsState) -> Result<()> {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct X11ParentForToplevel {
+    pub(crate) surface_id: ObjectId,
+    pub(crate) xdg_toplevel: XdgToplevel,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct X11ParentForPopup {
     pub(crate) surface_id: ObjectId,
     pub(crate) xdg_surface: xdg_surface::XdgSurface,
@@ -563,23 +569,15 @@ pub(crate) struct X11ParentForPopup {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct X11ParentForSubsurface {
-    pub(crate) surface: SctkWlSurface,
-    pub(crate) x11_loc: Point<i32>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct X11Parent {
-    pub(crate) surface_id: ObjectId,
-    pub(crate) for_popup: Option<X11ParentForPopup>,
-    pub(crate) for_subsurface: X11ParentForSubsurface,
+pub(crate) enum X11RoleTarget {
+    Toplevel(Option<X11ParentForToplevel>),
+    Popup(X11ParentForPopup),
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum CandidateRole {
     Toplevel,
     Popup,
-    SubSurface,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -595,8 +593,28 @@ fn role_priority(role: CandidateRole) -> u8 {
     match role {
         CandidateRole::Popup => 0,
         CandidateRole::Toplevel => 1,
-        CandidateRole::SubSurface => 2,
     }
+}
+
+/// Returns `true` if setting `child_id`'s parent to `candidate_parent_id` would
+/// create an ancestor cycle (including self-parenting), walking `parent_of` up
+/// to a bounded depth.
+pub(crate) fn would_create_parent_cycle<'a, Id: Eq + 'a>(
+    child_id: &Id,
+    candidate_parent_id: &'a Id,
+    mut parent_of: impl FnMut(&'a Id) -> Option<&'a Id>,
+) -> bool {
+    let mut cur = Some(candidate_parent_id);
+    for _ in 0..64 {
+        let Some(id) = cur else {
+            return false;
+        };
+        if id == child_id {
+            return true;
+        }
+        cur = parent_of(id);
+    }
+    true
 }
 
 fn point_distance_sq_to_rect(p: Point<i32>, rect: Rectangle<i32, Logical>) -> i64 {
@@ -757,80 +775,56 @@ pub(crate) fn select_x11_parent_id<Id: Eq + Copy>(
     best_candidate_by_geometry(child_geometry, candidates.iter().filter(valid))
 }
 
-fn find_xdg_ancestor_for_popup(
+fn find_toplevel_ancestor(
     state: &WprsState,
+    child_id: &ObjectId,
     start_id: &ObjectId,
-) -> Option<X11ParentForPopup> {
-    let mut cur_id = Some(start_id.clone());
+) -> Option<X11ParentForToplevel> {
+    let mut cur_id = Some(start_id);
     for _ in 0..64 {
         let id = cur_id?;
-        let surface = state.surfaces.get(&id)?;
-        let parent_geo = surface.get_x11_surface().ok()?.geometry();
+        if id == child_id {
+            return None;
+        }
+        let surface = state.surfaces.get(id)?;
         match &surface.role {
             Some(Role::XdgToplevel(toplevel)) => {
-                return Some(X11ParentForPopup {
-                    surface_id: id,
-                    xdg_surface: toplevel.xdg_surface().clone(),
-                    x11_loc: Point::from_smithay(parent_geo.loc),
-                    frame_offset: toplevel.frame_offset,
+                if would_create_parent_cycle(child_id, id, |sid| {
+                    state.surfaces.get(sid).and_then(|s| s.parent_id.as_ref())
+                }) {
+                    return None;
+                }
+                return Some(X11ParentForToplevel {
+                    surface_id: id.clone(),
+                    xdg_toplevel: toplevel.local_window.xdg_toplevel().clone(),
                 });
             },
-            Some(Role::XdgPopup(popup)) => {
-                return Some(X11ParentForPopup {
-                    surface_id: id,
-                    xdg_surface: popup.xdg_surface().clone(),
-                    x11_loc: Point::from_smithay(parent_geo.loc),
-                    frame_offset: (0, 0).into(),
-                });
+            Some(Role::XdgPopup(_)) => {
+                cur_id = surface.parent_id.as_ref();
             },
-            Some(Role::SubSurface(_)) => {
-                cur_id = surface.parent_id.clone();
-            },
-            _ => return None,
+            Some(Role::Cursor) | None => return None,
         }
     }
     None
 }
 
-fn build_x11_parent(state: &WprsState, parent_id: &ObjectId) -> Option<X11Parent> {
+fn build_popup_parent(state: &WprsState, parent_id: &ObjectId) -> Option<X11ParentForPopup> {
     let parent = state.surfaces.get(parent_id)?;
     let parent_geo = parent.get_x11_surface().ok()?.geometry();
     let parent_loc = Point::from_smithay(parent_geo.loc);
 
     match &parent.role {
-        Some(Role::XdgToplevel(toplevel)) => Some(X11Parent {
+        Some(Role::XdgToplevel(toplevel)) => Some(X11ParentForPopup {
             surface_id: parent_id.clone(),
-            for_popup: Some(X11ParentForPopup {
-                surface_id: parent_id.clone(),
-                xdg_surface: toplevel.xdg_surface().clone(),
-                x11_loc: parent_loc,
-                frame_offset: toplevel.frame_offset,
-            }),
-            for_subsurface: X11ParentForSubsurface {
-                surface: toplevel.wl_surface().clone(),
-                x11_loc: parent_loc,
-            },
+            xdg_surface: toplevel.xdg_surface().clone(),
+            x11_loc: parent_loc,
+            frame_offset: toplevel.frame_offset,
         }),
-        Some(Role::XdgPopup(popup)) => Some(X11Parent {
+        Some(Role::XdgPopup(popup)) => Some(X11ParentForPopup {
             surface_id: parent_id.clone(),
-            for_popup: Some(X11ParentForPopup {
-                surface_id: parent_id.clone(),
-                xdg_surface: popup.xdg_surface().clone(),
-                x11_loc: parent_loc,
-                frame_offset: (0, 0).into(),
-            }),
-            for_subsurface: X11ParentForSubsurface {
-                surface: popup.wl_surface().clone(),
-                x11_loc: parent_loc,
-            },
-        }),
-        Some(Role::SubSurface(subsurface)) => Some(X11Parent {
-            surface_id: parent_id.clone(),
-            for_popup: find_xdg_ancestor_for_popup(state, parent_id),
-            for_subsurface: X11ParentForSubsurface {
-                surface: subsurface.wl_surface().clone(),
-                x11_loc: parent_loc,
-            },
+            xdg_surface: popup.xdg_surface().clone(),
+            x11_loc: parent_loc,
+            frame_offset: (0, 0).into(),
         }),
         Some(Role::Cursor) | None => None,
     }
@@ -858,7 +852,6 @@ fn parent_candidates(state: &WprsState) -> Vec<ParentCandidate<&ObjectId>> {
             let role = match &xwls.role {
                 Some(Role::XdgToplevel(_)) => CandidateRole::Toplevel,
                 Some(Role::XdgPopup(_)) => CandidateRole::Popup,
-                Some(Role::SubSurface(_)) => CandidateRole::SubSurface,
                 Some(Role::Cursor) | None => return None,
             };
             let x11_surface = xwls.x11_surface.as_ref()?;
@@ -885,11 +878,20 @@ fn find_explicit_transient_parent_id(
         .map(|c| c.id.clone())
 }
 
-fn resolve_x11_parent(
+pub(crate) fn resolve_toplevel_parent(
     state: &WprsState,
     child_id: &ObjectId,
     x11_surface: &X11Surface,
-) -> Option<X11Parent> {
+) -> Option<X11ParentForToplevel> {
+    let explicit_parent_id = find_explicit_transient_parent_id(state, child_id, x11_surface)?;
+    find_toplevel_ancestor(state, child_id, &explicit_parent_id)
+}
+
+fn resolve_popup_parent(
+    state: &WprsState,
+    child_id: &ObjectId,
+    x11_surface: &X11Surface,
+) -> Option<X11ParentForPopup> {
     let candidates = parent_candidates(state);
     let parent_id = select_x11_parent_id(
         child_id,
@@ -901,7 +903,7 @@ fn resolve_x11_parent(
         &candidates,
     )?
     .clone();
-    build_x11_parent(state, &parent_id)
+    build_popup_parent(state, &parent_id)
 }
 
 #[instrument(skip(state), level = "debug")]
@@ -921,47 +923,37 @@ pub fn commit_inner(
         .map(|pos| state.compositor_state.x11_surfaces.swap_remove(pos));
     debug!("matched x11 surface: {x11_surface:?}");
 
-    let role_plan = x11_surface.as_ref().map(|x11_surface| {
-        let explicit_parent_id =
-            find_explicit_transient_parent_id(state, &surface.id(), x11_surface);
-        let wayland_window_type = crate::xwayland_xdg_shell::classify_wayland_window_type(
+    let role_target = x11_surface.as_ref().map(|x11_surface| {
+        match crate::xwayland_xdg_shell::classify_wayland_window_type(
             x11_surface.window_type(),
             x11_surface.is_override_redirect(),
-            explicit_parent_id.is_some(),
-        );
-        let parent = match wayland_window_type {
-            crate::xwayland_xdg_shell::WaylandWindowType::Toplevel => None,
+        ) {
+            crate::xwayland_xdg_shell::WaylandWindowType::Toplevel => X11RoleTarget::Toplevel(
+                resolve_toplevel_parent(state, &surface.id(), x11_surface),
+            ),
             crate::xwayland_xdg_shell::WaylandWindowType::Popup => {
-                resolve_x11_parent(state, &surface.id(), x11_surface)
+                match resolve_popup_parent(state, &surface.id(), x11_surface) {
+                    Some(popup_parent) => X11RoleTarget::Popup(popup_parent),
+                    None => {
+                        debug!(
+                            "creating xdg_toplevel for {x11_surface:?} instead of popup because parent was None"
+                        );
+                        X11RoleTarget::Toplevel(None)
+                    },
+                }
             },
-            crate::xwayland_xdg_shell::WaylandWindowType::SubSurface => explicit_parent_id
-                .as_ref()
-                .and_then(|id| build_x11_parent(state, id)),
-        };
-        (wayland_window_type, parent)
+        }
     });
 
     let mut assigned_parent_id: Option<ObjectId> = None;
     {
         let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
 
-        if let (Some(x11_surface), Some((wayland_window_type, parent))) = (x11_surface, role_plan) {
+        if let (Some(x11_surface), Some(role_target)) = (x11_surface, role_target) {
             if xwayland_surface.local_surface.is_none() {
-                let needs_subsurface_parent =
-                    matches!(
-                        wayland_window_type,
-                        crate::xwayland_xdg_shell::WaylandWindowType::SubSurface
-                    ) || (matches!(
-                        wayland_window_type,
-                        crate::xwayland_xdg_shell::WaylandWindowType::Popup
-                    ) && parent.as_ref().is_some_and(|p| p.for_popup.is_none()));
-                let subsurface_parent = needs_subsurface_parent
-                    .then(|| parent.as_ref().map(|p| &p.for_subsurface.surface))
-                    .flatten();
                 xwayland_surface
                     .update_local_surface(
                         surface,
-                        subsurface_parent,
                         &state.client_state.compositor_state,
                         &state.client_state.qh,
                         &mut state.surface_bimap,
@@ -972,8 +964,7 @@ pub fn commit_inner(
             xwayland_surface
                 .update_x11_surface(
                     x11_surface,
-                    wayland_window_type,
-                    parent,
+                    role_target,
                     &state.client_state.xdg_shell_state,
                     &state.client_state.shm_state,
                     state.client_state.subcompositor_state.clone(),
@@ -1038,13 +1029,6 @@ pub fn commit_inner(
         toplevel.window_frame.draw();
     }
 
-    if let Some(Role::SubSurface(subsurface)) = &mut xwayland_surface.role
-        && let Some(decorated_subsurface) = &mut subsurface.frame
-        && decorated_subsurface.is_dirty()
-    {
-        decorated_subsurface.draw();
-    }
-
     let buffer_size = xwayland_surface
         .buffer
         .as_ref()
@@ -1070,14 +1054,7 @@ pub fn commit_inner(
         .merge_commit(Some(damage), had_new_buffer);
 
     if xwayland_surface.ready() {
-        if let Some(Role::SubSurface(subsurface)) = &mut xwayland_surface.role {
-            if !subsurface.pending_frame_callback {
-                xwayland_surface.frame(&state.client_state.qh);
-            }
-        } else {
-            xwayland_surface.frame(&state.client_state.qh);
-        }
-
+        xwayland_surface.frame(&state.client_state.qh);
         xwayland_surface.try_draw_buffer();
     }
 
@@ -1154,7 +1131,6 @@ impl SeatHandler for WprsState {
                 if !xwayland_surface.has_client_surface() {
                     log_and_return!(xwayland_surface.update_local_surface(
                         &surface,
-                        None,
                         &self.client_state.compositor_state,
                         &self.client_state.qh,
                         &mut self.surface_bimap,
