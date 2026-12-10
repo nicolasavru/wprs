@@ -145,6 +145,7 @@ use smithay_client_toolkit::reexports::protocols::xdg::system_bell::v1::client::
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1;
 use smithay_client_toolkit::reexports::protocols::xwayland::keyboard_grab::zv1::client::zwp_xwayland_keyboard_grab_manager_v1::ZwpXwaylandKeyboardGrabManagerV1;
 use smithay_client_toolkit::reexports::protocols::xwayland::keyboard_grab::zv1::client::zwp_xwayland_keyboard_grab_v1::ZwpXwaylandKeyboardGrabV1;
 
@@ -497,6 +498,8 @@ pub struct AppClientState {
     toplevel_icon_manager: Option<XdgToplevelIconManagerV1>,
     pub toplevel_icon_sizes: Vec<i32>,
     pub toplevel_icon_sizes_done: bool,
+    toplevel_tag_global: Option<(u32, u32)>,
+    toplevel_tag_manager: Option<XdgToplevelTagManagerV1>,
     xdg_activation: Option<XdgActivationV1>,
     content_type_manager: Option<WpContentTypeManagerV1>,
     alpha_modifier: Option<WpAlphaModifierV1>,
@@ -620,6 +623,7 @@ impl AppClientState {
             && self.xdg_wm_base.is_some()
             && self.xdg_decoration_manager.is_some()
             && self.toplevel_icon_global.is_some()
+            && self.toplevel_tag_manager.is_some()
             && self.xdg_activation.is_some()
             && self.content_type_manager.is_some()
             && self.alpha_modifier.is_some()
@@ -742,6 +746,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 "xdg_system_bell_v1" => {
                     state.system_bell = Some(registry.bind(name, version.min(1), qh, ()));
                 },
+                "xdg_toplevel_tag_manager_v1" => {
+                    state.toplevel_tag_global = Some((name, version));
+                    state.toplevel_tag_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                },
                 "wp_single_pixel_buffer_manager_v1" => {
                     state.single_pixel_buffer_manager =
                         Some(registry.bind(name, version.min(1), qh, ()));
@@ -840,6 +848,18 @@ impl Dispatch<WpAlphaModifierSurfaceV1, ()> for AppClientState {
         _state: &mut Self,
         _proxy: &WpAlphaModifierSurfaceV1,
         _event: <WpAlphaModifierSurfaceV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgToplevelTagManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgToplevelTagManagerV1,
+        _event: <XdgToplevelTagManagerV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
@@ -2809,6 +2829,57 @@ impl RemoteApp {
         mgr.set_icon(&toplevel.xdg_toplevel, icon);
     }
 
+    pub fn set_toplevel_tag(&self, toplevel: &AppToplevel, tag: &str) {
+        let mgr = self
+            .state
+            .toplevel_tag_manager
+            .as_ref()
+            .expect("Remote app does not have a bound xdg_toplevel_tag_manager_v1.");
+        mgr.set_toplevel_tag(&toplevel.xdg_toplevel, tag.to_string());
+        self.conn
+            .flush()
+            .expect("Failed to flush set_toplevel_tag.");
+    }
+
+    pub fn set_toplevel_description(&self, toplevel: &AppToplevel, description: &str) {
+        let mgr = self
+            .state
+            .toplevel_tag_manager
+            .as_ref()
+            .expect("Remote app does not have a bound xdg_toplevel_tag_manager_v1.");
+        mgr.set_toplevel_description(&toplevel.xdg_toplevel, description.to_string());
+        self.conn
+            .flush()
+            .expect("Failed to flush set_toplevel_description.");
+    }
+
+    pub fn destroy_toplevel_tag_manager(&mut self) {
+        if let Some(mgr) = self.state.toplevel_tag_manager.take() {
+            mgr.destroy();
+            self.conn
+                .flush()
+                .expect("Failed to flush xdg_toplevel_tag_manager_v1.destroy.");
+        }
+    }
+
+    pub fn bind_toplevel_tag_manager(&mut self) {
+        let (name, version) = self
+            .state
+            .toplevel_tag_global
+            .expect("Remote app has not seen xdg_toplevel_tag_manager_v1 global.");
+        let registry = self
+            .state
+            .registry
+            .as_ref()
+            .expect("Remote app missing wl_registry.");
+        let mgr =
+            registry.bind::<XdgToplevelTagManagerV1, _, _>(name, version.min(1), &self.qh, ());
+        self.state.toplevel_tag_manager = Some(mgr);
+        self.conn
+            .flush()
+            .expect("Failed to flush xdg_toplevel_tag_manager_v1 bind.");
+    }
+
     pub fn request_activation_token(
         &self,
         serial: Option<u32>,
@@ -2909,6 +2980,17 @@ impl RemoteApp {
         app_id: &str,
         decoration_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
     ) -> AppToplevel {
+        self.create_toplevel_with_tag(title, app_id, decoration_mode, None, None)
+    }
+
+    pub fn create_toplevel_with_tag(
+        &self,
+        title: &str,
+        app_id: &str,
+        decoration_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
+        tag: Option<&str>,
+        description: Option<&str>,
+    ) -> AppToplevel {
         let compositor = self
             .state
             .compositor
@@ -2936,6 +3018,20 @@ impl RemoteApp {
             deco.set_mode(mode);
             deco
         });
+
+        if tag.is_some() || description.is_some() {
+            let mgr = self
+                .state
+                .toplevel_tag_manager
+                .as_ref()
+                .expect("Remote app does not have a bound xdg_toplevel_tag_manager_v1.");
+            if let Some(tag) = tag {
+                mgr.set_toplevel_tag(&xdg_toplevel, tag.to_string());
+            }
+            if let Some(description) = description {
+                mgr.set_toplevel_description(&xdg_toplevel, description.to_string());
+            }
+        }
 
         surface.commit();
         self.conn

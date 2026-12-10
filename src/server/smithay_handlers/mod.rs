@@ -24,6 +24,7 @@ mod system_bell;
 mod tests;
 pub(crate) mod text_input;
 pub(crate) mod toplevel_icon;
+mod toplevel_tag;
 pub(crate) mod xdg_activation;
 mod xdg_shell;
 
