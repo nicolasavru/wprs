@@ -31,3 +31,35 @@ fn test_capabilities_latch_single_assignment() {
         Some(Capabilities { xwayland: true })
     );
 }
+
+#[test]
+fn test_reorder_children_list_deduplicates_and_never_moves_self() {
+    let p = WlSurfaceId(1);
+    let c1 = WlSurfaceId(2);
+    let c2 = WlSurfaceId(3);
+    let pos = |id, x, y| SubsurfacePosition {
+        id,
+        position: (x, y).into(),
+    };
+
+    // Even if `p` isn't at index 0 and `new_order` contains duplicate IDs
+    // or unknown IDs, `reorder_children_list` deduplicates cleanly and
+    // never emits `p` itself as a `wl_subsurface` move target.
+    let mut current = vec![pos(c1, 0, 0), pos(p, 0, 0), pos(c2, 0, 0)];
+    let moves = reorder_children_list(
+        p,
+        &mut current,
+        &[
+            pos(c1, 10, 20),
+            pos(c2, 30, 40),
+            pos(c2, 99, 99),
+            pos(WlSurfaceId(999), 0, 0),
+            pos(p, 0, 0),
+        ],
+    );
+    assert!(moves.iter().all(|&(moved, _)| moved != p));
+    assert_eq!(
+        current,
+        vec![pos(p, 0, 0), pos(c2, 99, 99), pos(c1, 10, 20)]
+    );
+}

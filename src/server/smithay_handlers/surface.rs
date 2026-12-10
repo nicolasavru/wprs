@@ -94,12 +94,50 @@ pub fn get_child_positions(surface: &WlSurface) -> Vec<SubsurfacePosition> {
         .collect()
 }
 
+pub(crate) fn get_surface_z_order(surface: &WlSurface) -> Vec<SubsurfacePosition> {
+    let mut surface_order = get_child_positions(surface);
+    // TODO: get actual surface position, for now put it at the end
+    surface_order.push(SubsurfacePosition {
+        id: WlSurfaceId::from_surface(surface),
+        position: (0, 0).into(),
+    });
+    surface_order
+}
+
+pub(crate) fn sync_subsurface_role(
+    surface_state: &mut SurfaceState,
+    is_subsurface_role: bool,
+    parent_id: Option<WlSurfaceId>,
+) {
+    if !is_subsurface_role {
+        return;
+    }
+
+    match parent_id {
+        Some(parent_id) => match &mut surface_state.role {
+            Some(Role::SubSurface(subsurface_state)) => {
+                subsurface_state.parent = parent_id;
+            },
+            _ => {
+                surface_state.role = Some(Role::SubSurface(SubSurfaceState::new(parent_id)));
+            },
+        },
+        None => {
+            debug!("NO PARENT FOR SUBSURFACE {:?}", surface_state);
+            surface_state.role = None;
+        },
+    }
+}
+
 #[instrument(skip_all, level = "debug")]
 pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
-    let surface_order = get_child_positions(surface);
+    let surface_order = get_surface_z_order(surface);
 
     // TODO: https://github.com/Smithay/smithay/issues/538 - move into commit.
     let parent = compositor::get_parent(surface);
+    // Smithay resets `SubsurfaceState::sync` to `true` when `wl_subsurface` is
+    // destroyed while clearing `parent`; a parentless surface has no ancestor
+    // to flush it.
     let sync = parent.is_some() && compositor::is_sync_subsurface(surface);
     let parent_id = parent.as_ref().map(WlSurfaceId::from_surface);
     let surface_id = WlSurfaceId::from_surface(surface);
@@ -202,24 +240,13 @@ pub fn commit_impl(
         .unwrap();
     let prev_without_buffer = surface_state.clone_without_buffer();
 
-    if matches!(surface_data.role, Some("subsurface")) && surface_state.role.is_none() {
-        // TODO: figure out why some subsurfaces don't have parents. Probably a
-        // race condition related to commits and other events.
-        // let parent = parent.unwrap();  // every subsurface has a parent
-        if let Some(parent_id) = parent_id {
-            surface_state.role = Some(Role::SubSurface(SubSurfaceState::new(parent_id)));
-        } else {
-            debug!("NO PARENT FOR SUBSURFACE {:?}", surface_state)
-        }
-    }
+    sync_subsurface_role(
+        surface_state,
+        matches!(surface_data.role, Some("subsurface")),
+        parent_id,
+    );
 
     surface_state.z_ordered_children = surface_order;
-
-    // TODO: get actual surface position, for now put it at the end
-    surface_state.z_ordered_children.push(SubsurfacePosition {
-        id: WlSurfaceId::from_surface_data(surface_data),
-        position: (0, 0).into(),
-    });
 
     let mut guard = surface_data.cached_state.get::<ViewportCachedState>();
     let viewport_state = guard.current();

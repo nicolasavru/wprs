@@ -26,6 +26,16 @@ use crate::serialization::xdg_shell::ToplevelRequestPayload;
 impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
     pub(super) fn handle_toplevel(&mut self, request: ToplevelRequest) -> Result<()> {
+        if matches!(request.payload, ToplevelRequestPayload::Destroyed) {
+            // TODO(https://github.com/wayland-transpositor/wprs/pull/114):
+            // remove this workaround once sctk allows destroying `Window`
+            // without destroying its underlying `WlSurface`. Do not drop
+            // `surface.role` before `handle_surface_destroy`: child
+            // `wl_subsurface`s must be destroyed before the parent `wl_surface`.
+            self.handle_surface_destroy(request.surface);
+            return Ok(());
+        }
+
         let Some(client) = self.remote_display.clients.get_mut(&request.surface.client) else {
             return Ok(());
         };
@@ -36,12 +46,7 @@ impl WprsClientState {
 
         if let Some(Role::XdgToplevel(toplevel)) = &surface.role {
             match request.payload {
-                ToplevelRequestPayload::Destroyed => {
-                    surface.role = None;
-                    // TODO(https://github.com/wayland-transpositor/wprs/pull/114):
-                    // remove this workaround.
-                    self.handle_surface_destroy(request.surface);
-                },
+                ToplevelRequestPayload::Destroyed => unreachable!(),
                 ToplevelRequestPayload::SetMaximized => {
                     toplevel.local_window.set_maximized();
                 },
@@ -80,15 +85,13 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     pub(super) fn handle_popup(&mut self, request: PopupRequest) -> Result<()> {
-        let Some(client) = self.remote_display.clients.get_mut(&request.surface.client) else {
-            return Ok(());
-        };
-        let surface = client.surface(&request.surface.surface).location(loc!())?;
         match request.payload {
             PopupRequestPayload::Destroyed => {
-                surface.role = None;
                 // TODO(https://github.com/wayland-transpositor/wprs/pull/114):
-                // remove this workaround.
+                // remove this workaround once sctk allows destroying `Popup`
+                // without destroying its underlying `WlSurface`. Do not drop
+                // `surface.role` before `handle_surface_destroy`: child
+                // `wl_subsurface`s must be destroyed before the parent `wl_surface`.
                 self.handle_surface_destroy(request.surface);
             },
         }
