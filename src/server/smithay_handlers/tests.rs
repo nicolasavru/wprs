@@ -70,7 +70,6 @@ use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_subsurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface;
-use smithay_client_toolkit::shell::xdg::window::WindowConfigure;
 
 use super::*;
 use crate::serialization::ClientId as WireClientId;
@@ -89,6 +88,7 @@ use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::Transform;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::serialization::xdg_shell::DecorationMode;
 use crate::serialization::xdg_shell::Move;
 use crate::serialization::xdg_shell::PopupConfigure;
 use crate::serialization::xdg_shell::PopupConfigureKind;
@@ -98,6 +98,10 @@ use crate::serialization::xdg_shell::ToplevelClose;
 use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::ToplevelEvent;
 use crate::serialization::xdg_shell::ToplevelRequestPayload;
+use crate::serialization::xdg_shell::WindowState;
+use crate::server::proto_conv::ClientIdExt;
+use crate::server::proto_conv::ClientSurfaceExt;
+use crate::server::proto_conv::WlSurfaceIdExt;
 
 struct MiniServer {
     compositor_state: CompositorState,
@@ -114,7 +118,7 @@ impl CompositorHandler for MiniServer {
     }
 
     fn commit(&mut self, surface: &ServerWlSurface) {
-        let cs = ClientSurface::new(surface).unwrap();
+        let cs = ClientSurface::from_surface(surface).unwrap();
         let data_id = compositor::with_states(surface, WlSurfaceId::from_surface_data);
         assert_eq!(data_id, cs.surface);
         self.committed
@@ -337,7 +341,7 @@ fn test_monotonic_client_and_surface_ids_across_clients_and_protocol_reuse() {
 #[test]
 #[cfg_attr(miri, ignore)]
 #[should_panic(expected = "Wayland client missing ClientState")]
-fn test_client_id_new_panics_without_client_state() {
+fn test_client_id_from_client_panics_without_client_state() {
     struct NoClientState;
     impl ClientData for NoClientState {
         fn initialized(&self, _client_id: BackendClientId) {}
@@ -350,7 +354,7 @@ fn test_client_id_new_panics_without_client_state() {
         .handle()
         .insert_client(server_sock, Arc::new(NoClientState))
         .unwrap();
-    let _ = WireClientId::new(&client);
+    let _ = WireClientId::from_client(&client);
 }
 
 #[derive(Default)]
@@ -1102,8 +1106,9 @@ fn test_handle_connect_skips_uncommitted_child_subsurface() {
     harness.roundtrip(&mut cli);
     let _ = harness.drain_requests();
 
-    let parent_id =
-        WlSurfaceId::new(harness.state.xdg_shell_state.toplevel_surfaces()[0].wl_surface());
+    let parent_id = WlSurfaceId::from_surface(
+        harness.state.xdg_shell_state.toplevel_surfaces()[0].wl_surface(),
+    );
 
     harness.state.handle_event(RecvType::Connected);
 
@@ -1303,9 +1308,9 @@ fn test_dirty_sync_subsurfaces_flush_bufferless_parent_commit() {
         .clone();
     let child_wl = compositor::get_children(&parent_wl).pop().unwrap();
     let grandchild_wl = compositor::get_children(&child_wl).pop().unwrap();
-    let parent_id = WlSurfaceId::new(&parent_wl);
-    let child_id = WlSurfaceId::new(&child_wl);
-    let grandchild_id = WlSurfaceId::new(&grandchild_wl);
+    let parent_id = WlSurfaceId::from_surface(&parent_wl);
+    let child_id = WlSurfaceId::from_surface(&child_wl);
+    let grandchild_id = WlSurfaceId::from_surface(&grandchild_wl);
 
     assert!(
         !harness
@@ -1432,10 +1437,14 @@ fn test_indexed_xdg_shell_lookups_track_create_destroy_and_reuse() {
     // Dispatch client_handlers.rs xdg events for live surfaces and verify delivery.
     cli.data.clear_xdg_events();
     let make_toplevel_configure = |surface_id| {
-        let mut configure = WindowConfigure::default();
-        configure.new_size = (NonZeroU32::new(640), NonZeroU32::new(480));
         RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
-            ToplevelConfigure::from_smithay(&surface_id, configure),
+            ToplevelConfigure {
+                surface_id,
+                new_size: (NonZeroU32::new(640), NonZeroU32::new(480)).into(),
+                suggested_bounds: None,
+                decoration_mode: DecorationMode::Client,
+                state: WindowState::EMPTY,
+            },
         )))
     };
     let make_toplevel_close = |surface_id| {

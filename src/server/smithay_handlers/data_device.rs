@@ -60,7 +60,10 @@ use crate::serialization::wayland::DataDestinationRequest;
 use crate::serialization::wayland::DataRequest;
 use crate::serialization::wayland::DataSource;
 use crate::serialization::wayland::DataSourceRequest;
+use crate::serialization::wayland::SourceMetadata;
 use crate::server::WprsServerState;
+use crate::server::proto_conv::ClientSurfaceExt;
+use crate::server::proto_conv::FromSmithay;
 
 impl DataDeviceHandler for WprsServerState {
     fn data_device_state(&mut self) -> &mut DataDeviceState {
@@ -94,9 +97,9 @@ impl WaylandDndGrabHandler for WprsServerState {
             .writer()
             .send(SendType::Object(Request::Data(DataRequest::SourceRequest(
                 DataSourceRequest::StartDrag(
-                    source_metadata.into(),
+                    SourceMetadata::from_smithay(source_metadata),
                     icon.as_ref()
-                        .and_then(|surface| ClientSurface::new(surface).log(loc!()).ok()),
+                        .and_then(|surface| ClientSurface::from_surface(surface).log(loc!()).ok()),
                 ),
             ))));
     }

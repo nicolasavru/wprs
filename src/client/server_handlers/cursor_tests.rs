@@ -290,6 +290,7 @@ impl CursorTestHarness {
         assert!(
             harness
                 .client_state
+                .input
                 .seat_objects
                 .iter()
                 .any(|s| s.pointer.is_some()),

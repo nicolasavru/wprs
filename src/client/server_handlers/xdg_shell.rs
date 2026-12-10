@@ -58,14 +58,14 @@ impl WprsClientState {
                     toplevel.local_window.set_minimized();
                 },
                 ToplevelRequestPayload::Move(xdg_shell::Move { serial }) => {
-                    toplevel
-                        .local_window
-                        .xdg_toplevel()
-                        ._move(&self.seat_state.seats().next().location(loc!())?, serial);
+                    toplevel.local_window.xdg_toplevel()._move(
+                        &self.globals.seat_state.seats().next().location(loc!())?,
+                        serial,
+                    );
                 },
                 ToplevelRequestPayload::Resize(xdg_shell::Resize { serial, edge }) => {
                     toplevel.local_window.xdg_toplevel().resize(
-                        &self.seat_state.seats().next().location(loc!())?,
+                        &self.globals.seat_state.seats().next().location(loc!())?,
                         serial,
                         // The error type is (). :(
                         edge.try_into()

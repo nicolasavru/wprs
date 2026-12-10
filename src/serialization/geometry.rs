@@ -19,8 +19,6 @@ use std::fmt::Result;
 use rkyv::Archive;
 use rkyv::Deserialize;
 use rkyv::Serialize;
-use smithay::utils;
-use smithay::utils::Coordinate;
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct Point<N> {
@@ -50,18 +48,6 @@ impl<N> From<(N, N)> for Point<N> {
 impl<N> From<Point<N>> for (N, N) {
     fn from(point: Point<N>) -> Self {
         (point.x, point.y)
-    }
-}
-
-impl<N, T> From<Point<N>> for utils::Point<N, T> {
-    fn from(point: Point<N>) -> Self {
-        <(N, N)>::from(point).into()
-    }
-}
-
-impl<N, T> From<utils::Point<N, T>> for Point<N> {
-    fn from(point: utils::Point<N, T>) -> Self {
-        <(N, N)>::from(point).into()
     }
 }
 
@@ -96,18 +82,6 @@ impl<N> From<Size<N>> for (N, N) {
     }
 }
 
-impl<N: Coordinate, T> From<Size<N>> for utils::Size<N, T> {
-    fn from(size: Size<N>) -> Self {
-        <(N, N)>::from(size).into()
-    }
-}
-
-impl<N, T> From<utils::Size<N, T>> for Size<N> {
-    fn from(size: utils::Size<N, T>) -> Self {
-        <(N, N)>::from(size).into()
-    }
-}
-
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct Rectangle<N> {
     pub loc: Point<N>,
@@ -132,15 +106,6 @@ impl<N> Rectangle<N> {
         Self {
             loc: Point { x, y },
             size: Size { w, h },
-        }
-    }
-}
-
-impl<N, T> From<utils::Rectangle<N, T>> for Rectangle<N> {
-    fn from(rect: utils::Rectangle<N, T>) -> Self {
-        Self {
-            loc: rect.loc.into(),
-            size: rect.size.into(),
         }
     }
 }

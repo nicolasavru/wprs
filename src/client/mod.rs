@@ -28,6 +28,7 @@ use smithay_client_toolkit::compositor::FrameCallbackData;
 use smithay_client_toolkit::compositor::Surface;
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use smithay_client_toolkit::data_device_manager::WritePipe;
+use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
 use smithay_client_toolkit::data_device_manager::data_offer::DragOffer;
 use smithay_client_toolkit::data_device_manager::data_offer::SelectionOffer;
 use smithay_client_toolkit::data_device_manager::data_source::CopyPasteSource;
@@ -41,6 +42,7 @@ use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::backend::ObjectId as SctkObjectId;
 use smithay_client_toolkit::reexports::client::globals::GlobalList;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataDevice;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
@@ -77,6 +79,7 @@ use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::vec4u8::Vec4u8s;
 
+pub mod proto_conv;
 pub mod server_handlers;
 pub mod smithay_handlers;
 mod subsurface;
@@ -84,6 +87,8 @@ mod subsurface;
 mod tests;
 mod xdg_shell;
 
+use proto_conv::IntoSctk;
+use proto_conv::RegionExt;
 use smithay_handlers::SubCompositorData;
 use subsurface::RemoteSubSurface;
 use xdg_shell::RemoteXdgPopup;
@@ -122,49 +127,108 @@ impl CapabilitiesLatch {
     }
 }
 
+/// Host Wayland compositor globals bound by `wprsc`.
+pub(crate) struct WaylandGlobals {
+    pub(crate) registry_state: RegistryState,
+    pub(crate) seat_state: SeatState,
+    pub(crate) output_state: OutputState,
+    pub(crate) compositor_state: CompositorState,
+    pub(crate) subcompositor: WlSubcompositor,
+    pub(crate) shm_state: Shm,
+    pub(crate) xdg_shell_state: XdgShell,
+    pub(crate) wp_viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
+    pub(crate) data_device_manager_state: DataDeviceManagerState,
+    pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
+}
+
+impl WaylandGlobals {
+    fn bind(globals: &GlobalList, qh: &QueueHandle<WprsClientState>) -> Result<Self> {
+        Ok(Self {
+            registry_state: RegistryState::new(globals),
+            seat_state: SeatState::new(globals, qh),
+            output_state: OutputState::new(globals, qh),
+            compositor_state: CompositorState::bind(globals, qh)
+                .context(loc!(), "wl_compositor is not available")?,
+            subcompositor: globals
+                .bind(qh, 1..=1, SubCompositorData)
+                .context(loc!(), "wl_subcompositor is not available")?,
+            shm_state: Shm::bind(globals, qh).context(loc!(), "wl_shm is not available")?,
+            xdg_shell_state: XdgShell::bind(globals, qh)
+                .context(loc!(), "xdg shell is not available")?,
+            wp_viewporter: SimpleGlobal::<WpViewporter, 1>::bind(globals, qh)
+                .context(loc!(), "wp_viewporter is not available")
+                .warn(loc!())
+                .ok(),
+            data_device_manager_state: DataDeviceManagerState::bind(globals, qh)
+                .context(loc!(), "data device manager is not available")?,
+            primary_selection_manager_state: PrimarySelectionManagerState::bind(globals, qh)
+                .context(loc!(), "primary selection manager is not available")
+                .warn(loc!())
+                .ok(),
+        })
+    }
+}
+
+/// Host seat objects, input serials, and keyboard focus state.
+#[derive(Default)]
+pub(crate) struct InputState {
+    pub(crate) seat_objects: Vec<SeatObject<ThemedPointer>>,
+    pub(crate) last_enter_serial: u32,
+    pub(crate) last_implicit_grab_serial: Option<u32>,
+    pub(crate) last_mouse_down_serial: Option<u32>,
+    pub(crate) current_focus: Option<WlSurface>,
+}
+
+impl InputState {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn data_device_for(&self, data_device: &WlDataDevice) -> Option<&DataDevice> {
+        self.seat_objects
+            .iter()
+            .find(|seat| seat.data_device.inner() == data_device)
+            .map(|seat| &seat.data_device)
+    }
+}
+
+/// Clipboard, primary selection, drag-and-drop, and active transfer pipe state.
+#[derive(Default)]
+pub(crate) struct SelectionState {
+    pub(crate) clipboard_source: Option<CopyPasteSource>,
+    pub(crate) clipboard_offer: Option<SelectionOffer>,
+    pub(crate) clipboard_pipe: Option<WritePipe>,
+    pub(crate) dnd_source: Option<DragSource>,
+    pub(crate) dnd_offer: Option<DragOffer>,
+    pub(crate) dnd_pipe: Option<WritePipe>,
+    pub(crate) dnd_accept_counter: u32,
+    pub(crate) primary_source: Option<PrimarySelectionSource>,
+    pub(crate) primary_offer: Option<PrimarySelectionOffer>,
+    pub(crate) primary_pipe: Option<WritePipe>,
+}
+
+impl SelectionState {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
+
 pub struct WprsClientState {
     qh: QueueHandle<Self>,
     conn: Connection,
     pub capabilities: Arc<CapabilitiesLatch>,
 
-    registry_state: RegistryState,
-    seat_state: SeatState,
-    output_state: OutputState,
-    compositor_state: CompositorState,
-    subcompositor: WlSubcompositor,
-    shm_state: Shm,
-    xdg_shell_state: XdgShell,
-    wp_viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
-
-    data_device_manager_state: DataDeviceManagerState,
-    primary_selection_manager_state: Option<PrimarySelectionManagerState>,
-
+    globals: WaylandGlobals,
     pool: SlotPool,
-
-    seat_objects: Vec<SeatObject<ThemedPointer>>,
-    selection_source: Option<CopyPasteSource>,
-    selection_offer: Option<SelectionOffer>,
-    selection_pipe: Option<WritePipe>,
-    dnd_source: Option<DragSource>,
-    dnd_offer: Option<DragOffer>,
-    dnd_pipe: Option<WritePipe>,
-    dnd_accept_counter: u32,
-    primary_selection_source: Option<PrimarySelectionSource>,
-    primary_selection_pipe: Option<WritePipe>,
-    primary_selection_offer: Option<PrimarySelectionOffer>,
+    input: InputState,
+    selection: SelectionState,
 
     serializer: Serializer<Event, Request>,
     remote_display: RemoteDisplay,
     // left: remote object IDs, right: local "native" object IDs
     pub object_bimap: ObjectBimap,
 
-    last_enter_serial: u32,
-    last_implicit_grab_serial: Option<u32>,
-    last_mouse_down_serial: Option<u32>,
-    current_focus: Option<WlSurface>,
-
     title_prefix: String,
-
     buffer_cache: Option<UncompressedBufferData>,
 }
 
@@ -176,61 +240,24 @@ impl WprsClientState {
         serializer: Serializer<Event, Request>,
         options: ClientOptions,
     ) -> Result<Self> {
-        let shm_state = Shm::bind(&globals, &qh).context(loc!(), "wl_shm is not available")?;
+        let globals = WaylandGlobals::bind(&globals, &qh).location(loc!())?;
 
         // size doesn't really matter, the pool will be automatically grown as
         // necessary.
-        let pool =
-            SlotPool::new(3840 * 2160, &shm_state).context(loc!(), "failed to create pool")?;
+        let pool = SlotPool::new(3840 * 2160, &globals.shm_state)
+            .context(loc!(), "failed to create pool")?;
 
         Ok(Self {
-            qh: qh.clone(),
+            qh,
             conn,
             capabilities: Arc::default(),
-            registry_state: RegistryState::new(&globals),
-            seat_state: SeatState::new(&globals, &qh),
-            output_state: OutputState::new(&globals, &qh),
-            compositor_state: CompositorState::bind(&globals, &qh)
-                .context(loc!(), "wl_compositor is not available")?,
-            subcompositor: globals
-                .bind(&qh, 1..=1, SubCompositorData)
-                .context(loc!(), "wl_subcompositor is not available")?,
-            shm_state,
-            xdg_shell_state: XdgShell::bind(&globals, &qh)
-                .context(loc!(), "xdg shell is not available")?,
-            wp_viewporter: SimpleGlobal::<WpViewporter, 1>::bind(&globals, &qh)
-                .context(loc!(), "wp_viewporter is not available")
-                .warn(loc!())
-                .ok(),
-            data_device_manager_state: DataDeviceManagerState::bind(&globals, &qh)
-                .context(loc!(), "data device manager is not available")?,
-            primary_selection_manager_state: PrimarySelectionManagerState::bind(&globals, &qh)
-                .context(loc!(), "primary selection manager is not available")
-                .warn(loc!())
-                .ok(),
-
+            globals,
             pool,
-
-            seat_objects: Vec::new(),
-            selection_source: None,
-            selection_offer: None,
-            selection_pipe: None,
-            dnd_source: None,
-            dnd_offer: None,
-            dnd_pipe: None,
-            dnd_accept_counter: 0,
-            primary_selection_source: None,
-            primary_selection_offer: None,
-            primary_selection_pipe: None,
-
+            input: InputState::new(),
+            selection: SelectionState::new(),
             serializer,
             remote_display: RemoteDisplay::new(),
             object_bimap: BiMap::new(),
-
-            last_enter_serial: 0,
-            last_implicit_grab_serial: None,
-            last_mouse_down_serial: None,
-            current_focus: None,
             title_prefix: options.title_prefix,
             buffer_cache: None,
         })
@@ -254,7 +281,7 @@ impl RemoteBuffer {
                 buffer_msg.metadata.width,
                 buffer_msg.metadata.height,
                 buffer_msg.metadata.stride,
-                buffer_msg.metadata.format.into(),
+                buffer_msg.metadata.format.into_sctk(),
             )
             .location(loc!())?
             .0;
@@ -287,7 +314,7 @@ impl RemoteBuffer {
                         self.metadata.width,
                         self.metadata.height,
                         self.metadata.stride,
-                        self.metadata.format.into(),
+                        self.metadata.format.into_sctk(),
                     )
                     .location(loc!())?
                     .0;

@@ -1,0 +1,155 @@
+// Copyright 2024 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::num::NonZeroU32;
+
+use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as SctkTransform;
+use smithay_client_toolkit::reexports::client::protocol::wl_shm::Format as SctkBufferFormat;
+use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
+use smithay_client_toolkit::seat::keyboard::Modifiers as SctkModifiers;
+use smithay_client_toolkit::seat::keyboard::RepeatInfo as SctkRepeatInfo;
+use smithay_client_toolkit::shell::xdg::popup::ConfigureKind;
+use smithay_client_toolkit::shell::xdg::window::DecorationMode as SctkDecorationMode;
+
+use super::*;
+
+#[test]
+fn test_buffer_format_into_sctk() {
+    assert_eq!(
+        BufferFormat::Argb8888.into_sctk(),
+        SctkBufferFormat::Argb8888
+    );
+    assert_eq!(
+        BufferFormat::Xrgb8888.into_sctk(),
+        SctkBufferFormat::Xrgb8888
+    );
+}
+
+#[test]
+fn test_window_state_and_configure_from_sctk() {
+    let csd = CsdWindowState::ACTIVATED | CsdWindowState::RESIZING | CsdWindowState::TILED_BOTTOM;
+    let wire = WindowState::from_sctk(csd);
+    assert!(wire.contains(WindowState::ACTIVATED));
+    assert!(wire.contains(WindowState::RESIZING));
+    assert!(wire.contains(WindowState::TILED_BOTTOM));
+    assert!(!wire.contains(WindowState::MAXIMIZED));
+
+    assert_eq!(
+        PopupConfigureKind::from_sctk(ConfigureKind::Initial),
+        PopupConfigureKind::Initial
+    );
+    assert_eq!(
+        PopupConfigureKind::from_sctk(ConfigureKind::Reactive),
+        PopupConfigureKind::Reactive
+    );
+    assert_eq!(
+        PopupConfigureKind::from_sctk(ConfigureKind::Reposition { token: 99 }),
+        PopupConfigureKind::Reposition { token: 99 }
+    );
+}
+
+#[test]
+fn test_window_state_all_flags_and_from_bits_bounds() {
+    assert_eq!(
+        WindowState::from_sctk(CsdWindowState::empty()),
+        WindowState::EMPTY
+    );
+
+    let all_flags = [
+        (CsdWindowState::MAXIMIZED, WindowState::MAXIMIZED),
+        (CsdWindowState::FULLSCREEN, WindowState::FULLSCREEN),
+        (CsdWindowState::RESIZING, WindowState::RESIZING),
+        (CsdWindowState::ACTIVATED, WindowState::ACTIVATED),
+        (CsdWindowState::TILED_LEFT, WindowState::TILED_LEFT),
+        (CsdWindowState::TILED_RIGHT, WindowState::TILED_RIGHT),
+        (CsdWindowState::TILED_TOP, WindowState::TILED_TOP),
+        (CsdWindowState::TILED_BOTTOM, WindowState::TILED_BOTTOM),
+        (CsdWindowState::SUSPENDED, WindowState::SUSPENDED),
+    ];
+
+    let mut combined_csd = CsdWindowState::empty();
+    let mut combined_wire = WindowState::EMPTY;
+    for (csd, wire) in all_flags {
+        let converted = WindowState::from_sctk(csd);
+        assert_eq!(converted, wire);
+        assert_eq!(converted.bits(), csd.bits());
+        combined_csd |= csd;
+        combined_wire = combined_wire | wire;
+    }
+
+    assert_eq!(combined_csd, CsdWindowState::all());
+    assert_eq!(WindowState::from_sctk(CsdWindowState::all()), combined_wire);
+    assert_eq!(WindowState::from_bits(1 << 9), None);
+    assert_eq!(WindowState::from_bits(u16::MAX), None);
+    assert_eq!(
+        WindowState::from_bits_truncate(u16::MAX).bits(),
+        CsdWindowState::all().bits()
+    );
+}
+
+#[test]
+fn test_input_transform_and_decoration_from_sctk() {
+    let rate = NonZeroU32::new(25).unwrap();
+    assert_eq!(
+        RepeatInfo::from_sctk(SctkRepeatInfo::Repeat { rate, delay: 400 }),
+        RepeatInfo::Repeat { rate, delay: 400 }
+    );
+    assert_eq!(
+        RepeatInfo::from_sctk(SctkRepeatInfo::Disable),
+        RepeatInfo::Disable
+    );
+
+    let mods = ModifierState::from_sctk(SctkModifiers {
+        ctrl: true,
+        alt: false,
+        shift: true,
+        caps_lock: false,
+        logo: true,
+        num_lock: false,
+    });
+    assert_eq!(
+        mods,
+        ModifierState {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            caps_lock: false,
+            logo: true,
+            num_lock: false,
+        }
+    );
+
+    assert_eq!(
+        DecorationMode::from_sctk(SctkDecorationMode::Client),
+        DecorationMode::Client
+    );
+    assert_eq!(
+        DecorationMode::Server.into_sctk(),
+        SctkDecorationMode::Server
+    );
+
+    for (sctk_t, wire_t) in [
+        (SctkTransform::Normal, Transform::Normal),
+        (SctkTransform::_90, Transform::_90),
+        (SctkTransform::_180, Transform::_180),
+        (SctkTransform::_270, Transform::_270),
+        (SctkTransform::Flipped, Transform::Flipped),
+        (SctkTransform::Flipped90, Transform::Flipped90),
+        (SctkTransform::Flipped180, Transform::Flipped180),
+        (SctkTransform::Flipped270, Transform::Flipped270),
+    ] {
+        assert_eq!(Transform::from_sctk(sctk_t), wire_t);
+        assert_eq!(wire_t.into_sctk(), sctk_t);
+    }
+}

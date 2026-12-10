@@ -52,7 +52,7 @@ impl WprsClientState {
                                 RemoteSurface::new(
                                     client.id,
                                     surface,
-                                    &self.compositor_state,
+                                    &self.globals.compositor_state,
                                     &self.qh,
                                     &mut self.object_bimap,
                                 )
@@ -64,27 +64,30 @@ impl WprsClientState {
 
                 // TODO: support multiple seats
                 if let (Some(seat_obj), Some(serial)) = (
-                    self.seat_objects.iter().last(),
-                    self.last_mouse_down_serial.take(),
+                    self.input.seat_objects.iter().last(),
+                    self.input.last_mouse_down_serial.take(),
                 ) {
                     source_metadata.mime_types.push("_wprs_marker".to_owned());
-                    let source = self.data_device_manager_state.create_drag_and_drop_source(
-                        &self.qh,
-                        source_metadata.mime_types.iter().map(String::as_str),
-                        // The error type is (). :(
-                        source_metadata
-                            .dnd_actions
-                            .try_into()
-                            .map_err(|_| anyhow!("invalid dnd actions"))
-                            .location(loc!())?,
-                    );
+                    let source = self
+                        .globals
+                        .data_device_manager_state
+                        .create_drag_and_drop_source(
+                            &self.qh,
+                            source_metadata.mime_types.iter().map(String::as_str),
+                            // The error type is (). :(
+                            source_metadata
+                                .dnd_actions
+                                .try_into()
+                                .map_err(|_| anyhow!("invalid dnd actions"))
+                                .location(loc!())?,
+                        );
                     source.start_drag(
                         &seat_obj.data_device,
-                        self.current_focus.as_ref().location(loc!())?,
+                        self.input.current_focus.as_ref().location(loc!())?,
                         icon_surface,
                         serial,
                     );
-                    self.dnd_source = Some(source);
+                    self.selection.dnd_source = Some(source);
                 }
             },
             DataRequest::SourceRequest(DataSourceRequest::SetSelection(
@@ -95,27 +98,28 @@ impl WprsClientState {
                     DataSource::Selection => {
                         // TODO: support multiple seats
                         if let (Some(seat_obj), Some(serial)) = (
-                            self.seat_objects.iter().last(),
-                            self.last_implicit_grab_serial.take(),
+                            self.input.seat_objects.iter().last(),
+                            self.input.last_implicit_grab_serial.take(),
                         ) {
                             source_metadata.mime_types.push("_wprs_marker".to_string());
                             let mime_types = source_metadata.mime_types.iter().map(String::as_str);
                             let source = self
+                                .globals
                                 .data_device_manager_state
                                 .create_copy_paste_source(&self.qh, mime_types);
                             source.set_selection(&seat_obj.data_device, serial);
-                            self.selection_source = Some(source);
+                            self.selection.clipboard_source = Some(source);
                         }
                     },
                     DataSource::Primary => {
                         if let (Some(seat_obj), Some(serial)) = (
-                            self.seat_objects.iter().last(),
-                            self.last_mouse_down_serial.take(),
+                            self.input.seat_objects.iter().last(),
+                            self.input.last_mouse_down_serial.take(),
                         ) && let (
                             Some(primary_selection_manager_state),
                             Some(primary_selection_device),
                         ) = (
-                            &self.primary_selection_manager_state,
+                            &self.globals.primary_selection_manager_state,
                             &seat_obj.primary_selection_device,
                         ) {
                             source_metadata.mime_types.push("_wprs_marker".to_string());
@@ -123,7 +127,7 @@ impl WprsClientState {
                             let source = primary_selection_manager_state
                                 .create_selection_source(&self.qh, mime_types);
                             source.set_selection(primary_selection_device, serial);
-                            self.primary_selection_source = Some(source);
+                            self.selection.primary_source = Some(source);
                         }
                     },
                     DataSource::DnD => {},
@@ -132,9 +136,9 @@ impl WprsClientState {
             DataRequest::DestinationRequest(DataDestinationRequest::DnDAcceptMimeType(
                 mime_type,
             )) => {
-                if let Some(dnd_offer) = &self.dnd_offer {
-                    dnd_offer.accept_mime_type(self.dnd_accept_counter, mime_type);
-                    self.dnd_accept_counter += 1;
+                if let Some(dnd_offer) = &self.selection.dnd_offer {
+                    dnd_offer.accept_mime_type(self.selection.dnd_accept_counter, mime_type);
+                    self.selection.dnd_accept_counter += 1;
                 }
             },
             DataRequest::DestinationRequest(DataDestinationRequest::RequestDataTransfer(
@@ -144,7 +148,8 @@ impl WprsClientState {
                 let read_pipe = match source {
                     DataSource::Primary => {
                         let cur_offer = self
-                            .primary_selection_offer
+                            .selection
+                            .primary_offer
                             .clone()
                             .ok_or(anyhow!("primary_selection_offer was empty"))?;
 
@@ -152,7 +157,8 @@ impl WprsClientState {
                     },
                     DataSource::Selection => {
                         let cur_offer = self
-                            .selection_offer
+                            .selection
+                            .clipboard_offer
                             .clone()
                             .ok_or(anyhow!("selection_offer was empty"))?;
 
@@ -160,6 +166,7 @@ impl WprsClientState {
                     },
                     DataSource::DnD => {
                         let cur_offer = self
+                            .selection
                             .dnd_offer
                             .clone()
                             .ok_or(anyhow!("dnd_offer was empty"))?;
@@ -196,7 +203,7 @@ impl WprsClientState {
             DataRequest::DestinationRequest(DataDestinationRequest::DnDSetDestinationActions(
                 action,
             )) => {
-                if let Some(dnd_offer) = &self.dnd_offer {
+                if let Some(dnd_offer) = &self.selection.dnd_offer {
                     let action = action
                         .try_into()
                         .map_err(|_| anyhow!("invalid dnd action"))
@@ -205,15 +212,17 @@ impl WprsClientState {
                 }
             },
             DataRequest::DestinationRequest(DataDestinationRequest::DnDFinish) => {
-                if let Some(dnd_offer) = &self.dnd_offer {
+                if let Some(dnd_offer) = &self.selection.dnd_offer {
                     dnd_offer.finish();
                 }
             },
             DataRequest::TransferData(source, data) => {
                 let write_pipe = match source {
-                    DataSource::Primary => self.primary_selection_pipe.take().location(loc!())?,
-                    DataSource::Selection => self.selection_pipe.take().location(loc!())?, // TODO
-                    DataSource::DnD => self.dnd_pipe.take().location(loc!())?,             // TODO
+                    DataSource::Primary => self.selection.primary_pipe.take().location(loc!())?,
+                    DataSource::Selection => {
+                        self.selection.clipboard_pipe.take().location(loc!())?
+                    }, // TODO
+                    DataSource::DnD => self.selection.dnd_pipe.take().location(loc!())?, // TODO
                 };
                 let fd = OwnedFd::from(write_pipe);
                 let mut f = File::from(fd);
