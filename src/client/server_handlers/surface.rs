@@ -125,6 +125,7 @@ impl WprsClientState {
             remote_surface
                 .frame_damage
                 .merge_commit(surface_state.damage.take(), had_new_buffer);
+            remote_surface.add_buffer_delta(surface_state.buffer_delta.take());
 
             remote_surface.frame_callback_completed
         };
@@ -160,6 +161,7 @@ impl WprsClientState {
                 surface_id,
                 surfaces,
                 &self.globals.xdg_shell_state,
+                &self.globals.output_state,
                 &self.qh,
                 &self.title_prefix,
             )
