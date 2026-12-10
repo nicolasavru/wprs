@@ -606,6 +606,8 @@ pub struct OutputInfo {
     pub transform: Transform,
     pub scale_factor: i32,
     pub mode: Mode,
+    pub logical_position: Option<Point<i32>>,
+    pub logical_size: Option<Size<i32>>,
     pub name: Option<String>,
     pub description: Option<String>,
 }

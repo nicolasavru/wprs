@@ -35,6 +35,7 @@ use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::TraversalAction;
+use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::xdg::PopupSurface;
 use smithay::wayland::shell::xdg::ToplevelSurface;
@@ -218,6 +219,7 @@ pub struct WprsServerState {
     pub kde_decoration_state: KdeDecorationState,
     pub shm_state: ShmState,
     pub seat_state: SeatState<Self>,
+    pub output_manager_state: OutputManagerState,
     pub data_device_state: WprsDataDeviceState,
     pub viewporter_state: ViewporterState,
     pub(crate) pipe_pump: PipePump<Self>,
@@ -281,6 +283,7 @@ impl WprsServerState {
             kde_decoration_state: KdeDecorationState::new::<Self>(&dh, kde_default_decoration_mode),
             shm_state: ShmState::new::<Self>(&dh, Vec::new()),
             seat_state,
+            output_manager_state: OutputManagerState::new_with_xdg_output::<Self>(&dh),
             data_device_state: WprsDataDeviceState::new(&dh),
             viewporter_state: ViewporterState::new::<Self>(&dh),
             pipe_pump,

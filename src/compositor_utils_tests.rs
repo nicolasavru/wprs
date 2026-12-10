@@ -495,3 +495,137 @@ fn test_build_axis_frame() {
     assert_eq!(stop_v.v120, None);
     assert_eq!(stop_v.stop, (false, true));
 }
+
+#[test]
+fn test_update_output_logical_position_and_fractional_scale() {
+    use smithay::output::PhysicalProperties;
+    use smithay::output::Subpixel;
+
+    use crate::serialization::wayland::Mode as SerMode;
+    use crate::serialization::wayland::Subpixel as SerSubpixel;
+    use crate::serialization::wayland::Transform as SerTransform;
+
+    let make_info = |dimensions: (i32, i32),
+                     scale_factor: i32,
+                     transform: SerTransform,
+                     location: (i32, i32),
+                     logical_position: Option<(i32, i32)>,
+                     logical_size: Option<(i32, i32)>,
+                     preferred: bool| OutputInfo {
+        id: 1,
+        model: "TestModel".to_string(),
+        make: "TestMake".to_string(),
+        location: location.into(),
+        physical_size: (600, 340).into(),
+        subpixel: SerSubpixel::None,
+        transform,
+        scale_factor,
+        mode: SerMode {
+            dimensions: dimensions.into(),
+            refresh_rate: 60000,
+            current: true,
+            preferred,
+        },
+        logical_position: logical_position.map(Into::into),
+        logical_size: logical_size.map(Into::into),
+        name: Some("DP-1".to_string()),
+        description: None,
+    };
+
+    let mut output = Output::new(
+        "1_DP-1".to_string(),
+        PhysicalProperties {
+            size: (600, 340).into(),
+            subpixel: Subpixel::None,
+            make: "TestMake".to_string(),
+            model: "TestModel".to_string(),
+            serial_number: String::new(),
+        },
+    );
+
+    // Sway reports `wl_output.location = (0, 0)` while placing the monitor
+    // via `zxdg_output_v1.logical_position` and fractional `logical_size`.
+    update_output(
+        &mut output,
+        make_info(
+            (3840, 2160),
+            2,
+            SerTransform::Normal,
+            (0, 0),
+            Some((1920, 0)),
+            Some((2560, 1440)),
+            true,
+        ),
+    );
+    assert_eq!(output.current_location(), Point::from((1920, 0)));
+    assert_eq!(output.current_scale().integer_scale(), 2);
+    assert_eq!(
+        output
+            .current_mode()
+            .unwrap()
+            .size
+            .to_f64()
+            .to_logical(output.current_scale().fractional_scale())
+            .to_i32_round(),
+        Size::from((2560, 1440))
+    );
+    assert_eq!(output.preferred_mode(), output.current_mode());
+
+    // Non-dyadic fractional scaling and 90-degree rotation must both
+    // reproduce exact host `logical_size` under Smithay's rounding formula.
+    for (mode_size, scale_factor, transform, logical_size) in [
+        ((1920, 1080), 2, SerTransform::Normal, (1097, 617)),
+        ((1366, 768), 2, SerTransform::Normal, (1093, 614)),
+        ((3440, 1440), 2, SerTransform::Normal, (2752, 1152)),
+        ((1920, 1080), 2, SerTransform::_90, (720, 1280)),
+        ((3840, 2160), 2, SerTransform::_270, (1080, 1920)),
+    ] {
+        update_output(
+            &mut output,
+            make_info(
+                mode_size,
+                scale_factor,
+                transform,
+                (0, 0),
+                Some((100, 200)),
+                Some(logical_size),
+                true,
+            ),
+        );
+        let smithay_transform: Transform = transform.into_smithay();
+        let advertised_logical = smithay_transform.transform_size(
+            output
+                .current_mode()
+                .unwrap()
+                .size
+                .to_f64()
+                .to_logical(output.current_scale().fractional_scale())
+                .to_i32_round(),
+        );
+        assert_eq!(
+            advertised_logical,
+            Size::from(logical_size),
+            "{mode_size:?} {transform:?} -> {logical_size:?}"
+        );
+        assert_eq!(output.current_scale().integer_scale(), scale_factor);
+    }
+
+    // Without `zxdg_output_v1` metadata, fall back to `wl_output` location
+    // and integer scale.
+    update_output(
+        &mut output,
+        make_info(
+            (1920, 1080),
+            1,
+            SerTransform::Normal,
+            (1920, 1080),
+            None,
+            None,
+            true,
+        ),
+    );
+    assert_eq!(output.current_location(), Point::from((1920, 1080)));
+    assert_eq!(output.current_scale().integer_scale(), 1);
+    assert!((output.current_scale().fractional_scale() - 1.0).abs() < f64::EPSILON);
+    assert_eq!(output.modes().len(), 1);
+}

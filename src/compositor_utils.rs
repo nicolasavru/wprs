@@ -27,6 +27,7 @@ use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Buffer as BufferCoords;
 use smithay::utils::Logical;
+use smithay::utils::Physical;
 use smithay::utils::Point;
 use smithay::utils::Rectangle;
 use smithay::utils::Size;
@@ -126,29 +127,77 @@ pub fn send_frames(
     Ok(())
 }
 
+fn output_scale(
+    output: &OutputInfo,
+    mode_size: Size<i32, Physical>,
+    transform: Transform,
+) -> Scale {
+    let advertised_integer = output.scale_factor.max(1);
+    let Some(logical_size) = output.logical_size else {
+        return Scale::Integer(advertised_integer);
+    };
+    if logical_size.w <= 0 || logical_size.h <= 0 || mode_size.w <= 0 || mode_size.h <= 0 {
+        return Scale::Integer(advertised_integer);
+    }
+
+    let integer_logical = transform.transform_size(
+        mode_size
+            .to_f64()
+            .to_logical(f64::from(advertised_integer))
+            .to_i32_round(),
+    );
+    if integer_logical == logical_size.into_smithay() {
+        return Scale::Integer(advertised_integer);
+    }
+
+    let oriented = transform.transform_size(mode_size);
+    let ow = f64::from(oriented.w);
+    let oh = f64::from(oriented.h);
+    let lw = f64::from(logical_size.w);
+    let lh = f64::from(logical_size.h);
+    // Smithay derives `zxdg_output_v1.logical_size` via `(mode_size / scale).round()`.
+    // Pick an isotropic scale inside both axes' rounding intervals when they
+    // overlap so clients receive the exact host `logical_size`.
+    let low = (ow / (lw + 0.5)).max(oh / (lh + 0.5));
+    let high = (ow / (lw - 0.5)).min(oh / (lh - 0.5));
+    let mean = 0.5 * (ow / lw + oh / lh);
+    let fractional = if mean > low && mean < high {
+        mean
+    } else if low < high {
+        0.5 * (low + high)
+    } else {
+        mean
+    };
+    Scale::Custom {
+        advertised_integer,
+        fractional,
+    }
+}
+
 pub fn update_output(local_output: &mut Output, output: OutputInfo) {
-    let current_mode = local_output.current_mode().unwrap_or(Mode {
-        size: (0, 0).into(),
-        refresh: 0,
-    });
     let received_mode = Mode {
         size: output.mode.dimensions.into_smithay(),
         refresh: output.mode.refresh_rate,
     };
-    if current_mode != received_mode {
+    if let Some(current_mode) = local_output.current_mode()
+        && current_mode != received_mode
+    {
         local_output.delete_mode(current_mode);
     }
-
-    local_output.change_current_state(
-        Some(received_mode),
-        Some(output.transform.into_smithay()),
-        Some(Scale::Integer(output.scale_factor)),
-        Some(output.location.into_smithay()),
-    );
-
     if output.mode.preferred {
         local_output.set_preferred(received_mode);
     }
+
+    let transform: Transform = output.transform.into_smithay();
+    let scale = output_scale(&output, received_mode.size, transform);
+    let location = output.logical_position.unwrap_or(output.location);
+
+    local_output.change_current_state(
+        Some(received_mode),
+        Some(transform),
+        Some(scale),
+        Some(location.into_smithay()),
+    );
 }
 
 pub fn update_surface_outputs<'a, F>(

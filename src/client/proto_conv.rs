@@ -282,6 +282,8 @@ impl FromSctk<SctkOutputInfo> for OutputInfo {
                     .rfind(|mode| mode.current)
                     .expect("SCTK OutputInfo missing current mode"),
             ),
+            logical_position: output.logical_position.map(Into::into),
+            logical_size: output.logical_size.map(Into::into),
             name: output.name.clone(),
             description: output.description.clone(),
         }
