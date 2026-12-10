@@ -635,6 +635,7 @@ fn test_sync_subsurface_role() {
         id: WlSurfaceId(id),
         buffer: None,
         role,
+        buffer_delta: None,
         buffer_scale: 1,
         buffer_transform: None,
         opaque_region: None,
@@ -4786,4 +4787,699 @@ fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire
     toplevel.show_window_menu(&seat, server_button_serial, 30, 40);
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
     assert!(drain_requests().is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_buffer_delta_forwarded_once_and_not_replayed_wire() {
+    use std::io::Seek;
+    use std::io::Write;
+    use std::os::fd::AsFd;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use smithay::reexports::calloop::EventLoop;
+    use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+    use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+
+    use crate::serialization::RecvType;
+    use crate::serialization::Serializer;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+
+    #[derive(Default)]
+    struct DeltaClientData {
+        compositor: Option<WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for DeltaClientData {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
+                    },
+                    "wl_shm" => {
+                        state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for DeltaClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Dispatch<WlCompositor, ()> for DeltaClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &WlCompositor,
+            _event: <WlCompositor as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ClientWlSurface, ()> for DeltaClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &ClientWlSurface,
+            _event: <ClientWlSurface as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_shm::WlShm, ()> for DeltaClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_shm::WlShm,
+            _event: wl_shm::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<WlShmPool, ()> for DeltaClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &WlShmPool,
+            _event: <WlShmPool as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<WlBuffer, ()> for DeltaClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &WlBuffer,
+            _event: <WlBuffer as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let (serializer, rx) = Serializer::new_test();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    state.handle_event(RecvType::Connected);
+    while rx.try_recv().is_ok() {}
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+        )
+        .unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut eq = conn.new_event_queue::<DeltaClientData>();
+    let qh = eq.handle();
+    let mut cd = DeltaClientData::default();
+    let _reg = conn.display().get_registry(&qh, ());
+
+    let roundtrip = |display: &mut Display<WprsServerState>,
+                     state: &mut WprsServerState,
+                     conn: &Connection,
+                     eq: &mut EventQueue<DeltaClientData>,
+                     cd: &mut DeltaClientData| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&eq.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(state).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(cd).unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+        }
+    };
+    let drain_requests = || {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let SendType::Object(req) = msg {
+                out.push(req);
+            }
+        }
+        out
+    };
+    let server_sid = |state: &WprsServerState, surface: &ClientWlSurface| {
+        let pid = surface.id().protocol_id();
+        state
+            .object_map
+            .iter()
+            .find_map(|(&sid, oid)| (oid.protocol_id() == pid).then_some(sid))
+            .expect("surface registered")
+    };
+
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let compositor = cd.compositor.clone().unwrap();
+    let shm = cd.shm.clone().unwrap();
+
+    let surface = compositor.create_surface(&qh, ());
+    let shm_path = std::env::temp_dir().join(format!(
+        "wprs_delta_shm_test_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut shm_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&shm_path)
+        .unwrap();
+    shm_file.write_all(&[0x11; 16]).unwrap();
+    _ = std::fs::remove_file(&shm_path);
+    let pool = shm.create_pool(shm_file.as_fd(), 16, &qh, ());
+    let buf = pool.create_buffer(0, 2, 2, 8, wl_shm::Format::Argb8888, &qh, ());
+
+    // 1. Commit with non-zero `wl_surface.offset(-12, 7)` forwards `buffer_delta`.
+    surface.attach(Some(&buf), 0, 0);
+    surface.offset(-12, 7);
+    surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let sid = server_sid(&state, &surface);
+    let reqs = drain_requests();
+    let first_commit = reqs
+        .iter()
+        .find_map(|r| match r {
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            }) if surface.surface == sid => Some(st),
+            _ => None,
+        })
+        .expect("first commit must be forwarded");
+    assert_eq!(first_commit.buffer_delta, Some((-12, 7).into()));
+
+    // 2. Next commit with updated pixels and NO offset must NOT replay `(-12, 7)`.
+    shm_file.rewind().unwrap();
+    shm_file.write_all(&[0x22; 16]).unwrap();
+    surface.attach(Some(&buf), 0, 0);
+    surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let reqs = drain_requests();
+    let second_commit = reqs
+        .iter()
+        .find_map(|r| match r {
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            }) if surface.surface == sid => Some(st),
+            _ => None,
+        })
+        .expect("second commit with new pixels must be forwarded");
+    assert_eq!(second_commit.buffer_delta, None);
+
+    // 3. Bufferless commit with a non-zero offset is NOT deduplicated away.
+    surface.offset(4, -3);
+    surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let reqs = drain_requests();
+    let third_commit = reqs
+        .iter()
+        .find_map(|r| match r {
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            }) if surface.surface == sid => Some(st),
+            _ => None,
+        })
+        .expect("offset-only commit must not be deduplicated");
+    assert_eq!(third_commit.buffer, None);
+    assert_eq!(third_commit.buffer_delta, Some((4, -3).into()));
+
+    // 4. Subsequent zero-offset / delta-less bufferless commit is deduplicated.
+    surface.offset(0, 0);
+    surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert!(drain_requests().is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_fullscreen_output_forwarding_and_configure_state_wire() {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::wayland::compositor;
+    use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
+    use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+    use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_output;
+    use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+    use crate::client::proto_conv::ToplevelConfigureExt;
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::Serializer;
+    use crate::serialization::wayland::Mode as SerMode;
+    use crate::serialization::wayland::OutputEvent;
+    use crate::serialization::wayland::OutputInfo;
+    use crate::serialization::wayland::Role;
+    use crate::serialization::wayland::Subpixel as SerSubpixel;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+    use crate::serialization::wayland::Transform as SerTransform;
+    use crate::serialization::xdg_shell::FullscreenState;
+    use crate::serialization::xdg_shell::ToplevelConfigure;
+    use crate::serialization::xdg_shell::ToplevelEvent;
+    use crate::serialization::xdg_shell::ToplevelRequest;
+    use crate::server::proto_conv::WlSurfaceIdExt;
+
+    #[derive(Default)]
+    struct FsClientData {
+        compositor: Option<WlCompositor>,
+        xdg_wm_base: Option<XdgWmBase>,
+        wl_outputs: HashMap<u32, wl_output::WlOutput>,
+        output_names: HashMap<u32, String>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for FsClientData {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
+                    },
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base =
+                            Some(registry.bind::<XdgWmBase, _, _>(name, version.min(6), qh, ()));
+                    },
+                    "wl_output" => {
+                        let out = registry.bind::<wl_output::WlOutput, _, _>(
+                            name,
+                            version.min(4),
+                            qh,
+                            name,
+                        );
+                        state.wl_outputs.insert(name, out);
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for FsClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Dispatch<WlCompositor, ()> for FsClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &WlCompositor,
+            _event: <WlCompositor as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ClientWlSurface, ()> for FsClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &ClientWlSurface,
+            _event: <ClientWlSurface as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_output::WlOutput, u32> for FsClientData {
+        fn event(
+            state: &mut Self,
+            _proxy: &wl_output::WlOutput,
+            event: wl_output::Event,
+            &global_name: &u32,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let wl_output::Event::Name { name } = event {
+                state.output_names.insert(global_name, name);
+            }
+        }
+    }
+
+    impl Dispatch<XdgWmBase, ()> for FsClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &XdgWmBase,
+            _event: <XdgWmBase as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for FsClientData {
+        fn event(
+            _state: &mut Self,
+            proxy: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                proxy.ack_configure(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for FsClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &xdg_toplevel::XdgToplevel,
+            _event: xdg_toplevel::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let (serializer, rx) = Serializer::new_test();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    state.handle_event(RecvType::Connected);
+    while rx.try_recv().is_ok() {}
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+        )
+        .unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut eq = conn.new_event_queue::<FsClientData>();
+    let qh = eq.handle();
+    let mut cd = FsClientData::default();
+    let _reg = conn.display().get_registry(&qh, ());
+
+    let roundtrip = |display: &mut Display<WprsServerState>,
+                     state: &mut WprsServerState,
+                     conn: &Connection,
+                     eq: &mut EventQueue<FsClientData>,
+                     cd: &mut FsClientData| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&eq.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(state).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(cd).unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+        }
+    };
+    let drain_requests = || {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let SendType::Object(req) = msg {
+                out.push(req);
+            }
+        }
+        out
+    };
+    let server_sid = |state: &WprsServerState, surface: &ClientWlSurface| {
+        let pid = surface.id().protocol_id();
+        state
+            .object_map
+            .iter()
+            .find_map(|(&sid, oid)| (oid.protocol_id() == pid).then_some(sid))
+            .expect("surface registered")
+    };
+
+    let make_output = |id: u32, name: &str, x: i32| OutputInfo {
+        id,
+        model: format!("Model-{id}"),
+        make: "Vendor".to_string(),
+        location: (x, 0).into(),
+        physical_size: (600, 340).into(),
+        subpixel: SerSubpixel::HorizontalRgb,
+        transform: SerTransform::Normal,
+        scale_factor: 1,
+        mode: SerMode {
+            dimensions: (1920, 1080).into(),
+            refresh_rate: 60000,
+            current: true,
+            preferred: true,
+        },
+        logical_position: Some((x, 0).into()),
+        logical_size: Some((1920, 1080).into()),
+        name: Some(name.to_string()),
+        description: None,
+    };
+
+    for output in [make_output(10, "DP-1", 0), make_output(20, "DP-2", 1920)] {
+        state.handle_event(RecvType::Object(Event::Output(OutputEvent::New(output))));
+    }
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+
+    let find_client_output = |cd: &FsClientData, suffix: &str| {
+        let global_name = *cd
+            .output_names
+            .iter()
+            .find_map(|(name, out_name)| out_name.ends_with(suffix).then_some(name))
+            .expect("client must bind output global");
+        cd.wl_outputs[&global_name].clone()
+    };
+    let out_10 = find_client_output(&cd, "_DP-1");
+    let out_20 = find_client_output(&cd, "_DP-2");
+
+    let compositor = cd.compositor.clone().unwrap();
+    let wm_base = cd.xdg_wm_base.clone().unwrap();
+    let surface = compositor.create_surface(&qh, ());
+    let xdg_surf = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surf.get_toplevel(&qh, ());
+
+    // 1. Pre-commit `set_fullscreen(Some(out_20))` records `FullscreenState::Set(Some(20))`.
+    toplevel.set_fullscreen(Some(&out_20));
+    surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let sid = server_sid(&state, &surface);
+    let reqs = drain_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == sid
+            && matches!(
+                &st.role,
+                Some(Role::XdgToplevel(tl)) if tl.fullscreen == Some(FullscreenState::Set(Some(20)))
+            )
+    )));
+
+    // 2. Post-commit `set_fullscreen(Some(out_10))` sends `SetFullscreen(Some(10))`.
+    toplevel.set_fullscreen(Some(&out_10));
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let reqs = drain_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Toplevel(ToplevelRequest {
+            surface,
+            payload: ToplevelRequestPayload::SetFullscreen(Some(10)),
+        }) if surface.surface == sid
+    )));
+
+    // 3. Host fullscreen configure populates `state.fullscreen_output` on Smithay's
+    //    pending toplevel state, and non-fullscreen configure clears it.
+    let mut fs_configure = smithay_client_toolkit::shell::xdg::window::WindowConfigure::default();
+    fs_configure.state = smithay_client_toolkit::reexports::csd_frame::WindowState::FULLSCREEN
+        | smithay_client_toolkit::reexports::csd_frame::WindowState::ACTIVATED;
+    state.handle_event(RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+        ToplevelConfigure::from_sctk_configure(&sid, fs_configure),
+    ))));
+    let server_tl = state
+        .xdg_shell_state
+        .toplevel_surfaces()
+        .iter()
+        .find(|tl| WlSurfaceId::from_surface(tl.wl_surface()) == sid)
+        .unwrap()
+        .clone();
+    let configured_fs_out = compositor::with_states(server_tl.wl_surface(), |data| {
+        data.data_map
+            .get::<XdgToplevelSurfaceData>()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .current_server_state()
+            .fullscreen_output
+    });
+    assert_eq!(
+        configured_fs_out
+            .as_ref()
+            .and_then(|o| state.output_id_for_wl_output(o)),
+        Some(10)
+    );
+
+    let mut normal_configure =
+        smithay_client_toolkit::shell::xdg::window::WindowConfigure::default();
+    normal_configure.state = smithay_client_toolkit::reexports::csd_frame::WindowState::ACTIVATED;
+    state.handle_event(RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+        ToplevelConfigure::from_sctk_configure(&sid, normal_configure),
+    ))));
+    let cleared_fs_out = compositor::with_states(server_tl.wl_surface(), |data| {
+        data.data_map
+            .get::<XdgToplevelSurfaceData>()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .current_server_state()
+            .fullscreen_output
+    });
+    assert!(cleared_fs_out.is_none());
+
+    // 4. Reconnect clears stale `output_id` in `FullscreenState::Set` so the
+    //    new session does not bind to an unrelated output ID.
+    state.handle_event(RecvType::Connected);
+    let sync_reqs = drain_requests();
+    assert!(sync_reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == sid
+            && matches!(
+                &st.role,
+                Some(Role::XdgToplevel(tl)) if tl.fullscreen == Some(FullscreenState::Set(None))
+            )
+    )));
+
+    // 5. `set_fullscreen(None)` and `unset_fullscreen()` forward cleanly.
+    toplevel.set_fullscreen(None);
+    toplevel.unset_fullscreen();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let reqs = drain_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Toplevel(ToplevelRequest {
+            surface,
+            payload: ToplevelRequestPayload::SetFullscreen(None),
+        }) if surface.surface == sid
+    )));
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Toplevel(ToplevelRequest {
+            surface,
+            payload: ToplevelRequestPayload::UnsetFullscreen,
+        }) if surface.surface == sid
+    )));
 }

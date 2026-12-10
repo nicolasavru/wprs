@@ -296,6 +296,11 @@ pub fn commit_impl(
     let mut guard = surface_data.cached_state.get::<SurfaceAttributes>();
     let surface_attributes = guard.current();
     let mut frame_callbacks = mem::take(&mut surface_attributes.frame_callbacks);
+    let buffer_delta = surface_attributes
+        .buffer_delta
+        .take()
+        .filter(|delta| delta.x != 0 || delta.y != 0)
+        .map(Point::from_smithay);
 
     if !frame_callbacks.is_empty() {
         let surface = surface.clone();
@@ -426,6 +431,7 @@ pub fn commit_impl(
     // This needs to be a clone_without_buffer, the extra copy of the buffer
     // data arc will cause a deadlock otherwise.
     let mut surface_state_to_send = tracked.state.clone_without_buffer();
+    surface_state_to_send.buffer_delta = buffer_delta;
     if buffer_removed {
         surface_state_to_send.buffer = Some(BufferAssignment::Removed);
     }

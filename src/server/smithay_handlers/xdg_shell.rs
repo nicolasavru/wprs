@@ -14,6 +14,7 @@
 
 //! XDG shell, XDG decoration, and KDE decoration handlers.
 
+use smithay::output::Output;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::Mode as KdeDecorationMode;
@@ -56,6 +57,7 @@ use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell::DecorationMode;
+use crate::serialization::xdg_shell::FullscreenState;
 use crate::serialization::xdg_shell::Move;
 use crate::serialization::xdg_shell::PopupRequest;
 use crate::serialization::xdg_shell::PopupRequestPayload;
@@ -190,6 +192,24 @@ impl WprsServerState {
         }
     }
 
+    pub(crate) fn output_id_for_wl_output(&self, wl_output: &wl_output::WlOutput) -> Option<u32> {
+        let output = Output::from_resource(wl_output)?;
+        self.outputs
+            .iter()
+            .find_map(|(&id, (candidate, _))| (*candidate == output).then_some(id))
+    }
+
+    pub(crate) fn client_wl_output_for_id(
+        &self,
+        surface: &WlSurface,
+        output_id: u32,
+    ) -> Option<wl_output::WlOutput> {
+        let client = surface.client()?;
+        self.outputs
+            .get(&output_id)
+            .and_then(|(output, _)| output.client_outputs(&client).next())
+    }
+
     pub(super) fn send_detached_toplevel_configure(&self, toplevel: &ToplevelSurface) {
         let (decoration_mode, maximized, fullscreen) =
             compositor::with_states(toplevel.wl_surface(), |surface_data| {
@@ -204,6 +224,12 @@ impl WprsServerState {
                     })
                     .unwrap_or((None, None, None))
             });
+        let fullscreen_output = match fullscreen {
+            Some(FullscreenState::Set(output_id)) => {
+                output_id.and_then(|id| self.client_wl_output_for_id(toplevel.wl_surface(), id))
+            },
+            _ => None,
+        };
         toplevel.with_pending_state(|state| {
             state.states.set(xdg_toplevel::State::Activated);
             match maximized {
@@ -216,14 +242,15 @@ impl WprsServerState {
                 None => {},
             }
             match fullscreen {
-                Some(true) => {
+                Some(FullscreenState::Set(_)) => {
                     state.states.set(xdg_toplevel::State::Fullscreen);
                 },
-                Some(false) => {
+                Some(FullscreenState::Unset) => {
                     state.states.unset(xdg_toplevel::State::Fullscreen);
                 },
                 None => {},
             }
+            state.fullscreen_output = fullscreen_output;
             state.decoration_mode = Some(
                 decoration_mode
                     .map(IntoSmithay::into_smithay)
@@ -500,25 +527,27 @@ impl XdgShellHandler for WprsServerState {
         );
     }
 
+    #[instrument(skip_all, level = "debug")]
     fn fullscreen_request(
         &mut self,
         surface: ToplevelSurface,
-        _output: Option<wl_output::WlOutput>,
+        output: Option<wl_output::WlOutput>,
     ) {
-        // TODO: do anything with output? Probably not, but also depends on how
-        // exactly we handle output enter/exit events and updating outputs
-        // between client reconnections.
+        let output_id = output
+            .as_ref()
+            .and_then(|wl_output| self.output_id_for_wl_output(wl_output));
         self.update_state_and_send_toplevel_request(
             &surface,
-            |toplevel_state| toplevel_state.fullscreen = Some(true),
-            ToplevelRequestPayload::SetFullscreen,
+            |toplevel_state| toplevel_state.fullscreen = Some(FullscreenState::Set(output_id)),
+            ToplevelRequestPayload::SetFullscreen(output_id),
         );
     }
 
+    #[instrument(skip_all, level = "debug")]
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
         self.update_state_and_send_toplevel_request(
             &surface,
-            |toplevel_state| toplevel_state.fullscreen = Some(false),
+            |toplevel_state| toplevel_state.fullscreen = Some(FullscreenState::Unset),
             ToplevelRequestPayload::UnsetFullscreen,
         );
     }

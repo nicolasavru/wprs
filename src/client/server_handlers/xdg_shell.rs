@@ -60,8 +60,10 @@ impl WprsClientState {
                 ToplevelRequestPayload::UnsetMaximized => {
                     toplevel.local_window.unset_maximized();
                 },
-                ToplevelRequestPayload::SetFullscreen => {
-                    toplevel.local_window.set_fullscreen(None);
+                ToplevelRequestPayload::SetFullscreen(output_id) => {
+                    let output = output_id
+                        .and_then(|id| crate::client::find_output(&self.globals.output_state, id));
+                    toplevel.local_window.set_fullscreen(output.as_ref());
                 },
                 ToplevelRequestPayload::UnsetFullscreen => {
                     toplevel.local_window.unset_fullscreen();
