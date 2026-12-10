@@ -98,6 +98,9 @@ use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::clie
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
+use smithay_client_toolkit::reexports::protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1;
+use smithay_client_toolkit::reexports::protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1;
@@ -140,6 +143,8 @@ use smithay_client_toolkit::reexports::protocols::xdg::system_bell::v1::client::
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
+use smithay_client_toolkit::reexports::protocols::xwayland::keyboard_grab::zv1::client::zwp_xwayland_keyboard_grab_manager_v1::ZwpXwaylandKeyboardGrabManagerV1;
+use smithay_client_toolkit::reexports::protocols::xwayland::keyboard_grab::zv1::client::zwp_xwayland_keyboard_grab_v1::ZwpXwaylandKeyboardGrabV1;
 
 use crate::pipe_io::AsyncPipeReader;
 use crate::pipe_io::AsyncPipeWriter;
@@ -259,6 +264,18 @@ pub struct AppRelativePointerEvent {
     /// `relative_motion` arrived, verifying ordering against `wl_pointer`
     /// events (`Enter`, `Motion`, `Button`, `Leave`).
     pub pointer_events_seen: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AppKeyboardShortcutsInhibitEventKind {
+    Active,
+    Inactive,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AppKeyboardShortcutsInhibitEvent {
+    pub tag: u32,
+    pub kind: AppKeyboardShortcutsInhibitEventKind,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -491,6 +508,8 @@ pub struct AppClientState {
     pointer_constraints: Option<ZwpPointerConstraintsV1>,
     text_input_manager: Option<ZwpTextInputManagerV3>,
     idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
+    keyboard_shortcuts_inhibit_manager: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
+    xwayland_keyboard_grab_manager: Option<ZwpXwaylandKeyboardGrabManagerV1>,
     system_bell: Option<XdgSystemBellV1>,
     single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     viewporter: Option<WpViewporter>,
@@ -507,6 +526,7 @@ pub struct AppClientState {
     pub pointer_gesture_events: Vec<AppPointerGestureEvent>,
     pub relative_pointer_events: Vec<AppRelativePointerEvent>,
     pub pointer_constraint_events: Vec<AppPointerConstraintEvent>,
+    pub keyboard_shortcuts_inhibit_events: Vec<AppKeyboardShortcutsInhibitEvent>,
     pub text_input_events: Vec<AppTextInputEvent>,
     pub keyboard_events: Vec<AppKeyboardEvent>,
     pub selection_focus_events: Vec<AppSelectionFocusEvent>,
@@ -610,6 +630,8 @@ impl AppClientState {
             && self.pointer_constraints.is_some()
             && self.text_input_manager.is_some()
             && self.idle_inhibit_manager.is_some()
+            && self.keyboard_shortcuts_inhibit_manager.is_some()
+            && self.xwayland_keyboard_grab_manager.is_some()
             && self.system_bell.is_some()
             && self.single_pixel_buffer_manager.is_some()
             && self.viewporter.is_some()
@@ -701,6 +723,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 },
                 "zwp_idle_inhibit_manager_v1" => {
                     state.idle_inhibit_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
+                    state.keyboard_shortcuts_inhibit_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "zwp_xwayland_keyboard_grab_manager_v1" => {
+                    state.xwayland_keyboard_grab_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "xdg_system_bell_v1" => {
                     state.system_bell = Some(registry.bind(name, version.min(1), qh, ()));
@@ -1291,6 +1321,65 @@ impl Dispatch<ZwpConfinedPointerV1, u32> for AppClientState {
     }
 }
 
+impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpKeyboardShortcutsInhibitManagerV1,
+        _event: <ZwpKeyboardShortcutsInhibitManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, u32> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpKeyboardShortcutsInhibitorV1,
+        event: zwp_keyboard_shortcuts_inhibitor_v1::Event,
+        &tag: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let kind = match event {
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Active => {
+                AppKeyboardShortcutsInhibitEventKind::Active
+            },
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Inactive => {
+                AppKeyboardShortcutsInhibitEventKind::Inactive
+            },
+            _ => return,
+        };
+        state
+            .keyboard_shortcuts_inhibit_events
+            .push(AppKeyboardShortcutsInhibitEvent { tag, kind });
+    }
+}
+
+impl Dispatch<ZwpXwaylandKeyboardGrabManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpXwaylandKeyboardGrabManagerV1,
+        _event: <ZwpXwaylandKeyboardGrabManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpXwaylandKeyboardGrabV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpXwaylandKeyboardGrabV1,
+        _event: <ZwpXwaylandKeyboardGrabV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
 impl Dispatch<WlSeat, ()> for AppClientState {
     fn event(
         state: &mut Self,
@@ -2540,6 +2629,44 @@ impl RemoteApp {
             .flush()
             .expect("Failed to flush create_inhibitor.");
         inhibitor
+    }
+
+    pub fn inhibit_keyboard_shortcuts(
+        &self,
+        surface: &WlSurface,
+        tag: u32,
+    ) -> ZwpKeyboardShortcutsInhibitorV1 {
+        let mgr = self
+            .state
+            .keyboard_shortcuts_inhibit_manager
+            .as_ref()
+            .expect("Remote app has not bound zwp_keyboard_shortcuts_inhibit_manager_v1.");
+        let seat = self
+            .state
+            .seat
+            .as_ref()
+            .expect("Remote app has not bound wl_seat.");
+        let inhibitor = mgr.inhibit_shortcuts(surface, seat, &self.qh, tag);
+        self.conn
+            .flush()
+            .expect("Failed to flush inhibit_shortcuts.");
+        inhibitor
+    }
+
+    pub fn grab_xwayland_keyboard(&self, surface: &WlSurface) -> ZwpXwaylandKeyboardGrabV1 {
+        let mgr = self
+            .state
+            .xwayland_keyboard_grab_manager
+            .as_ref()
+            .expect("Remote app has not bound zwp_xwayland_keyboard_grab_manager_v1.");
+        let seat = self
+            .state
+            .seat
+            .as_ref()
+            .expect("Remote app has not bound wl_seat.");
+        let grab = mgr.grab_keyboard(surface, seat, &self.qh, ());
+        self.conn.flush().expect("Failed to flush grab_keyboard.");
+        grab
     }
 
     pub fn ring_system_bell(&self, surface: Option<&WlSurface>) {

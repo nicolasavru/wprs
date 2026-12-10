@@ -47,6 +47,10 @@ use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_id
 use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1 as ServerIiManager;
 use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1 as server_ii;
 use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1 as ServerIi;
+use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibit_manager_v1 as server_ksi_mgr;
+use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1 as ServerKsiManager;
+use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibitor_v1 as server_ksi;
+use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1 as ServerKsi;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1 as server_pc_confined;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1::ZwpConfinedPointerV1 as ServerPcConfined;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_locked_pointer_v1 as server_pc_locked;
@@ -433,6 +437,15 @@ enum HostSystemBellReq {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostKeyboardShortcutsInhibitLifecycleReq {
+    Create { surface_id: u32, seat_id: u32 },
+    Destroy { surface_id: u32, seat_id: u32 },
+    ManagerDestroy,
+    SeatRelease(u32),
+    SurfaceDestroy(u32),
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum HostTouchLifecycleReq {
     Create,
     Release,
@@ -469,6 +482,9 @@ struct MockHostState {
     ti_reqs: Vec<HostTextInputReq>,
     ii_global: Option<ServerGlobalId>,
     ii_lifecycle: Vec<HostIdleInhibitLifecycleReq>,
+    ksi_global: Option<ServerGlobalId>,
+    ksi_proxies: Vec<(u32, u32, ServerKsi)>,
+    ksi_lifecycle: Vec<HostKeyboardShortcutsInhibitLifecycleReq>,
     sb_global: Option<ServerGlobalId>,
     sb_reqs: Vec<HostSystemBellReq>,
     regions_created: usize,
@@ -983,6 +999,11 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                 state
                     .ii_lifecycle
                     .push(HostIdleInhibitLifecycleReq::SurfaceDestroy(surface_id));
+                state
+                    .ksi_lifecycle
+                    .push(HostKeyboardShortcutsInhibitLifecycleReq::SurfaceDestroy(
+                        surface_id,
+                    ));
             },
             _ => {},
         }
@@ -1395,7 +1416,7 @@ impl ServerDispatch<ServerWlSeat, ()> for MockHostState {
     fn request(
         state: &mut Self,
         _client: &ServerClient,
-        _resource: &ServerWlSeat,
+        resource: &ServerWlSeat,
         request: server_seat::Request,
         _data: &(),
         _dh: &DisplayHandle,
@@ -1416,6 +1437,11 @@ impl ServerDispatch<ServerWlSeat, ()> for MockHostState {
                 state
                     .touch_lifecycle
                     .push(HostTouchLifecycleReq::SeatRelease);
+                state
+                    .ksi_lifecycle
+                    .push(HostKeyboardShortcutsInhibitLifecycleReq::SeatRelease(
+                        resource.id().protocol_id(),
+                    ));
             },
             _ => {},
         }
@@ -1930,6 +1956,86 @@ impl ServerDispatch<ServerIi, u32> for MockHostState {
             state
                 .ii_lifecycle
                 .push(HostIdleInhibitLifecycleReq::Destroy(surface_id));
+        }
+    }
+}
+
+impl GlobalDispatch<ServerKsiManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerKsiManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerKsiManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &ServerKsiManager,
+        request: server_ksi_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_ksi_mgr::Request::InhibitShortcuts { id, surface, seat } => {
+                let surface_id = surface.id().protocol_id();
+                let seat_id = seat.id().protocol_id();
+                if state
+                    .ksi_proxies
+                    .iter()
+                    .any(|(s, st, p)| *s == surface_id && *st == seat_id && p.is_alive())
+                {
+                    resource.post_error(
+                        server_ksi_mgr::Error::AlreadyInhibited,
+                        "keyboard shortcuts already inhibited for (surface, seat)",
+                    );
+                    data_init.init(id, (surface_id, seat_id));
+                    return;
+                }
+                state
+                    .ksi_lifecycle
+                    .push(HostKeyboardShortcutsInhibitLifecycleReq::Create {
+                        surface_id,
+                        seat_id,
+                    });
+                let proxy = data_init.init(id, (surface_id, seat_id));
+                state.ksi_proxies.push((surface_id, seat_id, proxy));
+            },
+            server_ksi_mgr::Request::Destroy => {
+                state
+                    .ksi_lifecycle
+                    .push(HostKeyboardShortcutsInhibitLifecycleReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerKsi, (u32, u32)> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &ServerKsi,
+        request: server_ksi::Request,
+        &(surface_id, seat_id): &(u32, u32),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let server_ksi::Request::Destroy = request {
+            state
+                .ksi_lifecycle
+                .push(HostKeyboardShortcutsInhibitLifecycleReq::Destroy {
+                    surface_id,
+                    seat_id,
+                });
+            state.ksi_proxies.retain(|(_, _, p)| p != resource);
         }
     }
 }
@@ -2449,6 +2555,7 @@ impl ClientDndHarness {
             advertise_pointer_constraints,
             advertise_text_input,
             advertise_idle_inhibit,
+            false,
             advertise_system_bell,
             7,
             false,
@@ -2469,6 +2576,7 @@ impl ClientDndHarness {
         advertise_pointer_constraints: bool,
         advertise_text_input: bool,
         advertise_idle_inhibit: bool,
+        advertise_keyboard_shortcuts_inhibit: bool,
         advertise_system_bell: bool,
         seat_version: u32,
         advertise_touch: bool,
@@ -2521,6 +2629,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerTiManager, _>(1, ()));
         let ii_global = advertise_idle_inhibit
             .then(|| dh.create_global::<MockHostState, ServerIiManager, _>(1, ()));
+        let ksi_global = advertise_keyboard_shortcuts_inhibit
+            .then(|| dh.create_global::<MockHostState, ServerKsiManager, _>(1, ()));
         let sb_global = advertise_system_bell
             .then(|| dh.create_global::<MockHostState, ServerSystemBell, _>(1, ()));
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 1);
@@ -2539,6 +2649,7 @@ impl ClientDndHarness {
             pc_global,
             ti_global,
             ii_global,
+            ksi_global,
             sb_global,
             ..Default::default()
         };
@@ -2630,10 +2741,32 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             seat_version,
             advertise_touch,
         );
         (h, initial_touch_caps)
+    }
+
+    fn new_with_keyboard_shortcuts_inhibit(advertise_keyboard_shortcuts_inhibit: bool) -> Self {
+        Self::new_with_options_and_seat(
+            HostDataControlMode::None,
+            5,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            advertise_keyboard_shortcuts_inhibit,
+            false,
+            7,
+            false,
+        )
+        .0
     }
 
     fn new_with_data_control(data_control_mode: HostDataControlMode) -> Self {
@@ -2914,6 +3047,34 @@ impl ClientDndHarness {
 
     fn remove_seat_global(&mut self) {
         if let Some(global) = self.host.seat_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
+    fn publish_seat_global(&mut self, seat_version: u32) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerWlSeat, _>(seat_version, ());
+        self.host.seat_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn publish_keyboard_shortcuts_inhibit_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerKsiManager, _>(1, ());
+        self.host.ksi_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_keyboard_shortcuts_inhibit_global(&mut self) {
+        if let Some(global) = self.host.ksi_global.take() {
             self.display.handle().remove_global::<MockHostState>(global);
             self.sync();
             self.sync();
@@ -7844,4 +8005,448 @@ fn test_wprsc_touch_raii_drop_ordering_remove_seat_and_v2_release_skip() {
         h_v2.drain_events(),
         vec![Event::Touch(TouchEvent::Capability(false))]
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_keyboard_shortcuts_inhibit_active_relay_precommit_and_drop_order() {
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::KeyboardShortcutsInhibitEvent;
+    use crate::serialization::wayland::KeyboardShortcutsInhibitRequest;
+
+    let mut h = ClientDndHarness::new_with_keyboard_shortcuts_inhibit(true);
+    let surf_a = h.create_remote_surface(1, 1100);
+    let surf_c = h.create_remote_surface(2, 1102);
+    let surf_d = h.create_remote_surface(3, 1103);
+    let proto_a = surf_a.id().protocol_id();
+    let proto_c = surf_c.id().protocol_id();
+    let proto_d = surf_d.id().protocol_id();
+    let seat_id = h.host.seat.as_ref().unwrap().id().protocol_id();
+
+    let cs_a = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1100),
+    };
+    let cs_b = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1101),
+    };
+    let cs_sub = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1104),
+    };
+    let cs_c = ClientSurface {
+        client: ClientId(2),
+        surface: WlSurfaceId(1102),
+    };
+    let cs_d = ClientSurface {
+        client: ClientId(3),
+        surface: WlSurfaceId(1103),
+    };
+
+    // 1. Immediate inhibition without unsolicited commit; duplicate `inhibit: true`
+    //    is deduplicated (never triggers host `already_inhibited`).
+    h.host.ksi_lifecycle.clear();
+    h.host.xdg_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::KeyboardShortcutsInhibit(
+            KeyboardShortcutsInhibitRequest {
+                surface: cs_a,
+                inhibit: true,
+            },
+        )));
+    h.client
+        .handle_request(RecvType::Object(Request::KeyboardShortcutsInhibit(
+            KeyboardShortcutsInhibitRequest {
+                surface: cs_a,
+                inhibit: true,
+            },
+        )));
+    h.sync();
+    assert_eq!(
+        h.host.ksi_lifecycle,
+        vec![HostKeyboardShortcutsInhibitLifecycleReq::Create {
+            surface_id: proto_a,
+            seat_id,
+        }]
+    );
+    assert!(
+        !h.host.xdg_reqs.iter().any(
+            |req| matches!(req, HostXdgReq::SurfaceCommit { surface_id } if *surface_id == proto_a)
+        ),
+        "Keyboard shortcuts inhibition must not emit unsolicited wl_surface.commit: {:?}",
+        h.host.xdg_reqs
+    );
+    assert_eq!(h.client.active_keyboard_shortcuts_inhibitor_count(), 1);
+
+    // Host `active` -> `inactive` -> `active` events relay cleanly to `wprsd`.
+    let proxy_a = h.host.ksi_proxies[0].2.clone();
+    proxy_a.active();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::KeyboardShortcutsInhibit(
+            KeyboardShortcutsInhibitEvent {
+                surface: cs_a,
+                active: true,
+            }
+        )]
+    );
+    proxy_a.inactive();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::KeyboardShortcutsInhibit(
+            KeyboardShortcutsInhibitEvent {
+                surface: cs_a,
+                active: false,
+            }
+        )]
+    );
+
+    // Destroying via `inhibit: false` destroys host proxy; any stale event on
+    // the destroyed proxy is ignored cleanly.
+    h.host.ksi_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::KeyboardShortcutsInhibit(
+            KeyboardShortcutsInhibitRequest {
+                surface: cs_a,
+                inhibit: false,
+            },
+        )));
+    h.sync();
+    assert_eq!(
+        h.host.ksi_lifecycle,
+        vec![HostKeyboardShortcutsInhibitLifecycleReq::Destroy {
+            surface_id: proto_a,
+            seat_id,
+        }]
+    );
+    assert_eq!(h.client.active_keyboard_shortcuts_inhibitor_count(), 0);
+    proxy_a.active();
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    // 2. Pre-commit materialization for both a parent surface (`cs_b`) and a
+    //    child subsurface (`cs_sub`) created during parent commit.
+    h.host.ksi_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::KeyboardShortcutsInhibit(
+            KeyboardShortcutsInhibitRequest {
+                surface: cs_b,
+                inhibit: true,
+            },
+        )));
+    h.client
+        .handle_request(RecvType::Object(Request::KeyboardShortcutsInhibit(
+            KeyboardShortcutsInhibitRequest {
+                surface: cs_sub,
+                inhibit: true,
+            },
+        )));
+    h.sync();
+    assert!(h.host.ksi_lifecycle.is_empty());
+    assert_eq!(h.client.active_keyboard_shortcuts_inhibitor_count(), 0);
+
+    let mut commit_b = make_client_surface_state(cs_b.client, cs_b.surface, None);
+    commit_b.z_ordered_children = vec![
+        wayland::SubsurfacePosition {
+            id: cs_b.surface,
+            position: (0, 0).into(),
+        },
+        wayland::SubsurfacePosition {
+            id: cs_sub.surface,
+            position: (5, 5).into(),
+        },
+    ];
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_b,
+            payload: SurfaceRequestPayload::Commit(commit_b),
+        })));
+    h.sync();
+    let proto_b = h
+        .client
+        .remote_display
+        .clients
+        .get(&cs_b.client)
+        .unwrap()
+        .surfaces
+        .get(&cs_b.surface)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    let proto_sub = h
+        .client
+        .remote_display
+        .clients
+        .get(&cs_sub.client)
+        .unwrap()
+        .surfaces
+        .get(&cs_sub.surface)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h.host.ksi_lifecycle,
+        vec![
+            HostKeyboardShortcutsInhibitLifecycleReq::Create {
+                surface_id: proto_b,
+                seat_id,
+            },
+            HostKeyboardShortcutsInhibitLifecycleReq::Create {
+                surface_id: proto_sub,
+                seat_id,
+            },
+        ]
+    );
+    assert_eq!(h.client.active_keyboard_shortcuts_inhibitor_count(), 2);
+
+    // 3. Re-inhibit A, uninhibit B/sub, inhibit C and D.
+    h.host.ksi_lifecycle.clear();
+    for (surface, inhibit) in [
+        (cs_a, true),
+        (cs_b, false),
+        (cs_sub, false),
+        (cs_c, true),
+        (cs_d, true),
+    ] {
+        h.client
+            .handle_request(RecvType::Object(Request::KeyboardShortcutsInhibit(
+                KeyboardShortcutsInhibitRequest { surface, inhibit },
+            )));
+    }
+    h.sync();
+    assert_eq!(h.client.active_keyboard_shortcuts_inhibitor_count(), 3);
+
+    // 4. `Surface(Destroyed)` destroys host inhibitor strictly BEFORE `wl_surface.destroy`.
+    h.host.ksi_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_a,
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.ksi_lifecycle,
+        vec![
+            HostKeyboardShortcutsInhibitLifecycleReq::Destroy {
+                surface_id: proto_a,
+                seat_id,
+            },
+            HostKeyboardShortcutsInhibitLifecycleReq::SurfaceDestroy(proto_a),
+        ]
+    );
+    assert_eq!(h.client.active_keyboard_shortcuts_inhibitor_count(), 2);
+
+    // 5. `ClientDisconnected` destroys host inhibitor strictly BEFORE `wl_surface.destroy`.
+    h.host.ksi_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::ClientDisconnected(cs_c.client)));
+    h.sync();
+    assert_eq!(
+        h.host.ksi_lifecycle,
+        vec![
+            HostKeyboardShortcutsInhibitLifecycleReq::Destroy {
+                surface_id: proto_c,
+                seat_id,
+            },
+            HostKeyboardShortcutsInhibitLifecycleReq::SurfaceDestroy(proto_c),
+        ]
+    );
+    assert_eq!(h.client.active_keyboard_shortcuts_inhibitor_count(), 1);
+
+    // 6. `WprsClientState::drop` destroys remaining host inhibitor strictly
+    //    BEFORE manager destroy, `wl_seat.release`, and `wl_surface.destroy`.
+    h.host.ksi_lifecycle.clear();
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+    drop(client);
+    let _ = conn.flush();
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+
+    let inh_idx = host
+        .ksi_lifecycle
+        .iter()
+        .position(|r| {
+            *r == HostKeyboardShortcutsInhibitLifecycleReq::Destroy {
+                surface_id: proto_d,
+                seat_id,
+            }
+        })
+        .expect("zwp_keyboard_shortcuts_inhibitor_v1.destroy must be sent on drop");
+    let mgr_idx = host
+        .ksi_lifecycle
+        .iter()
+        .position(|r| *r == HostKeyboardShortcutsInhibitLifecycleReq::ManagerDestroy)
+        .expect("zwp_keyboard_shortcuts_inhibit_manager_v1.destroy must be sent on drop");
+    let seat_idx = host
+        .ksi_lifecycle
+        .iter()
+        .position(|r| *r == HostKeyboardShortcutsInhibitLifecycleReq::SeatRelease(seat_id))
+        .expect("wl_seat.release must be sent on drop");
+    let surf_idx = host
+        .ksi_lifecycle
+        .iter()
+        .position(|r| *r == HostKeyboardShortcutsInhibitLifecycleReq::SurfaceDestroy(proto_d))
+        .expect("wl_surface.destroy must be sent on drop");
+    assert!(
+        inh_idx < mgr_idx,
+        "inhibitor destroy must precede manager destroy: {:?}",
+        host.ksi_lifecycle
+    );
+    assert!(
+        inh_idx < seat_idx,
+        "inhibitor destroy must precede wl_seat.release: {:?}",
+        host.ksi_lifecycle
+    );
+    assert!(
+        inh_idx < surf_idx,
+        "inhibitor destroy must precede wl_surface.destroy: {:?}",
+        host.ksi_lifecycle
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_keyboard_shortcuts_inhibit_missing_global_dynamic_global_and_seat_churn() {
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::KeyboardShortcutsInhibitEvent;
+    use crate::serialization::wayland::KeyboardShortcutsInhibitRequest;
+
+    // 1. Missing global at startup is a clean no-op while remembering desired state.
+    let mut h = ClientDndHarness::new_with_keyboard_shortcuts_inhibit(false);
+    let surf_a = h.create_remote_surface(1, 1110);
+    let proto_a = surf_a.id().protocol_id();
+    let seat_id_1 = h.host.seat.as_ref().unwrap().id().protocol_id();
+    let cs_a = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1110),
+    };
+    h.client
+        .handle_request(RecvType::Object(Request::KeyboardShortcutsInhibit(
+            KeyboardShortcutsInhibitRequest {
+                surface: cs_a,
+                inhibit: true,
+            },
+        )));
+    h.sync();
+    assert!(h.host.ksi_lifecycle.is_empty());
+    assert_eq!(h.client.active_keyboard_shortcuts_inhibitor_count(), 0);
+
+    // 2. Dynamic global advertisement binds v1 and immediately materializes
+    //    inhibitors for already-inhibited surfaces.
+    h.publish_keyboard_shortcuts_inhibit_global();
+    assert_eq!(
+        h.host.ksi_lifecycle,
+        vec![HostKeyboardShortcutsInhibitLifecycleReq::Create {
+            surface_id: proto_a,
+            seat_id: seat_id_1,
+        }]
+    );
+    assert_eq!(h.client.active_keyboard_shortcuts_inhibitor_count(), 1);
+    h.host.ksi_proxies[0].2.active();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::KeyboardShortcutsInhibit(
+            KeyboardShortcutsInhibitEvent {
+                surface: cs_a,
+                active: true,
+            }
+        )]
+    );
+
+    // 3. Dynamic global removal emits `active: false` and destroys host
+    //    inhibitors strictly BEFORE manager destroy while keeping desired state.
+    h.host.ksi_lifecycle.clear();
+    h.remove_keyboard_shortcuts_inhibit_global();
+    assert_eq!(
+        h.host.ksi_lifecycle,
+        vec![
+            HostKeyboardShortcutsInhibitLifecycleReq::Destroy {
+                surface_id: proto_a,
+                seat_id: seat_id_1,
+            },
+            HostKeyboardShortcutsInhibitLifecycleReq::ManagerDestroy,
+        ]
+    );
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::KeyboardShortcutsInhibit(
+            KeyboardShortcutsInhibitEvent {
+                surface: cs_a,
+                active: false,
+            }
+        )]
+    );
+    assert_eq!(h.client.active_keyboard_shortcuts_inhibitor_count(), 0);
+
+    // 4. Re-advertising re-materializes cleanly.
+    h.host.ksi_lifecycle.clear();
+    h.publish_keyboard_shortcuts_inhibit_global();
+    assert_eq!(
+        h.host.ksi_lifecycle,
+        vec![HostKeyboardShortcutsInhibitLifecycleReq::Create {
+            surface_id: proto_a,
+            seat_id: seat_id_1,
+        }]
+    );
+    h.host.ksi_proxies[0].2.active();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::KeyboardShortcutsInhibit(
+            KeyboardShortcutsInhibitEvent {
+                surface: cs_a,
+                active: true,
+            }
+        )]
+    );
+
+    // 5. Dynamic `wl_seat` removal emits `active: false` and destroys host
+    //    inhibitor strictly BEFORE `wl_seat.release`; re-adding a seat
+    //    re-materializes cleanly on the new seat.
+    h.host.ksi_lifecycle.clear();
+    h.remove_seat_global();
+    assert_eq!(
+        h.host.ksi_lifecycle,
+        vec![
+            HostKeyboardShortcutsInhibitLifecycleReq::Destroy {
+                surface_id: proto_a,
+                seat_id: seat_id_1,
+            },
+            HostKeyboardShortcutsInhibitLifecycleReq::SeatRelease(seat_id_1),
+        ]
+    );
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::KeyboardShortcutsInhibit(
+            KeyboardShortcutsInhibitEvent {
+                surface: cs_a,
+                active: false,
+            }
+        )]
+    );
+    assert_eq!(h.client.active_keyboard_shortcuts_inhibitor_count(), 0);
+
+    h.host.ksi_lifecycle.clear();
+    h.publish_seat_global(7);
+    let seat_id_2 = h.host.seat.as_ref().unwrap().id().protocol_id();
+    assert_eq!(
+        h.host.ksi_lifecycle,
+        vec![HostKeyboardShortcutsInhibitLifecycleReq::Create {
+            surface_id: proto_a,
+            seat_id: seat_id_2,
+        }]
+    );
+    assert_eq!(h.client.active_keyboard_shortcuts_inhibitor_count(), 1);
 }
