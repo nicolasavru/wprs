@@ -385,8 +385,8 @@ impl XdgShellHandler for WprsServerState {
     fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, serial: Serial) {
         let Some(client_serial) = self
             .session
-            .as_mut()
-            .and_then(|session| session.serial_map.remove(serial))
+            .as_ref()
+            .and_then(|session| session.serial_map.get(serial))
         else {
             warn!("Received move request with unknown serial {serial:?}.");
             return;
@@ -409,8 +409,8 @@ impl XdgShellHandler for WprsServerState {
     ) {
         let Some(client_serial) = self
             .session
-            .as_mut()
-            .and_then(|session| session.serial_map.remove(serial))
+            .as_ref()
+            .and_then(|session| session.serial_map.get(serial))
         else {
             warn!("Received resize request with unknown serial {serial:?}.");
             return;
@@ -1740,5 +1740,164 @@ mod tests {
         assert_ne!(tl2_id, tl_id);
         assert!(state.find_toplevel_surface(tl2_id).is_some());
         assert!(state.find_toplevel_surface(tl_id).is_none());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_move_and_resize_serial_lookup_is_nondestructive() {
+        use smithay::reexports::calloop::EventLoop;
+        use smithay_client_toolkit::reexports::client::protocol::wl_seat as cli_wl_seat;
+        use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+        use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+        use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base;
+
+        use crate::serialization::Event;
+        use crate::serialization::RecvType;
+        use crate::serialization::Serializer;
+
+        #[derive(Default)]
+        struct SerialClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+            seat: Option<cli_wl_seat::WlSeat>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for SerialClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                        },
+                        "xdg_wm_base" => {
+                            state.wm_base = Some(registry.bind(name, version.min(5), qh, ()));
+                        },
+                        "wl_seat" => {
+                            state.seat = Some(registry.bind(name, version.min(7), qh, ()));
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+
+        impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for SerialClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_callback::WlCallback,
+                event: wl_callback::Event,
+                done: &Arc<AtomicBool>,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(event, wl_callback::Event::Done { .. }) {
+                    done.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        delegate_noop!(SerialClient: ignore wl_compositor::WlCompositor);
+        delegate_noop!(SerialClient: ignore wl_surface::WlSurface);
+        delegate_noop!(SerialClient: ignore xdg_wm_base::XdgWmBase);
+        delegate_noop!(SerialClient: ignore xdg_surface::XdgSurface);
+        delegate_noop!(SerialClient: ignore xdg_toplevel::XdgToplevel);
+        delegate_noop!(SerialClient: ignore cli_wl_seat::WlSeat);
+
+        let rt = |display: &mut Display<WprsServerState>,
+                  state: &mut WprsServerState,
+                  conn: &Connection,
+                  queue: &mut EventQueue<SerialClient>,
+                  client: &mut SerialClient| {
+            let done = Arc::new(AtomicBool::new(false));
+            let _cb = conn.display().sync(&queue.handle(), Arc::clone(&done));
+            conn.flush().unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+            while !done.load(Ordering::Acquire) {
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).unwrap();
+                display.dispatch_clients(state).unwrap();
+                display.flush_clients().unwrap();
+            }
+        };
+
+        let mut display: Display<WprsServerState> = Display::new().unwrap();
+        let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+        let (serializer, rx) = Serializer::new_test();
+        let mut state = WprsServerState::new(
+            display.handle(),
+            event_loop.handle(),
+            serializer,
+            false,
+            Duration::from_millis(16),
+            false,
+        )
+        .unwrap();
+        state.handle_event(RecvType::Object(Event::WprsClientConnect));
+
+        let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
+        let writer = state.serializer.writer().into_inner();
+        display
+            .handle()
+            .insert_client(srv_sock, Arc::new(ClientState::new(writer)))
+            .unwrap();
+
+        let conn = Connection::from_socket(cli_sock).unwrap();
+        let mut queue: EventQueue<SerialClient> = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut client = SerialClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+        rt(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let comp = client.compositor.clone().unwrap();
+        let wm = client.wm_base.clone().unwrap();
+        let seat = client.seat.clone().unwrap();
+
+        let surf = comp.create_surface(&qh, ());
+        let xdg = wm.get_xdg_surface(&surf, &qh, ());
+        let tl = xdg.get_toplevel(&qh, ());
+        rt(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let server_serial = state.session_mut().serial_map.insert(777);
+        while rx.try_recv().is_ok() {}
+
+        tl._move(&seat, u32::from(server_serial));
+        tl.resize(
+            &seat,
+            u32::from(server_serial),
+            xdg_toplevel::ResizeEdge::BottomRight,
+        );
+        rt(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let payloads: Vec<ToplevelRequestPayload> = rx
+            .try_iter()
+            .filter_map(|msg| match msg {
+                SendType::Object(Request::Toplevel(req)) => Some(req.payload),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(payloads.len(), 2);
+        assert!(matches!(
+            payloads[0],
+            ToplevelRequestPayload::Move(Move { serial: 777 })
+        ));
+        assert!(matches!(
+            payloads[1],
+            ToplevelRequestPayload::Resize(Resize { serial: 777, .. })
+        ));
     }
 }
