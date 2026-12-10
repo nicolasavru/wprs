@@ -96,6 +96,8 @@ use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_acti
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_v1::XdgActivationV1;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_protocols::xdg::system_bell::v1::server::xdg_system_bell_v1;
+use smithay::reexports::wayland_protocols::xdg::system_bell::v1::server::xdg_system_bell_v1::XdgSystemBellV1;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_v1;
@@ -612,6 +614,7 @@ pub struct MockHostState {
     pointer_constraints_global: Option<GlobalId>,
     text_input_global: Option<GlobalId>,
     idle_inhibit_global: Option<GlobalId>,
+    system_bell_global: Option<GlobalId>,
     initial_fractional_scale: Option<f64>,
     initial_toplevel_bounds: Option<(i32, i32)>,
     ignore_unmapped_window_geometry: bool,
@@ -668,6 +671,9 @@ pub struct MockHostState {
     pub ii_destroyed: usize,
     pub ii_manager_destroyed: usize,
     pub ii_destroyed_after_surface: usize,
+    sb_proxies: Vec<XdgSystemBellV1>,
+    pub sb_rings: Vec<Option<ObjectId>>,
+    pub sb_destroyed: usize,
     pub last_pointer_button_serial: Option<u32>,
     pub cursor_events: Vec<HostCursorEvent>,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
@@ -2329,6 +2335,43 @@ impl Dispatch<ZwpIdleInhibitorV1, ObjectId> for MockHostState {
     }
 }
 
+impl GlobalDispatch<XdgSystemBellV1, ()> for MockHostState {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<XdgSystemBellV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let bell = data_init.init(resource, ());
+        state.sb_proxies.push(bell);
+    }
+}
+
+impl Dispatch<XdgSystemBellV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &XdgSystemBellV1,
+        request: xdg_system_bell_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_system_bell_v1::Request::Ring { surface } => {
+                state.sb_rings.push(surface.map(|s| s.id()));
+            },
+            xdg_system_bell_v1::Request::Destroy => {
+                state.sb_destroyed += 1;
+                state.sb_proxies.retain(|bell| bell != resource);
+            },
+            _ => {},
+        }
+    }
+}
+
 smithay::delegate_dispatch2!(MockHostState);
 
 /// Minimal Smithay mock host compositor driving the host end of `wprsc`.
@@ -2356,6 +2399,7 @@ impl MockHost {
             true,
             true,
             true,
+            true,
             None,
         )
     }
@@ -2370,6 +2414,7 @@ impl MockHost {
             Some(vec![24, 48]),
             true,
             Some(3),
+            true,
             true,
             true,
             true,
@@ -2395,6 +2440,7 @@ impl MockHost {
             true,
             true,
             true,
+            true,
             initial_scale120,
         )
     }
@@ -2409,6 +2455,7 @@ impl MockHost {
             Some(vec![24, 48]),
             true,
             Some(3),
+            true,
             true,
             true,
             true,
@@ -2431,6 +2478,7 @@ impl MockHost {
             true,
             true,
             true,
+            true,
             None,
         )
     }
@@ -2445,6 +2493,7 @@ impl MockHost {
             Some(vec![24, 48]),
             advertise_xdg_activation,
             Some(3),
+            true,
             true,
             true,
             true,
@@ -2467,6 +2516,7 @@ impl MockHost {
             true,
             true,
             true,
+            true,
             None,
         )
     }
@@ -2482,6 +2532,7 @@ impl MockHost {
             true,
             Some(3),
             advertise_relative_pointer,
+            true,
             true,
             true,
             true,
@@ -2503,6 +2554,7 @@ impl MockHost {
             advertise_pointer_constraints,
             true,
             true,
+            true,
             None,
         )
     }
@@ -2520,6 +2572,7 @@ impl MockHost {
             true,
             true,
             advertise_text_input,
+            true,
             true,
             None,
         )
@@ -2539,6 +2592,26 @@ impl MockHost {
             true,
             true,
             advertise_idle_inhibit,
+            true,
+            None,
+        )
+    }
+
+    pub fn with_system_bell(advertise_system_bell: bool) -> Self {
+        Self::with_options(
+            MockHostDataControl::None,
+            true,
+            true,
+            true,
+            true,
+            Some(vec![24, 48]),
+            true,
+            Some(3),
+            true,
+            true,
+            true,
+            true,
+            advertise_system_bell,
             None,
         )
     }
@@ -2564,6 +2637,7 @@ impl MockHost {
             true,
             true,
             true,
+            true,
             None,
         )
     }
@@ -2582,6 +2656,7 @@ impl MockHost {
         advertise_pointer_constraints: bool,
         advertise_text_input: bool,
         advertise_idle_inhibit: bool,
+        advertise_system_bell: bool,
         initial_fractional_scale120: Option<u32>,
     ) -> Self {
         let display: Display<MockHostState> =
@@ -2678,6 +2753,8 @@ impl MockHost {
                 .then(|| dh.create_global::<MockHostState, ZwpTextInputManagerV3, _>(1, ())),
             idle_inhibit_global: advertise_idle_inhibit
                 .then(|| dh.create_global::<MockHostState, ZwpIdleInhibitManagerV1, _>(1, ())),
+            system_bell_global: advertise_system_bell
+                .then(|| dh.create_global::<MockHostState, XdgSystemBellV1, _>(1, ())),
             initial_fractional_scale: initial_fractional_scale120.map(|scale120| {
                 fractional_scale_to_f64(scale120).expect("Non-zero initial fractional scale.")
             }),
@@ -2735,6 +2812,9 @@ impl MockHost {
             ii_destroyed: 0,
             ii_manager_destroyed: 0,
             ii_destroyed_after_surface: 0,
+            sb_proxies: Vec::new(),
+            sb_rings: Vec::new(),
+            sb_destroyed: 0,
             last_pointer_button_serial: None,
             cursor_events: Vec::new(),
             surfaces: HashMap::new(),
@@ -3189,6 +3269,20 @@ impl MockHost {
 
     pub fn active_idle_inhibitor_count(&self) -> usize {
         self.state.ii_active.values().copied().sum()
+    }
+
+    pub fn advertises_system_bell(&self) -> bool {
+        self.state.system_bell_global.is_some()
+    }
+
+    pub fn client_has_bound_system_bell(&self, client: &Client) -> bool {
+        if self.state.system_bell_global.is_none() {
+            return true;
+        }
+        self.state
+            .sb_proxies
+            .iter()
+            .any(|bell| bell.is_alive() && bell.client().as_ref() == Some(client))
     }
 
     pub fn send_text_input_enter(&mut self, surface: &WlSurface) {

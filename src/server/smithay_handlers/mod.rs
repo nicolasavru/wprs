@@ -18,6 +18,7 @@ pub(crate) mod idle_inhibit;
 pub(crate) mod pointer_constraints;
 mod seat;
 mod surface;
+mod system_bell;
 #[cfg(test)]
 mod tests;
 pub(crate) mod text_input;
