@@ -480,6 +480,90 @@ fn test_xwayland_compositor_outputs_and_surface_scale_wire() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
+fn test_surface_destruction_hook_removes_entry_wire() {
+    use std::sync::atomic::AtomicUsize;
+
+    use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerWlSurface;
+
+    struct HookServer {
+        compositor_state: CompositorState,
+        tracked: HashSet<ObjectId>,
+        destroyed_count: Arc<AtomicUsize>,
+    }
+
+    impl CompositorHandler for HookServer {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor_state
+        }
+
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client
+                .get_data::<TestClientState>()
+                .unwrap()
+                .compositor_state
+        }
+
+        fn new_surface(&mut self, surface: &ServerWlSurface) {
+            self.tracked.insert(surface.id());
+            compositor::add_destruction_hook(surface, |state: &mut Self, surface| {
+                state.tracked.remove(&surface.id());
+                state.destroyed_count.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+
+        fn commit(&mut self, _surface: &ServerWlSurface) {}
+    }
+
+    smithay::delegate_dispatch2!(HookServer);
+
+    let mut display: Display<HookServer> = Display::new().unwrap();
+    let mut dh = display.handle();
+    let destroyed_count = Arc::new(AtomicUsize::new(0));
+    let mut server = HookServer {
+        compositor_state: CompositorState::new::<HookServer>(&dh),
+        tracked: HashSet::new(),
+        destroyed_count: Arc::clone(&destroyed_count),
+    };
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    dh.insert_client(server_sock, Arc::new(TestClientState::default()))
+        .unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut queue: EventQueue<MiniClient> = conn.new_event_queue();
+    let qh = queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut client = MiniClient::default();
+
+    let do_roundtrip = |display: &mut Display<HookServer>,
+                        server: &mut HookServer,
+                        conn: &Connection,
+                        queue: &mut EventQueue<MiniClient>,
+                        client: &mut MiniClient| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&queue.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(server).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            queue.blocking_dispatch(client).unwrap();
+        }
+    };
+
+    do_roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+    let wl_surface = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+    wl_surface.commit();
+    do_roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+    assert_eq!(server.tracked.len(), 1);
+    assert_eq!(destroyed_count.load(Ordering::Relaxed), 0);
+
+    wl_surface.destroy();
+    do_roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+    assert!(server.tracked.is_empty());
+    assert_eq!(destroyed_count.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn test_select_x11_parent_id_priority_and_edge_cases() {
     let win_a = ParentCandidate {
         id: 1u32,

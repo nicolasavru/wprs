@@ -311,9 +311,6 @@ pub struct WprsCompositorState {
     pub(crate) pressed_buttons: HashSet<u32>,
 
     pub xwm: Option<X11Wm>,
-
-    /// unpaired x11 surfaces
-    pub x11_surfaces: Vec<X11Surface>,
 }
 
 impl WprsCompositorState {
@@ -402,7 +399,6 @@ impl WprsCompositorState {
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             xwm: None,
-            x11_surfaces: Vec::new(),
         })
     }
 
@@ -497,32 +493,14 @@ impl XWaylandShellHandler for WprsState {
         &mut self.compositor_state.xwayland_shell_state
     }
 
+    #[instrument(skip(self, _xwm), level = "debug")]
     fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, surface: X11Surface) {
-        // TODO: we should implement this and get rid of the deferring commit logic below
         debug!(
             "X11 window {:?} associated with surface {:?}",
             surface, wl_surface
-        )
+        );
+        associate_x11_surface(self, &wl_surface, surface).log_and_ignore(loc!());
     }
-}
-
-fn execute_or_defer_commit(state: &mut WprsState, surface: WlSurface) -> Result<()> {
-    if !surface.alive() {
-        return Ok(());
-    }
-    commit(&surface, state).location(loc!())?;
-
-    let xwayland_surface = state.surfaces.get(&surface.id());
-
-    // we may not have matched an X11 surface to the wayland surface yet.
-    // defer if that is the case.
-    if !xwayland_surface.is_some_and(XWaylandSurface::ready) {
-        debug!("deferring commit");
-        state.event_loop_handle.insert_idle(|state| {
-            execute_or_defer_commit(state, surface).log_and_ignore(loc!());
-        });
-    }
-    Ok(())
 }
 
 impl CompositorHandler for WprsState {
@@ -537,9 +515,17 @@ impl CompositorHandler for WprsState {
             .compositor_state
     }
 
+    fn new_surface(&mut self, surface: &WlSurface) {
+        compositor::add_destruction_hook(surface, |state: &mut Self, surface| {
+            state.remove_surface(&surface.id());
+        });
+    }
+
     #[instrument(skip(self), level = "debug")]
     fn commit(&mut self, surface: &WlSurface) {
-        execute_or_defer_commit(self, surface.clone()).log_and_ignore(loc!());
+        if surface.alive() {
+            commit(surface, self).log_and_ignore(loc!());
+        }
     }
 }
 
@@ -907,71 +893,58 @@ fn resolve_popup_parent(
 }
 
 #[instrument(skip(state), level = "debug")]
-pub fn commit_inner(
-    surface: &WlSurface,
-    surface_data: &SurfaceData,
+pub fn associate_x11_surface(
     state: &mut WprsState,
+    surface: &WlSurface,
+    x11_surface: X11Surface,
 ) -> Result<()> {
-    let mut guard = surface_data.cached_state.get::<SurfaceAttributes>();
-    let surface_attributes = guard.current();
+    if !surface.alive() {
+        return Ok(());
+    }
 
-    let x11_surface = state
-        .compositor_state
-        .x11_surfaces
-        .iter()
-        .position(|x11s| x11s.wl_surface().map(|s| s == *surface).unwrap_or(false))
-        .map(|pos| state.compositor_state.x11_surfaces.swap_remove(pos));
-    debug!("matched x11 surface: {x11_surface:?}");
-
-    let role_target = x11_surface.as_ref().map(|x11_surface| {
-        match crate::xwayland_xdg_shell::classify_wayland_window_type(
-            x11_surface.window_type(),
-            x11_surface.is_override_redirect(),
-        ) {
-            crate::xwayland_xdg_shell::WaylandWindowType::Toplevel => X11RoleTarget::Toplevel(
-                resolve_toplevel_parent(state, &surface.id(), x11_surface),
-            ),
-            crate::xwayland_xdg_shell::WaylandWindowType::Popup => {
-                match resolve_popup_parent(state, &surface.id(), x11_surface) {
-                    Some(popup_parent) => X11RoleTarget::Popup(popup_parent),
-                    None => {
-                        debug!(
-                            "creating xdg_toplevel for {x11_surface:?} instead of popup because parent was None"
-                        );
-                        X11RoleTarget::Toplevel(None)
-                    },
-                }
-            },
-        }
-    });
-
-    let mut assigned_parent_id: Option<ObjectId> = None;
-    {
-        let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
-
-        if let (Some(x11_surface), Some(role_target)) = (x11_surface, role_target) {
-            if xwayland_surface.local_surface.is_none() {
-                xwayland_surface
-                    .update_local_surface(
-                        surface,
-                        &state.client_state.compositor_state,
-                        &state.client_state.qh,
-                        &mut state.surface_bimap,
-                    )
-                    .location(loc!())?;
+    let role_target = match crate::xwayland_xdg_shell::classify_wayland_window_type(
+        x11_surface.window_type(),
+        x11_surface.is_override_redirect(),
+    ) {
+        crate::xwayland_xdg_shell::WaylandWindowType::Toplevel => {
+            X11RoleTarget::Toplevel(resolve_toplevel_parent(state, &surface.id(), &x11_surface))
+        },
+        crate::xwayland_xdg_shell::WaylandWindowType::Popup => {
+            match resolve_popup_parent(state, &surface.id(), &x11_surface) {
+                Some(popup_parent) => X11RoleTarget::Popup(popup_parent),
+                None => {
+                    debug!(
+                        "creating xdg_toplevel for {x11_surface:?} instead of popup because parent was None"
+                    );
+                    X11RoleTarget::Toplevel(None)
+                },
             }
+        },
+    };
 
+    let assigned_parent_id = {
+        let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
+        if !xwayland_surface.has_client_surface() {
             xwayland_surface
-                .update_x11_surface(
-                    x11_surface,
-                    role_target,
-                    &state.client_state,
-                    state.compositor_state.decoration_behavior,
+                .update_local_surface(
+                    surface,
+                    &state.client_state.compositor_state,
+                    &state.client_state.qh,
+                    &mut state.surface_bimap,
                 )
                 .location(loc!())?;
-            assigned_parent_id = xwayland_surface.parent_id.clone();
         }
-    }
+
+        xwayland_surface
+            .update_x11_surface(
+                x11_surface,
+                role_target,
+                &state.client_state,
+                state.compositor_state.decoration_behavior,
+            )
+            .location(loc!())?;
+        xwayland_surface.parent_id.clone()
+    };
 
     if let Some(parent_id) = assigned_parent_id
         && parent_id != surface.id()
@@ -984,6 +957,29 @@ pub fn commit_inner(
         );
         parent_xwayland_surface.children.insert(surface.id());
     }
+
+    // Flush any queued buffer if this surface is already configured and ready;
+    // newly created toplevels and popups flush their queued buffer once the
+    // host sends their initial configure in response to `set_role`'s commit.
+    if let Some(xwayland_surface) = state.surfaces.get_mut(&surface.id())
+        && xwayland_surface.ready()
+        && !xwayland_surface.buffer_attached
+        && xwayland_surface.buffer.is_some()
+    {
+        xwayland_surface.commit_buffer(&state.client_state.qh);
+    }
+
+    Ok(())
+}
+
+#[instrument(skip(state), level = "debug")]
+pub fn commit_inner(
+    surface: &WlSurface,
+    surface_data: &SurfaceData,
+    state: &mut WprsState,
+) -> Result<()> {
+    let mut guard = surface_data.cached_state.get::<SurfaceAttributes>();
+    let surface_attributes = guard.current();
 
     let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
 
@@ -1055,9 +1051,6 @@ pub fn commit_inner(
     if xwayland_surface.ready() {
         xwayland_surface.frame(&state.client_state.qh);
         xwayland_surface.try_draw_buffer();
-    }
-
-    if xwayland_surface.ready() || xwayland_surface.needs_configure() {
         xwayland_surface.commit();
     }
 
