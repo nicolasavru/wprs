@@ -31,6 +31,7 @@ use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::compositor::SubsurfaceCachedState;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::SurfaceData;
+use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::viewporter::ViewportCachedState;
 
 use super::ClientState;
@@ -76,31 +77,42 @@ impl CompositorHandler for WprsServerState {
 }
 
 #[instrument(ret, level = "debug")]
-pub fn get_child_positions(surface: &WlSurface) -> Vec<SubsurfacePosition> {
-    compositor::get_children(surface)
-        .iter()
-        .map(|child| {
-            compositor::with_states(child, |surface_data| SubsurfacePosition {
-                id: WlSurfaceId::from_surface_data(surface_data),
-                position: Point::from_smithay(
+pub(crate) fn get_surface_z_order(surface: &WlSurface) -> Vec<SubsurfacePosition> {
+    let mut surface_order = Vec::new();
+    // `with_surface_tree_upward` iterates `PrivateSurfaceData::children`
+    // bottom-to-top (deepest to topmost), including `surface` itself in its
+    // true stacking position relative to its direct children. Returning
+    // `SkipChildren` at depth 1 skips grandchildren while still running the
+    // processor on each direct child.
+    compositor::with_surface_tree_upward(
+        surface,
+        true,
+        |_s, _data, &is_root| {
+            if is_root {
+                TraversalAction::DoChildren(false)
+            } else {
+                TraversalAction::SkipChildren
+            }
+        },
+        |_s, surface_data, &is_root| {
+            let position = if is_root {
+                (0, 0).into()
+            } else {
+                Point::from_smithay(
                     surface_data
                         .cached_state
                         .get::<SubsurfaceCachedState>()
                         .pending()
                         .location,
-                ),
-            })
-        })
-        .collect()
-}
-
-pub(crate) fn get_surface_z_order(surface: &WlSurface) -> Vec<SubsurfacePosition> {
-    let mut surface_order = get_child_positions(surface);
-    // TODO: get actual surface position, for now put it at the end
-    surface_order.push(SubsurfacePosition {
-        id: WlSurfaceId::from_surface(surface),
-        position: (0, 0).into(),
-    });
+                )
+            };
+            surface_order.push(SubsurfacePosition {
+                id: WlSurfaceId::from_surface_data(surface_data),
+                position,
+            });
+        },
+        |_, _, _| true,
+    );
     surface_order
 }
 

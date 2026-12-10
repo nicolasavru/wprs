@@ -4105,3 +4105,359 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
     assert_eq!(cd.popup_done_count, 1);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_subsurface_parent_z_order_and_nested_subsurfaces_wire() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use smithay::reexports::calloop::EventLoop;
+    use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+    use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+    use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+    use crate::serialization::RecvType;
+    use crate::serialization::Serializer;
+    use crate::serialization::wayland::SubsurfacePosition;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+
+    #[derive(Default)]
+    struct ZOrderClientData {
+        compositor: Option<WlCompositor>,
+        subcompositor: Option<WlSubcompositor>,
+        xdg_wm_base: Option<XdgWmBase>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for ZOrderClientData {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
+                    },
+                    "wl_subcompositor" => {
+                        state.subcompositor = Some(registry.bind::<WlSubcompositor, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                    },
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base =
+                            Some(registry.bind::<XdgWmBase, _, _>(name, version.min(6), qh, ()));
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for ZOrderClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Dispatch<WlCompositor, ()> for ZOrderClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &WlCompositor,
+            _event: <WlCompositor as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<WlSubcompositor, ()> for ZOrderClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &WlSubcompositor,
+            _event: <WlSubcompositor as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<WlSubsurface, ()> for ZOrderClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &WlSubsurface,
+            _event: <WlSubsurface as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ClientWlSurface, ()> for ZOrderClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &ClientWlSurface,
+            _event: <ClientWlSurface as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<XdgWmBase, ()> for ZOrderClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &XdgWmBase,
+            _event: <XdgWmBase as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for ZOrderClientData {
+        fn event(
+            _state: &mut Self,
+            proxy: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                proxy.ack_configure(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ZOrderClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &xdg_toplevel::XdgToplevel,
+            _event: xdg_toplevel::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let (serializer, rx) = Serializer::new_test();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    state.handle_event(RecvType::Connected);
+    while rx.try_recv().is_ok() {}
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+        )
+        .unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut eq = conn.new_event_queue::<ZOrderClientData>();
+    let qh = eq.handle();
+    let mut cd = ZOrderClientData::default();
+    let _reg = conn.display().get_registry(&qh, ());
+
+    let roundtrip = |display: &mut Display<WprsServerState>,
+                     state: &mut WprsServerState,
+                     conn: &Connection,
+                     eq: &mut EventQueue<ZOrderClientData>,
+                     cd: &mut ZOrderClientData| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&eq.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(state).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(cd).unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+        }
+    };
+    let drain_requests = || {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let SendType::Object(req) = msg {
+                out.push(req);
+            }
+        }
+        out
+    };
+    let server_sid = |state: &WprsServerState, surface: &ClientWlSurface| {
+        let pid = surface.id().protocol_id();
+        state
+            .object_map
+            .iter()
+            .find_map(|(&sid, oid)| (oid.protocol_id() == pid).then_some(sid))
+            .expect("surface registered")
+    };
+
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let compositor = cd.compositor.clone().unwrap();
+    let subcompositor = cd.subcompositor.clone().unwrap();
+    let wm_base = cd.xdg_wm_base.clone().unwrap();
+
+    let p = compositor.create_surface(&qh, ());
+    let p_xdg = wm_base.get_xdg_surface(&p, &qh, ());
+    let _p_toplevel = p_xdg.get_toplevel(&qh, ());
+    let c1 = compositor.create_surface(&qh, ());
+    let c2 = compositor.create_surface(&qh, ());
+    let c3 = compositor.create_surface(&qh, ());
+    let gc = compositor.create_surface(&qh, ());
+
+    let sub_c1 = subcompositor.get_subsurface(&c1, &p, &qh, ());
+    sub_c1.set_position(10, 20);
+    let sub_c2 = subcompositor.get_subsurface(&c2, &p, &qh, ());
+    sub_c2.set_position(30, 40);
+    let sub_c3 = subcompositor.get_subsurface(&c3, &p, &qh, ());
+    sub_c3.set_position(50, 60);
+    // Nested grandchild under `c1` must NOT appear in `p`'s direct z-order.
+    let sub_gc = subcompositor.get_subsurface(&gc, &c1, &qh, ());
+    sub_gc.set_position(7, 8);
+
+    gc.commit();
+    c1.commit();
+    c2.commit();
+    c3.commit();
+    p.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+
+    let p_id = server_sid(&state, &p);
+    let c1_id = server_sid(&state, &c1);
+    let c2_id = server_sid(&state, &c2);
+    let c3_id = server_sid(&state, &c3);
+    let gc_id = server_sid(&state, &gc);
+    let sp = |id, x, y| SubsurfacePosition {
+        id,
+        position: (x, y).into(),
+    };
+
+    let last_z_order = |reqs: &[Request], target_sid: WlSurfaceId| {
+        reqs.iter()
+            .rev()
+            .find_map(|req| match req {
+                Request::Surface(SurfaceRequest {
+                    surface,
+                    payload: SurfaceRequestPayload::Commit(st),
+                }) if surface.surface == target_sid => Some(st.z_ordered_children.clone()),
+                _ => None,
+            })
+            .expect("expected Commit for surface")
+    };
+
+    // 1. Default stacking order: new subsurfaces stack above parent bottom-to-top.
+    let reqs = drain_requests();
+    assert_eq!(
+        last_z_order(&reqs, p_id),
+        vec![
+            sp(p_id, 0, 0),
+            sp(c1_id, 10, 20),
+            sp(c2_id, 30, 40),
+            sp(c3_id, 50, 60),
+        ]
+    );
+    assert_eq!(
+        last_z_order(&reqs, c1_id),
+        vec![sp(c1_id, 0, 0), sp(gc_id, 7, 8)]
+    );
+
+    // 2. Place `c1` below `p`, `c2` below `c1`, and `gc` below `c1`.
+    sub_c1.place_below(&p);
+    sub_c2.place_below(&c1);
+    sub_gc.place_below(&c1);
+    c1.commit();
+    p.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+
+    let reqs = drain_requests();
+    assert_eq!(
+        last_z_order(&reqs, p_id),
+        vec![
+            sp(c2_id, 30, 40),
+            sp(c1_id, 10, 20),
+            sp(p_id, 0, 0),
+            sp(c3_id, 50, 60),
+        ]
+    );
+    assert_eq!(
+        last_z_order(&reqs, c1_id),
+        vec![sp(gc_id, 7, 8), sp(c1_id, 0, 0)]
+    );
+
+    // 3. Reorder siblings across parent: `c3` below `p`, `c1` above `p` ->
+    //    `[c2, c3, p, c1]`.
+    sub_c3.place_below(&p);
+    sub_c1.place_above(&p);
+    p.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+
+    let reqs = drain_requests();
+    let expected_p_order = vec![
+        sp(c2_id, 30, 40),
+        sp(c3_id, 50, 60),
+        sp(p_id, 0, 0),
+        sp(c1_id, 10, 20),
+    ];
+    assert_eq!(last_z_order(&reqs, p_id), expected_p_order);
+
+    // 4. Reconnect `sync_surface_tree` preserves exact stacking order for
+    //    both parent and nested child without mixing grandchildren.
+    state.handle_event(RecvType::Connected);
+    let sync_reqs = drain_requests();
+    assert_eq!(last_z_order(&sync_reqs, p_id), expected_p_order);
+    assert_eq!(
+        last_z_order(&sync_reqs, c1_id),
+        vec![sp(gc_id, 7, 8), sp(c1_id, 0, 0)]
+    );
+}
