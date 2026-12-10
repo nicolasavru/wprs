@@ -1,0 +1,339 @@
+// Copyright 2024 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Compositor surface commit and subsurface handlers.
+
+use std::mem;
+use std::time::Duration;
+
+use smithay::backend::renderer::utils::on_commit_buffer_handler;
+use smithay::reexports::calloop::timer::TimeoutAction;
+use smithay::reexports::calloop::timer::Timer;
+use smithay::reexports::wayland_server::Client;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::wayland::compositor;
+use smithay::wayland::compositor::BufferAssignment as SmithayBufferAssignment;
+use smithay::wayland::compositor::CompositorClientState;
+use smithay::wayland::compositor::CompositorHandler;
+use smithay::wayland::compositor::CompositorState;
+use smithay::wayland::compositor::SubsurfaceCachedState;
+use smithay::wayland::compositor::SurfaceAttributes;
+use smithay::wayland::compositor::SurfaceData;
+use smithay::wayland::viewporter::ViewportCachedState;
+
+use super::ClientState;
+use super::xdg_shell::set_xdg_surface_attributes;
+use super::xdg_shell::set_xdg_toplevel_attributes;
+use crate::compositor_utils;
+use crate::prelude::*;
+use crate::serialization::Request;
+use crate::serialization::SendType;
+use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::Role;
+use crate::serialization::wayland::SubSurfaceState;
+use crate::serialization::wayland::SubsurfacePosition;
+use crate::serialization::wayland::SurfaceRequest;
+use crate::serialization::wayland::SurfaceRequestPayload;
+use crate::serialization::wayland::SurfaceState;
+use crate::serialization::wayland::Transform;
+use crate::serialization::wayland::WlSurfaceId;
+use crate::server::DrainedDirtySync;
+use crate::server::LockedSurfaceState;
+use crate::server::WprsServerState;
+
+impl CompositorHandler for WprsServerState {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor_state
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client.get_data::<ClientState>().unwrap().compositor_state
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn commit(&mut self, surface: &WlSurface) {
+        commit(surface, self).log_and_ignore(loc!());
+    }
+}
+
+#[instrument(ret, level = "debug")]
+pub fn get_child_positions(surface: &WlSurface) -> Vec<SubsurfacePosition> {
+    compositor::get_children(surface)
+        .iter()
+        .map(|child| {
+            compositor::with_states(child, |surface_data| SubsurfacePosition {
+                id: WlSurfaceId::from_surface_data(surface_data),
+                position: surface_data
+                    .cached_state
+                    .get::<SubsurfaceCachedState>()
+                    .pending()
+                    .location
+                    .into(),
+            })
+        })
+        .collect()
+}
+
+#[instrument(skip_all, level = "debug")]
+pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
+    let surface_order = get_child_positions(surface);
+
+    // TODO: https://github.com/Smithay/smithay/issues/538 - move into commit.
+    let parent = compositor::get_parent(surface);
+    let sync = parent.is_some() && compositor::is_sync_subsurface(surface);
+    let parent_id = parent.as_ref().map(WlSurfaceId::new);
+    let surface_id = WlSurfaceId::new(surface);
+
+    // Smithay's `Transaction::apply` commits synchronized descendants before
+    // their desynchronized parent: each sync descendant sends its buffer/Commit
+    // and marks `sync_tree`, and the desync parent drains those marks here to
+    // force `Commit(parent)` so `wprsc`'s `commit_sync_children` flushes them.
+    let drained_dirty = if sync {
+        DrainedDirtySync::empty()
+    } else if let Some(session) = state.session.as_mut() {
+        session.sync_tree.drain_dirty_descendants(surface)
+    } else {
+        DrainedDirtySync::empty()
+    };
+    let children_dirty = !drained_dirty.is_empty();
+
+    let res = state
+        .insert_surface(surface)
+        .location(loc!())
+        .and_then(|()| {
+            compositor::with_states(surface, |surface_data| {
+                commit_impl(
+                    surface,
+                    surface_data,
+                    state,
+                    sync,
+                    parent_id,
+                    surface_order,
+                    children_dirty,
+                )
+            })
+            .location(loc!())
+        });
+    let sent = match res {
+        Ok(sent) => sent,
+        Err(err) => {
+            // Restore drained descendant marks so an errored parent commit does
+            // not leave already-applied sync children unflushed.
+            if let Some(session) = state.session.as_mut() {
+                session.sync_tree.restore_dirty(drained_dirty);
+            }
+            return Err(err);
+        },
+    };
+    if let Some(session) = state.session.as_mut() {
+        session
+            .sync_tree
+            .record_commit_outcome(surface_id, sync, sent);
+    }
+    on_commit_buffer_handler::<WprsServerState>(surface);
+    Ok(())
+}
+
+// TODO: maybe make these methods on the relevant states
+
+#[instrument(skip_all, level = "debug")]
+pub fn set_regions(surface_attributes: &SurfaceAttributes, surface_state: &mut SurfaceState) {
+    surface_state.input_region = surface_attributes.input_region.as_ref().map(Into::into);
+    surface_state.opaque_region = surface_attributes.opaque_region.as_ref().map(Into::into);
+}
+
+#[instrument(skip_all, level = "debug")]
+pub fn set_transformation(
+    surface_attributes: &SurfaceAttributes,
+    surface_state: &mut SurfaceState,
+) {
+    surface_state.buffer_scale = surface_attributes.buffer_scale;
+    surface_state.buffer_transform = Some(surface_attributes.buffer_transform.into());
+}
+
+pub fn set_viewport_state(viewport_state: &ViewportCachedState, surface_state: &mut SurfaceState) {
+    surface_state.viewport_state = Some(viewport_state.into());
+}
+
+#[allow(clippy::iter_with_drain)]
+#[instrument(skip(state), level = "debug")]
+pub fn commit_impl(
+    surface: &WlSurface,
+    surface_data: &SurfaceData,
+    state: &mut WprsServerState,
+    sync: bool,
+    parent_id: Option<WlSurfaceId>,
+    surface_order: Vec<SubsurfacePosition>,
+    children_dirty: bool,
+) -> Result<bool> {
+    let surface_state = &mut surface_data
+        .data_map
+        .get::<LockedSurfaceState>()
+        .location(loc!())?
+        .0
+        .lock()
+        .unwrap();
+    let prev_without_buffer = surface_state.clone_without_buffer();
+
+    if matches!(surface_data.role, Some("subsurface")) && surface_state.role.is_none() {
+        // TODO: figure out why some subsurfaces don't have parents. Probably a
+        // race condition related to commits and other events.
+        // let parent = parent.unwrap();  // every subsurface has a parent
+        if let Some(parent_id) = parent_id {
+            surface_state.role = Some(Role::SubSurface(SubSurfaceState::new(parent_id)));
+        } else {
+            debug!("NO PARENT FOR SUBSURFACE {:?}", surface_state)
+        }
+    }
+
+    surface_state.z_ordered_children = surface_order;
+
+    // TODO: get actual surface position, for now put it at the end
+    surface_state.z_ordered_children.push(SubsurfacePosition {
+        id: WlSurfaceId::from_surface_data(surface_data),
+        position: (0, 0).into(),
+    });
+
+    let mut guard = surface_data.cached_state.get::<ViewportCachedState>();
+    let viewport_state = guard.current();
+
+    let mut guard = surface_data.cached_state.get::<SurfaceAttributes>();
+    let surface_attributes = guard.current();
+    let mut frame_callbacks = mem::take(&mut surface_attributes.frame_callbacks);
+
+    if !frame_callbacks.is_empty() {
+        let surface = surface.clone();
+        state
+            .lh
+            .insert_source(
+                Timer::from_duration(
+                    state
+                        .frame_interval
+                        // "The server should give some time for the client to
+                        // draw and commit after sending the frame callback
+                        // events to let it hit the next output refresh."
+                        .saturating_sub(Duration::from_millis(2)),
+                ),
+                move |_, _, state| {
+                    if !surface.is_alive() {
+                        return TimeoutAction::Drop;
+                    }
+
+                    if state.is_connected() {
+                        // We can't use into_iter() because we can't move
+                        // frame_callbacks because this is a FnMut. However, this
+                        // works because this branch will only ever be taken once.
+                        for callback in frame_callbacks.drain(..) {
+                            debug!(
+                                "Sending callback for surface {:?}: {:?}",
+                                surface.id(),
+                                callback.id()
+                            );
+                            callback.done(state.start_time.elapsed().as_millis() as u32);
+                        }
+                        TimeoutAction::Drop
+                    } else {
+                        TimeoutAction::ToDuration(state.frame_interval)
+                    }
+                },
+            )
+            .expect("timer registration should never fail");
+    }
+
+    set_regions(surface_attributes, surface_state);
+    set_transformation(surface_attributes, surface_state);
+    set_viewport_state(viewport_state, surface_state);
+    set_xdg_surface_attributes(surface_data, surface_state);
+
+    match &mut surface_state.role {
+        Some(Role::Cursor(_)) => {},
+        Some(Role::SubSurface(subsurface_state)) => {
+            subsurface_state.sync = sync;
+            subsurface_state.location = surface_data
+                .cached_state
+                .get::<SubsurfaceCachedState>()
+                .pending()
+                .location
+                .into();
+        },
+        Some(Role::XdgToplevel(toplevel_state)) => {
+            set_xdg_toplevel_attributes(surface_data, toplevel_state).location(loc!())?;
+        },
+        Some(Role::XdgPopup(_)) => {},
+        None => {},
+    }
+
+    // This needs to be a clone_without_buffer, the extra copy of the buffer
+    // data arc will cause a deadlock otherwise.
+    let mut surface_state_to_send = surface_state.clone_without_buffer();
+
+    // TODO: make a function and dedupe with compositor.rs.
+    debug!("buffer assignment: {:?}", &surface_attributes.buffer);
+    match &surface_attributes.buffer {
+        Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
+            compositor_utils::with_buffer_contents(buffer, |data, spec| {
+                surface_state.set_buffer(&spec, data, &mut state.compressor)
+            })
+            .location(loc!())?
+            .location(loc!())?;
+
+            let raw_buffer_to_send = surface_state_to_send
+                .update_with_external_buffer(&surface_state.buffer)
+                .location(loc!())?;
+
+            state
+                .serializer
+                .writer()
+                .send(SendType::RawBuffer(raw_buffer_to_send));
+        },
+        Some(SmithayBufferAssignment::Removed) => {
+            surface_state.buffer = None;
+            surface_state_to_send.buffer = Some(BufferAssignment::Removed);
+        },
+        None => {
+            if (surface_state_to_send == prev_without_buffer) && !children_dirty {
+                return Ok(false);
+            }
+        },
+    }
+
+    let buffer_size = surface_state
+        .buffer
+        .as_ref()
+        .and_then(BufferAssignment::as_new)
+        .map(|buffer| (buffer.metadata.width, buffer.metadata.height));
+    let raw_damage = mem::take(&mut surface_attributes.damage);
+    let damage = compositor_utils::damage_to_buffer_rects(
+        &raw_damage,
+        surface_state.buffer_scale,
+        surface_state
+            .buffer_transform
+            .unwrap_or(Transform::Normal)
+            .into(),
+        surface_state.viewport_state.as_ref(),
+        buffer_size,
+    );
+    surface_state_to_send.damage = Some(damage);
+
+    let surface = surface_state_to_send.client_surface();
+    state
+        .serializer
+        .writer()
+        .send(SendType::Object(Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+        })));
+    Ok(true)
+}
