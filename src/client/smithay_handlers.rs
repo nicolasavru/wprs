@@ -52,6 +52,10 @@ use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
+use smithay_client_toolkit::reexports::client::WEnum;
+use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1;
+use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1;
+use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use smithay_client_toolkit::reexports::protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
 use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
 use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1;
@@ -110,6 +114,7 @@ use tracing::Span;
 use crate::args;
 use crate::client::ActivationTokenData;
 use crate::client::HostAlphaModifierManager;
+use crate::client::HostBackgroundEffectManager;
 use crate::client::HostDataControlDevice;
 use crate::client::HostIdleInhibitManager;
 use crate::client::HostIdleNotifier;
@@ -1304,6 +1309,7 @@ smithay_client_toolkit::delegate_registry!(WprsClientState);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpViewporter);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpAlphaModifierV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpAlphaModifierSurfaceV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtBackgroundEffectSurfaceV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpFractionalScaleManagerV1);
@@ -1334,6 +1340,7 @@ impl ProvidesRegistryState for WprsClientState {
         OutputState,
         SeatState,
         HostAlphaModifierManager,
+        HostBackgroundEffectManager,
         HostPointerGesturesManager,
         HostRelativePointerManager,
         HostPointerConstraintsManager,
@@ -1535,5 +1542,26 @@ impl Dispatch<XdgActivationTokenV1, ActivationTokenData> for WprsClientState {
                 request_id: data.request_id,
                 token,
             }));
+    }
+}
+
+impl Dispatch<ExtBackgroundEffectManagerV1, ()> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        proxy: &ExtBackgroundEffectManagerV1,
+        event: ext_background_effect_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let ext_background_effect_manager_v1::Event::Capabilities { flags } = event else {
+            return;
+        };
+        let raw_bits = match flags {
+            WEnum::Value(value) => value.bits(),
+            WEnum::Unknown(raw) => raw,
+        };
+        state.on_background_effect_capabilities(proxy, raw_bits);
     }
 }

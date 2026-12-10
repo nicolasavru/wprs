@@ -398,3 +398,47 @@ fn test_subsurface_cycles_and_disconnect_drop_order() {
         "subsurfaces must all be destroyed before any parent surface: {ops:?}"
     );
 }
+
+#[test]
+fn test_collect_sync_subsurface_commit_order_sync_chains_and_cycle_guard() {
+    let s1 = WlSurfaceId(1);
+    let s2 = WlSurfaceId(2);
+    let s3 = WlSurfaceId(3);
+    let s4 = WlSurfaceId(4);
+    let s5 = WlSurfaceId(5);
+
+    // Empty updated set produces zero commits.
+    assert_eq!(
+        collect_sync_subsurface_commit_order(&[], 4, |_| None),
+        vec![]
+    );
+
+    // Sync chain: s3 (sync) -> s2 (sync) -> s1 (desync); s4 is desync under s1;
+    // s5 is an unrelated toplevel.
+    let sync_parents = HashMap::from([(s3, s2), (s2, s1)]);
+    let lookup = |id: WlSurfaceId| sync_parents.get(&id).copied();
+
+    // Updating only the deepest sync child commits child -> sync parent -> desync root.
+    assert_eq!(
+        collect_sync_subsurface_commit_order(&[s3], 5, lookup),
+        vec![s3, s2, s1]
+    );
+
+    // Updating root and child in reverse order still commits bottom-up without duplicates.
+    assert_eq!(
+        collect_sync_subsurface_commit_order(&[s1, s3, s5, s1], 5, lookup),
+        vec![s3, s2, s1, s5]
+    );
+
+    // Updating a desync subsurface commits only that subsurface, not its parent.
+    assert_eq!(
+        collect_sync_subsurface_commit_order(&[s4], 5, lookup),
+        vec![s4]
+    );
+
+    // Defensive cycle guard terminates cleanly even on cyclic parent links.
+    let cyclic = HashMap::from([(s1, s2), (s2, s1)]);
+    let cyclic_order =
+        collect_sync_subsurface_commit_order(&[s1], 2, |id| cyclic.get(&id).copied());
+    assert_eq!(cyclic_order, vec![s1, s2]);
+}

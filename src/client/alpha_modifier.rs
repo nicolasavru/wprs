@@ -15,9 +15,6 @@
 //! Host `wp_alpha_modifier_v1` client wrapper, pure transition planning, and
 //! dynamic registry handler for `wprsc`.
 
-use std::cmp::Reverse;
-use std::collections::HashSet;
-
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
@@ -30,7 +27,6 @@ use smithay_client_toolkit::registry::RegistryState;
 
 use crate::client::WprsClientState;
 use crate::prelude::*;
-use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::wayland::normalize_alpha_multiplier;
 
 #[cfg(test)]
@@ -69,55 +65,6 @@ pub(crate) fn plan_alpha_modifier_update(
         (Some(_), None) => AlphaModifierAction::DestroySurface,
         (None, None) => unreachable!(),
     }
-}
-
-/// Computes a deterministic bottom-up `wl_surface.commit()` order for surfaces
-/// whose host alpha multiplier was freshly materialized (e.g., on dynamic
-/// `wp_alpha_modifier_v1` global re-advertisement).
-///
-/// `sync_parent_of(id)` returns `Some(parent)` only when `id` is a synchronized
-/// subsurface whose pending state requires `parent` to commit before taking
-/// effect. Every synchronized child precedes its ancestors so one pass flushes
-/// arbitrary synchronized subsurface chains without duplicate commits.
-pub(crate) fn collect_alpha_modifier_commit_order<F>(
-    updated: &[WlSurfaceId],
-    max_depth: usize,
-    sync_parent_of: F,
-) -> Vec<WlSurfaceId>
-where
-    F: Fn(WlSurfaceId) -> Option<WlSurfaceId>,
-{
-    let mut to_commit = HashSet::new();
-    for &id in updated {
-        let mut cur = id;
-        for _ in 0..=max_depth {
-            if !to_commit.insert(cur) {
-                break;
-            }
-            let Some(parent) = sync_parent_of(cur) else {
-                break;
-            };
-            cur = parent;
-        }
-    }
-
-    let mut ordered: Vec<(usize, WlSurfaceId)> = to_commit
-        .into_iter()
-        .map(|id| {
-            let mut depth = 0usize;
-            let mut cur = id;
-            while depth < max_depth {
-                let Some(parent) = sync_parent_of(cur) else {
-                    break;
-                };
-                depth += 1;
-                cur = parent;
-            }
-            (depth, id)
-        })
-        .collect();
-    ordered.sort_by_key(|&(depth, id)| (Reverse(depth), id.0));
-    ordered.into_iter().map(|(_, id)| id).collect()
 }
 
 /// RAII wrapper around a host `wp_alpha_modifier_surface_v1` proxy that sends

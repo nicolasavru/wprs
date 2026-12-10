@@ -31,6 +31,10 @@ use crossbeam_channel::Receiver;
 use nix::fcntl::OFlag;
 use nix::unistd;
 use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::wayland_protocols::ext::background_effect::v1::server::ext_background_effect_manager_v1 as server_be_mgr;
+use smithay::reexports::wayland_protocols::ext::background_effect::v1::server::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1 as ServerBackgroundEffectManager;
+use smithay::reexports::wayland_protocols::ext::background_effect::v1::server::ext_background_effect_surface_v1 as server_be_surface;
+use smithay::reexports::wayland_protocols::ext::background_effect::v1::server::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1 as ServerBackgroundEffectSurface;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_device_v1 as server_ext_dc_device;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_device_v1::ExtDataControlDeviceV1 as ServerExtDcDevice;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_manager_v1 as server_ext_dc_mgr;
@@ -558,6 +562,22 @@ enum HostXdgDialogLifecycleReq {
     FixesDestroyRegistry,
 }
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum HostBackgroundEffectLifecycleReq {
+    ManagerBind,
+    GetBackgroundEffect(u32),
+    SetBlurRegion {
+        surface_id: u32,
+        region: Option<wayland::Region>,
+    },
+    RegionDestroy,
+    SurfaceDestroy(u32),
+    ManagerDestroy,
+    WlSurfaceCommit(u32),
+    WlSurfaceDestroy(u32),
+    FixesDestroyRegistry,
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum HostKeyboardShortcutsInhibitLifecycleReq {
     Create { surface_id: u32, seat_id: u32 },
@@ -657,6 +677,10 @@ struct MockHostState {
     am_global: Option<ServerGlobalId>,
     am_proxies: Vec<(u32, ServerAlphaModifierSurface)>,
     am_lifecycle: Vec<HostAlphaModifierLifecycleReq>,
+    be_global: Option<ServerGlobalId>,
+    be_managers: Vec<ServerBackgroundEffectManager>,
+    be_proxies: Vec<(u32, ServerBackgroundEffectSurface)>,
+    be_lifecycle: Vec<HostBackgroundEffectLifecycleReq>,
     toplevel_tag_global: Option<ServerGlobalId>,
     toplevel_tag_reqs: Vec<HostToplevelTagReq>,
     xdg_dialog_global: Option<ServerGlobalId>,
@@ -1157,6 +1181,11 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                     .am_lifecycle
                     .push(HostAlphaModifierLifecycleReq::WlSurfaceCommit(surface_id));
                 state
+                    .be_lifecycle
+                    .push(HostBackgroundEffectLifecycleReq::WlSurfaceCommit(
+                        surface_id,
+                    ));
+                state
                     .toplevel_tag_reqs
                     .push(HostToplevelTagReq::WlSurfaceCommit(surface_id));
                 state
@@ -1196,6 +1225,11 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                 state
                     .am_lifecycle
                     .push(HostAlphaModifierLifecycleReq::WlSurfaceDestroy(surface_id));
+                state
+                    .be_lifecycle
+                    .push(HostBackgroundEffectLifecycleReq::WlSurfaceDestroy(
+                        surface_id,
+                    ));
                 state
                     .fixes_lifecycle
                     .push(HostFixesLifecycleReq::WlSurfaceDestroy(surface_id));
@@ -1307,6 +1341,9 @@ impl ServerDispatch<ServerWlRegion, MockRegionRects> for MockHostState {
             },
             server_region::Request::Destroy => {
                 state.regions_destroyed += 1;
+                state
+                    .be_lifecycle
+                    .push(HostBackgroundEffectLifecycleReq::RegionDestroy);
             },
             _ => {},
         }
@@ -2471,6 +2508,9 @@ impl ServerDispatch<ServerWlFixes, ()> for MockHostState {
                 state
                     .xdg_dialog_lifecycle
                     .push(HostXdgDialogLifecycleReq::FixesDestroyRegistry);
+                state
+                    .be_lifecycle
+                    .push(HostBackgroundEffectLifecycleReq::FixesDestroyRegistry);
                 dh.backend_handle()
                     .destroy_object::<Self>(&registry.id())
                     .expect("MockHostState destroy_object(registry) must succeed.");
@@ -2632,6 +2672,108 @@ impl ServerDispatch<ServerXdgDialog, u32> for MockHostState {
                 state
                     .xdg_dialog_lifecycle
                     .push(HostXdgDialogLifecycleReq::DialogDestroy(surface_id));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl GlobalDispatch<ServerBackgroundEffectManager, u32> for MockHostState {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerBackgroundEffectManager>,
+        &initial_caps: &u32,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        mgr.capabilities(server_be_mgr::Capability::from_bits_retain(initial_caps));
+        state.be_managers.push(mgr);
+        state
+            .be_lifecycle
+            .push(HostBackgroundEffectLifecycleReq::ManagerBind);
+    }
+}
+
+impl ServerDispatch<ServerBackgroundEffectManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &ServerBackgroundEffectManager,
+        request: server_be_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_be_mgr::Request::GetBackgroundEffect { id, surface } => {
+                let surface_id = surface.id().protocol_id();
+                if state
+                    .be_proxies
+                    .iter()
+                    .any(|(s, p)| *s == surface_id && p.is_alive())
+                {
+                    resource.post_error(
+                        server_be_mgr::Error::BackgroundEffectExists,
+                        "wl_surface already has an ext_background_effect_surface_v1",
+                    );
+                    data_init.init(id, (surface_id, surface.downgrade()));
+                    return;
+                }
+                state
+                    .be_lifecycle
+                    .push(HostBackgroundEffectLifecycleReq::GetBackgroundEffect(
+                        surface_id,
+                    ));
+                let proxy = data_init.init(id, (surface_id, surface.downgrade()));
+                state.be_proxies.push((surface_id, proxy));
+            },
+            server_be_mgr::Request::Destroy => {
+                state.be_managers.retain(|mgr| mgr != resource);
+                state
+                    .be_lifecycle
+                    .push(HostBackgroundEffectLifecycleReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerBackgroundEffectSurface, (u32, ServerWeak<ServerWlSurface>)>
+    for MockHostState
+{
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &ServerBackgroundEffectSurface,
+        request: server_be_surface::Request,
+        (surface_id, weak_surface): &(u32, ServerWeak<ServerWlSurface>),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        let surface_id = *surface_id;
+        match request {
+            server_be_surface::Request::SetBlurRegion { region } => {
+                if weak_surface.upgrade().is_err() {
+                    resource.post_error(
+                        server_be_surface::Error::SurfaceDestroyed,
+                        "wl_surface was destroyed before set_blur_region",
+                    );
+                    return;
+                }
+                state
+                    .be_lifecycle
+                    .push(HostBackgroundEffectLifecycleReq::SetBlurRegion {
+                        surface_id,
+                        region: snapshot_mock_region(region),
+                    });
+            },
+            server_be_surface::Request::Destroy => {
+                state
+                    .be_lifecycle
+                    .push(HostBackgroundEffectLifecycleReq::SurfaceDestroy(surface_id));
+                state.be_proxies.retain(|(_, p)| p != resource);
             },
             _ => {},
         }
@@ -3471,6 +3613,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             false,
             false,
             None,
@@ -3499,6 +3642,7 @@ impl ClientDndHarness {
         advertise_pointer_warp: bool,
         advertise_fixes: bool,
         advertise_alpha_modifier: bool,
+        background_effect_caps: Option<u32>,
         advertise_toplevel_tag: bool,
         advertise_xdg_dialog: bool,
         tablet_version: Option<u32>,
@@ -3565,6 +3709,9 @@ impl ClientDndHarness {
             advertise_fixes.then(|| dh.create_global::<MockHostState, ServerWlFixes, _>(1, ()));
         let am_global = advertise_alpha_modifier
             .then(|| dh.create_global::<MockHostState, ServerAlphaModifierManager, _>(1, ()));
+        let be_global = background_effect_caps.map(|caps| {
+            dh.create_global::<MockHostState, ServerBackgroundEffectManager, _>(1, caps)
+        });
         let toplevel_tag_global = advertise_toplevel_tag
             .then(|| dh.create_global::<MockHostState, ServerToplevelTagManager, _>(1, ()));
         let xdg_dialog_global = advertise_xdg_dialog
@@ -3593,6 +3740,7 @@ impl ClientDndHarness {
             pw_global,
             fixes_global,
             am_global,
+            be_global,
             toplevel_tag_global,
             xdg_dialog_global,
             tablet_global,
@@ -3693,6 +3841,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             false,
             false,
             None,
@@ -3721,6 +3870,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             false,
             false,
             None,
@@ -3749,6 +3899,39 @@ impl ClientDndHarness {
             false,
             false,
             advertise_alpha_modifier,
+            None,
+            false,
+            false,
+            None,
+            7,
+            false,
+        )
+        .0
+    }
+
+    fn new_with_background_effect(
+        background_effect_caps: Option<u32>,
+        advertise_fixes: bool,
+    ) -> Self {
+        Self::new_with_options_and_seat(
+            HostDataControlMode::None,
+            5,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            advertise_fixes,
+            false,
+            background_effect_caps,
             false,
             false,
             None,
@@ -3777,6 +3960,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             advertise_toplevel_tag,
             false,
             None,
@@ -3805,6 +3989,7 @@ impl ClientDndHarness {
             false,
             advertise_fixes,
             false,
+            None,
             false,
             advertise_xdg_dialog,
             None,
@@ -3833,6 +4018,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             false,
             false,
             None,
@@ -3861,6 +4047,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             false,
             false,
             tablet_version,
@@ -3889,6 +4076,7 @@ impl ClientDndHarness {
             advertise_pointer_warp,
             false,
             false,
+            None,
             false,
             false,
             None,
@@ -3917,6 +4105,7 @@ impl ClientDndHarness {
             advertise_pointer_warp,
             advertise_fixes,
             false,
+            None,
             false,
             false,
             None,
@@ -4470,6 +4659,36 @@ impl ClientDndHarness {
 
     fn remove_xdg_dialog_global(&mut self) {
         if let Some(global) = self.host.xdg_dialog_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
+    fn publish_background_effect_global(&mut self, initial_caps: u32) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerBackgroundEffectManager, _>(1, initial_caps);
+        self.host.be_global = Some(global);
+        self.sync();
+        self.sync();
+        self.sync();
+    }
+
+    fn send_background_effect_capabilities(&mut self, raw_bits: u32) {
+        let caps = server_be_mgr::Capability::from_bits_retain(raw_bits);
+        for mgr in &self.host.be_managers {
+            if mgr.is_alive() {
+                mgr.capabilities(caps);
+            }
+        }
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_background_effect_global(&mut self) {
+        if let Some(global) = self.host.be_global.take() {
             self.display.handle().remove_global::<MockHostState>(global);
             self.sync();
             self.sync();
@@ -5811,6 +6030,7 @@ fn make_client_surface_state(
         viewport_state: None,
         content_type: wayland::ContentType::None,
         alpha_multiplier: None,
+        blur_region: None,
         xdg_surface_state: None,
     }
 }
@@ -12609,5 +12829,546 @@ fn test_wprsc_xdg_dialog_v1_missing_global_and_dynamic_remove_readd_wire() {
             .xdg_dialog_lifecycle
             .iter()
             .any(|req| matches!(req, HostXdgDialogLifecycleReq::WlSurfaceCommit(_)))
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_background_effect_v1_commit_dedup_reset_and_raii_destroy_ordering() {
+    use crate::client::HostBackgroundEffectManager;
+    use crate::serialization::geometry::Rectangle;
+
+    const BLUR_CAP: u32 = 1;
+    let mut h = ClientDndHarness::new_with_background_effect(Some(BLUR_CAP), true);
+    let surf_1 = h.create_remote_surface(1, 2601);
+    let surf_2 = h.create_remote_surface(1, 2602);
+    let surf_3 = h.create_remote_surface(2, 2603);
+    let proto_1 = surf_1.id().protocol_id();
+    let proto_2 = surf_2.id().protocol_id();
+    let proto_3 = surf_3.id().protocol_id();
+    assert!(
+        h.client
+            .globals
+            .background_effect_manager
+            .as_ref()
+            .is_some_and(HostBackgroundEffectManager::supports_blur)
+    );
+
+    let commit_blur =
+        |h: &mut ClientDndHarness, client: u64, sid: u64, blur_region: Option<wayland::Region>| {
+            let mut state = make_client_surface_state(ClientId(client), WlSurfaceId(sid), None);
+            state.blur_region = blur_region;
+            h.client
+                .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                    surface: ClientSurface {
+                        client: ClientId(client),
+                        surface: WlSurfaceId(sid),
+                    },
+                    payload: SurfaceRequestPayload::Commit(state),
+                })));
+            h.sync();
+        };
+
+    // 1. Default `None` and empty `Region` must NOT create a host
+    //    `ext_background_effect_surface_v1` or `wl_region`.
+    h.host.be_lifecycle.clear();
+    let regions_before = h.host.regions_created;
+    commit_blur(&mut h, 1, 2601, None);
+    commit_blur(&mut h, 1, 2601, Some(wayland::Region::new()));
+    assert_eq!(h.host.regions_created, regions_before);
+    assert_eq!(
+        h.host.be_lifecycle,
+        vec![
+            HostBackgroundEffectLifecycleReq::WlSurfaceCommit(proto_1),
+            HostBackgroundEffectLifecycleReq::WlSurfaceCommit(proto_1),
+        ]
+    );
+
+    // 2. Non-empty multi-rect blur region lazily creates proxy, applies region,
+    //    destroys temporary `wl_region` strictly BEFORE `wl_surface.commit()`,
+    //    and skips unchanged commits.
+    let region_1 = wayland::Region::from_rects(vec![
+        (wayland::RectangleKind::Add, Rectangle::new(0, 0, 200, 150)),
+        (
+            wayland::RectangleKind::Subtract,
+            Rectangle::new(20, 20, 40, 30),
+        ),
+    ]);
+    h.host.be_lifecycle.clear();
+    commit_blur(&mut h, 1, 2601, Some(region_1.clone()));
+    assert_eq!(h.host.regions_created, h.host.regions_destroyed);
+    assert_eq!(
+        h.host.be_lifecycle,
+        vec![
+            HostBackgroundEffectLifecycleReq::GetBackgroundEffect(proto_1),
+            HostBackgroundEffectLifecycleReq::SetBlurRegion {
+                surface_id: proto_1,
+                region: Some(region_1.clone()),
+            },
+            HostBackgroundEffectLifecycleReq::RegionDestroy,
+            HostBackgroundEffectLifecycleReq::WlSurfaceCommit(proto_1),
+        ]
+    );
+
+    // Unchanged blur region emits zero background-effect or `wl_region` ops.
+    h.host.be_lifecycle.clear();
+    let regions_before = h.host.regions_created;
+    commit_blur(&mut h, 1, 2601, Some(region_1));
+    assert_eq!(h.host.regions_created, regions_before);
+    assert_eq!(
+        h.host.be_lifecycle,
+        vec![HostBackgroundEffectLifecycleReq::WlSurfaceCommit(proto_1)]
+    );
+
+    // Changing to another non-empty region reuses existing surface proxy.
+    let region_2 = wayland::Region::from_rects(vec![(
+        wayland::RectangleKind::Add,
+        Rectangle::new(4, 8, 80, 60),
+    )]);
+    h.host.be_lifecycle.clear();
+    commit_blur(&mut h, 1, 2601, Some(region_2.clone()));
+    assert_eq!(h.host.regions_created, h.host.regions_destroyed);
+    assert_eq!(
+        h.host.be_lifecycle,
+        vec![
+            HostBackgroundEffectLifecycleReq::SetBlurRegion {
+                surface_id: proto_1,
+                region: Some(region_2.clone()),
+            },
+            HostBackgroundEffectLifecycleReq::RegionDestroy,
+            HostBackgroundEffectLifecycleReq::WlSurfaceCommit(proto_1),
+        ]
+    );
+
+    // 3. Resetting to `None` destroys host proxy strictly BEFORE
+    //    `wl_surface.commit()`; re-applying creates a fresh proxy; resetting
+    //    via empty `Region` also destroys host proxy strictly BEFORE commit.
+    h.host.be_lifecycle.clear();
+    commit_blur(&mut h, 1, 2601, None);
+    assert_eq!(
+        h.host.be_lifecycle,
+        vec![
+            HostBackgroundEffectLifecycleReq::SurfaceDestroy(proto_1),
+            HostBackgroundEffectLifecycleReq::WlSurfaceCommit(proto_1),
+        ]
+    );
+
+    h.host.be_lifecycle.clear();
+    commit_blur(&mut h, 1, 2601, None);
+    assert_eq!(
+        h.host.be_lifecycle,
+        vec![HostBackgroundEffectLifecycleReq::WlSurfaceCommit(proto_1)]
+    );
+
+    h.host.be_lifecycle.clear();
+    commit_blur(&mut h, 1, 2601, Some(region_2.clone()));
+    commit_blur(&mut h, 1, 2601, Some(wayland::Region::new()));
+    assert_eq!(h.host.regions_created, h.host.regions_destroyed);
+    assert_eq!(
+        h.host.be_lifecycle,
+        vec![
+            HostBackgroundEffectLifecycleReq::GetBackgroundEffect(proto_1),
+            HostBackgroundEffectLifecycleReq::SetBlurRegion {
+                surface_id: proto_1,
+                region: Some(region_2.clone()),
+            },
+            HostBackgroundEffectLifecycleReq::RegionDestroy,
+            HostBackgroundEffectLifecycleReq::WlSurfaceCommit(proto_1),
+            HostBackgroundEffectLifecycleReq::SurfaceDestroy(proto_1),
+            HostBackgroundEffectLifecycleReq::WlSurfaceCommit(proto_1),
+        ]
+    );
+
+    // 4. RAII destroy ordering on `Surface(Destroyed)`, `ClientDisconnected`,
+    //    and `WprsClientState::drop` through `wl_fixes.destroy_registry`.
+    commit_blur(&mut h, 1, 2601, Some(region_2.clone()));
+    commit_blur(&mut h, 1, 2602, Some(region_2.clone()));
+    commit_blur(&mut h, 2, 2603, Some(region_2));
+
+    h.host.be_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2601),
+            },
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.be_lifecycle,
+        vec![
+            HostBackgroundEffectLifecycleReq::SurfaceDestroy(proto_1),
+            HostBackgroundEffectLifecycleReq::WlSurfaceDestroy(proto_1),
+        ]
+    );
+
+    h.host.be_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::ClientDisconnected(ClientId(2))));
+    h.sync();
+    assert_eq!(
+        h.host.be_lifecycle,
+        vec![
+            HostBackgroundEffectLifecycleReq::SurfaceDestroy(proto_3),
+            HostBackgroundEffectLifecycleReq::WlSurfaceDestroy(proto_3),
+        ]
+    );
+
+    h.host.be_lifecycle.clear();
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+    drop(client);
+    let _ = conn.flush();
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    let pos = |needle: HostBackgroundEffectLifecycleReq| {
+        host.be_lifecycle
+            .iter()
+            .position(|req| *req == needle)
+            .unwrap_or_else(|| panic!("Missing {needle:?} in {:?}", host.be_lifecycle))
+    };
+    let surf_be_d = pos(HostBackgroundEffectLifecycleReq::SurfaceDestroy(proto_2));
+    let mgr_d = pos(HostBackgroundEffectLifecycleReq::ManagerDestroy);
+    let wl_surf_d = pos(HostBackgroundEffectLifecycleReq::WlSurfaceDestroy(proto_2));
+    let fixes_d = pos(HostBackgroundEffectLifecycleReq::FixesDestroyRegistry);
+    assert!(
+        surf_be_d < mgr_d && surf_be_d < wl_surf_d && mgr_d < fixes_d && wl_surf_d < fixes_d,
+        "Strict teardown ordering violated: {:?}",
+        host.be_lifecycle
+    );
+    assert!(conn.protocol_error().is_none());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_background_effect_v1_missing_global_capabilities_and_dynamic_global_lifecycle() {
+    use crate::client::HostBackgroundEffectManager;
+    use crate::serialization::geometry::Rectangle;
+
+    const BLUR_CAP: u32 = 1;
+    // 1. Missing host global at startup is a clean no-op while preserving each
+    //    surface's desired blur region.
+    let mut h = ClientDndHarness::new_with_background_effect(None, false);
+    assert!(h.client.globals.background_effect_manager.is_none());
+
+    let parent = h.create_remote_surface(1, 2700);
+    let child = h.create_remote_surface(1, 2701);
+    let other = h.create_remote_surface(1, 2702);
+    let surf_b = h.create_remote_surface(2, 2703);
+    let proto_parent = parent.id().protocol_id();
+    let proto_child = child.id().protocol_id();
+    let proto_other = other.id().protocol_id();
+    let proto_b = surf_b.id().protocol_id();
+
+    let child_blur = wayland::Region::from_rects(vec![(
+        wayland::RectangleKind::Add,
+        Rectangle::new(2, 2, 30, 20),
+    )]);
+    let b_blur = wayland::Region::from_rects(vec![
+        (wayland::RectangleKind::Add, Rectangle::new(0, 0, 100, 80)),
+        (
+            wayland::RectangleKind::Subtract,
+            Rectangle::new(10, 10, 15, 15),
+        ),
+    ]);
+
+    let mut child_state = make_client_surface_state(
+        ClientId(1),
+        WlSurfaceId(2701),
+        Some(wayland::Role::SubSurface(wayland::SubSurfaceState {
+            parent: WlSurfaceId(2700),
+            location: (0, 0).into(),
+            sync: true,
+        })),
+    );
+    child_state.blur_region = Some(child_blur.clone());
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2701),
+            },
+            payload: SurfaceRequestPayload::Commit(child_state),
+        })));
+
+    let mut parent_state = make_client_surface_state(ClientId(1), WlSurfaceId(2700), None);
+    parent_state.z_ordered_children = vec![
+        wayland::SubsurfacePosition {
+            id: WlSurfaceId(2700),
+            position: (0, 0).into(),
+        },
+        wayland::SubsurfacePosition {
+            id: WlSurfaceId(2701),
+            position: (0, 0).into(),
+        },
+    ];
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2700),
+            },
+            payload: SurfaceRequestPayload::Commit(parent_state),
+        })));
+
+    let other_state = make_client_surface_state(ClientId(1), WlSurfaceId(2702), None);
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2702),
+            },
+            payload: SurfaceRequestPayload::Commit(other_state),
+        })));
+
+    let mut b_state = make_client_surface_state(ClientId(2), WlSurfaceId(2703), None);
+    b_state.blur_region = Some(b_blur.clone());
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: ClientId(2),
+                surface: WlSurfaceId(2703),
+            },
+            payload: SurfaceRequestPayload::Commit(b_state),
+        })));
+    h.sync();
+    assert!(
+        !h.host.be_lifecycle.iter().any(|req| matches!(
+            req,
+            HostBackgroundEffectLifecycleReq::GetBackgroundEffect(_)
+                | HostBackgroundEffectLifecycleReq::SetBlurRegion { .. }
+        )),
+        "Missing host global must emit zero background effect requests: {:?}",
+        h.host.be_lifecycle
+    );
+
+    // 2. Dynamic global advertisement with initial `capabilities(0)` binds the
+    //    manager but emits zero `get_background_effect` calls or commits.
+    h.host.be_lifecycle.clear();
+    h.publish_background_effect_global(0);
+    assert!(
+        h.client
+            .globals
+            .background_effect_manager
+            .as_ref()
+            .is_some_and(|mgr| !mgr.supports_blur())
+    );
+    assert_eq!(
+        h.host.be_lifecycle,
+        vec![HostBackgroundEffectLifecycleReq::ManagerBind]
+    );
+
+    // 3. Dynamic `capabilities(Blur | unknown_bit)` materializes ONLY non-empty
+    //    blur surfaces, commits sync `child` strictly before `parent`, and
+    //    leaves default `other` untouched.
+    h.host.be_lifecycle.clear();
+    h.send_background_effect_capabilities(BLUR_CAP | (1 << 4));
+    assert!(
+        h.client
+            .globals
+            .background_effect_manager
+            .as_ref()
+            .is_some_and(HostBackgroundEffectManager::supports_blur)
+    );
+    assert_eq!(h.host.regions_created, h.host.regions_destroyed);
+    assert!(
+        h.host
+            .be_lifecycle
+            .contains(&HostBackgroundEffectLifecycleReq::GetBackgroundEffect(
+                proto_child
+            ))
+            && h.host
+                .be_lifecycle
+                .contains(&HostBackgroundEffectLifecycleReq::SetBlurRegion {
+                    surface_id: proto_child,
+                    region: Some(child_blur),
+                })
+            && h.host.be_lifecycle.contains(
+                &HostBackgroundEffectLifecycleReq::GetBackgroundEffect(proto_b)
+            )
+            && h.host
+                .be_lifecycle
+                .contains(&HostBackgroundEffectLifecycleReq::SetBlurRegion {
+                    surface_id: proto_b,
+                    region: Some(b_blur),
+                }),
+        "Enabling Capability::Blur must materialize both non-empty surfaces: {:?}",
+        h.host.be_lifecycle
+    );
+    assert!(
+        !h.host.be_lifecycle.iter().any(|req| matches!(
+            req,
+            HostBackgroundEffectLifecycleReq::GetBackgroundEffect(s)
+                | HostBackgroundEffectLifecycleReq::SetBlurRegion { surface_id: s, .. }
+                | HostBackgroundEffectLifecycleReq::WlSurfaceCommit(s)
+                if *s == proto_other
+        )),
+        "Unchanged default surface must not get blur requests or unsolicited commit: {:?}",
+        h.host.be_lifecycle
+    );
+    assert!(
+        !h.host
+            .be_lifecycle
+            .contains(&HostBackgroundEffectLifecycleReq::GetBackgroundEffect(
+                proto_parent
+            )),
+        "Default-blur parent must not get an ext_background_effect_surface_v1: {:?}",
+        h.host.be_lifecycle
+    );
+    let child_commit_idx = h
+        .host
+        .be_lifecycle
+        .iter()
+        .position(|req| *req == HostBackgroundEffectLifecycleReq::WlSurfaceCommit(proto_child))
+        .expect("Sync child must commit on Blur capability activation.");
+    let parent_commit_idx = h
+        .host
+        .be_lifecycle
+        .iter()
+        .position(|req| *req == HostBackgroundEffectLifecycleReq::WlSurfaceCommit(proto_parent))
+        .expect("Desync parent must commit after sync child on Blur capability activation.");
+    assert!(child_commit_idx < parent_commit_idx);
+
+    // Duplicate `capabilities(Blur)` is a clean no-op.
+    h.host.be_lifecycle.clear();
+    h.send_background_effect_capabilities(BLUR_CAP);
+    assert!(h.host.be_lifecycle.is_empty());
+
+    // 4. Dynamic `capabilities(0)` destroys active surface proxies with zero
+    //    unsolicited commits while preserving desired blur regions.
+    h.host.be_lifecycle.clear();
+    h.send_background_effect_capabilities(0);
+    assert!(
+        h.client
+            .globals
+            .background_effect_manager
+            .as_ref()
+            .is_some_and(|mgr| !mgr.supports_blur())
+    );
+    assert!(
+        h.host
+            .be_lifecycle
+            .contains(&HostBackgroundEffectLifecycleReq::SurfaceDestroy(
+                proto_child
+            ))
+            && h.host
+                .be_lifecycle
+                .contains(&HostBackgroundEffectLifecycleReq::SurfaceDestroy(proto_b))
+    );
+    assert!(
+        !h.host
+            .be_lifecycle
+            .iter()
+            .any(|req| matches!(req, HostBackgroundEffectLifecycleReq::WlSurfaceCommit(_))),
+        "Dropping Capability::Blur must not emit unsolicited wl_surface.commit: {:?}",
+        h.host.be_lifecycle
+    );
+
+    // Updates while Blur capability is 0 mutate only desired state.
+    let b_blur_2 = wayland::Region::from_rects(vec![(
+        wayland::RectangleKind::Add,
+        Rectangle::new(12, 16, 64, 48),
+    )]);
+    h.host.be_lifecycle.clear();
+    let mut child_reset = make_client_surface_state(
+        ClientId(1),
+        WlSurfaceId(2701),
+        Some(wayland::Role::SubSurface(wayland::SubSurfaceState {
+            parent: WlSurfaceId(2700),
+            location: (0, 0).into(),
+            sync: true,
+        })),
+    );
+    child_reset.blur_region = None;
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2701),
+            },
+            payload: SurfaceRequestPayload::Commit(child_reset),
+        })));
+    let mut b_updated = make_client_surface_state(ClientId(2), WlSurfaceId(2703), None);
+    b_updated.blur_region = Some(b_blur_2.clone());
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: ClientId(2),
+                surface: WlSurfaceId(2703),
+            },
+            payload: SurfaceRequestPayload::Commit(b_updated),
+        })));
+    h.sync();
+    assert!(
+        !h.host.be_lifecycle.iter().any(|req| matches!(
+            req,
+            HostBackgroundEffectLifecycleReq::GetBackgroundEffect(_)
+                | HostBackgroundEffectLifecycleReq::SetBlurRegion { .. }
+                | HostBackgroundEffectLifecycleReq::SurfaceDestroy(_)
+        )),
+        "Updates while Blur capability is 0 must emit zero background effect requests: {:?}",
+        h.host.be_lifecycle
+    );
+
+    // 5. Re-enabling `capabilities(Blur)` materializes ONLY `surf_b` with its
+    //    updated region (`child` was cleared to `None`).
+    h.host.be_lifecycle.clear();
+    h.send_background_effect_capabilities(BLUR_CAP);
+    assert_eq!(h.host.regions_created, h.host.regions_destroyed);
+    assert_eq!(
+        h.host.be_lifecycle,
+        vec![
+            HostBackgroundEffectLifecycleReq::GetBackgroundEffect(proto_b),
+            HostBackgroundEffectLifecycleReq::SetBlurRegion {
+                surface_id: proto_b,
+                region: Some(b_blur_2.clone()),
+            },
+            HostBackgroundEffectLifecycleReq::RegionDestroy,
+            HostBackgroundEffectLifecycleReq::WlSurfaceCommit(proto_b),
+        ]
+    );
+
+    // 6. Dynamic global removal destroys per-surface proxies strictly BEFORE
+    //    `ext_background_effect_manager_v1.destroy`, with zero unsolicited
+    //    commits; re-adding with `capabilities(Blur)` cleanly re-materializes.
+    h.host.be_lifecycle.clear();
+    h.remove_background_effect_global();
+    assert!(h.client.globals.background_effect_manager.is_none());
+    assert_eq!(
+        h.host.be_lifecycle,
+        vec![
+            HostBackgroundEffectLifecycleReq::SurfaceDestroy(proto_b),
+            HostBackgroundEffectLifecycleReq::ManagerDestroy,
+        ]
+    );
+
+    h.host.be_lifecycle.clear();
+    h.publish_background_effect_global(BLUR_CAP);
+    assert!(
+        h.client
+            .globals
+            .background_effect_manager
+            .as_ref()
+            .is_some_and(HostBackgroundEffectManager::supports_blur)
+    );
+    assert_eq!(h.host.regions_created, h.host.regions_destroyed);
+    assert_eq!(
+        h.host.be_lifecycle,
+        vec![
+            HostBackgroundEffectLifecycleReq::ManagerBind,
+            HostBackgroundEffectLifecycleReq::GetBackgroundEffect(proto_b),
+            HostBackgroundEffectLifecycleReq::SetBlurRegion {
+                surface_id: proto_b,
+                region: Some(b_blur_2),
+            },
+            HostBackgroundEffectLifecycleReq::RegionDestroy,
+            HostBackgroundEffectLifecycleReq::WlSurfaceCommit(proto_b),
+        ]
     );
 }

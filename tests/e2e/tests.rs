@@ -33,6 +33,7 @@ use smithay::reexports::wayland_server::protocol::wl_shm as host_wl_shm;
 use smithay::utils::Point;
 use smithay::utils::Rectangle;
 use smithay::utils::Size;
+use smithay::wayland::background_effect::Capability as BackgroundEffectCapability;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction as ClientDndAction;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
@@ -10250,4 +10251,316 @@ fn e2e_xdg_dialog_v1_missing_host_global_degrades_gracefully() {
     });
     h.roundtrip_app();
     assert!(h.app.protocol_error().is_none());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_ext_background_effect_v1_forwarding_subsurface_destroy_and_reconnect() {
+    let mut h = E2eHarness::with_default_options("background-effect-forwarding");
+    assert_eq!(
+        h.app.state.background_effect_capabilities,
+        vec![BackgroundEffectCapability::Blur.bits()],
+        "wprsd must advertise Capability::Blur to remote apps on bind."
+    );
+
+    // 1. Map a toplevel with default empty blur: `MockHost` must see `None`
+    //    without `wprsc` creating a host `ext_background_effect_surface_v1`.
+    let frame1 = make_pattern_frame(256, 192, 83);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Background Effect Window",
+        "org.wprs.e2e.background_effect",
+        None,
+        256,
+        192,
+        &frame1,
+    );
+    assert_eq!(h.host.toplevel_blur_region(0), None);
+    assert!(
+        !h.host.toplevel_has_background_effect_state(0),
+        "Default blur must not create or touch ext_background_effect_surface_v1 on the host.",
+    );
+
+    // 2. Bufferless multi-rect add+subtract `set_blur_region` forwards exact
+    //    region end-to-end without disturbing the attached buffer.
+    let be_tl = h.app.get_background_effect_surface(&toplevel.surface);
+    let r1 = h.app.create_region();
+    r1.add(0, 0, 256, 192);
+    r1.subtract(32, 24, 64, 48);
+    be_tl.set_blur_region(Some(&r1));
+    // Destroy temporary `wl_region` before commit to exercise copy semantics.
+    r1.destroy();
+    toplevel.surface.commit();
+    h.app.flush();
+
+    let expected_r1 = Region::from_rects(vec![
+        (RectangleKind::Add, WireRectangle::new(0, 0, 256, 192)),
+        (RectangleKind::Subtract, WireRectangle::new(32, 24, 64, 48)),
+    ]);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes multi-rect toplevel blur region",
+        |h| h.host.toplevel_blur_region(0) == Some(expected_r1.clone()),
+    );
+    assert!(h.host.toplevel_has_background_effect_state(0));
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Toplevel buffer must remain intact.")
+            .pixels,
+        frame1,
+    );
+
+    // 3. Live update to a new blur region replaces it on the host.
+    let r2 = h.app.create_region();
+    r2.add(8, 12, 120, 80);
+    be_tl.set_blur_region(Some(&r2));
+    r2.destroy();
+    toplevel.surface.commit();
+    h.app.flush();
+
+    let expected_r2 = Region::from_rects(vec![(
+        RectangleKind::Add,
+        WireRectangle::new(8, 12, 120, 80),
+    )]);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes updated toplevel blur region",
+        |h| h.host.toplevel_blur_region(0) == Some(expected_r2.clone()),
+    );
+
+    // 4. Synchronized subsurface blur region waits for parent commit and then
+    //    applies atomically on the host.
+    let sub = h.app.create_subsurface(&toplevel.surface, 16, 20, true);
+    let sub_pixels = make_pattern_frame(64, 48, 89);
+    let sub_buf = h
+        .app
+        .create_shm_buffer(64, 48, wl_shm::Format::Argb8888, &sub_pixels);
+    let be_sub = h.app.get_background_effect_surface(&sub.surface);
+    let sub_r = h.app.create_region();
+    sub_r.add(0, 0, 64, 48);
+    be_sub.set_blur_region(Some(&sub_r));
+    sub_r.destroy();
+    sub.surface.attach(Some(&sub_buf.wl_buffer), 0, 0);
+    sub.surface.damage_buffer(0, 0, 64, 48);
+    sub.surface.commit();
+    h.app.flush();
+
+    for _ in 0..3 {
+        h.roundtrip_app();
+        h.pump_once();
+    }
+    assert_eq!(
+        h.host.toplevel_z_order(0).len(),
+        1,
+        "Synchronized subsurface must not commit on host before parent commit.",
+    );
+
+    let expected_sub =
+        Region::from_rects(vec![(RectangleKind::Add, WireRectangle::new(0, 0, 64, 48))]);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes synchronized subsurface with blur region",
+        |h| {
+            let parent_id = h.host.state.toplevels[0].wl_surface().id();
+            h.host.toplevel_z_order(0).iter().any(|id| {
+                *id != parent_id
+                    && h.host
+                        .surface_record(id)
+                        .is_some_and(|rec| rec.blur_region == Some(expected_sub.clone()))
+            })
+        },
+    );
+
+    // 5. Disconnect and reconnect `wprsc` on a fresh `MockHost`: both toplevel
+    //    and subsurface blur regions resync automatically.
+    h.disconnect_client();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd observes client disconnect", |h| {
+        !h.server.state().serializer.other_end_connected()
+    });
+    h.roundtrip_app();
+
+    h.reconnect_client_on_fresh_host(ClientOptions::default());
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host receives resynced toplevel and subsurface blur regions",
+        |h| {
+            if h.host.toplevel_count() != 1
+                || h.host.toplevel_buffer(0).is_none()
+                || h.host.toplevel_blur_region(0) != Some(expected_r2.clone())
+            {
+                return false;
+            }
+            let parent_id = h.host.state.toplevels[0].wl_surface().id();
+            h.host.toplevel_z_order(0).iter().any(|id| {
+                *id != parent_id
+                    && h.host
+                        .surface_record(id)
+                        .is_some_and(|rec| rec.blur_region == Some(expected_sub.clone()))
+            })
+        },
+    );
+
+    // 6. Clear via `set_blur_region(None)`, re-apply, then clear via empty
+    //    `wl_region`, re-apply, then clear via `destroy()` + re-create.
+    be_tl.set_blur_region(None);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host clears toplevel blur region on set_blur_region(None)",
+        |h| h.host.toplevel_blur_region(0).is_none(),
+    );
+
+    let r3 = h.app.create_region();
+    r3.add(2, 4, 96, 64);
+    be_tl.set_blur_region(Some(&r3));
+    r3.destroy();
+    toplevel.surface.commit();
+    h.app.flush();
+    let expected_r3 =
+        Region::from_rects(vec![(RectangleKind::Add, WireRectangle::new(2, 4, 96, 64))]);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host re-applies toplevel blur region after None",
+        |h| h.host.toplevel_blur_region(0) == Some(expected_r3.clone()),
+    );
+
+    let empty = h.app.create_region();
+    be_tl.set_blur_region(Some(&empty));
+    empty.destroy();
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host clears toplevel blur region on empty wl_region",
+        |h| h.host.toplevel_blur_region(0).is_none(),
+    );
+
+    let r4 = h.app.create_region();
+    r4.add(10, 10, 80, 50);
+    be_tl.set_blur_region(Some(&r4));
+    r4.destroy();
+    toplevel.surface.commit();
+    h.app.flush();
+    let expected_r4 = Region::from_rects(vec![(
+        RectangleKind::Add,
+        WireRectangle::new(10, 10, 80, 50),
+    )]);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host applies toplevel blur region before destroy",
+        |h| h.host.toplevel_blur_region(0) == Some(expected_r4.clone()),
+    );
+
+    be_tl.destroy();
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host clears toplevel blur region on destroy + commit",
+        |h| h.host.toplevel_blur_region(0).is_none(),
+    );
+
+    let be_tl_2 = h.app.get_background_effect_surface(&toplevel.surface);
+    let r5 = h.app.create_region();
+    r5.add(16, 16, 100, 100);
+    be_tl_2.set_blur_region(Some(&r5));
+    r5.destroy();
+    toplevel.surface.commit();
+    h.app.flush();
+    let expected_r5 = Region::from_rects(vec![(
+        RectangleKind::Add,
+        WireRectangle::new(16, 16, 100, 100),
+    )]);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host applies blur region on recreated ext_background_effect_surface_v1",
+        |h| h.host.toplevel_blur_region(0) == Some(expected_r5.clone()),
+    );
+
+    be_sub.destroy();
+    sub.subsurface.destroy();
+    sub.surface.destroy();
+    be_tl_2.destroy();
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+    assert!(h.app.protocol_error().is_none());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_ext_background_effect_v1_degrades_gracefully_without_host_global_or_blur_capability() {
+    let cases = [
+        (
+            "background-effect-no-host-global",
+            MockHost::with_background_effect(false),
+        ),
+        (
+            "background-effect-empty-host-caps",
+            MockHost::with_background_effect_capabilities(BackgroundEffectCapability::empty()),
+        ),
+    ];
+
+    for (tag, host) in cases {
+        let mut h = E2eHarness::with_mock_host(tag, ClientOptions::default(), host);
+
+        let frame1 = make_pattern_frame(256, 192, 91);
+        let (toplevel, _buf1) = map_initial_toplevel(
+            &mut h,
+            "No Host Blur Window",
+            "org.wprs.e2e.background_effect.noop",
+            None,
+            256,
+            192,
+            &frame1,
+        );
+        assert_eq!(
+            h.host
+                .toplevel_buffer(0)
+                .expect("Initial buffer missing.")
+                .pixels,
+            frame1,
+        );
+
+        let be_tl = h.app.get_background_effect_surface(&toplevel.surface);
+        let region = h.app.create_region();
+        region.add(0, 0, 256, 192);
+        be_tl.set_blur_region(Some(&region));
+        region.destroy();
+        toplevel.surface.commit();
+        h.app.flush();
+        h.roundtrip_app();
+
+        let frame2 = make_pattern_frame(256, 192, 97);
+        let _buf2 =
+            commit_toplevel_frame(&mut h, &toplevel, 256, 192, (0, 0, 256, 192), &frame2, 2);
+        assert_eq!(
+            h.host
+                .toplevel_buffer(0)
+                .expect("Second buffer missing.")
+                .pixels,
+            frame2,
+        );
+        assert_eq!(h.host.toplevel_blur_region(0), None);
+        assert!(
+            !h.host.toplevel_has_background_effect_state(0),
+            "Host without ext_background_effect_manager_v1 or Capability::Blur must not receive get_background_effect ({tag}).",
+        );
+
+        be_tl.destroy();
+        toplevel.destroy();
+        h.app.flush();
+        h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+            h.host.toplevel_count() == 0
+        });
+        h.roundtrip_app();
+        assert!(h.app.protocol_error().is_none());
+    }
 }

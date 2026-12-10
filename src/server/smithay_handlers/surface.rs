@@ -28,6 +28,8 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Buffer as BufferCoord;
 use smithay::utils::Size;
 use smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState;
+use smithay::wayland::background_effect::BackgroundEffectSurfaceCachedState;
+use smithay::wayland::background_effect::ExtBackgroundEffectHandler;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::BufferAssignment as SmithayBufferAssignment;
 use smithay::wayland::compositor::Cacheable;
@@ -68,6 +70,7 @@ use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::wayland::fractional_scale_to_f64;
 use crate::serialization::wayland::normalize_alpha_multiplier;
+use crate::serialization::wayland::normalize_blur_region;
 use crate::server::DrainedDirtySync;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
@@ -189,6 +192,8 @@ impl CompositorHandler for WprsServerState {
         }
     }
 }
+
+impl ExtBackgroundEffectHandler for WprsServerState {}
 
 impl FractionalScaleHandler for WprsServerState {
     #[instrument(skip_all, level = "debug")]
@@ -438,6 +443,25 @@ pub fn set_alpha_multiplier(surface_data: &SurfaceData, surface_state: &mut Surf
     };
 }
 
+pub fn set_blur_region(surface_data: &SurfaceData, surface_state: &mut SurfaceState) {
+    surface_state.blur_region = if surface_data
+        .cached_state
+        .has::<BackgroundEffectSurfaceCachedState>()
+    {
+        normalize_blur_region(
+            surface_data
+                .cached_state
+                .get::<BackgroundEffectSurfaceCachedState>()
+                .current()
+                .blur_region
+                .as_ref()
+                .map(Region::from_smithay),
+        )
+    } else {
+        None
+    };
+}
+
 fn release_rejected_buffer(
     incoming_buffer: Option<SmithayBufferAssignment>,
     committed_wl_buffer: Option<&WlBuffer>,
@@ -550,6 +574,7 @@ pub fn commit_impl(
     }
     set_content_type(surface_data, surface_state);
     set_alpha_multiplier(surface_data, surface_state);
+    set_blur_region(surface_data, surface_state);
     set_xdg_surface_attributes(surface_data, surface_state);
 
     match &mut surface_state.role {
