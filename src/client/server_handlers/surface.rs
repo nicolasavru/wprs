@@ -245,6 +245,7 @@ impl WprsClientState {
     }
 
     fn handle_surface_destroy_single(&mut self, surface: ClientSurface) {
+        self.cancel_pointer_gestures_for_surface(surface.client, surface.surface);
         self.input
             .clear_cursor_for_surface(surface.client, surface.surface);
         self.object_bimap.remove_by_left(&surface);

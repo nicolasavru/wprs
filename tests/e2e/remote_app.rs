@@ -92,6 +92,13 @@ use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_hold_v1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
@@ -168,6 +175,55 @@ pub enum AppPointerEvent {
     AxisValue120 {
         axis: wl_pointer::Axis,
         value120: i32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AppPointerGestureEvent {
+    SwipeBegin {
+        serial: u32,
+        time: u32,
+        surface_id: ObjectId,
+        fingers: u32,
+    },
+    SwipeUpdate {
+        time: u32,
+        dx: f64,
+        dy: f64,
+    },
+    SwipeEnd {
+        serial: u32,
+        time: u32,
+        cancelled: bool,
+    },
+    PinchBegin {
+        serial: u32,
+        time: u32,
+        surface_id: ObjectId,
+        fingers: u32,
+    },
+    PinchUpdate {
+        time: u32,
+        dx: f64,
+        dy: f64,
+        scale: f64,
+        rotation: f64,
+    },
+    PinchEnd {
+        serial: u32,
+        time: u32,
+        cancelled: bool,
+    },
+    HoldBegin {
+        serial: u32,
+        time: u32,
+        surface_id: ObjectId,
+        fingers: u32,
+    },
+    HoldEnd {
+        serial: u32,
+        time: u32,
+        cancelled: bool,
     },
 }
 
@@ -308,6 +364,10 @@ pub struct AppClientState {
     content_type_manager: Option<WpContentTypeManagerV1>,
     cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
+    pointer_gestures: Option<ZwpPointerGesturesV1>,
+    swipe_gesture: Option<ZwpPointerGestureSwipeV1>,
+    pinch_gesture: Option<ZwpPointerGesturePinchV1>,
+    hold_gesture: Option<ZwpPointerGestureHoldV1>,
     single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     viewporter: Option<WpViewporter>,
     outputs: Vec<WlOutput>,
@@ -320,6 +380,7 @@ pub struct AppClientState {
     pub fractional_scales: HashMap<ObjectId, Vec<u32>>,
 
     pub pointer_events: Vec<AppPointerEvent>,
+    pub pointer_gesture_events: Vec<AppPointerGestureEvent>,
     pub keyboard_events: Vec<AppKeyboardEvent>,
     pub selection_focus_events: Vec<AppSelectionFocusEvent>,
 
@@ -368,6 +429,20 @@ impl AppClientState {
         }
     }
 
+    fn maybe_create_pointer_gestures(&mut self, qh: &QueueHandle<Self>) {
+        if let (Some(manager), Some(pointer)) = (&self.pointer_gestures, &self.pointer) {
+            if self.swipe_gesture.is_none() {
+                self.swipe_gesture = Some(manager.get_swipe_gesture(pointer, qh, ()));
+            }
+            if self.pinch_gesture.is_none() {
+                self.pinch_gesture = Some(manager.get_pinch_gesture(pointer, qh, ()));
+            }
+            if self.hold_gesture.is_none() && manager.version() >= 3 {
+                self.hold_gesture = Some(manager.get_hold_gesture(pointer, qh, ()));
+            }
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
         self.compositor.is_some()
             && self.subcompositor.is_some()
@@ -386,6 +461,10 @@ impl AppClientState {
             && self.content_type_manager.is_some()
             && self.cursor_shape_manager.is_some()
             && self.fractional_scale_manager.is_some()
+            && self.pointer_gestures.is_some()
+            && self.swipe_gesture.is_some()
+            && self.pinch_gesture.is_some()
+            && self.hold_gesture.is_some()
             && self.single_pixel_buffer_manager.is_some()
             && self.viewporter.is_some()
     }
@@ -458,6 +537,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 "wp_fractional_scale_manager_v1" => {
                     state.fractional_scale_manager =
                         Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "zwp_pointer_gestures_v1" => {
+                    state.pointer_gestures = Some(registry.bind(name, version.min(3), qh, ()));
+                    state.maybe_create_pointer_gestures(qh);
                 },
                 "wp_single_pixel_buffer_manager_v1" => {
                     state.single_pixel_buffer_manager =
@@ -604,6 +687,169 @@ impl Dispatch<WpViewporter, ()> for AppClientState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<ZwpPointerGesturesV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpPointerGesturesV1,
+        _event: <ZwpPointerGesturesV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpPointerGestureSwipeV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpPointerGestureSwipeV1,
+        event: zwp_pointer_gesture_swipe_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_pointer_gesture_swipe_v1::Event::Begin {
+                serial,
+                time,
+                surface,
+                fingers,
+            } => {
+                state
+                    .pointer_gesture_events
+                    .push(AppPointerGestureEvent::SwipeBegin {
+                        serial,
+                        time,
+                        surface_id: surface.id(),
+                        fingers,
+                    });
+            },
+            zwp_pointer_gesture_swipe_v1::Event::Update { time, dx, dy } => {
+                state
+                    .pointer_gesture_events
+                    .push(AppPointerGestureEvent::SwipeUpdate { time, dx, dy });
+            },
+            zwp_pointer_gesture_swipe_v1::Event::End {
+                serial,
+                time,
+                cancelled,
+            } => {
+                state
+                    .pointer_gesture_events
+                    .push(AppPointerGestureEvent::SwipeEnd {
+                        serial,
+                        time,
+                        cancelled: cancelled != 0,
+                    });
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpPointerGesturePinchV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpPointerGesturePinchV1,
+        event: zwp_pointer_gesture_pinch_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_pointer_gesture_pinch_v1::Event::Begin {
+                serial,
+                time,
+                surface,
+                fingers,
+            } => {
+                state
+                    .pointer_gesture_events
+                    .push(AppPointerGestureEvent::PinchBegin {
+                        serial,
+                        time,
+                        surface_id: surface.id(),
+                        fingers,
+                    });
+            },
+            zwp_pointer_gesture_pinch_v1::Event::Update {
+                time,
+                dx,
+                dy,
+                scale,
+                rotation,
+            } => {
+                state
+                    .pointer_gesture_events
+                    .push(AppPointerGestureEvent::PinchUpdate {
+                        time,
+                        dx,
+                        dy,
+                        scale,
+                        rotation,
+                    });
+            },
+            zwp_pointer_gesture_pinch_v1::Event::End {
+                serial,
+                time,
+                cancelled,
+            } => {
+                state
+                    .pointer_gesture_events
+                    .push(AppPointerGestureEvent::PinchEnd {
+                        serial,
+                        time,
+                        cancelled: cancelled != 0,
+                    });
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpPointerGestureHoldV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpPointerGestureHoldV1,
+        event: zwp_pointer_gesture_hold_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_pointer_gesture_hold_v1::Event::Begin {
+                serial,
+                time,
+                surface,
+                fingers,
+            } => {
+                state
+                    .pointer_gesture_events
+                    .push(AppPointerGestureEvent::HoldBegin {
+                        serial,
+                        time,
+                        surface_id: surface.id(),
+                        fingers,
+                    });
+            },
+            zwp_pointer_gesture_hold_v1::Event::End {
+                serial,
+                time,
+                cancelled,
+            } => {
+                state
+                    .pointer_gesture_events
+                    .push(AppPointerGestureEvent::HoldEnd {
+                        serial,
+                        time,
+                        cancelled: cancelled != 0,
+                    });
+            },
+            _ => {},
+        }
     }
 }
 
@@ -781,6 +1027,7 @@ impl Dispatch<WlSeat, ()> for AppClientState {
         {
             if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
                 state.pointer = Some(seat.get_pointer(qh, ()));
+                state.maybe_create_pointer_gestures(qh);
             }
             if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
                 state.keyboard = Some(seat.get_keyboard(qh, ()));

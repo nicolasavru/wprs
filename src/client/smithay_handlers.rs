@@ -58,6 +58,7 @@ use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
@@ -96,6 +97,7 @@ use crate::args;
 use crate::client::ActivationTokenData;
 use crate::client::HostDataControlDevice;
 use crate::client::HostPointer;
+use crate::client::HostPointerGesturesManager;
 use crate::client::HostSelectionOffer;
 use crate::client::IconShmBufferData;
 use crate::client::RemoteClient;
@@ -453,10 +455,12 @@ impl SeatHandler for WprsClientState {
                         .get_pointer(qh, &seat)
                         .expect("Failed to create pointer");
                     let shape_device = cursor_shape_manager.get_shape_device(&pointer, qh);
-                    HostPointer::Shape {
-                        pointer,
-                        shape_device,
-                    }
+                    let gestures = self
+                        .globals
+                        .pointer_gestures_manager
+                        .as_ref()
+                        .map(|mgr| mgr.create_gestures(&pointer, qh));
+                    HostPointer::with_shape(pointer, shape_device, gestures)
                 } else {
                     let themed_pointer = self
                         .globals
@@ -469,7 +473,12 @@ impl SeatHandler for WprsClientState {
                             ThemeSpec::default(),
                         )
                         .expect("Failed to create pointer");
-                    HostPointer::Themed(themed_pointer)
+                    let gestures = self
+                        .globals
+                        .pointer_gestures_manager
+                        .as_ref()
+                        .map(|mgr| mgr.create_gestures(themed_pointer.pointer(), qh));
+                    HostPointer::with_themed(themed_pointer, gestures)
                 };
             seat_obj.pointer.replace(host_pointer);
         }
@@ -482,13 +491,16 @@ impl SeatHandler for WprsClientState {
         seat: WlSeat,
         capability: Capability,
     ) {
+        let mut removed_pointer_id = None;
         if let Some(seat_obj) = self.input.seat_objects.iter_mut().find(|s| s.seat == seat) {
             match capability {
                 Capability::Keyboard if let Some(k) = seat_obj.keyboard.take() => {
                     k.release();
                 },
                 Capability::Pointer => {
-                    seat_obj.pointer.take();
+                    if let Some(host_pointer) = seat_obj.pointer.take() {
+                        removed_pointer_id = Some(host_pointer.pointer().id());
+                    }
                     if self.input.seat_objects.iter().all(|s| s.pointer.is_none()) {
                         self.input.last_enter_serial = None;
                     }
@@ -496,10 +508,23 @@ impl SeatHandler for WprsClientState {
                 _ => {},
             }
         }
+        if let Some(pointer_id) = removed_pointer_id {
+            self.cancel_pointer_gestures_for_pointer(&pointer_id);
+        }
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: WlSeat) {
+        let removed_pointer_ids: Vec<_> = self
+            .input
+            .seat_objects
+            .iter()
+            .filter(|s| s.seat == seat)
+            .filter_map(|s| s.pointer.as_ref().map(|p| p.pointer().id()))
+            .collect();
         self.input.seat_objects.retain(|s| s.seat != seat);
+        for pointer_id in removed_pointer_ids {
+            self.cancel_pointer_gestures_for_pointer(&pointer_id);
+        }
         if self.input.seat_objects.iter().all(|s| s.pointer.is_none()) {
             self.input.last_enter_serial = None;
         }
@@ -723,6 +748,7 @@ impl PointerHandler for WprsClientState {
                         .log_and_ignore(loc!());
                 },
                 PointerEventKind::Leave { .. } => {
+                    self.cancel_pointer_gestures_for_surface_id(surface_id);
                     if self.selection.dnd_source.is_none() && !has_enter {
                         self.input.pressed_buttons.clear();
                     }
@@ -1170,6 +1196,7 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpCon
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpFractionalScaleManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpSinglePixelBufferManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpPointerGesturesV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelIconV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgActivationV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtDataControlManagerV1);
@@ -1179,7 +1206,7 @@ impl ProvidesRegistryState for WprsClientState {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.globals.registry_state
     }
-    registry_handlers![OutputState, SeatState,];
+    registry_handlers![OutputState, SeatState, HostPointerGesturesManager,];
 }
 
 pub(crate) struct SubCompositorData;
