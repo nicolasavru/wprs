@@ -456,8 +456,16 @@ where
     let read_thread = scope.spawn(move || read_loop(read_stream, read_channel_tx));
 
     let write_stream = stream.try_clone().location(loc!())?;
-    let write_thread =
-        scope.spawn(move || write_loop(write_stream, write_channel_rx, other_end_connected));
+    let write_thread = scope.spawn(move || {
+        let res = write_loop(&write_stream, write_channel_rx, other_end_connected);
+        if res.is_err() {
+            // Wake `read_thread` immediately when `write_loop` errors while
+            // the peer keeps its write half open, preventing `accept_loop` and
+            // `client_loop` from hanging in `join_unwrap(read_thread)`.
+            _ = write_stream.shutdown(Shutdown::Both);
+        }
+        res
+    });
 
     Ok((read_thread, write_thread))
 }
@@ -491,16 +499,13 @@ fn accept_loop<ST, RT>(
             let read_thread_result = utils::join_unwrap(read_thread);
             debug!("read thread joined: {read_thread_result:?}");
             other_end_connected.store(false, Ordering::Relaxed);
+            // Shut down the socket before joining `write_thread` so a `write_all`
+            // or `flush` blocked on a full send buffer wakes immediately with
+            // `EPIPE`/`ESHUTDOWN` if the peer stopped reading. Ignore `ENOTCONN`
+            // if the peer already closed.
+            _ = stream.shutdown(Shutdown::Both);
             let write_thread_result = utils::join_unwrap(write_thread);
             debug!("write thread joined: {write_thread_result:?}");
-            // The usual reason for the read/write threads terminating will be the
-            // client disconnect and closing the socket, but they may have
-            // terminated because the client sent us bad data and we had an error
-            // when deserializaing it. In case that was the issue, shut down the
-            // stream to disconnect the client. If the client already disconnected,
-            // this should still be fine.
-            // TODO: maybe send the disconnection reason to the client.
-            stream.shutdown(Shutdown::Both).unwrap();
         }
     });
 }
@@ -673,5 +678,55 @@ mod tests {
         assert!(id1.0 > 0);
         assert!(id2.0 > id1.0);
         assert!(id3.0 > id2.0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_spawn_rw_loops_shuts_down_read_thread_on_write_error() {
+        let (local, mut peer) = UnixStream::pair().unwrap();
+        let (read_tx, _read_rx) = channel::sync_channel::<RecvType<Event>>(CHANNEL_SIZE);
+        let (write_tx, write_rx) = crossbeam_channel::unbounded::<SendType<Request>>();
+        let other_end_connected = Arc::new(AtomicBool::new(true));
+
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<(bool, bool)>(1);
+        let runner = thread::spawn(move || {
+            thread::scope(|scope| {
+                let (read_thread, write_thread) =
+                    spawn_rw_loops(scope, local, read_tx, write_rx, other_end_connected).unwrap();
+                // Join `read_thread` first, matching `accept_loop` and `client_loop`.
+                let read_res = utils::join_unwrap(read_thread);
+                let write_res = utils::join_unwrap(write_thread);
+                done_tx
+                    .send((read_res.is_err(), write_res.is_err()))
+                    .unwrap();
+            });
+        });
+
+        // Complete the initial Version handshake so `read_loop` blocks waiting
+        // for the next message type while `write_loop` waits on `write_rx`.
+        Version::new().framed_write(&mut peer).unwrap();
+        let _server_version = Version::framed_read(&mut peer).unwrap();
+
+        // Close only the peer's read half while keeping its write half open:
+        // `write_loop` will hit `EPIPE`, and `read_loop` would block forever
+        // unless `spawn_rw_loops` shuts down the socket on write error.
+        peer.shutdown(Shutdown::Read).unwrap();
+        write_tx
+            .send(SendType::Object(Request::ClientDisconnected(ClientId(1))))
+            .unwrap();
+
+        let (read_errored, write_errored) = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("spawn_rw_loops deadlocked waiting for read_thread after write_loop error");
+        assert!(write_errored, "write_loop must return Err on EPIPE");
+        assert!(
+            read_errored,
+            "read_loop must wake with Err after socket shutdown"
+        );
+
+        // Keep `peer` alive until after both threads joined so EOF did not come
+        // from dropping `peer`.
+        drop(peer);
+        runner.join().unwrap();
     }
 }
