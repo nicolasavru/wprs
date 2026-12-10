@@ -124,6 +124,16 @@ impl Framed for u32 {
     }
 }
 
+impl Framed for u64 {
+    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        write_fixed::<8, _>(stream, |cur| cur.put_u64(*self))
+    }
+
+    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
+        read_fixed::<8, _, _>(stream, |cur| Ok(cur.get_u64()))
+    }
+}
+
 impl Framed for usize {
     fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
         u32::try_from(*self)

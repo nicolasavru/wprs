@@ -16,6 +16,7 @@
 //! state, and Wayland dispatch handlers for `wprsc`.
 
 use std::mem;
+use std::time::Instant;
 
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Dispatch;
@@ -313,6 +314,7 @@ impl Dispatch<ZwpRelativePointerV1, RelativePointerProxyData> for WprsClientStat
             return;
         };
 
+        let suppressed = state.is_input_suppressed(Instant::now());
         let Some(host_pointer) = state
             .input
             .host_pointer_for_mut(&data.pointer_id)
@@ -323,7 +325,7 @@ impl Dispatch<ZwpRelativePointerV1, RelativePointerProxyData> for WprsClientStat
         let rel_event = PointerRelativeMotionEvent::from_parts(
             utime_hi, utime_lo, dx, dy, dx_unaccel, dy_unaccel,
         );
-        if let Some(to_send) = host_pointer.on_relative_motion(rel_event, false) {
+        if let Some(to_send) = host_pointer.on_relative_motion(rel_event, suppressed) {
             state.send_pointer_relative_motion(to_send);
         }
     }

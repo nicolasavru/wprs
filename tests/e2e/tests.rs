@@ -1756,8 +1756,16 @@ fn e2e_disconnect_and_reconnect_resyncs_toplevel_subsurface_and_input() {
     h.disconnect_client();
     h.pump_until(
         DEFAULT_TIMEOUT,
-        "wprsd observes disconnect and clears connected flag",
-        |h| !h.server.state().serializer.other_end_connected(),
+        "wprsd processes disconnect, clears connected flag, and releases keyboard focus",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.app.state.keyboard_events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        AppKeyboardEvent::Leave { surface_id, .. } if *surface_id == app_surface_id
+                    )
+                })
+        },
     );
     // Confirm the remote app connection to `wprsd` remains healthy while detached.
     h.roundtrip_app();

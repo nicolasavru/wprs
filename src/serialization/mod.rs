@@ -26,6 +26,7 @@ use std::path::Path;
 use std::process;
 use std::str;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -114,6 +115,7 @@ pub enum Request {
     Tablet(tablet::TabletRequest),
     ClientDisconnected(ClientId),
     Capabilities(Capabilities),
+    HeartbeatAck { seq: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -138,6 +140,12 @@ pub enum Event {
     ActivationTokenDone {
         request_id: u64,
         token: Option<String>,
+    },
+    FrameAck {
+        seq: u64,
+    },
+    Heartbeat {
+        seq: u64,
     },
 }
 
@@ -225,7 +233,10 @@ where
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
     Object(ST),
-    RawBuffer(Arc<CompressedShards>),
+    RawBuffer {
+        frame_seq: u64,
+        shards: Arc<CompressedShards>,
+    },
 }
 
 impl<ST> fmt::Debug for SendType<ST>
@@ -237,8 +248,12 @@ where
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Object(obj) => write!(f, "Object({obj:?})"),
-            Self::RawBuffer(shards) => {
-                write!(f, "RawBuffer([{:?}])", shards.uncompressed_size())
+            Self::RawBuffer { frame_seq, shards } => {
+                write!(
+                    f,
+                    "RawBuffer(seq={frame_seq}, [{:?}])",
+                    shards.uncompressed_size()
+                )
             },
         }
     }
@@ -253,7 +268,7 @@ where
     Connected,
     Disconnected,
     Object(RT),
-    RawBuffer(Vec<u8>),
+    RawBuffer { frame_seq: u64, data: Vec<u8> },
 }
 
 impl<RT> fmt::Debug for RecvType<RT>
@@ -267,7 +282,9 @@ where
             Self::Connected => write!(f, "Connected"),
             Self::Disconnected => write!(f, "Disconnected"),
             Self::Object(obj) => write!(f, "Object({obj:?})"),
-            Self::RawBuffer(vec) => write!(f, "RawBuffer([{:?}])", vec.len()),
+            Self::RawBuffer { frame_seq, data } => {
+                write!(f, "RawBuffer(seq={frame_seq}, [{:?}])", data.len())
+            },
         }
     }
 }
@@ -332,13 +349,15 @@ where
                 .location(loc!())?;
             },
             MessageType::RawBuffer => {
-                let obj = RecvType::RawBuffer(
-                    CompressedShards::streaming_framed_decompress_to_owned(
+                let frame_seq = u64::framed_read(&mut stream).location(loc!())?;
+                let obj = RecvType::RawBuffer {
+                    frame_seq,
+                    data: CompressedShards::streaming_framed_decompress_to_owned(
                         &mut stream,
                         &mut decompressor,
                     )
                     .location(loc!())?,
-                );
+                };
                 debug!("read obj: {obj:?}");
                 output_channel
                     .send(obj)
@@ -399,7 +418,11 @@ where
             compression_ratio = field::Empty
         )
         .entered();
-        let (compressed_shards, message_type): (Arc<CompressedShards>, MessageType) = match obj {
+        let (compressed_shards, message_type, frame_seq): (
+            Arc<CompressedShards>,
+            MessageType,
+            Option<u64>,
+        ) = match obj {
             SendType::Object(obj) => {
                 let serialized_data = ArcSlice::new(
                     debug_span!("serialize")
@@ -408,12 +431,17 @@ where
                 );
 
                 let shards = compressor.compress(NonZeroUsize::new(1).unwrap(), serialized_data);
-                (Arc::new(shards), MessageType::Object)
+                (Arc::new(shards), MessageType::Object, None)
             },
-            SendType::RawBuffer(compressed_shards) => (compressed_shards, MessageType::RawBuffer),
+            SendType::RawBuffer { frame_seq, shards } => {
+                (shards, MessageType::RawBuffer, Some(frame_seq))
+            },
         };
 
         message_type.framed_write(&mut stream).location(loc!())?;
+        if let Some(frame_seq) = frame_seq {
+            frame_seq.framed_write(&mut stream).location(loc!())?;
+        }
         compressed_shards
             .framed_write(&mut stream)
             .location(loc!())?;
@@ -483,6 +511,7 @@ fn accept_loop<ST, RT>(
     read_channel_tx: channel::SyncSender<RecvType<RT>>,
     write_channel_rx: Receiver<SendType<ST>>,
     other_end_connected: Arc<AtomicBool>,
+    active_stream: Arc<Mutex<Option<UnixStream>>>,
 ) where
     ST: Serializable,
     ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
@@ -496,6 +525,7 @@ fn accept_loop<ST, RT>(
             debug!("waiting for client connection");
             let (stream, _) = listener.accept().unwrap();
             info!("wprs client connected");
+            *active_stream.lock().unwrap() = stream.try_clone().ok();
             other_end_connected.store(true, Ordering::Release);
             // Notify the server event loop immediately on `accept()` rather than
             // waiting for a client-initiated packet: over `ssh -L`, OpenSSH holds
@@ -503,6 +533,7 @@ fn accept_loop<ST, RT>(
             // so activating on `accept()` saves a full WAN round-trip on attach.
             if read_channel_tx.send(RecvType::Connected).is_err() {
                 other_end_connected.store(false, Ordering::Release);
+                *active_stream.lock().unwrap() = None;
                 break;
             }
             let (read_thread, write_thread) = spawn_rw_loops(
@@ -516,6 +547,7 @@ fn accept_loop<ST, RT>(
             let read_thread_result = utils::join_unwrap(read_thread);
             debug!("read thread joined: {read_thread_result:?}");
             other_end_connected.store(false, Ordering::Release);
+            *active_stream.lock().unwrap() = None;
             // Shut down the socket before joining `write_thread` so a `write_all`
             // or `flush` blocked on a full send buffer wakes immediately with
             // `EPIPE`/`ESHUTDOWN` if the peer stopped reading. Ignore `ENOTCONN`
@@ -546,12 +578,13 @@ where
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
     thread::scope(|scope| {
-        let (read_thread, _) = spawn_rw_loops(
+        let shutdown_stream = stream.try_clone().location(loc!())?;
+        let (read_thread, write_thread) = spawn_rw_loops(
             scope,
             stream,
             read_channel_tx,
             write_channel_rx,
-            other_end_connected,
+            other_end_connected.clone(),
         )
         .location(loc!())?;
 
@@ -559,7 +592,12 @@ where
         // if was actually just a disconnection and not some other error.
         let result = utils::join_unwrap(read_thread);
         debug!("read thread joined: {:?}", result);
-        if local_disconnect.load(Ordering::Acquire) {
+        let is_local_disconnect = local_disconnect.load(Ordering::Acquire);
+        other_end_connected.store(false, Ordering::Release);
+        _ = shutdown_stream.shutdown(Shutdown::Both);
+        let write_result = utils::join_unwrap(write_thread);
+        debug!("write thread joined: {:?}", write_result);
+        if is_local_disconnect {
             return Ok(());
         }
         eprintln!("server disconnected: {result:?}");
@@ -579,7 +617,7 @@ where
     read_handle: Option<Channel<RecvType<RT>>>,
     write_handle: DiscardingSender<Sender<SendType<ST>>>,
     other_end_connected: Arc<AtomicBool>,
-    client_stream: Option<UnixStream>,
+    active_stream: Arc<Mutex<Option<UnixStream>>>,
     local_disconnect: Arc<AtomicBool>,
 }
 
@@ -615,10 +653,20 @@ where
         let (writer_tx, writer_rx): (Sender<SendType<ST>>, Receiver<SendType<ST>>) =
             crossbeam_channel::unbounded();
         let other_end_connected = Arc::new(AtomicBool::new(false));
+        let active_stream = Arc::new(Mutex::new(None));
 
         {
             let other_end_connected = other_end_connected.clone();
-            thread::spawn(move || accept_loop(listener, reader_tx, writer_rx, other_end_connected));
+            let active_stream = active_stream.clone();
+            thread::spawn(move || {
+                accept_loop(
+                    listener,
+                    reader_tx,
+                    writer_rx,
+                    other_end_connected,
+                    active_stream,
+                )
+            });
         }
 
         let writer_tx = DiscardingSender {
@@ -630,7 +678,7 @@ where
             read_handle: Some(reader_rx),
             write_handle: writer_tx,
             other_end_connected,
-            client_stream: None,
+            active_stream,
             local_disconnect: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -646,6 +694,7 @@ where
             crossbeam_channel::unbounded();
         let other_end_connected = Arc::new(AtomicBool::new(true));
         let local_disconnect = Arc::new(AtomicBool::new(false));
+        let active_stream = Arc::new(Mutex::new(Some(client_stream)));
 
         {
             let other_end_connected = other_end_connected.clone();
@@ -670,17 +719,18 @@ where
             read_handle: Some(reader_rx),
             write_handle: writer_tx,
             other_end_connected,
-            client_stream: Some(client_stream),
+            active_stream,
             local_disconnect,
         })
     }
 
-    pub fn disconnect_active_connection(&mut self) {
+    pub fn disconnect_active_connection(&self) -> bool {
         self.local_disconnect.store(true, Ordering::Release);
-        self.other_end_connected.store(false, Ordering::Release);
-        if let Some(stream) = self.client_stream.take() {
-            let _ = stream.shutdown(Shutdown::Both);
+        let was_connected = self.other_end_connected.swap(false, Ordering::AcqRel);
+        if let Some(stream) = self.active_stream.lock().unwrap().take() {
+            _ = stream.shutdown(Shutdown::Both);
         }
+        was_connected
     }
 
     // TODO: https://github.com/rust-lang/rfcs/issues/1215 - Ideally this would
@@ -717,7 +767,7 @@ where
                 read_handle: Some(reader_rx),
                 write_handle: writer_tx,
                 other_end_connected,
-                client_stream: None,
+                active_stream: Arc::new(Mutex::new(None)),
                 local_disconnect: Arc::new(AtomicBool::new(false)),
             },
             writer_rx,
@@ -738,7 +788,7 @@ where
                 read_handle: Some(reader_rx),
                 write_handle: writer_tx,
                 other_end_connected,
-                client_stream: None,
+                active_stream: Arc::new(Mutex::new(None)),
                 local_disconnect: Arc::new(AtomicBool::new(false)),
             },
             writer_rx,

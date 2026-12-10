@@ -190,6 +190,8 @@ use smithay::reexports::wayland_server::protocol::wl_data_source as server_data_
 use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource as ServerWlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_fixes as server_fixes;
 use smithay::reexports::wayland_server::protocol::wl_fixes::WlFixes as ServerWlFixes;
+use smithay::reexports::wayland_server::protocol::wl_keyboard as server_keyboard;
+use smithay::reexports::wayland_server::protocol::wl_keyboard::WlKeyboard as ServerWlKeyboard;
 use smithay::reexports::wayland_server::protocol::wl_output as server_output;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput as ServerWlOutput;
 use smithay::reexports::wayland_server::protocol::wl_pointer as server_pointer;
@@ -774,6 +776,7 @@ struct MockHostState {
     seat: Option<ServerWlSeat>,
     seat_global: Option<ServerGlobalId>,
     advertise_touch: bool,
+    keyboard: Option<ServerWlKeyboard>,
     pointer: Option<ServerWlPointer>,
     pointer_released: usize,
     touch_proxies: Vec<ServerWlTouch>,
@@ -1935,7 +1938,7 @@ impl GlobalDispatch<ServerWlSeat, ()> for MockHostState {
     ) {
         let seat = data_init.init(resource, ());
         seat.name("seat0".to_string());
-        let mut caps = server_seat::Capability::Pointer;
+        let mut caps = server_seat::Capability::Pointer | server_seat::Capability::Keyboard;
         if state.advertise_touch {
             caps |= server_seat::Capability::Touch;
         }
@@ -2021,6 +2024,9 @@ impl ServerDispatch<ServerWlSeat, ()> for MockHostState {
             server_seat::Request::GetPointer { id } => {
                 state.pointer = Some(data_init.init(id, ()));
             },
+            server_seat::Request::GetKeyboard { id } => {
+                state.keyboard = Some(data_init.init(id, ()));
+            },
             server_seat::Request::GetTouch { id } => {
                 state.touch_proxies.push(data_init.init(id, ()));
                 state.touch_lifecycle.push(HostTouchLifecycleReq::Create);
@@ -2071,6 +2077,19 @@ impl ServerDispatch<ServerWlTouch, ()> for MockHostState {
         if matches!(request, server_touch::Request::Release) {
             state.touch_lifecycle.push(HostTouchLifecycleReq::Release);
         }
+    }
+}
+
+impl ServerDispatch<ServerWlKeyboard, ()> for MockHostState {
+    fn request(
+        _state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerWlKeyboard,
+        _request: server_keyboard::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
     }
 }
 
@@ -6922,7 +6941,10 @@ fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
             stride: 16,
             format: BufferFormat::Argb8888,
         };
-        h.client.handle_request(RecvType::RawBuffer(vec![fill; 64]));
+        h.client.handle_request(RecvType::RawBuffer {
+            frame_seq: 1,
+            data: vec![fill; 64],
+        });
         let mut st = make_client_surface_state(client_id, surface_id, None);
         st.buffer = Some(BufferAssignment::New(Buffer {
             metadata: meta,
@@ -14714,4 +14736,188 @@ fn test_wprsc_xdg_toplevel_drag_v1_missing_global_and_dynamic_registry_lifecycle
     // 3. Re-publishing binds again and serves subsequent drags.
     h.publish_xdg_toplevel_drag_global();
     assert_eq!(h.host.xdg_toplevel_drag_bind_count, 2);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_frame_ack_on_raw_buffer() {
+    let mut h = ClientDndHarness::new();
+    h.client.handle_request(RecvType::RawBuffer {
+        frame_seq: 11,
+        data: vec![0x42u8; 64],
+    });
+    h.client.handle_request(RecvType::RawBuffer {
+        frame_seq: 12,
+        data: vec![0x24u8; 64],
+    });
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::FrameAck { seq: 11 }, Event::FrameAck { seq: 12 }]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_heartbeat_stale_input_suppression_and_timeout_wire() {
+    use std::time::Instant;
+
+    use smithay_client_toolkit::seat::keyboard::KeyEvent;
+    use smithay_client_toolkit::seat::keyboard::KeyboardHandler;
+    use smithay_client_toolkit::seat::keyboard::Keysym;
+
+    use crate::client::HeartbeatTickAction;
+    use crate::constants;
+    use crate::serialization::wayland::KeyInner;
+    use crate::serialization::wayland::KeyState;
+    use crate::serialization::wayland::KeyboardEvent;
+    use crate::serialization::wayland::PointerEventKind;
+
+    let mut h = ClientDndHarness::new();
+    let host_surf = h.create_remote_surface(1, 800);
+    let sid = WlSurfaceId(800);
+    let client_surf = h
+        .client
+        .remote_display
+        .client(&ClientId(1))
+        .surfaces
+        .get(&sid)
+        .unwrap()
+        .wl_surface()
+        .clone();
+    let client_kbd = h.client.input.seat_objects[0]
+        .keyboard
+        .as_ref()
+        .expect("seat must have keyboard")
+        .clone();
+    let host_ptr = h.host.pointer.clone().expect("host must have pointer");
+    let qh = h.event_queue.handle();
+
+    let make_key = |raw_code: u32| KeyEvent {
+        time: 1,
+        raw_code,
+        keysym: Keysym::new(raw_code),
+        utf8: None,
+    };
+
+    // 1. Pre-stall: enter, press key 30 and pointer button 0x110 -> forwarded.
+    h.client
+        .enter(&h.conn, &qh, &client_kbd, &client_surf, 1, &[], &[]);
+    h.client
+        .press_key(&h.conn, &qh, &client_kbd, 2, make_key(30));
+    host_ptr.enter(3, &host_surf, 10.0, 20.0);
+    host_ptr.button(4, 1, 0x110, server_pointer::ButtonState::Pressed);
+    host_ptr.frame();
+    h.sync();
+
+    let pre_events = h.drain_events();
+    assert!(pre_events.iter().any(|e| matches!(
+        e,
+        Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            raw_code: 30,
+            state: KeyState::Pressed,
+            ..
+        }))
+    )));
+    assert!(pre_events.iter().any(|e| matches!(
+        e,
+        Event::PointerFrame(frames) if frames.iter().any(|p| matches!(
+            p.kind,
+            PointerEventKind::Press { button: 0x110, .. }
+        ))
+    )));
+
+    // 2. Send a heartbeat stamped `STALE_INPUT_THRESHOLD + 1s` in the past so
+    //    input is immediately considered stalled without sleeping.
+    let stalled_sent_at =
+        Instant::now() - constants::STALE_INPUT_THRESHOLD - Duration::from_secs(1);
+    assert_eq!(
+        h.client.handle_heartbeat_tick(stalled_sent_at),
+        HeartbeatTickAction::Continue
+    );
+    assert_eq!(h.drain_events(), vec![Event::Heartbeat { seq: 1 }]);
+
+    // 3. While stalled: blind typing (key 31 press/repeat/release) and blind
+    //    pointer motion/click/scroll are suppressed, while releasing the
+    //    pre-stall held key 30 and button 0x110 STILL forwards.
+    h.client
+        .press_key(&h.conn, &qh, &client_kbd, 5, make_key(31));
+    h.client
+        .repeat_key(&h.conn, &qh, &client_kbd, 6, make_key(31));
+    h.client
+        .release_key(&h.conn, &qh, &client_kbd, 7, make_key(31));
+    h.client
+        .release_key(&h.conn, &qh, &client_kbd, 8, make_key(30));
+
+    host_ptr.motion(2, 50.0, 60.0);
+    host_ptr.button(9, 3, 0x111, server_pointer::ButtonState::Pressed);
+    host_ptr.button(10, 4, 0x111, server_pointer::ButtonState::Released);
+    host_ptr.axis(5, server_pointer::Axis::VerticalScroll, 15.0);
+    host_ptr.button(11, 6, 0x110, server_pointer::ButtonState::Released);
+    host_ptr.frame();
+    h.sync();
+
+    let stalled_events = h.drain_events();
+    assert_eq!(
+        stalled_events.len(),
+        2,
+        "only pre-stall key/button releases should forward while stalled: {stalled_events:?}"
+    );
+    assert!(matches!(
+        &stalled_events[0],
+        Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            raw_code: 30,
+            state: KeyState::Released,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        &stalled_events[1],
+        Event::PointerFrame(frames) if frames.len() == 1 && matches!(
+            frames[0].kind,
+            PointerEventKind::Release { button: 0x110, .. }
+        )
+    ));
+
+    // 4. `Request::HeartbeatAck` clears stall -> new key + pointer motion forward again.
+    h.client
+        .handle_request(RecvType::Object(Request::HeartbeatAck { seq: 1 }));
+    h.client
+        .press_key(&h.conn, &qh, &client_kbd, 12, make_key(32));
+    host_ptr.motion(7, 80.0, 90.0);
+    host_ptr.frame();
+    h.sync();
+    let recovered_events = h.drain_events();
+    assert!(recovered_events.iter().any(|e| matches!(
+        e,
+        Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            raw_code: 32,
+            state: KeyState::Pressed,
+            ..
+        }))
+    )));
+    assert!(recovered_events.iter().any(|e| matches!(
+        e,
+        Event::PointerFrame(frames) if frames.iter().any(|p| matches!(
+            p.kind,
+            PointerEventKind::Motion
+        ))
+    )));
+
+    // 5. Unacked heartbeat past `STALL_TIMEOUT` returns `TimedOut`, sets
+    //    `timed_out()`, and disconnects the serializer cleanly.
+    let t_start = Instant::now();
+    assert_eq!(
+        h.client.handle_heartbeat_tick(t_start),
+        HeartbeatTickAction::Continue
+    );
+    assert_eq!(h.drain_events(), vec![Event::Heartbeat { seq: 2 }]);
+    assert!(!h.client.timed_out());
+
+    assert_eq!(
+        h.client
+            .handle_heartbeat_tick(t_start + constants::STALL_TIMEOUT),
+        HeartbeatTickAction::TimedOut
+    );
+    assert!(h.client.timed_out());
+    assert!(!h.client.serializer.other_end_connected());
 }

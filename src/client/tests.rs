@@ -479,3 +479,35 @@ fn test_toplevel_icon_size_collector() {
         MAX_TOPLEVEL_ICON_SIZES as u32
     );
 }
+
+#[test]
+fn test_client_heartbeat_state_thresholds_and_recovery() {
+    let stale = Duration::from_secs(5);
+    let timeout = Duration::from_secs(20);
+    let t0 = Instant::now();
+    let mut hb = ClientHeartbeatState::new(stale, timeout);
+
+    assert!(!hb.is_input_stalled(t0));
+    assert_eq!(hb.on_tick(t0), ClientHeartbeatTick::SendHeartbeat(1));
+    assert!(!hb.is_input_stalled(t0 + stale - Duration::from_millis(1)));
+    assert!(hb.is_input_stalled(t0 + stale));
+
+    // Additional ticks keep the oldest unacked timestamp intact.
+    assert_eq!(
+        hb.on_tick(t0 + Duration::from_secs(10)),
+        ClientHeartbeatTick::SendHeartbeat(2)
+    );
+    assert!(hb.is_input_stalled(t0 + Duration::from_secs(10)));
+
+    // Any server activity clears stall state and resets timeout tracking.
+    hb.on_server_activity();
+    assert!(!hb.is_input_stalled(t0 + Duration::from_secs(11)));
+
+    let t1 = t0 + Duration::from_secs(15);
+    assert_eq!(hb.on_tick(t1), ClientHeartbeatTick::SendHeartbeat(3));
+    assert_eq!(
+        hb.on_tick(t1 + timeout - Duration::from_millis(1)),
+        ClientHeartbeatTick::SendHeartbeat(4)
+    );
+    assert_eq!(hb.on_tick(t1 + timeout), ClientHeartbeatTick::TimedOut);
+}

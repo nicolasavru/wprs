@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::hash::Hash;
+use std::time::Instant;
 
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Dispatch;
@@ -389,7 +390,7 @@ impl Dispatch<WlTouch, HostTouchData> for WprsClientState {
         if !state.is_live_host_touch(proxy) {
             return;
         }
-        let suppress = false;
+        let suppress = state.is_input_suppressed(Instant::now());
         let proxy_id = proxy.id();
 
         match event {
