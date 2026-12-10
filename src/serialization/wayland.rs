@@ -921,6 +921,15 @@ impl Region {
     pub fn rects(&self) -> &[RegionRect] {
         &self.rects
     }
+
+    /// Returns `true` when this region contains at least one positive-area
+    /// `Add` rectangle.
+    #[inline]
+    pub(crate) fn has_positive_add_rect(&self) -> bool {
+        self.rects.iter().any(|rect| {
+            rect.kind == RectangleKind::Add && rect.rect.size.w > 0 && rect.rect.size.h > 0
+        })
+    }
 }
 
 impl Default for Region {
@@ -1447,10 +1456,7 @@ pub fn normalize_alpha_multiplier(multiplier: Option<u32>) -> Option<u32> {
 /// rectangle.
 #[inline]
 pub(crate) fn is_non_empty_blur_region(region: &Region) -> bool {
-    region
-        .rects()
-        .iter()
-        .any(|rect| rect.kind == RectangleKind::Add && rect.rect.size.w > 0 && rect.rect.size.h > 0)
+    region.has_positive_add_rect()
 }
 
 /// Normalizes an `ext_background_effect_v1` blur region to canonical wire form.

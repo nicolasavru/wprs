@@ -121,6 +121,7 @@ use smithay_client_toolkit::shm::Shm;
 use smithay_client_toolkit::shm::ShmHandler;
 use smithay_client_toolkit::subcompositor::SubcompositorState;
 use tracing::Span;
+use x11rb::protocol::xproto::Rectangle as X11Rectangle;
 
 use crate::args;
 use crate::buffer_pointer::BufferPointer;
@@ -138,6 +139,7 @@ use crate::serialization;
 use crate::serialization::geometry::Point;
 use crate::serialization::wayland::AxisScroll;
 use crate::serialization::wayland::AxisSource;
+use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::KeyState;
 use crate::serialization::wayland::OutputInfo;
@@ -161,6 +163,8 @@ use crate::xwayland_xdg_shell::dnd::x11_surface_accepts_input;
 use crate::xwayland_xdg_shell::keyboard_grab::OuterKeyboardShortcutsInhibitManager;
 use crate::xwayland_xdg_shell::keyboard_grab::OuterKeyboardShortcutsInhibitor;
 use crate::xwayland_xdg_shell::keyboard_grab::XWaylandKeyboardGrabBridge;
+use crate::xwayland_xdg_shell::shape::RetainedBuffer;
+use crate::xwayland_xdg_shell::shape::apply_bounding_shape_mask;
 use crate::xwayland_xdg_shell::x11_surface_dialog_hint;
 use crate::xwayland_xdg_shell::xsurface_from_client_surface;
 use crate::xwayland_xdg_shell::WprsState;
@@ -1394,6 +1398,33 @@ impl ShmHandler for WprsState {
     }
 }
 
+fn create_buffer_with_shaped_data(
+    metadata: BufferMetadata,
+    src: &[u8],
+    force_opaque_alpha: bool,
+    bounding_rects: &[X11Rectangle],
+    pool: &mut SlotPool,
+) -> Result<Buffer> {
+    let (buffer, canvas) = pool
+        .create_buffer(
+            metadata.width,
+            metadata.height,
+            metadata.stride,
+            metadata.format.into_sctk(),
+        )
+        .location(loc!())?;
+    apply_bounding_shape_mask(
+        src,
+        canvas,
+        metadata.width,
+        metadata.height,
+        metadata.stride,
+        force_opaque_alpha,
+        bounding_rects,
+    );
+    Ok(buffer)
+}
+
 #[derive(Debug)]
 pub struct XWaylandBuffer {
     pub metadata: BufferMetadata,
@@ -1443,9 +1474,110 @@ impl XWaylandBuffer {
         data.copy_to_nonoverlapping(canvas);
         Ok(())
     }
+
+    pub(crate) fn from_slice(
+        metadata: BufferMetadata,
+        src: &[u8],
+        pool: &mut SlotPool,
+    ) -> Result<Self> {
+        let (active_buffer, canvas) = pool
+            .create_buffer(
+                metadata.width,
+                metadata.height,
+                metadata.stride,
+                metadata.format.into_sctk(),
+            )
+            .location(loc!())?;
+        let copy_len = canvas.len().min(src.len());
+        canvas[..copy_len].copy_from_slice(&src[..copy_len]);
+        Ok(Self {
+            metadata,
+            active_buffer,
+        })
+    }
+
+    pub(crate) fn new_shaped(
+        metadata: BufferMetadata,
+        src: &[u8],
+        force_opaque_alpha: bool,
+        bounding_rects: &[X11Rectangle],
+        pool: &mut SlotPool,
+    ) -> Result<Self> {
+        let active_buffer =
+            create_buffer_with_shaped_data(metadata, src, force_opaque_alpha, bounding_rects, pool)
+                .location(loc!())?;
+
+        Ok(Self {
+            metadata,
+            active_buffer,
+        })
+    }
+
+    pub(crate) fn write_shaped_data(
+        &mut self,
+        src: &[u8],
+        force_opaque_alpha: bool,
+        bounding_rects: &[X11Rectangle],
+        pool: &mut SlotPool,
+    ) -> Result<()> {
+        if let Some(canvas) = pool.canvas(&self.active_buffer) {
+            apply_bounding_shape_mask(
+                src,
+                canvas,
+                self.metadata.width,
+                self.metadata.height,
+                self.metadata.stride,
+                force_opaque_alpha,
+                bounding_rects,
+            );
+        } else {
+            debug!("previous buffer wasn't released, creating new shaped buffer");
+            self.active_buffer = create_buffer_with_shaped_data(
+                self.metadata,
+                src,
+                force_opaque_alpha,
+                bounding_rects,
+                pool,
+            )
+            .location(loc!())?;
+        }
+        Ok(())
+    }
 }
 
 impl XWaylandSurface {
+    pub(crate) fn update_shaped_buffer(
+        &mut self,
+        unmasked: &RetainedBuffer,
+        bounding_rects: &[X11Rectangle],
+        pool: &mut SlotPool,
+    ) -> Result<()> {
+        let masked_metadata = BufferMetadata {
+            format: BufferFormat::Argb8888,
+            ..unmasked.metadata
+        };
+        let force_opaque_alpha = unmasked.metadata.format != BufferFormat::Argb8888;
+        if let Some(buffer) = &mut self.buffer
+            && buffer.metadata == masked_metadata
+        {
+            buffer
+                .write_shaped_data(&unmasked.pixels, force_opaque_alpha, bounding_rects, pool)
+                .location(loc!())?;
+        } else {
+            self.buffer = Some(
+                XWaylandBuffer::new_shaped(
+                    masked_metadata,
+                    &unmasked.pixels,
+                    force_opaque_alpha,
+                    bounding_rects,
+                    pool,
+                )
+                .location(loc!())?,
+            );
+            self.damage = FrameDamage::Full;
+        }
+        Ok(())
+    }
     #[instrument(skip(data, pool), level = "debug")]
     pub fn update_buffer(
         &mut self,
@@ -1487,6 +1619,24 @@ impl XWaylandSurface {
 
         buffer.write_data(data, pool).location(loc!())?;
 
+        Ok(())
+    }
+
+    pub(crate) fn update_unmasked_buffer(
+        &mut self,
+        metadata: &BufferData,
+        data: BufferPointer<u8>,
+    ) -> Result<()> {
+        let metadata =
+            serialization::wayland::BufferMetadata::try_from_smithay(metadata).location(loc!())?;
+        if let Some(unmasked) = &mut self.unmasked_buffer {
+            unmasked
+                .update_from_buffer_pointer(metadata, data)
+                .location(loc!())?;
+        } else {
+            self.unmasked_buffer =
+                Some(RetainedBuffer::from_buffer_pointer(metadata, data).location(loc!())?);
+        }
         Ok(())
     }
 
