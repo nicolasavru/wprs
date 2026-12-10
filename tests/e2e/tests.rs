@@ -23,6 +23,7 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel as h
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_shm as host_wl_shm;
 use smithay::utils::Rectangle;
+use smithay::utils::Size;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction as ClientDndAction;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
@@ -3254,4 +3255,305 @@ fn e2e_wp_content_type_v1_noop_when_host_lacks_global() {
     assert_eq!(h.host.toplevel_content_type(0), ContentType::None);
     assert!(!h.host.toplevel_has_content_type_state(0));
     content_type.destroy();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wp_fractional_scale_v1_forwarding_ordering_viewport_reconnect_and_teardown() {
+    let mut h = E2eHarness::with_mock_host(
+        "fractional-scale-forwarding",
+        ClientOptions::default(),
+        MockHost::with_fractional_scale(true, Some(150)),
+    );
+
+    // 1. Ordering A (`get_fractional_scale` called BEFORE host sends `150`):
+    //    Create toplevel 1 and request fractional scale immediately before
+    //    mapping; it gets initial fallback `120`, then `150` once `wprsc`
+    //    creates the host surface and forwards host `preferred_scale(150)`.
+    let t1 = h.app.create_toplevel(
+        "Fractional Scale Window 1",
+        "org.wprs.e2e.fractional_scale.1",
+        None,
+    );
+    let fs1 = h.app.get_fractional_scale(&t1.surface);
+    let xdg_id1 = t1.xdg_surface.id();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "t1 receives initial configure and host preferred_scale(150)",
+        |h| {
+            h.app
+                .state
+                .toplevel_configures
+                .iter()
+                .any(|cfg| cfg.xdg_surface_id == xdg_id1)
+                && h.app.surface_fractional_scales(&t1.surface).last() == Some(&150)
+        },
+    );
+    let init_cfg1 = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == xdg_id1)
+        .expect("Missing initial configure for t1.")
+        .serial;
+    t1.xdg_surface.ack_configure(init_cfg1);
+    let frame1 = make_pattern_frame(160, 120, 61);
+    let buf1 = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame1);
+    t1.surface.attach(Some(&buf1.wl_buffer), 0, 0);
+    t1.surface.damage_buffer(0, 0, 160, 120);
+    t1.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host commits t1 initial buffer", |h| {
+        h.host.toplevel_count() == 1
+            && h.host.toplevel_has_fractional_scale(0)
+            && h.host.toplevel_buffer(0).is_some()
+    });
+    assert_eq!(
+        h.app.surface_fractional_scales(&t1.surface).last(),
+        Some(&150)
+    );
+
+    // 2. Ordering B (host sends `PreferredFractionalScale(150)` BEFORE remote
+    //    app calls `get_fractional_scale`):
+    //    Map toplevel 2 without calling `get_fractional_scale`, wait until
+    //    `wprsd` stores host scale `150`, then call `get_fractional_scale` and
+    //    confirm the app immediately receives exact `[150]` (no `120` prefix).
+    let frame2 = make_pattern_frame(128, 96, 67);
+    let (t2, _buf2) = map_initial_toplevel(
+        &mut h,
+        "Fractional Scale Window 2",
+        "org.wprs.e2e.fractional_scale.2",
+        None,
+        128,
+        96,
+        &frame2,
+    );
+    let t2_pid = t2.surface.id().protocol_id();
+    let t2_wid = *h
+        .server
+        .state()
+        .object_map
+        .iter()
+        .find_map(|(wid, oid)| (oid.protocol_id() == t2_pid).then_some(wid))
+        .expect("t2 must exist in server object_map.");
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd stores host PreferredFractionalScale(150) for t2",
+        |h| h.server.state().surface_preferred_fractional_scale(t2_wid) == Some(150),
+    );
+    let fs2 = h.app.get_fractional_scale(&t2.surface);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "t2 immediately receives pre-stored preferred_scale(150)",
+        |h| !h.app.surface_fractional_scales(&t2.surface).is_empty(),
+    );
+    assert_eq!(h.app.surface_fractional_scales(&t2.surface), &[150]);
+
+    // 3. Dynamic scale transition `150 -> 210` (1.75x) + duplicate diff-skip.
+    let scales_before_210 = h.app.surface_fractional_scales(&t1.surface).len();
+    h.host.set_toplevel_fractional_scale(0, 210);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "t1 receives dynamic preferred_scale(210)",
+        |h| h.app.surface_fractional_scales(&t1.surface).last() == Some(&210),
+    );
+    let scales_after_210 = h.app.surface_fractional_scales(&t1.surface).len();
+    assert_eq!(scales_after_210, scales_before_210 + 1);
+    // Repeated identical scale must not emit a duplicate event.
+    h.host.set_toplevel_fractional_scale(0, 210);
+    h.roundtrip_app();
+    assert_eq!(
+        h.app.surface_fractional_scales(&t1.surface).len(),
+        scales_after_210,
+    );
+
+    // 4. Fractional-scaled buffer + `wp_viewport.set_destination(logical_w, logical_h)`:
+    //    Logical `160x120` at `1.75x` (`210 / 120`) renders at `280x210` px
+    //    with `buffer_scale = 1` and `wp_viewport` destination `(160, 120)`.
+    let vp1 = h.app.get_viewport(&t1.surface);
+    vp1.set_destination(160, 120);
+    let scaled_frame = make_pattern_frame(280, 210, 73);
+    let scaled_buf = h
+        .app
+        .create_shm_buffer(280, 210, wl_shm::Format::Argb8888, &scaled_frame);
+    t1.surface.set_buffer_scale(1);
+    t1.surface.attach(Some(&scaled_buf.wl_buffer), 0, 0);
+    t1.surface.damage_buffer(0, 0, 280, 210);
+    t1.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives 280x210 fractional-scaled buffer with 160x120 viewport",
+        |h| {
+            h.host
+                .toplevel_buffer(0)
+                .is_some_and(|snap| snap.width == 280 && snap.height == 210)
+                && h.host.toplevel_viewport_dst(0) == Some(Size::from((160, 120)))
+        },
+    );
+    let host_snap = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Fractional-scaled host buffer missing.");
+    assert_eq!(host_snap.pixels, scaled_frame);
+    assert_eq!(h.host.toplevel_buffer_scale(0), 1);
+    assert_eq!(
+        h.host.toplevel_viewport_dst(0),
+        Some(Size::from((160, 120))),
+    );
+    assert_eq!(
+        h.app.surface_fractional_scales(&t1.surface).len(),
+        scales_after_210,
+    );
+
+    // 5. Reconnect onto a fresh host advertising `180` (1.5x):
+    //    disconnect clears server session state, fresh `wprsc` creates fresh
+    //    `WpFractionalScaleV1` objects, and both toplevels receive `180` while
+    //    `t1`'s viewport destination & pixels resync cleanly.
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd processes client disconnect and clears session fractional scales",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.server
+                    .state()
+                    .surface_preferred_fractional_scale(t2_wid)
+                    .is_none()
+        },
+    );
+    h.roundtrip_app();
+
+    h.reconnect_client_on_host(
+        ClientOptions::default(),
+        MockHost::with_fractional_scale(true, Some(180)),
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host re-delivers preferred_scale(180) and resyncs viewport",
+        |h| {
+            h.host.toplevel_count() == 2
+                && h.app.surface_fractional_scales(&t1.surface).last() == Some(&180)
+                && h.app.surface_fractional_scales(&t2.surface).last() == Some(&180)
+                && (0..h.host.toplevel_count()).any(|idx| {
+                    h.host
+                        .toplevel_buffer(idx)
+                        .is_some_and(|snap| snap.width == 280 && snap.height == 210)
+                        && h.host.toplevel_viewport_dst(idx) == Some(Size::from((160, 120)))
+                })
+        },
+    );
+    assert!(h.host.state.fractional_scale_created_count >= 2);
+    let resynced_t1 = (0..h.host.toplevel_count())
+        .find(|&idx| {
+            h.host
+                .toplevel_buffer(idx)
+                .is_some_and(|snap| snap.width == 280 && snap.height == 210)
+        })
+        .expect("Resynced fractional-scaled t1 missing on fresh host.");
+    assert_eq!(
+        h.host.toplevel_buffer(resynced_t1).unwrap().pixels,
+        scaled_frame,
+    );
+    assert_eq!(
+        h.host.toplevel_viewport_dst(resynced_t1),
+        Some(Size::from((160, 120))),
+    );
+
+    // 6. Clean destroy teardown: destroying `wp_fractional_scale_v1`,
+    //    `wp_viewport`, and both toplevels removes them on the host without
+    //    protocol errors.
+    fs2.destroy();
+    t2.destroy();
+    fs1.destroy();
+    vp1.destroy();
+    t1.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host tears down destroyed fractional-scaled toplevels cleanly",
+        |h| h.host.toplevel_count() == 0,
+    );
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wp_fractional_scale_v1_fallback_and_noop_when_host_lacks_global() {
+    let mut h = E2eHarness::with_mock_host(
+        "fractional-scale-no-host-global",
+        ClientOptions::default(),
+        MockHost::with_fractional_scale(false, None),
+    );
+
+    let frame1 = make_pattern_frame(256, 192, 79);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "No Fractional Scale Global Window",
+        "org.wprs.e2e.fractional_scale.noop",
+        None,
+        256,
+        192,
+        &frame1,
+    );
+    assert!(!h.host.toplevel_has_fractional_scale(0));
+    assert_eq!(h.host.state.fractional_scale_created_count, 0);
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Initial buffer missing.")
+            .pixels,
+        frame1,
+    );
+
+    // Remote app still gets `wp_fractional_scale_v1` from `wprsd` and receives
+    // fallback integer scale `120` (1.0x), then tracks host integer output
+    // scale changes (`1 -> 2 -> 1`) cleanly without errors.
+    let fs = h.app.get_fractional_scale(&toplevel.surface);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives fallback preferred_scale(120)",
+        |h| h.app.surface_fractional_scales(&toplevel.surface) == [120],
+    );
+
+    h.host.enter_toplevel_on_default_output(0);
+    h.host.set_default_output_scale(2);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives fallback preferred_scale(240) on 2x output",
+        |h| h.app.surface_fractional_scales(&toplevel.surface).last() == Some(&240),
+    );
+
+    h.host.set_default_output_scale(1);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives fallback preferred_scale(120) after returning to 1x",
+        |h| h.app.surface_fractional_scales(&toplevel.surface).last() == Some(&120),
+    );
+
+    // Pixel commits continue working normally without host fractional-scale.
+    let frame2 = make_pattern_frame(256, 192, 83);
+    let _buf2 = commit_toplevel_frame(&mut h, &toplevel, 256, 192, (0, 0, 256, 192), &frame2, 2);
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Second buffer missing.")
+            .pixels,
+        frame2,
+    );
+    assert!(!h.host.toplevel_has_fractional_scale(0));
+    assert_eq!(h.host.state.fractional_scale_created_count, 0);
+
+    fs.destroy();
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host tears down fallback toplevel cleanly",
+        |h| h.host.toplevel_count() == 0,
+    );
 }

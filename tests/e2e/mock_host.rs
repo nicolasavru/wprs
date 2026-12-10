@@ -94,6 +94,7 @@ use smithay::utils::Logical;
 use smithay::utils::Rectangle;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::Serial;
+use smithay::utils::Size;
 use smithay::utils::Transform;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor;
@@ -106,6 +107,9 @@ use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::content_type::ContentTypeSurfaceCachedState;
+use smithay::wayland::fractional_scale;
+use smithay::wayland::fractional_scale::FractionalScaleHandler;
+use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
@@ -131,10 +135,12 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmHandler;
 use smithay::wayland::shm::ShmState;
+use smithay::wayland::viewporter::ViewportCachedState;
 use smithay::wayland::viewporter::ViewporterState;
 use wprs::compositor_utils;
 use wprs::serialization::wayland::ContentType;
 use wprs::serialization::wayland::SelectionKind;
+use wprs::serialization::wayland::fractional_scale_to_f64;
 use wprs::server::proto_conv::FromSmithay;
 
 use crate::pipe_io::AsyncPipeReader;
@@ -172,8 +178,12 @@ pub struct HostSurfaceRecord {
     pub z_order: Vec<ObjectId>,
     pub window_geometry: Option<Rectangle<i32, Logical>>,
     pub window_geometry_on_bufferless_commit: Option<Rectangle<i32, Logical>>,
+    pub viewport_src: Option<Rectangle<f64, Logical>>,
+    pub viewport_dst: Option<Size<i32, Logical>>,
+    pub buffer_scale: i32,
     pub content_type: ContentType,
     pub has_content_type_state: bool,
+    pub has_fractional_scale: bool,
 }
 
 #[derive(Default)]
@@ -436,18 +446,21 @@ pub struct MockHostState {
     _xdg_decoration_state: XdgDecorationState,
     seat_state: SeatState<Self>,
     _output_manager_state: OutputManagerState,
-    _default_output: (Output, GlobalId),
+    default_output: (Output, GlobalId),
     data_device_state: DataDeviceState,
     primary_selection_state: PrimarySelectionState,
     _ext_dc_global: Option<GlobalId>,
     _wlr_dc_global: Option<GlobalId>,
     _viewporter_state: ViewporterState,
     _content_type_state: Option<ContentTypeState>,
+    _fractional_scale_manager_state: Option<FractionalScaleManagerState>,
+    initial_fractional_scale: Option<f64>,
     initial_toplevel_bounds: Option<(i32, i32)>,
     ignore_unmapped_window_geometry: bool,
     pub seat: Seat<Self>,
 
     pub created_surfaces: usize,
+    pub fractional_scale_created_count: usize,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
     pub toplevels: Vec<ToplevelSurface>,
     pub popups: Vec<PopupSurface>,
@@ -505,6 +518,13 @@ impl MockHostState {
                     record.subsurface_location = Some((loc.x, loc.y));
                 }
 
+                if surface_data.cached_state.has::<ViewportCachedState>() {
+                    let mut vp_guard = surface_data.cached_state.get::<ViewportCachedState>();
+                    let vp = vp_guard.current();
+                    record.viewport_src = vp.src;
+                    record.viewport_dst = vp.dst;
+                }
+
                 if surface_data
                     .cached_state
                     .has::<ContentTypeSurfaceCachedState>()
@@ -521,6 +541,7 @@ impl MockHostState {
 
                 let mut attrs_guard = surface_data.cached_state.get::<SurfaceAttributes>();
                 let attrs = attrs_guard.current();
+                record.buffer_scale = attrs.buffer_scale;
 
                 match attrs.buffer.take() {
                     Some(BufferAssignment::NewBuffer(new_buf)) => {
@@ -759,6 +780,23 @@ impl CompositorHandler for MockHostState {
 
 impl BufferHandler for MockHostState {
     fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+}
+
+impl FractionalScaleHandler for MockHostState {
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        self.fractional_scale_created_count += 1;
+        self.surfaces
+            .entry(surface.id())
+            .or_default()
+            .has_fractional_scale = true;
+        if let Some(scale) = self.initial_fractional_scale {
+            compositor::with_states(&surface, |states| {
+                fractional_scale::with_fractional_scale(states, |fs| {
+                    fs.set_preferred_scale(scale);
+                });
+            });
+        }
+    }
 }
 
 impl ShmHandler for MockHostState {
@@ -1200,7 +1238,24 @@ impl MockHost {
     }
 
     pub fn with_content_type(advertise_content_type: bool) -> Self {
-        Self::with_options(MockHostDataControl::None, advertise_content_type)
+        Self::with_options(
+            MockHostDataControl::None,
+            advertise_content_type,
+            true,
+            None,
+        )
+    }
+
+    pub fn with_fractional_scale(
+        advertise_fractional_scale: bool,
+        initial_scale120: Option<u32>,
+    ) -> Self {
+        Self::with_options(
+            MockHostDataControl::None,
+            true,
+            advertise_fractional_scale,
+            initial_scale120,
+        )
     }
 
     pub fn without_primary_selection_or_data_control() -> Self {
@@ -1211,10 +1266,15 @@ impl MockHost {
     }
 
     pub fn with_data_control(data_control: MockHostDataControl) -> Self {
-        Self::with_options(data_control, true)
+        Self::with_options(data_control, true, true, None)
     }
 
-    fn with_options(data_control: MockHostDataControl, advertise_content_type: bool) -> Self {
+    fn with_options(
+        data_control: MockHostDataControl,
+        advertise_content_type: bool,
+        advertise_fractional_scale: bool,
+        initial_fractional_scale120: Option<u32>,
+    ) -> Self {
         let display: Display<MockHostState> =
             Display::new().expect("Failed to create mock host Wayland display.");
         let dh = display.handle();
@@ -1278,7 +1338,7 @@ impl MockHost {
             _xdg_decoration_state: XdgDecorationState::new::<MockHostState>(&dh),
             seat_state,
             _output_manager_state: output_manager_state,
-            _default_output: (output, output_global),
+            default_output: (output, output_global),
             data_device_state: DataDeviceState::new::<MockHostState>(&dh),
             primary_selection_state: PrimarySelectionState::new::<MockHostState>(&dh),
             _ext_dc_global: ext_dc_global,
@@ -1286,10 +1346,16 @@ impl MockHost {
             _viewporter_state: ViewporterState::new::<MockHostState>(&dh),
             _content_type_state: advertise_content_type
                 .then(|| ContentTypeState::new::<MockHostState>(&dh)),
+            _fractional_scale_manager_state: advertise_fractional_scale
+                .then(|| FractionalScaleManagerState::new::<MockHostState>(&dh)),
+            initial_fractional_scale: initial_fractional_scale120.map(|scale120| {
+                fractional_scale_to_f64(scale120).expect("Non-zero initial fractional scale.")
+            }),
             initial_toplevel_bounds: None,
             ignore_unmapped_window_geometry: false,
             seat,
             created_surfaces: 0,
+            fractional_scale_created_count: 0,
             surfaces: HashMap::new(),
             toplevels: Vec::new(),
             popups: Vec::new(),
@@ -1427,6 +1493,60 @@ impl MockHost {
             .surfaces
             .get(&id)
             .is_some_and(|record| record.has_content_type_state)
+    }
+
+    pub fn toplevel_has_fractional_scale(&self, idx: usize) -> bool {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .is_some_and(|record| record.has_fractional_scale)
+    }
+
+    pub fn toplevel_viewport_dst(&self, idx: usize) -> Option<Size<i32, Logical>> {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state.surfaces.get(&id)?.viewport_dst
+    }
+
+    pub fn toplevel_buffer_scale(&self, idx: usize) -> i32 {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .map_or(1, |record| record.buffer_scale)
+    }
+
+    pub fn set_toplevel_fractional_scale(&mut self, idx: usize, scale120: u32) {
+        let scale = fractional_scale_to_f64(scale120).expect("Non-zero fractional scale120.");
+        let surface = self.state.toplevels[idx].wl_surface().clone();
+        compositor::with_states(&surface, |states| {
+            fractional_scale::with_fractional_scale(states, |fs| {
+                fs.set_preferred_scale(scale);
+            });
+        });
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn enter_toplevel_on_default_output(&mut self, idx: usize) {
+        let surface = self.state.toplevels[idx].wl_surface().clone();
+        self.state.default_output.0.enter(&surface);
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn set_default_output_scale(&mut self, scale: i32) {
+        self.state.default_output.0.change_current_state(
+            None,
+            None,
+            Some(OutputScale::Integer(scale)),
+            None,
+        );
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
     }
 
     pub fn toplevel_z_order(&self, idx: usize) -> &[ObjectId] {

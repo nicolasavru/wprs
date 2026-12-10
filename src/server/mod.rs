@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::mem;
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -35,6 +36,7 @@ use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::content_type::ContentTypeState;
+use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::xdg::PopupSurface;
@@ -95,12 +97,15 @@ pub(crate) struct SessionSurfaceState {
     /// and reposition requests are buffered into `SurfaceState` instead of
     /// targeting an unknown surface on `wprsc`.
     pub(crate) committed: bool,
+    /// Latest host `wp_fractional_scale_v1.preferred_scale` numerator
+    /// (`scale120 / 120`) received from the active `wprsc` connection.
+    pub(crate) preferred_fractional_scale: Option<NonZeroU32>,
 }
 
 impl SessionSurfaceState {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        !self.committed
+        !self.committed && self.preferred_fractional_scale.is_none()
     }
 }
 
@@ -153,6 +158,40 @@ impl ClientSession {
         self.sync_tree.remove_surface(surface_id);
         self.surfaces.remove(&surface_id);
     }
+
+    #[inline]
+    pub(crate) fn preferred_fractional_scale(&self, surface_id: WlSurfaceId) -> Option<NonZeroU32> {
+        self.surfaces
+            .get(&surface_id)
+            .and_then(|s| s.preferred_fractional_scale)
+    }
+
+    pub(crate) fn set_preferred_fractional_scale(
+        &mut self,
+        surface_id: WlSurfaceId,
+        scale120: NonZeroU32,
+    ) {
+        self.surfaces
+            .entry(surface_id)
+            .or_default()
+            .preferred_fractional_scale = Some(scale120);
+    }
+}
+
+/// Computes the fallback integer output scale (`>= 1.0`) for a surface when no
+/// host `wp_fractional_scale_v1` preference has been received in the active
+/// session.
+pub(crate) fn fallback_fractional_scale(
+    output_ids: &[u32],
+    outputs: &HashMap<u32, (Output, GlobalId)>,
+) -> f64 {
+    let max_scale = output_ids
+        .iter()
+        .filter_map(|id| outputs.get(id))
+        .map(|(output, _)| output.current_scale().integer_scale().max(1))
+        .max()
+        .unwrap_or(1);
+    f64::from(max_scale)
 }
 
 fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface) {
@@ -209,6 +248,7 @@ pub struct WprsServerState {
     pub data_device_state: WprsDataDeviceState,
     pub viewporter_state: ViewporterState,
     pub content_type_state: ContentTypeState,
+    pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub(crate) pipe_pump: PipePump<Self>,
 
     pub seat: Seat<Self>,
@@ -278,6 +318,7 @@ impl WprsServerState {
             data_device_state: WprsDataDeviceState::new(&dh),
             viewporter_state: ViewporterState::new::<Self>(&dh),
             content_type_state: ContentTypeState::new::<Self>(&dh),
+            fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             pipe_pump,
             seat,
             serializer,
@@ -331,6 +372,14 @@ impl WprsServerState {
     #[inline]
     pub(crate) fn is_connected(&self) -> bool {
         self.active_session().is_some()
+    }
+
+    /// Returns the latest host `wp_fractional_scale_v1` numerator
+    /// (`scale120 / 120`) stored for `surface_id` in the active session.
+    pub fn surface_preferred_fractional_scale(&self, surface_id: WlSurfaceId) -> Option<u32> {
+        self.active_session()
+            .and_then(|session| session.preferred_fractional_scale(surface_id))
+            .map(NonZeroU32::get)
     }
 
     /// Inserts `surface` into `object_map` and initializes its

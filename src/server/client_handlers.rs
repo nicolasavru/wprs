@@ -13,9 +13,11 @@
 // limitations under the License.
 
 /// Handlers for events from the wprs client.
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::mem;
+use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::Ordering;
 
@@ -33,6 +35,7 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::Client;
 use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Rectangle;
@@ -40,7 +43,9 @@ use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::Serial;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::SubsurfaceCachedState;
+use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::TraversalAction;
+use smithay::wayland::fractional_scale::FractionalScaleStateUserData;
 use smithay::wayland::shell::xdg::PopupCachedState;
 use smithay::wayland::shell::xdg::ToplevelStateSet;
 use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
@@ -80,6 +85,7 @@ use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::serialization::wayland::fractional_scale_to_f64;
 use crate::serialization::xdg_shell::FullscreenState;
 use crate::serialization::xdg_shell::PopupConfigure;
 use crate::serialization::xdg_shell::PopupConfigureKind;
@@ -89,6 +95,7 @@ use crate::serialization::xdg_shell::ToplevelEvent;
 use crate::server::ClientSession;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
+use crate::server::fallback_fractional_scale;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::WlSurfaceIdExt;
@@ -99,6 +106,26 @@ enum UnknownSurfaceErr {
     ObjectId(WlSurfaceId),
     Client(ObjectId),
     Surface(Client),
+}
+
+fn apply_fallback_fractional_scale(
+    surface_data: &SurfaceData,
+    surface_id: WlSurfaceId,
+    output_ids: &[u32],
+    outputs: &HashMap<u32, (Output, GlobalId)>,
+    session: Option<&ClientSession>,
+) {
+    if session
+        .and_then(|s| s.preferred_fractional_scale(surface_id))
+        .is_some()
+    {
+        return;
+    }
+    let Some(user_data) = surface_data.data_map.get::<FractionalScaleStateUserData>() else {
+        return;
+    };
+    let scale = fallback_fractional_scale(output_ids, outputs);
+    user_data.borrow_mut().set_preferred_scale(scale);
 }
 
 impl WprsServerState {
@@ -658,7 +685,10 @@ impl WprsServerState {
         Ok(())
     }
 
-    fn for_each_mapped_surface(&self, mut f: impl FnMut(&WlSurface, &mut SurfaceState)) {
+    fn for_each_mapped_surface(
+        &self,
+        mut f: impl FnMut(&WlSurface, &SurfaceData, &mut SurfaceState),
+    ) {
         for surface_id in self.object_map.keys() {
             let Ok((_, _, surface)) = self.object_client_surface_from_id(surface_id) else {
                 continue;
@@ -671,17 +701,27 @@ impl WprsServerState {
                     .0
                     .lock()
                     .unwrap();
-                f(&surface, &mut tracked.state);
+                f(&surface, surface_data, &mut tracked.state);
             });
         }
     }
 
     fn remove_output_from_surfaces(&self, output_id: u32, output: Option<&Output>) {
-        self.for_each_mapped_surface(|surface, surface_state| {
+        self.for_each_mapped_surface(|surface, surface_data, surface_state| {
             if let Some(output) = output {
                 output.leave(surface);
             }
+            let had_output = surface_state.output_ids.contains(&output_id);
             surface_state.output_ids.retain(|id| *id != output_id);
+            if had_output {
+                apply_fallback_fractional_scale(
+                    surface_data,
+                    surface_state.id,
+                    &surface_state.output_ids,
+                    &self.outputs,
+                    self.active_session(),
+                );
+            }
             if let Some(Role::XdgToplevel(tl)) = &mut surface_state.role
                 && tl.fullscreen == Some(FullscreenState::Set(Some(output_id)))
             {
@@ -691,9 +731,30 @@ impl WprsServerState {
     }
 
     fn enter_surfaces_on_output(&self, output_id: u32, output: &Output) {
-        self.for_each_mapped_surface(|surface, surface_state| {
+        self.for_each_mapped_surface(|surface, surface_data, surface_state| {
             if surface_state.output_ids.contains(&output_id) {
                 output.enter(surface);
+                apply_fallback_fractional_scale(
+                    surface_data,
+                    surface_state.id,
+                    &surface_state.output_ids,
+                    &self.outputs,
+                    self.active_session(),
+                );
+            }
+        });
+    }
+
+    fn refresh_fallback_fractional_scales_for_output(&self, output_id: u32) {
+        self.for_each_mapped_surface(|_, surface_data, surface_state| {
+            if surface_state.output_ids.contains(&output_id) {
+                apply_fallback_fractional_scale(
+                    surface_data,
+                    surface_state.id,
+                    &surface_state.output_ids,
+                    &self.outputs,
+                    self.active_session(),
+                );
             }
         });
     }
@@ -731,15 +792,17 @@ impl WprsServerState {
                 self.enter_surfaces_on_output(output_id, &local_output);
             },
             OutputEvent::Update(output) => {
-                let (local_output, _) = match self.outputs.entry(output.id) {
+                let output_id = output.id;
+                let (local_output, _) = match self.outputs.entry(output_id) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(_) => {
-                        warn!("update to unknown display {:?}", output.id);
+                        warn!("update to unknown display {:?}", output_id);
                         return Ok(());
                     },
                 };
 
                 compositor_utils::update_output(local_output, output);
+                self.refresh_fallback_fractional_scales_for_output(output_id);
             },
             OutputEvent::Destroy(output) => {
                 let removed = self.outputs.remove(&output.id);
@@ -858,7 +921,7 @@ impl WprsServerState {
         // Clear all previous-session `output_ids` unconditionally (including IDs
         // recorded by `OutputsChanged` before `OutputEvent::New` arrived), and
         // clear any pending popup grab serials captured in a previous session.
-        self.for_each_mapped_surface(|surface, surface_state| {
+        self.for_each_mapped_surface(|surface, _, surface_state| {
             for (_, (local_output, _)) in &old_outputs {
                 local_output.leave(surface);
             }
@@ -1169,45 +1232,86 @@ impl WprsServerState {
 
     #[instrument(skip_all, level = "debug")]
     fn handle_surface_event(&mut self, surface_event: SurfaceEvent) -> Result<()> {
+        let outputs = match surface_event.payload {
+            SurfaceEventPayload::PreferredFractionalScale(scale120) => {
+                let (Some(nonzero_scale120), Some(scale)) =
+                    (NonZeroU32::new(scale120), fractional_scale_to_f64(scale120))
+                else {
+                    warn!(
+                        surface = surface_event.surface_id.0,
+                        "Ignoring invalid zero PreferredFractionalScale event."
+                    );
+                    return Ok(());
+                };
+                let (_, _, surface) = self
+                    .object_client_surface_from_id(&surface_event.surface_id)
+                    .map_err(|err| match err {
+                        UnknownSurfaceErr::ObjectId(surface_id) => anyhow!(
+                            "Ignoring PreferredFractionalScale({scale120}) event for unknown object {surface_id:?}"
+                        ),
+                        UnknownSurfaceErr::Client(object_id) => anyhow!(
+                            "Ignoring PreferredFractionalScale({scale120}) event for unknown client {object_id:?}"
+                        ),
+                        UnknownSurfaceErr::Surface(client) => anyhow!(
+                            "Ignoring PreferredFractionalScale({scale120}) event for unknown surface {client:?}"
+                        ),
+                    })
+                    .warn(loc!())?;
+                if !surface.is_alive() {
+                    return Ok(());
+                }
+                self.session_mut()
+                    .set_preferred_fractional_scale(surface_event.surface_id, nonzero_scale120);
+                compositor::with_states(&surface, |surface_data| {
+                    if let Some(user_data) =
+                        surface_data.data_map.get::<FractionalScaleStateUserData>()
+                    {
+                        user_data.borrow_mut().set_preferred_scale(scale);
+                    }
+                });
+                return Ok(());
+            },
+            SurfaceEventPayload::OutputsChanged(outputs) => outputs,
+        };
+
         let (_, _, surface) = self
             .object_client_surface_from_id(&surface_event.surface_id)
             .map_err(|err| match err {
-                UnknownSurfaceErr::ObjectId(surface_id) => anyhow!(
-                    "Ignoring {:?} event for unknown object {surface_id:?}",
-                    surface_event.payload
-                ),
-                UnknownSurfaceErr::Client(object_id) => anyhow!(
-                    "Ignoring {:?} event for unknown client {object_id:?}",
-                    surface_event.payload
-                ),
-                UnknownSurfaceErr::Surface(client) => anyhow!(
-                    "Ignoring {:?} event for unknown surface {client:?}",
-                    surface_event.payload
-                ),
+                UnknownSurfaceErr::ObjectId(surface_id) => {
+                    anyhow!("Ignoring OutputsChanged event for unknown object {surface_id:?}")
+                },
+                UnknownSurfaceErr::Client(object_id) => {
+                    anyhow!("Ignoring OutputsChanged event for unknown client {object_id:?}")
+                },
+                UnknownSurfaceErr::Surface(client) => {
+                    anyhow!("Ignoring OutputsChanged event for unknown surface {client:?}")
+                },
             })
             .warn(loc!())?;
 
-        match surface_event.payload {
-            SurfaceEventPayload::OutputsChanged(outputs) => {
-                compositor::with_states(&surface, |surface_data| {
-                    let locked_state = surface_data
-                        .data_map
-                        .get::<LockedSurfaceState>()
-                        .expect("surfaces in object_map have LockedSurfaceState");
-                    let surface_state = &mut locked_state.0.lock().unwrap().state;
+        compositor::with_states(&surface, |surface_data| {
+            let locked_state = surface_data
+                .data_map
+                .get::<LockedSurfaceState>()
+                .expect("surfaces in object_map have LockedSurfaceState");
+            let surface_state = &mut locked_state.0.lock().unwrap().state;
 
-                    let new_ids: HashSet<u32> =
-                        HashSet::from_iter(outputs.iter().map(|output| output.id));
-                    let old_ids = HashSet::from_iter(surface_state.output_ids.iter().cloned());
+            let new_ids: HashSet<u32> = HashSet::from_iter(outputs.iter().map(|output| output.id));
+            let old_ids = HashSet::from_iter(surface_state.output_ids.iter().cloned());
 
-                    compositor_utils::update_surface_outputs(&surface, &new_ids, &old_ids, |id| {
-                        self.outputs.get(id).map(|(output, _)| output)
-                    });
+            compositor_utils::update_surface_outputs(&surface, &new_ids, &old_ids, |id| {
+                self.outputs.get(id).map(|(output, _)| output)
+            });
 
-                    surface_state.output_ids = new_ids.iter().cloned().collect();
-                });
-            },
-        }
+            surface_state.output_ids = new_ids.iter().cloned().collect();
+            apply_fallback_fractional_scale(
+                surface_data,
+                surface_state.id,
+                &surface_state.output_ids,
+                &self.outputs,
+                self.active_session(),
+            );
+        });
 
         Ok(())
     }

@@ -367,3 +367,61 @@ fn test_content_type_wire_roundtrip() {
         assert_eq!(decoded, wire);
     }
 }
+
+#[test]
+fn test_surface_event_preferred_fractional_scale_wire_roundtrip_and_conversion() {
+    assert_eq!(fractional_scale_to_f64(0), None);
+
+    let exact_cases: &[(u32, f64)] = &[
+        (120, 1.0),
+        (135, 1.125),
+        (150, 1.25),
+        (180, 1.5),
+        (210, 1.75),
+        (240, 2.0),
+        (300, 2.5),
+        (360, 3.0),
+    ];
+    for &(scale120, expected) in exact_cases {
+        let scale = fractional_scale_to_f64(scale120).expect("Non-zero scale120 must convert.");
+        assert_eq!(scale, expected);
+        // Matches Smithay's `f64::round(scale * 120.0) as u32` encoding.
+        assert_eq!(
+            f64::round(scale * f64::from(FRACTIONAL_SCALE_DENOMINATOR)) as u32,
+            scale120
+        );
+    }
+
+    // Verify Smithay's `f64::round(scale * 120.0) as u32` roundtrips without drift
+    // across non-dyadic numerators and u32 extremes as well.
+    for scale120 in [
+        1,
+        60,
+        100,
+        121,
+        140,
+        160,
+        175,
+        200,
+        225,
+        480,
+        1000,
+        u32::MAX,
+    ] {
+        let scale = fractional_scale_to_f64(scale120).expect("Non-zero scale120 must convert.");
+        assert_eq!(
+            f64::round(scale * f64::from(FRACTIONAL_SCALE_DENOMINATOR)) as u32,
+            scale120
+        );
+    }
+
+    for scale120 in [0, 120, 135, 150, 180, 210, 240, 300, 360] {
+        let event = SurfaceEvent {
+            surface_id: WlSurfaceId(77),
+            payload: SurfaceEventPayload::PreferredFractionalScale(scale120),
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&event).unwrap();
+        let decoded = rkyv::from_bytes::<SurfaceEvent, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, event);
+    }
+}

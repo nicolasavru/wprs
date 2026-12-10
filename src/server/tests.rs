@@ -38,6 +38,9 @@ use smithay_client_toolkit::reexports::client::protocol::wl_registry::WlRegistry
 use smithay_client_toolkit::reexports::client::protocol::wl_seat;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat as ClientWlSeat;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 
 use super::*;
 use crate::serialization::RecvType;
@@ -159,9 +162,11 @@ struct TestWaylandApp {
     seat: Option<ClientWlSeat>,
     keyboard: Option<ClientWlKeyboard>,
     pointer: Option<ClientWlPointer>,
+    fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     kbd_events: Vec<KbdWireEvent>,
     pointer_leaves: Vec<u32>,
     pointer_button_releases: Vec<u32>,
+    fractional_scales: HashMap<u32, Vec<u32>>,
 }
 
 impl ClientDispatch<WlRegistry, ()> for TestWaylandApp {
@@ -187,6 +192,15 @@ impl ClientDispatch<WlRegistry, ()> for TestWaylandApp {
                 "wl_seat" => {
                     state.seat =
                         Some(registry.bind::<ClientWlSeat, _, _>(name, version.min(9), qh, ()));
+                },
+                "wp_fractional_scale_manager_v1" => {
+                    state.fractional_scale_manager =
+                        Some(registry.bind::<WpFractionalScaleManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
                 },
                 _ => {},
             }
@@ -340,6 +354,37 @@ impl ClientDispatch<WlCallback, Arc<AtomicBool>> for TestWaylandApp {
         _qh: &QueueHandle<Self>,
     ) {
         done.store(true, Ordering::Release);
+    }
+}
+
+impl ClientDispatch<WpFractionalScaleManagerV1, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpFractionalScaleManagerV1,
+        _event: <WpFractionalScaleManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<WpFractionalScaleV1, u32> for TestWaylandApp {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        surface_pid: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state
+                .fractional_scales
+                .entry(*surface_pid)
+                .or_default()
+                .push(scale);
+        }
     }
 }
 
@@ -796,4 +841,201 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
 
     drop(wprsc2);
     _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
+    use crate::serialization::wayland::Mode;
+    use crate::serialization::wayland::Output as WireOutput;
+    use crate::serialization::wayland::OutputEvent;
+    use crate::serialization::wayland::OutputInfo;
+    use crate::serialization::wayland::Subpixel;
+    use crate::serialization::wayland::SurfaceEvent;
+    use crate::serialization::wayland::SurfaceEventPayload;
+    use crate::serialization::wayland::Transform;
+
+    let make_output = |id: u32, scale_factor: i32| OutputInfo {
+        id,
+        model: "TestMon".to_string(),
+        make: "TestMake".to_string(),
+        location: (0, 0).into(),
+        physical_size: (600, 340).into(),
+        subpixel: Subpixel::HorizontalRgb,
+        transform: Transform::Normal,
+        scale_factor,
+        mode: Mode {
+            dimensions: (1920, 1080).into(),
+            refresh_rate: 60_000,
+            current: true,
+            preferred: true,
+        },
+        logical_position: Some((0, 0).into()),
+        logical_size: Some((1920 / scale_factor, 1080 / scale_factor).into()),
+        name: Some(format!("OUT-{id}")),
+        description: Some(format!("Test Output {id}")),
+    };
+
+    let (serializer, _rx) = Serializer::new_test();
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    state.handle_event(RecvType::Connected);
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    let client_state = Arc::new(ClientState::new(state.serializer.writer().into_inner()));
+    display
+        .handle()
+        .insert_client(server_sock, client_state)
+        .unwrap();
+
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut queue: EventQueue<TestWaylandApp> = conn.new_event_queue();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut app = TestWaylandApp::default();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    let fs_mgr = app
+        .fractional_scale_manager
+        .clone()
+        .expect("wprsd must advertise wp_fractional_scale_manager_v1");
+
+    // 1. Host sends `PreferredFractionalScale(150)` AFTER `get_fractional_scale`:
+    //    app gets fallback `120`, ignores invalid `0`, then transitions `150 -> 210`.
+    let surf_after = app.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let pid_after = surf_after.id().protocol_id();
+    let fs_after = fs_mgr.get_fractional_scale(&surf_after, &qh, pid_after);
+    surf_after.commit();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    let wid_after = server_surface_id(&state, &surf_after);
+    assert_eq!(app.fractional_scales.get(&pid_after), Some(&vec![120]));
+
+    // Invalid `0` must be ignored cleanly without populating session state.
+    state.handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
+        surface_id: wid_after,
+        payload: SurfaceEventPayload::PreferredFractionalScale(0),
+    })));
+    assert_eq!(
+        state
+            .active_session()
+            .unwrap()
+            .preferred_fractional_scale(wid_after),
+        None
+    );
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert_eq!(app.fractional_scales.get(&pid_after), Some(&vec![120]));
+
+    state.handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
+        surface_id: wid_after,
+        payload: SurfaceEventPayload::PreferredFractionalScale(150),
+    })));
+    state.handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
+        surface_id: wid_after,
+        payload: SurfaceEventPayload::PreferredFractionalScale(150),
+    })));
+    state.handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
+        surface_id: wid_after,
+        payload: SurfaceEventPayload::PreferredFractionalScale(210),
+    })));
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert_eq!(
+        app.fractional_scales.get(&pid_after),
+        Some(&vec![120, 150, 210])
+    );
+
+    // 2. Host sends `PreferredFractionalScale(180)` BEFORE `get_fractional_scale`:
+    //    `new_fractional_scale` immediately delivers `[180]` with no `120` prefix.
+    let surf_before = app.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let pid_before = surf_before.id().protocol_id();
+    surf_before.commit();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    let wid_before = server_surface_id(&state, &surf_before);
+
+    state.handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
+        surface_id: wid_before,
+        payload: SurfaceEventPayload::PreferredFractionalScale(180),
+    })));
+    let fs_before = fs_mgr.get_fractional_scale(&surf_before, &qh, pid_before);
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert_eq!(app.fractional_scales.get(&pid_before), Some(&vec![180]));
+
+    // Output updates must NOT clobber a host-provided fractional scale.
+    state.handle_event(RecvType::Object(Event::Output(OutputEvent::New(
+        make_output(1, 2),
+    ))));
+    state.handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
+        surface_id: wid_before,
+        payload: SurfaceEventPayload::OutputsChanged(vec![WireOutput { id: 1 }]),
+    })));
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert_eq!(app.fractional_scales.get(&pid_before), Some(&vec![180]));
+
+    // 3. Fallback integer output scale when host never sends `PreferredFractionalScale`:
+    //    `OutputsChanged` (2x) -> `240`, `OutputEvent::Update` (3x) -> `360`,
+    //    `OutputEvent::Destroy` -> `120`.
+    let surf_fallback = app.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let pid_fallback = surf_fallback.id().protocol_id();
+    let fs_fallback = fs_mgr.get_fractional_scale(&surf_fallback, &qh, pid_fallback);
+    surf_fallback.commit();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    let wid_fallback = server_surface_id(&state, &surf_fallback);
+    assert_eq!(app.fractional_scales.get(&pid_fallback), Some(&vec![120]));
+
+    state.handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
+        surface_id: wid_fallback,
+        payload: SurfaceEventPayload::OutputsChanged(vec![WireOutput { id: 1 }]),
+    })));
+    state.handle_event(RecvType::Object(Event::Output(OutputEvent::Update(
+        make_output(1, 3),
+    ))));
+    state.handle_event(RecvType::Object(Event::Output(OutputEvent::Destroy(
+        make_output(1, 3),
+    ))));
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert_eq!(
+        app.fractional_scales.get(&pid_fallback),
+        Some(&vec![120, 240, 360, 120])
+    );
+
+    // 4. Client disconnect clears `ClientSession` (no stale host scale lingers),
+    //    and reconnecting to a 1x host without fractional-scale falls back cleanly.
+    state.serializer.set_other_end_connected(false);
+    state.end_session();
+    assert!(state.active_session().is_none());
+
+    state.serializer.set_other_end_connected(true);
+    state.handle_event(RecvType::Connected);
+    assert_eq!(
+        state
+            .active_session()
+            .unwrap()
+            .preferred_fractional_scale(wid_before),
+        None
+    );
+    state.handle_event(RecvType::Object(Event::Output(OutputEvent::New(
+        make_output(2, 1),
+    ))));
+    state.handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
+        surface_id: wid_before,
+        payload: SurfaceEventPayload::OutputsChanged(vec![WireOutput { id: 2 }]),
+    })));
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert_eq!(
+        app.fractional_scales.get(&pid_before),
+        Some(&vec![180, 120])
+    );
+
+    fs_after.destroy();
+    fs_before.destroy();
+    fs_fallback.destroy();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
 }

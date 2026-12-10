@@ -33,6 +33,8 @@ use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::content_type::ContentTypeSurfaceCachedState;
+use smithay::wayland::fractional_scale;
+use smithay::wayland::fractional_scale::FractionalScaleHandler;
 use smithay::wayland::viewporter::ViewportCachedState;
 
 use super::ClientState;
@@ -55,9 +57,11 @@ use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::Transform;
 use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::serialization::wayland::fractional_scale_to_f64;
 use crate::server::DrainedDirtySync;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
+use crate::server::fallback_fractional_scale;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::SurfaceStateExt;
@@ -75,6 +79,32 @@ impl CompositorHandler for WprsServerState {
     #[instrument(skip(self), level = "debug")]
     fn commit(&mut self, surface: &WlSurface) {
         commit(surface, self).log_and_ignore(loc!());
+    }
+}
+
+impl FractionalScaleHandler for WprsServerState {
+    #[instrument(skip_all, level = "debug")]
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        let outputs = &self.outputs;
+        let session = self.active_session();
+        compositor::with_states(&surface, |surface_data| {
+            let surface_id = WlSurfaceId::from_surface_data(surface_data);
+            let scale = session
+                .and_then(|s| s.preferred_fractional_scale(surface_id))
+                .and_then(|scale120| fractional_scale_to_f64(scale120.get()))
+                .unwrap_or_else(|| {
+                    surface_data
+                        .data_map
+                        .get::<LockedSurfaceState>()
+                        .map_or(1.0, |locked| {
+                            let tracked = locked.0.lock().unwrap();
+                            fallback_fractional_scale(&tracked.state.output_ids, outputs)
+                        })
+                });
+            fractional_scale::with_fractional_scale(surface_data, |fs| {
+                fs.set_preferred_scale(scale);
+            });
+        });
     }
 }
 

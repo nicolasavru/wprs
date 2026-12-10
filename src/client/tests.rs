@@ -301,3 +301,24 @@ fn test_drag_resize_pacer_coalesces_flushes_times_out_and_resets() {
         Some(remap_next),
     );
 }
+
+#[test]
+fn test_fractional_scale_tracker_diff_skip_and_zero_guard() {
+    let mut tracker = FractionalScaleTracker::default();
+
+    // Invalid zero must be ignored both initially and after a valid scale.
+    assert_eq!(tracker.on_preferred_scale(0), None);
+    assert_eq!(tracker.on_preferred_scale(150), Some(150));
+    assert_eq!(tracker.on_preferred_scale(150), None);
+    assert_eq!(tracker.on_preferred_scale(0), None);
+    // An ignored zero must not reset the previously sent value.
+    assert_eq!(tracker.on_preferred_scale(150), None);
+
+    // Transitions emit once and consecutive duplicates are skipped.
+    assert_eq!(tracker.on_preferred_scale(180), Some(180));
+    assert_eq!(tracker.on_preferred_scale(180), None);
+    assert_eq!(tracker.on_preferred_scale(210), Some(210));
+    assert_eq!(tracker.on_preferred_scale(210), None);
+    assert_eq!(tracker.on_preferred_scale(120), Some(120));
+    assert_eq!(tracker.on_preferred_scale(120), None);
+}

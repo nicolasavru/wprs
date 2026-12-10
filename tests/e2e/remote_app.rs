@@ -86,6 +86,11 @@ use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsur
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
@@ -285,6 +290,8 @@ pub struct AppClientState {
     xdg_wm_base: Option<XdgWmBase>,
     xdg_decoration_manager: Option<ZxdgDecorationManagerV1>,
     content_type_manager: Option<WpContentTypeManagerV1>,
+    fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
+    viewporter: Option<WpViewporter>,
     outputs: Vec<WlOutput>,
 
     pending_toplevel_configures: HashMap<ObjectId, PendingToplevelConfigure>,
@@ -292,6 +299,7 @@ pub struct AppClientState {
     pub toplevel_configures: Vec<AppToplevelConfigure>,
     pub popup_configures: Vec<AppPopupConfigure>,
     pub popup_done_surfaces: Vec<ObjectId>,
+    pub fractional_scales: HashMap<ObjectId, Vec<u32>>,
 
     pub pointer_events: Vec<AppPointerEvent>,
     pub keyboard_events: Vec<AppKeyboardEvent>,
@@ -356,6 +364,8 @@ impl AppClientState {
             && self.xdg_wm_base.is_some()
             && self.xdg_decoration_manager.is_some()
             && self.content_type_manager.is_some()
+            && self.fractional_scale_manager.is_some()
+            && self.viewporter.is_some()
     }
 }
 
@@ -413,6 +423,13 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 },
                 "wp_content_type_manager_v1" => {
                     state.content_type_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "wp_fractional_scale_manager_v1" => {
+                    state.fractional_scale_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "wp_viewporter" => {
+                    state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "wl_output" => {
                     state
@@ -481,6 +498,61 @@ impl Dispatch<WpContentTypeV1, ()> for AppClientState {
         _state: &mut Self,
         _proxy: &WpContentTypeV1,
         _event: <WpContentTypeV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpFractionalScaleManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpFractionalScaleManagerV1,
+        _event: <WpFractionalScaleManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, ObjectId> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        surface_id: &ObjectId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state
+                .fractional_scales
+                .entry(surface_id.clone())
+                .or_default()
+                .push(scale);
+        }
+    }
+}
+
+impl Dispatch<WpViewporter, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpViewporter,
+        _event: <WpViewporter as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpViewport, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpViewport,
+        _event: <WpViewport as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
@@ -1362,6 +1434,10 @@ pub struct AppToplevel {
 }
 
 impl AppToplevel {
+    pub fn destroy(self) {
+        self.destroy_role().destroy();
+    }
+
     pub fn destroy_role(self) -> WlSurface {
         if let Some(decoration) = self.decoration {
             decoration.destroy();
@@ -1461,6 +1537,35 @@ impl RemoteApp {
             .as_ref()
             .expect("Remote app has not bound wp_content_type_manager_v1.");
         mgr.get_surface_content_type(surface, &self.qh, ())
+    }
+
+    pub fn get_fractional_scale(&self, surface: &WlSurface) -> WpFractionalScaleV1 {
+        let mgr = self
+            .state
+            .fractional_scale_manager
+            .as_ref()
+            .expect("Remote app has not bound wp_fractional_scale_manager_v1.");
+        let fs = mgr.get_fractional_scale(surface, &self.qh, surface.id());
+        self.conn
+            .flush()
+            .expect("Failed to flush get_fractional_scale.");
+        fs
+    }
+
+    pub fn surface_fractional_scales(&self, surface: &WlSurface) -> &[u32] {
+        self.state
+            .fractional_scales
+            .get(&surface.id())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn get_viewport(&self, surface: &WlSurface) -> WpViewport {
+        let viewporter = self
+            .state
+            .viewporter
+            .as_ref()
+            .expect("Remote app has not bound wp_viewporter.");
+        viewporter.get_viewport(surface, &self.qh, ())
     }
 
     pub fn create_shm_buffer(
