@@ -15,7 +15,6 @@
 use std::io::Read;
 use std::io::Write;
 use std::mem;
-use std::num::NonZeroUsize;
 
 use bytes::Buf;
 use bytes::BufMut;
@@ -134,16 +133,6 @@ impl Framed for usize {
 
     fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
         u32::framed_read(stream).map(|u| u as Self)
-    }
-}
-
-impl Framed for NonZeroUsize {
-    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
-        self.get().framed_write(stream)
-    }
-
-    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
-        Self::new(u32::framed_read(stream).location(loc!())? as usize).context(loc!(), "data was 0")
     }
 }
 
