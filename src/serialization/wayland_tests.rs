@@ -661,3 +661,196 @@ fn test_single_pixel_buffer_to_bgra8_and_wire_roundtrip() {
         assert_eq!(decoded, assignment);
     }
 }
+
+#[test]
+fn test_toplevel_icon_validation_and_size_sanitization() {
+    let valid_buffers = [
+        ToplevelIconBuffer {
+            size: 1,
+            scale: 1,
+            format: BufferFormat::Argb8888,
+            data: vec![0xAA; 4],
+        },
+        ToplevelIconBuffer {
+            size: 32,
+            scale: 1,
+            format: BufferFormat::Argb8888,
+            data: vec![0x11; 32 * 32 * 4],
+        },
+        ToplevelIconBuffer {
+            size: 64,
+            scale: 2,
+            format: BufferFormat::Xrgb8888,
+            data: vec![0x22; 64 * 64 * 4],
+        },
+        ToplevelIconBuffer {
+            size: MAX_TOPLEVEL_ICON_DIM,
+            scale: 4,
+            format: BufferFormat::Xrgb8888,
+            data: vec![
+                0u8;
+                (MAX_TOPLEVEL_ICON_DIM as usize) * (MAX_TOPLEVEL_ICON_DIM as usize) * 4
+            ],
+        },
+    ];
+    for buffer in &valid_buffers {
+        buffer.validate().unwrap();
+    }
+
+    let debug_str = format!("{:?}", valid_buffers[0]);
+    assert!(debug_str.contains("data_len: 4"));
+    assert!(!debug_str.contains("170"));
+
+    let invalid_buffers = [
+        ToplevelIconBuffer {
+            size: 0,
+            scale: 1,
+            format: BufferFormat::Argb8888,
+            data: Vec::new(),
+        },
+        ToplevelIconBuffer {
+            size: MAX_TOPLEVEL_ICON_DIM + 1,
+            scale: 1,
+            format: BufferFormat::Argb8888,
+            data: Vec::new(),
+        },
+        ToplevelIconBuffer {
+            size: 16,
+            scale: 0,
+            format: BufferFormat::Argb8888,
+            data: vec![0; 16 * 16 * 4],
+        },
+        ToplevelIconBuffer {
+            size: 33,
+            scale: 2,
+            format: BufferFormat::Argb8888,
+            data: vec![0; 33 * 33 * 4],
+        },
+        ToplevelIconBuffer {
+            size: 16,
+            scale: 32,
+            format: BufferFormat::Argb8888,
+            data: vec![0; 16 * 16 * 4],
+        },
+        ToplevelIconBuffer {
+            size: 4,
+            scale: 1,
+            format: BufferFormat::Argb8888,
+            data: vec![0; 4 * 4 * 4 - 1],
+        },
+        ToplevelIconBuffer {
+            size: 4,
+            scale: 1,
+            format: BufferFormat::Xrgb8888,
+            data: vec![0; 4 * 4 * 4 + 4],
+        },
+    ];
+    for buffer in &invalid_buffers {
+        assert!(
+            buffer.validate().is_err(),
+            "expected validate() error for {buffer:?}"
+        );
+    }
+
+    let empty = ToplevelIcon::default();
+    assert!(empty.is_empty());
+    empty.validate().unwrap();
+
+    let name_only = ToplevelIcon {
+        name: Some("org.example.app".to_string()),
+        buffers: Vec::new(),
+    };
+    assert!(!name_only.is_empty());
+    name_only.validate().unwrap();
+
+    let unit_buffer = ToplevelIconBuffer {
+        size: 2,
+        scale: 1,
+        format: BufferFormat::Argb8888,
+        data: vec![0x55; 16],
+    };
+    let at_limit = ToplevelIcon {
+        name: None,
+        buffers: vec![unit_buffer.clone(); MAX_TOPLEVEL_ICON_BUFFERS],
+    };
+    assert!(!at_limit.is_empty());
+    at_limit.validate().unwrap();
+
+    let over_limit = ToplevelIcon {
+        name: None,
+        buffers: vec![unit_buffer; MAX_TOPLEVEL_ICON_BUFFERS + 1],
+    };
+    assert!(over_limit.validate().is_err());
+
+    let invalid_inner = ToplevelIcon {
+        name: Some("org.example.bad".to_string()),
+        buffers: vec![ToplevelIconBuffer {
+            size: 4,
+            scale: 3,
+            format: BufferFormat::Argb8888,
+            data: vec![0; 64],
+        }],
+    };
+    assert!(invalid_inner.validate().is_err());
+
+    assert_eq!(
+        sanitize_toplevel_icon_sizes([0, 48, 24, 48, (i32::MAX as u32) + 1, 16, 24]),
+        vec![48, 24, 16]
+    );
+    let capped = sanitize_toplevel_icon_sizes(1..=(MAX_TOPLEVEL_ICON_SIZES as u32 + 10));
+    assert_eq!(capped.len(), MAX_TOPLEVEL_ICON_SIZES);
+    assert_eq!(capped[0], 1);
+    assert_eq!(
+        capped[MAX_TOPLEVEL_ICON_SIZES - 1],
+        MAX_TOPLEVEL_ICON_SIZES as u32
+    );
+
+    // Unit variants have no `ArchivedString`/`ArchivedVec`, so they run under Miri.
+    for update in [ToplevelIconUpdate::Unchanged, ToplevelIconUpdate::Clear] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&update).unwrap();
+        let decoded = rkyv::from_bytes::<ToplevelIconUpdate, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, update);
+    }
+}
+
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`/`ArchivedVec`
+// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag (passes under
+// `-Zmiri-tree-borrows`).
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_toplevel_icon_wire_roundtrip() {
+    let icon = ToplevelIcon {
+        name: Some("org.example.app".to_string()),
+        buffers: vec![
+            ToplevelIconBuffer {
+                size: 4,
+                scale: 1,
+                format: BufferFormat::Argb8888,
+                data: (0..64u8).collect(),
+            },
+            ToplevelIconBuffer {
+                size: 8,
+                scale: 2,
+                format: BufferFormat::Xrgb8888,
+                data: (0..=255u8).rev().collect(),
+            },
+        ],
+    };
+    icon.validate().unwrap();
+
+    let state = xdg_shell::XdgToplevelState {
+        title: Some("Window".to_string()),
+        icon: ToplevelIconUpdate::Set(icon),
+        ..Default::default()
+    };
+    let state_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&state).unwrap();
+    let decoded_state =
+        rkyv::from_bytes::<xdg_shell::XdgToplevelState, rkyv::rancor::Error>(&state_bytes).unwrap();
+    assert_eq!(decoded_state, state);
+
+    let event = crate::serialization::Event::ToplevelIconSizes(vec![24, 48, 96]);
+    let event_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&event).unwrap();
+    let decoded_event =
+        rkyv::from_bytes::<crate::serialization::Event, rkyv::rancor::Error>(&event_bytes).unwrap();
+    assert_eq!(decoded_event, event);
+}

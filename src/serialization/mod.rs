@@ -116,6 +116,7 @@ pub enum Event {
     Selection(wayland::SelectionMessage),
     Data(wayland::DataEvent),
     Surface(wayland::SurfaceEvent),
+    ToplevelIconSizes(Vec<u32>),
 }
 
 const CHANNEL_SIZE: usize = 1024;

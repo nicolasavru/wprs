@@ -835,6 +835,7 @@ impl WprsServerState {
     }
 
     pub(crate) fn end_session(&mut self) {
+        self.toplevel_icon_manager_state.clear_host_icon_sizes();
         if self.session.is_none() {
             return;
         }
@@ -899,6 +900,9 @@ impl WprsServerState {
                     // Never replay an explicit grab serial from a prior connection on sync.
                     popup_state.grab_serial = None;
                 }
+                if let Some(Role::XdgToplevel(toplevel_state)) = &mut surface_state.role {
+                    toplevel_state.icon = tracked.pending_icon_update(false, false);
+                }
                 surface_state.z_ordered_children = z_ordered_children;
 
                 let mut surface_state_to_send = surface_state.clone_without_buffer();
@@ -926,7 +930,11 @@ impl WprsServerState {
                         surface: surface_state.client_surface(),
                         payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                     })));
-                self.session_mut().mark_surface_committed(surface_id);
+                {
+                    let session = self.session_mut();
+                    session.mark_surface_committed(surface_id);
+                    session.clear_toplevel_icon_dirty(surface_id);
+                }
                 if tracked.state.buffer.is_some() {
                     tracked.dirty = false;
                 }
@@ -1391,6 +1399,12 @@ impl WprsServerState {
         Ok(())
     }
 
+    #[instrument(skip_all, level = "debug")]
+    fn handle_toplevel_icon_sizes(&mut self, sizes: Vec<u32>) -> Result<()> {
+        self.toplevel_icon_manager_state.set_host_icon_sizes(sizes);
+        Ok(())
+    }
+
     #[instrument(skip(self), level = "debug")]
     pub fn handle_event(&mut self, event: RecvType<Event>) {
         if !matches!(event, RecvType::Connected) && self.active_session().is_none() {
@@ -1414,6 +1428,9 @@ impl WprsServerState {
             RecvType::Object(Event::Data(data_event)) => self.handle_data_event(data_event),
             RecvType::Object(Event::Surface(surface_event)) => {
                 self.handle_surface_event(surface_event)
+            },
+            RecvType::Object(Event::ToplevelIconSizes(sizes)) => {
+                self.handle_toplevel_icon_sizes(sizes)
             },
             RecvType::RawBuffer(_) => unreachable!(),
         }

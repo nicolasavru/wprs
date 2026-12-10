@@ -417,6 +417,17 @@ pub fn commit_impl(
         None => {},
     }
 
+    if matches!(tracked.state.role, Some(Role::XdgToplevel(_)))
+        && let Some(next_icon) = tracked.pending_toplevel_icon.take()
+        && tracked.toplevel_icon != next_icon
+    {
+        tracked.toplevel_icon = next_icon;
+        if connected {
+            state.session_mut().mark_toplevel_icon_dirty(surface_id);
+        }
+    }
+    let surface_state = &mut tracked.state;
+
     // TODO: make a function and dedupe with compositor.rs.
     debug!("buffer assignment: {:?}", &surface_attributes.buffer);
     let mut has_new_buffer = false;
@@ -509,6 +520,12 @@ pub fn commit_impl(
     // data arc will cause a deadlock otherwise.
     let mut surface_state_to_send = tracked.state.clone_without_buffer();
     surface_state_to_send.buffer_delta = buffer_delta;
+    let icon_dirty = state
+        .active_session()
+        .is_some_and(|session| session.is_toplevel_icon_dirty(surface_id));
+    if let Some(Role::XdgToplevel(toplevel_state)) = &mut surface_state_to_send.role {
+        toplevel_state.icon = tracked.pending_icon_update(was_committed, icon_dirty);
+    }
     if buffer_removed {
         surface_state_to_send.buffer = Some(BufferAssignment::Removed);
     }
@@ -573,6 +590,7 @@ pub fn commit_impl(
         })));
     if let Some(session) = state.active_session_mut() {
         session.mark_surface_committed(surface_id);
+        session.clear_toplevel_icon_dirty(surface_id);
     }
     if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
         popup_state.grab_serial = None;

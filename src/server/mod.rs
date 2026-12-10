@@ -60,6 +60,8 @@ use crate::serialization::Serializer;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
+use crate::serialization::wayland::ToplevelIcon;
+use crate::serialization::wayland::ToplevelIconUpdate;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::server::proto_conv::SurfaceStateExt;
 use crate::sharding_compression::ShardingCompressor;
@@ -74,6 +76,7 @@ mod sync_tree;
 mod tests;
 
 use data_device::WprsDataDeviceState;
+use smithay_handlers::XdgToplevelIconManagerState;
 pub(crate) use sync_tree::DrainedDirtySync;
 pub(crate) use sync_tree::SyncTreeTracker;
 
@@ -88,6 +91,34 @@ pub(crate) struct TrackedSurfaceState {
     /// awaiting a bufferless remap commit) that must not be deduplicated away
     /// on the next bufferless commit.
     pub(crate) dirty: bool,
+    /// Double-buffered `xdg_toplevel_icon_v1` update staged by
+    /// `xdg_toplevel_icon_manager_v1.set_icon` awaiting `wl_surface.commit`.
+    pub(crate) pending_toplevel_icon: Option<Option<ToplevelIcon>>,
+    /// Latest committed `xdg_toplevel_icon_v1` for reconnect resync without
+    /// cloning pixel buffers on every per-frame `SurfaceState`.
+    pub(crate) toplevel_icon: Option<ToplevelIcon>,
+}
+
+impl TrackedSurfaceState {
+    pub(crate) fn pending_icon_update(
+        &self,
+        was_committed: bool,
+        icon_dirty: bool,
+    ) -> ToplevelIconUpdate {
+        if !was_committed {
+            match &self.toplevel_icon {
+                Some(icon) => ToplevelIconUpdate::Set(icon.clone()),
+                None => ToplevelIconUpdate::Unchanged,
+            }
+        } else if icon_dirty {
+            match &self.toplevel_icon {
+                Some(icon) => ToplevelIconUpdate::Set(icon.clone()),
+                None => ToplevelIconUpdate::Clear,
+            }
+        } else {
+            ToplevelIconUpdate::Unchanged
+        }
+    }
 }
 
 struct LockedSurfaceState(Mutex<TrackedSurfaceState>);
@@ -103,12 +134,15 @@ pub(crate) struct SessionSurfaceState {
     /// Latest host `wp_fractional_scale_v1.preferred_scale` numerator
     /// (`scale120 / 120`) received from the active `wprsc` connection.
     pub(crate) preferred_fractional_scale: Option<NonZeroU32>,
+    /// Whether this toplevel's committed `xdg_toplevel_icon_v1` changed since
+    /// the last `SurfaceRequestPayload::Commit` sent to the active `wprsc`.
+    pub(crate) toplevel_icon_dirty: bool,
 }
 
 impl SessionSurfaceState {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        !self.committed && self.preferred_fractional_scale.is_none()
+        !self.committed && self.preferred_fractional_scale.is_none() && !self.toplevel_icon_dirty
     }
 }
 
@@ -182,6 +216,30 @@ impl ClientSession {
             .entry(surface_id)
             .or_default()
             .preferred_fractional_scale = Some(scale120);
+    }
+
+    #[inline]
+    pub(crate) fn is_toplevel_icon_dirty(&self, surface_id: WlSurfaceId) -> bool {
+        self.surfaces
+            .get(&surface_id)
+            .is_some_and(|s| s.toplevel_icon_dirty)
+    }
+
+    pub(crate) fn mark_toplevel_icon_dirty(&mut self, surface_id: WlSurfaceId) {
+        self.surfaces
+            .entry(surface_id)
+            .or_default()
+            .toplevel_icon_dirty = true;
+    }
+
+    pub(crate) fn clear_toplevel_icon_dirty(&mut self, surface_id: WlSurfaceId) {
+        let Some(slot) = self.surfaces.get_mut(&surface_id) else {
+            return;
+        };
+        slot.toplevel_icon_dirty = false;
+        if slot.is_empty() {
+            self.surfaces.remove(&surface_id);
+        }
     }
 }
 
@@ -258,6 +316,7 @@ pub struct WprsServerState {
     pub cursor_shape_manager_state: CursorShapeManagerState,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
+    pub toplevel_icon_manager_state: XdgToplevelIconManagerState,
     pub(crate) pipe_pump: PipePump<Self>,
 
     pub seat: Seat<Self>,
@@ -331,6 +390,7 @@ impl WprsServerState {
             cursor_shape_manager_state: CursorShapeManagerState::new::<Self>(&dh),
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             single_pixel_buffer_state: SinglePixelBufferState::new::<Self>(&dh),
+            toplevel_icon_manager_state: XdgToplevelIconManagerState::new(&dh),
             pipe_pump,
             seat,
             cursor_status: None,
@@ -395,6 +455,15 @@ impl WprsServerState {
             .map(NonZeroU32::get)
     }
 
+    /// Returns the host compositor's preferred `xdg_toplevel_icon_manager_v1`
+    /// logical icon sizes reported by the active `wprsc` session, or `None` if
+    /// detached or no host sizes have been received.
+    pub fn host_toplevel_icon_sizes(&self) -> Option<&[u32]> {
+        self.is_connected()
+            .then(|| self.toplevel_icon_manager_state.host_icon_sizes())
+            .flatten()
+    }
+
     /// Inserts `surface` into `object_map` and initializes its
     /// `LockedSurfaceState` (every surface in `object_map` has
     /// `LockedSurfaceState`).
@@ -409,6 +478,8 @@ impl WprsServerState {
                     state: initial_state,
                     has_committed: false,
                     dirty: true,
+                    pending_toplevel_icon: None,
+                    toplevel_icon: None,
                 }))
             })
         });

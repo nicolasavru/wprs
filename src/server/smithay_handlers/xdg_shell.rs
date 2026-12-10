@@ -327,6 +327,7 @@ impl XdgShellHandler for WprsServerState {
         let surface_id = WlSurfaceId::from_surface(toplevel.wl_surface());
         if let Some(session) = self.session.as_mut() {
             session.clear_surface_committed(surface_id);
+            session.clear_toplevel_icon_dirty(surface_id);
         }
         self.toplevel_surfaces
             .entry(toplevel.wl_surface().id())
@@ -342,6 +343,8 @@ impl XdgShellHandler for WprsServerState {
             tracked.state.role = Some(Role::XdgToplevel(Default::default()));
             tracked.has_committed = false;
             tracked.dirty = true;
+            tracked.pending_toplevel_icon = None;
+            tracked.toplevel_icon = None;
         });
         // Defer the initial configure until the client performs its initial
         // commit (per `xdg-shell` and `xdg-decoration-unstable-v1`): when
@@ -388,11 +391,14 @@ impl XdgShellHandler for WprsServerState {
                 tracked.state.role = None;
                 tracked.has_committed = false;
                 tracked.dirty = true;
+                tracked.pending_toplevel_icon = None;
+                tracked.toplevel_icon = None;
             });
 
             self.send_toplevel_request(&toplevel, ToplevelRequestPayload::Destroyed);
             if let Some(session) = self.session.as_mut() {
                 session.clear_surface_committed(surface_id);
+                session.clear_toplevel_icon_dirty(surface_id);
             }
         }
     }

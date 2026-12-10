@@ -151,6 +151,7 @@ impl WprsClientState {
         .location(loc!())?;
         subsurface::reorder_subsurfaces(surface_id, &surface_state, surfaces).location(loc!())?;
 
+        let mut toplevel_icon_updated = false;
         match &surface_state.role {
             Some(wayland::Role::Cursor(_)) => {},
             Some(wayland::Role::SubSurface(_)) => RemoteSubSurface::apply(
@@ -165,16 +166,20 @@ impl WprsClientState {
                 &mut self.object_bimap,
             )
             .location(loc!())?,
-            Some(wayland::Role::XdgToplevel(_)) => RemoteXdgToplevel::apply(
-                surface_state,
-                surface_id,
-                surfaces,
-                &self.globals.xdg_shell_state,
-                &self.globals.output_state,
-                &self.qh,
-                &self.title_prefix,
-            )
-            .location(loc!())?,
+            Some(wayland::Role::XdgToplevel(_)) => {
+                toplevel_icon_updated = RemoteXdgToplevel::apply(
+                    surface_state,
+                    surface_id,
+                    surfaces,
+                    &self.globals.xdg_shell_state,
+                    &self.globals.output_state,
+                    self.globals.toplevel_icon_manager(),
+                    &self.globals.shm_state,
+                    &self.qh,
+                    &self.title_prefix,
+                )
+                .location(loc!())?;
+            },
             Some(wayland::Role::XdgPopup(_)) => RemoteXdgPopup::apply(
                 surface_state,
                 surface_id,
@@ -212,6 +217,11 @@ impl WprsClientState {
                     .draw_buffer_send_frame(&self.qh)
                     .location(loc!())?,
             }
+        } else if toplevel_icon_updated
+            && let Some(remote_surface) = surfaces.get_mut(&surface_id)
+            && !remote_surface.has_dirty_buffer()
+        {
+            remote_surface.commit();
         }
 
         let next_configure = surfaces

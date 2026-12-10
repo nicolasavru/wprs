@@ -18,16 +18,22 @@ use std::time::Instant;
 
 use smithay_client_toolkit::output::OutputState;
 use smithay_client_toolkit::reexports::client::QueueHandle;
+use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
 use smithay_client_toolkit::shell::xdg;
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::XdgSurface;
 use smithay_client_toolkit::shell::xdg::popup;
 use smithay_client_toolkit::shell::xdg::window::Window;
 use smithay_client_toolkit::shell::xdg::window::WindowDecorations;
+use smithay_client_toolkit::shm::Shm;
+use smithay_client_toolkit::shm::raw::RawPool;
 
+use crate::client::IconShmBufferData;
 use crate::client::RemoteSurface;
 use crate::client::Role;
 use crate::client::WprsClientState;
@@ -38,6 +44,8 @@ use crate::serialization::geometry::Rectangle;
 use crate::serialization::geometry::Size;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::SurfaceState;
+use crate::serialization::wayland::ToplevelIcon;
+use crate::serialization::wayland::ToplevelIconUpdate;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell::DecorationMode;
 use crate::serialization::xdg_shell::FullscreenState;
@@ -158,6 +166,90 @@ impl WindowGeometryTracker {
     }
 }
 
+/// Owned host `xdg_toplevel_icon_v1` and its immutable `wl_shm` backing
+/// buffers.
+///
+/// Destroys the icon before its `wl_buffer`s and `wl_shm_pool` so the host
+/// compositor never observes a destroyed buffer on a live icon (`no_buffer`).
+#[derive(Debug)]
+struct HostToplevelIcon {
+    icon: XdgToplevelIconV1,
+    buffers: Vec<WlBuffer>,
+    _pool: Option<RawPool>,
+}
+
+impl HostToplevelIcon {
+    #[instrument(skip_all, level = "debug")]
+    fn new(
+        icon: &ToplevelIcon,
+        icon_manager: &XdgToplevelIconManagerV1,
+        shm_state: &Shm,
+        qh: &QueueHandle<WprsClientState>,
+    ) -> Result<Self> {
+        icon.validate().location(loc!())?;
+        let total_bytes: usize = icon.buffers.iter().map(|b| b.data.len()).sum();
+        let mut pool = if total_bytes > 0 {
+            Some(
+                RawPool::new(total_bytes, shm_state)
+                    .context(loc!(), "failed to create shm pool for toplevel icon")?,
+            )
+        } else {
+            None
+        };
+
+        if let Some(pool) = &mut pool {
+            let mmap = pool.mmap();
+            let mut offset = 0usize;
+            for buffer in &icon.buffers {
+                let end = offset + buffer.data.len();
+                mmap[offset..end].copy_from_slice(&buffer.data);
+                offset = end;
+            }
+        }
+
+        let host_icon = icon_manager.create_icon(qh, ());
+        if let Some(name) = &icon.name {
+            host_icon.set_name(name.clone());
+        }
+
+        let mut buffers = Vec::with_capacity(icon.buffers.len());
+        if let Some(pool) = &mut pool {
+            let mut offset = 0usize;
+            for buffer in &icon.buffers {
+                let size = buffer.size as i32;
+                let stride = size * 4;
+                let wl_buffer = pool.create_buffer(
+                    offset as i32,
+                    size,
+                    size,
+                    stride,
+                    buffer.format.into_sctk(),
+                    IconShmBufferData,
+                    qh,
+                );
+                host_icon.add_buffer(&wl_buffer, buffer.scale as i32);
+                buffers.push(wl_buffer);
+                offset += buffer.data.len();
+            }
+        }
+
+        Ok(Self {
+            icon: host_icon,
+            buffers,
+            _pool: pool,
+        })
+    }
+}
+
+impl Drop for HostToplevelIcon {
+    fn drop(&mut self) {
+        self.icon.destroy();
+        for buffer in &self.buffers {
+            buffer.destroy();
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct RemoteXdgToplevel {
     pub local_window: Window,
@@ -171,6 +263,8 @@ pub struct RemoteXdgToplevel {
     window_geometry: WindowGeometryTracker,
     pub max_size: Size<i32>,
     pub min_size: Size<i32>,
+    applied_icon: Option<ToplevelIcon>,
+    host_icon: Option<HostToplevelIcon>,
 }
 
 impl RemoteXdgToplevel {
@@ -247,6 +341,8 @@ impl RemoteXdgToplevel {
             window_geometry: WindowGeometryTracker::default(),
             max_size: (0, 0).into(),
             min_size: (0, 0).into(),
+            applied_icon: None,
+            host_icon: None,
         };
 
         let surface = surfaces.get_mut(&surface_id).location(loc!())?;
@@ -308,11 +404,49 @@ impl RemoteXdgToplevel {
         }
     }
 
+    #[instrument(skip_all, level = "debug")]
+    fn set_icon(
+        &mut self,
+        update: ToplevelIconUpdate,
+        icon_manager: Option<&XdgToplevelIconManagerV1>,
+        shm_state: &Shm,
+        qh: &QueueHandle<WprsClientState>,
+    ) -> Result<bool> {
+        let desired = match update {
+            ToplevelIconUpdate::Unchanged => return Ok(false),
+            ToplevelIconUpdate::Clear => None,
+            ToplevelIconUpdate::Set(icon) if icon.is_empty() => None,
+            ToplevelIconUpdate::Set(icon) => Some(icon),
+        };
+        if self.applied_icon == desired {
+            return Ok(false);
+        }
+        let Some(icon_manager) = icon_manager else {
+            self.applied_icon = desired;
+            return Ok(false);
+        };
+        let new_host_icon = desired
+            .as_ref()
+            .map(|icon| HostToplevelIcon::new(icon, icon_manager, shm_state, qh))
+            .transpose()
+            .location(loc!())?;
+        icon_manager.set_icon(
+            self.local_window.xdg_toplevel(),
+            new_host_icon.as_ref().map(|icon| &icon.icon),
+        );
+        self.host_icon = new_host_icon;
+        self.applied_icon = desired;
+        Ok(true)
+    }
+
     pub fn update(
         surface_state: SurfaceState,
         surface_id: WlSurfaceId,
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
-    ) -> Result<()> {
+        icon_manager: Option<&XdgToplevelIconManagerV1>,
+        shm_state: &Shm,
+        qh: &QueueHandle<WprsClientState>,
+    ) -> Result<bool> {
         let toplevel_state = surface_state
             .role
             .location(loc!())?
@@ -368,8 +502,12 @@ impl RemoteXdgToplevel {
         remote_toplevel.set_title(toplevel_state.title);
         remote_toplevel.set_app_id(toplevel_state.app_id);
         remote_toplevel.set_decoration_mode(toplevel_state.decoration_mode);
+        let icon_updated = remote_toplevel
+            .set_icon(toplevel_state.icon, icon_manager, shm_state, qh)
+            .warn(loc!())
+            .unwrap_or(false);
 
-        Ok(())
+        Ok(icon_updated)
     }
 
     pub fn apply(
@@ -378,9 +516,11 @@ impl RemoteXdgToplevel {
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
         xdg_shell_state: &XdgShell,
         output_state: &OutputState,
+        icon_manager: Option<&XdgToplevelIconManagerV1>,
+        shm_state: &Shm,
         qh: &QueueHandle<WprsClientState>,
         title_prefix: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         Self::set_role(
             &surface_state,
             surface_id,
@@ -391,7 +531,14 @@ impl RemoteXdgToplevel {
             title_prefix,
         )
         .location(loc!())?;
-        Self::update(surface_state, surface_id, surfaces)
+        Self::update(
+            surface_state,
+            surface_id,
+            surfaces,
+            icon_manager,
+            shm_state,
+            qh,
+        )
     }
 }
 
