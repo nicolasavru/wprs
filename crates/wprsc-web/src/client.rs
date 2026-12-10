@@ -1253,6 +1253,8 @@ impl WebClient {
                 );
                 self.writer
                     .write_event(&Event::Output(OutputEvent::New(info)))?;
+                self.writer
+                    .write_event(&Event::Output(OutputEvent::SyncComplete))?;
                 self.actions.push_back(ClientAction::HandshakeAccepted {
                     server_version: reply.server_version,
                 });

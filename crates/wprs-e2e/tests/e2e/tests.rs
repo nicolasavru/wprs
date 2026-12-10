@@ -26391,3 +26391,253 @@ fn e2e_standby_on_displace_lock_unlock_reclaim_and_ctl_reattach() {
     client1.close();
     drop(win);
 }
+
+#[test]
+#[cfg(not(miri))]
+fn e2e_kwin_style_dynamic_output_hotplug_and_client_switch() {
+    let mut host = MockHost::new();
+    host.remove_xdg_session_manager_global();
+    let (_dp2_out, dp2_global) = host.add_extra_output_at("MOCK-DP2", (1920, 0));
+
+    let mut h = E2eHarness::with_auto_reconnect_mock_host_and_state_dir(
+        "kwin-hotplug",
+        ClientOptions {
+            fullscreen: true,
+            ..ClientOptions::default()
+        },
+        true,
+        host,
+        Duration::from_millis(20),
+        None,
+    );
+
+    // 1. Nested KWin-style client sees both initial host outputs (`MOCK-1`,
+    //    `MOCK-DP2`) and opens one fullscreen output window pinned to each via
+    //    `xdg_toplevel.set_fullscreen(Some(&wl_output))`.
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app sees initial 2 host wl_outputs",
+        |h| h.app.active_outputs().len() == 2,
+    );
+    let initial_outputs = h.app.active_outputs();
+    let (g1, _, out1) = initial_outputs
+        .iter()
+        .find(|(_, name, _)| name.ends_with("_MOCK-1"))
+        .cloned()
+        .expect("must bind MOCK-1");
+    let (g2, _, out2) = initial_outputs
+        .iter()
+        .find(|(_, name, _)| name.ends_with("_MOCK-DP2"))
+        .cloned()
+        .expect("must bind MOCK-DP2");
+
+    let map_pinned_output =
+        |h: &mut E2eHarness,
+         title: &str,
+         app_id: &str,
+         target: &smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput,
+         seed: u8| {
+            let win = h.app.create_toplevel(title, app_id, None);
+            win.xdg_toplevel.set_fullscreen(Some(target));
+            win.surface.commit();
+            let xdg_id = win.xdg_surface.id();
+            h.pump_until(DEFAULT_TIMEOUT, "pinned toplevel initial configure", |h| {
+                h.app
+                    .state
+                    .toplevel_configures
+                    .iter()
+                    .any(|cfg| cfg.xdg_surface_id == xdg_id)
+            });
+            let cfg = h
+                .app
+                .state
+                .toplevel_configures
+                .iter()
+                .rev()
+                .find(|cfg| cfg.xdg_surface_id == xdg_id)
+                .unwrap()
+                .clone();
+            win.xdg_surface.ack_configure(cfg.serial);
+            win.xdg_surface.set_window_geometry(0, 0, 160, 120);
+            let pixels = make_pattern_frame(160, 120, seed);
+            let buf = h
+                .app
+                .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &pixels);
+            win.surface.attach(Some(&buf.wl_buffer), 0, 0);
+            win.surface.damage_buffer(0, 0, 160, 120);
+            win.surface.commit();
+            (win, buf)
+        };
+
+    let (w1, b1) = map_pinned_output(&mut h, "KWin MOCK-1", "org.kde.kwin.1", &out1, 11);
+    let (w2, b2) = map_pinned_output(&mut h, "KWin MOCK-DP2", "org.kde.kwin.2", &out2, 22);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host sees both KWin output windows pinned to MOCK-1 and MOCK-DP2",
+        |h| {
+            h.host.toplevel_count() == 2
+                && h.host.toplevel_output_name(0).as_deref() == Some("MOCK-1")
+                && h.host.toplevel_output_name(1).as_deref() == Some("MOCK-DP2")
+        },
+    );
+
+    // 2. Runtime host hotplug: add a 3rd monitor (`MOCK-HDMI3`) and unplug
+    //    `MOCK-DP2`; nested KWin dynamically creates a window for `MOCK-HDMI3`
+    //    and tears down the `MOCK-DP2` window.
+    let (_hdmi3_out, _hdmi3_global) = h.host.add_extra_output_at("MOCK-HDMI3", (3200, 0));
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app observes hotplugged MOCK-HDMI3",
+        |h| {
+            h.app
+                .active_outputs()
+                .iter()
+                .any(|(_, name, _)| name.ends_with("_MOCK-HDMI3"))
+        },
+    );
+    let (g3, _, out3) = h
+        .app
+        .active_outputs()
+        .into_iter()
+        .find(|(_, name, _)| name.ends_with("_MOCK-HDMI3"))
+        .unwrap();
+    let (w3, b3) = map_pinned_output(&mut h, "KWin MOCK-HDMI3", "org.kde.kwin.3", &out3, 33);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host sees 3rd KWin output pinned to MOCK-HDMI3",
+        |h| {
+            h.host.toplevel_count() == 3
+                && h.host.toplevel_output_name(2).as_deref() == Some("MOCK-HDMI3")
+        },
+    );
+
+    h.host.remove_extra_output(dp2_global);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives global_remove for unplugged MOCK-DP2",
+        |h| {
+            h.app.active_outputs().len() == 2
+                && !h
+                    .app
+                    .active_outputs()
+                    .iter()
+                    .any(|(global_name, _, _)| *global_name == g2)
+        },
+    );
+    w2.destroy();
+    drop(b2);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host sees 2 surviving KWin outputs after MOCK-DP2 unplug",
+        |h| h.host.toplevel_count() == 2,
+    );
+
+    // 3. Same-host reconnect: zero `wl_output` global churn, and both surviving
+    //    KWin outputs (`MOCK-1`, `MOCK-HDMI3`) remain pinned to their exact
+    //    physical monitors.
+    h.app.state.registry_events.clear();
+    h.disconnect_client();
+    h.reconnect_client_on_same_host(ClientOptions {
+        fullscreen: true,
+        ..ClientOptions::default()
+    });
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "same-host reconnect restores both pinned KWin outputs without wl_output churn",
+        |h| {
+            let names: Vec<Option<String>> = (0..h.host.toplevel_count())
+                .map(|i| h.host.toplevel_output_name(i))
+                .collect();
+            h.host.toplevel_count() == 2
+                && names.contains(&Some("MOCK-1".to_string()))
+                && names.contains(&Some("MOCK-HDMI3".to_string()))
+        },
+    );
+    assert!(
+        !h.app.state.registry_events.iter().any(|ev| matches!(
+            ev,
+            AppRegistryEvent::GlobalRemove { name } if *name == g1 || *name == g3
+        )),
+        "same-host reconnect must not remove surviving wl_outputs: {:?}",
+        h.app.state.registry_events
+    );
+
+    // 4. Client switch to a different 1-monitor laptop host (`MOCK-LAPTOP`):
+    //    `MOCK-LAPTOP` is advertised BEFORE old workstation outputs are pruned
+    //    on `SyncComplete`, so the nested compositor never drops to 0 outputs.
+    h.app.state.registry_events.clear();
+    let mut laptop_host = MockHost::new();
+    laptop_host.remove_xdg_session_manager_global();
+    let (_laptop_out, _laptop_global) = laptop_host.add_extra_output_at("MOCK-LAPTOP", (1920, 0));
+    h.disconnect_client();
+    h.reconnect_client_on_host(
+        ClientOptions {
+            fullscreen: true,
+            ..ClientOptions::default()
+        },
+        laptop_host,
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "switching to laptop host adds MOCK-LAPTOP and prunes stale MOCK-HDMI3",
+        |h| {
+            let outputs = h.app.active_outputs();
+            outputs.len() == 2
+                && outputs
+                    .iter()
+                    .any(|(_, name, _)| name.ends_with("_MOCK-LAPTOP"))
+                && !outputs
+                    .iter()
+                    .any(|(_, name, _)| name.ends_with("_MOCK-HDMI3"))
+        },
+    );
+    let laptop_add_idx = h
+        .app
+        .state
+        .registry_events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                AppRegistryEvent::Global { interface, .. } if interface == "wl_output"
+            )
+        })
+        .expect("new host wl_output global must be advertised");
+    let hdmi3_remove_idx = h
+        .app
+        .state
+        .registry_events
+        .iter()
+        .position(|ev| matches!(ev, AppRegistryEvent::GlobalRemove { name } if *name == g3))
+        .expect("stale MOCK-HDMI3 global must be removed on SyncComplete");
+    assert!(
+        laptop_add_idx < hdmi3_remove_idx,
+        "new client's wl_output must be advertised before stale workstation outputs are removed"
+    );
+
+    let (_, _, out_laptop) = h
+        .app
+        .active_outputs()
+        .into_iter()
+        .find(|(_, name, _)| name.ends_with("_MOCK-LAPTOP"))
+        .unwrap();
+    w3.destroy();
+    drop(b3);
+    let (w_laptop, b_laptop) = map_pinned_output(
+        &mut h,
+        "KWin MOCK-LAPTOP",
+        "org.kde.kwin.laptop",
+        &out_laptop,
+        44,
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "laptop host pins new KWin output onto MOCK-LAPTOP",
+        |h| {
+            (0..h.host.toplevel_count())
+                .any(|i| h.host.toplevel_output_name(i).as_deref() == Some("MOCK-LAPTOP"))
+        },
+    );
+
+    drop((w1, b1, w_laptop, b_laptop));
+}

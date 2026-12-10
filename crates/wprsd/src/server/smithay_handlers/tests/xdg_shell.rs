@@ -1313,6 +1313,263 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn test_output_reconciliation_atomic_switch_zero_churn_and_fullscreen_restore() {
+    use wprs_proto::serialization::wayland::Mode as SerMode;
+    use wprs_proto::serialization::wayland::OutputEvent;
+    use wprs_proto::serialization::wayland::OutputInfo;
+    use wprs_proto::serialization::wayland::Subpixel as SerSubpixel;
+    use wprs_proto::serialization::wayland::Transform as SerTransform;
+
+    let mut h = WaylandTestHarness::new(true);
+    let conn1 = h.conn_id.unwrap();
+
+    let make_output =
+        |id: u32, name: &str, make: &str, model: &str, x: i32, refresh_mhz: i32| OutputInfo {
+            id,
+            model: model.to_string(),
+            make: make.to_string(),
+            location: (x, 0).into(),
+            physical_size: (600, 340).into(),
+            subpixel: SerSubpixel::HorizontalRgb,
+            transform: SerTransform::Normal,
+            scale_factor: 1,
+            mode: SerMode {
+                dimensions: (1920, 1080).into(),
+                refresh_rate: refresh_mhz,
+                current: true,
+                preferred: true,
+            },
+            logical_position: Some((x, 0).into()),
+            logical_size: Some((1920, 1080).into()),
+            name: Some(name.to_string()),
+            description: None,
+        };
+
+    // 1. Initial 2-monitor workstation attach (`1_DP-1` + `2_DP-2`).
+    for out in [
+        make_output(1, "DP-1", "Dell", "U2720Q", 0, 60_000),
+        make_output(2, "DP-2", "Dell", "U2720Q", 1920, 60_000),
+    ] {
+        h.state.handle_event(
+            conn1,
+            RecvType::Object(Event::Output(OutputEvent::New(out))),
+        );
+    }
+    h.state.handle_event(
+        conn1,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+    h.roundtrip();
+    h.roundtrip();
+
+    let find_output_global = |h: &WaylandTestHarness, expected_wl_name: &str| {
+        *h.client_data
+            .output_snapshots
+            .iter()
+            .find_map(|(global_name, snap)| {
+                (snap.wl_name.as_deref() == Some(expected_wl_name)).then_some(global_name)
+            })
+            .expect("client must observe expected wl_output global")
+    };
+    let g_dp1 = find_output_global(&h, "1_DP-1");
+    let g_dp2 = find_output_global(&h, "2_DP-2");
+    let out_dp1 = h.client_data.wl_outputs[&g_dp1].clone();
+    let out_dp2 = h.client_data.wl_outputs[&g_dp2].clone();
+
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let wm_base = h.client_data.xdg_wm_base.clone().unwrap();
+    let s1 = compositor.create_surface(&h.qh, ());
+    let x1 = wm_base.get_xdg_surface(&s1, &h.qh, ());
+    let t1 = x1.get_toplevel(&h.qh, ());
+    t1.set_fullscreen(Some(&out_dp1));
+    s1.commit();
+
+    let s2 = compositor.create_surface(&h.qh, ());
+    let x2 = wm_base.get_xdg_surface(&s2, &h.qh, ());
+    let t2 = x2.get_toplevel(&h.qh, ());
+    t2.set_fullscreen(Some(&out_dp2));
+    s2.commit();
+    h.roundtrip();
+    let sid1 = h.server_surface_id(&s1);
+    let sid2 = h.server_surface_id(&s2);
+    let _ = h.drain_requests();
+
+    // 2. Same-workstation reconnect: identical output identities update in
+    //    place with ZERO `wl_output` global_remove / re-creation churn, and
+    //    exact fullscreen output pinning is restored automatically once
+    //    `OutputEvent::New` confirms each monitor.
+    h.client_data.registry_events.clear();
+    h.connect_wprsc();
+    let conn2 = h.conn_id.unwrap();
+    let _ = h.drain_requests();
+
+    for out in [
+        make_output(1, "DP-1", "Dell", "U2720Q", 0, 120_000),
+        make_output(2, "DP-2", "Dell", "U2720Q", 1920, 144_000),
+    ] {
+        h.state.handle_event(
+            conn2,
+            RecvType::Object(Event::Output(OutputEvent::New(out))),
+        );
+    }
+    h.state.handle_event(
+        conn2,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+    h.roundtrip();
+    h.roundtrip();
+
+    assert!(
+        !h.client_data.registry_events.iter().any(|ev| matches!(
+            ev,
+            WireRegistryEvent::Global { interface, .. } if interface == "wl_output"
+        )),
+        "same-identity reconnect must not recreate wl_output globals: {:?}",
+        h.client_data.registry_events
+    );
+    assert!(
+        !h.client_data.registry_events.iter().any(|ev| matches!(
+            ev,
+            WireRegistryEvent::GlobalRemove { name } if *name == g_dp1 || *name == g_dp2
+        )),
+        "same-identity reconnect must not remove wl_output globals: {:?}",
+        h.client_data.registry_events
+    );
+    assert_eq!(
+        h.client_data.output_snapshots[&g_dp1].wl_mode,
+        Some((1920, 1080, 120_000, true))
+    );
+    assert_eq!(
+        h.client_data.output_snapshots[&g_dp2].wl_mode,
+        Some((1920, 1080, 144_000, true))
+    );
+
+    let restored_reqs = h.drain_requests();
+    assert!(restored_reqs.iter().any(|r| matches!(
+        r,
+        Request::Toplevel(ToplevelRequest {
+            surface,
+            payload: ToplevelRequestPayload::SetFullscreen(Some(1)),
+        }) if surface.surface == sid1
+    )));
+    assert!(restored_reqs.iter().any(|r| matches!(
+        r,
+        Request::Toplevel(ToplevelRequest {
+            surface,
+            payload: ToplevelRequestPayload::SetFullscreen(Some(2)),
+        }) if surface.surface == sid2
+    )));
+
+    // 3. Switch from 2-monitor workstation (`1_DP-1`, `2_DP-2`) to 1-monitor
+    //    laptop (`1_eDP-1`, same numeric ID 1 but different physical monitor):
+    //    `1_eDP-1` MUST be advertised BEFORE `1_DP-1` is removed, and `2_DP-2`
+    //    MUST stay live until `OutputEvent::SyncComplete` so the nested
+    //    compositor never hits a transient 0-output drop.
+    h.client_data.registry_events.clear();
+    h.connect_wprsc();
+    let conn3 = h.conn_id.unwrap();
+    let _ = h.drain_requests();
+
+    h.state.handle_event(
+        conn3,
+        RecvType::Object(Event::Output(OutputEvent::New(make_output(
+            1, "eDP-1", "BOE", "Panel", 0, 60_000,
+        )))),
+    );
+    h.roundtrip();
+    h.roundtrip();
+
+    let edp_add_idx = h
+        .client_data
+        .registry_events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                WireRegistryEvent::Global { interface, .. } if interface == "wl_output"
+            )
+        })
+        .expect("replacement 1_eDP-1 global must be advertised");
+    let dp1_remove_idx = h
+        .client_data
+        .registry_events
+        .iter()
+        .position(|ev| matches!(ev, WireRegistryEvent::GlobalRemove { name } if *name == g_dp1))
+        .expect("replaced 1_DP-1 global must be removed");
+    assert!(
+        edp_add_idx < dp1_remove_idx,
+        "new 1_eDP-1 must be advertised strictly before old 1_DP-1 is removed"
+    );
+    assert!(
+        !h.client_data
+            .registry_events
+            .iter()
+            .any(|ev| matches!(ev, WireRegistryEvent::GlobalRemove { name } if *name == g_dp2)),
+        "stale 2_DP-2 must remain until OutputEvent::SyncComplete"
+    );
+    let g_edp1 = find_output_global(&h, "1_eDP-1");
+    assert_ne!(g_edp1, g_dp1);
+
+    h.state.handle_event(
+        conn3,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+    h.roundtrip();
+    assert!(
+        h.client_data
+            .registry_events
+            .iter()
+            .any(|ev| matches!(ev, WireRegistryEvent::GlobalRemove { name } if *name == g_dp2)),
+        "OutputEvent::SyncComplete must prune remaining stale 2_DP-2"
+    );
+    assert_eq!(h.state.outputs.len(), 1);
+    assert!(h.state.outputs.contains_key(&1));
+
+    // 4. Switch from 1-monitor laptop (`1_eDP-1`) to 2-monitor workstation with
+    //    disjoint IDs (`10_DP-1`, `20_DP-2`): both new globals appear before
+    //    `1_eDP-1` is removed on `SyncComplete`.
+    h.client_data.registry_events.clear();
+    h.connect_wprsc();
+    let conn4 = h.conn_id.unwrap();
+    let _ = h.drain_requests();
+
+    for out in [
+        make_output(10, "DP-1", "Dell", "U2720Q", 0, 60_000),
+        make_output(20, "DP-2", "Dell", "U2720Q", 1920, 60_000),
+    ] {
+        h.state.handle_event(
+            conn4,
+            RecvType::Object(Event::Output(OutputEvent::New(out))),
+        );
+    }
+    h.roundtrip();
+    h.roundtrip();
+    assert!(
+        !h.client_data
+            .registry_events
+            .iter()
+            .any(|ev| matches!(ev, WireRegistryEvent::GlobalRemove { name } if *name == g_edp1)),
+        "1_eDP-1 must stay live while new disjoint outputs are advertised"
+    );
+    h.state.handle_event(
+        conn4,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+    h.roundtrip();
+    assert!(
+        h.client_data
+            .registry_events
+            .iter()
+            .any(|ev| matches!(ev, WireRegistryEvent::GlobalRemove { name } if *name == g_edp1)),
+        "OutputEvent::SyncComplete must remove old 1_eDP-1"
+    );
+    assert_eq!(h.state.outputs.len(), 2);
+
+    drop((t1, x1, s1, t2, x2, s2));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn test_xdg_decoration_v2_destroy_commits_switch_to_csd_wire() {
     let mut h = WaylandTestHarness::new(true);
     let compositor = h.client_data.compositor.clone().unwrap();

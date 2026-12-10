@@ -137,7 +137,10 @@ fn complete_handshake(client: &mut WebClient, expect_av1: bool) {
     let post_hs_events = read_all_client_events(&client.take_outbound());
     assert!(matches!(
         post_hs_events.as_slice(),
-        [Event::Output(OutputEvent::New(_))]
+        [
+            Event::Output(OutputEvent::New(_)),
+            Event::Output(OutputEvent::SyncComplete),
+        ]
     ));
 }
 

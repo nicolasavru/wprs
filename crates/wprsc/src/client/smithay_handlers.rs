@@ -154,6 +154,7 @@ use crate::client::HostXdgToplevelDragManager;
 use crate::client::HostXdgToplevelSessionData;
 use crate::client::HostXdgWmDialog;
 use crate::client::IconShmBufferData;
+use crate::client::InitialOutputSyncData;
 use crate::client::RemoteClient;
 use crate::client::Role;
 use crate::client::SinglePixelBufferData;
@@ -1820,6 +1821,29 @@ impl Dispatch<WlCallback, DmabufV3SyncData> for WprsClientState {
         );
         if !caps.formats.is_empty() {
             state.update_host_dmabuf_caps(caps);
+        }
+    }
+}
+
+impl Dispatch<WlCallback, InitialOutputSyncData> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        _proxy: &WlCallback,
+        event: wl_callback::Event,
+        _data: &InitialOutputSyncData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if !matches!(event, wl_callback::Event::Done { .. }) {
+            return;
+        }
+        if !state.transport_closed && !state.initial_output_sync_sent {
+            state.initial_output_sync_sent = true;
+            state
+                .serializer
+                .writer()
+                .send(SendType::Object(Event::Output(OutputEvent::SyncComplete)));
         }
     }
 }
