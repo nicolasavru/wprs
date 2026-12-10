@@ -2022,3 +2022,15 @@ impl E2eHarness {
         self.wait_for_session_ready(expected_mode, expected_tile_cache_l2, true);
     }
 }
+
+impl Drop for E2eHarness {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            assert_eq!(
+                self.host.protocol_oracle_error(),
+                None,
+                "MockHost live WaylandHostOracle recorded a fatal host protocol violation",
+            );
+        }
+    }
+}

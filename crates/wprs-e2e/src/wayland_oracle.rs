@@ -160,6 +160,7 @@ struct HostSurface {
     viewport_source: Option<ViewportSourceFixed>,
     viewport_dest: Option<(i32, i32)>,
     pending_configure_serials: VecDeque<u32>,
+    initial_commit_done: bool,
     acked_initial_configure: bool,
     mapped: bool,
     pending_window_geometry: Option<(i32, i32, i32, i32)>,
@@ -178,6 +179,7 @@ impl Default for HostSurface {
             viewport_source: None,
             viewport_dest: None,
             pending_configure_serials: VecDeque::new(),
+            initial_commit_done: false,
             acked_initial_configure: false,
             mapped: false,
             pending_window_geometry: None,
@@ -202,6 +204,9 @@ pub struct WaylandHostOracle {
     viewports: BTreeMap<u32, u32>,
     /// Live `xdg_session_v1` IDs keyed by session name/ID.
     sessions: BTreeMap<u32, HostSession>,
+    /// Persisted toplevel names per session ID (retained across `destroy_session`
+    /// until `remove_session` or `session_remove_toplevel`).
+    persisted_sessions: BTreeMap<u32, BTreeSet<u32>>,
     /// Active grabbing popup stack in LIFO order (topmost is `last()`).
     popup_grab_stack: Vec<u32>,
     /// Balanced seat focus state (`keyboard`, `pointer`).
@@ -221,6 +226,53 @@ impl WaylandHostOracle {
 
     pub fn live_surface_count(&self) -> usize {
         self.surfaces.len()
+    }
+
+    pub fn live_toplevel_count(&self) -> usize {
+        self.surfaces
+            .values()
+            .filter(|s| {
+                matches!(
+                    s.role,
+                    Some(SurfaceRole::XdgSurface {
+                        role: Some(XdgRole::Toplevel { .. })
+                    })
+                )
+            })
+            .count()
+    }
+
+    pub fn live_popup_count(&self) -> usize {
+        self.surfaces
+            .values()
+            .filter(|s| {
+                matches!(
+                    s.role,
+                    Some(SurfaceRole::XdgSurface {
+                        role: Some(XdgRole::Popup { .. })
+                    })
+                )
+            })
+            .count()
+    }
+
+    pub fn live_subsurface_count(&self) -> usize {
+        self.surfaces
+            .values()
+            .filter(|s| matches!(s.role, Some(SurfaceRole::Subsurface { .. })))
+            .count()
+    }
+
+    pub fn live_viewport_count(&self) -> usize {
+        self.viewports.len()
+    }
+
+    pub fn live_session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn popup_grab_depth(&self) -> usize {
+        self.popup_grab_stack.len()
     }
 
     pub fn has_surface(&self, id: u32) -> bool {
@@ -267,6 +319,40 @@ impl WaylandHostOracle {
         }
         self.surfaces.remove(&id);
         Ok(())
+    }
+
+    /// Reaps a surface on implicit client socket disconnect (EOF) without
+    /// treating unordered backend object destruction as a wire protocol error.
+    pub fn force_remove_surface(&mut self, id: u32) {
+        let Some(surf) = self.surfaces.remove(&id) else {
+            return;
+        };
+        self.popup_grab_stack.retain(|&pid| pid != id);
+        if self.keyboard_focus == Some(id) {
+            self.keyboard_focus = None;
+        }
+        if self.pointer_focus == Some(id) {
+            self.pointer_focus = None;
+        }
+        match surf.role {
+            Some(SurfaceRole::Subsurface { parent }) => {
+                if let Some(parent_surf) = self.surfaces.get_mut(&parent) {
+                    parent_surf.subsurface_children.remove(&id);
+                }
+            },
+            Some(SurfaceRole::XdgSurface {
+                role:
+                    Some(XdgRole::Toplevel {
+                        session_binding: Some(session_id),
+                        ..
+                    }),
+            }) => {
+                if let Some(session) = self.sessions.get_mut(&session_id) {
+                    session.toplevel_names.retain(|_, &mut sid| sid != id);
+                }
+            },
+            _ => {},
+        }
     }
 
     pub fn set_buffer_scale(&mut self, id: u32, scale: i32) -> Result<(), WaylandHostError> {
@@ -410,6 +496,7 @@ impl WaylandHostOracle {
             Some(SurfaceRole::XdgSurface { role: None }) => {
                 surf.role = None;
                 surf.pending_configure_serials.clear();
+                surf.initial_commit_done = false;
                 surf.acked_initial_configure = false;
                 surf.mapped = false;
             },
@@ -464,6 +551,7 @@ impl WaylandHostOracle {
         if let Some(surf) = self.surfaces.get_mut(&id) {
             surf.role = Some(SurfaceRole::XdgSurface { role: None });
             surf.mapped = false;
+            surf.initial_commit_done = false;
             surf.acked_initial_configure = false;
         }
         Ok(())
@@ -498,30 +586,54 @@ impl WaylandHostOracle {
         Ok(())
     }
 
+    pub fn set_toplevel_min_size(
+        &mut self,
+        id: u32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), WaylandHostError> {
+        if width < 0 || height < 0 {
+            return self.fail(WaylandHostError::XdgToplevel(
+                xdg_toplevel::Error::InvalidSize,
+            ));
+        }
+        if let Some(SurfaceRole::XdgSurface {
+            role: Some(XdgRole::Toplevel { min_size, .. }),
+        }) = self.surfaces.get_mut(&id).and_then(|s| s.role.as_mut())
+        {
+            *min_size = (width, height);
+        }
+        Ok(())
+    }
+
+    pub fn set_toplevel_max_size(
+        &mut self,
+        id: u32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), WaylandHostError> {
+        if width < 0 || height < 0 {
+            return self.fail(WaylandHostError::XdgToplevel(
+                xdg_toplevel::Error::InvalidSize,
+            ));
+        }
+        if let Some(SurfaceRole::XdgSurface {
+            role: Some(XdgRole::Toplevel { max_size, .. }),
+        }) = self.surfaces.get_mut(&id).and_then(|s| s.role.as_mut())
+        {
+            *max_size = (width, height);
+        }
+        Ok(())
+    }
+
     pub fn set_toplevel_min_max_size(
         &mut self,
         id: u32,
         min_size: (i32, i32),
         max_size: (i32, i32),
     ) -> Result<(), WaylandHostError> {
-        if min_size.0 < 0 || min_size.1 < 0 || max_size.0 < 0 || max_size.1 < 0 {
-            return self.fail(WaylandHostError::XdgToplevel(
-                xdg_toplevel::Error::InvalidSize,
-            ));
-        }
-        if let Some(SurfaceRole::XdgSurface {
-            role:
-                Some(XdgRole::Toplevel {
-                    min_size: min_slot,
-                    max_size: max_slot,
-                    ..
-                }),
-        }) = self.surfaces.get_mut(&id).and_then(|s| s.role.as_mut())
-        {
-            *min_slot = min_size;
-            *max_slot = max_size;
-        }
-        Ok(())
+        self.set_toplevel_min_size(id, min_size.0, min_size.1)?;
+        self.set_toplevel_max_size(id, max_size.0, max_size.1)
     }
 
     pub fn toplevel_resize(&mut self, edge: u32) -> Result<(), WaylandHostError> {
@@ -607,6 +719,33 @@ impl WaylandHostOracle {
         Ok(())
     }
 
+    pub fn popup_reposition(
+        &mut self,
+        id: u32,
+        positioner: PositionerSpec,
+    ) -> Result<(), WaylandHostError> {
+        if positioner.width <= 0
+            || positioner.height <= 0
+            || positioner.anchor_w <= 0
+            || positioner.anchor_h <= 0
+        {
+            return self.fail(WaylandHostError::XdgWmBase(
+                xdg_wm_base::Error::InvalidPositioner,
+            ));
+        }
+        if !matches!(
+            self.surfaces.get(&id).and_then(|s| s.role),
+            Some(SurfaceRole::XdgSurface {
+                role: Some(XdgRole::Popup { .. })
+            })
+        ) {
+            return self.fail(WaylandHostError::XdgSurface(
+                xdg_surface::Error::NotConstructed,
+            ));
+        }
+        Ok(())
+    }
+
     pub fn destroy_popup(&mut self, id: u32) -> Result<(), WaylandHostError> {
         if self.has_child_popup(id) {
             return self.fail(WaylandHostError::XdgWmBase(
@@ -632,6 +771,7 @@ impl WaylandHostOracle {
         {
             surf.role = Some(SurfaceRole::XdgSurface { role: None });
             surf.mapped = false;
+            surf.initial_commit_done = false;
             surf.acked_initial_configure = false;
         }
         Ok(())
@@ -770,13 +910,42 @@ impl WaylandHostOracle {
     }
 
     pub fn get_session(&mut self, session_id: u32) -> Result<(), WaylandHostError> {
+        self.get_session_checked(session_id, true, true)
+    }
+
+    pub fn get_session_checked(
+        &mut self,
+        session_id: u32,
+        valid_reason: bool,
+        valid_session_id: bool,
+    ) -> Result<(), WaylandHostError> {
+        if !valid_reason {
+            return self.fail(WaylandHostError::XdgSessionManager(
+                xdg_session_manager_v1::Error::InvalidReason,
+            ));
+        }
+        if !valid_session_id {
+            return self.fail(WaylandHostError::XdgSessionManager(
+                xdg_session_manager_v1::Error::InvalidSessionId,
+            ));
+        }
         if self.sessions.contains_key(&session_id) {
             return self.fail(WaylandHostError::XdgSessionManager(
                 xdg_session_manager_v1::Error::InUse,
             ));
         }
         self.sessions.insert(session_id, HostSession::default());
+        self.persisted_sessions.entry(session_id).or_default();
         Ok(())
+    }
+
+    pub fn seed_persisted_session_name(&mut self, session_id: u32, name_id: u32) {
+        if name_id != 0 {
+            self.persisted_sessions
+                .entry(session_id)
+                .or_default()
+                .insert(name_id);
+        }
     }
 
     pub fn destroy_session(&mut self, session_id: u32) {
@@ -795,11 +964,17 @@ impl WaylandHostOracle {
         }
     }
 
-    pub fn session_bind_toplevel(
+    pub fn remove_session(&mut self, session_id: u32) {
+        self.persisted_sessions.remove(&session_id);
+        self.destroy_session(session_id);
+    }
+
+    fn session_bind_toplevel_impl(
         &mut self,
         session_id: u32,
         name_id: u32,
         surface_id: u32,
+        is_restore: bool,
     ) -> Result<(), WaylandHostError> {
         if name_id == 0 {
             return self.fail(WaylandHostError::XdgSession(
@@ -809,11 +984,6 @@ impl WaylandHostOracle {
         let Some(surf) = self.surfaces.get(&surface_id) else {
             return Ok(());
         };
-        if surf.mapped {
-            return self.fail(WaylandHostError::XdgSession(
-                xdg_session_v1::Error::AlreadyMapped,
-            ));
-        }
         let Some(SurfaceRole::XdgSurface {
             role: Some(XdgRole::Toplevel {
                 session_binding, ..
@@ -827,14 +997,32 @@ impl WaylandHostOracle {
                 xdg_session_v1::Error::AlreadyAdded,
             ));
         }
+        if is_restore && (surf.mapped || surf.initial_commit_done) {
+            return self.fail(WaylandHostError::XdgSession(
+                xdg_session_v1::Error::AlreadyMapped,
+            ));
+        }
+        let persisted_conflict = !is_restore
+            && self
+                .persisted_sessions
+                .get(&session_id)
+                .is_some_and(|names| names.contains(&name_id));
         if let Some(session) = self.sessions.get_mut(&session_id) {
-            if session.toplevel_names.contains_key(&name_id) {
+            if session.toplevel_names.contains_key(&name_id) || persisted_conflict {
                 return self.fail(WaylandHostError::XdgSession(
                     xdg_session_v1::Error::NameInUse,
                 ));
             }
             session.toplevel_names.insert(name_id, surface_id);
+        } else if persisted_conflict {
+            return self.fail(WaylandHostError::XdgSession(
+                xdg_session_v1::Error::NameInUse,
+            ));
         }
+        self.persisted_sessions
+            .entry(session_id)
+            .or_default()
+            .insert(name_id);
         if let Some(SurfaceRole::XdgSurface {
             role: Some(XdgRole::Toplevel {
                 session_binding, ..
@@ -849,6 +1037,127 @@ impl WaylandHostOracle {
         Ok(())
     }
 
+    pub fn session_add_toplevel(
+        &mut self,
+        session_id: u32,
+        name_id: u32,
+        surface_id: u32,
+    ) -> Result<(), WaylandHostError> {
+        self.session_bind_toplevel_impl(session_id, name_id, surface_id, false)
+    }
+
+    pub fn session_restore_toplevel(
+        &mut self,
+        session_id: u32,
+        name_id: u32,
+        surface_id: u32,
+    ) -> Result<(), WaylandHostError> {
+        self.session_bind_toplevel_impl(session_id, name_id, surface_id, true)
+    }
+
+    pub fn session_bind_toplevel(
+        &mut self,
+        session_id: u32,
+        name_id: u32,
+        surface_id: u32,
+    ) -> Result<(), WaylandHostError> {
+        self.session_restore_toplevel(session_id, name_id, surface_id)
+    }
+
+    pub fn session_unbind_toplevel(&mut self, surface_id: u32) {
+        let session_binding = match self
+            .surfaces
+            .get_mut(&surface_id)
+            .and_then(|s| s.role.as_mut())
+        {
+            Some(SurfaceRole::XdgSurface {
+                role:
+                    Some(XdgRole::Toplevel {
+                        session_binding, ..
+                    }),
+            }) => session_binding.take(),
+            _ => None,
+        };
+        if let Some(session_id) = session_binding
+            && let Some(session) = self.sessions.get_mut(&session_id)
+        {
+            session
+                .toplevel_names
+                .retain(|_, &mut sid| sid != surface_id);
+        }
+    }
+
+    pub fn session_remove_toplevel(&mut self, session_id: u32, name_id: u32) {
+        if let Some(persisted) = self.persisted_sessions.get_mut(&session_id) {
+            persisted.remove(&name_id);
+        }
+        let detached = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|session| session.toplevel_names.remove(&name_id));
+        if let Some(surface_id) = detached
+            && let Some(SurfaceRole::XdgSurface {
+                role:
+                    Some(XdgRole::Toplevel {
+                        session_binding, ..
+                    }),
+            }) = self
+                .surfaces
+                .get_mut(&surface_id)
+                .and_then(|s| s.role.as_mut())
+            && *session_binding == Some(session_id)
+        {
+            *session_binding = None;
+        }
+    }
+
+    pub fn session_rename_toplevel(
+        &mut self,
+        session_id: u32,
+        surface_id: u32,
+        new_name_id: u32,
+    ) -> Result<(), WaylandHostError> {
+        if new_name_id == 0 {
+            return self.fail(WaylandHostError::XdgSession(
+                xdg_session_v1::Error::InvalidName,
+            ));
+        }
+        let old_name_id = self.sessions.get(&session_id).and_then(|session| {
+            session
+                .toplevel_names
+                .iter()
+                .find_map(|(&name, &sid)| (sid == surface_id).then_some(name))
+        });
+        let Some(old_name_id) = old_name_id else {
+            return Ok(());
+        };
+        if old_name_id == new_name_id {
+            return Ok(());
+        }
+        let active_conflict = self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|session| session.toplevel_names.contains_key(&new_name_id));
+        let persisted_conflict = self
+            .persisted_sessions
+            .get(&session_id)
+            .is_some_and(|names| names.contains(&new_name_id));
+        if active_conflict || persisted_conflict {
+            return self.fail(WaylandHostError::XdgSession(
+                xdg_session_v1::Error::NameInUse,
+            ));
+        }
+        if let Some(session) = self.sessions.get_mut(&session_id) {
+            session.toplevel_names.remove(&old_name_id);
+            session.toplevel_names.insert(new_name_id, surface_id);
+        }
+        if let Some(persisted) = self.persisted_sessions.get_mut(&session_id) {
+            persisted.remove(&old_name_id);
+            persisted.insert(new_name_id);
+        }
+        Ok(())
+    }
+
     pub fn commit(&mut self, id: u32) -> Result<(), WaylandHostError> {
         let Some(surf) = self.surfaces.get_mut(&id) else {
             return Ok(());
@@ -857,6 +1166,8 @@ impl WaylandHostOracle {
             surf.committed_buffer = buf_opt;
         }
         let has_buffer = surf.committed_buffer.is_some();
+
+        surf.initial_commit_done = true;
 
         if let Some(SurfaceRole::XdgSurface { role: Some(role) }) = surf.role {
             if has_buffer && !surf.acked_initial_configure {
@@ -880,6 +1191,16 @@ impl WaylandHostOracle {
             } else if was_mapped {
                 surf.mapped = false;
                 surf.acked_initial_configure = false;
+                if let Some(SurfaceRole::XdgSurface {
+                    role:
+                        Some(XdgRole::Toplevel {
+                            min_size, max_size, ..
+                        }),
+                }) = &mut surf.role
+                {
+                    *min_size = (0, 0);
+                    *max_size = (0, 0);
+                }
             }
         }
 
@@ -894,10 +1215,15 @@ impl WaylandHostOracle {
                 if surf.viewport_dest.is_none() && (src.w256 % 256 != 0 || src.h256 % 256 != 0) {
                     return self.fail(WaylandHostError::WpViewport(wp_viewport::Error::BadSize));
                 }
-                let max_w256 = (buf.width / surf.scale).saturating_mul(256);
-                let max_h256 = (buf.height / surf.scale).saturating_mul(256);
-                if src.x256.saturating_add(src.w256) > max_w256
-                    || src.y256.saturating_add(src.h256) > max_h256
+                let (logical_w, logical_h) = if surf.transform % 2 == 1 {
+                    (buf.height, buf.width)
+                } else {
+                    (buf.width, buf.height)
+                };
+                let max_w256 = (i64::from(logical_w) * 256) / i64::from(surf.scale);
+                let max_h256 = (i64::from(logical_h) * 256) / i64::from(surf.scale);
+                if i64::from(src.x256) + i64::from(src.w256) > max_w256
+                    || i64::from(src.y256) + i64::from(src.h256) > max_h256
                 {
                     return self.fail(WaylandHostError::WpViewport(
                         wp_viewport::Error::OutOfBuffer,

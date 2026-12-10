@@ -28,6 +28,7 @@ use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Buffer as BufferCoord;
+use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::Size;
 use smithay::utils::Transform as SmithayTransform;
 use smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState;
@@ -263,6 +264,34 @@ impl CompositorHandler for WprsServerState {
     #[instrument(skip(self), level = "debug")]
     fn commit(&mut self, surface: &WlSurface) {
         commit(surface, self).log_and_ignore(loc!());
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        // Clear seat focus before Smithay's `PrivateSurfaceData::cleanup`
+        // clones and runs `destruction_hooks`. `KeyboardTarget::enter` installs
+        // `FocusDestroyHook` on the surface; calling `keyboard.set_focus(None)`
+        // from a destruction hook removes that hook too late (after `cleanup`
+        // already cloned the hook list), emitting a duplicate
+        // `wl_keyboard.leave` for the same surface.
+        if let Some(surface_id) =
+            compositor::with_states(surface, |data| data.data_map.get::<WlSurfaceId>().copied())
+        {
+            // Cancel any active pointer gesture before `on_seat_surface_destroyed`
+            // clears pointer focus so the cancellation `end` still reaches the
+            // focused pointer client.
+            self.cancel_active_pointer_gesture_for_surface(surface_id);
+            self.on_seat_surface_destroyed(surface, surface_id);
+        } else if let Some(keyboard) = self.seat.get_keyboard()
+            && keyboard.current_focus().as_ref() == Some(surface)
+        {
+            keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+        }
+        if self.seat.get_keyboard().is_some_and(|kbd| {
+            kbd.current_focus()
+                .is_none_or(|f| &f == surface || !f.is_alive())
+        }) {
+            self.data_device_state.set_selection_focus(&self.dh, None);
+        }
     }
 }
 

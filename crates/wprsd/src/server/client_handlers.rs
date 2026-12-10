@@ -985,14 +985,20 @@ impl WprsServerState {
             );
             pointer.frame(self);
         }
-        if plan.left_keyboard {
+        let keyboard_focused = self
+            .seat
+            .get_keyboard()
+            .is_some_and(|keyboard| keyboard.current_focus().as_ref() == Some(surface));
+        if plan.left_keyboard || keyboard_focused {
             if let Some(keyboard) = self.seat.get_keyboard()
                 && keyboard.current_focus().as_ref() == Some(surface)
             {
                 keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
             }
-            self.release_pressed_keys(plan.release_keys)
-                .log_and_ignore(loc!());
+            if plan.left_keyboard {
+                self.release_pressed_keys(plan.release_keys)
+                    .log_and_ignore(loc!());
+            }
         }
     }
 
