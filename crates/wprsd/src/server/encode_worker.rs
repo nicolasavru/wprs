@@ -46,12 +46,12 @@ use wprs_proto::serialization::VideoFrame;
 use wprs_proto::serialization::framing::CompressedTile;
 use wprs_proto::serialization::framing::CompressionMode;
 use wprs_proto::serialization::framing::CopyRect;
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", feature = "vulkan"))]
 use wprs_proto::serialization::framing::SUBTILE_H;
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", feature = "vulkan"))]
 use wprs_proto::serialization::framing::SUBTILE_W;
 use wprs_proto::serialization::framing::TileRect;
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", feature = "vulkan"))]
 use wprs_proto::serialization::wayland::ContentType;
 use wprs_proto::serialization::wayland::WlSurfaceId;
 
@@ -65,7 +65,7 @@ use crate::video::svt_av1::Av1EncoderConfig;
 #[cfg(feature = "av1")]
 use crate::video::tracker::VideoRect;
 
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", feature = "vulkan"))]
 fn collect_dirty_grid_tiles(rects: &[TileRect]) -> Vec<(u16, u16)> {
     let mut coords = Vec::new();
     for &rect in rects {
@@ -90,9 +90,9 @@ pub(crate) enum EncodeJobKind {
         header_wire_bytes: u64,
         tier0_mode: Option<CompressionMode>,
         track_lossy: bool,
-        #[cfg(feature = "av1")]
+        #[cfg(any(feature = "av1", feature = "vulkan"))]
         had_copy_rects: bool,
-        #[cfg(feature = "av1")]
+        #[cfg(any(feature = "av1", feature = "vulkan"))]
         content_type: ContentType,
         copy_rects: Vec<CopyRect>,
         clear_rects: Vec<TileRect>,
@@ -122,6 +122,8 @@ pub(crate) struct EncodeJob {
     pub(crate) surface_id: WlSurfaceId,
     pub(crate) generation: u64,
     pub(crate) frame_seq: u64,
+    #[cfg(feature = "vulkan")]
+    pub(crate) is_dmabuf_surface: bool,
     pub(crate) compressor: ShardingCompressor,
     pub(crate) tile_cache: ServerTileCache,
     pub(crate) synced: SyncedSurfaceBuffer,
@@ -133,19 +135,19 @@ pub(crate) struct EncodeJob {
 /// Codec-specific completion payload returned in [`EncodeJobDone`].
 pub(crate) enum EncodeJobOutcome {
     Tiles {
-        #[cfg(feature = "av1")]
+        #[cfg(any(feature = "av1", feature = "vulkan"))]
         is_hybrid_frame: bool,
-        #[cfg(feature = "av1")]
+        #[cfg(any(feature = "av1", feature = "vulkan"))]
         dirty_pixels: u64,
-        #[cfg(feature = "av1")]
+        #[cfg(any(feature = "av1", feature = "vulkan"))]
         photo_pixels: u64,
-        #[cfg(feature = "av1")]
+        #[cfg(any(feature = "av1", feature = "vulkan"))]
         dirty_photo_tiles: Vec<(u16, u16)>,
-        #[cfg(feature = "av1")]
+        #[cfg(any(feature = "av1", feature = "vulkan"))]
         had_copy_rects: bool,
-        #[cfg(feature = "av1")]
+        #[cfg(any(feature = "av1", feature = "vulkan"))]
         has_translucent_alpha: bool,
-        #[cfg(feature = "av1")]
+        #[cfg(any(feature = "av1", feature = "vulkan"))]
         content_type: ContentType,
         disconnected: bool,
         cache_hits: u32,
@@ -167,6 +169,8 @@ pub(crate) struct EncodeJobDone {
     pub(crate) surface_id: WlSurfaceId,
     pub(crate) generation: u64,
     pub(crate) frame_seq: u64,
+    #[cfg(feature = "vulkan")]
+    pub(crate) is_dmabuf_surface: bool,
     pub(crate) wire_bytes: u64,
     pub(crate) encode_done_at: Instant,
     pub(crate) compressor: ShardingCompressor,
@@ -201,9 +205,9 @@ fn run_encode_job(
             header_wire_bytes,
             tier0_mode,
             track_lossy,
-            #[cfg(feature = "av1")]
+            #[cfg(any(feature = "av1", feature = "vulkan"))]
             had_copy_rects,
-            #[cfg(feature = "av1")]
+            #[cfg(any(feature = "av1", feature = "vulkan"))]
             content_type,
             copy_rects,
             clear_rects,
@@ -211,9 +215,9 @@ fn run_encode_job(
             tiles_tx,
         } => {
             let is_incremental = prepared.is_incremental();
-            #[cfg(feature = "av1")]
+            #[cfg(any(feature = "av1", feature = "vulkan"))]
             let is_hybrid_frame = tier0_mode.is_some();
-            #[cfg(feature = "av1")]
+            #[cfg(any(feature = "av1", feature = "vulkan"))]
             let video_content_dirty_tiles = if is_hybrid_frame && content_type == ContentType::Video
             {
                 collect_dirty_grid_tiles(prepared.tile_rects())
@@ -230,7 +234,7 @@ fn run_encode_job(
                 track_lossy,
             );
             let encode_done_at = Instant::now();
-            #[cfg(feature = "av1")]
+            #[cfg(any(feature = "av1", feature = "vulkan"))]
             let dirty_photo_tiles = if !is_hybrid_frame || stats.disconnected {
                 Vec::new()
             } else if content_type == ContentType::Video && !stats.has_translucent_alpha {
@@ -266,25 +270,27 @@ fn run_encode_job(
                 surface_id: job.surface_id,
                 generation: job.generation,
                 frame_seq: job.frame_seq,
+                #[cfg(feature = "vulkan")]
+                is_dmabuf_surface: job.is_dmabuf_surface,
                 wire_bytes,
                 encode_done_at,
                 compressor: job.compressor,
                 tile_cache: job.tile_cache,
                 synced: job.synced,
                 outcome: EncodeJobOutcome::Tiles {
-                    #[cfg(feature = "av1")]
+                    #[cfg(any(feature = "av1", feature = "vulkan"))]
                     is_hybrid_frame,
-                    #[cfg(feature = "av1")]
+                    #[cfg(any(feature = "av1", feature = "vulkan"))]
                     dirty_pixels: stats.dirty_pixels,
-                    #[cfg(feature = "av1")]
+                    #[cfg(any(feature = "av1", feature = "vulkan"))]
                     photo_pixels: stats.photo_pixels,
-                    #[cfg(feature = "av1")]
+                    #[cfg(any(feature = "av1", feature = "vulkan"))]
                     dirty_photo_tiles,
-                    #[cfg(feature = "av1")]
+                    #[cfg(any(feature = "av1", feature = "vulkan"))]
                     had_copy_rects,
-                    #[cfg(feature = "av1")]
+                    #[cfg(any(feature = "av1", feature = "vulkan"))]
                     has_translucent_alpha: stats.has_translucent_alpha,
-                    #[cfg(feature = "av1")]
+                    #[cfg(any(feature = "av1", feature = "vulkan"))]
                     content_type,
                     disconnected: stats.disconnected,
                     cache_hits: stats.cache_hits,
@@ -429,6 +435,8 @@ fn run_encode_job(
                 surface_id: job.surface_id,
                 generation: job.generation,
                 frame_seq: job.frame_seq,
+                #[cfg(feature = "vulkan")]
+                is_dmabuf_surface: job.is_dmabuf_surface,
                 wire_bytes,
                 encode_done_at,
                 compressor: job.compressor,

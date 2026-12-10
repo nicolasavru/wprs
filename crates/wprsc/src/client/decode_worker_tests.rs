@@ -809,3 +809,127 @@ fn test_decode_worker_mid_session_wire_record_sync_seed_and_replay_parity() {
     env.sync();
     drop(pipeline);
 }
+
+#[cfg(feature = "av1")]
+#[test]
+fn test_tile_rects_intersect_disjoint_vs_overlapping() {
+    let video = TileRect {
+        x: 128,
+        y: 128,
+        w: 256,
+        h: 256,
+    };
+    // Strictly touching edges do not intersect.
+    assert!(!tile_rects_intersect(
+        video,
+        TileRect {
+            x: 0,
+            y: 128,
+            w: 128,
+            h: 128,
+        }
+    ));
+    assert!(!tile_rects_intersect(
+        video,
+        TileRect {
+            x: 384,
+            y: 128,
+            w: 128,
+            h: 128,
+        }
+    ));
+    assert!(!tile_rects_intersect(
+        video,
+        TileRect {
+            x: 128,
+            y: 0,
+            w: 128,
+            h: 128,
+        }
+    ));
+    assert!(!tile_rects_intersect(
+        video,
+        TileRect {
+            x: 128,
+            y: 384,
+            w: 128,
+            h: 128,
+        }
+    ));
+    // Any overlapping pixel intersects.
+    assert!(tile_rects_intersect(
+        video,
+        TileRect {
+            x: 128,
+            y: 128,
+            w: 128,
+            h: 128,
+        }
+    ));
+    assert!(tile_rects_intersect(
+        video,
+        TileRect {
+            x: 383,
+            y: 383,
+            w: 16,
+            h: 16,
+        }
+    ));
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_decode_video_frame_rejects_unnegotiated_h264_and_h265() {
+    use wprs_proto::serialization::VideoCodec;
+    use wprs_proto::serialization::VideoColorSpace;
+    use wprs_proto::serialization::VideoFrame;
+
+    let mut env = TestShmEnv::new();
+    let pool = ShmSlotPool::new(4 * 1024 * 1024, &env.client.shm).unwrap();
+    let mut pipeline = DecodePipeline::new(
+        pool,
+        ShardingDecompressor::new(NonZeroUsize::MIN).unwrap(),
+        filtering::ClientTileCache::default(),
+        false,
+        None,
+    )
+    .unwrap();
+    let meta = BufferMetadata {
+        width: 64,
+        height: 64,
+        stride: 64 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    for (seq, codec) in [(1u64, VideoCodec::H264), (2u64, VideoCodec::H265)] {
+        let vf = VideoFrame {
+            frame_seq: seq,
+            client: ClientId(1),
+            surface: WlSurfaceId(1),
+            metadata: meta,
+            codec,
+            color_space: VideoColorSpace::Bt709Full,
+            dst_x: 0,
+            dst_y: 0,
+            dst_width: 64,
+            dst_height: 64,
+            encoded_width: 64,
+            encoded_height: 64,
+            is_keyframe: true,
+            payload: vec![0x00, 0x00, 0x00, 0x01, 0x67],
+        };
+        pipeline
+            .decode_video_frame(ClientId(1), WlSurfaceId(1), seq, vf, None, true)
+            .unwrap();
+        let res = pipeline.recv_result_for_test().unwrap();
+        assert!(pipeline.finish_in_flight(res.session_gen));
+        let Err(err) = res.outcome else {
+            panic!("unnegotiated {codec:?} frame must fail cleanly");
+        };
+        assert!(
+            err.to_string().contains("unnegotiated"),
+            "unexpected error for {codec:?}: {err}",
+        );
+    }
+    env.sync();
+    drop(pipeline);
+}

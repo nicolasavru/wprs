@@ -93,6 +93,41 @@ const_assert_eq!(
     28
 );
 
+/// Push-constant flag for `bgra_to_nv12.comp`: use BT.709 full-range quantization
+/// (`Y` in `[0, 255]`, `UV` in `[0, 255]`) instead of limited studio range.
+pub const BGRA_TO_NV12_FLAG_FULL_RANGE: u32 = 1 << 0;
+
+/// Push-constant flag for `bgra_to_nv12.comp`: 2x2 box-filter downscale source
+/// BGRA pixels in VRAM before BT.709 conversion.
+pub const BGRA_TO_NV12_FLAG_DOWNSCALE_2X: u32 = 1 << 1;
+
+/// Push constants for `bgra_to_nv12.comp` (`36` bytes, tightly packed `u32`).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Pod, Zeroable)]
+pub struct BgraToNv12PushConstants {
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub dst_w: u32,
+    pub dst_h: u32,
+    pub coded_w: u32,
+    pub coded_h: u32,
+    pub flags: u32,
+}
+
+const_assert_eq!(mem::size_of::<BgraToNv12PushConstants>(), 36);
+const_assert_eq!(mem::align_of::<BgraToNv12PushConstants>(), 4);
+const_assert_eq!(mem::offset_of!(BgraToNv12PushConstants, src_x), 0);
+const_assert_eq!(mem::offset_of!(BgraToNv12PushConstants, src_y), 4);
+const_assert_eq!(mem::offset_of!(BgraToNv12PushConstants, src_w), 8);
+const_assert_eq!(mem::offset_of!(BgraToNv12PushConstants, src_h), 12);
+const_assert_eq!(mem::offset_of!(BgraToNv12PushConstants, dst_w), 16);
+const_assert_eq!(mem::offset_of!(BgraToNv12PushConstants, dst_h), 20);
+const_assert_eq!(mem::offset_of!(BgraToNv12PushConstants, coded_w), 24);
+const_assert_eq!(mem::offset_of!(BgraToNv12PushConstants, coded_h), 28);
+const_assert_eq!(mem::offset_of!(BgraToNv12PushConstants, flags), 32);
+
 /// Push constants for `pack_dirty_tiles.comp`.
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Pod, Zeroable)]

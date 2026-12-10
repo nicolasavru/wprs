@@ -251,6 +251,19 @@ pub struct SpeshkaFrameObservation<'a> {
     pub now: Instant,
 }
 
+/// Read-only hardware video encode plan returned by
+/// [`VideoModeTracker::peek_hw_video_plan`] before GPU diff/opacity scanning.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct HwVideoFramePlan {
+    pub region: ActiveVideoRegion,
+    pub dst_rect: VideoRect,
+    pub encoded_width: u32,
+    pub encoded_height: u32,
+    pub downscale_2x: bool,
+    pub target_bitrate_kbps: u32,
+    pub force_keyframe: bool,
+}
+
 /// Decision emitted for a newly snapshotted frame on an active video surface.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum ActiveVideoDecision {
@@ -339,18 +352,54 @@ pub fn compute_target_bitrate_kbps(
         .clamp(config.min_bitrate_kbps, config.max_bitrate_kbps)
 }
 
-/// Returns whether `(width, height)` satisfies AV1 codec bounds under `policy`.
+/// Hardware Vulkan Video encode extent limits reported by the active GPU
+/// driver for the negotiated codec on a `dmabuf` surface.
+///
+/// When supplied to [`VideoModeTracker`], hardware offload lifts the CPU-only
+/// LAN bandwidth skip gate (`has_link_pressure` / `has_link_headroom_for_exit`)
+/// and the CPU auto-downscale pixel cap (`downscale_threshold_px`), while
+/// enforcing the GPU's `[min_coded, max_coded]` extent limits (still bounded by
+/// wire protocol limits) and preserving opacity, cursor, minimum-dimension, and
+/// hysteresis invariants.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct HwVideoEncodeLimits {
+    pub min_coded_width: u32,
+    pub min_coded_height: u32,
+    pub max_coded_width: u32,
+    pub max_coded_height: u32,
+}
+
+impl HwVideoEncodeLimits {
+    /// Maximum coded pixel count supported by the hardware encoder.
+    #[inline]
+    pub const fn max_coded_pixels(self) -> u64 {
+        (self.max_coded_width as u64).saturating_mul(self.max_coded_height as u64)
+    }
+}
+
+/// Returns whether `(width, height)` satisfies video codec bounds under
+/// `policy` and optional hardware encoder limits `hw_limits`.
 #[inline]
 pub fn video_geometry_eligible(
     config: &VideoModeConfig,
     policy: VideoPolicy,
     width: u32,
     height: u32,
+    hw_limits: Option<HwVideoEncodeLimits>,
 ) -> bool {
     let pixels = u64::from(width).saturating_mul(u64::from(height));
     if width > MAX_VIDEO_ENCODED_WIDTH
         || height > MAX_VIDEO_ENCODED_HEIGHT
         || pixels > MAX_VIDEO_ENCODED_PIXELS
+    {
+        return false;
+    }
+    if let Some(hw) = hw_limits
+        && (width < hw.min_coded_width
+            || height < hw.min_coded_height
+            || width > hw.max_coded_width
+            || height > hw.max_coded_height
+            || pixels > hw.max_coded_pixels())
     {
         return false;
     }
@@ -365,8 +414,13 @@ pub fn video_geometry_eligible(
 }
 
 #[inline]
-fn surface_geometry_eligible(config: &VideoModeConfig, width: u32, height: u32) -> bool {
-    video_geometry_eligible(config, VideoPolicy::AutoHybrid, width, height)
+fn surface_geometry_eligible(
+    config: &VideoModeConfig,
+    width: u32,
+    height: u32,
+    hw_limits: Option<HwVideoEncodeLimits>,
+) -> bool {
+    video_geometry_eligible(config, VideoPolicy::AutoHybrid, width, height, hw_limits)
 }
 
 #[inline]
@@ -375,15 +429,25 @@ fn can_downscale_2x(
     policy: VideoPolicy,
     display_w: u32,
     display_h: u32,
+    hw_limits: Option<HwVideoEncodeLimits>,
 ) -> bool {
     let min_dim = match policy {
         VideoPolicy::AutoHybrid => MIN_VIDEO_MODE_DIM,
         VideoPolicy::FullAv1 => MIN_FULL_AV1_DIM,
     };
+    let pixels = u64::from(display_w).saturating_mul(u64::from(display_h));
+    let threshold_px = match hw_limits {
+        // Hardware encode lifts the CPU 1080p downscale threshold up to the
+        // GPU's full native coded pixel budget.
+        Some(hw) => config.downscale_threshold_px.max(hw.max_coded_pixels()),
+        None => config.downscale_threshold_px,
+    };
+    let min_half_w = hw_limits.map_or(min_dim, |hw| min_dim.max(hw.min_coded_width));
+    let min_half_h = hw_limits.map_or(min_dim, |hw| min_dim.max(hw.min_coded_height));
     config.downscale_threshold_px > 0
-        && u64::from(display_w).saturating_mul(u64::from(display_h)) > config.downscale_threshold_px
-        && (display_w / 2) >= min_dim
-        && (display_h / 2) >= min_dim
+        && pixels > threshold_px
+        && (display_w / 2) >= min_half_w
+        && (display_h / 2) >= min_half_h
 }
 
 /// Pure-Rust per-`128x128`-tile sustained photo-motion tracker and
@@ -418,6 +482,7 @@ impl SubrectMotionTracker {
         display_h: u32,
         dirty_photo_tiles: &[(u16, u16)],
         now: Instant,
+        hw_limits: Option<HwVideoEncodeLimits>,
     ) -> Option<VideoRect> {
         if self.surface_dims != Some((display_w, display_h)) {
             self.tiles.clear();
@@ -547,7 +612,7 @@ impl SubrectMotionTracker {
             let width = x2.saturating_sub(x) & !1;
             let height = y2.saturating_sub(y) & !1;
 
-            if !surface_geometry_eligible(config, width, height) {
+            if !surface_geometry_eligible(config, width, height, hw_limits) {
                 continue;
             }
             let rect = VideoRect {
@@ -685,6 +750,174 @@ impl VideoModeTracker {
         self.translucent_fallback = false;
     }
 
+    #[inline]
+    pub fn note_translucent_fallback(&mut self) {
+        self.translucent_fallback = true;
+        self.exit_to_speshka();
+    }
+
+    /// Computes read-only target encode parameters for dispatching a zero-copy
+    /// hardware Vulkan Video encode job to the GPU worker before diff/opacity
+    /// statistics are known.
+    #[allow(clippy::too_many_arguments)]
+    pub fn peek_hw_video_plan(
+        &self,
+        config: &VideoModeConfig,
+        policy: VideoPolicy,
+        display_w: u32,
+        display_h: u32,
+        link: LinkSnapshot,
+        hw_limits: HwVideoEncodeLimits,
+    ) -> Option<HwVideoFramePlan> {
+        let region = match policy {
+            VideoPolicy::FullAv1 => {
+                if self.translucent_fallback
+                    || !video_geometry_eligible(
+                        config,
+                        VideoPolicy::FullAv1,
+                        display_w,
+                        display_h,
+                        Some(hw_limits),
+                    )
+                {
+                    return None;
+                }
+                ActiveVideoRegion::FullSurface
+            },
+            VideoPolicy::AutoHybrid => {
+                let region = self.active_region?;
+                let rect = region.resolve(display_w, display_h);
+                if !config.enabled
+                    || !rect.fits_within(display_w, display_h)
+                    || !video_geometry_eligible(
+                        config,
+                        VideoPolicy::AutoHybrid,
+                        rect.width,
+                        rect.height,
+                        Some(hw_limits),
+                    )
+                {
+                    return None;
+                }
+                region
+            },
+        };
+        let dst_rect = region.resolve(display_w, display_h);
+        let downscale_2x = self.downscale_2x
+            && can_downscale_2x(
+                config,
+                policy,
+                dst_rect.width,
+                dst_rect.height,
+                Some(hw_limits),
+            );
+        let (encoded_width, encoded_height) = if downscale_2x {
+            (dst_rect.width / 2, dst_rect.height / 2)
+        } else {
+            (dst_rect.width, dst_rect.height)
+        };
+        let raw_bitrate = compute_target_bitrate_kbps(config, encoded_width, encoded_height, link);
+        let target_bitrate_kbps = match self.active_bitrate_kbps {
+            Some(prev) => {
+                let threshold = (prev / 10).max(100);
+                if raw_bitrate.abs_diff(prev) >= threshold {
+                    raw_bitrate
+                } else {
+                    prev
+                }
+            },
+            None => raw_bitrate,
+        };
+        let geometry_changed = self.last_dst_rect != Some(dst_rect)
+            || self.last_encoded_dims != Some((encoded_width, encoded_height));
+        let force_keyframe =
+            self.active_region != Some(region) || self.force_next_keyframe || geometry_changed;
+        Some(HwVideoFramePlan {
+            region,
+            dst_rect,
+            encoded_width,
+            encoded_height,
+            downscale_2x,
+            target_bitrate_kbps,
+            force_keyframe,
+        })
+    }
+
+    /// Updates tracker state after a zero-copy hardware Vulkan Video frame is
+    /// emitted directly from VRAM shadow.
+    ///
+    /// Returns `true` if `AutoHybrid` low-motion exit hysteresis tripped and
+    /// exited video mode after this frame (so the caller can drop the hardware
+    /// encoder session).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_hw_video_frame_sent(
+        &mut self,
+        config: &VideoModeConfig,
+        policy: VideoPolicy,
+        display_w: u32,
+        display_h: u32,
+        dst_rect: VideoRect,
+        encoded_width: u32,
+        encoded_height: u32,
+        target_bitrate_kbps: u32,
+        inside_dirty_pixels: u64,
+        encode_duration: Duration,
+        now: Instant,
+        hw_limits: HwVideoEncodeLimits,
+    ) -> bool {
+        self.translucent_fallback = false;
+        self.outside_subrect_streak = 0;
+        let region =
+            if policy == VideoPolicy::FullAv1 || dst_rect.is_full_surface(display_w, display_h) {
+                ActiveVideoRegion::FullSurface
+            } else {
+                ActiveVideoRegion::SubRect(dst_rect)
+            };
+        if self.active_region != Some(region) {
+            self.activate(region);
+        }
+        self.force_next_keyframe = false;
+        self.last_dst_rect = Some(dst_rect);
+        self.last_encoded_dims = Some((encoded_width, encoded_height));
+        self.active_bitrate_kbps = Some(target_bitrate_kbps);
+        self.last_video_frame_at = Some(now);
+        self.dirty_video_region = match (self.dirty_video_region, region) {
+            (_, ActiveVideoRegion::FullSurface) | (Some(PendingVideoRefresh::FullSurface), _) => {
+                Some(PendingVideoRefresh::FullSurface)
+            },
+            (Some(PendingVideoRefresh::SubRect(prev)), ActiveVideoRegion::SubRect(cur)) => {
+                Some(PendingVideoRefresh::SubRect(prev.union(cur)))
+            },
+            (None, ActiveVideoRegion::SubRect(cur)) => Some(PendingVideoRefresh::SubRect(cur)),
+        };
+
+        if policy == VideoPolicy::AutoHybrid {
+            let total_px = dst_rect.area_px();
+            let dirty_pct = inside_dirty_pixels.saturating_mul(100) / total_px.max(1);
+            let exit_dirty_pct = u64::from((config.min_dirty_pct / 2).max(5));
+            if dirty_pct < exit_dirty_pct {
+                self.low_motion_streak = self.low_motion_streak.saturating_add(1);
+                if self.low_motion_streak >= LOW_MOTION_EXIT_FRAMES {
+                    self.exit_to_speshka();
+                    return true;
+                }
+            } else {
+                self.low_motion_streak = 0;
+            }
+        }
+
+        self.record_encode_duration(
+            config,
+            policy,
+            dst_rect.width,
+            dst_rect.height,
+            encode_duration,
+            now,
+            Some(hw_limits),
+        );
+        false
+    }
+
     /// Returns whether this tracker holds only default inactive state (so
     /// `SessionSurfaceState::is_empty` can prune idle surface entries).
     #[inline]
@@ -746,14 +979,16 @@ impl VideoModeTracker {
         config: &VideoModeConfig,
         obs: SpeshkaFrameObservation<'_>,
         link: LinkSnapshot,
+        hw_limits: Option<HwVideoEncodeLimits>,
     ) -> bool {
         if self.active_region.is_some() {
             return false;
         }
+        let link_ok = hw_limits.is_some() || has_link_pressure(config, link);
         if !config.enabled
             || obs.had_copy_rects
-            || !surface_geometry_eligible(config, obs.width, obs.height)
-            || !has_link_pressure(config, link)
+            || !surface_geometry_eligible(config, obs.width, obs.height, hw_limits)
+            || !link_ok
         {
             self.recent_enter_timestamps.clear();
             self.subrect_tracker.reset();
@@ -816,6 +1051,7 @@ impl VideoModeTracker {
             obs.height,
             obs.dirty_photo_tiles,
             obs.now,
+            hw_limits,
         ) {
             let covers_full = rect.x == 0
                 && rect.y == 0
@@ -891,6 +1127,7 @@ impl VideoModeTracker {
     /// or sustained link headroom returned). Under [`VideoPolicy::FullAv1`],
     /// bypasses content/scroll/link gates and checks only full-AV1 geometry
     /// bounds.
+    #[allow(clippy::too_many_arguments)]
     pub fn should_stay_active_before_snapshot(
         &mut self,
         config: &VideoModeConfig,
@@ -899,10 +1136,17 @@ impl VideoModeTracker {
         display_h: u32,
         has_scroll_hint: bool,
         link: LinkSnapshot,
+        hw_limits: Option<HwVideoEncodeLimits>,
     ) -> bool {
         match policy {
             VideoPolicy::FullAv1 => {
-                if !video_geometry_eligible(config, VideoPolicy::FullAv1, display_w, display_h) {
+                if !video_geometry_eligible(
+                    config,
+                    VideoPolicy::FullAv1,
+                    display_w,
+                    display_h,
+                    hw_limits,
+                ) {
                     self.exit_to_speshka();
                     return false;
                 }
@@ -921,13 +1165,14 @@ impl VideoModeTracker {
                         VideoPolicy::AutoHybrid,
                         dst_rect.width,
                         dst_rect.height,
+                        hw_limits,
                     )
                 {
                     self.exit_to_speshka();
                     return false;
                 }
 
-                if has_link_headroom_for_exit(config, link) {
+                if hw_limits.is_none() && has_link_headroom_for_exit(config, link) {
                     self.headroom_exit_streak = self.headroom_exit_streak.saturating_add(1);
                     if self.headroom_exit_streak >= LINK_HEADROOM_EXIT_FRAMES {
                         self.exit_to_speshka();
@@ -955,6 +1200,7 @@ impl VideoModeTracker {
         stats: VideoSnapshotStats,
         link: LinkSnapshot,
         now: Instant,
+        hw_limits: Option<HwVideoEncodeLimits>,
     ) -> ActiveVideoDecision {
         self.outside_subrect_streak = 0;
         let region = match policy {
@@ -965,7 +1211,13 @@ impl VideoModeTracker {
                     return ActiveVideoDecision::ExitToSpeshka;
                 }
                 self.translucent_fallback = false;
-                if !video_geometry_eligible(config, VideoPolicy::FullAv1, display_w, display_h) {
+                if !video_geometry_eligible(
+                    config,
+                    VideoPolicy::FullAv1,
+                    display_w,
+                    display_h,
+                    hw_limits,
+                ) {
                     self.exit_to_speshka();
                     return ActiveVideoDecision::ExitToSpeshka;
                 }
@@ -985,6 +1237,13 @@ impl VideoModeTracker {
                 if !config.enabled
                     || stats.has_translucent_alpha
                     || !dst_rect.fits_within(display_w, display_h)
+                    || !video_geometry_eligible(
+                        config,
+                        VideoPolicy::AutoHybrid,
+                        dst_rect.width,
+                        dst_rect.height,
+                        hw_limits,
+                    )
                 {
                     self.exit_to_speshka();
                     return ActiveVideoDecision::ExitToSpeshka;
@@ -1010,7 +1269,7 @@ impl VideoModeTracker {
         };
         let dst_rect = region.resolve(display_w, display_h);
 
-        if !can_downscale_2x(config, policy, dst_rect.width, dst_rect.height) {
+        if !can_downscale_2x(config, policy, dst_rect.width, dst_rect.height, hw_limits) {
             self.downscale_2x = false;
         }
         let (encoded_width, encoded_height) = if self.downscale_2x {
@@ -1062,6 +1321,7 @@ impl VideoModeTracker {
     /// Records the measured CPU encode duration for the just-completed AV1
     /// frame, refreshes the idle-exit anchor, and updates 2x auto-downscale
     /// hysteresis for `> downscale_threshold_px` regions.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_encode_duration(
         &mut self,
         config: &VideoModeConfig,
@@ -1070,6 +1330,7 @@ impl VideoModeTracker {
         region_h: u32,
         encode_duration: Duration,
         now: Instant,
+        hw_limits: Option<HwVideoEncodeLimits>,
     ) {
         if self.active_region.is_none() {
             self.over_budget_streak = 0;
@@ -1077,7 +1338,7 @@ impl VideoModeTracker {
             return;
         }
         self.last_video_frame_at = Some(now);
-        if !can_downscale_2x(config, policy, region_w, region_h) {
+        if !can_downscale_2x(config, policy, region_w, region_h, hw_limits) {
             self.over_budget_streak = 0;
             self.under_budget_streak = 0;
             return;

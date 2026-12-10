@@ -1291,9 +1291,7 @@ impl WebClient {
                 let codecs = caps
                     .supported_video_codecs
                     .iter()
-                    .map(|c| match c {
-                        VideoCodec::Av1 => "av1".to_string(),
-                    })
+                    .map(|c| c.as_str().to_string())
                     .collect();
                 self.actions.push_back(ClientAction::Capabilities {
                     xwayland: caps.xwayland,
@@ -1786,9 +1784,7 @@ impl WebClient {
         }
         self.video_payloads.insert(payload_id, frame.payload);
 
-        let codec = match frame.codec {
-            VideoCodec::Av1 => "av1",
-        };
+        let codec = frame.codec.as_str();
         let color_space = match frame.color_space {
             VideoColorSpace::Bt709Limited => "bt709_limited",
             VideoColorSpace::Bt709Full => "bt709_full",
