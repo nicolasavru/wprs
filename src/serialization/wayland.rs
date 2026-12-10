@@ -215,19 +215,80 @@ pub enum BufferAssignment {
     Removed,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+/// Named cursor shape matching `wp_cursor_shape_device_v1::Shape` (v1 & v2)
+/// and `cursor_icon::CursorIcon`.
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Hash, Archive, Deserialize, Serialize)]
+pub enum CursorShape {
+    #[default]
+    Default,
+    ContextMenu,
+    Help,
+    Pointer,
+    Progress,
+    Wait,
+    Cell,
+    Crosshair,
+    Text,
+    VerticalText,
+    Alias,
+    Copy,
+    Move,
+    NoDrop,
+    NotAllowed,
+    Grab,
+    Grabbing,
+    EResize,
+    NResize,
+    NeResize,
+    NwResize,
+    SResize,
+    SeResize,
+    SwResize,
+    WResize,
+    EwResize,
+    NsResize,
+    NeswResize,
+    NwseResize,
+    ColResize,
+    RowResize,
+    AllScroll,
+    ZoomIn,
+    ZoomOut,
+    /// Introduced in `wp_cursor_shape_v1` version 2.
+    DndAsk,
+    /// Introduced in `wp_cursor_shape_v1` version 2.
+    AllResize,
+}
+
+impl CursorShape {
+    /// Maps shapes introduced in `wp_cursor_shape_v1` version 2 to their
+    /// version 1 fallback when speaking to a version 1 host compositor.
+    #[inline]
+    pub const fn for_protocol_version(self, version: u32) -> Self {
+        if version >= 2 {
+            return self;
+        }
+        match self {
+            Self::DndAsk => Self::Copy,
+            Self::AllResize => Self::Move,
+            shape => shape,
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum CursorImageStatus {
     Hidden,
-    Named(String),
+    Named(CursorShape),
     Surface {
         client_surface: ClientSurface,
         hotspot: Point<i32>,
     },
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct CursorImage {
-    pub serial: u32,
+    pub serial: Option<u32>,
     pub status: CursorImageStatus,
 }
 

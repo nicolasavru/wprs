@@ -37,6 +37,10 @@ use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_da
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::ExtDataControlOfferV1 as ServerExtDcOffer;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1 as server_ext_dc_source;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1 as ServerExtDcSource;
+use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1 as server_cursor_shape_device;
+use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1 as ServerCursorShapeDevice;
+use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1 as server_cursor_shape_mgr;
+use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 as ServerCursorShapeManager;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1 as server_primary_mgr;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 as ServerPrimaryManager;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1 as server_primary_device;
@@ -249,7 +253,13 @@ enum HostXdgReq {
 #[derive(Default)]
 struct MockHostState {
     client: Option<ServerClient>,
+    seat: Option<ServerWlSeat>,
     pointer: Option<ServerWlPointer>,
+    pointer_released: usize,
+    cursor_set_has_surface: Vec<bool>,
+    cursor_shape_device_created: usize,
+    cursor_shape_device_destroyed: usize,
+    cursor_shape_set_shapes: Vec<(u32, wayland::CursorShape)>,
     data_device: Option<ServerWlDataDevice>,
     primary_device: Option<ServerPrimaryDevice>,
     ext_dc_device: Option<ServerExtDcDevice>,
@@ -704,7 +714,7 @@ impl ServerDispatch<ServerXdgPopup, u32> for MockHostState {
 
 impl GlobalDispatch<ServerWlSeat, ()> for MockHostState {
     fn bind(
-        _state: &mut Self,
+        state: &mut Self,
         _dh: &DisplayHandle,
         _client: &ServerClient,
         resource: New<ServerWlSeat>,
@@ -714,6 +724,70 @@ impl GlobalDispatch<ServerWlSeat, ()> for MockHostState {
         let seat = data_init.init(resource, ());
         seat.name("seat0".to_string());
         seat.capabilities(server_seat::Capability::Pointer);
+        state.seat = Some(seat);
+    }
+}
+
+impl GlobalDispatch<ServerCursorShapeManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerCursorShapeManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerCursorShapeManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerCursorShapeManager,
+        request: server_cursor_shape_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let server_cursor_shape_mgr::Request::GetPointer {
+            cursor_shape_device,
+            ..
+        } = request
+        {
+            data_init.init(cursor_shape_device, ());
+            state.cursor_shape_device_created += 1;
+        }
+    }
+}
+
+impl ServerDispatch<ServerCursorShapeDevice, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerCursorShapeDevice,
+        request: server_cursor_shape_device::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        use crate::server::proto_conv::FromSmithay;
+
+        match request {
+            server_cursor_shape_device::Request::SetShape {
+                serial,
+                shape: ServerWEnum::Value(shape),
+            } => {
+                state
+                    .cursor_shape_set_shapes
+                    .push((serial, wayland::CursorShape::from_smithay(shape)));
+            },
+            server_cursor_shape_device::Request::Destroy => {
+                state.cursor_shape_device_destroyed += 1;
+            },
+            _ => {},
+        }
     }
 }
 
@@ -735,14 +809,23 @@ impl ServerDispatch<ServerWlSeat, ()> for MockHostState {
 
 impl ServerDispatch<ServerWlPointer, ()> for MockHostState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &ServerClient,
         _resource: &ServerWlPointer,
-        _request: server_pointer::Request,
+        request: server_pointer::Request,
         _data: &(),
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+        match request {
+            server_pointer::Request::SetCursor { surface, .. } => {
+                state.cursor_set_has_surface.push(surface.is_some());
+            },
+            server_pointer::Request::Release => {
+                state.pointer_released += 1;
+            },
+            _ => {},
+        }
     }
 }
 
@@ -1201,6 +1284,7 @@ impl ClientDndHarness {
     fn new_with_options(
         data_control_mode: HostDataControlMode,
         compositor_version: u32,
+        cursor_shape_version: Option<u32>,
     ) -> (Self, HashMap<String, u32>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
@@ -1227,6 +1311,9 @@ impl ClientDndHarness {
             },
         }
         dh.create_global::<MockHostState, ServerWlSeat, _>(7, ());
+        if let Some(version) = cursor_shape_version {
+            dh.create_global::<MockHostState, ServerCursorShapeManager, _>(version, ());
+        }
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 1);
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 2);
 
@@ -1297,11 +1384,15 @@ impl ClientDndHarness {
     }
 
     fn new_with_data_control(data_control_mode: HostDataControlMode) -> Self {
-        Self::new_with_options(data_control_mode, 5).0
+        Self::new_with_options(data_control_mode, 5, None).0
     }
 
     fn new_with_compositor_version(compositor_version: u32) -> (Self, HashMap<String, u32>) {
-        Self::new_with_options(HostDataControlMode::None, compositor_version)
+        Self::new_with_options(HostDataControlMode::None, compositor_version, None)
+    }
+
+    fn new_with_cursor_shape(version: Option<u32>) -> Self {
+        Self::new_with_options(HostDataControlMode::None, 5, version).0
     }
 
     fn new() -> Self {
@@ -3208,4 +3299,131 @@ fn test_wprsc_toplevel_set_fullscreen_output_and_unset_wire() {
             },
         ]
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_cursor_shape_v1_and_v2_set_shape_reenter_and_destroy() {
+    use crate::serialization::wayland::CursorImage;
+    use crate::serialization::wayland::CursorImageStatus;
+    use crate::serialization::wayland::CursorShape;
+
+    for host_version in [1u32, 2u32] {
+        let mut h = ClientDndHarness::new_with_cursor_shape(Some(host_version));
+        assert_eq!(h.host.cursor_shape_device_created, 1);
+        assert_eq!(h.host.cursor_shape_device_destroyed, 0);
+
+        // Create a remote surface and enter the host pointer on it.
+        let _surf = h.create_remote_surface(1, 50);
+        h.sync();
+        let host_surf = h.host.surfaces.last().unwrap().clone();
+        let host_ptr = h.host.pointer.clone().unwrap();
+
+        // Cursor arriving before any pointer enter is cached without sending a
+        // bogus serial = 0 request, then applied automatically on Enter.
+        h.client
+            .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+                serial: None,
+                status: CursorImageStatus::Named(CursorShape::Text),
+            })));
+        h.sync();
+        assert!(h.host.cursor_shape_set_shapes.is_empty());
+
+        host_ptr.enter(101, &host_surf, 5.0, 5.0);
+        host_ptr.frame();
+        h.sync();
+        assert_eq!(
+            h.host.cursor_shape_set_shapes,
+            vec![(101, CursorShape::Text)]
+        );
+        assert!(h.host.cursor_set_has_surface.is_empty());
+
+        // Multiple shapes within the same Enter reuse serial 101 without
+        // `.take()`, and v2-only shapes map to v1 fallbacks on a v1 host.
+        for shape in [
+            CursorShape::Pointer,
+            CursorShape::DndAsk,
+            CursorShape::AllResize,
+        ] {
+            h.client
+                .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+                    serial: Some(101),
+                    status: CursorImageStatus::Named(shape),
+                })));
+        }
+        h.sync();
+        let expected_dnd_ask = if host_version >= 2 {
+            CursorShape::DndAsk
+        } else {
+            CursorShape::Copy
+        };
+        let expected_all_resize = if host_version >= 2 {
+            CursorShape::AllResize
+        } else {
+            CursorShape::Move
+        };
+        assert_eq!(
+            h.host.cursor_shape_set_shapes,
+            vec![
+                (101, CursorShape::Text),
+                (101, CursorShape::Pointer),
+                (101, expected_dnd_ask),
+                (101, expected_all_resize),
+            ]
+        );
+
+        // Transitions to custom Surface, Hidden, and back to Named(Wait).
+        let _cursor_surf = h.create_remote_surface(1, 51);
+        h.client
+            .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+                serial: Some(101),
+                status: CursorImageStatus::Surface {
+                    client_surface: ClientSurface {
+                        client: ClientId(1),
+                        surface: WlSurfaceId(51),
+                    },
+                    hotspot: (3, 4).into(),
+                },
+            })));
+        h.client
+            .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+                serial: Some(101),
+                status: CursorImageStatus::Hidden,
+            })));
+        h.client
+            .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+                serial: Some(101),
+                status: CursorImageStatus::Named(CursorShape::Wait),
+            })));
+        h.sync();
+        assert_eq!(h.host.cursor_set_has_surface, vec![true, false]);
+        assert_eq!(
+            h.host.cursor_shape_set_shapes.last(),
+            Some(&(101, CursorShape::Wait))
+        );
+
+        // Re-entering with a new enter serial re-applies cached Named(Wait)
+        // using the new enter serial (202), not stale 101.
+        host_ptr.leave(102, &host_surf);
+        host_ptr.frame();
+        host_ptr.enter(202, &host_surf, 6.0, 6.0);
+        host_ptr.frame();
+        h.sync();
+        assert_eq!(
+            h.host.cursor_shape_set_shapes.last(),
+            Some(&(202, CursorShape::Wait))
+        );
+
+        // Removing pointer capability destroys wp_cursor_shape_device_v1 and
+        // releases wl_pointer cleanly.
+        h.host
+            .seat
+            .as_ref()
+            .unwrap()
+            .capabilities(server_seat::Capability::empty());
+        h.sync();
+        assert_eq!(h.host.cursor_shape_device_destroyed, 1);
+        assert_eq!(h.host.pointer_released, 1);
+        assert_eq!(h.client.input.last_enter_serial, None);
+    }
 }

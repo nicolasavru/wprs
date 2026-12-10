@@ -33,6 +33,7 @@ use crate::serialization::wayland::WlSurfaceId;
 impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
     fn handle_client_disconnected(&mut self, client: ClientId) -> Result<()> {
+        self.input.clear_cursor_for_client(client);
         if let Some(mut remote_client) = self.remote_display.clients.remove(&client) {
             let mut surface_ids: Vec<WlSurfaceId> =
                 remote_client.surfaces.keys().copied().collect();

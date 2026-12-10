@@ -86,6 +86,8 @@ use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsur
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
@@ -290,6 +292,7 @@ pub struct AppClientState {
     xdg_wm_base: Option<XdgWmBase>,
     xdg_decoration_manager: Option<ZxdgDecorationManagerV1>,
     content_type_manager: Option<WpContentTypeManagerV1>,
+    cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     viewporter: Option<WpViewporter>,
     outputs: Vec<WlOutput>,
@@ -364,6 +367,7 @@ impl AppClientState {
             && self.xdg_wm_base.is_some()
             && self.xdg_decoration_manager.is_some()
             && self.content_type_manager.is_some()
+            && self.cursor_shape_manager.is_some()
             && self.fractional_scale_manager.is_some()
             && self.viewporter.is_some()
     }
@@ -423,6 +427,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 },
                 "wp_content_type_manager_v1" => {
                     state.content_type_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "wp_cursor_shape_manager_v1" => {
+                    state.cursor_shape_manager = Some(registry.bind(name, version.min(2), qh, ()));
                 },
                 "wp_fractional_scale_manager_v1" => {
                     state.fractional_scale_manager =
@@ -498,6 +505,30 @@ impl Dispatch<WpContentTypeV1, ()> for AppClientState {
         _state: &mut Self,
         _proxy: &WpContentTypeV1,
         _event: <WpContentTypeV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpCursorShapeManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpCursorShapeManagerV1,
+        _event: <WpCursorShapeManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpCursorShapeDeviceV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpCursorShapeDeviceV1,
+        _event: <WpCursorShapeDeviceV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
@@ -1528,6 +1559,59 @@ impl RemoteApp {
         let _cb = self.conn.display().sync(&self.qh, Arc::clone(&done));
         self.conn.flush().expect("Remote app sync flush failed.");
         done
+    }
+
+    pub fn create_surface(&self) -> WlSurface {
+        let compositor = self
+            .state
+            .compositor
+            .as_ref()
+            .expect("Remote app has not bound wl_compositor.");
+        compositor.create_surface(&self.qh, ())
+    }
+
+    pub fn get_cursor_shape_device(&self) -> WpCursorShapeDeviceV1 {
+        let mgr = self
+            .state
+            .cursor_shape_manager
+            .as_ref()
+            .expect("Remote app has not bound wp_cursor_shape_manager_v1.");
+        let pointer = self
+            .state
+            .pointer
+            .as_ref()
+            .expect("Remote app has not received wl_pointer.");
+        let device = mgr.get_pointer(pointer, &self.qh, ());
+        self.conn
+            .flush()
+            .expect("Failed to flush get_pointer on wp_cursor_shape_manager_v1.");
+        device
+    }
+
+    pub fn set_cursor_surface(
+        &self,
+        serial: u32,
+        surface: Option<&WlSurface>,
+        hotspot_x: i32,
+        hotspot_y: i32,
+    ) {
+        let pointer = self
+            .state
+            .pointer
+            .as_ref()
+            .expect("Remote app has not received wl_pointer.");
+        pointer.set_cursor(serial, surface, hotspot_x, hotspot_y);
+        self.conn.flush().expect("Failed to flush set_cursor.");
+    }
+
+    pub fn last_pointer_enter_serial(&self) -> Option<u32> {
+        self.state.pointer_events.iter().rev().find_map(|ev| {
+            if let AppPointerEvent::Enter { serial, .. } = ev {
+                Some(*serial)
+            } else {
+                None
+            }
+        })
     }
 
     pub fn get_surface_content_type(&self, surface: &WlSurface) -> WpContentTypeV1 {

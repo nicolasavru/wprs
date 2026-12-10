@@ -18,10 +18,12 @@
 
 use smithay::backend::input::Axis;
 use smithay::input::dnd::DndAction as SmithayDndAction;
+use smithay::input::pointer::CursorIcon;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as HostDecoMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel as host_xdg_toplevel;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_shm as host_wl_shm;
+use smithay::utils::Point;
 use smithay::utils::Rectangle;
 use smithay::utils::Size;
 use smithay_client_toolkit::reexports::client::Proxy;
@@ -29,6 +31,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager:
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::Type as ClientContentType;
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape as ClientCursorShape;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ClientDecoMode;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel as client_xdg_toplevel;
 use wprs::client::ClientOptions;
@@ -37,6 +40,7 @@ use wprs::serialization::wayland::ContentType;
 
 use crate::harness::DEFAULT_TIMEOUT;
 use crate::harness::E2eHarness;
+use crate::mock_host::HostCursorEvent;
 use crate::mock_host::MockHost;
 use crate::mock_host::MockHostDataControl;
 use crate::remote_app::AppDndEvent;
@@ -3556,4 +3560,385 @@ fn e2e_wp_fractional_scale_v1_fallback_and_noop_when_host_lacks_global() {
         "host tears down fallback toplevel cleanly",
         |h| h.host.toplevel_count() == 0,
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wp_cursor_shape_v1_forwarding_transitions_and_reconnect() {
+    let mut h = E2eHarness::with_mock_host(
+        "cursor-shape-forwarding",
+        ClientOptions::default(),
+        MockHost::with_cursor_shape(true),
+    );
+
+    let frame = make_pattern_frame(160, 120, 89);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "Cursor Shape Window",
+        "org.wprs.e2e.cursor_shape.native",
+        None,
+        160,
+        120,
+        &frame,
+    );
+
+    // Move host pointer onto the toplevel and wait for the remote app's enter serial.
+    let host_surface = h.host.state.toplevels[0].wl_surface().clone();
+    h.host.clear_cursor_events();
+    h.host.pointer_motion(&host_surface, 24.0, 32.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives wl_pointer.enter for cursor-shape test",
+        |h| h.app.last_pointer_enter_serial().is_some(),
+    );
+    let enter_serial = h
+        .app
+        .last_pointer_enter_serial()
+        .expect("Missing remote app pointer enter serial.");
+
+    let shape_device = h.app.get_cursor_shape_device();
+    assert_eq!(shape_device.version(), 2);
+
+    // 1. Named shapes: Text -> Pointer -> Move (zero cursor surface allocation).
+    let created_surfaces_before_shapes = h.host.state.created_surfaces;
+    shape_device.set_shape(enter_serial, ClientCursorShape::Text);
+    shape_device.set_shape(enter_serial, ClientCursorShape::Pointer);
+    shape_device.set_shape(enter_serial, ClientCursorShape::Move);
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives Named(Text), Named(Pointer), Named(Move)",
+        |h| h.host.cursor_events().len() >= 3,
+    );
+    assert_eq!(
+        h.host.state.created_surfaces, created_surfaces_before_shapes,
+        "Native wp_cursor_shape_v1 shapes must not allocate host cursor surfaces."
+    );
+
+    // 2. Transition to custom bitmap cursor surface via wl_pointer.set_cursor.
+    let cursor_surface = h.app.create_surface();
+    let cursor_pixels = make_pattern_frame(16, 16, 97);
+    let cursor_buf = h
+        .app
+        .create_shm_buffer(16, 16, wl_shm::Format::Argb8888, &cursor_pixels);
+    cursor_surface.attach(Some(&cursor_buf.wl_buffer), 0, 0);
+    cursor_surface.damage_buffer(0, 0, 16, 16);
+    cursor_surface.commit();
+    h.app
+        .set_cursor_surface(enter_serial, Some(&cursor_surface), 4, 5);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives custom bitmap cursor Surface",
+        |h| h.host.cursor_events().len() >= 4,
+    );
+
+    // 3. Transition to Hidden, then back to Named(Wait).
+    h.app.set_cursor_surface(enter_serial, None, 0, 0);
+    h.pump_until(DEFAULT_TIMEOUT, "host receives Hidden cursor", |h| {
+        h.host.cursor_events().len() >= 5
+    });
+
+    shape_device.set_shape(enter_serial, ClientCursorShape::Wait);
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host receives Named(Wait) cursor", |h| {
+        h.host.cursor_events().len() >= 6
+    });
+
+    // Verify exact transition order and bitmap surface contents/hotspot.
+    let events = h.host.cursor_events();
+    assert_eq!(events.len(), 6, "Unexpected host cursor events: {events:?}");
+    assert_eq!(events[0], HostCursorEvent::Named(CursorIcon::Text));
+    assert_eq!(events[1], HostCursorEvent::Named(CursorIcon::Pointer));
+    assert_eq!(events[2], HostCursorEvent::Named(CursorIcon::Move));
+    let HostCursorEvent::Surface {
+        surface_id: host_cursor_id,
+        hotspot,
+    } = &events[3]
+    else {
+        panic!(
+            "Expected HostCursorEvent::Surface at index 3, got {:?}",
+            events[3]
+        );
+    };
+    assert_eq!(*hotspot, Point::from((4, 5)));
+    let host_cursor_buf = h
+        .host
+        .surface_record(host_cursor_id)
+        .and_then(|rec| rec.buffer.as_ref())
+        .expect("Host cursor surface missing committed buffer.");
+    assert_eq!(host_cursor_buf.width, 16);
+    assert_eq!(host_cursor_buf.height, 16);
+    assert_eq!(host_cursor_buf.pixels, cursor_pixels);
+    assert_eq!(events[4], HostCursorEvent::Hidden);
+    assert_eq!(events[5], HostCursorEvent::Named(CursorIcon::Wait));
+
+    // 4. Verify v2-only shapes (DndAsk, AllResize) and Default transition.
+    h.host.clear_cursor_events();
+    shape_device.set_shape(enter_serial, ClientCursorShape::DndAsk);
+    shape_device.set_shape(enter_serial, ClientCursorShape::AllResize);
+    shape_device.set_shape(enter_serial, ClientCursorShape::Default);
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives v2 shapes DndAsk, AllResize, and Default",
+        |h| h.host.cursor_events().len() >= 3,
+    );
+    assert_eq!(
+        h.host.cursor_events(),
+        &[
+            HostCursorEvent::Named(CursorIcon::DndAsk),
+            HostCursorEvent::Named(CursorIcon::AllResize),
+            HostCursorEvent::Named(CursorIcon::Default),
+        ]
+    );
+
+    // 5. Re-enter after pointer leave refreshes host enter serial cleanly.
+    h.host.pointer_leave();
+    h.pump_until(DEFAULT_TIMEOUT, "remote app receives pointer leave", |h| {
+        h.app
+            .state
+            .pointer_events
+            .iter()
+            .any(|ev| matches!(ev, AppPointerEvent::Leave { .. }))
+    });
+    let prev_enter_count = h
+        .app
+        .state
+        .pointer_events
+        .iter()
+        .filter(|ev| matches!(ev, AppPointerEvent::Enter { .. }))
+        .count();
+    h.host.clear_cursor_events();
+    h.host.pointer_motion(&host_surface, 40.0, 40.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives second pointer enter",
+        |h| {
+            h.app
+                .state
+                .pointer_events
+                .iter()
+                .filter(|ev| matches!(ev, AppPointerEvent::Enter { .. }))
+                .count()
+                > prev_enter_count
+        },
+    );
+    let enter_serial_2 = h
+        .app
+        .last_pointer_enter_serial()
+        .expect("Missing second pointer enter serial.");
+    assert_ne!(enter_serial_2, enter_serial);
+    shape_device.set_shape(enter_serial_2, ClientCursorShape::Crosshair);
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives Named(Crosshair) after re-enter",
+        |h| {
+            h.host
+                .cursor_events()
+                .contains(&HostCursorEvent::Named(CursorIcon::Crosshair))
+        },
+    );
+
+    // 6. Reconnect onto a fresh host advertising wp_cursor_shape_v1.
+    h.disconnect_client();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd processes disconnect", |h| {
+        !h.server.state().serializer.other_end_connected()
+    });
+    h.reconnect_client_on_host(ClientOptions::default(), MockHost::with_cursor_shape(true));
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host resyncs toplevel after reconnect",
+        |h| h.host.toplevel_count() == 1 && h.host.toplevel_buffer(0).is_some(),
+    );
+
+    let prev_enter_count = h
+        .app
+        .state
+        .pointer_events
+        .iter()
+        .filter(|ev| matches!(ev, AppPointerEvent::Enter { .. }))
+        .count();
+    let fresh_host_surface = h.host.state.toplevels[0].wl_surface().clone();
+    h.host.clear_cursor_events();
+    h.host.pointer_motion(&fresh_host_surface, 12.0, 12.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives pointer enter after reconnect",
+        |h| {
+            h.app
+                .state
+                .pointer_events
+                .iter()
+                .filter(|ev| matches!(ev, AppPointerEvent::Enter { .. }))
+                .count()
+                > prev_enter_count
+        },
+    );
+    let enter_serial_3 = h
+        .app
+        .last_pointer_enter_serial()
+        .expect("Missing post-reconnect pointer enter serial.");
+    shape_device.set_shape(enter_serial_3, ClientCursorShape::Grab);
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host receives Named(Grab) after reconnect",
+        |h| {
+            h.host
+                .cursor_events()
+                .contains(&HostCursorEvent::Named(CursorIcon::Grab))
+        },
+    );
+
+    shape_device.destroy();
+    cursor_surface.destroy();
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host tears down cursor-shape toplevel cleanly",
+        |h| h.host.toplevel_count() == 0,
+    );
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wp_cursor_shape_v1_fallback_when_host_lacks_global() {
+    let mut h = E2eHarness::with_mock_host(
+        "cursor-shape-fallback",
+        ClientOptions::default(),
+        MockHost::with_cursor_shape(false),
+    );
+
+    let frame = make_pattern_frame(160, 120, 101);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "Cursor Shape Fallback Window",
+        "org.wprs.e2e.cursor_shape.fallback",
+        None,
+        160,
+        120,
+        &frame,
+    );
+
+    let host_surface = h.host.state.toplevels[0].wl_surface().clone();
+    h.host.clear_cursor_events();
+    h.host.pointer_motion(&host_surface, 20.0, 20.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives wl_pointer.enter on legacy host",
+        |h| h.app.last_pointer_enter_serial().is_some(),
+    );
+    let enter_serial = h
+        .app
+        .last_pointer_enter_serial()
+        .expect("Missing remote app pointer enter serial.");
+
+    // Remote app still gets wp_cursor_shape_v1 from wprsd and requests Text;
+    // wprsc falls back cleanly to xcursor theme bitmap cursor on the host.
+    let shape_device = h.app.get_cursor_shape_device();
+    shape_device.set_shape(enter_serial, ClientCursorShape::Text);
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "legacy host receives themed bitmap cursor fallback for Named(Text)",
+        |h| {
+            h.host
+                .cursor_events()
+                .iter()
+                .any(|ev| matches!(ev, HostCursorEvent::Surface { .. }))
+        },
+    );
+    assert!(
+        !h.host
+            .cursor_events()
+            .iter()
+            .any(|ev| matches!(ev, HostCursorEvent::Named(_))),
+        "Host without wp_cursor_shape_manager_v1 must never receive Named events."
+    );
+    let HostCursorEvent::Surface {
+        surface_id: themed_surf_id,
+        ..
+    } = h.host.cursor_events().last().unwrap()
+    else {
+        unreachable!();
+    };
+    let themed_buf = h
+        .host
+        .surface_record(themed_surf_id)
+        .and_then(|rec| rec.buffer.as_ref())
+        .expect("Themed fallback cursor surface must have a committed SHM buffer.");
+    assert!(themed_buf.width > 0 && themed_buf.height > 0);
+
+    // Transitions to Hidden, custom remote Surface, and back to Named(Pointer)
+    // all work seamlessly on the legacy host.
+    h.host.clear_cursor_events();
+    h.app.set_cursor_surface(enter_serial, None, 0, 0);
+    h.pump_until(DEFAULT_TIMEOUT, "legacy host receives Hidden cursor", |h| {
+        h.host.cursor_events().contains(&HostCursorEvent::Hidden)
+    });
+
+    let cursor_surface = h.app.create_surface();
+    let cursor_pixels = make_pattern_frame(16, 16, 103);
+    let cursor_buf = h
+        .app
+        .create_shm_buffer(16, 16, wl_shm::Format::Argb8888, &cursor_pixels);
+    cursor_surface.attach(Some(&cursor_buf.wl_buffer), 0, 0);
+    cursor_surface.damage_buffer(0, 0, 16, 16);
+    cursor_surface.commit();
+    h.app
+        .set_cursor_surface(enter_serial, Some(&cursor_surface), 2, 3);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "legacy host receives custom remote cursor Surface",
+        |h| {
+            h.host.cursor_events().iter().any(|ev| {
+                matches!(
+                    ev,
+                    HostCursorEvent::Surface { hotspot, .. } if *hotspot == Point::from((2, 3))
+                )
+            })
+        },
+    );
+    let HostCursorEvent::Surface {
+        surface_id: custom_surf_id,
+        ..
+    } = h.host.cursor_events().last().unwrap()
+    else {
+        unreachable!();
+    };
+    assert_eq!(
+        h.host
+            .surface_record(custom_surf_id)
+            .and_then(|rec| rec.buffer.as_ref())
+            .expect("Custom cursor buffer missing.")
+            .pixels,
+        cursor_pixels,
+    );
+
+    let events_before_pointer = h.host.cursor_events().len();
+    shape_device.set_shape(enter_serial, ClientCursorShape::Pointer);
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "legacy host receives themed fallback for Named(Pointer)",
+        |h| h.host.cursor_events().len() > events_before_pointer,
+    );
+    assert!(matches!(
+        h.host.cursor_events().last(),
+        Some(HostCursorEvent::Surface { .. })
+    ));
+
+    shape_device.destroy();
+    cursor_surface.destroy();
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "legacy host tears down fallback cursor toplevel cleanly",
+        |h| h.host.toplevel_count() == 0,
+    );
+    h.roundtrip_app();
 }

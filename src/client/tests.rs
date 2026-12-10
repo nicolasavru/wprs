@@ -322,3 +322,51 @@ fn test_fractional_scale_tracker_diff_skip_and_zero_guard() {
     assert_eq!(tracker.on_preferred_scale(120), Some(120));
     assert_eq!(tracker.on_preferred_scale(120), None);
 }
+
+#[test]
+fn test_input_state_clear_cursor_for_surface_and_client() {
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::CursorImage;
+    use crate::serialization::wayland::CursorImageStatus;
+    use crate::serialization::wayland::CursorShape;
+
+    let mut input = InputState::new();
+    let surface_cursor = |client, surface| CursorImage {
+        serial: Some(1),
+        status: CursorImageStatus::Surface {
+            client_surface: ClientSurface {
+                client: ClientId(client),
+                surface: WlSurfaceId(surface),
+            },
+            hotspot: (0, 0).into(),
+        },
+    };
+
+    // Named and Hidden cursors are never cleared by surface or client teardown.
+    let named = CursorImage {
+        serial: Some(1),
+        status: CursorImageStatus::Named(CursorShape::Default),
+    };
+    input.current_cursor_image = Some(named);
+    input.clear_cursor_for_surface(ClientId(1), WlSurfaceId(10));
+    input.clear_cursor_for_client(ClientId(1));
+    assert_eq!(input.current_cursor_image, Some(named));
+
+    // Surface teardown clears only the exact `(client, surface)` match.
+    let c1_s10 = surface_cursor(1, 10);
+    input.current_cursor_image = Some(c1_s10);
+    input.clear_cursor_for_surface(ClientId(1), WlSurfaceId(11));
+    input.clear_cursor_for_surface(ClientId(2), WlSurfaceId(10));
+    assert_eq!(input.current_cursor_image, Some(c1_s10));
+    input.clear_cursor_for_surface(ClientId(1), WlSurfaceId(10));
+    assert_eq!(input.current_cursor_image, None);
+
+    // Client teardown clears any cursor surface for that client while leaving
+    // other clients' cursor surfaces intact.
+    let c2_s20 = surface_cursor(2, 20);
+    input.current_cursor_image = Some(c2_s20);
+    input.clear_cursor_for_client(ClientId(1));
+    assert_eq!(input.current_cursor_image, Some(c2_s20));
+    input.clear_cursor_for_client(ClientId(2));
+    assert_eq!(input.current_cursor_image, None);
+}
