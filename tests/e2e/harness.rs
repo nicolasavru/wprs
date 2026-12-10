@@ -431,6 +431,8 @@ impl E2eHarness {
                         || h.host.client_has_bound_relative_pointer(host_client))
                     && (!h.host.advertises_pointer_constraints()
                         || h.host.client_has_bound_pointer_constraints(host_client))
+                    && (!h.host.advertises_pointer_warp()
+                        || h.host.client_has_bound_pointer_warp(host_client))
                     && (!h.host.advertises_text_input()
                         || h.host.client_has_bound_text_input(host_client))
                     && (!h.host.advertises_idle_inhibit()
