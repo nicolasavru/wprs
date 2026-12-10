@@ -94,6 +94,8 @@ impl WprsClientState {
                 .apply_buffer(
                     buffer_assignment.clone(),
                     &mut self.buffer_cache,
+                    self.globals.single_pixel_buffer_manager(),
+                    &self.qh,
                     &mut self.pool,
                 )
                 .location(loc!())?;

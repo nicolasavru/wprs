@@ -46,6 +46,7 @@ use smithay::wayland::shell::xdg::ToplevelSurface;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
+use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::viewporter::ViewporterState;
 
 use crate::compositor_utils;
@@ -256,6 +257,7 @@ pub struct WprsServerState {
     pub content_type_state: ContentTypeState,
     pub cursor_shape_manager_state: CursorShapeManagerState,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
+    pub single_pixel_buffer_state: SinglePixelBufferState,
     pub(crate) pipe_pump: PipePump<Self>,
 
     pub seat: Seat<Self>,
@@ -328,6 +330,7 @@ impl WprsServerState {
             content_type_state: ContentTypeState::new::<Self>(&dh),
             cursor_shape_manager_state: CursorShapeManagerState::new::<Self>(&dh),
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
+            single_pixel_buffer_state: SinglePixelBufferState::new::<Self>(&dh),
             pipe_pump,
             seat,
             cursor_status: None,

@@ -92,6 +92,7 @@ use smithay::reexports::wayland_server::protocol::wl_keyboard;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::Buffer as BufferCoords;
 use smithay::utils::IsAlive;
 use smithay::utils::Logical;
 use smithay::utils::Point;
@@ -106,6 +107,7 @@ use smithay::wayland::compositor::BufferAssignment;
 use smithay::wayland::compositor::CompositorClientState;
 use smithay::wayland::compositor::CompositorHandler;
 use smithay::wayland::compositor::CompositorState;
+use smithay::wayland::compositor::Damage;
 use smithay::wayland::compositor::SubsurfaceCachedState;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::TraversalAction;
@@ -140,11 +142,14 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmHandler;
 use smithay::wayland::shm::ShmState;
+use smithay::wayland::single_pixel_buffer;
+use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::viewporter::ViewportCachedState;
 use smithay::wayland::viewporter::ViewporterState;
 use wprs::compositor_utils;
 use wprs::serialization::wayland::ContentType;
 use wprs::serialization::wayland::SelectionKind;
+use wprs::serialization::wayland::SinglePixelBuffer;
 use wprs::serialization::wayland::fractional_scale_to_f64;
 use wprs::server::proto_conv::FromSmithay;
 
@@ -170,6 +175,17 @@ pub struct HostBufferSnapshot {
     /// Tightly packed visible BGRA pixels (`width * height * 4` bytes).
     pub pixels: Vec<u8>,
     pub commit_count: usize,
+    /// Buffer-space `wl_surface.damage_buffer` rects submitted with this commit.
+    pub buffer_damage: Vec<Rectangle<i32, BufferCoords>>,
+}
+
+/// Snapshot of the latest committed `wp_single_pixel_buffer_v1` buffer on a mock host surface.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostSinglePixelSnapshot {
+    pub color: SinglePixelBuffer,
+    pub commit_count: usize,
+    /// Buffer-space `wl_surface.damage_buffer` rects submitted with this commit.
+    pub buffer_damage: Vec<Rectangle<i32, BufferCoords>>,
 }
 
 /// Cursor update observed by the mock host compositor via `wl_pointer.set_cursor`
@@ -188,6 +204,7 @@ pub enum HostCursorEvent {
 #[derive(Default)]
 pub struct HostSurfaceRecord {
     pub buffer: Option<HostBufferSnapshot>,
+    pub single_pixel_buffer: Option<HostSinglePixelSnapshot>,
     active_buffer: Option<WlBuffer>,
     pub commit_count: usize,
     pub subsurface_location: Option<(i32, i32)>,
@@ -292,7 +309,11 @@ struct ActiveHostDnd {
     inner: Arc<Mutex<MockDndSourceInner>>,
 }
 
-fn snapshot_shm_buffer(buffer: &WlBuffer, commit_count: usize) -> HostBufferSnapshot {
+fn snapshot_shm_buffer(
+    buffer: &WlBuffer,
+    commit_count: usize,
+    buffer_damage: Vec<Rectangle<i32, BufferCoords>>,
+) -> HostBufferSnapshot {
     compositor_utils::with_buffer_contents(buffer, |ptr, spec| {
         assert!(
             spec.width > 0 && spec.height > 0,
@@ -322,6 +343,7 @@ fn snapshot_shm_buffer(buffer: &WlBuffer, commit_count: usize) -> HostBufferSnap
             format: spec.format,
             pixels,
             commit_count,
+            buffer_damage,
         }
     })
     .expect("Failed to read committed wl_shm buffer on mock host.")
@@ -472,6 +494,7 @@ pub struct MockHostState {
     _content_type_state: Option<ContentTypeState>,
     _cursor_shape_manager_state: Option<CursorShapeManagerState>,
     _fractional_scale_manager_state: Option<FractionalScaleManagerState>,
+    _single_pixel_buffer_state: Option<SinglePixelBufferState>,
     initial_fractional_scale: Option<f64>,
     initial_toplevel_bounds: Option<(i32, i32)>,
     ignore_unmapped_window_geometry: bool,
@@ -479,6 +502,7 @@ pub struct MockHostState {
 
     pub created_surfaces: usize,
     pub fractional_scale_created_count: usize,
+    pub single_pixel_buffers_destroyed: usize,
     pub cursor_events: Vec<HostCursorEvent>,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
     pub toplevels: Vec<ToplevelSurface>,
@@ -565,19 +589,40 @@ impl MockHostState {
                 match attrs.buffer.take() {
                     Some(BufferAssignment::NewBuffer(new_buf)) => {
                         record.commit_count += 1;
-                        let snap = snapshot_shm_buffer(&new_buf, record.commit_count);
+                        let buffer_damage = attrs
+                            .damage
+                            .drain(..)
+                            .filter_map(|dmg| match dmg {
+                                Damage::Buffer(rect) => Some(rect),
+                                Damage::Surface(_) => None,
+                            })
+                            .collect();
+                        if let Ok(spb) = single_pixel_buffer::get_single_pixel_buffer(&new_buf) {
+                            record.single_pixel_buffer = Some(HostSinglePixelSnapshot {
+                                color: SinglePixelBuffer::from_smithay(spb),
+                                commit_count: record.commit_count,
+                                buffer_damage,
+                            });
+                            record.buffer = None;
+                        } else {
+                            let snap =
+                                snapshot_shm_buffer(&new_buf, record.commit_count, buffer_damage);
+                            record.buffer = Some(snap);
+                            record.single_pixel_buffer = None;
+                        }
                         if let Some(prev) = record.active_buffer.replace(new_buf)
                             && Some(&prev) != record.active_buffer.as_ref()
                         {
                             prev.release();
                         }
-                        record.buffer = Some(snap);
                     },
                     Some(BufferAssignment::Removed) => {
+                        attrs.damage.clear();
                         if let Some(prev) = record.active_buffer.take() {
                             prev.release();
                         }
                         record.buffer = None;
+                        record.single_pixel_buffer = None;
                     },
                     None => {},
                 }
@@ -798,7 +843,11 @@ impl CompositorHandler for MockHostState {
 }
 
 impl BufferHandler for MockHostState {
-    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+    fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
+        if single_pixel_buffer::get_single_pixel_buffer(buffer).is_ok() {
+            self.single_pixel_buffers_destroyed += 1;
+        }
+    }
 }
 
 impl FractionalScaleHandler for MockHostState {
@@ -1284,6 +1333,7 @@ impl MockHost {
             advertise_content_type,
             true,
             true,
+            true,
             None,
         )
     }
@@ -1293,6 +1343,7 @@ impl MockHost {
             MockHostDataControl::None,
             true,
             advertise_cursor_shape,
+            true,
             true,
             None,
         )
@@ -1307,7 +1358,19 @@ impl MockHost {
             true,
             true,
             advertise_fractional_scale,
+            true,
             initial_scale120,
+        )
+    }
+
+    pub fn with_single_pixel_buffer(advertise_single_pixel_buffer: bool) -> Self {
+        Self::with_options(
+            MockHostDataControl::None,
+            true,
+            true,
+            true,
+            advertise_single_pixel_buffer,
+            None,
         )
     }
 
@@ -1319,7 +1382,7 @@ impl MockHost {
     }
 
     pub fn with_data_control(data_control: MockHostDataControl) -> Self {
-        Self::with_options(data_control, true, true, true, None)
+        Self::with_options(data_control, true, true, true, true, None)
     }
 
     fn with_options(
@@ -1327,6 +1390,7 @@ impl MockHost {
         advertise_content_type: bool,
         advertise_cursor_shape: bool,
         advertise_fractional_scale: bool,
+        advertise_single_pixel_buffer: bool,
         initial_fractional_scale120: Option<u32>,
     ) -> Self {
         let display: Display<MockHostState> =
@@ -1404,6 +1468,8 @@ impl MockHost {
                 .then(|| CursorShapeManagerState::new::<MockHostState>(&dh)),
             _fractional_scale_manager_state: advertise_fractional_scale
                 .then(|| FractionalScaleManagerState::new::<MockHostState>(&dh)),
+            _single_pixel_buffer_state: advertise_single_pixel_buffer
+                .then(|| SinglePixelBufferState::new::<MockHostState>(&dh)),
             initial_fractional_scale: initial_fractional_scale120.map(|scale120| {
                 fractional_scale_to_f64(scale120).expect("Non-zero initial fractional scale.")
             }),
@@ -1412,6 +1478,7 @@ impl MockHost {
             seat,
             created_surfaces: 0,
             fractional_scale_created_count: 0,
+            single_pixel_buffers_destroyed: 0,
             cursor_events: Vec::new(),
             surfaces: HashMap::new(),
             toplevels: Vec::new(),
@@ -1520,6 +1587,11 @@ impl MockHost {
         self.state.surfaces.get(&id)?.buffer.as_ref()
     }
 
+    pub fn toplevel_single_pixel_buffer(&self, idx: usize) -> Option<&HostSinglePixelSnapshot> {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state.surfaces.get(&id)?.single_pixel_buffer.as_ref()
+    }
+
     pub fn set_initial_toplevel_bounds(&mut self, bounds: Option<(i32, i32)>) {
         self.state.initial_toplevel_bounds = bounds;
     }
@@ -1566,6 +1638,11 @@ impl MockHost {
             .surfaces
             .get(&id)
             .is_some_and(|record| record.has_fractional_scale)
+    }
+
+    pub fn toplevel_viewport_src(&self, idx: usize) -> Option<Rectangle<f64, Logical>> {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state.surfaces.get(&id)?.viewport_src
     }
 
     pub fn toplevel_viewport_dst(&self, idx: usize) -> Option<Size<i32, Logical>> {

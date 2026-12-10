@@ -91,6 +91,7 @@ use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
@@ -294,6 +295,7 @@ pub struct AppClientState {
     content_type_manager: Option<WpContentTypeManagerV1>,
     cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
+    single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     viewporter: Option<WpViewporter>,
     outputs: Vec<WlOutput>,
 
@@ -369,6 +371,7 @@ impl AppClientState {
             && self.content_type_manager.is_some()
             && self.cursor_shape_manager.is_some()
             && self.fractional_scale_manager.is_some()
+            && self.single_pixel_buffer_manager.is_some()
             && self.viewporter.is_some()
     }
 }
@@ -433,6 +436,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 },
                 "wp_fractional_scale_manager_v1" => {
                     state.fractional_scale_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "wp_single_pixel_buffer_manager_v1" => {
+                    state.single_pixel_buffer_manager =
                         Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "wp_viewporter" => {
@@ -572,6 +579,18 @@ impl Dispatch<WpViewporter, ()> for AppClientState {
         _state: &mut Self,
         _proxy: &WpViewporter,
         _event: <WpViewporter as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpSinglePixelBufferManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpSinglePixelBufferManagerV1,
+        _event: <WpSinglePixelBufferManagerV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
@@ -1650,6 +1669,23 @@ impl RemoteApp {
             .as_ref()
             .expect("Remote app has not bound wp_viewporter.");
         viewporter.get_viewport(surface, &self.qh, ())
+    }
+
+    pub fn create_single_pixel_buffer(
+        &self,
+        r: u32,
+        g: u32,
+        b: u32,
+        a: u32,
+    ) -> (WlBuffer, Arc<AtomicBool>) {
+        let mgr = self
+            .state
+            .single_pixel_buffer_manager
+            .as_ref()
+            .expect("Remote app has not bound wp_single_pixel_buffer_manager_v1.");
+        let released = Arc::new(AtomicBool::new(false));
+        let wl_buffer = mgr.create_u32_rgba_buffer(r, g, b, a, &self.qh, Arc::clone(&released));
+        (wl_buffer, released)
     }
 
     pub fn create_shm_buffer(

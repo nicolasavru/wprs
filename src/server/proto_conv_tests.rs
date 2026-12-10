@@ -27,6 +27,7 @@ use smithay::utils::Size as SmithaySize;
 use smithay::utils::Transform as SmithayTransform;
 use smithay::wayland::shell::xdg::ToplevelStateSet;
 use smithay::wayland::shm::BufferData as SmithayBufferData;
+use smithay::wayland::single_pixel_buffer::SinglePixelBufferUserData as SmithaySinglePixelBuffer;
 
 use super::*;
 
@@ -84,6 +85,22 @@ fn test_buffer_format_and_metadata_from_smithay() {
         ..valid
     };
     assert!(BufferMetadata::try_from_smithay(&invalid_stride).is_err());
+
+    let smithay_spb = SmithaySinglePixelBuffer {
+        r: 0x8000_0000,
+        g: 0x7FFF_FFFF,
+        b: 0x4000_0000,
+        a: u32::MAX,
+    };
+    assert_eq!(
+        SinglePixelBuffer::from_smithay(&smithay_spb),
+        SinglePixelBuffer {
+            r: 0x8000_0000,
+            g: 0x7FFF_FFFF,
+            b: 0x4000_0000,
+            a: u32::MAX,
+        }
+    );
 }
 
 #[test]

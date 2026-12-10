@@ -903,14 +903,20 @@ impl WprsServerState {
 
                 let mut surface_state_to_send = surface_state.clone_without_buffer();
 
-                if let Some(BufferAssignment::New(_)) = &surface_state.buffer {
-                    let raw_buffer_to_send = surface_state_to_send
-                        .update_with_external_buffer(&surface_state.buffer)
-                        .unwrap();
+                match &surface_state.buffer {
+                    Some(BufferAssignment::New(_)) => {
+                        let raw_buffer_to_send = surface_state_to_send
+                            .update_with_external_buffer(&surface_state.buffer)
+                            .unwrap();
 
-                    self.serializer
-                        .writer()
-                        .send(SendType::RawBuffer(raw_buffer_to_send));
+                        self.serializer
+                            .writer()
+                            .send(SendType::RawBuffer(raw_buffer_to_send));
+                    },
+                    Some(BufferAssignment::SinglePixel(spb)) => {
+                        surface_state_to_send.buffer = Some(BufferAssignment::SinglePixel(*spb));
+                    },
+                    Some(BufferAssignment::Removed) | None => {},
                 }
 
                 let surface_id = surface_state.id;

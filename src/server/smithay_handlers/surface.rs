@@ -35,6 +35,7 @@ use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::content_type::ContentTypeSurfaceCachedState;
 use smithay::wayland::fractional_scale;
 use smithay::wayland::fractional_scale::FractionalScaleHandler;
+use smithay::wayland::single_pixel_buffer;
 use smithay::wayland::viewporter::ViewportCachedState;
 
 use super::ClientState;
@@ -49,6 +50,7 @@ use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::Role;
+use crate::serialization::wayland::SinglePixelBuffer;
 use crate::serialization::wayland::SubSurfaceState;
 use crate::serialization::wayland::SubsurfacePosition;
 use crate::serialization::wayland::SurfaceRequest;
@@ -419,20 +421,45 @@ pub fn commit_impl(
     debug!("buffer assignment: {:?}", &surface_attributes.buffer);
     let mut has_new_buffer = false;
     let mut buffer_removed = false;
-    match &surface_attributes.buffer {
+    let single_pixel = match &surface_attributes.buffer {
         Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
-            compositor_utils::with_buffer_contents(buffer, |data, spec| {
-                surface_state.set_smithay_buffer(&spec, data, &mut state.compressor)
-            })
-            .location(loc!())?
-            .location(loc!())?;
-            has_new_buffer = true;
+            single_pixel_buffer::get_single_pixel_buffer(buffer)
+                .ok()
+                .map(SinglePixelBuffer::from_smithay)
         },
-        Some(SmithayBufferAssignment::Removed) => {
-            surface_state.buffer = None;
-            buffer_removed = true;
-        },
-        None => {},
+        _ => None,
+    };
+    if let Some(spb) = single_pixel {
+        // Release the remote app's single-pixel `wl_buffer` immediately after
+        // copying its 4x `u32` RGBA channels, and mark
+        // `surface_attributes.buffer` as `Removed` so `on_commit_buffer_handler`
+        // drops/releases any prior `wl_shm` buffer held in
+        // `RendererSurfaceState` without retaining or double-releasing this
+        // single-pixel `wl_buffer`.
+        if let Some(SmithayBufferAssignment::NewBuffer(buffer)) = surface_attributes
+            .buffer
+            .replace(SmithayBufferAssignment::Removed)
+        {
+            buffer.release();
+        }
+        surface_state.buffer = Some(BufferAssignment::SinglePixel(spb));
+        has_new_buffer = true;
+    } else {
+        match &surface_attributes.buffer {
+            Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
+                compositor_utils::with_buffer_contents(buffer, |data, spec| {
+                    surface_state.set_smithay_buffer(&spec, data, &mut state.compressor)
+                })
+                .location(loc!())?
+                .location(loc!())?;
+                has_new_buffer = true;
+            },
+            Some(SmithayBufferAssignment::Removed) => {
+                surface_state.buffer = None;
+                buffer_removed = true;
+            },
+            None => {},
+        }
     }
 
     let raw_damage = mem::take(&mut surface_attributes.damage);
@@ -498,35 +525,43 @@ pub fn commit_impl(
         });
     }
 
-    if has_new_buffer {
-        let raw_buffer_to_send = surface_state_to_send
-            .update_with_external_buffer(&tracked.state.buffer)
-            .location(loc!())?;
+    if let Some(spb) = single_pixel {
+        surface_state_to_send.buffer = Some(BufferAssignment::SinglePixel(spb));
+        surface_state_to_send.damage = None;
+    } else {
+        if has_new_buffer {
+            let raw_buffer_to_send = surface_state_to_send
+                .update_with_external_buffer(&tracked.state.buffer)
+                .location(loc!())?;
 
-        state
-            .serializer
-            .writer()
-            .send(SendType::RawBuffer(raw_buffer_to_send));
-    }
+            state
+                .serializer
+                .writer()
+                .send(SendType::RawBuffer(raw_buffer_to_send));
+        }
 
-    let buffer_size = tracked
-        .state
-        .buffer
-        .as_ref()
-        .and_then(BufferAssignment::as_new)
-        .map(|buffer| (buffer.metadata.width, buffer.metadata.height));
-    let damage = compositor_utils::damage_to_buffer_rects(
-        &raw_damage,
-        tracked.state.buffer_scale,
-        tracked
+        let buffer_size = tracked
             .state
-            .buffer_transform
-            .unwrap_or(Transform::Normal)
-            .into_smithay(),
-        tracked.state.viewport_state.as_ref(),
-        buffer_size,
-    );
-    surface_state_to_send.damage = Some(damage);
+            .buffer
+            .as_ref()
+            .and_then(|buffer| match buffer {
+                BufferAssignment::New(buf) => Some((buf.metadata.width, buf.metadata.height)),
+                BufferAssignment::SinglePixel(_) => Some((1, 1)),
+                BufferAssignment::Removed => None,
+            });
+        let damage = compositor_utils::damage_to_buffer_rects(
+            &raw_damage,
+            tracked.state.buffer_scale,
+            tracked
+                .state
+                .buffer_transform
+                .unwrap_or(Transform::Normal)
+                .into_smithay(),
+            tracked.state.viewport_state.as_ref(),
+            buffer_size,
+        );
+        surface_state_to_send.damage = Some(damage);
+    }
 
     let surface = surface_state_to_send.client_surface();
     state

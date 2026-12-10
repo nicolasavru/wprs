@@ -5485,3 +5485,381 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
         }) if surface.surface == sid
     )));
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    use smithay::reexports::calloop::EventLoop;
+    use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm::WlShm;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
+    use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+    use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
+    use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+    use crate::client::proto_conv::ToplevelConfigureExt;
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::Serializer;
+    use crate::serialization::wayland::BufferAssignment;
+    use crate::serialization::wayland::SinglePixelBuffer;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+    use crate::serialization::xdg_shell::ToplevelConfigure;
+    use crate::serialization::xdg_shell::ToplevelEvent;
+
+    #[derive(Default)]
+    struct SpbClientData {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<WlShm>,
+        xdg_wm_base: Option<XdgWmBase>,
+        single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
+        viewporter: Option<WpViewporter>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for SpbClientData {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                    },
+                    "wl_shm" => {
+                        state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                    },
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base = Some(registry.bind(name, version.min(5), qh, ()));
+                    },
+                    "wp_single_pixel_buffer_manager_v1" => {
+                        state.single_pixel_buffer_manager =
+                            Some(registry.bind(name, version.min(1), qh, ()));
+                    },
+                    "wp_viewporter" => {
+                        state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for SpbClientData {
+        fn event(
+            _: &mut Self,
+            _: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Dispatch<WlBuffer, Arc<AtomicBool>> for SpbClientData {
+        fn event(
+            _: &mut Self,
+            _: &WlBuffer,
+            event: wl_buffer::Event,
+            released: &Arc<AtomicBool>,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_buffer::Event::Release) {
+                released.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for SpbClientData {
+        fn event(
+            _: &mut Self,
+            proxy: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                proxy.ack_configure(serial);
+            }
+        }
+    }
+
+    delegate_noop!(SpbClientData: ignore wl_compositor::WlCompositor);
+    delegate_noop!(SpbClientData: ignore wl_surface::WlSurface);
+    delegate_noop!(SpbClientData: ignore WlShm);
+    delegate_noop!(SpbClientData: ignore WlShmPool);
+    delegate_noop!(SpbClientData: ignore WlBuffer);
+    delegate_noop!(SpbClientData: ignore XdgWmBase);
+    delegate_noop!(SpbClientData: ignore xdg_toplevel::XdgToplevel);
+    delegate_noop!(SpbClientData: ignore WpSinglePixelBufferManagerV1);
+    delegate_noop!(SpbClientData: ignore WpViewporter);
+    delegate_noop!(SpbClientData: ignore WpViewport);
+
+    fn roundtrip(
+        display: &mut Display<WprsServerState>,
+        state: &mut WprsServerState,
+        conn: &Connection,
+        eq: &mut EventQueue<SpbClientData>,
+        cd: &mut SpbClientData,
+    ) {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&eq.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(state).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            if let Some(err) = conn.protocol_error() {
+                panic!("Wayland protocol error during roundtrip: {err:?}");
+            }
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(cd).unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+        }
+    }
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let mut dh = display.handle();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let (serializer, rx) = Serializer::new_test();
+    let mut state = WprsServerState::new(
+        dh.clone(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::ZERO,
+        false,
+    )
+    .unwrap();
+    state.handle_event(RecvType::Connected);
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    dh.insert_client(
+        server_sock,
+        Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+    )
+    .unwrap();
+
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut eq: EventQueue<SpbClientData> = conn.new_event_queue();
+    let qh = eq.handle();
+    let mut cd = SpbClientData::default();
+    let _registry = conn.display().get_registry(&qh, ());
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+
+    let compositor = cd.compositor.clone().unwrap();
+    let shm = cd.shm.clone().unwrap();
+    let wm_base = cd.xdg_wm_base.clone().unwrap();
+    let viewporter = cd.viewporter.clone().unwrap();
+    let spb_mgr = cd
+        .single_pixel_buffer_manager
+        .clone()
+        .expect("wprsd must advertise wp_single_pixel_buffer_manager_v1");
+    assert_eq!(spb_mgr.version(), 1);
+
+    let drain_messages = || -> Vec<SendType<Request>> {
+        let mut msgs = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            msgs.push(msg);
+        }
+        msgs
+    };
+    let server_sid = |state: &WprsServerState, surf: &wl_surface::WlSurface| -> WlSurfaceId {
+        let proto_id = surf.id().protocol_id();
+        *state
+            .object_map
+            .iter()
+            .find_map(|(sid, oid)| (oid.protocol_id() == proto_id).then_some(sid))
+            .expect("surface must be tracked in object_map")
+    };
+
+    let surface = compositor.create_surface(&qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let _xdg_toplevel = xdg_surface.get_toplevel(&qh, ());
+    let viewport = viewporter.get_viewport(&surface, &qh, ());
+    viewport.set_destination(320, 240);
+    surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let sid = server_sid(&state, &surface);
+
+    let mut cfg = smithay_client_toolkit::shell::xdg::window::WindowConfigure::default();
+    cfg.state = smithay_client_toolkit::reexports::csd_frame::WindowState::ACTIVATED;
+    state.handle_event(RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+        ToplevelConfigure::from_sctk_configure(&sid, cfg),
+    ))));
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    drain_messages();
+
+    let shm_path = std::env::temp_dir().join(format!(
+        "wprs_spb_test_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut shm_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&shm_path)
+        .unwrap();
+    shm_file.write_all(&[0x42; 64]).unwrap();
+    _ = std::fs::remove_file(&shm_path);
+    let pool = shm.create_pool(shm_file.as_fd(), 64, &qh, ());
+    let shm_buf = pool.create_buffer(0, 4, 4, 16, wl_shm::Format::Argb8888, &qh, ());
+
+    surface.attach(Some(&shm_buf), 0, 0);
+    surface.damage_buffer(0, 0, 4, 4);
+    surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let shm_msgs = drain_messages();
+    assert_eq!(
+        shm_msgs
+            .iter()
+            .filter(|m| matches!(m, SendType::RawBuffer(_)))
+            .count(),
+        1
+    );
+
+    // 1. Commit a translucent single-pixel buffer: must release `wl_buffer`
+    //    immediately, emit zero `RawBuffer`s, and forward
+    //    `BufferAssignment::SinglePixel` + `viewport_state`.
+    let color1 = SinglePixelBuffer {
+        r: 0x8000_0000,
+        g: 0x4000_0000,
+        b: 0x2000_0000,
+        a: 0x8000_0000,
+    };
+    let released1 = Arc::new(AtomicBool::new(false));
+    let spb1 = spb_mgr.create_u32_rgba_buffer(
+        color1.r,
+        color1.g,
+        color1.b,
+        color1.a,
+        &qh,
+        Arc::clone(&released1),
+    );
+    surface.attach(Some(&spb1), 0, 0);
+    surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert!(
+        released1.load(Ordering::Acquire),
+        "wprsd must immediately release single-pixel wl_buffer after commit"
+    );
+    let msgs = drain_messages();
+    assert!(
+        !msgs.iter().any(|m| matches!(m, SendType::RawBuffer(_))),
+        "Single-pixel commit must emit zero RawBuffer messages"
+    );
+    let spb1_commit = msgs
+        .into_iter()
+        .find_map(|m| match m {
+            SendType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            })) if surface.surface == sid => Some(st),
+            _ => None,
+        })
+        .expect("SinglePixel commit must emit SurfaceRequest::Commit");
+    assert_eq!(
+        spb1_commit.buffer,
+        Some(BufferAssignment::SinglePixel(color1))
+    );
+    assert_eq!(
+        spb1_commit.viewport_state.and_then(|vp| vp.dst),
+        Some((320, 240).into()),
+    );
+
+    // 2. Switching back to `wl_shm` emits a fresh `RawBuffer` cleanly.
+    surface.attach(Some(&shm_buf), 0, 0);
+    surface.damage_buffer(0, 0, 4, 4);
+    surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert_eq!(
+        drain_messages()
+            .iter()
+            .filter(|m| matches!(m, SendType::RawBuffer(_)))
+            .count(),
+        1
+    );
+
+    // 3. Switch to opaque `color2` and reconnect: resync replays
+    //    `BufferAssignment::SinglePixel(color2)` + `viewport_state` with zero `RawBuffer`.
+    let color2 = SinglePixelBuffer {
+        r: 0,
+        g: u32::MAX,
+        b: 0,
+        a: u32::MAX,
+    };
+    let released2 = Arc::new(AtomicBool::new(false));
+    let spb2 = spb_mgr.create_u32_rgba_buffer(
+        color2.r,
+        color2.g,
+        color2.b,
+        color2.a,
+        &qh,
+        Arc::clone(&released2),
+    );
+    surface.attach(Some(&spb2), 0, 0);
+    surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert!(released2.load(Ordering::Acquire));
+    drain_messages();
+
+    state.handle_event(RecvType::Connected);
+    let resync_msgs = drain_messages();
+    assert!(
+        !resync_msgs
+            .iter()
+            .any(|m| matches!(m, SendType::RawBuffer(_)))
+    );
+    let resync_commit = resync_msgs
+        .into_iter()
+        .find_map(|m| match m {
+            SendType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            })) if surface.surface == sid => Some(st),
+            _ => None,
+        })
+        .expect("Reconnect resync must replay SinglePixel surface");
+    assert_eq!(
+        resync_commit.buffer,
+        Some(BufferAssignment::SinglePixel(color2))
+    );
+    assert_eq!(
+        resync_commit.viewport_state.and_then(|vp| vp.dst),
+        Some((320, 240).into()),
+    );
+
+    spb1.destroy();
+    spb2.destroy();
+    viewport.destroy();
+}
