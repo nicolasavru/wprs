@@ -80,6 +80,8 @@ use crate::vec4u8::Vec4u8s;
 pub mod server_handlers;
 pub mod smithay_handlers;
 mod subsurface;
+#[cfg(test)]
+mod tests;
 mod xdg_shell;
 
 use smithay_handlers::SubCompositorData;
@@ -758,74 +760,5 @@ impl RemoteDisplay {
 impl Default for RemoteDisplay {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Barrier;
-    use std::thread;
-    use std::time::Instant;
-
-    use super::*;
-
-    #[test]
-    fn test_capabilities_latch_single_assignment() {
-        let latch = CapabilitiesLatch::default();
-        assert_eq!(latch.get(Duration::ZERO), None);
-
-        latch.set(Capabilities { xwayland: true }).unwrap();
-        assert_eq!(
-            latch.get(Duration::ZERO),
-            Some(Capabilities { xwayland: true })
-        );
-
-        assert!(latch.set(Capabilities { xwayland: false }).is_err());
-        assert_eq!(
-            latch.get(Duration::ZERO),
-            Some(Capabilities { xwayland: true })
-        );
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn test_capabilities_latch_wait_notify_all_and_timeout() {
-        let latch = Arc::new(CapabilitiesLatch::default());
-        let start = Instant::now();
-        assert_eq!(latch.get(Duration::from_millis(20)), None);
-        assert!(start.elapsed() >= Duration::from_millis(10));
-
-        let barrier = Arc::new(Barrier::new(3));
-        let spawn_waiter = || {
-            let latch = Arc::clone(&latch);
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                barrier.wait();
-                let wait_start = Instant::now();
-                let caps = latch.get(Duration::from_secs(5));
-                (caps, wait_start.elapsed())
-            })
-        };
-        let w1 = spawn_waiter();
-        let w2 = spawn_waiter();
-
-        barrier.wait();
-        // Let both waiters park inside `Condvar::wait_timeout_while` before notifying.
-        thread::sleep(Duration::from_millis(50));
-        let expected = Capabilities { xwayland: true };
-        latch.set(expected.clone()).unwrap();
-
-        let (r1, e1) = w1.join().unwrap();
-        let (r2, e2) = w2.join().unwrap();
-        assert_eq!(r1, Some(expected.clone()));
-        assert_eq!(r2, Some(expected));
-        assert!(
-            e1 < Duration::from_secs(2),
-            "Waiter 1 timed out instead of waking on notify_all: {e1:?}."
-        );
-        assert!(
-            e2 < Duration::from_secs(2),
-            "Waiter 2 timed out instead of waking on notify_all: {e2:?}."
-        );
     }
 }
