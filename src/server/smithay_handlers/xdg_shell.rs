@@ -407,6 +407,7 @@ impl XdgShellHandler for WprsServerState {
     fn toplevel_destroyed(&mut self, toplevel: ToplevelSurface) {
         self.on_xdg_foreign_surface_destroyed(WlSurfaceId::from_surface(toplevel.wl_surface()));
         self.on_xdg_dialog_toplevel_destroyed(toplevel.xdg_toplevel());
+        self.on_xdg_toplevel_drag_toplevel_destroyed(toplevel.xdg_toplevel());
         let surface_obj_id = toplevel.wl_surface().id();
         if self
             .toplevel_surfaces

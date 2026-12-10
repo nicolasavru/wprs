@@ -73,6 +73,7 @@ use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::c
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1::ZwlrDataControlSourceV1;
 use smithay_client_toolkit::registry::RegistryState;
@@ -137,6 +138,7 @@ use crate::serialization::wayland::SelectionMessage;
 use crate::serialization::wayland::SinglePixelBuffer;
 use crate::serialization::wayland::SubsurfacePosition;
 use crate::serialization::wayland::TextInputEvent;
+use crate::serialization::wayland::ToplevelDragAttach;
 use crate::serialization::wayland::TouchEvent;
 use crate::serialization::wayland::UncompressedBufferData;
 use crate::serialization::wayland::ViewportState;
@@ -168,6 +170,7 @@ mod toplevel_tag;
 mod touch;
 pub(crate) mod xdg_dialog;
 mod xdg_shell;
+mod xdg_toplevel_drag;
 
 use alpha_modifier::AlphaModifierAction;
 use alpha_modifier::HostAlphaModifierManager;
@@ -219,6 +222,9 @@ use xdg_dialog::HostXdgDialog;
 use xdg_dialog::HostXdgWmDialog;
 use xdg_shell::RemoteXdgPopup;
 use xdg_shell::RemoteXdgToplevel;
+use xdg_toplevel_drag::HostDndDragSlot;
+use xdg_toplevel_drag::HostXdgToplevelDrag;
+use xdg_toplevel_drag::HostXdgToplevelDragManager;
 
 type ObjectBimap = BiMap<ClientSurface, SctkObjectId>;
 
@@ -429,6 +435,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) toplevel_icon_manager: Option<HostToplevelIconManager>,
     pub(crate) toplevel_tag_manager: Option<HostToplevelTagManager>,
     pub(crate) xdg_dialog_manager: Option<HostXdgWmDialog>,
+    pub(crate) xdg_toplevel_drag_manager: Option<HostXdgToplevelDragManager>,
     pub(crate) xdg_activation: Option<HostXdgActivation>,
     pub(crate) cursor_shape_manager: Option<CursorShapeManager>,
     pub(crate) pointer_gestures_manager: Option<HostPointerGesturesManager>,
@@ -487,6 +494,7 @@ impl WaylandGlobals {
             toplevel_icon_manager: HostToplevelIconManager::bind(globals, qh),
             toplevel_tag_manager: HostToplevelTagManager::bind(globals, qh),
             xdg_dialog_manager,
+            xdg_toplevel_drag_manager: HostXdgToplevelDragManager::bind(globals, qh),
             xdg_activation: HostXdgActivation::bind(globals, qh),
             cursor_shape_manager: CursorShapeManager::bind(globals, qh)
                 .context(loc!(), "wp_cursor_shape_manager_v1 is not available")
@@ -1009,8 +1017,7 @@ impl HostSelectionSource {
 /// Clipboard, primary selection, and drag-and-drop state.
 pub(crate) struct SelectionState {
     pub(crate) coordinator: SelectionCoordinator<HostSelectionOffer, HostSelectionSource>,
-    pub(crate) dnd_source: Option<(u64, DragSource)>,
-    pub(crate) dnd_source_dropped: bool,
+    dnd_source: HostDndDragSlot<DragSource, HostXdgToplevelDrag>,
     pub(crate) next_dnd_offer_id: u64,
     pub(crate) active_dnd_offer: Option<(u64, DragOffer)>,
     pub(crate) dropped_dnd_offers: HashMap<u64, DragOffer>,
@@ -1020,28 +1027,82 @@ impl SelectionState {
     pub(crate) fn new() -> Self {
         Self {
             coordinator: SelectionCoordinator::new(),
-            dnd_source: None,
-            dnd_source_dropped: false,
+            dnd_source: HostDndDragSlot::new(),
             next_dnd_offer_id: 1,
             active_dnd_offer: None,
             dropped_dnd_offers: HashMap::new(),
         }
     }
 
+    pub(crate) fn has_dnd_source(&self) -> bool {
+        self.dnd_source.is_active()
+    }
+
+    pub(crate) fn set_dnd_source(
+        &mut self,
+        source_id: u64,
+        source: DragSource,
+        toplevel_drag: Option<HostXdgToplevelDrag>,
+        pending_attach: Option<ToplevelDragAttach>,
+    ) {
+        self.dnd_source
+            .set(source_id, source, toplevel_drag, pending_attach);
+    }
+
+    pub(crate) fn cancel_dnd_source_by_id(&mut self, source_id: u64) -> bool {
+        self.dnd_source.cancel_by_id(source_id)
+    }
+
     pub(crate) fn dnd_source_id_for(&self, source: &WlDataSource) -> Option<u64> {
         self.dnd_source
-            .as_ref()
-            .filter(|(_, dnd_source)| dnd_source.inner() == source)
-            .map(|(source_id, _)| *source_id)
+            .source_id_if(|dnd_source| dnd_source.inner() == source)
+    }
+
+    pub(crate) fn mark_dnd_source_dropped(&mut self, source: &WlDataSource) -> Option<u64> {
+        self.dnd_source
+            .mark_dropped(|dnd_source| dnd_source.inner() == source)
     }
 
     pub(crate) fn take_dnd_source_matching(&mut self, source: &WlDataSource) -> Option<u64> {
         self.dnd_source
-            .take_if(|(_, dnd_source)| dnd_source.inner() == source)
-            .map(|(source_id, _)| {
-                self.dnd_source_dropped = false;
-                source_id
+            .finish_matching(|dnd_source| dnd_source.inner() == source)
+    }
+
+    pub(crate) fn take_undropped_dnd_source(&mut self) -> Option<u64> {
+        self.dnd_source.take_undropped()
+    }
+
+    pub(crate) fn clear_dnd_source(&mut self) {
+        self.dnd_source.clear();
+    }
+
+    pub(crate) fn attach_or_defer_toplevel_drag(
+        &mut self,
+        source_id: u64,
+        attach: ToplevelDragAttach,
+        apply_now: impl FnOnce(&HostXdgToplevelDrag, ToplevelDragAttach) -> bool,
+    ) {
+        self.dnd_source
+            .attach_or_defer(source_id, attach, apply_now);
+    }
+
+    pub(crate) fn apply_pending_toplevel_drag_attach(
+        &mut self,
+        target: ClientSurface,
+        toplevel: &XdgToplevel,
+    ) -> bool {
+        self.dnd_source
+            .apply_pending_for_surface(target, |drag, offset| {
+                drag.attach(toplevel, offset.x, offset.y);
             })
+    }
+
+    pub(crate) fn clear_pending_toplevel_drag_attach_for(&mut self, target: ClientSurface) {
+        self.dnd_source.clear_pending_for_surface(target);
+    }
+
+    pub(crate) fn clear_pending_toplevel_drag_attach_for_client(&mut self, client: ClientId) {
+        self.dnd_source.clear_pending_for_client(client);
     }
 
     pub(crate) fn dnd_offer_by_id(&self, offer_id: u64) -> Option<&DragOffer> {
@@ -2649,6 +2710,34 @@ impl WprsClientState {
         self.clear_all_host_xdg_dialogs();
         self.globals.xdg_dialog_manager = None;
     }
+
+    #[instrument(skip(self, qh), level = "debug")]
+    pub(crate) fn on_xdg_toplevel_drag_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.xdg_toplevel_drag_manager.is_some() {
+            return;
+        }
+        if let Some(manager) =
+            HostXdgToplevelDragManager::bind_runtime(&self.globals.registry_state, qh, name)
+        {
+            self.globals.xdg_toplevel_drag_manager = Some(manager);
+        }
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(crate) fn on_xdg_toplevel_drag_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .xdg_toplevel_drag_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        // Per `xdg-toplevel-drag-v1.xml`, destroying the manager factory leaves
+        // any live `xdg_toplevel_drag_v1` valid (destroying an in-flight drag
+        // early would raise `ongoing_drag`).
+        self.globals.xdg_toplevel_drag_manager = None;
+    }
 }
 
 impl Drop for WprsClientState {
@@ -2676,6 +2765,11 @@ impl Drop for WprsClientState {
         self.clear_all_host_alpha_modifiers();
         self.clear_all_host_background_effects();
         self.clear_all_host_xdg_dialogs();
+        // Tear down any active host drag source and `xdg_toplevel_drag_v1`
+        // strictly before `globals` (`xdg_toplevel_drag_manager_v1.destroy()`),
+        // `remote_display` (`xdg_toplevel.destroy()` / `wl_surface.destroy()`),
+        // and `_host_registry_teardown` (`wl_fixes.destroy_registry`).
+        self.selection.clear_dnd_source();
         let seats: Vec<WlSeat> = self
             .input
             .seat_objects

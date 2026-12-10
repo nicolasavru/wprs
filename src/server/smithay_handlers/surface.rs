@@ -362,6 +362,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     }
     if outcome.unmapped_xdg_surface {
         state.on_xdg_foreign_child_unmapped(surface_id);
+        state.on_xdg_toplevel_drag_surface_unmapped(surface_id);
     }
     state.commit_pointer_constraints(surface_id);
     // When no `wprsc` is connected to supply a host configure, answer the
@@ -823,6 +824,9 @@ pub fn commit_impl(
     }
 
     let surface = surface_state_to_send.client_surface();
+    if matches!(surface_state_to_send.role, Some(Role::XdgToplevel(_))) {
+        state.flush_pending_xdg_toplevel_drag_attach(surface.surface);
+    }
     state
         .serializer
         .writer()

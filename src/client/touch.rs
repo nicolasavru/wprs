@@ -436,8 +436,7 @@ impl Dispatch<WlTouch, HostTouchData> for WprsClientState {
                 // host denied `start_drag`.
                 if !state.input.touch.has_active_slots()
                     && state.input.pressed_buttons.is_empty()
-                    && !state.selection.dnd_source_dropped
-                    && let Some((source_id, _)) = state.selection.dnd_source.take()
+                    && let Some(source_id) = state.selection.take_undropped_dnd_source()
                 {
                     state.serializer.writer().send(SendType::Object(Event::Data(
                         DataEvent::SourceEvent(DataSourceEvent::DnDCancelled { source_id }),

@@ -2146,8 +2146,7 @@ impl WprsClientState {
         if !self.tablet.has_active_tool_grab()
             && !self.input.touch.has_active_slots()
             && self.input.pressed_buttons.is_empty()
-            && !self.selection.dnd_source_dropped
-            && let Some((source_id, _)) = self.selection.dnd_source.take()
+            && let Some(source_id) = self.selection.take_undropped_dnd_source()
         {
             self.serializer
                 .writer()
