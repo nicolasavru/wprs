@@ -34,6 +34,7 @@ use crate::client::smithay_handlers::SubSurfaceData;
 use crate::fallible_entry::FallibleEntryExt;
 use crate::prelude::*;
 use crate::serialization::ClientId;
+use crate::serialization::geometry::Point;
 use crate::serialization::wayland::SubSurfaceState;
 use crate::serialization::wayland::SubsurfacePosition;
 use crate::serialization::wayland::SurfaceState;
@@ -526,11 +527,6 @@ pub(crate) fn reorder_subsurfaces(
         .clone();
 
     for child in children.into_iter().filter(|c| c.id != surface_id) {
-        debug!(
-            "Setting subsurface {:?} position to {:?}.",
-            child.id,
-            (child.position.x, child.position.y)
-        );
         let sub = surfaces
             .get_mut(&child.id)
             .location(loc!())?
@@ -546,9 +542,7 @@ pub(crate) fn reorder_subsurfaces(
                 sub.parent
             );
         }
-        sub.local_subsurface
-            .0
-            .set_position(child.position.x, child.position.y);
+        sub.set_position(child.position);
     }
 
     Ok(())
@@ -567,6 +561,7 @@ impl Drop for OwnedSubSurface {
 pub struct RemoteSubSurface {
     pub(crate) parent: WlSurfaceId,
     pub(crate) sync: bool,
+    pub(crate) position: Point<i32>,
     // Declared before `local_surface` so `wl_subsurface` is destroyed before
     // `wl_surface` on drop.
     local_subsurface: OwnedSubSurface,
@@ -577,6 +572,19 @@ impl RemoteSubSurface {
     pub(crate) fn into_surface(self) -> Surface {
         drop(self.local_subsurface);
         self.local_surface
+    }
+
+    pub(crate) fn set_position(&mut self, position: Point<i32>) {
+        if self.position == position {
+            return;
+        }
+        debug!(
+            "Setting subsurface position from {:?} to {:?}.",
+            (self.position.x, self.position.y),
+            (position.x, position.y)
+        );
+        self.local_subsurface.0.set_position(position.x, position.y);
+        self.position = position;
     }
 
     fn attach(
@@ -598,6 +606,7 @@ impl RemoteSubSurface {
         surface.role = Some(Role::SubSurface(Self {
             parent: parent_id,
             sync: true,
+            position: (0, 0).into(),
             local_subsurface: OwnedSubSurface(local_subsurface),
             local_surface,
         }));
@@ -643,9 +652,7 @@ impl RemoteSubSurface {
             .as_sub_surface_mut()
             .location(loc!())?;
 
-        role.local_subsurface
-            .0
-            .set_position(subsurface_state.location.x, subsurface_state.location.y);
+        role.set_position(subsurface_state.location);
 
         if role.sync == subsurface_state.sync {
             return Ok(());

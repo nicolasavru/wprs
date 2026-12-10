@@ -30,7 +30,6 @@ use smithay_client_toolkit::registry::RegistryState;
 use crate::client::WprsClientState;
 use crate::prelude::*;
 use crate::serialization::wayland::Region;
-use crate::serialization::wayland::is_non_empty_blur_region;
 
 #[cfg(test)]
 #[path = "background_effect_tests.rs"]
@@ -62,8 +61,8 @@ pub(crate) fn plan_background_effect_update(
     applied: Option<&Region>,
     desired: Option<&Region>,
 ) -> BackgroundEffectAction {
-    let applied = applied.filter(|r| is_non_empty_blur_region(r));
-    let desired = desired.filter(|r| is_non_empty_blur_region(r));
+    let applied = applied.filter(|r| r.has_positive_add_rect());
+    let desired = desired.filter(|r| r.has_positive_add_rect());
     match (applied, desired) {
         (a, d) if a == d => BackgroundEffectAction::Noop,
         (_, Some(_)) => BackgroundEffectAction::SetBlurRegion,
