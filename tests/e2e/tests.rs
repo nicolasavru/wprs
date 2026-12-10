@@ -62,6 +62,8 @@ use crate::mock_host::HostCursorEvent;
 use crate::mock_host::MockHost;
 use crate::mock_host::MockHostDataControl;
 use crate::remote_app::AppDndEvent;
+use crate::remote_app::AppIdleNotifyEvent;
+use crate::remote_app::AppIdleNotifyEventKind;
 use crate::remote_app::AppKeyboardEvent;
 use crate::remote_app::AppKeyboardShortcutsInhibitEvent;
 use crate::remote_app::AppKeyboardShortcutsInhibitEventKind;
@@ -8279,6 +8281,388 @@ fn e2e_xdg_toplevel_tag_v1_missing_host_global_degrades_gracefully() {
     assert!(h.host.state.toplevel_description_sets.is_empty());
     assert_eq!(h.host.toplevel_tag(0), None);
     assert_eq!(h.host.toplevel_description(0), None);
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_ext_idle_notify_v1_roundtrip_v1_v2_refcount_and_reconnect() {
+    let mut h = E2eHarness::with_mock_host(
+        "ext-idle-notify-v1-roundtrip",
+        ClientOptions::default(),
+        MockHost::with_idle_notify(Some(2)),
+    );
+    assert_eq!(h.app.idle_notify_advertised_version(), Some(2));
+    let extra_idx = h.add_extra_remote_app();
+
+    // 1. Subscribe via v1 (`timeout = 5000` and `timeout = 0`) and v2
+    //    (`get_input_idle_notification`), destroy `ext_idle_notifier_v1`
+    //    (must preserve live notifications per spec), and verify refcounting
+    //    + immediate `idled` delivery for a second client subscribing to an
+    //    already-idle key.
+    let n_v1 = h.app.get_idle_notification(5_000, 1);
+    let n_zero = h.app.get_idle_notification(0, 2);
+    let n_v2 = h.app.get_input_idle_notification(5_000, 3);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host creates distinct v1, timeout=0, and v2 idle notifications",
+        |h| {
+            h.host.active_idle_notification_count() == 3
+                && h.host.has_idle_notification(5_000, false)
+                && h.host.has_idle_notification(0, false)
+                && h.host.has_idle_notification(5_000, true)
+        },
+    );
+    assert_eq!(h.host.state.in_get_idle_calls, 2);
+    assert_eq!(h.host.state.in_get_input_idle_calls, 1);
+
+    h.app.destroy_idle_notifier();
+    h.roundtrip_app();
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert_eq!(h.host.active_idle_notification_count(), 3);
+    assert_eq!(h.host.state.in_destroyed, 0);
+
+    h.host.send_idle_notify_idled(5_000, false);
+    h.host.send_idle_notify_idled(5_000, true);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App 1 receives idled for v1 and v2 notifications",
+        |h| {
+            h.app.state.idle_notify_events
+                == vec![
+                    AppIdleNotifyEvent {
+                        tag: 1,
+                        kind: AppIdleNotifyEventKind::Idled,
+                    },
+                    AppIdleNotifyEvent {
+                        tag: 3,
+                        kind: AppIdleNotifyEventKind::Idled,
+                    },
+                ]
+        },
+    );
+
+    // Extra app subscribes to already-idle `(5000, false)`: refcounted on host
+    // (zero extra host creation) and immediately receives `idled`.
+    let extra_shared = h.extra_apps[extra_idx].get_idle_notification(5_000, 10);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App 2 immediately receives idled on already-idle key",
+        |h| {
+            h.extra_apps[extra_idx].state.idle_notify_events
+                == vec![AppIdleNotifyEvent {
+                    tag: 10,
+                    kind: AppIdleNotifyEventKind::Idled,
+                }]
+        },
+    );
+    assert_eq!(h.host.state.in_get_idle_calls, 2);
+    assert_eq!(h.host.active_idle_notification_count(), 3);
+
+    // `timeout = 0` relays `idled` identically.
+    h.host.send_idle_notify_idled(0, false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App 1 receives idled for timeout=0 notification",
+        |h| {
+            h.app.state.idle_notify_events.last()
+                == Some(&AppIdleNotifyEvent {
+                    tag: 2,
+                    kind: AppIdleNotifyEventKind::Idled,
+                })
+        },
+    );
+
+    // 2. Resumed/idled roundtrip on v2 notification.
+    h.app.state.idle_notify_events.clear();
+    h.host.send_idle_notify_resumed(5_000, true);
+    h.host.send_idle_notify_idled(5_000, true);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "resumed and idled flow cleanly for v2 notification",
+        |h| {
+            h.app.state.idle_notify_events
+                == vec![
+                    AppIdleNotifyEvent {
+                        tag: 3,
+                        kind: AppIdleNotifyEventKind::Resumed,
+                    },
+                    AppIdleNotifyEvent {
+                        tag: 3,
+                        kind: AppIdleNotifyEventKind::Idled,
+                    },
+                ]
+        },
+    );
+
+    // 3. Abrupt extra-app disconnect cleans up its exclusive key `(9000, true)`
+    //    on host while preserving shared `(5000, false)` still held by App 1.
+    let extra_exclusive = h.extra_apps[extra_idx].get_input_idle_notification(9_000, 11);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host creates exclusive key for App 2",
+        |h| {
+            h.host.active_idle_notification_count() == 4
+                && h.host.has_idle_notification(9_000, true)
+        },
+    );
+    assert_eq!(h.host.state.in_get_input_idle_calls, 2);
+
+    drop(extra_shared);
+    drop(extra_exclusive);
+    h.extra_apps.clear();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "abrupt App 2 disconnect destroys exclusive host key while keeping shared key",
+        |h| {
+            h.host.active_idle_notification_count() == 3
+                && !h.host.has_idle_notification(9_000, true)
+                && h.host.has_idle_notification(5_000, false)
+        },
+    );
+    assert_eq!(h.host.state.in_destroyed, 1);
+
+    // 4. Detach preserves `idled` on App 1 (no fake `resumed` while detached)
+    //    and destroys all host notifications strictly before notifier destroy;
+    //    reconnecting onto a fresh host resumes previously-idled live
+    //    notifications and resyncs active keys (including detached additions
+    //    and omitting detached removals).
+    h.app.state.idle_notify_events.clear();
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "old host observes clean idle notification and notifier teardown",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.host.state.in_destroyed == 4
+                && h.host.state.in_manager_destroyed == 1
+        },
+    );
+    assert_eq!(h.host.state.in_destroyed_after_manager, 0);
+
+    h.roundtrip_app();
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert!(
+        h.app.state.idle_notify_events.is_empty(),
+        "Detach must not send fake resumed events while disconnected.",
+    );
+
+    // Destroy `n_zero` and add `n_detached` while detached.
+    n_zero.destroy();
+    h.app.bind_idle_notifier(2);
+    let n_detached = h.app.get_idle_notification(15_000, 4);
+    h.roundtrip_app();
+
+    h.reconnect_client_on_host(
+        ClientOptions::default(),
+        MockHost::with_idle_notify(Some(2)),
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "reconnect resumes live previously-idled notifications and resyncs fresh host",
+        |h| {
+            h.host.active_idle_notification_count() == 3
+                && h.host.has_idle_notification(5_000, false)
+                && h.host.has_idle_notification(5_000, true)
+                && h.host.has_idle_notification(15_000, false)
+                && h.app.state.idle_notify_events.len() == 2
+        },
+    );
+    assert_eq!(
+        h.app.state.idle_notify_events,
+        vec![
+            AppIdleNotifyEvent {
+                tag: 1,
+                kind: AppIdleNotifyEventKind::Resumed,
+            },
+            AppIdleNotifyEvent {
+                tag: 3,
+                kind: AppIdleNotifyEventKind::Resumed,
+            },
+        ],
+    );
+    assert_eq!(h.host.state.in_get_idle_calls, 2);
+    assert_eq!(h.host.state.in_get_input_idle_calls, 1);
+
+    h.app.state.idle_notify_events.clear();
+    h.host.send_idle_notify_idled(15_000, false);
+    h.host.send_idle_notify_resumed(15_000, false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "detached-created notification receives idled and resumed on fresh host",
+        |h| {
+            h.app.state.idle_notify_events
+                == vec![
+                    AppIdleNotifyEvent {
+                        tag: 4,
+                        kind: AppIdleNotifyEventKind::Idled,
+                    },
+                    AppIdleNotifyEvent {
+                        tag: 4,
+                        kind: AppIdleNotifyEventKind::Resumed,
+                    },
+                ]
+        },
+    );
+
+    // 5. Explicit destruction tears down all host notifications cleanly.
+    n_v1.destroy();
+    n_v2.destroy();
+    n_detached.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host destroys all idle notifications on remote destroy",
+        |h| h.host.active_idle_notification_count() == 0 && h.host.state.in_destroyed == 3,
+    );
+    assert_eq!(h.host.state.in_destroyed_after_manager, 0);
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_ext_idle_notify_v1_host_v1_fallback_for_v2_input_idle() {
+    let mut h = E2eHarness::with_mock_host(
+        "ext-idle-notify-v1-fallback",
+        ClientOptions::default(),
+        MockHost::with_idle_notify(Some(1)),
+    );
+
+    let n_v2 = h.app.get_input_idle_notification(10_000, 1);
+    let n_v1 = h.app.get_idle_notification(20_000, 2);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "v1 host materializes both v2 fallback and v1 idle notifications via get_idle_notification",
+        |h| {
+            h.host.active_idle_notification_count() == 2
+                && h.host.has_idle_notification(10_000, false)
+                && h.host.has_idle_notification(20_000, false)
+        },
+    );
+    assert_eq!(h.host.state.in_get_idle_calls, 2);
+    assert_eq!(h.host.state.in_get_input_idle_calls, 0);
+
+    h.host.send_idle_notify_idled(10_000, false);
+    h.host.send_idle_notify_resumed(10_000, false);
+    h.host.send_idle_notify_idled(20_000, false);
+    h.host.send_idle_notify_resumed(20_000, false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "v1 fallback routes idled/resumed back to v2 input-idle remote notification",
+        |h| {
+            h.app.state.idle_notify_events
+                == vec![
+                    AppIdleNotifyEvent {
+                        tag: 1,
+                        kind: AppIdleNotifyEventKind::Idled,
+                    },
+                    AppIdleNotifyEvent {
+                        tag: 1,
+                        kind: AppIdleNotifyEventKind::Resumed,
+                    },
+                    AppIdleNotifyEvent {
+                        tag: 2,
+                        kind: AppIdleNotifyEventKind::Idled,
+                    },
+                    AppIdleNotifyEvent {
+                        tag: 2,
+                        kind: AppIdleNotifyEventKind::Resumed,
+                    },
+                ]
+        },
+    );
+
+    n_v2.destroy();
+    n_v1.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "v1 host destroys both notifications cleanly",
+        |h| h.host.active_idle_notification_count() == 0 && h.host.state.in_destroyed == 2,
+    );
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_ext_idle_notify_v1_missing_host_global_degrades_gracefully() {
+    let mut h = E2eHarness::with_mock_host(
+        "ext-idle-notify-v1-missing-host",
+        ClientOptions::default(),
+        MockHost::with_idle_notify(None),
+    );
+
+    let toplevel = h.app.create_toplevel(
+        "No Idle Notify Host",
+        "org.wprs.e2e.idle_notify.missing",
+        None,
+    );
+    let xdg_id = toplevel.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "initial configure arrives", |h| {
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == xdg_id)
+    });
+    let serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == xdg_id)
+        .unwrap()
+        .serial;
+    let frame1 = make_pattern_frame(160, 120, 91);
+    let buf1 = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame1);
+    toplevel.xdg_surface.ack_configure(serial);
+    toplevel.xdg_surface.set_window_geometry(0, 0, 160, 120);
+    toplevel.surface.attach(Some(&buf1.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 160, 120);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "initial frame rendered on host", |h| {
+        h.host.toplevel_count() == 1
+            && h.host
+                .toplevel_buffer(0)
+                .is_some_and(|b| b.pixels == frame1)
+    });
+
+    let n_v1 = h.app.get_idle_notification(1_000, 1);
+    let n_v2 = h.app.get_input_idle_notification(2_000, 2);
+    h.roundtrip_app();
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    n_v1.destroy();
+    n_v2.destroy();
+    h.app.destroy_idle_notifier();
+    h.roundtrip_app();
+
+    let frame2 = make_pattern_frame(160, 120, 97);
+    let _buf2 = commit_toplevel_frame(&mut h, &toplevel, 160, 120, (0, 0, 160, 120), &frame2, 2);
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Second frame missing.")
+            .pixels,
+        frame2,
+    );
+    assert_eq!(h.host.state.in_get_idle_calls, 0);
+    assert_eq!(h.host.state.in_get_input_idle_calls, 0);
+    assert!(h.app.state.idle_notify_events.is_empty());
 
     toplevel.destroy();
     h.app.flush();

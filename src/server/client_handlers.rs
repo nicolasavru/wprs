@@ -81,6 +81,7 @@ use crate::serialization::wayland::DataEvent;
 use crate::serialization::wayland::DataRequest;
 use crate::serialization::wayland::DataSourceEvent;
 use crate::serialization::wayland::DataToTransfer;
+use crate::serialization::wayland::IdleNotifyEvent;
 use crate::serialization::wayland::KeyInner;
 use crate::serialization::wayland::KeyState;
 use crate::serialization::wayland::KeyboardEvent;
@@ -1233,6 +1234,7 @@ impl WprsServerState {
             .complete_all_pending_with_fallback();
         self.deactivate_all_pointer_constraints();
         self.deactivate_all_keyboard_shortcuts_inhibitors();
+        self.on_idle_notify_disconnected();
         self.clear_text_input_focus();
         if self.session.is_none() {
             return;
@@ -1404,6 +1406,7 @@ impl WprsServerState {
         }
         self.resync_pointer_constraints();
         self.resync_idle_inhibitors();
+        self.resync_idle_notifications();
         self.resync_keyboard_shortcuts_inhibitors();
 
         Ok(())
@@ -1831,6 +1834,12 @@ impl WprsServerState {
         Ok(())
     }
 
+    #[instrument(skip_all, level = "debug")]
+    fn handle_idle_notify(&mut self, event: IdleNotifyEvent) -> Result<()> {
+        self.handle_idle_notify_event(event);
+        Ok(())
+    }
+
     #[instrument(skip(self), level = "debug")]
     pub fn handle_event(&mut self, event: RecvType<Event>) {
         if matches!(event, RecvType::Disconnected) {
@@ -1861,6 +1870,7 @@ impl WprsServerState {
             },
             RecvType::Object(Event::Touch(event)) => self.handle_touch_event(event),
             RecvType::Object(Event::TextInput(event)) => self.handle_text_input(event),
+            RecvType::Object(Event::IdleNotify(event)) => self.handle_idle_notify(event),
             RecvType::Object(Event::KeyboardShortcutsInhibit(event)) => {
                 self.handle_keyboard_shortcuts_inhibit_event(event);
                 Ok(())

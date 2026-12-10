@@ -89,6 +89,9 @@ use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsur
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_touch;
 use smithay_client_toolkit::reexports::client::protocol::wl_touch::WlTouch;
+use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notification_v1;
+use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::ExtIdleNotificationV1;
+use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
 use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1;
 use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_v1::WpAlphaModifierV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
@@ -279,6 +282,18 @@ pub enum AppKeyboardShortcutsInhibitEventKind {
 pub struct AppKeyboardShortcutsInhibitEvent {
     pub tag: u32,
     pub kind: AppKeyboardShortcutsInhibitEventKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AppIdleNotifyEventKind {
+    Idled,
+    Resumed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AppIdleNotifyEvent {
+    pub tag: u32,
+    pub kind: AppIdleNotifyEventKind,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -514,6 +529,8 @@ pub struct AppClientState {
     pointer_constraints: Option<ZwpPointerConstraintsV1>,
     text_input_manager: Option<ZwpTextInputManagerV3>,
     idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
+    idle_notify_global: Option<(u32, u32)>,
+    idle_notifier: Option<ExtIdleNotifierV1>,
     keyboard_shortcuts_inhibit_manager: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
     xwayland_keyboard_grab_manager: Option<ZwpXwaylandKeyboardGrabManagerV1>,
     system_bell: Option<XdgSystemBellV1>,
@@ -533,6 +550,7 @@ pub struct AppClientState {
     pub relative_pointer_events: Vec<AppRelativePointerEvent>,
     pub pointer_constraint_events: Vec<AppPointerConstraintEvent>,
     pub keyboard_shortcuts_inhibit_events: Vec<AppKeyboardShortcutsInhibitEvent>,
+    pub idle_notify_events: Vec<AppIdleNotifyEvent>,
     pub text_input_events: Vec<AppTextInputEvent>,
     pub keyboard_events: Vec<AppKeyboardEvent>,
     pub selection_focus_events: Vec<AppSelectionFocusEvent>,
@@ -638,6 +656,7 @@ impl AppClientState {
             && self.pointer_constraints.is_some()
             && self.text_input_manager.is_some()
             && self.idle_inhibit_manager.is_some()
+            && self.idle_notifier.is_some()
             && self.keyboard_shortcuts_inhibit_manager.is_some()
             && self.xwayland_keyboard_grab_manager.is_some()
             && self.system_bell.is_some()
@@ -734,6 +753,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 },
                 "zwp_idle_inhibit_manager_v1" => {
                     state.idle_inhibit_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "ext_idle_notifier_v1" => {
+                    state.idle_notify_global = Some((name, version));
+                    state.idle_notifier = Some(registry.bind(name, version.min(2), qh, ()));
                 },
                 "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
                     state.keyboard_shortcuts_inhibit_manager =
@@ -1405,6 +1428,38 @@ impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, u32> for AppClientState {
         state
             .keyboard_shortcuts_inhibit_events
             .push(AppKeyboardShortcutsInhibitEvent { tag, kind });
+    }
+}
+
+impl Dispatch<ExtIdleNotifierV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtIdleNotifierV1,
+        _event: <ExtIdleNotifierV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtIdleNotificationV1, u32> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtIdleNotificationV1,
+        event: ext_idle_notification_v1::Event,
+        &tag: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let kind = match event {
+            ext_idle_notification_v1::Event::Idled => AppIdleNotifyEventKind::Idled,
+            ext_idle_notification_v1::Event::Resumed => AppIdleNotifyEventKind::Resumed,
+            _ => return,
+        };
+        state
+            .idle_notify_events
+            .push(AppIdleNotifyEvent { tag, kind });
     }
 }
 
@@ -2689,6 +2744,73 @@ impl RemoteApp {
             .flush()
             .expect("Failed to flush create_inhibitor.");
         inhibitor
+    }
+
+    pub fn idle_notify_advertised_version(&self) -> Option<u32> {
+        self.state.idle_notify_global.map(|(_, version)| version)
+    }
+
+    pub fn get_idle_notification(&self, timeout_ms: u32, tag: u32) -> ExtIdleNotificationV1 {
+        let mgr = self
+            .state
+            .idle_notifier
+            .as_ref()
+            .expect("Remote app has not bound ext_idle_notifier_v1.");
+        let seat = self
+            .state
+            .seat
+            .as_ref()
+            .expect("Remote app has not bound wl_seat.");
+        let notif = mgr.get_idle_notification(timeout_ms, seat, &self.qh, tag);
+        self.conn
+            .flush()
+            .expect("Failed to flush get_idle_notification.");
+        notif
+    }
+
+    pub fn get_input_idle_notification(&self, timeout_ms: u32, tag: u32) -> ExtIdleNotificationV1 {
+        let mgr = self
+            .state
+            .idle_notifier
+            .as_ref()
+            .expect("Remote app has not bound ext_idle_notifier_v1.");
+        let seat = self
+            .state
+            .seat
+            .as_ref()
+            .expect("Remote app has not bound wl_seat.");
+        let notif = mgr.get_input_idle_notification(timeout_ms, seat, &self.qh, tag);
+        self.conn
+            .flush()
+            .expect("Failed to flush get_input_idle_notification.");
+        notif
+    }
+
+    pub fn destroy_idle_notifier(&mut self) {
+        if let Some(mgr) = self.state.idle_notifier.take() {
+            mgr.destroy();
+            self.conn
+                .flush()
+                .expect("Failed to flush ext_idle_notifier_v1.destroy.");
+        }
+    }
+
+    pub fn bind_idle_notifier(&mut self, max_version: u32) {
+        let (name, version) = self
+            .state
+            .idle_notify_global
+            .expect("Remote app has not seen ext_idle_notifier_v1 global.");
+        let registry = self
+            .state
+            .registry
+            .as_ref()
+            .expect("Remote app missing wl_registry.");
+        let mgr =
+            registry.bind::<ExtIdleNotifierV1, _, _>(name, version.min(max_version), &self.qh, ());
+        self.state.idle_notifier = Some(mgr);
+        self.conn
+            .flush()
+            .expect("Failed to flush ext_idle_notifier_v1 bind.");
     }
 
     pub fn inhibit_keyboard_shortcuts(

@@ -118,6 +118,8 @@ use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
 use crate::serialization::wayland::CursorShape;
+use crate::serialization::wayland::IdleNotifyEvent;
+use crate::serialization::wayland::IdleNotifyKey;
 use crate::serialization::wayland::KeyboardShortcutsInhibitEvent;
 use crate::serialization::wayland::MAX_PENDING_ACTIVATION_TOKENS;
 use crate::serialization::wayland::MAX_TOPLEVEL_ICON_SIZES;
@@ -142,6 +144,7 @@ use crate::vec4u8::Vec4u8s;
 mod alpha_modifier;
 mod data_control;
 mod idle_inhibit;
+mod idle_notify;
 mod keyboard_shortcuts_inhibit;
 mod pointer_constraints;
 mod pointer_gestures;
@@ -170,6 +173,9 @@ use data_control::HostDataControlSource;
 use idle_inhibit::ClientIdleInhibitState;
 use idle_inhibit::HostIdleInhibitManager;
 use idle_inhibit::HostIdleInhibitor;
+use idle_notify::ClientIdleNotifyState;
+use idle_notify::HostIdleNotification;
+use idle_notify::HostIdleNotifier;
 use keyboard_shortcuts_inhibit::ClientKeyboardShortcutsInhibitState;
 use keyboard_shortcuts_inhibit::HostKeyboardShortcutsInhibitManager;
 use keyboard_shortcuts_inhibit::HostKeyboardShortcutsInhibitor;
@@ -411,6 +417,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) pointer_constraints_manager: Option<HostPointerConstraintsManager>,
     pub(crate) text_input_manager: Option<HostTextInputManager>,
     pub(crate) idle_inhibit_manager: Option<HostIdleInhibitManager>,
+    pub(crate) idle_notifier: Option<HostIdleNotifier>,
     pub(crate) keyboard_shortcuts_inhibit_manager: Option<HostKeyboardShortcutsInhibitManager>,
     pub(crate) system_bell: Option<HostSystemBell>,
     pub(crate) data_device_manager_state: DataDeviceManagerState,
@@ -465,6 +472,7 @@ impl WaylandGlobals {
             pointer_constraints_manager: HostPointerConstraintsManager::bind(globals, qh),
             text_input_manager: HostTextInputManager::bind(globals, qh),
             idle_inhibit_manager: HostIdleInhibitManager::bind(globals, qh),
+            idle_notifier: HostIdleNotifier::bind(globals, qh),
             keyboard_shortcuts_inhibit_manager: HostKeyboardShortcutsInhibitManager::bind(
                 globals, qh,
             ),
@@ -1018,10 +1026,12 @@ pub struct WprsClientState {
     pub capabilities: Arc<CapabilitiesLatch>,
 
     // Declared ahead of `globals`, `input`, and `remote_display` (and also
-    // cleared explicitly in `Drop`) so every host `zwp_idle_inhibitor_v1` and
-    // `zwp_keyboard_shortcuts_inhibitor_v1` `destroy` strictly precedes
-    // manager `destroy`, `wl_seat.release`, and `wl_surface.destroy`.
+    // cleared explicitly in `Drop`) so every host `zwp_idle_inhibitor_v1`,
+    // `ext_idle_notification_v1`, and `zwp_keyboard_shortcuts_inhibitor_v1`
+    // `destroy` strictly precedes manager `destroy`, `wl_seat.release`, and
+    // `wl_surface.destroy`.
     idle_inhibit: ClientIdleInhibitState<HostIdleInhibitor>,
+    idle_notify: ClientIdleNotifyState<SctkObjectId, HostIdleNotification>,
     keyboard_shortcuts_inhibit:
         ClientKeyboardShortcutsInhibitState<SctkObjectId, HostKeyboardShortcutsInhibitor>,
     globals: WaylandGlobals,
@@ -1066,6 +1076,7 @@ impl WprsClientState {
             conn,
             capabilities: Arc::default(),
             idle_inhibit: ClientIdleInhibitState::new(),
+            idle_notify: ClientIdleNotifyState::new(),
             keyboard_shortcuts_inhibit: ClientKeyboardShortcutsInhibitState::new(),
             globals,
             pool,
@@ -1130,6 +1141,7 @@ impl WprsClientState {
             seat,
         });
         let idx = self.input.seat_objects.len() - 1;
+        self.materialize_all_idle_notifications();
         self.materialize_all_keyboard_shortcuts_inhibitors();
         idx
     }
@@ -2015,6 +2027,95 @@ impl WprsClientState {
         self.globals.idle_inhibit_manager = None;
     }
 
+    /// Returns the number of materialized host `ext_idle_notification_v1`
+    /// proxies currently held by `wprsc`.
+    pub fn active_idle_notification_count(&self) -> usize {
+        self.idle_notify.materialized_count()
+    }
+
+    pub(crate) fn send_idle_notify_event(&self, event: IdleNotifyEvent) {
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::IdleNotify(event)));
+    }
+
+    pub(crate) fn materialize_idle_notification_for_key(&mut self, key: IdleNotifyKey) {
+        if !self.idle_notify.is_desired(key) {
+            return;
+        }
+        let Some(notifier) = self.globals.idle_notifier.as_ref() else {
+            return;
+        };
+        let mut resumed = false;
+        for seat_obj in &self.input.seat_objects {
+            if !seat_obj.seat.is_alive() {
+                continue;
+            }
+            let seat_id = seat_obj.seat.id();
+            if self.idle_notify.has_proxy(key, &seat_id) {
+                continue;
+            }
+            let notification = notifier.create_notification(key, &seat_obj.seat, &self.qh);
+            if self.idle_notify.insert_proxy(key, seat_id, notification) {
+                resumed = true;
+            }
+        }
+        if resumed {
+            self.send_idle_notify_event(key.event(false));
+        }
+    }
+
+    pub(crate) fn materialize_all_idle_notifications(&mut self) {
+        if self.globals.idle_notifier.is_none() || self.idle_notify.is_empty() {
+            return;
+        }
+        for key in self.idle_notify.desired_keys_sorted() {
+            self.materialize_idle_notification_for_key(key);
+        }
+    }
+
+    pub(crate) fn clear_all_host_idle_notifications(&mut self) {
+        let _ = self.idle_notify.clear_all_proxies();
+    }
+
+    pub(crate) fn on_host_seat_removed_idle_notify(&mut self, seat_id: &SctkObjectId) {
+        let transitions = self.idle_notify.on_seat_removed(seat_id);
+        for (key, idled) in transitions {
+            self.send_idle_notify_event(key.event(idled));
+        }
+    }
+
+    pub(crate) fn on_idle_notify_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.idle_notifier.is_some() {
+            return;
+        }
+        let Some(notifier) = HostIdleNotifier::bind_runtime(&self.globals.registry_state, qh, name)
+        else {
+            return;
+        };
+        self.globals.idle_notifier = Some(notifier);
+        self.materialize_all_idle_notifications();
+    }
+
+    pub(crate) fn on_idle_notify_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .idle_notifier
+            .as_ref()
+            .is_some_and(|notifier| notifier.global_name() == name)
+        {
+            return;
+        }
+        // Destroy every host `ext_idle_notification_v1` proxy strictly BEFORE
+        // dropping `ext_idle_notifier_v1` while preserving desired keys for
+        // re-advertisement.
+        let resumed = self.idle_notify.clear_all_proxies();
+        self.globals.idle_notifier = None;
+        for key in resumed {
+            self.send_idle_notify_event(key.event(false));
+        }
+    }
+
     /// Returns the number of materialized host
     /// `zwp_keyboard_shortcuts_inhibitor_v1` proxies currently held by `wprsc`.
     pub fn active_keyboard_shortcuts_inhibitor_count(&self) -> usize {
@@ -2316,11 +2417,12 @@ impl Drop for WprsClientState {
         // `wl_seat.release()` and before `globals` destroys
         // `zwp_text_input_manager_v3`.
         self.clear_all_host_text_inputs();
-        // Destroy host `zwp_idle_inhibitor_v1` and
+        // Destroy host `zwp_idle_inhibitor_v1`, `ext_idle_notification_v1`, and
         // `zwp_keyboard_shortcuts_inhibitor_v1` proxies strictly before
         // `wl_seat.release()`, before `globals` destroys manager globals, and
         // before `remote_display` destroys host `wl_surface`s.
         self.clear_all_host_idle_inhibitors();
+        self.clear_all_host_idle_notifications();
         self.clear_all_host_keyboard_shortcuts_inhibitors();
         // Destroy host `wp_alpha_modifier_surface_v1` proxies strictly before
         // `globals` destroys `wp_alpha_modifier_v1` and before `remote_display`
