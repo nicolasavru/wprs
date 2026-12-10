@@ -558,3 +558,79 @@ fn test_selection_focus_ordering_missed_leave_and_clear_wire() {
         client.events,
     );
 }
+
+#[test]
+fn test_popup_coordinate_roundtrip_and_constraints() {
+    // Must allow sliding and flipping at screen edges without resizing
+    // X11 override-redirect windows.
+    assert!(POPUP_CONSTRAINT_ADJUSTMENT.contains(ConstraintAdjustment::SlideX));
+    assert!(POPUP_CONSTRAINT_ADJUSTMENT.contains(ConstraintAdjustment::SlideY));
+    assert!(POPUP_CONSTRAINT_ADJUSTMENT.contains(ConstraintAdjustment::FlipX));
+    assert!(POPUP_CONSTRAINT_ADJUSTMENT.contains(ConstraintAdjustment::FlipY));
+    assert!(!POPUP_CONSTRAINT_ADJUSTMENT.contains(ConstraintAdjustment::ResizeX));
+    assert!(!POPUP_CONSTRAINT_ADJUSTMENT.contains(ConstraintAdjustment::ResizeY));
+
+    // Asymmetric `frame_offset` catches `.x` vs `.y` axis mix-ups.
+    for (popup_loc, parent_loc, frame_offset) in [
+        ((660, 340), (560, 240), (0, 0)),
+        ((660, 340), (560, 240), (4, 30)),
+        ((2100, 120), (1920, 0), (8, 36)),
+        ((10, 5), (0, 0), (6, 28)),
+    ] {
+        let anchor = popup_anchor_point(popup_loc.into(), parent_loc.into(), frame_offset.into());
+        assert_eq!(
+            anchor,
+            (
+                popup_loc.0 - parent_loc.0 + frame_offset.0,
+                popup_loc.1 - parent_loc.1 + frame_offset.1,
+            )
+                .into()
+        );
+        assert_eq!(
+            popup_configure_to_x11_loc(
+                (anchor.x, anchor.y),
+                parent_loc.into(),
+                frame_offset.into(),
+            ),
+            popup_loc.into()
+        );
+
+        // A host slide/flip offset must shift X11 root coordinates by the
+        // exact same delta.
+        let slid = (anchor.x - 45, anchor.y - 120);
+        assert_eq!(
+            popup_configure_to_x11_loc(slid, parent_loc.into(), frame_offset.into()),
+            (popup_loc.0 - 45, popup_loc.1 - 120).into()
+        );
+    }
+}
+
+#[test]
+fn test_pointer_global_location_preserves_click_grab_coordinates() {
+    let parent_loc = SmithayPoint::<i32, Logical>::from((560, 240));
+    let menu_loc = SmithayPoint::<i32, Logical>::from((660, 340));
+
+    // Right-click on parent at local (100, 100) starts ClickGrab at global (660, 340).
+    let press_global = pointer_global_location(parent_loc, (100.0, 100.0));
+    assert_eq!(press_global, (660.0, 340.0).into());
+
+    // Drag onto override-redirect menu at menu-local (20, 35) while ClickGrab
+    // keeps focus on parent: `global - parent_loc` lands at parent-local (120, 135),
+    // which Xwayland maps to X11 root (680, 375) == menu-local (20, 35).
+    let menu_global = pointer_global_location(menu_loc, (20.0, 35.0));
+    assert_eq!(menu_global, (680.0, 375.0).into());
+    let delivered_to_parent = menu_global - parent_loc.to_f64();
+    assert_eq!(delivered_to_parent, (120.0, 135.0).into());
+    assert_eq!(
+        delivered_to_parent + parent_loc.to_f64() - menu_loc.to_f64(),
+        (20.0, 35.0).into()
+    );
+}
+
+#[test]
+fn test_should_raise_window_on_enter() {
+    assert!(!should_raise_window_on_enter(true, false));
+    assert!(!should_raise_window_on_enter(true, true));
+    assert!(!should_raise_window_on_enter(false, true));
+    assert!(should_raise_window_on_enter(false, false));
+}
