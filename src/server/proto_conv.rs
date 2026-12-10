@@ -22,6 +22,11 @@ use smithay::output::Subpixel as SmithaySubpixel;
 use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as SmithayContentType;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::Shape as SmithayCursorShape;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_pointer_constraints_v1::Lifetime as SmithayPointerConstraintLifetime;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_ring_v2 as server_pad_ring;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_strip_v2 as server_pad_strip;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_v2 as server_pad;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_tool_v2 as server_tool;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_v2 as server_tablet;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ChangeCause as SmithayTextInputChangeCause;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ContentPurpose as SmithayTextInputContentPurpose;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
@@ -52,6 +57,11 @@ use crate::serialization::ClientId;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::geometry::Size;
+use crate::serialization::tablet::TabletBusType;
+use crate::serialization::tablet::TabletButtonState;
+use crate::serialization::tablet::TabletPadSource;
+use crate::serialization::tablet::TabletToolCapability;
+use crate::serialization::tablet::TabletToolType;
 use crate::serialization::wayland::AxisRelativeDirection;
 use crate::serialization::wayland::AxisSource;
 use crate::serialization::wayland::BufferAssignment;
@@ -704,6 +714,80 @@ impl FromSmithay<&ViewportCachedState> for ViewportState {
         Self {
             src: viewport_state.src.map(Rectangle::from_smithay),
             dst: viewport_state.dst.map(Size::from_smithay),
+        }
+    }
+}
+
+impl IntoSmithay<server_tablet::Bustype> for TabletBusType {
+    fn into_smithay(self) -> server_tablet::Bustype {
+        match self {
+            Self::Usb => server_tablet::Bustype::Usb,
+            Self::Bluetooth => server_tablet::Bustype::Bluetooth,
+            Self::Virtual => server_tablet::Bustype::Virtual,
+            Self::Serial => server_tablet::Bustype::Serial,
+            Self::I2c => server_tablet::Bustype::I2c,
+        }
+    }
+}
+
+impl IntoSmithay<server_tool::Type> for TabletToolType {
+    fn into_smithay(self) -> server_tool::Type {
+        match self {
+            Self::Pen => server_tool::Type::Pen,
+            Self::Eraser => server_tool::Type::Eraser,
+            Self::Brush => server_tool::Type::Brush,
+            Self::Pencil => server_tool::Type::Pencil,
+            Self::Airbrush => server_tool::Type::Airbrush,
+            Self::Finger => server_tool::Type::Finger,
+            Self::Mouse => server_tool::Type::Mouse,
+            Self::Lens => server_tool::Type::Lens,
+        }
+    }
+}
+
+impl IntoSmithay<server_tool::Capability> for TabletToolCapability {
+    fn into_smithay(self) -> server_tool::Capability {
+        match self {
+            Self::Tilt => server_tool::Capability::Tilt,
+            Self::Pressure => server_tool::Capability::Pressure,
+            Self::Distance => server_tool::Capability::Distance,
+            Self::Rotation => server_tool::Capability::Rotation,
+            Self::Slider => server_tool::Capability::Slider,
+            Self::Wheel => server_tool::Capability::Wheel,
+        }
+    }
+}
+
+impl IntoSmithay<server_tool::ButtonState> for TabletButtonState {
+    fn into_smithay(self) -> server_tool::ButtonState {
+        match self {
+            Self::Released => server_tool::ButtonState::Released,
+            Self::Pressed => server_tool::ButtonState::Pressed,
+        }
+    }
+}
+
+impl IntoSmithay<server_pad::ButtonState> for TabletButtonState {
+    fn into_smithay(self) -> server_pad::ButtonState {
+        match self {
+            Self::Released => server_pad::ButtonState::Released,
+            Self::Pressed => server_pad::ButtonState::Pressed,
+        }
+    }
+}
+
+impl IntoSmithay<server_pad_ring::Source> for TabletPadSource {
+    fn into_smithay(self) -> server_pad_ring::Source {
+        match self {
+            Self::Finger => server_pad_ring::Source::Finger,
+        }
+    }
+}
+
+impl IntoSmithay<server_pad_strip::Source> for TabletPadSource {
+    fn into_smithay(self) -> server_pad_strip::Source {
+        match self {
+            Self::Finger => server_pad_strip::Source::Finger,
         }
     }
 }

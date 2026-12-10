@@ -283,6 +283,7 @@ impl WprsClientState {
     fn handle_surface_destroy_single(&mut self, surface: ClientSurface) {
         self.cancel_pointer_gestures_for_surface(surface.client, surface.surface);
         self.on_touch_surface_destroyed(surface.client, surface.surface);
+        self.on_tablet_surface_destroyed(surface.client, surface.surface);
         self.clear_relative_pointer_focus_for_surface(surface.client, surface.surface);
         self.remove_pointer_constraints_for_surface(surface.client, surface.surface);
         self.on_text_input_surface_destroyed(surface.client, surface.surface);

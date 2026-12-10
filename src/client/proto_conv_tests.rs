@@ -497,3 +497,77 @@ fn test_text_input_into_sctk_and_hint_mask() {
     };
     assert_eq!(ct.sctk_hint().bits(), TEXT_INPUT_CONTENT_HINT_V1_MASK);
 }
+
+#[test]
+fn test_tablet_client_conversions() {
+    for (client, wire) in [
+        (client_tablet::Bustype::Usb, TabletBusType::Usb),
+        (client_tablet::Bustype::Bluetooth, TabletBusType::Bluetooth),
+        (client_tablet::Bustype::Virtual, TabletBusType::Virtual),
+        (client_tablet::Bustype::Serial, TabletBusType::Serial),
+        (client_tablet::Bustype::I2c, TabletBusType::I2c),
+    ] {
+        assert_eq!(tablet_bus_type_from_client(client), Some(wire));
+    }
+
+    for (client, wire) in [
+        (client_tool::Type::Pen, TabletToolType::Pen),
+        (client_tool::Type::Eraser, TabletToolType::Eraser),
+        (client_tool::Type::Brush, TabletToolType::Brush),
+        (client_tool::Type::Pencil, TabletToolType::Pencil),
+        (client_tool::Type::Airbrush, TabletToolType::Airbrush),
+        (client_tool::Type::Finger, TabletToolType::Finger),
+        (client_tool::Type::Mouse, TabletToolType::Mouse),
+        (client_tool::Type::Lens, TabletToolType::Lens),
+    ] {
+        assert_eq!(tablet_tool_type_from_client(client), Some(wire));
+    }
+
+    for (client, wire) in [
+        (client_tool::Capability::Tilt, TabletToolCapability::Tilt),
+        (
+            client_tool::Capability::Pressure,
+            TabletToolCapability::Pressure,
+        ),
+        (
+            client_tool::Capability::Distance,
+            TabletToolCapability::Distance,
+        ),
+        (
+            client_tool::Capability::Rotation,
+            TabletToolCapability::Rotation,
+        ),
+        (
+            client_tool::Capability::Slider,
+            TabletToolCapability::Slider,
+        ),
+        (client_tool::Capability::Wheel, TabletToolCapability::Wheel),
+    ] {
+        assert_eq!(tablet_tool_capability_from_client(client), Some(wire));
+    }
+
+    assert_eq!(
+        tablet_button_state_from_client_tool(client_tool::ButtonState::Released),
+        Some(TabletButtonState::Released)
+    );
+    assert_eq!(
+        tablet_button_state_from_client_tool(client_tool::ButtonState::Pressed),
+        Some(TabletButtonState::Pressed)
+    );
+    assert_eq!(
+        tablet_button_state_from_client_pad(client_pad::ButtonState::Released),
+        Some(TabletButtonState::Released)
+    );
+    assert_eq!(
+        tablet_button_state_from_client_pad(client_pad::ButtonState::Pressed),
+        Some(TabletButtonState::Pressed)
+    );
+    assert_eq!(
+        tablet_pad_source_from_client_ring(client_pad_ring::Source::Finger),
+        Some(TabletPadSource::Finger)
+    );
+    assert_eq!(
+        tablet_pad_source_from_client_strip(client_pad_strip::Source::Finger),
+        Some(TabletPadSource::Finger)
+    );
+}

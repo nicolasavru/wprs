@@ -68,6 +68,7 @@ use crate::utils;
 
 pub mod framing;
 pub mod geometry;
+pub mod tablet;
 #[cfg(test)]
 mod tests;
 pub mod wayland;
@@ -109,6 +110,7 @@ pub enum Request {
     IdleNotify(wayland::IdleNotifyRequest),
     KeyboardShortcutsInhibit(wayland::KeyboardShortcutsInhibitRequest),
     SystemBell(wayland::SystemBellRequest),
+    Tablet(tablet::TabletRequest),
     ClientDisconnected(ClientId),
     Capabilities(Capabilities),
 }
@@ -121,6 +123,7 @@ pub enum Event {
     PointerGesture(wayland::PointerGestureEvent),
     PointerConstraint(wayland::PointerConstraintEvent),
     Touch(wayland::TouchEvent),
+    Tablet(tablet::TabletEvent),
     TextInput(wayland::TextInputEvent),
     IdleNotify(wayland::IdleNotifyEvent),
     KeyboardShortcutsInhibit(wayland::KeyboardShortcutsInhibitEvent),

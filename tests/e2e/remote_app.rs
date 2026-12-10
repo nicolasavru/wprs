@@ -123,6 +123,23 @@ use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::cli
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1;
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_dial_v2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_dial_v2::ZwpTabletPadDialV2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_group_v2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_group_v2::ZwpTabletPadGroupV2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_ring_v2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_ring_v2::ZwpTabletPadRingV2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_strip_v2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_strip_v2::ZwpTabletPadStripV2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_v2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_v2::ZwpTabletPadV2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::ZwpTabletSeatV2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2::ZwpTabletToolV2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_v2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_v2::ZwpTabletV2;
 use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3;
 use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
@@ -416,6 +433,86 @@ pub enum AppTouchEvent {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum AppTabletEvent {
+    TabletAdded(ObjectId),
+    TabletName(String),
+    TabletId(u32, u32),
+    TabletPath(String),
+    TabletBustype(u32),
+    TabletDone,
+    TabletRemoved(ObjectId),
+    ToolAdded(ObjectId),
+    ToolType(u32),
+    ToolHardwareSerial(u32, u32),
+    ToolHardwareIdWacom(u32, u32),
+    ToolCapability(u32),
+    ToolDone,
+    ToolRemoved(ObjectId),
+    ToolProximityIn {
+        serial: u32,
+        tablet_id: ObjectId,
+        surface_id: ObjectId,
+    },
+    ToolProximityOut,
+    ToolDown(u32),
+    ToolUp,
+    ToolMotion(f64, f64),
+    ToolPressure(u32),
+    ToolDistance(u32),
+    ToolTilt(f64, f64),
+    ToolRotation(f64),
+    ToolSlider(i32),
+    ToolWheel(f64, i32),
+    ToolButton {
+        serial: u32,
+        button: u32,
+        state: u32,
+    },
+    ToolFrame(u32),
+    PadAdded(ObjectId),
+    PadPath(String),
+    PadButtons(u32),
+    PadGroup(ObjectId),
+    PadDone,
+    PadRemoved(ObjectId),
+    PadEnter {
+        serial: u32,
+        tablet_id: ObjectId,
+        surface_id: ObjectId,
+    },
+    PadLeave {
+        serial: u32,
+        surface_id: ObjectId,
+    },
+    PadButton {
+        time: u32,
+        button: u32,
+        state: u32,
+    },
+    PadGroupButtons(Vec<u32>),
+    PadGroupRing(ObjectId),
+    PadGroupStrip(ObjectId),
+    PadGroupDial(ObjectId),
+    PadGroupModes(u32),
+    PadGroupDone,
+    PadGroupModeSwitch {
+        time: u32,
+        serial: u32,
+        mode: u32,
+    },
+    PadRingSource(u32),
+    PadRingAngle(f64),
+    PadRingStop,
+    PadRingFrame(u32),
+    PadStripSource(u32),
+    PadStripPosition(u32),
+    PadStripStop,
+    PadStripFrame(u32),
+    PadDialDelta(i32),
+    PadDialFrame(u32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum AppDndEvent {
     Enter {
         serial: u32,
@@ -531,6 +628,16 @@ pub struct AppClientState {
     idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
     idle_notify_global: Option<(u32, u32)>,
     idle_notifier: Option<ExtIdleNotifierV1>,
+    tablet_manager_global: Option<(u32, u32)>,
+    tablet_manager: Option<ZwpTabletManagerV2>,
+    tablet_seat: Option<ZwpTabletSeatV2>,
+    pub tablets: Vec<ZwpTabletV2>,
+    pub tablet_tools: Vec<ZwpTabletToolV2>,
+    pub tablet_pads: Vec<ZwpTabletPadV2>,
+    pub tablet_pad_groups: Vec<ZwpTabletPadGroupV2>,
+    pub tablet_pad_rings: Vec<ZwpTabletPadRingV2>,
+    pub tablet_pad_strips: Vec<ZwpTabletPadStripV2>,
+    pub tablet_pad_dials: Vec<ZwpTabletPadDialV2>,
     keyboard_shortcuts_inhibit_manager: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
     xwayland_keyboard_grab_manager: Option<ZwpXwaylandKeyboardGrabManagerV1>,
     system_bell: Option<XdgSystemBellV1>,
@@ -555,6 +662,7 @@ pub struct AppClientState {
     pub keyboard_events: Vec<AppKeyboardEvent>,
     pub selection_focus_events: Vec<AppSelectionFocusEvent>,
     pub touch_events: Vec<AppTouchEvent>,
+    pub tablet_events: Vec<AppTabletEvent>,
 
     offers: HashMap<ObjectId, OfferRecord>,
     primary_offers: HashMap<ObjectId, Vec<String>>,
@@ -757,6 +865,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 "ext_idle_notifier_v1" => {
                     state.idle_notify_global = Some((name, version));
                     state.idle_notifier = Some(registry.bind(name, version.min(2), qh, ()));
+                },
+                "zwp_tablet_manager_v2" => {
+                    state.tablet_manager_global = Some((name, version));
                 },
                 "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
                     state.keyboard_shortcuts_inhibit_manager =
@@ -1460,6 +1571,433 @@ impl Dispatch<ExtIdleNotificationV1, u32> for AppClientState {
         state
             .idle_notify_events
             .push(AppIdleNotifyEvent { tag, kind });
+    }
+}
+
+impl Dispatch<ZwpTabletManagerV2, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpTabletManagerV2,
+        _event: <ZwpTabletManagerV2 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpTabletSeatV2, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTabletSeatV2,
+        event: zwp_tablet_seat_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_seat_v2::Event::TabletAdded { id } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::TabletAdded(id.id()));
+                state.tablets.push(id);
+            },
+            zwp_tablet_seat_v2::Event::ToolAdded { id } => {
+                state.tablet_events.push(AppTabletEvent::ToolAdded(id.id()));
+                state.tablet_tools.push(id);
+            },
+            zwp_tablet_seat_v2::Event::PadAdded { id } => {
+                state.tablet_events.push(AppTabletEvent::PadAdded(id.id()));
+                state.tablet_pads.push(id);
+            },
+            _ => {},
+        }
+    }
+
+    event_created_child!(AppClientState, ZwpTabletSeatV2, [
+        zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE => (ZwpTabletV2, ()),
+        zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE => (ZwpTabletToolV2, ()),
+        zwp_tablet_seat_v2::EVT_PAD_ADDED_OPCODE => (ZwpTabletPadV2, ()),
+    ]);
+}
+
+impl Dispatch<ZwpTabletV2, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwpTabletV2,
+        event: zwp_tablet_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_v2::Event::Name { name } => {
+                state.tablet_events.push(AppTabletEvent::TabletName(name));
+            },
+            zwp_tablet_v2::Event::Id { vid, pid } => {
+                state.tablet_events.push(AppTabletEvent::TabletId(vid, pid));
+            },
+            zwp_tablet_v2::Event::Path { path } => {
+                state.tablet_events.push(AppTabletEvent::TabletPath(path));
+            },
+            zwp_tablet_v2::Event::Bustype { bustype } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::TabletBustype(u32::from(bustype)));
+            },
+            zwp_tablet_v2::Event::Done => {
+                state.tablet_events.push(AppTabletEvent::TabletDone);
+            },
+            zwp_tablet_v2::Event::Removed => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::TabletRemoved(proxy.id()));
+                proxy.destroy();
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletToolV2, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwpTabletToolV2,
+        event: zwp_tablet_tool_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_tool_v2::Event::Type { tool_type } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::ToolType(u32::from(tool_type)));
+            },
+            zwp_tablet_tool_v2::Event::HardwareSerial {
+                hardware_serial_hi,
+                hardware_serial_lo,
+            } => {
+                state.tablet_events.push(AppTabletEvent::ToolHardwareSerial(
+                    hardware_serial_hi,
+                    hardware_serial_lo,
+                ));
+            },
+            zwp_tablet_tool_v2::Event::HardwareIdWacom {
+                hardware_id_hi,
+                hardware_id_lo,
+            } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::ToolHardwareIdWacom(
+                        hardware_id_hi,
+                        hardware_id_lo,
+                    ));
+            },
+            zwp_tablet_tool_v2::Event::Capability { capability } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::ToolCapability(u32::from(capability)));
+            },
+            zwp_tablet_tool_v2::Event::Done => {
+                state.tablet_events.push(AppTabletEvent::ToolDone);
+            },
+            zwp_tablet_tool_v2::Event::Removed => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::ToolRemoved(proxy.id()));
+                proxy.destroy();
+            },
+            zwp_tablet_tool_v2::Event::ProximityIn {
+                serial,
+                tablet,
+                surface,
+            } => {
+                state.tablet_events.push(AppTabletEvent::ToolProximityIn {
+                    serial,
+                    tablet_id: tablet.id(),
+                    surface_id: surface.id(),
+                });
+            },
+            zwp_tablet_tool_v2::Event::ProximityOut => {
+                state.tablet_events.push(AppTabletEvent::ToolProximityOut);
+            },
+            zwp_tablet_tool_v2::Event::Down { serial } => {
+                state.tablet_events.push(AppTabletEvent::ToolDown(serial));
+            },
+            zwp_tablet_tool_v2::Event::Up => {
+                state.tablet_events.push(AppTabletEvent::ToolUp);
+            },
+            zwp_tablet_tool_v2::Event::Motion { x, y } => {
+                state.tablet_events.push(AppTabletEvent::ToolMotion(x, y));
+            },
+            zwp_tablet_tool_v2::Event::Pressure { pressure } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::ToolPressure(pressure));
+            },
+            zwp_tablet_tool_v2::Event::Distance { distance } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::ToolDistance(distance));
+            },
+            zwp_tablet_tool_v2::Event::Tilt { tilt_x, tilt_y } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::ToolTilt(tilt_x, tilt_y));
+            },
+            zwp_tablet_tool_v2::Event::Rotation { degrees } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::ToolRotation(degrees));
+            },
+            zwp_tablet_tool_v2::Event::Slider { position } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::ToolSlider(position));
+            },
+            zwp_tablet_tool_v2::Event::Wheel { degrees, clicks } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::ToolWheel(degrees, clicks));
+            },
+            zwp_tablet_tool_v2::Event::Button {
+                serial,
+                button,
+                state: btn_state,
+            } => {
+                state.tablet_events.push(AppTabletEvent::ToolButton {
+                    serial,
+                    button,
+                    state: u32::from(btn_state),
+                });
+            },
+            zwp_tablet_tool_v2::Event::Frame { time } => {
+                state.tablet_events.push(AppTabletEvent::ToolFrame(time));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletPadV2, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwpTabletPadV2,
+        event: zwp_tablet_pad_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_pad_v2::Event::Group { pad_group } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::PadGroup(pad_group.id()));
+                state.tablet_pad_groups.push(pad_group);
+            },
+            zwp_tablet_pad_v2::Event::Path { path } => {
+                state.tablet_events.push(AppTabletEvent::PadPath(path));
+            },
+            zwp_tablet_pad_v2::Event::Buttons { buttons } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::PadButtons(buttons));
+            },
+            zwp_tablet_pad_v2::Event::Done => {
+                state.tablet_events.push(AppTabletEvent::PadDone);
+            },
+            zwp_tablet_pad_v2::Event::Button {
+                time,
+                button,
+                state: btn_state,
+            } => {
+                state.tablet_events.push(AppTabletEvent::PadButton {
+                    time,
+                    button,
+                    state: u32::from(btn_state),
+                });
+            },
+            zwp_tablet_pad_v2::Event::Enter {
+                serial,
+                tablet,
+                surface,
+            } => {
+                state.tablet_events.push(AppTabletEvent::PadEnter {
+                    serial,
+                    tablet_id: tablet.id(),
+                    surface_id: surface.id(),
+                });
+            },
+            zwp_tablet_pad_v2::Event::Leave { serial, surface } => {
+                state.tablet_events.push(AppTabletEvent::PadLeave {
+                    serial,
+                    surface_id: surface.id(),
+                });
+            },
+            zwp_tablet_pad_v2::Event::Removed => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::PadRemoved(proxy.id()));
+                proxy.destroy();
+            },
+            _ => {},
+        }
+    }
+
+    event_created_child!(AppClientState, ZwpTabletPadV2, [
+        zwp_tablet_pad_v2::EVT_GROUP_OPCODE => (ZwpTabletPadGroupV2, ()),
+    ]);
+}
+
+impl Dispatch<ZwpTabletPadGroupV2, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTabletPadGroupV2,
+        event: zwp_tablet_pad_group_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_pad_group_v2::Event::Buttons { buttons } => {
+                let decoded: Vec<u32> = buttons
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_ne_bytes)
+                    .collect();
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::PadGroupButtons(decoded));
+            },
+            zwp_tablet_pad_group_v2::Event::Ring { ring } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::PadGroupRing(ring.id()));
+                state.tablet_pad_rings.push(ring);
+            },
+            zwp_tablet_pad_group_v2::Event::Strip { strip } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::PadGroupStrip(strip.id()));
+                state.tablet_pad_strips.push(strip);
+            },
+            zwp_tablet_pad_group_v2::Event::Dial { dial } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::PadGroupDial(dial.id()));
+                state.tablet_pad_dials.push(dial);
+            },
+            zwp_tablet_pad_group_v2::Event::Modes { modes } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::PadGroupModes(modes));
+            },
+            zwp_tablet_pad_group_v2::Event::Done => {
+                state.tablet_events.push(AppTabletEvent::PadGroupDone);
+            },
+            zwp_tablet_pad_group_v2::Event::ModeSwitch { time, serial, mode } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::PadGroupModeSwitch { time, serial, mode });
+            },
+            _ => {},
+        }
+    }
+
+    event_created_child!(AppClientState, ZwpTabletPadGroupV2, [
+        zwp_tablet_pad_group_v2::EVT_RING_OPCODE => (ZwpTabletPadRingV2, ()),
+        zwp_tablet_pad_group_v2::EVT_STRIP_OPCODE => (ZwpTabletPadStripV2, ()),
+        zwp_tablet_pad_group_v2::EVT_DIAL_OPCODE => (ZwpTabletPadDialV2, ()),
+    ]);
+}
+
+impl Dispatch<ZwpTabletPadRingV2, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTabletPadRingV2,
+        event: zwp_tablet_pad_ring_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_pad_ring_v2::Event::Source { source } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::PadRingSource(u32::from(source)));
+            },
+            zwp_tablet_pad_ring_v2::Event::Angle { degrees } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::PadRingAngle(degrees));
+            },
+            zwp_tablet_pad_ring_v2::Event::Stop => {
+                state.tablet_events.push(AppTabletEvent::PadRingStop);
+            },
+            zwp_tablet_pad_ring_v2::Event::Frame { time } => {
+                state.tablet_events.push(AppTabletEvent::PadRingFrame(time));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletPadStripV2, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTabletPadStripV2,
+        event: zwp_tablet_pad_strip_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_pad_strip_v2::Event::Source { source } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::PadStripSource(u32::from(source)));
+            },
+            zwp_tablet_pad_strip_v2::Event::Position { position } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::PadStripPosition(position));
+            },
+            zwp_tablet_pad_strip_v2::Event::Stop => {
+                state.tablet_events.push(AppTabletEvent::PadStripStop);
+            },
+            zwp_tablet_pad_strip_v2::Event::Frame { time } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::PadStripFrame(time));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletPadDialV2, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTabletPadDialV2,
+        event: zwp_tablet_pad_dial_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_pad_dial_v2::Event::Delta { value120 } => {
+                state
+                    .tablet_events
+                    .push(AppTabletEvent::PadDialDelta(value120));
+            },
+            zwp_tablet_pad_dial_v2::Event::Frame { time } => {
+                state.tablet_events.push(AppTabletEvent::PadDialFrame(time));
+            },
+            _ => {},
+        }
     }
 }
 
@@ -2811,6 +3349,47 @@ impl RemoteApp {
         self.conn
             .flush()
             .expect("Failed to flush ext_idle_notifier_v1 bind.");
+    }
+
+    pub fn tablet_manager_advertised_version(&self) -> Option<u32> {
+        self.state.tablet_manager_global.map(|(_, version)| version)
+    }
+
+    pub fn bind_tablet_seat(&mut self, max_version: u32) {
+        let (name, version) = self
+            .state
+            .tablet_manager_global
+            .expect("Remote app has not seen zwp_tablet_manager_v2 global.");
+        let registry = self
+            .state
+            .registry
+            .as_ref()
+            .expect("Remote app missing wl_registry.");
+        let seat = self
+            .state
+            .seat
+            .as_ref()
+            .expect("Remote app has not bound wl_seat.");
+        let mgr =
+            registry.bind::<ZwpTabletManagerV2, _, _>(name, version.min(max_version), &self.qh, ());
+        let tablet_seat = mgr.get_tablet_seat(seat, &self.qh, ());
+        self.state.tablet_manager = Some(mgr);
+        self.state.tablet_seat = Some(tablet_seat);
+        self.conn
+            .flush()
+            .expect("Failed to flush zwp_tablet_manager_v2 bind.");
+    }
+
+    pub fn destroy_tablet_seat_and_manager(&mut self) {
+        if let Some(seat) = self.state.tablet_seat.take() {
+            seat.destroy();
+        }
+        if let Some(mgr) = self.state.tablet_manager.take() {
+            mgr.destroy();
+        }
+        self.conn
+            .flush()
+            .expect("Failed to flush zwp_tablet_v2 seat/manager destroy.");
     }
 
     pub fn inhibit_keyboard_shortcuts(

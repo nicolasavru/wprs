@@ -476,3 +476,68 @@ fn test_text_input_enums_from_smithay() {
         TextInputContentPurpose::Terminal
     );
 }
+
+#[test]
+fn test_tablet_server_conversions() {
+    for (wire, server) in [
+        (TabletBusType::Usb, server_tablet::Bustype::Usb),
+        (TabletBusType::Bluetooth, server_tablet::Bustype::Bluetooth),
+        (TabletBusType::Virtual, server_tablet::Bustype::Virtual),
+        (TabletBusType::Serial, server_tablet::Bustype::Serial),
+        (TabletBusType::I2c, server_tablet::Bustype::I2c),
+    ] {
+        let got: server_tablet::Bustype = wire.into_smithay();
+        assert_eq!(got, server);
+    }
+
+    for (wire, server) in [
+        (TabletToolType::Pen, server_tool::Type::Pen),
+        (TabletToolType::Eraser, server_tool::Type::Eraser),
+        (TabletToolType::Brush, server_tool::Type::Brush),
+        (TabletToolType::Pencil, server_tool::Type::Pencil),
+        (TabletToolType::Airbrush, server_tool::Type::Airbrush),
+        (TabletToolType::Finger, server_tool::Type::Finger),
+        (TabletToolType::Mouse, server_tool::Type::Mouse),
+        (TabletToolType::Lens, server_tool::Type::Lens),
+    ] {
+        let got: server_tool::Type = wire.into_smithay();
+        assert_eq!(got, server);
+    }
+
+    for (wire, server) in [
+        (TabletToolCapability::Tilt, server_tool::Capability::Tilt),
+        (
+            TabletToolCapability::Pressure,
+            server_tool::Capability::Pressure,
+        ),
+        (
+            TabletToolCapability::Distance,
+            server_tool::Capability::Distance,
+        ),
+        (
+            TabletToolCapability::Rotation,
+            server_tool::Capability::Rotation,
+        ),
+        (
+            TabletToolCapability::Slider,
+            server_tool::Capability::Slider,
+        ),
+        (TabletToolCapability::Wheel, server_tool::Capability::Wheel),
+    ] {
+        let got: server_tool::Capability = wire.into_smithay();
+        assert_eq!(got, server);
+    }
+
+    let got_tool: server_tool::ButtonState = TabletButtonState::Released.into_smithay();
+    assert_eq!(got_tool, server_tool::ButtonState::Released);
+    let got_tool_pressed: server_tool::ButtonState = TabletButtonState::Pressed.into_smithay();
+    assert_eq!(got_tool_pressed, server_tool::ButtonState::Pressed);
+    let got_pad: server_pad::ButtonState = TabletButtonState::Pressed.into_smithay();
+    assert_eq!(got_pad, server_pad::ButtonState::Pressed);
+    let got_pad_rel: server_pad::ButtonState = TabletButtonState::Released.into_smithay();
+    assert_eq!(got_pad_rel, server_pad::ButtonState::Released);
+    let got_ring: server_pad_ring::Source = TabletPadSource::Finger.into_smithay();
+    assert_eq!(got_ring, server_pad_ring::Source::Finger);
+    let got_strip: server_pad_strip::Source = TabletPadSource::Finger.into_smithay();
+    assert_eq!(got_strip, server_pad_strip::Source::Finger);
+}

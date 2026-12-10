@@ -28,6 +28,11 @@ use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::Type as SctkContentType;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape as SctkCursorShape;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime as SctkPointerConstraintLifetime;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_ring_v2 as client_pad_ring;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_strip_v2 as client_pad_strip;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_v2 as client_pad;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2 as client_tool;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_v2 as client_tablet;
 use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ChangeCause as SctkTextInputChangeCause;
 use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ContentHint as SctkTextInputContentHint;
 use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ContentPurpose as SctkTextInputContentPurpose;
@@ -43,6 +48,11 @@ use smithay_client_toolkit::shell::xdg::window::DecorationMode as SctkDecoration
 use smithay_client_toolkit::shell::xdg::window::WindowConfigure;
 
 use crate::prelude::*;
+use crate::serialization::tablet::TabletBusType;
+use crate::serialization::tablet::TabletButtonState;
+use crate::serialization::tablet::TabletPadSource;
+use crate::serialization::tablet::TabletToolCapability;
+use crate::serialization::tablet::TabletToolType;
 use crate::serialization::wayland::AxisRelativeDirection;
 use crate::serialization::wayland::AxisScroll;
 use crate::serialization::wayland::AxisSource;
@@ -616,6 +626,95 @@ impl PopupConfigureExt for PopupConfigure {
             height: configure.height,
             kind: PopupConfigureKind::from_sctk(configure.kind),
         }
+    }
+}
+
+/// Client-side conversion from `zwp_tablet_v2::Bustype` to [`TabletBusType`].
+pub fn tablet_bus_type_from_client(bt: client_tablet::Bustype) -> Option<TabletBusType> {
+    match bt {
+        client_tablet::Bustype::Usb => Some(TabletBusType::Usb),
+        client_tablet::Bustype::Bluetooth => Some(TabletBusType::Bluetooth),
+        client_tablet::Bustype::Virtual => Some(TabletBusType::Virtual),
+        client_tablet::Bustype::Serial => Some(TabletBusType::Serial),
+        client_tablet::Bustype::I2c => Some(TabletBusType::I2c),
+        _ => None,
+    }
+}
+
+/// Client-side conversion from `zwp_tablet_tool_v2::Type` to [`TabletToolType`].
+pub fn tablet_tool_type_from_client(tt: client_tool::Type) -> Option<TabletToolType> {
+    match tt {
+        client_tool::Type::Pen => Some(TabletToolType::Pen),
+        client_tool::Type::Eraser => Some(TabletToolType::Eraser),
+        client_tool::Type::Brush => Some(TabletToolType::Brush),
+        client_tool::Type::Pencil => Some(TabletToolType::Pencil),
+        client_tool::Type::Airbrush => Some(TabletToolType::Airbrush),
+        client_tool::Type::Finger => Some(TabletToolType::Finger),
+        client_tool::Type::Mouse => Some(TabletToolType::Mouse),
+        client_tool::Type::Lens => Some(TabletToolType::Lens),
+        _ => None,
+    }
+}
+
+/// Client-side conversion from `zwp_tablet_tool_v2::Capability` to
+/// [`TabletToolCapability`].
+pub fn tablet_tool_capability_from_client(
+    cap: client_tool::Capability,
+) -> Option<TabletToolCapability> {
+    match cap {
+        client_tool::Capability::Tilt => Some(TabletToolCapability::Tilt),
+        client_tool::Capability::Pressure => Some(TabletToolCapability::Pressure),
+        client_tool::Capability::Distance => Some(TabletToolCapability::Distance),
+        client_tool::Capability::Rotation => Some(TabletToolCapability::Rotation),
+        client_tool::Capability::Slider => Some(TabletToolCapability::Slider),
+        client_tool::Capability::Wheel => Some(TabletToolCapability::Wheel),
+        _ => None,
+    }
+}
+
+/// Client-side conversion from `zwp_tablet_tool_v2::ButtonState` to
+/// [`TabletButtonState`].
+pub fn tablet_button_state_from_client_tool(
+    state: client_tool::ButtonState,
+) -> Option<TabletButtonState> {
+    match state {
+        client_tool::ButtonState::Released => Some(TabletButtonState::Released),
+        client_tool::ButtonState::Pressed => Some(TabletButtonState::Pressed),
+        _ => None,
+    }
+}
+
+/// Client-side conversion from `zwp_tablet_pad_v2::ButtonState` to
+/// [`TabletButtonState`].
+pub fn tablet_button_state_from_client_pad(
+    state: client_pad::ButtonState,
+) -> Option<TabletButtonState> {
+    match state {
+        client_pad::ButtonState::Released => Some(TabletButtonState::Released),
+        client_pad::ButtonState::Pressed => Some(TabletButtonState::Pressed),
+        _ => None,
+    }
+}
+
+/// Client-side conversion from `zwp_tablet_pad_ring_v2::Source` to
+/// [`TabletPadSource`].
+pub fn tablet_pad_source_from_client_ring(
+    source: client_pad_ring::Source,
+) -> Option<TabletPadSource> {
+    match source {
+        client_pad_ring::Source::Finger => Some(TabletPadSource::Finger),
+        _ => None,
+    }
+}
+
+/// Client-side conversion from `zwp_tablet_pad_strip_v2::Source` to
+/// [`TabletPadSource`].
+pub fn tablet_pad_source_from_client_strip(
+    source: client_pad_strip::Source,
+) -> Option<TabletPadSource> {
+    match source {
+        client_pad_strip::Source::Finger => Some(TabletPadSource::Finger),
+        _ => None,
     }
 }
 

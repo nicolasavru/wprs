@@ -21,6 +21,11 @@ use std::sync::atomic::Ordering;
 use smithay::backend::input::Axis;
 use smithay::input::dnd::DndAction as SmithayDndAction;
 use smithay::input::pointer::CursorIcon;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_ring_v2 as host_tablet_ring;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_strip_v2 as host_tablet_strip;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_v2 as host_tablet_pad;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_tool_v2 as host_tablet_tool;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_v2 as host_tablet;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as HostDecoMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel as host_xdg_toplevel;
 use smithay::reexports::wayland_server::Resource;
@@ -59,6 +64,7 @@ use wprs::serialization::wayland::ToplevelIconBuffer;
 use crate::harness::DEFAULT_TIMEOUT;
 use crate::harness::E2eHarness;
 use crate::mock_host::HostCursorEvent;
+use crate::mock_host::HostTabletFeedbackRecord;
 use crate::mock_host::MockHost;
 use crate::mock_host::MockHostDataControl;
 use crate::remote_app::AppDndEvent;
@@ -73,6 +79,7 @@ use crate::remote_app::AppPointerGestureEvent;
 use crate::remote_app::AppRelativePointerEvent;
 use crate::remote_app::AppSelectionFocusEvent;
 use crate::remote_app::AppShmBuffer;
+use crate::remote_app::AppTabletEvent;
 use crate::remote_app::AppTextInputEvent;
 use crate::remote_app::AppToplevel;
 use crate::remote_app::AppTouchEvent;
@@ -8663,6 +8670,870 @@ fn e2e_ext_idle_notify_v1_missing_host_global_degrades_gracefully() {
     assert_eq!(h.host.state.in_get_idle_calls, 0);
     assert_eq!(h.host.state.in_get_input_idle_calls, 0);
     assert!(h.app.state.idle_notify_events.is_empty());
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_tablet_v2_stylus_pad_cursor_feedback_serial_map_v1_v2_and_isolation() {
+    let mut h = E2eHarness::with_mock_host(
+        "zwp-tablet-v2-roundtrip",
+        ClientOptions::default(),
+        MockHost::with_tablet(Some(2)),
+    );
+    assert_eq!(h.app.tablet_manager_advertised_version(), Some(2));
+
+    // App 1 binds v2 tablet_seat before devices are announced.
+    h.app.bind_tablet_seat(2);
+    h.roundtrip_app();
+
+    let tl_a = h
+        .app
+        .create_toplevel("Tablet A", "org.wprs.e2e.tablet.a", None);
+    let xdg_a = tl_a.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "App 1 toplevel configure", |h| {
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == xdg_a)
+    });
+    let serial_a = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == xdg_a)
+        .unwrap()
+        .serial;
+    let frame_a = make_pattern_frame(160, 120, 41);
+    let buf_a = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame_a);
+    tl_a.xdg_surface.ack_configure(serial_a);
+    tl_a.xdg_surface.set_window_geometry(0, 0, 160, 120);
+    tl_a.surface.attach(Some(&buf_a.wl_buffer), 0, 0);
+    tl_a.surface.damage_buffer(0, 0, 160, 120);
+    tl_a.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "App 1 toplevel mapped on host", |h| {
+        h.host.toplevel_count() == 1
+    });
+    let host_a = h.host.state.toplevels[0].wl_surface().clone();
+
+    // App 2 creates a second window (will late-bind tablet_seat at v1 after devices exist).
+    let extra_idx = h.add_extra_remote_app();
+    let tl_b = h.extra_apps[extra_idx].create_toplevel("Tablet B", "org.wprs.e2e.tablet.b", None);
+    let xdg_b = tl_b.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "App 2 toplevel configure", |h| {
+        h.extra_apps[extra_idx]
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == xdg_b)
+    });
+    let serial_b = h.extra_apps[extra_idx]
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == xdg_b)
+        .unwrap()
+        .serial;
+    let frame_b = make_pattern_frame(160, 120, 43);
+    let buf_b =
+        h.extra_apps[extra_idx].create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame_b);
+    tl_b.xdg_surface.ack_configure(serial_b);
+    tl_b.xdg_surface.set_window_geometry(0, 0, 160, 120);
+    tl_b.surface.attach(Some(&buf_b.wl_buffer), 0, 0);
+    tl_b.surface.damage_buffer(0, 0, 160, 120);
+    tl_b.surface.commit();
+    h.extra_apps[extra_idx].flush();
+    h.pump_until(DEFAULT_TIMEOUT, "App 2 toplevel mapped on host", |h| {
+        h.host.toplevel_count() == 2
+    });
+
+    // 1. Host announces tablet, tool, and pad/group/ring/strip/dial (v2).
+    let host_tablet = h.host.create_tablet();
+    host_tablet.name("Wacom Intuos Pro".to_string());
+    host_tablet.id(0x056a, 0x0357);
+    host_tablet.path("/dev/input/event12".to_string());
+    host_tablet.bustype(host_tablet::Bustype::Usb);
+    host_tablet.done();
+
+    let host_tool = h.host.create_tablet_tool();
+    host_tool._type(host_tablet_tool::Type::Pen);
+    host_tool.hardware_serial(0x11, 0x22);
+    host_tool.hardware_id_wacom(0x33, 0x44);
+    host_tool.capability(host_tablet_tool::Capability::Tilt);
+    host_tool.capability(host_tablet_tool::Capability::Distance);
+    host_tool.capability(host_tablet_tool::Capability::Rotation);
+    host_tool.capability(host_tablet_tool::Capability::Slider);
+    host_tool.capability(host_tablet_tool::Capability::Wheel);
+    host_tool.done();
+
+    let host_pad =
+        h.host
+            .create_tablet_pad("/dev/input/event13", 6, &[(vec![0, 1, 2], 1, 1, 1, 3)]);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App 1 (v2) receives tablet, tool, and pad descriptors",
+        |h| {
+            h.app
+                .state
+                .tablet_events
+                .contains(&AppTabletEvent::TabletDone)
+                && h.app
+                    .state
+                    .tablet_events
+                    .contains(&AppTabletEvent::ToolDone)
+                && h.app.state.tablet_events.contains(&AppTabletEvent::PadDone)
+        },
+    );
+    assert!(
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::TabletName("Wacom Intuos Pro".to_string()))
+    );
+    assert!(
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::TabletId(0x056a, 0x0357))
+    );
+    assert!(
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::TabletBustype(3))
+    );
+    assert_eq!(h.app.state.tablets.len(), 1);
+    assert_eq!(h.app.state.tablet_tools.len(), 1);
+    assert_eq!(h.app.state.tablet_pads.len(), 1);
+    assert_eq!(h.app.state.tablet_pad_groups.len(), 1);
+    assert_eq!(h.app.state.tablet_pad_rings.len(), 1);
+    assert_eq!(h.app.state.tablet_pad_strips.len(), 1);
+    assert_eq!(h.app.state.tablet_pad_dials.len(), 1);
+    h.app.state.tablet_events.clear();
+
+    // 2. App 2 late-binds at v1: receives all devices WITHOUT v2-only bustype or dial.
+    h.extra_apps[extra_idx].bind_tablet_seat(1);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App 2 (v1 late-bind) receives descriptors without v2-only events",
+        |h| {
+            let evs = &h.extra_apps[extra_idx].state.tablet_events;
+            evs.contains(&AppTabletEvent::TabletDone)
+                && evs.contains(&AppTabletEvent::ToolDone)
+                && evs.contains(&AppTabletEvent::PadDone)
+        },
+    );
+    assert!(
+        !h.extra_apps[extra_idx]
+            .state
+            .tablet_events
+            .iter()
+            .any(|e| matches!(
+                e,
+                AppTabletEvent::TabletBustype(_) | AppTabletEvent::PadGroupDial(_)
+            )),
+        "v1 client must not receive v2-only bustype or dial: {:?}",
+        h.extra_apps[extra_idx].state.tablet_events
+    );
+    assert_eq!(h.extra_apps[extra_idx].state.tablets.len(), 1);
+    assert_eq!(h.extra_apps[extra_idx].state.tablet_tools.len(), 1);
+    assert_eq!(h.extra_apps[extra_idx].state.tablet_pads.len(), 1);
+    assert!(h.extra_apps[extra_idx].state.tablet_pad_dials.is_empty());
+    h.extra_apps[extra_idx].state.tablet_events.clear();
+
+    // 3. Full stylus stroke on App 1 Toplevel A: verify exact values & App 2 isolation.
+    let host_prox_serial = h.host.next_serial();
+    let host_down_serial = h.host.next_serial();
+    let host_btn_serial = h.host.next_serial();
+    host_tool.proximity_in(host_prox_serial, &host_tablet, &host_a);
+    host_tool.motion(42.5, 84.25);
+    host_tool.pressure(32768);
+    host_tool.distance(4096);
+    host_tool.tilt(-12.5, 18.75);
+    host_tool.rotation(90.25);
+    host_tool.slider(-16384);
+    host_tool.wheel(15.0, 1);
+    host_tool.down(host_down_serial);
+    host_tool.button(
+        host_btn_serial,
+        0x14b,
+        host_tablet_tool::ButtonState::Pressed,
+    );
+    host_tool.frame(1001);
+    h.host.flush_clients();
+
+    h.pump_until(DEFAULT_TIMEOUT, "App 1 receives full stylus frame", |h| {
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::ToolFrame(1001))
+    });
+    assert!(
+        h.extra_apps[extra_idx].state.tablet_events.is_empty(),
+        "App 2 must stay isolated from App 1 stylus stroke: {:?}",
+        h.extra_apps[extra_idx].state.tablet_events
+    );
+    let remote_prox_serial = h
+        .app
+        .state
+        .tablet_events
+        .iter()
+        .find_map(|e| match e {
+            AppTabletEvent::ToolProximityIn {
+                serial,
+                tablet_id,
+                surface_id,
+            } => {
+                assert_eq!(*tablet_id, h.app.state.tablets[0].id());
+                assert_eq!(*surface_id, tl_a.surface.id());
+                Some(*serial)
+            },
+            _ => None,
+        })
+        .expect("Missing ToolProximityIn.");
+    let remote_down_serial = h
+        .app
+        .state
+        .tablet_events
+        .iter()
+        .find_map(|e| match *e {
+            AppTabletEvent::ToolDown(serial) => Some(serial),
+            _ => None,
+        })
+        .expect("Missing ToolDown.");
+    let remote_btn_serial = h
+        .app
+        .state
+        .tablet_events
+        .iter()
+        .find_map(|e| match *e {
+            AppTabletEvent::ToolButton {
+                serial,
+                button: 0x14b,
+                state: 1,
+            } => Some(serial),
+            _ => None,
+        })
+        .expect("Missing ToolButton pressed.");
+    assert!(
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::ToolMotion(42.5, 84.25))
+    );
+    assert!(
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::ToolPressure(32768))
+    );
+    assert!(
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::ToolDistance(4096))
+    );
+    assert!(
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::ToolTilt(-12.5, 18.75))
+    );
+    assert!(
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::ToolRotation(90.25))
+    );
+    assert!(
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::ToolSlider(-16384))
+    );
+    assert!(
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::ToolWheel(15.0, 1))
+    );
+    h.app.state.tablet_events.clear();
+
+    // 4. `set_cursor` (custom surface + hide) and `SerialMap` (`xdg_toplevel.move` + `xdg_popup.grab`).
+    let cursor_surf = h.app.create_surface();
+    let cursor_pixels = make_pattern_frame(16, 16, 7);
+    let cursor_buf = h
+        .app
+        .create_shm_buffer(16, 16, wl_shm::Format::Argb8888, &cursor_pixels);
+    cursor_surf.attach(Some(&cursor_buf.wl_buffer), 0, 0);
+    cursor_surf.damage_buffer(0, 0, 16, 16);
+    cursor_surf.commit();
+    h.app.state.tablet_tools[0].set_cursor(remote_prox_serial, Some(&cursor_surf), 4, 8);
+    h.app.state.tablet_tools[0].set_cursor(remote_prox_serial, None, 0, 0);
+    h.app.request_toplevel_move(&tl_a, remote_down_serial);
+    let popup = h.app.create_grabbed_popup(
+        &tl_a.xdg_surface,
+        PopupPlacement {
+            width: 64,
+            height: 48,
+            anchor_x: 10,
+            anchor_y: 10,
+            anchor_w: 20,
+            anchor_h: 20,
+            offset_x: 0,
+            offset_y: 0,
+        },
+        remote_btn_serial,
+    );
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives stylus set_cursor, move, and popup grab with original host serials",
+        |h| {
+            h.host.state.tablet_cursor_requests.len() == 2
+                && !h.host.state.move_requests.is_empty()
+                && !h.host.state.popup_grabs.is_empty()
+        },
+    );
+    assert_eq!(h.host.state.tablet_cursor_requests[0].0, host_prox_serial);
+    assert!(h.host.state.tablet_cursor_requests[0].1.is_some());
+    assert_eq!(h.host.state.tablet_cursor_requests[0].2, 4);
+    assert_eq!(h.host.state.tablet_cursor_requests[0].3, 8);
+    assert_eq!(
+        h.host.state.tablet_cursor_requests[1],
+        (host_prox_serial, None, 0, 0)
+    );
+    assert_eq!(
+        h.host.state.move_requests,
+        vec![(host_a.id(), host_down_serial)]
+    );
+    assert_eq!(h.host.state.popup_grabs[0].1, host_btn_serial);
+    popup.xdg_popup.destroy();
+    popup.xdg_surface.destroy();
+    popup.surface.destroy();
+    cursor_surf.destroy();
+    h.app.flush();
+
+    // End stylus stroke cleanly.
+    let host_btn_up_serial = h.host.next_serial();
+    host_tool.button(
+        host_btn_up_serial,
+        0x14b,
+        host_tablet_tool::ButtonState::Released,
+    );
+    host_tool.up();
+    host_tool.proximity_out();
+    host_tool.frame(1020);
+    h.host.flush_clients();
+    h.pump_until(DEFAULT_TIMEOUT, "App 1 receives stylus stroke end", |h| {
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::ToolFrame(1020))
+    });
+    assert!(h.app.state.tablet_events.contains(&AppTabletEvent::ToolUp));
+    assert!(
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::ToolProximityOut)
+    );
+    h.app.state.tablet_events.clear();
+
+    // 5. Full pad/group/ring/strip/dial + `set_feedback` roundtrip & isolation.
+    let host_pad_enter_serial = h.host.next_serial();
+    let host_mode_serial = h.host.next_serial();
+    host_pad
+        .pad
+        .enter(host_pad_enter_serial, &host_tablet, &host_a);
+    host_pad.groups[0]
+        .group
+        .mode_switch(1030, host_mode_serial, 1);
+    host_pad
+        .pad
+        .button(1031, 0, host_tablet_pad::ButtonState::Pressed);
+    host_pad.groups[0].rings[0].source(host_tablet_ring::Source::Finger);
+    host_pad.groups[0].rings[0].angle(180.5);
+    host_pad.groups[0].rings[0].frame(1032);
+    host_pad.groups[0].strips[0].source(host_tablet_strip::Source::Finger);
+    host_pad.groups[0].strips[0].position(49152);
+    host_pad.groups[0].strips[0].frame(1033);
+    host_pad.groups[0].dials[0].delta(120);
+    host_pad.groups[0].dials[0].frame(1034);
+    h.host.flush_clients();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App 1 receives full pad/ring/strip/dial events",
+        |h| {
+            h.app
+                .state
+                .tablet_events
+                .contains(&AppTabletEvent::PadDialFrame(1034))
+        },
+    );
+    assert!(
+        h.extra_apps[extra_idx].state.tablet_events.is_empty(),
+        "App 2 must stay isolated from App 1 pad events: {:?}",
+        h.extra_apps[extra_idx].state.tablet_events
+    );
+    let remote_mode_serial = h
+        .app
+        .state
+        .tablet_events
+        .iter()
+        .find_map(|e| match *e {
+            AppTabletEvent::PadGroupModeSwitch {
+                time: 1030,
+                serial,
+                mode: 1,
+            } => Some(serial),
+            _ => None,
+        })
+        .expect("Missing PadGroupModeSwitch.");
+    assert!(
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::PadRingAngle(180.5))
+    );
+    assert!(
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::PadStripPosition(49152))
+    );
+    assert!(
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::PadDialDelta(120))
+    );
+
+    h.app.state.tablet_pads[0].set_feedback(0, "Undo".to_string(), remote_mode_serial);
+    h.app.state.tablet_pad_rings[0].set_feedback("Zoom".to_string(), remote_mode_serial);
+    h.app.state.tablet_pad_strips[0].set_feedback("Brush".to_string(), remote_mode_serial);
+    h.app.state.tablet_pad_dials[0].set_feedback("Rotate".to_string(), remote_mode_serial);
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives all 4 pad/ring/strip/dial set_feedback calls with host serial",
+        |h| h.host.state.tablet_feedback_requests.len() == 4,
+    );
+    assert_eq!(
+        h.host.state.tablet_feedback_requests,
+        vec![
+            HostTabletFeedbackRecord::Button {
+                button: 0,
+                description: "Undo".to_string(),
+                serial: host_mode_serial,
+            },
+            HostTabletFeedbackRecord::Ring {
+                description: "Zoom".to_string(),
+                serial: host_mode_serial,
+            },
+            HostTabletFeedbackRecord::Strip {
+                description: "Brush".to_string(),
+                serial: host_mode_serial,
+            },
+            HostTabletFeedbackRecord::Dial {
+                description: "Rotate".to_string(),
+                serial: host_mode_serial,
+            },
+        ]
+    );
+    h.app.state.tablet_events.clear();
+
+    // End pad focus cleanly, then remove pad, tool, and tablet on host.
+    let host_pad_leave_serial = h.host.next_serial();
+    host_pad.groups[0].rings[0].stop();
+    host_pad.groups[0].rings[0].frame(1040);
+    host_pad.groups[0].strips[0].stop();
+    host_pad.groups[0].strips[0].frame(1041);
+    host_pad
+        .pad
+        .button(1042, 0, host_tablet_pad::ButtonState::Released);
+    host_pad.pad.leave(host_pad_leave_serial, &host_a);
+    host_pad.pad.removed();
+    host_tool.removed();
+    host_tablet.removed();
+    h.host.flush_clients();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "Both apps observe removed events and host sees RAII destroys",
+        |h| {
+            let app1_removed = h
+                .app
+                .state
+                .tablet_events
+                .iter()
+                .any(|e| matches!(e, AppTabletEvent::PadRemoved(_)))
+                && h.app
+                    .state
+                    .tablet_events
+                    .iter()
+                    .any(|e| matches!(e, AppTabletEvent::ToolRemoved(_)))
+                && h.app
+                    .state
+                    .tablet_events
+                    .iter()
+                    .any(|e| matches!(e, AppTabletEvent::TabletRemoved(_)));
+            let app2_removed = h.extra_apps[extra_idx]
+                .state
+                .tablet_events
+                .iter()
+                .any(|e| matches!(e, AppTabletEvent::PadRemoved(_)))
+                && h.extra_apps[extra_idx]
+                    .state
+                    .tablet_events
+                    .iter()
+                    .any(|e| matches!(e, AppTabletEvent::ToolRemoved(_)))
+                && h.extra_apps[extra_idx]
+                    .state
+                    .tablet_events
+                    .iter()
+                    .any(|e| matches!(e, AppTabletEvent::TabletRemoved(_)));
+            app1_removed
+                && app2_removed
+                && h.host.state.tablet_pad_dial_destroyed == 1
+                && h.host.state.tablet_pad_strip_destroyed == 1
+                && h.host.state.tablet_pad_ring_destroyed == 1
+                && h.host.state.tablet_pad_group_destroyed == 1
+                && h.host.state.tablet_pad_destroyed == 1
+                && h.host.state.tablet_tool_destroyed == 1
+                && h.host.state.tablet_destroyed == 1
+        },
+    );
+
+    tl_a.destroy();
+    tl_b.destroy();
+    h.app.flush();
+    h.extra_apps[extra_idx].flush();
+    h.pump_until(DEFAULT_TIMEOUT, "windows torn down", |h| {
+        h.host.toplevel_count() == 0
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_tablet_v2_detach_and_reconnect_cleanup() {
+    let mut h = E2eHarness::with_mock_host(
+        "zwp-tablet-v2-detach-reconnect",
+        ClientOptions::default(),
+        MockHost::with_tablet(Some(2)),
+    );
+    h.app.bind_tablet_seat(2);
+    h.roundtrip_app();
+
+    let toplevel = h.app.create_toplevel(
+        "Tablet Detach Reconnect",
+        "org.wprs.e2e.tablet.lifecycle",
+        None,
+    );
+    let xdg_id = toplevel.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "initial configure", |h| {
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == xdg_id)
+    });
+    let serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == xdg_id)
+        .unwrap()
+        .serial;
+    let frame = make_pattern_frame(160, 120, 53);
+    let buf = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame);
+    toplevel.xdg_surface.ack_configure(serial);
+    toplevel.xdg_surface.set_window_geometry(0, 0, 160, 120);
+    toplevel.surface.attach(Some(&buf.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 160, 120);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "toplevel mapped", |h| {
+        h.host.toplevel_count() == 1
+    });
+    let host_surface = h.host.state.toplevels[0].wl_surface().clone();
+
+    let host_tablet = h.host.create_tablet();
+    host_tablet.name("Host1 Tablet".to_string());
+    host_tablet.done();
+    let host_tool = h.host.create_tablet_tool();
+    host_tool._type(host_tablet_tool::Type::Pen);
+    host_tool.done();
+    let host_pad = h
+        .host
+        .create_tablet_pad("/dev/input/event20", 2, &[(vec![0, 1], 1, 1, 0, 1)]);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App receives host 1 tablet/tool/pad",
+        |h| {
+            h.app
+                .state
+                .tablet_events
+                .contains(&AppTabletEvent::TabletDone)
+                && h.app
+                    .state
+                    .tablet_events
+                    .contains(&AppTabletEvent::ToolDone)
+                && h.app.state.tablet_events.contains(&AppTabletEvent::PadDone)
+        },
+    );
+    h.app.state.tablet_events.clear();
+
+    // Enter stylus stroke + active pad ring/strip/button.
+    let s1 = h.host.next_serial();
+    let s2 = h.host.next_serial();
+    let s3 = h.host.next_serial();
+    let s4 = h.host.next_serial();
+    host_tool.proximity_in(s1, &host_tablet, &host_surface);
+    host_tool.down(s2);
+    host_tool.button(s3, 0x14b, host_tablet_tool::ButtonState::Pressed);
+    host_tool.frame(2000);
+    host_pad.pad.enter(s4, &host_tablet, &host_surface);
+    host_pad
+        .pad
+        .button(2001, 0, host_tablet_pad::ButtonState::Pressed);
+    host_pad.groups[0].rings[0].angle(45.0);
+    host_pad.groups[0].rings[0].frame(2002);
+    host_pad.groups[0].strips[0].position(12345);
+    host_pad.groups[0].strips[0].frame(2003);
+    h.host.flush_clients();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App observes active stroke and pad focus",
+        |h| {
+            h.app
+                .state
+                .tablet_events
+                .contains(&AppTabletEvent::ToolFrame(2000))
+                && h.app
+                    .state
+                    .tablet_events
+                    .contains(&AppTabletEvent::PadStripFrame(2003))
+        },
+    );
+    h.app.state.tablet_events.clear();
+
+    // 1. Detach `wprsc`: tears down active focus AND emits `removed` on all host 1 devices.
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc disconnect removes all host 1 tablet/tool/pad devices",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.server.state().tablet_manager_state.tablet_count() == 0
+                && h.server.state().tablet_manager_state.tool_count() == 0
+                && h.server.state().tablet_manager_state.pad_count() == 0
+                && h.app.state.tablet_events.contains(&AppTabletEvent::ToolUp)
+                && h.app
+                    .state
+                    .tablet_events
+                    .contains(&AppTabletEvent::ToolProximityOut)
+                && h.app
+                    .state
+                    .tablet_events
+                    .contains(&AppTabletEvent::PadRingStop)
+                && h.app
+                    .state
+                    .tablet_events
+                    .contains(&AppTabletEvent::PadStripStop)
+                && h.app
+                    .state
+                    .tablet_events
+                    .iter()
+                    .any(|e| matches!(e, AppTabletEvent::PadLeave { .. }))
+                && h.app
+                    .state
+                    .tablet_events
+                    .iter()
+                    .any(|e| matches!(e, AppTabletEvent::PadRemoved(_)))
+                && h.app
+                    .state
+                    .tablet_events
+                    .iter()
+                    .any(|e| matches!(e, AppTabletEvent::ToolRemoved(_)))
+                && h.app
+                    .state
+                    .tablet_events
+                    .iter()
+                    .any(|e| matches!(e, AppTabletEvent::TabletRemoved(_)))
+        },
+    );
+    h.app.state.tablet_events.clear();
+
+    // 2. Reconnect to a fresh host with a new tablet: zero ghost tablets, live input works.
+    h.reconnect_client_on_host(ClientOptions::default(), MockHost::with_tablet(Some(2)));
+    h.pump_until(DEFAULT_TIMEOUT, "toplevel resyncs on host 2", |h| {
+        h.host.toplevel_count() == 1 && h.host.toplevel_buffer(0).is_some()
+    });
+    let host2_surface = h.host.state.toplevels[0].wl_surface().clone();
+
+    let host2_tablet = h.host.create_tablet();
+    host2_tablet.name("Huion Kamvas".to_string());
+    host2_tablet.done();
+    let host2_tool = h.host.create_tablet_tool();
+    host2_tool._type(host_tablet_tool::Type::Airbrush);
+    host2_tool.done();
+    h.host.flush_clients();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App receives host 2 tablet and tool with zero ghosts",
+        |h| {
+            h.server.state().tablet_manager_state.tablet_count() == 1
+                && h.server.state().tablet_manager_state.tool_count() == 1
+                && h.server.state().tablet_manager_state.pad_count() == 0
+                && h.app
+                    .state
+                    .tablet_events
+                    .contains(&AppTabletEvent::TabletDone)
+                && h.app
+                    .state
+                    .tablet_events
+                    .contains(&AppTabletEvent::ToolDone)
+        },
+    );
+    assert!(
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::TabletName("Huion Kamvas".to_string()))
+    );
+    assert!(
+        !h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::TabletName("Host1 Tablet".to_string()))
+    );
+    h.app.state.tablet_events.clear();
+
+    let s_h2 = h.host.next_serial();
+    host2_tool.proximity_in(s_h2, &host2_tablet, &host2_surface);
+    host2_tool.motion(77.25, 88.75);
+    host2_tool.frame(3000);
+    h.host.flush_clients();
+    h.pump_until(DEFAULT_TIMEOUT, "App receives host 2 stylus motion", |h| {
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::ToolFrame(3000))
+    });
+    assert!(
+        h.app
+            .state
+            .tablet_events
+            .contains(&AppTabletEvent::ToolMotion(77.25, 88.75))
+    );
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host 2 tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_tablet_v2_missing_host_global_degrades_gracefully() {
+    let mut h = E2eHarness::with_mock_host(
+        "zwp-tablet-v2-missing-host",
+        ClientOptions::default(),
+        MockHost::with_tablet(None),
+    );
+    assert_eq!(h.app.tablet_manager_advertised_version(), Some(2));
+
+    let toplevel = h
+        .app
+        .create_toplevel("No Tablet Host", "org.wprs.e2e.tablet.missing", None);
+    let xdg_id = toplevel.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "initial configure arrives", |h| {
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == xdg_id)
+    });
+    let serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == xdg_id)
+        .unwrap()
+        .serial;
+    let frame1 = make_pattern_frame(160, 120, 61);
+    let buf1 = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame1);
+    toplevel.xdg_surface.ack_configure(serial);
+    toplevel.xdg_surface.set_window_geometry(0, 0, 160, 120);
+    toplevel.surface.attach(Some(&buf1.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 160, 120);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "initial frame rendered on host", |h| {
+        h.host.toplevel_count() == 1
+            && h.host
+                .toplevel_buffer(0)
+                .is_some_and(|b| b.pixels == frame1)
+    });
+
+    h.app.bind_tablet_seat(2);
+    h.roundtrip_app();
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert!(h.app.state.tablet_events.is_empty());
+    assert_eq!(h.server.state().tablet_manager_state.tablet_count(), 0);
+    assert_eq!(h.server.state().tablet_manager_state.tool_count(), 0);
+    assert_eq!(h.server.state().tablet_manager_state.pad_count(), 0);
+
+    h.app.destroy_tablet_seat_and_manager();
+    h.roundtrip_app();
+
+    // Verify normal pointer + rendering keep working cleanly.
+    let host_surface = h.host.state.toplevels[0].wl_surface().clone();
+    h.host.pointer_motion(&host_surface, 25.0, 35.0);
+    h.pump_until(DEFAULT_TIMEOUT, "pointer works without host tablet", |h| {
+        h.app
+            .state
+            .pointer_events
+            .iter()
+            .any(|e| matches!(e, AppPointerEvent::Enter { .. }))
+    });
+    let frame2 = make_pattern_frame(160, 120, 67);
+    let _buf2 = commit_toplevel_frame(&mut h, &toplevel, 160, 120, (0, 0, 160, 120), &frame2, 2);
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Second frame missing.")
+            .pixels,
+        frame2,
+    );
 
     toplevel.destroy();
     h.app.flush();
