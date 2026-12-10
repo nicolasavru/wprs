@@ -57,6 +57,11 @@ use std::thread;
 #[cfg(feature = "dmabuf")]
 use std::thread::JoinHandle;
 
+#[cfg(feature = "vulkan")]
+use std::time::Duration;
+#[cfg(feature = "vulkan")]
+use std::time::Instant;
+
 #[cfg(feature = "dmabuf")]
 use nix::libc;
 #[cfg(feature = "dmabuf")]
@@ -213,6 +218,18 @@ use wprs_proto::serialization::wayland::MAX_LOCAL_DMABUF_FORMATS;
 use wprs_proto::serialization::wayland::WlSurfaceId;
 use crate::server::PendingDamage;
 use crate::server::WprsServerState;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::VulkanComputeContext;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::VulkanComputeEngine;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::VulkanDirtyFrame;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::VulkanDirtyPatch;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::VulkanFrameOutcome;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::pipeline::vk_format_for_fourcc;
 
 /// Pixel rectangle in buffer coordinates selected for GLES readback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -586,6 +603,137 @@ impl DmabufCpuBacking {
         }
         Ok(())
     }
+
+    #[cfg(feature = "vulkan")]
+    fn splice_vulkan_patch(
+        dst_pixels: &mut [u8],
+        metadata: BufferMetadata,
+        patch: &VulkanDirtyPatch,
+        packed_pixels: &[u8],
+    ) -> Result<usize> {
+        let rect = patch.rect;
+        let expected_len = rect
+            .byte_len()
+            .context(loc!(), "Vulkan dirty patch byte length overflow.")?;
+        if patch.staging_len != expected_len {
+            bail!(
+                "Vulkan dirty patch staging_len {} != expected {expected_len}.",
+                patch.staging_len
+            );
+        }
+        let end_x = rect
+            .x
+            .checked_add(rect.w)
+            .context(loc!(), "Vulkan dirty patch x + w overflow.")?;
+        let end_y = rect
+            .y
+            .checked_add(rect.h)
+            .context(loc!(), "Vulkan dirty patch y + h overflow.")?;
+        if rect.x < 0
+            || rect.y < 0
+            || rect.w <= 0
+            || rect.h <= 0
+            || end_x > metadata.width
+            || end_y > metadata.height
+        {
+            bail!(
+                "Vulkan dirty patch rect {rect:?} exceeds buffer bounds {}x{}.",
+                metadata.width,
+                metadata.height
+            );
+        }
+        let staging_end = patch
+            .staging_offset
+            .checked_add(patch.staging_len)
+            .context(loc!(), "Vulkan dirty patch staging range overflow.")?;
+        if staging_end > packed_pixels.len() {
+            bail!(
+                "Vulkan dirty patch range {}..{staging_end} exceeds packed staging len {}.",
+                patch.staging_offset,
+                packed_pixels.len()
+            );
+        }
+
+        let dst_stride = metadata.stride as usize;
+        let src_row_bytes = (rect.w as usize) * 4;
+        let x_byte_offset = (rect.x as usize) * 4;
+        let patch_bytes = &packed_pixels[patch.staging_offset..staging_end];
+        for row in 0..(rect.h as usize) {
+            let src_start = row * src_row_bytes;
+            let dst_start = ((rect.y as usize) + row) * dst_stride + x_byte_offset;
+            dst_pixels[dst_start..dst_start + src_row_bytes]
+                .copy_from_slice(&patch_bytes[src_start..src_start + src_row_bytes]);
+        }
+        Ok((rect.w as usize) * (rect.h as usize))
+    }
+
+    /// Creates a fresh full-frame CPU backing by splicing all patches from a
+    /// full-frame [`VulkanDirtyFrame`], verifying complete pixel coverage.
+    #[cfg(feature = "vulkan")]
+    pub fn new_from_vulkan_patches(
+        metadata: BufferMetadata,
+        frame: &VulkanDirtyFrame,
+    ) -> Result<Self> {
+        let total_pixels = metadata.validate().location(loc!())?;
+        let expected_stride = metadata
+            .width
+            .checked_mul(4)
+            .context(loc!(), "CPU backing stride overflow.")?;
+        if metadata.stride != expected_stride {
+            bail!(
+                "DmabufCpuBacking requires tightly packed stride {} (got {}).",
+                expected_stride,
+                metadata.stride
+            );
+        }
+        let expected_len = total_pixels
+            .checked_mul(4)
+            .context(loc!(), "CPU backing byte length overflow.")?;
+        let mut pixels = vec![0u8; expected_len];
+        let mut covered_pixels = 0usize;
+        for patch in &frame.patches {
+            let written =
+                Self::splice_vulkan_patch(&mut pixels, metadata, patch, &frame.packed_pixels)?;
+            covered_pixels = covered_pixels
+                .checked_add(written)
+                .context(loc!(), "Vulkan full-frame pixel coverage overflow.")?;
+        }
+        if covered_pixels != total_pixels {
+            bail!(
+                "Full-frame Vulkan readback covered {covered_pixels} pixels (expected {total_pixels})."
+            );
+        }
+        Ok(Self { metadata, pixels })
+    }
+
+    /// Splices compacted dirty quadrant patches from Vulkan compute readback
+    /// into `self`.
+    ///
+    /// Returns `Ok(None)` when `self` was replaced (resize or format change,
+    /// requiring full scan damage), or `Ok(Some(rects))` with exact tight
+    /// dirty buffer-space rectangles spliced into the existing backing.
+    #[cfg(feature = "vulkan")]
+    pub fn apply_vulkan_patches(
+        &mut self,
+        metadata: BufferMetadata,
+        frame: &VulkanDirtyFrame,
+    ) -> Result<Option<Vec<Rectangle<i32>>>> {
+        if !self.matches(metadata) {
+            *self = Self::new_from_vulkan_patches(metadata, frame)?;
+            return Ok(None);
+        }
+        let mut rects = Vec::with_capacity(frame.patches.len());
+        for patch in &frame.patches {
+            Self::splice_vulkan_patch(&mut self.pixels, metadata, patch, &frame.packed_pixels)?;
+            rects.push(Rectangle::new(
+                patch.rect.x,
+                patch.rect.y,
+                patch.rect.w,
+                patch.rect.h,
+            ));
+        }
+        Ok(Some(rects))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -704,7 +852,7 @@ impl WprsSyncobjTimeline {
     }
 
     #[cfg(feature = "dmabuf")]
-    fn query_signalled_point(&self) -> io::Result<Option<u64>> {
+    fn query_point(&self, last_submitted: bool) -> io::Result<Option<u64>> {
         let Some(hardware) = self.inner.hardware.as_ref() else {
             return Ok(None);
         };
@@ -714,7 +862,7 @@ impl WprsSyncobjTimeline {
             .upgrade()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         let mut points = [0u64];
-        device.syncobj_timeline_query(&[ctx.syncobj], &mut points, false)?;
+        device.syncobj_timeline_query(&[ctx.syncobj], &mut points, last_submitted)?;
         Ok(Some(points[0]))
     }
 }
@@ -823,19 +971,96 @@ impl WprsSyncobjPoint {
     /// DRM device).
     #[cfg(feature = "dmabuf")]
     pub(crate) fn is_signaled(&self) -> bool {
-        match self.timeline.query_signalled_point() {
+        match self.timeline.query_point(false) {
             Ok(Some(point)) => point >= self.point,
             Ok(None) => true,
             Err(_) => false,
         }
     }
 
+    /// Returns whether a `dma_fence` has been materialized (submitted) at this
+    /// timeline point on the hardware device (or `true` in passthrough-only
+    /// mode).
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn is_submitted(&self) -> bool {
+        match self.timeline.query_point(true) {
+            Ok(Some(point)) => point >= self.point,
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Exports this materialized timeline point's `dma_fence` as a `sync_file`
+    /// fd suitable for `VK_KHR_external_semaphore_fd` (`SYNC_FD`, `TEMPORARY`).
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn export_sync_file(&self) -> io::Result<Option<OwnedFd>> {
+        let Some(hardware) = self.timeline.inner.hardware.as_ref() else {
+            return Ok(None);
+        };
+        let ctx = hardware.lock().unwrap();
+        let device = ctx
+            .device
+            .upgrade()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let tmp = device.create_syncobj(false)?;
+        let res = device
+            .syncobj_timeline_transfer(ctx.syncobj, tmp, self.point, 0)
+            .and_then(|()| device.syncobj_to_fd(tmp, true));
+        let _ = device.destroy_syncobj(tmp);
+        res.map(Some)
+    }
+
+    /// Blocks with a bounded timeout on the readback worker thread until this
+    /// timeline point signals via `drmSyncobjEventfd` (used only as a fallback
+    /// when `export_sync_file()` fails or Vulkan falls back to EGL/GLES).
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn wait_signaled_on_worker(&self) {
+        if self.is_signaled() {
+            return;
+        }
+        let Some(hardware) = self.timeline.inner.hardware.as_ref() else {
+            return;
+        };
+        let fd = match rustix::event::eventfd(
+            0,
+            rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
+        ) {
+            Ok(fd) => Arc::new(fd),
+            Err(err) => {
+                warn!(
+                    ?err,
+                    "Failed to create eventfd for fallback DRM syncobj acquire wait."
+                );
+                return;
+            },
+        };
+        {
+            let mut ctx = hardware.lock().unwrap();
+            let Some(device) = ctx.device.upgrade() else {
+                return;
+            };
+            if let Err(err) = device.syncobj_eventfd(ctx.syncobj, self.point, fd.as_fd(), false) {
+                warn!(
+                    ?err,
+                    "Failed to register fallback drmSyncobjEventfd wait on worker thread."
+                );
+                return;
+            }
+            ctx.event_fds
+                .retain(|(_, existing)| existing.upgrade().is_some());
+            ctx.event_fds.push((self.point, Arc::downgrade(&fd)));
+        }
+        wait_sync_file_fd(fd.as_fd());
+    }
+
     /// Creates a `calloop` blocker for waiting on this acquire point on a
-    /// hardware DRM device, or returns `Ok(None)` when operating in
-    /// passthrough-only mode.
+    /// hardware DRM device (`wait_available = false` waits until signaled;
+    /// `wait_available = true` waits until materialized for GPU semaphore
+    /// import), or returns `Ok(None)` when operating in passthrough-only mode.
     #[cfg(feature = "dmabuf")]
-    pub(crate) fn generate_blocker(
+    pub(crate) fn generate_blocker_with_mode(
         &self,
+        wait_available: bool,
     ) -> io::Result<Option<(WprsSyncobjBlocker, WprsSyncobjSource)>> {
         let Some(hardware) = self.timeline.inner.hardware.as_ref() else {
             return Ok(None);
@@ -849,7 +1074,7 @@ impl WprsSyncobjPoint {
             .device
             .upgrade()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        device.syncobj_eventfd(ctx.syncobj, self.point, fd.as_fd(), false)?;
+        device.syncobj_eventfd(ctx.syncobj, self.point, fd.as_fd(), wait_available)?;
 
         let fd = Arc::new(fd);
         ctx.event_fds
@@ -1374,6 +1599,22 @@ pub(crate) struct PendingDmabufCommit {
     pub(crate) acquire_point: Option<WprsSyncobjPoint>,
 }
 
+/// Result of applying a completed worker-thread readback into
+/// [`SurfaceDmabufState`].
+#[cfg(feature = "dmabuf")]
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum AppliedReadback {
+    /// Readback belonged to a superseded surface generation and was discarded.
+    Stale,
+    /// GPU compute diff found zero dirty quadrants relative to VRAM shadow.
+    #[cfg(feature = "vulkan")]
+    Unchanged,
+    /// Full-frame pixel backing was created or replaced.
+    Full,
+    /// Partial pixel rectangles were spliced into the existing CPU backing.
+    Rects(Vec<Rectangle<i32>>),
+}
+
 /// Per-surface dmabuf CPU backing, generation counter, local-passthrough
 /// weak-resync handle, and pending readback state stored inside
 /// [`crate::server::TrackedSurfaceState`].
@@ -1381,13 +1622,16 @@ pub(crate) struct PendingDmabufCommit {
 pub(crate) struct SurfaceDmabufState {
     /// Incremented whenever the surface detaches, switches to a non-dmabuf
     /// buffer (`wl_shm` / `SinglePixelBuffer`), or is destroyed so any older
-    /// in-flight GLES readback discards its stale pixels on return.
+    /// in-flight GLES/Vulkan readback discards its stale pixels on return.
     pub(crate) generation: u64,
-    /// Tightly packed CPU pixel mirror of the last completed GLES readback.
+    /// Tightly packed CPU pixel mirror of the last completed readback.
     pub(crate) cpu_backing: Option<DmabufCpuBacking>,
     /// Active `"wprsd-gl-readback"` job ID for this surface, if any.
     pub(crate) readback_in_flight: Option<u64>,
-    /// Latest unread dmabuf commit awaiting local passthrough or GLES readback.
+    /// Whether this surface has ever dispatched a hardware readback since the
+    /// last clear (used to avoid waking the worker for pure `wl_shm` surfaces).
+    pub(crate) had_gpu_readback: bool,
+    /// Latest unread dmabuf commit awaiting local passthrough or readback.
     pub(crate) pending_dmabuf: Option<PendingDmabufCommit>,
     /// Weak reference to the latest dmabuf forwarded via zero-copy local
     /// passthrough so a subsequent remote SSH attach can read it back with
@@ -1395,7 +1639,7 @@ pub(crate) struct SurfaceDmabufState {
     /// disconnect.
     pub(crate) last_local_dmabuf: Option<(WeakDmabuf, BufferMetadata)>,
     /// Buffer-space damage accumulated relative to `cpu_backing` for the next
-    /// GLES readback.
+    /// readback.
     pub(crate) readback_damage: PendingDamage,
 }
 
@@ -1404,24 +1648,35 @@ impl SurfaceDmabufState {
     /// (called on unmap, switch to `wl_shm` / `SinglePixelBuffer`, or surface
     /// destruction). Any superseded `pending_dmabuf` immediately releases its
     /// `WlBuffer` and signals its `WprsSyncobjPoint` via RAII drop.
-    pub(crate) fn clear(&mut self) {
+    ///
+    /// Returns whether this surface previously dispatched GPU readbacks (so
+    /// callers can notify the Vulkan worker to destroy its VRAM shadow).
+    pub(crate) fn clear(&mut self) -> bool {
+        let had_gpu = std::mem::replace(&mut self.had_gpu_readback, false);
         self.generation = self.generation.wrapping_add(1);
         self.cpu_backing = None;
         self.readback_in_flight = None;
         self.pending_dmabuf = None;
         self.last_local_dmabuf = None;
         self.readback_damage = PendingDamage::None;
+        had_gpu
     }
 
-    /// Clears stale GLES readback state when transitioning to zero-copy local
+    /// Clears stale readback state when transitioning to zero-copy local
     /// passthrough while recording `weak` for future remote-attach fallback.
-    pub(crate) fn on_local_passthrough_sent(&mut self, weak: WeakDmabuf, metadata: BufferMetadata) {
+    pub(crate) fn on_local_passthrough_sent(
+        &mut self,
+        weak: WeakDmabuf,
+        metadata: BufferMetadata,
+    ) -> bool {
+        let had_gpu = std::mem::replace(&mut self.had_gpu_readback, false);
         self.generation = self.generation.wrapping_add(1);
         self.cpu_backing = None;
         self.readback_in_flight = None;
         self.pending_dmabuf = None;
         self.readback_damage = PendingDamage::None;
         self.last_local_dmabuf = Some((weak, metadata));
+        had_gpu
     }
 
     /// Returns whether `cpu_backing` exists and matches `metadata`.
@@ -1433,8 +1688,9 @@ impl SurfaceDmabufState {
             .is_some_and(|backing| backing.matches(metadata))
     }
 
-    /// Applies completed readback pixels into `cpu_backing` when `generation`
-    /// still matches, returning whether the readback was current (not stale).
+    /// Applies completed GLES readback pixels into `cpu_backing` when
+    /// `generation` still matches, returning whether the readback was current
+    /// (not stale).
     #[cfg(any(feature = "dmabuf", test))]
     pub(crate) fn apply_completed_readback(
         &mut self,
@@ -1462,6 +1718,38 @@ impl SurfaceDmabufState {
             },
         }
         Ok(true)
+    }
+
+    /// Applies a completed Vulkan compute diff/pack outcome into `cpu_backing`
+    /// when `generation` still matches.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn apply_completed_vulkan_readback(
+        &mut self,
+        job_id: u64,
+        generation: u64,
+        metadata: BufferMetadata,
+        outcome: VulkanFrameOutcome,
+    ) -> Result<AppliedReadback> {
+        if self.readback_in_flight == Some(job_id) {
+            self.readback_in_flight = None;
+        }
+        if generation != self.generation {
+            return Ok(AppliedReadback::Stale);
+        }
+        match outcome {
+            VulkanFrameOutcome::Unchanged => Ok(AppliedReadback::Unchanged),
+            VulkanFrameOutcome::Dirty(frame) => match self.cpu_backing.as_mut() {
+                Some(backing) => match backing.apply_vulkan_patches(metadata, &frame)? {
+                    Some(rects) => Ok(AppliedReadback::Rects(rects)),
+                    None => Ok(AppliedReadback::Full),
+                },
+                None => {
+                    self.cpu_backing =
+                        Some(DmabufCpuBacking::new_from_vulkan_patches(metadata, &frame)?);
+                    Ok(AppliedReadback::Full)
+                },
+            },
+        }
     }
 
     /// Handles a failed GLES readback job: clears `readback_in_flight` and
@@ -2031,6 +2319,35 @@ fn is_fd_readable_now(fd: BorrowedFd<'_>) -> bool {
     matches!(poll(&mut pfd, PollTimeout::ZERO), Ok(n) if n > 0)
 }
 
+/// Waits with a bounded timeout for an exported `sync_file` fd to signal
+/// (`POLLIN`), used only when falling back from GPU semaphore wait to CPU wait
+/// on the worker thread.
+#[cfg(feature = "vulkan")]
+pub(crate) fn wait_sync_file_fd(fd: BorrowedFd<'_>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            warn!("Timed out waiting for explicit sync_file acquire fence on fallback path.");
+            return;
+        }
+        let timeout_ms = remaining.as_millis().min(5_000) as u16;
+        let mut pfd = [PollFd::new(fd, PollFlags::POLLIN)];
+        match poll(&mut pfd, PollTimeout::from(timeout_ms)) {
+            Ok(n) if n > 0 => return,
+            Ok(_) => {
+                warn!("Timed out polling explicit sync_file acquire fence on fallback path.");
+                return;
+            },
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(err) => {
+                warn!(?err, "poll() failed on explicit sync_file acquire fence.");
+                return;
+            },
+        }
+    }
+}
+
 /// Smithay compositor [`Blocker`] released once all exported implicit-sync
 /// `sync_file` descriptors become readable.
 #[cfg(feature = "dmabuf")]
@@ -2261,7 +2578,24 @@ pub(crate) fn attach_dmabuf_fence_blocker(
             if acquire_point.is_signaled() {
                 return;
             }
-            match acquire_point.generate_blocker() {
+            #[cfg(feature = "vulkan")]
+            let wait_available_for_gpu = !local_passthrough_eligible
+                && state
+                    .dmabuf_backend
+                    .as_ref()
+                    .is_some_and(DmabufBackend::vulkan_active);
+            #[cfg(not(feature = "vulkan"))]
+            let wait_available_for_gpu = false;
+
+            // When Vulkan compute is active and the acquire fence is already
+            // materialized in the kernel, skip CPU blocking and let Vulkan's
+            // `VK_KHR_external_semaphore_fd` wait directly on the GPU queue.
+            #[cfg(feature = "vulkan")]
+            if wait_available_for_gpu && acquire_point.is_submitted() {
+                return;
+            }
+
+            match acquire_point.generate_blocker_with_mode(wait_available_for_gpu) {
                 Ok(Some((blocker, source))) => {
                     if let Err(err) = state.lh.insert_source(source, move |_, _, data| {
                         let dh = data.dh.clone();
@@ -2620,6 +2954,36 @@ fn readback_dmabuf_with_renderer(
     result
 }
 
+/// Payload returned by `"wprsd-gl-readback"` for a completed dmabuf readback.
+#[cfg(feature = "dmabuf")]
+pub(crate) enum DmabufReadbackPayload {
+    /// GLES full or damage-cropped tightly packed BGRA8/BGRX8 pixel rectangle.
+    GlesRect {
+        rect: DmabufReadRect,
+        pixels: Vec<u8>,
+    },
+    /// Headless Vulkan compute VRAM diff/scan/pack outcome.
+    #[cfg(feature = "vulkan")]
+    Vulkan(VulkanFrameOutcome),
+}
+
+#[cfg(feature = "vulkan")]
+pub(crate) struct SignalSyncobjOnDrop(pub(crate) Option<WprsSyncobjPoint>);
+
+#[cfg(feature = "vulkan")]
+impl Drop for SignalSyncobjOnDrop {
+    fn drop(&mut self) {
+        if let Some(rp) = self.0.take()
+            && let Err(err) = rp.signal()
+        {
+            warn!(
+                ?err,
+                "Failed to signal DRM syncobj release point on readback worker."
+            );
+        }
+    }
+}
+
 /// Work item submitted from `wprsd`'s compositor thread to `"wprsd-gl-readback"`.
 #[cfg(feature = "dmabuf")]
 pub(crate) struct DmabufReadbackJob {
@@ -2629,6 +2993,14 @@ pub(crate) struct DmabufReadbackJob {
     pub(crate) dmabuf: Dmabuf,
     pub(crate) metadata: BufferMetadata,
     pub(crate) read_rect: DmabufReadRect,
+    #[cfg(feature = "vulkan")]
+    pub(crate) force_full: bool,
+    #[cfg(feature = "vulkan")]
+    pub(crate) damage_rects: Option<Vec<Rectangle<i32>>>,
+    #[cfg(feature = "vulkan")]
+    pub(crate) acquire_point: Option<WprsSyncobjPoint>,
+    #[cfg(feature = "vulkan")]
+    pub(crate) release_point: SignalSyncobjOnDrop,
 }
 
 /// Completed readback result sent from `"wprsd-gl-readback"` back to `wprsd`'s
@@ -2639,16 +3011,15 @@ pub(crate) struct DmabufReadbackDone {
     pub(crate) surface_id: WlSurfaceId,
     pub(crate) generation: u64,
     pub(crate) metadata: BufferMetadata,
-    pub(crate) read_rect: DmabufReadRect,
-    pub(crate) pixels: Result<Vec<u8>>,
+    pub(crate) payload: Result<DmabufReadbackPayload>,
 }
 
 /// Main-thread lifecycle record for an active `"wprsd-gl-readback"` job.
 ///
 /// Holds `release` strictly on the compositor thread until `DmabufReadbackDone`
 /// arrives (or until `DmabufBackend` joins the worker on shutdown), ensuring
-/// `release_point.signal()` and `wl_buffer.release()` never fire while GLES is
-/// still reading the `Dmabuf`.
+/// `wl_buffer.release()` (and any main-thread `release_point`) never fires
+/// while the GPU is still reading the `Dmabuf`.
 #[cfg(feature = "dmabuf")]
 pub(crate) struct InFlightDmabufReadback {
     pub(crate) surface_id: WlSurfaceId,
@@ -2656,8 +3027,26 @@ pub(crate) struct InFlightDmabufReadback {
 }
 
 #[cfg(feature = "dmabuf")]
+enum DmabufWorkerCommand {
+    Readback(DmabufReadbackJob),
+    #[cfg(feature = "vulkan")]
+    DestroySurface(WlSurfaceId),
+    #[cfg(feature = "vulkan")]
+    DestroyBuffer(WeakDmabuf),
+}
+
+#[cfg(feature = "dmabuf")]
+struct WorkerInitInfo {
+    formats: FormatSet,
+    #[cfg(feature = "vulkan")]
+    vulkan_device_name: Option<String>,
+    #[cfg(feature = "vulkan")]
+    vulkan_staging_cached: bool,
+}
+
+#[cfg(feature = "dmabuf")]
 struct DmabufReadbackWorker {
-    job_tx: Option<mpsc::Sender<DmabufReadbackJob>>,
+    cmd_tx: Option<mpsc::Sender<DmabufWorkerCommand>>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -2698,21 +3087,20 @@ fn init_worker_gles_renderer(egl_device: EGLDevice) -> Result<(GlesRenderer, For
 impl DmabufReadbackWorker {
     fn spawn(
         egl_device: EGLDevice,
+        drm_dev_id: libc::dev_t,
         done_tx: calloop_channel::Sender<DmabufReadbackDone>,
-    ) -> Result<(Self, FormatSet)> {
-        let (job_tx, job_rx) = mpsc::channel::<DmabufReadbackJob>();
-        let (init_tx, init_rx) = mpsc::sync_channel::<Result<FormatSet>>(1);
+    ) -> Result<(Self, WorkerInitInfo)> {
+        #[cfg(not(feature = "vulkan"))]
+        let _ = drm_dev_id;
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<DmabufWorkerCommand>();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<WorkerInitInfo>>(1);
 
         let join_handle = thread::Builder::new()
             .name("wprsd-gl-readback".to_string())
             .spawn(move || {
-                let mut renderer = match init_worker_gles_renderer(egl_device) {
-                    Ok((renderer, formats)) => {
-                        if init_tx.send(Ok(formats)).is_err() {
-                            return;
-                        }
-                        renderer
-                    },
+                let (mut renderer, formats) = match init_worker_gles_renderer(egl_device) {
+                    Ok(pair) => pair,
                     Err(err) => {
                         // Main thread may already have exited; ignore send error.
                         let _ = init_tx.send(Err(err));
@@ -2720,32 +3108,176 @@ impl DmabufReadbackWorker {
                     },
                 };
 
+                #[cfg(feature = "vulkan")]
+                let mut vulkan_engine = match VulkanComputeContext::new_hardware(drm_dev_id)
+                    .and_then(VulkanComputeEngine::new)
+                {
+                    Ok(engine) => Some(engine),
+                    Err(err) => {
+                        info!(
+                            reason = %format!("{err:#}"),
+                            "Hardware Vulkan 1.2+ compute unavailable on DRM render node; falling back to EGL/GLES DMA-BUF readback."
+                        );
+                        None
+                    },
+                };
+
+                let init_info = WorkerInitInfo {
+                    formats,
+                    #[cfg(feature = "vulkan")]
+                    vulkan_device_name: vulkan_engine
+                        .as_ref()
+                        .map(|e| e.device_name().to_string()),
+                    #[cfg(feature = "vulkan")]
+                    vulkan_staging_cached: vulkan_engine
+                        .as_ref()
+                        .is_some_and(VulkanComputeEngine::staging_is_cached),
+                };
+                if init_tx.send(Ok(init_info)).is_err() {
+                    return;
+                }
+
                 let mut scratch = DmabufReadbackScratch::default();
-                while let Ok(job) = job_rx.recv() {
-                    let pixels = readback_dmabuf_with_renderer(
-                        &mut renderer,
-                        &mut scratch,
-                        &job.dmabuf,
-                        job.read_rect,
-                        job.metadata.format,
-                    );
-                    let done = DmabufReadbackDone {
-                        job_id: job.job_id,
-                        surface_id: job.surface_id,
-                        generation: job.generation,
-                        metadata: job.metadata,
-                        read_rect: job.read_rect,
-                        pixels,
-                    };
-                    if done_tx.send(done).is_err() {
-                        break;
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        DmabufWorkerCommand::Readback(job) => {
+                            #[cfg(feature = "vulkan")]
+                            let mut release_guard = job.release_point;
+                            #[cfg(feature = "vulkan")]
+                            let mut acquire_point = job.acquire_point;
+                            #[cfg(feature = "vulkan")]
+                            let mut acquire_sync_fd = None;
+
+                            #[cfg(feature = "vulkan")]
+                            let vk_payload = if let Some(vk) = vulkan_engine.as_mut()
+                                && vk_format_for_fourcc(job.dmabuf.format().code).is_some()
+                                && job.dmabuf.format().modifier != Modifier::Invalid
+                            {
+                                if let Some(acq) = acquire_point.as_ref()
+                                    && !acq.is_signaled()
+                                {
+                                    match acq.export_sync_file() {
+                                        Ok(Some(fd)) => {
+                                            acquire_sync_fd = Some(fd);
+                                        },
+                                        Ok(None) => {},
+                                        Err(err) => {
+                                            debug!(
+                                                ?err,
+                                                surface = job.surface_id.0,
+                                                "Failed to export sync_file from explicit DRM syncobj acquire point; waiting on worker before Vulkan submit."
+                                            );
+                                            acq.wait_signaled_on_worker();
+                                            acquire_point = None;
+                                        },
+                                    }
+                                } else {
+                                    acquire_point = None;
+                                }
+                                let res = vk.process_dmabuf(
+                                    job.surface_id,
+                                    job.generation,
+                                    &job.dmabuf,
+                                    job.metadata.format,
+                                    job.force_full,
+                                    job.damage_rects.as_deref(),
+                                    &mut acquire_sync_fd,
+                                    &mut release_guard.0,
+                                );
+                                match res {
+                                    Ok(outcome) => {
+                                        acquire_point = None;
+                                        Some(Ok(DmabufReadbackPayload::Vulkan(outcome)))
+                                    },
+                                    Err(err) => {
+                                        if vk.is_poisoned() {
+                                            warn!(
+                                                ?err,
+                                                surface = job.surface_id.0,
+                                                "Vulkan compute engine poisoned; disabling Vulkan backend and falling back to EGL/GLES readback."
+                                            );
+                                            vulkan_engine = None;
+                                        } else {
+                                            debug!(
+                                                ?err,
+                                                surface = job.surface_id.0,
+                                                format = ?job.dmabuf.format(),
+                                                "Vulkan compute DMA-BUF readback failed; falling back to EGL/GLES readback."
+                                            );
+                                            vk.destroy_surface(job.surface_id);
+                                        }
+                                        None
+                                    },
+                                }
+                            } else {
+                                if let Some(vk) = vulkan_engine.as_mut() {
+                                    vk.destroy_surface(job.surface_id);
+                                }
+                                None
+                            };
+
+                            #[cfg(not(feature = "vulkan"))]
+                            let vk_payload: Option<Result<DmabufReadbackPayload>> = None;
+
+                            let payload = match vk_payload {
+                                Some(res) => res,
+                                None => {
+                                    #[cfg(feature = "vulkan")]
+                                    if let Some(sync_fd) = acquire_sync_fd.take() {
+                                        wait_sync_file_fd(sync_fd.as_fd());
+                                    } else if let Some(acq) = acquire_point.take() {
+                                        acq.wait_signaled_on_worker();
+                                    }
+                                    readback_dmabuf_with_renderer(
+                                        &mut renderer,
+                                        &mut scratch,
+                                        &job.dmabuf,
+                                        job.read_rect,
+                                        job.metadata.format,
+                                    )
+                                    .map(|pixels| DmabufReadbackPayload::GlesRect {
+                                        rect: job.read_rect,
+                                        pixels,
+                                    })
+                                },
+                            };
+
+                            // Signal explicit syncobj release point immediately
+                            // after GPU readback finishes (before main-thread
+                            // CPU compression).
+                            #[cfg(feature = "vulkan")]
+                            drop(release_guard);
+
+                            let done = DmabufReadbackDone {
+                                job_id: job.job_id,
+                                surface_id: job.surface_id,
+                                generation: job.generation,
+                                metadata: job.metadata,
+                                payload,
+                            };
+                            if done_tx.send(done).is_err() {
+                                break;
+                            }
+                        },
+                        #[cfg(feature = "vulkan")]
+                        DmabufWorkerCommand::DestroySurface(surface_id) => {
+                            if let Some(vk) = vulkan_engine.as_mut() {
+                                vk.destroy_surface(surface_id);
+                            }
+                        },
+                        #[cfg(feature = "vulkan")]
+                        DmabufWorkerCommand::DestroyBuffer(weak) => {
+                            if let Some(vk) = vulkan_engine.as_mut() {
+                                vk.evict_buffer(&weak);
+                            }
+                        },
                     }
                 }
             })
             .context(loc!(), "Failed to spawn wprsd-gl-readback worker thread.")?;
 
-        let formats = match init_rx.recv() {
-            Ok(Ok(formats)) => formats,
+        let init_info = match init_rx.recv() {
+            Ok(Ok(info)) => info,
             Ok(Err(err)) => {
                 if let Err(panic_err) = join_handle.join() {
                     warn!(?panic_err, "wprsd-gl-readback thread panicked during init.");
@@ -2762,19 +3294,26 @@ impl DmabufReadbackWorker {
 
         Ok((
             Self {
-                job_tx: Some(job_tx),
+                cmd_tx: Some(cmd_tx),
                 join_handle: Some(join_handle),
             },
-            formats,
+            init_info,
         ))
     }
 
     fn enqueue(&self, job: DmabufReadbackJob) -> Result<()> {
-        self.job_tx
+        self.cmd_tx
             .as_ref()
             .context(loc!(), "wprsd-gl-readback channel is closed.")?
-            .send(job)
+            .send(DmabufWorkerCommand::Readback(job))
             .map_err(|_| anyhow!("wprsd-gl-readback worker thread stopped unexpectedly."))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn send_control(&self, cmd: DmabufWorkerCommand) {
+        if let Some(tx) = self.cmd_tx.as_ref() {
+            let _ = tx.send(cmd);
+        }
     }
 }
 
@@ -2782,7 +3321,7 @@ impl DmabufReadbackWorker {
 impl Drop for DmabufReadbackWorker {
     fn drop(&mut self) {
         // Close channel before joining so the worker exits its recv loop.
-        drop(self.job_tx.take());
+        drop(self.cmd_tx.take());
         if let Some(handle) = self.join_handle.take()
             && let Err(err) = handle.join()
         {
@@ -3072,6 +3611,8 @@ pub(crate) struct DmabufBackend {
     pub(crate) hardware_default_feedback: DmabufFeedback,
     pub(crate) supported_formats: FormatSet,
     pub(crate) drm_syncobj_state: Option<WprsSyncobjState>,
+    #[cfg(feature = "vulkan")]
+    vulkan_active: bool,
     worker: DmabufReadbackWorker,
 }
 
@@ -3084,11 +3625,12 @@ impl DmabufBackend {
         dmabuf_state: &mut DmabufState,
     ) -> Result<Self> {
         let selected = select_hardware_render_node(explicit_render_node)?;
-        let (done_tx, done_rx) = calloop_channel::channel::<DmabufReadbackDone>();
-        let (worker, supported_formats) =
-            DmabufReadbackWorker::spawn(selected.egl_device, done_tx)?;
-
         let main_device = selected.drm_node.dev_id();
+        let (done_tx, done_rx) = calloop_channel::channel::<DmabufReadbackDone>();
+        let (worker, init_info) =
+            DmabufReadbackWorker::spawn(selected.egl_device, main_device, done_tx)?;
+        let supported_formats = init_info.formats;
+
         let hardware_default_feedback =
             DmabufFeedbackBuilder::new(main_device, supported_formats.clone())
                 .build()
@@ -3116,6 +3658,19 @@ impl DmabufBackend {
         })
         .map_err(|err| anyhow!("Failed to register dmabuf readback channel: {err}"))?;
 
+        #[cfg(feature = "vulkan")]
+        let vulkan_active = init_info.vulkan_device_name.is_some();
+
+        #[cfg(feature = "vulkan")]
+        info!(
+            render_node = ?selected.path,
+            formats = supported_formats.iter().count(),
+            explicit_sync = drm_syncobj_state.is_some(),
+            vulkan_compute = init_info.vulkan_device_name.as_deref().unwrap_or("disabled"),
+            vulkan_staging_cached = init_info.vulkan_staging_cached,
+            "Initialized Linux DMA-BUF readback backend."
+        );
+        #[cfg(not(feature = "vulkan"))]
         info!(
             render_node = ?selected.path,
             formats = supported_formats.iter().count(),
@@ -3130,8 +3685,38 @@ impl DmabufBackend {
             hardware_default_feedback,
             supported_formats,
             drm_syncobj_state,
+            #[cfg(feature = "vulkan")]
+            vulkan_active,
             worker,
         })
+    }
+
+    #[inline]
+    pub(crate) fn vulkan_active(&self) -> bool {
+        #[cfg(feature = "vulkan")]
+        {
+            self.vulkan_active
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn notify_surface_destroyed(&self, surface_id: WlSurfaceId) {
+        if self.vulkan_active {
+            self.worker
+                .send_control(DmabufWorkerCommand::DestroySurface(surface_id));
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn notify_buffer_destroyed(&self, weak: WeakDmabuf) {
+        if self.vulkan_active {
+            self.worker
+                .send_control(DmabufWorkerCommand::DestroyBuffer(weak));
+        }
     }
 
     /// Initializes hardware DMA-BUF support according to `config`.

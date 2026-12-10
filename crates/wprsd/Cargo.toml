@@ -9,12 +9,14 @@ build = "build.rs"
 default = ["av1", "dmabuf"]
 av1 = ["dep:yuv", "dep:hwcodec-svt-av1-src", "dep:cmake", "dep:cc"]
 dmabuf = ["smithay/backend_drm", "smithay/backend_egl", "smithay/renderer_gl"]
+vulkan = ["dmabuf", "dep:ash"]
 quic = ["wprs-proto/quic"]
 tracy = ["wprs-proto/tracy"]
 tracy-allocator = ["tracy", "wprs-proto/tracy-allocator"]
 
 [dependencies]
 anyhow.workspace = true
+ash = { workspace = true, optional = true }
 bpaf.workspace = true
 bytemuck.workspace = true
 bytes.workspace = true

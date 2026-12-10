@@ -130,18 +130,22 @@ impl BufferHandler for WprsServerState {
     #[instrument(skip(self), level = "debug")]
     fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer) {
         self.toplevel_icon_manager_state.on_buffer_destroyed(buffer);
-        if let Ok(dmabuf) = get_dmabuf(buffer)
-            && let Some(local_buf_id) = self
+        if let Ok(dmabuf) = get_dmabuf(buffer) {
+            let weak = dmabuf.weak();
+            #[cfg(feature = "vulkan")]
+            if let Some(backend) = self.dmabuf_backend.as_ref() {
+                backend.notify_buffer_destroyed(weak.clone());
+            }
+            if let Some(local_buf_id) = self
                 .session
                 .as_mut()
                 .and_then(|session| session.local_dmabuf.as_mut())
-                .and_then(|local_dmabuf| local_dmabuf.on_buffer_destroyed(&dmabuf.weak()))
-        {
-            self.serializer
-                .writer()
-                .send(SendType::Object(Request::LocalDmabufDestroyBuffer {
-                    local_buf_id,
-                }));
+                .and_then(|local_dmabuf| local_dmabuf.on_buffer_destroyed(&weak))
+            {
+                self.serializer.writer().send(SendType::Object(
+                    Request::LocalDmabufDestroyBuffer { local_buf_id },
+                ));
+            }
         }
     }
 }

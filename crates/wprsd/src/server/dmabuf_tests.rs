@@ -1372,8 +1372,10 @@ fn test_dmabuf_readback_done_encodes_releases_buffer_and_handles_unmap() {
                     surface_id,
                     generation,
                     metadata: pending.metadata,
-                    read_rect: DmabufReadRect::full(4, 4),
-                    pixels: Ok(pixels_frame1.clone()),
+                    payload: Ok(DmabufReadbackPayload::GlesRect {
+                        rect: DmabufReadRect::full(4, 4),
+                        pixels: pixels_frame1.clone(),
+                    }),
                 });
                 server.drain_pending_encode(&mut event_loop);
 
@@ -1461,13 +1463,15 @@ fn test_dmabuf_readback_done_encodes_releases_buffer_and_handles_unmap() {
         surface_id,
         generation,
         metadata: meta,
-        read_rect: DmabufReadRect {
-            x: 1,
-            y: 1,
-            w: 2,
-            h: 2,
-        },
-        pixels: Ok(vec![0xEEu8; 16]),
+        payload: Ok(DmabufReadbackPayload::GlesRect {
+            rect: DmabufReadRect {
+                x: 1,
+                y: 1,
+                w: 2,
+                h: 2,
+            },
+            pixels: vec![0xEEu8; 16],
+        }),
     });
     server.drain_pending_encode(&mut event_loop);
 
@@ -1501,6 +1505,38 @@ fn test_dmabuf_readback_done_encodes_releases_buffer_and_handles_unmap() {
         saw_speshka_commit && saw_raw_buffer,
         "wprsc must receive speshka Commit + RawBuffer from damage-cropped dmabuf readback"
     );
+
+    // Frame 3 (`vulkan` feature): clean Vulkan diff (`VulkanFrameOutcome::Unchanged`)
+    // emits zero wire frames and runs zero CPU encoding while clearing `readback_in_flight`.
+    #[cfg(feature = "vulkan")]
+    {
+        while client_reader2.try_recv().is_ok() {}
+        compositor::with_states(&server_surface, |surface_data| {
+            let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+            let mut tracked = locked.0.lock().unwrap();
+            tracked.dmabuf.readback_in_flight = Some(3);
+            assert!(!tracked.dirty);
+            assert!(tracked.pending_damage.is_none());
+        });
+        server.on_dmabuf_readback_done(DmabufReadbackDone {
+            job_id: 3,
+            surface_id,
+            generation,
+            metadata: meta,
+            payload: Ok(DmabufReadbackPayload::Vulkan(VulkanFrameOutcome::Unchanged)),
+        });
+        server.drain_pending_encode(&mut event_loop);
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(
+            client_reader2.try_recv().is_err(),
+            "VulkanFrameOutcome::Unchanged on an already-committed clean surface must emit zero wire frames"
+        );
+        compositor::with_states(&server_surface, |surface_data| {
+            let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+            let tracked = locked.0.lock().unwrap();
+            assert!(tracked.dmabuf.readback_in_flight.is_none());
+        });
+    }
 
     // Unmap (`attach(None)`) clears `DmabufCpuBacking` and bumps generation.
     wl_surface.attach(None, 0, 0);

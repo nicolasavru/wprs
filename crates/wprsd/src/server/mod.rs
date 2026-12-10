@@ -163,6 +163,8 @@ mod sync_tree;
 #[cfg(test)]
 mod tests;
 mod touch;
+#[cfg(feature = "vulkan")]
+pub mod vulkan;
 
 use data_device::WprsDataDeviceState;
 #[cfg(feature = "dmabuf")]
@@ -212,6 +214,12 @@ pub(crate) enum PendingDamage {
 }
 
 impl PendingDamage {
+    #[cfg(feature = "dmabuf")]
+    #[inline]
+    pub(crate) fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
     pub(crate) fn mark_full(&mut self) {
         *self = Self::Full;
     }
@@ -1636,7 +1644,9 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
             .0
             .lock()
             .unwrap();
-        tracked.dmabuf.clear();
+        if tracked.dmabuf.clear() {
+            state.notify_dmabuf_surface_cleared(tracked.state.id);
+        }
         let surface_state = &tracked.state;
 
         state.on_pointer_constraint_surface_destroyed(surface_state.id);
@@ -2544,8 +2554,13 @@ impl WprsServerState {
         }
         #[cfg(feature = "dmabuf")]
         if let Some(backend) = &self.dmabuf_backend {
+            let prefix = if backend.vulkan_active() {
+                "hardware+vulkan"
+            } else {
+                "hardware"
+            };
             return (
-                format!("hardware:{}", backend.render_node_path.display()),
+                format!("{prefix}:{}", backend.render_node_path.display()),
                 backend.drm_syncobj_state.is_some(),
             );
         }
@@ -2999,6 +3014,17 @@ impl WprsServerState {
         self.dmabuf_backend
             .as_ref()
             .map(|backend| backend.render_node_path.as_path())
+    }
+
+    /// Notifies the hardware readback worker (when Vulkan compute is active)
+    /// to drop `surface_id`'s VRAM shadow image.
+    pub(crate) fn notify_dmabuf_surface_cleared(&self, surface_id: WlSurfaceId) {
+        #[cfg(feature = "vulkan")]
+        if let Some(backend) = self.dmabuf_backend.as_ref() {
+            backend.notify_surface_destroyed(surface_id);
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = surface_id;
     }
 
     /// Returns whether `surface_id` currently has a GLES dmabuf readback job
