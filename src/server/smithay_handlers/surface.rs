@@ -194,6 +194,12 @@ pub(crate) fn is_client_disconnected(surface: &WlSurface) -> bool {
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct CommitOutcome {
+    pub sent: bool,
+    pub unmapped_xdg_surface: bool,
+}
+
 #[instrument(skip_all, level = "debug")]
 pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     // A protocol error in an earlier pre-commit hook or sibling commit during
@@ -233,7 +239,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
             .is_some_and(|session| session.sync_tree.has_dirty_descendants(surface));
 
     state.insert_surface(surface).location(loc!())?;
-    let sent = compositor::with_states(surface, |surface_data| {
+    let outcome = compositor::with_states(surface, |surface_data| {
         commit_impl(
             surface,
             surface_data,
@@ -246,7 +252,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     })
     .location(loc!())?;
     if let Some(session) = state.session.as_mut()
-        && sent
+        && outcome.sent
     {
         if children_dirty {
             session.sync_tree.clear_dirty_descendants(surface);
@@ -254,6 +260,21 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
         session
             .sync_tree
             .record_commit_outcome(surface_id, sync, true);
+    }
+    // When no `wprsc` is connected to supply a host configure, answer the
+    // initial (or post-unmap remap) toplevel commit directly so applications
+    // receive both `zxdg_toplevel_decoration_v1.configure` and
+    // `xdg_surface.configure` instead of blocking indefinitely. Skip the unmap
+    // (`attach(NULL)`) commit itself: Smithay resets `initial_configure_sent`
+    // in its pre-commit hook on unmap, and the fresh configure belongs on the
+    // subsequent bufferless remap commit.
+    if !state.is_connected()
+        && !outcome.unmapped_xdg_surface
+        && !is_client_disconnected(surface)
+        && let Some(toplevel) = state.toplevel_surfaces.get(&surface.id()).cloned()
+        && !toplevel.is_initial_configure_sent()
+    {
+        state.send_detached_toplevel_configure(&toplevel);
     }
     Ok(())
 }
@@ -364,7 +385,7 @@ pub fn commit_impl(
     parent_id: Option<WlSurfaceId>,
     surface_order: Vec<SubsurfacePosition>,
     children_dirty: bool,
-) -> Result<bool> {
+) -> Result<CommitOutcome> {
     let tracked = &mut surface_data
         .data_map
         .get::<LockedSurfaceState>()
@@ -417,7 +438,10 @@ pub fn commit_impl(
         {
             surface_attributes.buffer = None;
         }
-        return Ok(false);
+        return Ok(CommitOutcome {
+            sent: false,
+            unmapped_xdg_surface: false,
+        });
     }
 
     // TODO: make a function and dedupe with compositor.rs.
@@ -447,7 +471,10 @@ pub fn commit_impl(
                 surface_attributes.buffer_transform.into(),
             );
             if !viewporter::ensure_viewport_valid(surface_data, logical_size) {
-                return Ok(false);
+                return Ok(CommitOutcome {
+                    sent: false,
+                    unmapped_xdg_surface: false,
+                });
             }
             // `wp_viewport.destroy()` eagerly clears `ViewporterSurfaceState`
             // while only resetting `ViewportCachedState::pending()`, so a
@@ -468,7 +495,10 @@ pub fn commit_impl(
                     rejected_buffer,
                     tracked.committed_wl_buffer.as_ref(),
                 );
-                return Ok(false);
+                return Ok(CommitOutcome {
+                    sent: false,
+                    unmapped_xdg_surface: false,
+                });
             }
         }
     }
@@ -518,7 +548,10 @@ pub fn commit_impl(
     // synchronously emit `ClientDisconnected`; bail out before emitting
     // `RawBuffer`/`Commit` for a dead client.
     if is_client_disconnected(surface) {
-        return Ok(false);
+        return Ok(CommitOutcome {
+            sent: false,
+            unmapped_xdg_surface: false,
+        });
     }
 
     let surface_state = &mut tracked.state;
@@ -571,13 +604,24 @@ pub fn commit_impl(
             tracked.state.role,
             Some(Role::XdgToplevel(_) | Role::XdgPopup(_))
         );
+    if unmapped_xdg_surface && let Some(Role::XdgToplevel(toplevel_state)) = &mut tracked.state.role
+    {
+        // Per `xdg-shell`, unmapping an `xdg_toplevel` discards its window
+        // state requests (maximized/fullscreen); keep `decoration_mode`
+        // because `zxdg_toplevel_decoration_v1` persists across unmap/remap.
+        toplevel_state.maximized = None;
+        toplevel_state.fullscreen = None;
+    }
     tracked.has_committed = true;
 
     let Some(prev_without_buffer) = prev_without_buffer else {
         if unmapped_xdg_surface {
             tracked.dirty = true;
         }
-        return Ok(false);
+        return Ok(CommitOutcome {
+            sent: false,
+            unmapped_xdg_surface,
+        });
     };
 
     // Skip forwarding an uncommitted roleless surface with no attached buffer
@@ -596,7 +640,10 @@ pub fn commit_impl(
         && !has_new_buffer
     {
         tracked.dirty = true;
-        return Ok(false);
+        return Ok(CommitOutcome {
+            sent: false,
+            unmapped_xdg_surface,
+        });
     }
 
     // This needs to be a clone_without_buffer, the extra copy of the buffer
@@ -612,7 +659,10 @@ pub fn commit_impl(
         && surface_state_to_send == prev_without_buffer
         && !children_dirty
     {
-        return Ok(false);
+        return Ok(CommitOutcome {
+            sent: false,
+            unmapped_xdg_surface,
+        });
     }
 
     if has_new_buffer {
@@ -659,5 +709,8 @@ pub fn commit_impl(
     // Keep `dirty = true` after an `xdg_shell` unmap (`attach(NULL)`) so the
     // subsequent bufferless remap commit is not deduplicated away.
     tracked.dirty = unmapped_xdg_surface;
-    Ok(true)
+    Ok(CommitOutcome {
+        sent: true,
+        unmapped_xdg_surface,
+    })
 }

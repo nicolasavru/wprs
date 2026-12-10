@@ -514,6 +514,16 @@ impl WprsServerState {
 
     #[instrument(skip_all, level = "debug")]
     fn handle_toplevel(&mut self, toplevel: ToplevelEvent) -> Result<()> {
+        let surface_id = match &toplevel {
+            ToplevelEvent::Configure(configure) => configure.surface_id,
+            ToplevelEvent::Close(close) => close.surface_id,
+        };
+        // Drop stale in-flight host events targeting an uncommitted
+        // `xdg_toplevel` (for example, before initial commit on a reused
+        // `wl_surface`).
+        if !self.session_mut().is_surface_committed(surface_id) {
+            return Ok(());
+        }
         match &toplevel {
             ToplevelEvent::Configure(configure) => {
                 self.handle_toplevel_configure(configure).location(loc!())?;

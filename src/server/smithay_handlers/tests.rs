@@ -60,6 +60,7 @@ use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::EventQueue;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
+use smithay_client_toolkit::reexports::client::WEnum;
 use smithay_client_toolkit::reexports::client::backend::WaylandError;
 use smithay_client_toolkit::reexports::client::delegate_noop;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
@@ -724,6 +725,21 @@ fn commit_impl_clears_buffer_without_panicking_on_bad_map() {
     );
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum ClientConfigureEvent {
+    Decoration(zxdg_toplevel_decoration_v1::Mode),
+    Toplevel {
+        width: i32,
+        height: i32,
+        maximized: bool,
+        fullscreen: bool,
+        activated: bool,
+        resizing: bool,
+        suspended: bool,
+    },
+    SurfaceConfigure,
+}
+
 #[derive(Default)]
 struct FullClient {
     compositor: Option<wl_compositor::WlCompositor>,
@@ -741,6 +757,7 @@ struct FullClient {
     toplevel_configures: Vec<(u32, i32, i32)>,
     toplevel_closes: Vec<u32>,
     popup_configures: Vec<(u32, i32, i32, i32, i32)>,
+    configures: Vec<ClientConfigureEvent>,
 }
 
 impl FullClient {
@@ -748,6 +765,7 @@ impl FullClient {
         self.toplevel_configures.clear();
         self.toplevel_closes.clear();
         self.popup_configures.clear();
+        self.configures.clear();
     }
 
     fn clear_output_events(&mut self) {
@@ -884,7 +902,7 @@ impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for FullClient {
 
 impl Dispatch<xdg_surface::XdgSurface, ()> for FullClient {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         xdg_surface: &xdg_surface::XdgSurface,
         event: xdg_surface::Event,
         _: &(),
@@ -893,6 +911,9 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for FullClient {
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
             xdg_surface.ack_configure(serial);
+            state
+                .configures
+                .push(ClientConfigureEvent::SurfaceConfigure);
         }
     }
 }
@@ -907,15 +928,67 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for FullClient {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            xdg_toplevel::Event::Configure { width, height, .. } => {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
                 state
                     .toplevel_configures
                     .push((toplevel.id().protocol_id(), width, height));
+                let mut maximized = false;
+                let mut fullscreen = false;
+                let mut activated = false;
+                let mut resizing = false;
+                let mut suspended = false;
+                for &chunk in states.as_chunks::<4>().0 {
+                    let raw = u32::from_ne_bytes(chunk);
+                    if raw == xdg_toplevel::State::Maximized as u32 {
+                        maximized = true;
+                    } else if raw == xdg_toplevel::State::Fullscreen as u32 {
+                        fullscreen = true;
+                    } else if raw == xdg_toplevel::State::Activated as u32 {
+                        activated = true;
+                    } else if raw == xdg_toplevel::State::Resizing as u32 {
+                        resizing = true;
+                    } else if raw == xdg_toplevel::State::Suspended as u32 {
+                        suspended = true;
+                    }
+                }
+                state.configures.push(ClientConfigureEvent::Toplevel {
+                    width,
+                    height,
+                    maximized,
+                    fullscreen,
+                    activated,
+                    resizing,
+                    suspended,
+                });
             },
             xdg_toplevel::Event::Close => {
                 state.toplevel_closes.push(toplevel.id().protocol_id());
             },
             _ => {},
+        }
+    }
+}
+
+impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for FullClient {
+    fn event(
+        state: &mut Self,
+        _: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+        event: zxdg_toplevel_decoration_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zxdg_toplevel_decoration_v1::Event::Configure {
+            mode: WEnum::Value(mode),
+        } = event
+        {
+            state
+                .configures
+                .push(ClientConfigureEvent::Decoration(mode));
         }
     }
 }
@@ -969,7 +1042,6 @@ delegate_noop!(FullClient: ignore wp_viewport::WpViewport);
 delegate_noop!(FullClient: ignore xdg_wm_base::XdgWmBase);
 delegate_noop!(FullClient: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(FullClient: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
-delegate_noop!(FullClient: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
 delegate_noop!(FullClient: ignore org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager);
 delegate_noop!(FullClient: ignore org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration);
 
@@ -1061,11 +1133,11 @@ struct ServerHarness {
 }
 
 impl ServerHarness {
-    fn new() -> Self {
+    fn new_detached() -> Self {
         let display: Display<WprsServerState> = Display::new().unwrap();
         let event_loop: EventLoop<'static, WprsServerState> = EventLoop::try_new().unwrap();
         let (serializer, rx) = Serializer::new_test();
-        let mut state = WprsServerState::new(
+        let state = WprsServerState::new(
             display.handle(),
             event_loop.handle(),
             serializer,
@@ -1074,14 +1146,29 @@ impl ServerHarness {
             false,
         )
         .unwrap();
-        state.handle_event(RecvType::Connected);
-        let _ = rx.try_iter().count();
         Self {
             display,
             event_loop,
             state,
             rx,
         }
+    }
+
+    fn new() -> Self {
+        let mut harness = Self::new_detached();
+        harness.state.handle_event(RecvType::Connected);
+        let _ = harness.rx.try_iter().count();
+        harness
+    }
+
+    fn surface_id(&self, surface: &wl_surface::WlSurface) -> WlSurfaceId {
+        let protocol_id = surface.id().protocol_id();
+        *self
+            .state
+            .object_map
+            .iter()
+            .find_map(|(sid, oid)| (oid.protocol_id() == protocol_id).then_some(sid))
+            .expect("surface not registered in object_map")
     }
 
     fn connect_client(&mut self) -> ConnectedClient {
@@ -1543,6 +1630,11 @@ fn test_indexed_xdg_shell_lookups_track_create_destroy_and_reuse() {
     let tl_handle = harness.state.find_toplevel_surface(tl_id).unwrap();
     assert!(harness.state.find_popup_surface(tl_id).is_none());
 
+    // Initial commit marks the toplevel committed in the active session so
+    // host Configure and Close events are delivered.
+    tl_surf.commit();
+    harness.roundtrip(&mut cli);
+
     // Creating a reactive popup indexes it cleanly; ack + mapped buffer commit
     // enables reactive configures in Smithay (`PopupSurface::send_configure`).
     let pos = cli.make_positioner();
@@ -1665,6 +1757,28 @@ fn test_indexed_xdg_shell_lookups_track_create_destroy_and_reuse() {
         pop_reused_handle.xdg_popup().id().protocol_id(),
         pop_reused.id().protocol_id()
     );
+
+    // Stale in-flight host Configure and Close events for the previous toplevel
+    // must be dropped while the reused toplevel has not yet committed.
+    cli.data.clear_xdg_events();
+    harness.state.handle_event(make_toplevel_configure(tl_id));
+    harness.state.handle_event(make_toplevel_close(tl_id));
+    harness.roundtrip(&mut cli);
+    assert!(cli.data.toplevel_configures.is_empty());
+    assert!(cli.data.toplevel_closes.is_empty());
+    assert!(!tl_reused_handle.is_initial_configure_sent());
+
+    // Once the reused toplevel performs its initial commit, host events deliver.
+    tl_surf.commit();
+    harness.roundtrip(&mut cli);
+    harness.state.handle_event(make_toplevel_configure(tl_id));
+    harness.state.handle_event(make_toplevel_close(tl_id));
+    harness.roundtrip(&mut cli);
+    assert_eq!(
+        cli.data.toplevel_configures,
+        vec![(tl_reused.id().protocol_id(), 640, 480)]
+    );
+    assert_eq!(cli.data.toplevel_closes, vec![tl_reused.id().protocol_id()]);
 
     // Duplicate same-role xdg_surfaces on one wl_surface keep the oldest handle,
     // ignore non-indexed destroys, and backfill on indexed destroy (popups).
@@ -3548,6 +3662,26 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
     let pool = shm.create_pool(shm_file.as_fd(), 4, &qh, ());
     let buffer = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &qh, ());
 
+    // Deliver the deferred host configure so attaching a buffer is valid.
+    state.handle_event(RecvType::Object(crate::serialization::Event::Toplevel(
+        crate::serialization::xdg_shell::ToplevelEvent::Configure(
+            crate::serialization::xdg_shell::ToplevelConfigure {
+                surface_id,
+                new_size: (None, None).into(),
+                suggested_bounds: None,
+                decoration_mode: DecorationMode::Client,
+                state: crate::serialization::xdg_shell::WindowState::ACTIVATED,
+            },
+        ),
+    )));
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+
     surface.attach(Some(&buffer), 0, 0);
     surface.commit();
     roundtrip(
@@ -4020,6 +4154,7 @@ mod viewport_and_buffer_release_tests {
             let _toplevel = xdg_surface.get_toplevel(&cli.qh, ());
             surface.commit();
             harness.roundtrip(&mut cli);
+            harness.ensure_initial_toplevel_configure(&mut cli, 0);
             let vp = cli.viewporter().get_viewport(&surface, &cli.qh, ());
             let (good_buf, good_rel) = cli.make_shm_buffer(8, 8, 32);
             vp.set_source(0.0, 0.0, 8.0, 8.0);
@@ -4098,6 +4233,7 @@ mod viewport_and_buffer_release_tests {
             let _toplevel = xdg_surface.get_toplevel(&cli.qh, ());
             parent.commit();
             harness.roundtrip(&mut cli);
+            harness.ensure_initial_toplevel_configure(&mut cli, 0);
             let child = cli.compositor().create_surface(&cli.qh, ());
             let _sub = cli
                 .subcompositor()
@@ -4253,6 +4389,7 @@ mod viewport_and_buffer_release_tests {
         let _toplevel = xdg_surface.get_toplevel(&cli.qh, ());
         root.commit();
         harness.roundtrip(&mut cli);
+        harness.ensure_initial_toplevel_configure(&mut cli, 0);
 
         let parent = cli.compositor().create_surface(&cli.qh, ());
         let _parent_sub = cli
@@ -5049,6 +5186,24 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
         &mut client_data,
     );
     let tl_sid = server_surface_id(&state, &tl_surface);
+    state.handle_event(RecvType::Object(Event::Toplevel(
+        crate::serialization::xdg_shell::ToplevelEvent::Configure(
+            crate::serialization::xdg_shell::ToplevelConfigure {
+                surface_id: tl_sid,
+                new_size: (None, None).into(),
+                suggested_bounds: None,
+                decoration_mode: crate::serialization::xdg_shell::DecorationMode::Client,
+                state: crate::serialization::xdg_shell::WindowState::ACTIVATED,
+            },
+        ),
+    )));
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
     tl_surface.attach(Some(&shm_buf), 0, 0);
     tl_surface.commit();
     roundtrip(
@@ -5298,4 +5453,528 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
 
     empty_vp.destroy();
     tl_vp.destroy();
+}
+
+fn host_toplevel_configure(
+    surface_id: WlSurfaceId,
+    new_size: (Option<u32>, Option<u32>),
+    decoration_mode: DecorationMode,
+    state: WindowState,
+) -> RecvType<Event> {
+    RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+        ToplevelConfigure {
+            surface_id,
+            new_size: (
+                new_size.0.and_then(NonZeroU32::new),
+                new_size.1.and_then(NonZeroU32::new),
+            )
+                .into(),
+            suggested_bounds: None,
+            decoration_mode,
+            state,
+        },
+    )))
+}
+
+fn assert_configure_sequence(
+    actual: &[ClientConfigureEvent],
+    decoration: Option<zxdg_toplevel_decoration_v1::Mode>,
+    (width, height): (i32, i32),
+    states: WindowState,
+) {
+    let mut expected = Vec::new();
+    if let Some(mode) = decoration {
+        expected.push(ClientConfigureEvent::Decoration(mode));
+    }
+    expected.push(ClientConfigureEvent::Toplevel {
+        width,
+        height,
+        maximized: states.contains(WindowState::MAXIMIZED),
+        fullscreen: states.contains(WindowState::FULLSCREEN),
+        activated: states.contains(WindowState::ACTIVATED),
+        resizing: states.contains(WindowState::RESIZING),
+        suspended: states.contains(WindowState::SUSPENDED),
+    });
+    expected.push(ClientConfigureEvent::SurfaceConfigure);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_connected_toplevel_deferred_and_decoration_configures_wire() {
+    let mut harness = ServerHarness::new();
+    let mut cli = harness.connect_client();
+
+    let surface = cli.compositor().create_surface(&cli.qh, ());
+    let xdg_surf = cli.xdg_wm_base().get_xdg_surface(&surface, &cli.qh, ());
+    let toplevel = xdg_surf.get_toplevel(&cli.qh, ());
+    let dec = cli
+        .xdg_deco_mgr()
+        .get_toplevel_decoration(&toplevel, &cli.qh, ());
+    dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    toplevel.unset_maximized();
+    harness.roundtrip(&mut cli);
+    assert!(cli.data.configures.is_empty());
+
+    surface.commit();
+    harness.roundtrip(&mut cli);
+    assert!(cli.data.configures.is_empty());
+
+    let surface_id = harness.surface_id(&surface);
+    harness.state.handle_event(host_toplevel_configure(
+        surface_id,
+        (Some(800), Some(600)),
+        DecorationMode::Server,
+        WindowState::ACTIVATED,
+    ));
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        Some(zxdg_toplevel_decoration_v1::Mode::ServerSide),
+        (800, 600),
+        WindowState::ACTIVATED,
+    );
+
+    // Post-commit no-op `set_mode(ServerSide)` emits a local configure without
+    // forwarding a wire update to `wprsc`.
+    let _ = harness.drain_send_types();
+    cli.data.configures.clear();
+    dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        None,
+        (800, 600),
+        WindowState::ACTIVATED,
+    );
+    assert!(harness.drain_send_types().is_empty());
+
+    // Post-commit changing `set_mode(ClientSide)` forwards to `wprsc` and
+    // suppresses any premature local configure.
+    cli.data.configures.clear();
+    dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
+    harness.roundtrip(&mut cli);
+    assert!(cli.data.configures.is_empty());
+    let forwarded = harness.drain_send_types();
+    assert_eq!(forwarded.len(), 1);
+    assert!(matches!(
+        &forwarded[0],
+        SendType::Object(Request::Surface(SurfaceRequest {
+            surface: wire_surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        })) if wire_surface.surface == surface_id
+            && matches!(
+                &st.role,
+                Some(Role::XdgToplevel(tl))
+                    if tl.decoration_mode == Some(DecorationMode::Client)
+            )
+    ));
+
+    // Post-commit changing `unset_mode()` forwards to `wprsc` and suppresses
+    // a premature local configure; repeating `unset_mode()` as a no-op emits
+    // a local configure without forwarding.
+    cli.data.configures.clear();
+    dec.unset_mode();
+    harness.roundtrip(&mut cli);
+    assert!(cli.data.configures.is_empty());
+    let forwarded = harness.drain_send_types();
+    assert_eq!(forwarded.len(), 1);
+    assert!(matches!(
+        &forwarded[0],
+        SendType::Object(Request::Surface(SurfaceRequest {
+            surface: wire_surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        })) if wire_surface.surface == surface_id
+            && matches!(
+                &st.role,
+                Some(Role::XdgToplevel(tl)) if tl.decoration_mode.is_none()
+            )
+    ));
+
+    cli.data.configures.clear();
+    dec.unset_mode();
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        None,
+        (800, 600),
+        WindowState::ACTIVATED,
+    );
+    assert!(harness.drain_send_types().is_empty());
+
+    // Late `get_toplevel_decoration` created AFTER initial configure still
+    // receives its mandatory initial `zxdg_toplevel_decoration_v1.configure`.
+    let surf2 = cli.compositor().create_surface(&cli.qh, ());
+    let xdg2 = cli.xdg_wm_base().get_xdg_surface(&surf2, &cli.qh, ());
+    let tl2 = xdg2.get_toplevel(&cli.qh, ());
+    surf2.commit();
+    harness.roundtrip(&mut cli);
+    let surf2_id = harness.surface_id(&surf2);
+    harness.state.handle_event(host_toplevel_configure(
+        surf2_id,
+        (None, None),
+        DecorationMode::Client,
+        WindowState::ACTIVATED,
+    ));
+    harness.roundtrip(&mut cli);
+    cli.data.configures.clear();
+
+    let _dec2 = cli
+        .xdg_deco_mgr()
+        .get_toplevel_decoration(&tl2, &cli.qh, ());
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        Some(zxdg_toplevel_decoration_v1::Mode::ClientSide),
+        (0, 0),
+        WindowState::ACTIVATED,
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_detached_toplevel_deferred_decoration_and_remap_configures_wire() {
+    let mut harness = ServerHarness::new_detached();
+    let mut cli = harness.connect_client();
+
+    let surface = cli.compositor().create_surface(&cli.qh, ());
+    let xdg_surf = cli.xdg_wm_base().get_xdg_surface(&surface, &cli.qh, ());
+    let toplevel = xdg_surf.get_toplevel(&cli.qh, ());
+    let dec = cli
+        .xdg_deco_mgr()
+        .get_toplevel_decoration(&toplevel, &cli.qh, ());
+    dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    toplevel.set_maximized();
+    toplevel.set_fullscreen(None);
+    harness.roundtrip(&mut cli);
+    assert!(cli.data.configures.is_empty());
+
+    let max_fs_act = WindowState::MAXIMIZED | WindowState::FULLSCREEN | WindowState::ACTIVATED;
+    surface.commit();
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        Some(zxdg_toplevel_decoration_v1::Mode::ServerSide),
+        (0, 0),
+        max_fs_act,
+    );
+
+    cli.data.configures.clear();
+    dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        Some(zxdg_toplevel_decoration_v1::Mode::ClientSide),
+        (0, 0),
+        max_fs_act,
+    );
+
+    cli.data.configures.clear();
+    dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        Some(zxdg_toplevel_decoration_v1::Mode::ServerSide),
+        (0, 0),
+        max_fs_act,
+    );
+
+    cli.data.configures.clear();
+    dec.unset_mode();
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        Some(zxdg_toplevel_decoration_v1::Mode::ClientSide),
+        (0, 0),
+        max_fs_act,
+    );
+
+    cli.data.configures.clear();
+    toplevel.unset_maximized();
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        None,
+        (0, 0),
+        WindowState::FULLSCREEN | WindowState::ACTIVATED,
+    );
+
+    cli.data.configures.clear();
+    toplevel.unset_fullscreen();
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(&cli.data.configures, None, (0, 0), WindowState::ACTIVATED);
+
+    cli.data.configures.clear();
+    toplevel.set_fullscreen(None);
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        None,
+        (0, 0),
+        WindowState::FULLSCREEN | WindowState::ACTIVATED,
+    );
+
+    cli.data.configures.clear();
+    toplevel.unset_fullscreen();
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(&cli.data.configures, None, (0, 0), WindowState::ACTIVATED);
+
+    // Re-request ServerSide, Maximized, and Fullscreen before mapping so unmap
+    // exercises resetting maximized/fullscreen while keeping
+    // `zxdg_toplevel_decoration_v1` mode across remap.
+    dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    toplevel.set_maximized();
+    toplevel.set_fullscreen(None);
+    harness.roundtrip(&mut cli);
+
+    let buffer = cli.make_1x1_buffer();
+    cli.data.configures.clear();
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+    harness.roundtrip(&mut cli);
+    assert!(cli.data.configures.is_empty());
+
+    surface.attach(None, 0, 0);
+    surface.commit();
+    harness.roundtrip(&mut cli);
+    assert!(cli.data.configures.is_empty());
+
+    surface.commit();
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        Some(zxdg_toplevel_decoration_v1::Mode::ServerSide),
+        (0, 0),
+        WindowState::ACTIVATED,
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_connected_to_detached_toplevel_requests_preserve_host_state_wire() {
+    let mut harness = ServerHarness::new();
+    let mut cli = harness.connect_client();
+
+    // Window 1: has a decoration object with `decoration_mode == None`, stale
+    // client-requested `maximized = Some(true)` and `fullscreen = Some(true)`,
+    // and a host configure with ServerSide, Suspended | Resizing (neither
+    // Maximized, Fullscreen, nor Activated).
+    let surf1 = cli.compositor().create_surface(&cli.qh, ());
+    let xdg1 = cli.xdg_wm_base().get_xdg_surface(&surf1, &cli.qh, ());
+    let tl1 = xdg1.get_toplevel(&cli.qh, ());
+    let _dec1 = cli
+        .xdg_deco_mgr()
+        .get_toplevel_decoration(&tl1, &cli.qh, ());
+    tl1.set_maximized();
+    tl1.set_fullscreen(None);
+    surf1.commit();
+    harness.roundtrip(&mut cli);
+    let surf1_id = harness.surface_id(&surf1);
+    harness.state.handle_event(host_toplevel_configure(
+        surf1_id,
+        (Some(800), Some(600)),
+        DecorationMode::Server,
+        WindowState::SUSPENDED | WindowState::RESIZING,
+    ));
+
+    // Window 2: no decoration object yet, stale client-requested
+    // `maximized = Some(false)` and `fullscreen = Some(true)`, and a host
+    // configure with ServerSide, Suspended | Resizing | Maximized.
+    let surf2 = cli.compositor().create_surface(&cli.qh, ());
+    let xdg2 = cli.xdg_wm_base().get_xdg_surface(&surf2, &cli.qh, ());
+    let tl2 = xdg2.get_toplevel(&cli.qh, ());
+    tl2.unset_maximized();
+    tl2.set_fullscreen(None);
+    surf2.commit();
+    harness.roundtrip(&mut cli);
+    let surf2_id = harness.surface_id(&surf2);
+    harness.state.handle_event(host_toplevel_configure(
+        surf2_id,
+        (Some(640), Some(480)),
+        DecorationMode::Server,
+        WindowState::SUSPENDED | WindowState::RESIZING | WindowState::MAXIMIZED,
+    ));
+    harness.roundtrip(&mut cli);
+
+    // Disconnect wprsc.
+    harness.state.serializer.set_other_end_connected(false);
+    harness.state.end_session();
+
+    // Detached `set_fullscreen` on Window 1 unsets `Resizing`, sets
+    // `Fullscreen`, and preserves `ServerSide` (no Decoration event),
+    // `Maximized: false`, `Activated: false`, and `Suspended: true`.
+    cli.data.configures.clear();
+    tl1.set_fullscreen(None);
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        None,
+        (800, 600),
+        WindowState::FULLSCREEN | WindowState::SUSPENDED,
+    );
+
+    cli.data.configures.clear();
+    tl1.unset_fullscreen();
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        None,
+        (800, 600),
+        WindowState::SUSPENDED,
+    );
+
+    cli.data.configures.clear();
+    tl1.set_maximized();
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        None,
+        (800, 600),
+        WindowState::MAXIMIZED | WindowState::SUSPENDED,
+    );
+
+    cli.data.configures.clear();
+    tl1.unset_maximized();
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        None,
+        (800, 600),
+        WindowState::SUSPENDED,
+    );
+
+    // Late `get_toplevel_decoration` on detached Window 2 unsets `Resizing`,
+    // preserves host-configured `ServerSide`, `Maximized: true`,
+    // `Fullscreen: false`, `Activated: false`, and `Suspended: true`.
+    cli.data.configures.clear();
+    let dec2 = cli
+        .xdg_deco_mgr()
+        .get_toplevel_decoration(&tl2, &cli.qh, ());
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        Some(zxdg_toplevel_decoration_v1::Mode::ServerSide),
+        (640, 480),
+        WindowState::MAXIMIZED | WindowState::SUSPENDED,
+    );
+
+    // Detached `set_mode(ClientSide)`, `set_mode(ServerSide)`, and
+    // `unset_mode()` update only `decoration_mode` without clobbering host
+    // states.
+    cli.data.configures.clear();
+    dec2.set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        Some(zxdg_toplevel_decoration_v1::Mode::ClientSide),
+        (640, 480),
+        WindowState::MAXIMIZED | WindowState::SUSPENDED,
+    );
+
+    cli.data.configures.clear();
+    dec2.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        Some(zxdg_toplevel_decoration_v1::Mode::ServerSide),
+        (640, 480),
+        WindowState::MAXIMIZED | WindowState::SUSPENDED,
+    );
+
+    cli.data.configures.clear();
+    dec2.unset_mode();
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(
+        &cli.data.configures,
+        Some(zxdg_toplevel_decoration_v1::Mode::ClientSide),
+        (640, 480),
+        WindowState::MAXIMIZED | WindowState::SUSPENDED,
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_xdg_decoration_defers_while_connected_and_uncommitted_wire() {
+    // Start with a prior session, then drop transport connectivity before
+    // `end_session` runs so detached-created toplevels receive fallback initial
+    // configures while `self.session` still holds the prior session.
+    let mut harness = ServerHarness::new();
+    harness.state.serializer.set_other_end_connected(false);
+    assert!(!harness.state.is_connected());
+    let mut cli = harness.connect_client();
+
+    // Window 1: configured while detached with ServerSide decoration.
+    let surf1 = cli.compositor().create_surface(&cli.qh, ());
+    let xdg1 = cli.xdg_wm_base().get_xdg_surface(&surf1, &cli.qh, ());
+    let tl1 = xdg1.get_toplevel(&cli.qh, ());
+    let dec1 = cli
+        .xdg_deco_mgr()
+        .get_toplevel_decoration(&tl1, &cli.qh, ());
+    dec1.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    surf1.commit();
+    harness.roundtrip(&mut cli);
+    let surf1_id = harness.surface_id(&surf1);
+    assert_configure_sequence(
+        &cli.data.configures,
+        Some(zxdg_toplevel_decoration_v1::Mode::ServerSide),
+        (0, 0),
+        WindowState::ACTIVATED,
+    );
+
+    // Window 2: configured while detached without a decoration object yet.
+    cli.data.configures.clear();
+    let surf2 = cli.compositor().create_surface(&cli.qh, ());
+    let xdg2 = cli.xdg_wm_base().get_xdg_surface(&surf2, &cli.qh, ());
+    let tl2 = xdg2.get_toplevel(&cli.qh, ());
+    surf2.commit();
+    harness.roundtrip(&mut cli);
+    assert_configure_sequence(&cli.data.configures, None, (0, 0), WindowState::ACTIVATED);
+
+    // Enter the connected-before-sync window: `accept_loop` flips
+    // `other_end_connected = true` while neither surface is committed in the
+    // session yet (`is_connected() == true && !is_surface_committed`).
+    harness.state.serializer.set_other_end_connected(true);
+    assert!(harness.state.is_connected());
+    cli.data.configures.clear();
+    let _ = harness.drain_send_types();
+
+    dec1.set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
+    harness.roundtrip(&mut cli);
+    assert!(
+        cli.data.configures.is_empty(),
+        "request_mode must defer without sending a stale configure while connected and uncommitted"
+    );
+    assert!(harness.drain_send_types().is_empty());
+
+    // Also cover a fresh empty `ClientSession` before `sync_surface_tree`.
+    harness.state.session = Some(crate::server::ClientSession::new());
+    dec1.unset_mode();
+    let _dec2 = cli
+        .xdg_deco_mgr()
+        .get_toplevel_decoration(&tl2, &cli.qh, ());
+    harness.roundtrip(&mut cli);
+    assert!(
+        cli.data.configures.is_empty(),
+        "unset_mode and new_decoration must defer without sending a stale configure while connected and uncommitted"
+    );
+    assert!(harness.drain_send_types().is_empty());
+
+    // Reconnect sync delivers the buffered `decoration_mode: None` for `surf1`.
+    harness.state.handle_event(RecvType::Connected);
+    let synced_surf1: Vec<_> = harness
+        .drain_requests()
+        .into_iter()
+        .filter_map(|req| match req {
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            }) if surface.surface == surf1_id => Some(st),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(synced_surf1.len(), 1);
+    assert!(matches!(
+        &synced_surf1[0].role,
+        Some(Role::XdgToplevel(tl)) if tl.decoration_mode.is_none()
+    ));
 }
