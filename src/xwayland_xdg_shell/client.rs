@@ -91,6 +91,7 @@ use smithay_client_toolkit::seat::keyboard::Keysym;
 use smithay_client_toolkit::seat::keyboard::Modifiers;
 use smithay_client_toolkit::seat::keyboard::RawModifiers;
 use smithay_client_toolkit::seat::keyboard::RepeatInfo;
+use smithay_client_toolkit::seat::pointer::PointerData;
 use smithay_client_toolkit::seat::pointer::PointerEvent;
 use smithay_client_toolkit::seat::pointer::PointerEventKind;
 use smithay_client_toolkit::seat::pointer::PointerHandler;
@@ -230,6 +231,83 @@ fn configure_popup_positioner(
     Ok(positioner)
 }
 
+/// Determines which `xdg-decoration` mode to request from the host Wayland
+/// compositor for a toplevel window.
+///
+/// Under `Auto`, client-side-decorated X11 windows (`x11_is_decorated == true`)
+/// request `DecorationMode::Client` so SSD compositors don't add a second
+/// titlebar, while undecorated X11 windows request `DecorationMode::Server` and
+/// fall back to `AdwaitaFrame` if the host configures `Client`.
+pub(crate) fn desired_decoration_mode(
+    behavior: DecorationBehavior,
+    x11_is_decorated: bool,
+) -> DecorationMode {
+    match behavior {
+        DecorationBehavior::Auto if !x11_is_decorated => DecorationMode::Server,
+        DecorationBehavior::Auto
+        | DecorationBehavior::AlwaysEnabled
+        | DecorationBehavior::AlwaysDisabled => DecorationMode::Client,
+    }
+}
+
+pub(crate) fn window_decorations_for_mode(mode: DecorationMode) -> WindowDecorations {
+    match mode {
+        DecorationMode::Client => WindowDecorations::RequestClient,
+        DecorationMode::Server => WindowDecorations::RequestServer,
+    }
+}
+
+/// Sanitizes X11 `WM_NORMAL_HINTS` min/max sizes for `xdg_toplevel.set_min_size`
+/// / `set_max_size`: clamps negatives to `0` and ensures a non-zero max bound is
+/// never smaller than the corresponding min bound (which is an xdg-shell
+/// protocol error).
+pub(crate) fn sanitize_xdg_size_hints(
+    min_size: Option<(i32, i32)>,
+    max_size: Option<(i32, i32)>,
+) -> (Option<(u32, u32)>, Option<(u32, u32)>) {
+    let min = min_size.map(|(w, h)| (w.max(0) as u32, h.max(0) as u32));
+    let (min_w, min_h) = min.unwrap_or((0, 0));
+    let max = max_size.map(|(w, h)| {
+        let mut mw = w.max(0) as u32;
+        let mut mh = h.max(0) as u32;
+        if mw > 0 && mw < min_w {
+            mw = min_w;
+        }
+        if mh > 0 && mh < min_h {
+            mh = min_h;
+        }
+        (mw, mh)
+    });
+    (min, max)
+}
+
+pub(crate) fn is_active_source<S, W>(
+    active: Option<&S>,
+    source: &W,
+    inner: impl FnOnce(&S) -> &W,
+) -> bool
+where
+    W: PartialEq,
+{
+    active.is_some_and(|active| inner(active) == source)
+}
+
+pub(crate) fn clear_if_active_source<S, W>(
+    active: &mut Option<S>,
+    source: &W,
+    inner: impl FnOnce(&S) -> &W,
+) -> bool
+where
+    W: PartialEq,
+{
+    if is_active_source(active.as_ref(), source, inner) {
+        *active = None;
+        true
+    } else {
+        false
+    }
+}
+
 #[derive(Debug)]
 pub struct XwaylandClientState {
     pub qh: QueueHandle<WprsState>,
@@ -252,6 +330,8 @@ pub struct XwaylandClientState {
 
     pub last_enter_serial: u32,
     pub(crate) last_implicit_grab_serial: u32,
+    pub(crate) last_implicit_grab_seat: Option<WlSeat>,
+    pub(crate) last_pointer_press: Option<(WlSeat, u32)>,
     pub(crate) last_pointer_surface: Option<ObjectId>,
     pub(crate) last_keyboard_surface: Option<ObjectId>,
 
@@ -312,6 +392,8 @@ impl XwaylandClientState {
 
             last_enter_serial: 0,
             last_implicit_grab_serial: 0,
+            last_implicit_grab_seat: None,
+            last_pointer_press: None,
             last_pointer_surface: None,
             last_keyboard_surface: None,
 
@@ -322,6 +404,17 @@ impl XwaylandClientState {
             primary_selection_offer: None,
             primary_selection_source: None,
         })
+    }
+
+    pub(crate) fn interactive_grab_seat_and_serial(&self) -> Option<(WlSeat, u32)> {
+        if let Some((seat, serial)) = &self.last_pointer_press {
+            return Some((seat.clone(), *serial));
+        }
+        let seat = self
+            .last_implicit_grab_seat
+            .clone()
+            .or_else(|| self.seat_objects.last().map(|s| s.seat.clone()))?;
+        Some((seat, self.last_implicit_grab_serial))
     }
 }
 
@@ -523,6 +616,9 @@ impl WindowHandler for WprsState {
         x11_surface
             .set_fullscreen(configure.is_fullscreen())
             .log_and_ignore(loc!());
+
+        xdg_toplevel.last_configure = Some(configure.clone());
+        xdg_toplevel.sync_decoration_mode(x11_surface.is_decorated());
 
         let target_size = xdg_toplevel.apply_decoration(
             x11_surface,
@@ -769,7 +865,20 @@ impl SeatHandler for WprsState {
         }
     }
 
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: WlSeat) {
+        self.client_state.seat_objects.retain(|s| s.seat != seat);
+        if self
+            .client_state
+            .last_pointer_press
+            .as_ref()
+            .is_some_and(|(s, _)| *s == seat)
+        {
+            self.client_state.last_pointer_press = None;
+        }
+        if self.client_state.last_implicit_grab_seat.as_ref() == Some(&seat) {
+            self.client_state.last_implicit_grab_seat = None;
+        }
+    }
 }
 
 impl KeyboardHandler for WprsState {
@@ -884,7 +993,7 @@ impl KeyboardHandler for WprsState {
 
     // INTENTIONALLY NOT LOGGING KEY EVENTS
     #[instrument(
-        skip(self, _conn, _qh, _keyboard, event),
+        skip(self, _conn, _qh, keyboard, event),
         fields(event),
         level = "debug"
     )]
@@ -892,7 +1001,7 @@ impl KeyboardHandler for WprsState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _keyboard: &WlKeyboard,
+        keyboard: &WlKeyboard,
         serial: u32,
         event: KeyEvent,
     ) {
@@ -900,13 +1009,21 @@ impl KeyboardHandler for WprsState {
             Span::current().record("event", field::debug(&event));
         }
         self.client_state.last_implicit_grab_serial = serial;
+        if let Some(seat_obj) = self
+            .client_state
+            .seat_objects
+            .iter()
+            .find(|s| s.keyboard.as_ref() == Some(keyboard))
+        {
+            self.client_state.last_implicit_grab_seat = Some(seat_obj.seat.clone());
+        }
         let serial = SERIAL_COUNTER.next_serial();
         log_and_return!(self.set_key_state(event.raw_code, KeyState::Pressed, serial));
     }
 
     // INTENTIONALLY NOT LOGGING KEY EVENTS
     #[instrument(
-        skip(self, _conn, _qh, _keyboard, event),
+        skip(self, _conn, _qh, keyboard, event),
         fields(event),
         level = "debug"
     )]
@@ -914,7 +1031,7 @@ impl KeyboardHandler for WprsState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _keyboard: &WlKeyboard,
+        keyboard: &WlKeyboard,
         serial: u32,
         event: KeyEvent,
     ) {
@@ -922,6 +1039,14 @@ impl KeyboardHandler for WprsState {
             Span::current().record("event", field::debug(&event));
         }
         self.client_state.last_implicit_grab_serial = serial;
+        if let Some(seat_obj) = self
+            .client_state
+            .seat_objects
+            .iter()
+            .find(|s| s.keyboard.as_ref() == Some(keyboard))
+        {
+            self.client_state.last_implicit_grab_seat = Some(seat_obj.seat.clone());
+        }
         let serial = SERIAL_COUNTER.next_serial();
         log_and_return!(self.set_key_state(event.raw_code, KeyState::Repeated, serial));
     }
@@ -1144,6 +1269,11 @@ impl PointerHandler for WprsState {
                     serial,
                 } => {
                     self.client_state.last_implicit_grab_serial = serial;
+                    if let Some(pointer_data) = pointer.data::<PointerData<()>>() {
+                        let seat = pointer_data.seat().clone();
+                        self.client_state.last_implicit_grab_seat = Some(seat.clone());
+                        self.client_state.last_pointer_press = Some((seat, serial));
+                    }
                     self.compositor_state.pressed_buttons.insert(button);
                     let serial = SERIAL_COUNTER.next_serial();
                     compositor_pointer.button(
@@ -1388,6 +1518,8 @@ pub struct XWaylandXdgToplevel {
     pub frame_offset: Point<i32>,
     pub configured: bool,
     pub decoration_behavior: DecorationBehavior,
+    pub requested_decoration_mode: DecorationMode,
+    pub last_configure: Option<WindowConfigure>,
 }
 
 impl XWaylandXdgToplevel {
@@ -1589,9 +1721,7 @@ impl XWaylandXdgToplevel {
                         )
                     },
                     DecorationMode::Client => {
-                        // x11 app has drawn it's own decorations so it doesn't need ours
-                        // TODO: if the x11_surface is decorated, but there are server-side decorations then we
-                        // should request client-side decorations from the compositor
+                        // X11 app drew its own CSD; skip our Adwaita frame.
                         if x11_surface.is_decorated() {
                             self.disable_decoration(
                                 x11_surface,
@@ -1626,6 +1756,28 @@ impl XWaylandXdgToplevel {
         }
     }
 
+    /// Requests the appropriate host `xdg-decoration` mode when the desired
+    /// mode changed (avoiding redundant requests and configure loops).
+    pub fn sync_decoration_mode(&mut self, x11_is_decorated: bool) -> bool {
+        let desired = desired_decoration_mode(self.decoration_behavior, x11_is_decorated);
+        if self.requested_decoration_mode != desired {
+            self.requested_decoration_mode = desired;
+            self.local_window.request_decoration_mode(Some(desired));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn sync_size_hints(&self, x11_surface: &X11Surface) {
+        let (min_size, max_size) = sanitize_xdg_size_hints(
+            x11_surface.min_size().map(|s| (s.w, s.h)),
+            x11_surface.max_size().map(|s| (s.w, s.h)),
+        );
+        self.local_window.set_min_size(min_size);
+        self.local_window.set_max_size(max_size);
+    }
+
     pub fn set_role(
         surface: &mut XWaylandSurface,
         parent: Option<&XdgToplevel>,
@@ -1633,28 +1785,35 @@ impl XWaylandXdgToplevel {
         decoration_behavior: DecorationBehavior,
     ) -> Result<()> {
         let local_surface = surface.local_surface.take().location(loc!())?;
+        let x11_surface = surface.get_x11_surface().location(loc!())?;
+        let requested_decoration_mode =
+            desired_decoration_mode(decoration_behavior, x11_surface.is_decorated());
         let local_window = client_state.xdg_shell_state.create_window(
             local_surface,
-            WindowDecorations::ServerDefault,
+            window_decorations_for_mode(requested_decoration_mode),
             &client_state.qh,
         );
 
-        let x11_surface = surface.get_x11_surface().location(loc!())?;
         local_window.set_title(x11_surface.title());
+        let class = x11_surface.class();
+        if !class.is_empty() {
+            local_window.set_app_id(class);
+        }
 
         if let Some(parent) = parent {
             local_window.xdg_toplevel().set_parent(Some(parent));
         }
 
-        if let Some(max_size) = x11_surface.max_size() {
-            local_window.set_max_size(Some((max_size.w as u32, max_size.h as u32)));
+        let (min_size, max_size) = sanitize_xdg_size_hints(
+            x11_surface.min_size().map(|s| (s.w, s.h)),
+            x11_surface.max_size().map(|s| (s.w, s.h)),
+        );
+        if min_size.is_some() {
+            local_window.set_min_size(min_size);
         }
-
-        if let Some(min_size) = x11_surface.min_size() {
-            local_window.set_min_size(Some((min_size.w as u32, min_size.h as u32)));
+        if max_size.is_some() {
+            local_window.set_max_size(max_size);
         }
-
-        // TODO: decorations
 
         local_window.commit();
 
@@ -1667,6 +1826,8 @@ impl XWaylandXdgToplevel {
             frame_offset: (0, 0).into(),
             configured: false,
             decoration_behavior,
+            requested_decoration_mode,
+            last_configure: None,
         };
         surface.role = Some(Role::XdgToplevel(new_toplevel));
         Ok(())
@@ -1721,6 +1882,7 @@ impl XWaylandXdgPopup {
             xdg_shell_state,
         )
         .location(loc!())?;
+        local_popup.wl_surface().commit();
 
         let new_popup = Self {
             local_popup,
@@ -1771,6 +1933,9 @@ impl XdgSurface for XWaylandXdgPopup {
 }
 
 impl DataDeviceHandler for WprsState {
+    // Smithay 0.7's `X11Wm` does not implement the Xdnd protocol (`XdndAware`,
+    // `XdndEnter`/`Position`/`Status`/`Drop`/`Finished`, `XdndSelection`), so
+    // Wayland <-> X11 drag-and-drop bridging is not yet wired here.
     fn enter(
         &mut self,
         _conn: &Connection,
@@ -1780,32 +1945,20 @@ impl DataDeviceHandler for WprsState {
         _y: f64,
         _wl_surface: &WlSurface,
     ) {
-        let data_device = &self
+        let Some(seat_obj) = self
             .client_state
             .seat_objects
             .iter()
             .find(|seat| seat.data_device.inner() == data_device)
-            .unwrap()
-            .data_device
-            .data();
-        let drag_offer = data_device.drag_offer().unwrap();
-        debug!(
-            "data offer entered x: {:.2} y: {:.2}",
-            drag_offer.x, drag_offer.y
-        );
-
-        // TODO: revisit xwayland drag-and-drop.
-        // // accept the first mime type we support
-        // if let Some(m) = data_device
-        //     .drag_mime_types()
-        //     .iter()
-        //     .find(|m| SUPPORTED_MIME_TYPES.contains(&m.as_str()))
-        // {
-        //     drag_offer.accept_mime_type(0, Some(m.clone()));
-        // }
-
-        // // accept the action now just in case
-        // drag_offer.set_actions(DndAction::Copy, DndAction::Copy);
+        else {
+            return;
+        };
+        if let Some(drag_offer) = seat_obj.data_device.data().drag_offer() {
+            debug!(
+                "data offer entered x: {:.2} y: {:.2}",
+                drag_offer.x, drag_offer.y
+            );
+        }
     }
 
     fn leave(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _data_device: &WlDataDevice) {
@@ -1820,9 +1973,6 @@ impl DataDeviceHandler for WprsState {
         _x: f64,
         _y: f64,
     ) {
-        // TODO: revisit xwayland drag-and-drop.
-        // let DragOffer { x, y, time, .. } = data_device.drag_offer().unwrap();
-        // dbg!((time, x, y));
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -1832,15 +1982,20 @@ impl DataDeviceHandler for WprsState {
         _qh: &QueueHandle<Self>,
         data_device: &WlDataDevice,
     ) {
-        let data_device = &self
+        let Some(seat_obj) = self
             .client_state
             .seat_objects
             .iter()
             .find(|seat| seat.data_device.inner() == data_device)
-            .unwrap()
-            .data_device
-            .data();
-        let Some(offer) = data_device.selection_offer() else {
+        else {
+            return;
+        };
+        let Some(offer) = seat_obj.data_device.data().selection_offer() else {
+            self.client_state.selection_offer = None;
+            if let Some(xwm) = &mut self.compositor_state.xwm {
+                xwm.new_selection(SelectionTarget::Clipboard, None)
+                    .log_and_ignore(loc!());
+            }
             return;
         };
         let mime_types = offer.with_mime_types(<[String]>::to_vec);
@@ -1852,11 +2007,6 @@ impl DataDeviceHandler for WprsState {
             xwm.new_selection(SelectionTarget::Clipboard, Some(mime_types))
                 .log_and_ignore(loc!());
         }
-        // TODO: do we need this?
-        // data_device::set_data_device_selection(&self.compositor_state.dh,
-        //                                        &self.compositor_state.seat,
-        //                                        mime_types,
-        //                                        ())
     }
 
     fn drop_performed(
@@ -1865,49 +2015,6 @@ impl DataDeviceHandler for WprsState {
         _qh: &QueueHandle<Self>,
         _data_device: &WlDataDevice,
     ) {
-        // TODO: revisit xwayland drag-and-drop.
-        // if let Some(offer) = data_device.drag_offer() {
-        //     println!("Dropped: {offer:?}");
-        //     self.dnd_offers.push((offer, String::new(), None));
-        //     let cur_offer = self.dnd_offers.last_mut().unwrap();
-        //     let mime_type = match data_device
-        //         .drag_mime_types()
-        //         .iter()
-        //         .find(|m| SUPPORTED_MIME_TYPES.contains(&m.as_str()))
-        //         .cloned()
-        //     {
-        //         Some(mime) => mime,
-        //         None => return,
-        //     };
-        //     dbg!(&mime_type);
-        //     self.accept_counter += 1;
-        //     cur_offer.0.accept_mime_type(self.accept_counter, Some(mime_type.clone()));
-        //     cur_offer.0.set_actions(DndAction::Copy, DndAction::Copy);
-        //     if let Ok(read_pipe) = cur_offer.0.receive(mime_type.clone()) {
-        //         let offer_clone = cur_offer.0.clone();
-        //         match self.loop_handle.insert_source(read_pipe, move |_, f, state| {
-        //             let (offer, mut contents, token) = state
-        //                 .dnd_offers
-        //                 .iter()
-        //                 .position(|o| &o.0.inner() == &offer_clone.inner())
-        //                 .map(|p| state.dnd_offers.remove(p))
-        //                 .unwrap();
-
-        //             f.read_to_string(&mut contents).unwrap();
-        //             println!("TEXT FROM drop: {contents}");
-        //             state.loop_handle.remove(token.unwrap());
-
-        //             offer.finish();
-        //         }) {
-        //             Ok(token) => {
-        //                 cur_offer.2.replace(token);
-        //             }
-        //             Err(err) => {
-        //                 eprintln!("{:?}", err);
-        //             }
-        //         }
-        //     }
-        // }
     }
 }
 
@@ -1920,8 +2027,6 @@ impl DataOfferHandler for WprsState {
         actions: DndAction,
     ) {
         debug!("Source actions: {actions:?}");
-        // TODO: revisit xwayland drag-and-drop.
-        // offer.set_actions(DndAction::Copy, DndAction::Copy);
     }
 
     fn selected_action(
@@ -1932,7 +2037,6 @@ impl DataOfferHandler for WprsState {
         actions: DndAction,
     ) {
         debug!("Selected action: {actions:?}");
-        // TODO ?
     }
 }
 
@@ -1956,7 +2060,14 @@ impl DataSourceHandler for WprsState {
         mime: String,
         write_pipe: WritePipe,
     ) {
-        // TODO: handle multiple sources
+        if !is_active_source(
+            self.client_state.selection_source.as_ref(),
+            source,
+            CopyPasteSource::inner,
+        ) {
+            debug!("ignoring send_request for inactive clipboard data source");
+            return;
+        }
         if let Some(xwm) = &mut self.compositor_state.xwm {
             xwm.send_selection(SelectionTarget::Clipboard, mime, write_pipe.into())
                 .log_and_ignore(loc!());
@@ -1965,12 +2076,15 @@ impl DataSourceHandler for WprsState {
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
     fn cancelled(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, source: &WlDataSource) {
-        // TODO: revisit xwayland drag-and-drop.
+        clear_if_active_source(
+            &mut self.client_state.selection_source,
+            source,
+            CopyPasteSource::inner,
+        );
     }
 
     #[instrument(skip_all, level = "debug")]
     fn dnd_dropped(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _source: &WlDataSource) {
-        // TODO: revisit xwayland drag-and-drop.
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -1980,7 +2094,6 @@ impl DataSourceHandler for WprsState {
         _qh: &QueueHandle<Self>,
         _source: &WlDataSource,
     ) {
-        // TODO: revisit xwayland drag-and-drop.
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -1991,7 +2104,6 @@ impl DataSourceHandler for WprsState {
         _source: &WlDataSource,
         _action: DndAction,
     ) {
-        // TODO: revisit xwayland drag-and-drop.
     }
 }
 
@@ -2006,15 +2118,21 @@ impl PrimarySelectionDeviceHandler for WprsState {
         if self.client_state.primary_selection_manager_state.is_none() {
             return;
         }
-        let primary_selection_device = &self
+        let Some(primary_selection_device) = self
             .client_state
             .seat_objects
             .iter()
             .filter_map(|seat| seat.primary_selection_device.as_ref())
             .find(|device| device.inner() == primary_selection_device)
-            .unwrap()
-            .data();
-        let Some(offer) = primary_selection_device.selection_offer() else {
+        else {
+            return;
+        };
+        let Some(offer) = primary_selection_device.data().selection_offer() else {
+            self.client_state.primary_selection_offer = None;
+            if let Some(xwm) = &mut self.compositor_state.xwm {
+                xwm.new_selection(SelectionTarget::Primary, None)
+                    .log_and_ignore(loc!());
+            }
             return;
         };
         let mime_types = offer.with_mime_types(<[String]>::to_vec);
@@ -2039,6 +2157,14 @@ impl PrimarySelectionSourceHandler for WprsState {
         mime: String,
         write_pipe: WritePipe,
     ) {
+        if !is_active_source(
+            self.client_state.primary_selection_source.as_ref(),
+            source,
+            PrimarySelectionSource::inner,
+        ) {
+            debug!("ignoring send_request for inactive primary selection source");
+            return;
+        }
         if let Some(xwm) = &mut self.compositor_state.xwm {
             xwm.send_selection(SelectionTarget::Primary, mime, write_pipe.into())
                 .log_and_ignore(loc!());
@@ -2052,6 +2178,11 @@ impl PrimarySelectionSourceHandler for WprsState {
         _qh: &QueueHandle<Self>,
         source: &ZwpPrimarySelectionSourceV1,
     ) {
+        clear_if_active_source(
+            &mut self.client_state.primary_selection_source,
+            source,
+            PrimarySelectionSource::inner,
+        );
     }
 }
 

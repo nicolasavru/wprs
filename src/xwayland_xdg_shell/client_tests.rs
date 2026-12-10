@@ -634,3 +634,751 @@ fn test_should_raise_window_on_enter() {
     assert!(!should_raise_window_on_enter(false, true));
     assert!(should_raise_window_on_enter(false, false));
 }
+
+#[test]
+fn test_desired_decoration_mode_and_size_hints() {
+    // Auto: CSD X11 window requests Client (avoid double titlebar on SSD
+    // compositors); undecorated X11 window requests Server (fallback to
+    // AdwaitaFrame if host configures Client).
+    assert_eq!(
+        desired_decoration_mode(DecorationBehavior::Auto, true),
+        DecorationMode::Client
+    );
+    assert_eq!(
+        desired_decoration_mode(DecorationBehavior::Auto, false),
+        DecorationMode::Server
+    );
+    // Explicit AlwaysEnabled / AlwaysDisabled both request Client so host
+    // SSD never stacks on top of AdwaitaFrame or overrides AlwaysDisabled.
+    assert_eq!(
+        desired_decoration_mode(DecorationBehavior::AlwaysEnabled, false),
+        DecorationMode::Client
+    );
+    assert_eq!(
+        desired_decoration_mode(DecorationBehavior::AlwaysEnabled, true),
+        DecorationMode::Client
+    );
+    assert_eq!(
+        desired_decoration_mode(DecorationBehavior::AlwaysDisabled, false),
+        DecorationMode::Client
+    );
+    assert_eq!(
+        desired_decoration_mode(DecorationBehavior::AlwaysDisabled, true),
+        DecorationMode::Client
+    );
+    assert_eq!(
+        window_decorations_for_mode(DecorationMode::Client),
+        WindowDecorations::RequestClient
+    );
+    assert_eq!(
+        window_decorations_for_mode(DecorationMode::Server),
+        WindowDecorations::RequestServer
+    );
+
+    // Size-hint sanitization: negative -> 0, non-zero max < min -> min,
+    // zero max stays unbounded (0).
+    assert_eq!(sanitize_xdg_size_hints(None, None), (None, None));
+    assert_eq!(
+        sanitize_xdg_size_hints(Some((320, 240)), Some((1920, 1080))),
+        (Some((320, 240)), Some((1920, 1080)))
+    );
+    assert_eq!(
+        sanitize_xdg_size_hints(Some((-10, 200)), Some((150, 100))),
+        (Some((0, 200)), Some((150, 200)))
+    );
+    assert_eq!(
+        sanitize_xdg_size_hints(Some((400, 300)), Some((0, 200))),
+        (Some((400, 300)), Some((0, 300)))
+    );
+}
+
+#[test]
+fn test_active_selection_source_guard() {
+    let mut active: Option<u32> = None;
+    assert!(!is_active_source(active.as_ref(), &1, |v| v));
+    assert!(!clear_if_active_source(&mut active, &1, |v| v));
+
+    active = Some(1);
+    assert!(is_active_source(active.as_ref(), &1, |v| v));
+    assert!(!is_active_source(active.as_ref(), &2, |v| v));
+
+    // Superseded source 1 arriving late must not clobber active source 2.
+    active = Some(2);
+    assert!(!is_active_source(active.as_ref(), &1, |v| v));
+    assert!(!clear_if_active_source(&mut active, &1, |v| v));
+    assert_eq!(active, Some(2));
+
+    // Cancelling the active source clears it.
+    assert!(clear_if_active_source(&mut active, &2, |v| v));
+    assert_eq!(active, None);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_xdg_decoration_move_resize_and_selection_wire() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use smithay::input::Seat as ServerSeat;
+    use smithay::input::SeatHandler as ServerSeatHandler;
+    use smithay::input::SeatState as ServerSeatState;
+    use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as ServerDecoMode;
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge as ServerResizeEdge;
+    use smithay::reexports::wayland_server::Client as ServerClient;
+    use smithay::reexports::wayland_server::Display;
+    use smithay::reexports::wayland_server::backend::ClientData;
+    use smithay::reexports::wayland_server::backend::ClientId;
+    use smithay::reexports::wayland_server::backend::DisconnectReason;
+    use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat as ServerWlSeat;
+    use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerWlSurface;
+    use smithay::utils::Serial as ServerSerial;
+    use smithay::wayland::compositor::CompositorClientState;
+    use smithay::wayland::compositor::CompositorHandler as ServerCompositorHandler;
+    use smithay::wayland::compositor::CompositorState as ServerCompositorState;
+    use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
+    use smithay::wayland::selection::SelectionHandler as ServerSelectionHandler;
+    use smithay::wayland::selection::SelectionSource;
+    use smithay::wayland::selection::data_device;
+    use smithay::wayland::selection::data_device::DataDeviceHandler as ServerDataDeviceHandler;
+    use smithay::wayland::selection::data_device::DataDeviceState as ServerDataDeviceState;
+    use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
+    use smithay::wayland::selection::primary_selection;
+    use smithay::wayland::selection::primary_selection::PrimarySelectionHandler as ServerPrimarySelectionHandler;
+    use smithay::wayland::selection::primary_selection::PrimarySelectionState as ServerPrimarySelectionState;
+    use smithay::wayland::shell::xdg::PopupSurface;
+    use smithay::wayland::shell::xdg::PositionerState;
+    use smithay::wayland::shell::xdg::ToplevelSurface;
+    use smithay::wayland::shell::xdg::XdgShellHandler;
+    use smithay::wayland::shell::xdg::XdgShellState;
+    use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
+    use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
+    use smithay::xwayland::xwm::ResizeEdge as X11ResizeEdge;
+    use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
+    use smithay_client_toolkit::primary_selection::device::PrimarySelectionDevice;
+    use smithay_client_toolkit::reexports::client::Dispatch;
+    use smithay_client_toolkit::reexports::client::EventQueue;
+    use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
+    use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+
+    use crate::xwayland_xdg_shell::xwayland::x11_resize_edge_to_xdg;
+
+    #[derive(Default)]
+    struct TestClientData {
+        compositor_state: CompositorClientState,
+    }
+
+    impl ClientData for TestClientData {
+        fn initialized(&self, _client_id: ClientId) {}
+        fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+    }
+
+    struct TestHostServer {
+        compositor_state: ServerCompositorState,
+        xdg_shell_state: XdgShellState,
+        _xdg_decoration_state: XdgDecorationState,
+        seat_state: ServerSeatState<Self>,
+        data_device_state: ServerDataDeviceState,
+        primary_selection_state: ServerPrimarySelectionState,
+        deco_requests: Vec<Option<ServerDecoMode>>,
+        move_requests: Vec<u32>,
+        resize_requests: Vec<(u32, ServerResizeEdge)>,
+        minimize_count: usize,
+        selection_events: Vec<(SelectionTarget, bool)>,
+        first_toplevel_surface: Option<ServerWlSurface>,
+    }
+
+    impl ServerCompositorHandler for TestHostServer {
+        fn compositor_state(&mut self) -> &mut ServerCompositorState {
+            &mut self.compositor_state
+        }
+        fn client_compositor_state<'a>(
+            &self,
+            client: &'a ServerClient,
+        ) -> &'a CompositorClientState {
+            &client
+                .get_data::<TestClientData>()
+                .unwrap()
+                .compositor_state
+        }
+        fn commit(&mut self, _surface: &ServerWlSurface) {}
+    }
+
+    impl XdgShellHandler for TestHostServer {
+        fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+            &mut self.xdg_shell_state
+        }
+        fn new_toplevel(&mut self, surface: ToplevelSurface) {
+            if self.first_toplevel_surface.is_none() {
+                self.first_toplevel_surface = Some(surface.wl_surface().clone());
+            }
+            surface.send_configure();
+        }
+        fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {}
+        fn grab(&mut self, _surface: PopupSurface, _seat: ServerWlSeat, _serial: ServerSerial) {}
+        fn reposition_request(
+            &mut self,
+            _surface: PopupSurface,
+            _positioner: PositionerState,
+            _token: u32,
+        ) {
+        }
+        fn move_request(
+            &mut self,
+            _surface: ToplevelSurface,
+            _seat: ServerWlSeat,
+            serial: ServerSerial,
+        ) {
+            self.move_requests.push(u32::from(serial));
+        }
+        fn resize_request(
+            &mut self,
+            _surface: ToplevelSurface,
+            _seat: ServerWlSeat,
+            serial: ServerSerial,
+            edges: ServerResizeEdge,
+        ) {
+            self.resize_requests.push((u32::from(serial), edges));
+        }
+        fn minimize_request(&mut self, _surface: ToplevelSurface) {
+            self.minimize_count += 1;
+        }
+    }
+
+    impl XdgDecorationHandler for TestHostServer {
+        fn new_decoration(&mut self, _toplevel: ToplevelSurface) {}
+        fn request_mode(&mut self, toplevel: ToplevelSurface, mode: ServerDecoMode) {
+            self.deco_requests.push(Some(mode));
+            toplevel.with_pending_state(|state| {
+                state.decoration_mode = Some(mode);
+            });
+            toplevel.send_configure();
+        }
+        fn unset_mode(&mut self, _toplevel: ToplevelSurface) {
+            self.deco_requests.push(None);
+        }
+        fn decoration_destroyed(&mut self, _toplevel: ToplevelSurface) {}
+    }
+
+    impl ServerSeatHandler for TestHostServer {
+        type KeyboardFocus = ServerWlSurface;
+        type PointerFocus = ServerWlSurface;
+        type TouchFocus = ServerWlSurface;
+        fn seat_state(&mut self) -> &mut ServerSeatState<Self> {
+            &mut self.seat_state
+        }
+    }
+
+    impl PointerConstraintsHandler for TestHostServer {}
+
+    impl ServerSelectionHandler for TestHostServer {
+        type SelectionUserData = ();
+        fn new_selection(
+            &mut self,
+            ty: SelectionTarget,
+            source: Option<SelectionSource>,
+            _seat: ServerSeat<Self>,
+        ) {
+            self.selection_events.push((ty, source.is_some()));
+        }
+        fn send_selection(
+            &mut self,
+            _ty: SelectionTarget,
+            _mime_type: String,
+            _fd: OwnedFd,
+            _seat: ServerSeat<Self>,
+            _user_data: &Self::SelectionUserData,
+        ) {
+        }
+    }
+
+    impl ServerDataDeviceHandler for TestHostServer {
+        fn data_device_state(&mut self) -> &mut ServerDataDeviceState {
+            &mut self.data_device_state
+        }
+    }
+    impl WaylandDndGrabHandler for TestHostServer {}
+
+    impl ServerPrimarySelectionHandler for TestHostServer {
+        fn primary_selection_state(&mut self) -> &mut ServerPrimarySelectionState {
+            &mut self.primary_selection_state
+        }
+    }
+
+    smithay::delegate_dispatch2!(TestHostServer);
+
+    struct TestClient {
+        registry_state: RegistryState,
+        output_state: OutputState,
+        seat_state: SeatState,
+        data_device_manager: DataDeviceManagerState,
+        primary_selection_manager: PrimarySelectionManagerState,
+        seat: Option<WlSeat>,
+        data_device: Option<DataDevice>,
+        primary_device: Option<PrimarySelectionDevice>,
+        active_clipboard: Option<CopyPasteSource>,
+        active_primary: Option<PrimarySelectionSource>,
+        cancelled_clipboard: usize,
+        cancelled_primary: usize,
+        configured_modes: Vec<DecorationMode>,
+    }
+
+    impl OutputHandler for TestClient {
+        fn output_state(&mut self) -> &mut OutputState {
+            &mut self.output_state
+        }
+        fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
+        fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
+        fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
+    }
+
+    impl CompositorHandler for TestClient {
+        fn scale_factor_changed(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &WlSurface,
+            _: i32,
+        ) {
+        }
+        fn transform_changed(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &WlSurface,
+            _: Transform,
+        ) {
+        }
+        fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: u32) {}
+        fn surface_enter(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &WlSurface,
+            _: &WlOutput,
+        ) {
+        }
+        fn surface_leave(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &WlSurface,
+            _: &WlOutput,
+        ) {
+        }
+    }
+
+    impl WindowHandler for TestClient {
+        fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {}
+        fn configure(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &Window,
+            configure: WindowConfigure,
+            _: u32,
+        ) {
+            self.configured_modes.push(configure.decoration_mode);
+        }
+    }
+
+    impl SeatHandler for TestClient {
+        fn seat_state(&mut self) -> &mut SeatState {
+            &mut self.seat_state
+        }
+        fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
+        fn new_capability(
+            &mut self,
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+            seat: WlSeat,
+            _: Capability,
+        ) {
+            if self.seat.is_none() {
+                self.data_device = Some(self.data_device_manager.get_data_device(qh, &seat));
+                self.primary_device = Some(
+                    self.primary_selection_manager
+                        .get_selection_device(qh, &seat),
+                );
+                self.seat = Some(seat);
+            }
+        }
+        fn remove_capability(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: WlSeat,
+            _: Capability,
+        ) {
+        }
+        fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
+    }
+
+    impl DataDeviceHandler for TestClient {
+        fn enter(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &WlDataDevice,
+            _: f64,
+            _: f64,
+            _: &WlSurface,
+        ) {
+        }
+        fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+        fn motion(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &WlDataDevice,
+            _: f64,
+            _: f64,
+        ) {
+        }
+        fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+        fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+    }
+
+    impl DataOfferHandler for TestClient {
+        fn source_actions(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &mut DragOffer,
+            _: DndAction,
+        ) {
+        }
+        fn selected_action(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &mut DragOffer,
+            _: DndAction,
+        ) {
+        }
+    }
+
+    impl DataSourceHandler for TestClient {
+        fn accept_mime(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &WlDataSource,
+            _: Option<String>,
+        ) {
+        }
+        fn send_request(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &WlDataSource,
+            _: String,
+            _: WritePipe,
+        ) {
+        }
+        fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+            self.cancelled_clipboard += 1;
+            clear_if_active_source(&mut self.active_clipboard, source, CopyPasteSource::inner);
+        }
+        fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+        fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+        fn action(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &WlDataSource,
+            _: DndAction,
+        ) {
+        }
+    }
+
+    impl PrimarySelectionDeviceHandler for TestClient {
+        fn selection(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &ZwpPrimarySelectionDeviceV1,
+        ) {
+        }
+    }
+
+    impl PrimarySelectionSourceHandler for TestClient {
+        fn send_request(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &ZwpPrimarySelectionSourceV1,
+            _: String,
+            _: WritePipe,
+        ) {
+        }
+        fn cancelled(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            source: &ZwpPrimarySelectionSourceV1,
+        ) {
+            self.cancelled_primary += 1;
+            clear_if_active_source(
+                &mut self.active_primary,
+                source,
+                PrimarySelectionSource::inner,
+            );
+        }
+    }
+
+    impl ProvidesRegistryState for TestClient {
+        fn registry(&mut self) -> &mut RegistryState {
+            &mut self.registry_state
+        }
+        registry_handlers![OutputState, SeatState];
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for TestClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    smithay_client_toolkit::delegate_dispatch2!(TestClient);
+    smithay_client_toolkit::delegate_registry!(TestClient);
+
+    let mut display: Display<TestHostServer> = Display::new().unwrap();
+    let mut dh = display.handle();
+    let mut seat_state = ServerSeatState::new();
+    let mut server_seat = seat_state.new_wl_seat(&dh, "seat0");
+    let server_kb = server_seat
+        .add_keyboard(Default::default(), 200, 25)
+        .unwrap();
+    let _ptr = server_seat.add_pointer();
+
+    let mut server = TestHostServer {
+        compositor_state: ServerCompositorState::new::<TestHostServer>(&dh),
+        xdg_shell_state: XdgShellState::new::<TestHostServer>(&dh),
+        _xdg_decoration_state: XdgDecorationState::new::<TestHostServer>(&dh),
+        seat_state,
+        data_device_state: ServerDataDeviceState::new::<TestHostServer>(&dh),
+        primary_selection_state: ServerPrimarySelectionState::new::<TestHostServer>(&dh),
+        deco_requests: Vec::new(),
+        move_requests: Vec::new(),
+        resize_requests: Vec::new(),
+        minimize_count: 0,
+        selection_events: Vec::new(),
+        first_toplevel_surface: None,
+    };
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    let server_client = dh
+        .insert_client(server_sock, Arc::new(TestClientData::default()))
+        .unwrap();
+    // Give the client data-device & primary-selection focus so set_selection succeeds.
+    data_device::set_data_device_focus(&dh, &server_seat, Some(server_client.clone()));
+    primary_selection::set_primary_focus(&dh, &server_seat, Some(server_client));
+
+    let conn = Connection::from_socket(client_sock).unwrap();
+    // Dispatch server in a scoped thread just for `registry_queue_init`,
+    // then drive both sides synchronously on the test thread.
+    let (globals, mut queue): (_, EventQueue<TestClient>) = std::thread::scope(|s| {
+        let h = s.spawn(|| registry_queue_init::<TestClient>(&conn).unwrap());
+        loop {
+            display.dispatch_clients(&mut server).unwrap();
+            display.flush_clients().unwrap();
+            if h.is_finished() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.join().unwrap()
+    });
+    let qh = queue.handle();
+
+    let compositor = CompositorState::bind(&globals, &qh).unwrap();
+    let xdg_shell = XdgShell::bind(&globals, &qh).unwrap();
+    let mut client = TestClient {
+        registry_state: RegistryState::new(&globals),
+        output_state: OutputState::new(&globals, &qh),
+        seat_state: SeatState::new(&globals, &qh),
+        data_device_manager: DataDeviceManagerState::bind(&globals, &qh).unwrap(),
+        primary_selection_manager: PrimarySelectionManagerState::bind(&globals, &qh).unwrap(),
+        seat: None,
+        data_device: None,
+        primary_device: None,
+        active_clipboard: None,
+        active_primary: None,
+        cancelled_clipboard: 0,
+        cancelled_primary: 0,
+        configured_modes: Vec::new(),
+    };
+
+    let roundtrip = |display: &mut Display<TestHostServer>,
+                     server: &mut TestHostServer,
+                     conn: &Connection,
+                     queue: &mut EventQueue<TestClient>,
+                     client: &mut TestClient| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&queue.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(server).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            queue.blocking_dispatch(client).unwrap();
+        }
+    };
+
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+    let seat = client.seat.clone().expect("seat advertised");
+
+    // 1. Decoration mode requests: Auto+CSD -> ClientSide, Auto+SSD -> ServerSide,
+    //    dynamic toggle ServerSide -> ClientSide.
+    let csd_surf = compositor.create_surface(&qh);
+    let csd_win = xdg_shell.create_window(
+        csd_surf,
+        window_decorations_for_mode(desired_decoration_mode(DecorationBehavior::Auto, true)),
+        &qh,
+    );
+    csd_win.commit();
+
+    let ssd_surf = compositor.create_surface(&qh);
+    let ssd_win = xdg_shell.create_window(
+        ssd_surf,
+        window_decorations_for_mode(desired_decoration_mode(DecorationBehavior::Auto, false)),
+        &qh,
+    );
+    ssd_win.commit();
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+
+    assert_eq!(
+        server.deco_requests,
+        vec![
+            Some(ServerDecoMode::ClientSide),
+            Some(ServerDecoMode::ServerSide),
+        ]
+    );
+
+    ssd_win.request_decoration_mode(Some(DecorationMode::Client));
+    ssd_win.commit();
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+    assert_eq!(
+        server.deco_requests,
+        vec![
+            Some(ServerDecoMode::ClientSide),
+            Some(ServerDecoMode::ServerSide),
+            Some(ServerDecoMode::ClientSide),
+        ]
+    );
+
+    // 2. Interactive move, minimize, and resize for all 8 X11ResizeEdge variants.
+    csd_win.move_(&seat, 101);
+    csd_win.set_minimized();
+    let all_edges = [
+        (X11ResizeEdge::Top, ServerResizeEdge::Top),
+        (X11ResizeEdge::Bottom, ServerResizeEdge::Bottom),
+        (X11ResizeEdge::Left, ServerResizeEdge::Left),
+        (X11ResizeEdge::Right, ServerResizeEdge::Right),
+        (X11ResizeEdge::TopLeft, ServerResizeEdge::TopLeft),
+        (X11ResizeEdge::TopRight, ServerResizeEdge::TopRight),
+        (X11ResizeEdge::BottomLeft, ServerResizeEdge::BottomLeft),
+        (X11ResizeEdge::BottomRight, ServerResizeEdge::BottomRight),
+    ];
+    for (idx, &(x11_edge, _)) in all_edges.iter().enumerate() {
+        csd_win.resize(&seat, 200 + idx as u32, x11_resize_edge_to_xdg(x11_edge));
+    }
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+
+    assert_eq!(server.move_requests, vec![101]);
+    assert_eq!(server.minimize_count, 1);
+    let expected_resizes: Vec<(u32, ServerResizeEdge)> = all_edges
+        .iter()
+        .enumerate()
+        .map(|(idx, &(_, srv_edge))| (200 + idx as u32, srv_edge))
+        .collect();
+    assert_eq!(server.resize_requests, expected_resizes);
+
+    // 3. Clipboard & Primary selection: superseding source does NOT clear
+    //    the newer active source on stale `cancelled`, and `unset_selection`
+    //    clears the compositor selection.
+    let focus_surf = server
+        .first_toplevel_surface
+        .clone()
+        .expect("toplevel surface created");
+    server_kb.set_focus(&mut server, Some(focus_surf), SERIAL_COUNTER.next_serial());
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+
+    let clip_s1 = client
+        .data_device_manager
+        .create_copy_paste_source(&qh, ["text/plain"]);
+    clip_s1.set_selection(client.data_device.as_ref().unwrap(), 301);
+    client.active_clipboard = Some(clip_s1);
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+
+    let clip_s2 = client
+        .data_device_manager
+        .create_copy_paste_source(&qh, ["text/plain;charset=utf-8"]);
+    clip_s2.set_selection(client.data_device.as_ref().unwrap(), 302);
+    // Keep `old_clip_s1` alive long enough to receive its `cancelled` event on wire.
+    let old_clip_s1 = client.active_clipboard.replace(clip_s2);
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+    assert_eq!(client.cancelled_clipboard, 1);
+    assert!(
+        client.active_clipboard.is_some(),
+        "stale cancelled event must not clear active clipboard source"
+    );
+    drop(old_clip_s1);
+
+    // Now clear selection (matching `XwmHandler::cleared_selection`).
+    if let Some(source) = client.active_clipboard.take() {
+        client.data_device.as_ref().unwrap().unset_selection(303);
+        drop(source);
+    }
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+
+    // Same wire check for Primary selection.
+    let prim_s1 = client
+        .primary_selection_manager
+        .create_selection_source(&qh, ["text/plain"]);
+    prim_s1.set_selection(client.primary_device.as_ref().unwrap(), 401);
+    client.active_primary = Some(prim_s1);
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+
+    let prim_s2 = client
+        .primary_selection_manager
+        .create_selection_source(&qh, ["text/plain;charset=utf-8"]);
+    prim_s2.set_selection(client.primary_device.as_ref().unwrap(), 402);
+    let old_prim_s1 = client.active_primary.replace(prim_s2);
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+    assert_eq!(client.cancelled_primary, 1);
+    assert!(
+        client.active_primary.is_some(),
+        "stale cancelled event must not clear active primary source"
+    );
+    drop(old_prim_s1);
+
+    if let Some(source) = client.active_primary.take() {
+        client.primary_device.as_ref().unwrap().unset_selection(403);
+        drop(source);
+    }
+    roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
+
+    assert_eq!(
+        server.selection_events,
+        vec![
+            (SelectionTarget::Clipboard, true),
+            (SelectionTarget::Clipboard, true),
+            (SelectionTarget::Clipboard, false),
+            (SelectionTarget::Primary, true),
+            (SelectionTarget::Primary, true),
+            (SelectionTarget::Primary, false),
+        ]
+    );
+}
