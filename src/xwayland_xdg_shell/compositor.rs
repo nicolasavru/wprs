@@ -43,6 +43,9 @@ use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::IsAlive;
+use smithay::utils::Logical;
+use smithay::utils::Rectangle;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor;
@@ -53,6 +56,8 @@ use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::output::OutputHandler;
+use smithay::wayland::output::OutputManagerState;
+use smithay::wayland::output::WlOutputData;
 use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
 use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::selection::SelectionSource;
@@ -74,18 +79,21 @@ use smithay::xwayland::XWayland;
 use smithay::xwayland::XWaylandClientData;
 use smithay::xwayland::XWaylandEvent;
 use smithay::xwayland::xwm::XwmId;
+use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as SctkTransform;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as SctkWlSurface;
 use smithay_client_toolkit::reexports::csd_frame::DecorationsFrame;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::XdgSurface;
 
+use crate::client::proto_conv::IntoSctk;
 use crate::client_utils::FrameDamage;
 use crate::compositor_utils;
-use crate::fallible_entry::FallibleEntryExt;
 use crate::prelude::*;
 use crate::serialization::geometry::Point;
 use crate::serialization::wayland::OutputInfo;
+use crate::serialization::wayland::Transform as SerTransform;
+use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::XWaylandSurface;
@@ -149,6 +157,140 @@ where
     pub env: I,
 }
 
+/// Returns an output's logical bounding rectangle matching what Smithay
+/// advertises over `zxdg_output_v1` (position plus oriented scaled size).
+pub(crate) fn output_logical_rect(output: &Output) -> Option<Rectangle<i32, Logical>> {
+    let mode = output.current_mode()?;
+    let logical_size = output.current_transform().transform_size(
+        mode.size
+            .to_f64()
+            .to_logical(output.current_scale().fractional_scale())
+            .to_i32_round(),
+    );
+    Some(Rectangle::new(output.current_location(), logical_size))
+}
+
+/// Computes the X11 virtual screen origin shift needed to keep all outputs at
+/// non-negative X11 root coordinates.
+fn x11_screen_origin(outputs: &[(u32, Rectangle<i32, Logical>)]) -> (i32, i32) {
+    let min_x = outputs
+        .iter()
+        .map(|(_, r)| r.loc.x)
+        .min()
+        .unwrap_or(0)
+        .min(0);
+    let min_y = outputs
+        .iter()
+        .map(|(_, r)| r.loc.y)
+        .min()
+        .unwrap_or(0)
+        .min(0);
+    (min_x, min_y)
+}
+
+/// Computes an X11 root-coordinate top-left placement for a toplevel window of
+/// `window_size` on the real output layout without inflating screen dimensions.
+///
+/// Maximized/fullscreen or screen-sized windows land at the target output's
+/// origin; smaller windows are centered inside the target output so popups and
+/// pointer drags have real positive screen margin on every side.
+pub(crate) fn compute_toplevel_x11_location(
+    outputs: &[(u32, Rectangle<i32, Logical>)],
+    surface_output_ids: &HashSet<u32>,
+    window_size: (i32, i32),
+    maximized_or_fullscreen: bool,
+) -> Point<i32> {
+    if outputs.is_empty() {
+        return (0, 0).into();
+    }
+    let (min_x, min_y) = x11_screen_origin(outputs);
+    let target = outputs
+        .iter()
+        .filter(|(id, _)| surface_output_ids.contains(id))
+        .min_by_key(|(id, r)| (r.loc.x, r.loc.y, *id))
+        .or_else(|| outputs.iter().min_by_key(|(id, r)| (r.loc.x, r.loc.y, *id)))
+        .unwrap()
+        .1;
+
+    let origin_x = target.loc.x - min_x;
+    let origin_y = target.loc.y - min_y;
+    if maximized_or_fullscreen {
+        return (origin_x, origin_y).into();
+    }
+
+    let x = origin_x + (target.size.w - window_size.0).max(0) / 2;
+    let y = origin_y + (target.size.h - window_size.1).max(0) / 2;
+    (x, y).into()
+}
+
+/// Returns true when a configured toplevel's X11 geometry center no longer
+/// lies inside any of the outputs its Wayland surface currently occupies.
+pub(crate) fn toplevel_needs_output_reposition(
+    outputs: &[(u32, Rectangle<i32, Logical>)],
+    surface_output_ids: &HashSet<u32>,
+    current_geometry: Rectangle<i32, Logical>,
+) -> bool {
+    if outputs.is_empty() || surface_output_ids.is_empty() {
+        return false;
+    }
+    let (min_x, min_y) = x11_screen_origin(outputs);
+    let center_x = current_geometry.loc.x + current_geometry.size.w / 2;
+    let center_y = current_geometry.loc.y + current_geometry.size.h / 2;
+    let mut matched_any = false;
+    for (id, rect) in outputs {
+        if !surface_output_ids.contains(id) {
+            continue;
+        }
+        matched_any = true;
+        let x0 = rect.loc.x - min_x;
+        let y0 = rect.loc.y - min_y;
+        if center_x >= x0
+            && center_x < x0 + rect.size.w
+            && center_y >= y0
+            && center_y < y0 + rect.size.h
+        {
+            return false;
+        }
+    }
+    matched_any
+}
+
+fn create_or_update_output<D>(
+    outputs: &mut HashMap<u32, (Output, GlobalId)>,
+    dh: &DisplayHandle,
+    output: OutputInfo,
+) -> Output
+where
+    D: smithay::reexports::wayland_server::GlobalDispatch<
+            smithay::reexports::wayland_server::protocol::wl_output::WlOutput,
+            WlOutputData,
+        > + 'static,
+{
+    match outputs.entry(output.id) {
+        Entry::Occupied(mut entry) => {
+            let local_output = &mut entry.get_mut().0;
+            compositor_utils::update_output(local_output, output);
+            local_output.clone()
+        },
+        Entry::Vacant(entry) => {
+            let mut new_output = Output::new(
+                format!("{}_{}", output.id, output.name.as_deref().unwrap_or("None")),
+                PhysicalProperties {
+                    size: output.physical_size.into_smithay(),
+                    subpixel: output.subpixel.into_smithay(),
+                    make: output.make.clone(),
+                    model: output.model.clone(),
+                    serial_number: String::new(),
+                },
+            );
+            compositor_utils::update_output(&mut new_output, output);
+            let global_id = new_output.create_global::<D>(dh);
+            entry.insert((new_output.clone(), global_id));
+            new_output
+        },
+    }
+}
+
 #[derive(Debug)]
 pub struct WprsCompositorState {
     pub dh: DisplayHandle,
@@ -156,6 +298,7 @@ pub struct WprsCompositorState {
     pub start_time: Instant,
     pub shm_state: ShmState,
     pub seat_state: SeatState<WprsState>,
+    pub output_manager_state: OutputManagerState,
     pub data_device_state: DataDeviceState,
     pub xwayland_shell_state: XWaylandShellState,
     pub primary_selection_state: PrimarySelectionState,
@@ -167,8 +310,6 @@ pub struct WprsCompositorState {
     pub(crate) pressed_keys: HashSet<u32>,
 
     pub xwm: Option<X11Wm>,
-
-    pub x11_screen_offset: Option<Point<i32>>,
 
     /// unpaired x11 surfaces
     pub x11_surfaces: Vec<X11Surface>,
@@ -250,6 +391,7 @@ impl WprsCompositorState {
             start_time: Instant::now(),
             shm_state: ShmState::new::<WprsState>(&dh, Vec::new()),
             seat_state,
+            output_manager_state: OutputManagerState::new_with_xdg_output::<WprsState>(&dh),
             xwayland_shell_state: XWaylandShellState::new::<WprsState>(&dh),
             data_device_state: DataDeviceState::new::<WprsState>(&dh),
             primary_selection_state: PrimarySelectionState::new::<WprsState>(&dh),
@@ -258,47 +400,20 @@ impl WprsCompositorState {
             outputs: HashMap::new(),
             pressed_keys: HashSet::new(),
             xwm: None,
-            x11_screen_offset: None,
             x11_surfaces: Vec::new(),
         })
     }
 
+    pub(crate) fn output_logical_rects(&self) -> Vec<(u32, Rectangle<i32, Logical>)> {
+        self.outputs
+            .iter()
+            .filter_map(|(&id, (output, _))| Some((id, output_logical_rect(output)?)))
+            .collect()
+    }
+
     #[instrument(skip(self), level = "debug")]
-    pub(crate) fn new_output(&mut self, output: OutputInfo) {
-        let (local_output, _) = self.outputs.entry(output.id).or_insert_with_key(|id| {
-            let new_output = Output::new(
-                format!(
-                    "{}_{}",
-                    id,
-                    output.name.clone().unwrap_or("None".to_string())
-                ),
-                PhysicalProperties {
-                    size: output.physical_size.into_smithay(),
-                    subpixel: output.subpixel.into_smithay(),
-                    make: output.make.clone(),
-                    model: output.model.clone(),
-                    serial_number: String::new(),
-                },
-            );
-            let global_id = new_output.create_global::<WprsState>(&self.dh);
-            (new_output, global_id)
-        });
-
-        // We are lying to xwayland about the size of the display and offsetting all our x11 windows
-        // by the accordingly. This is because xwayland will not let us move cursors beyond the bounds of the
-        // screen. Since wayland surfaces do not know where they are placed, we will sometimes receive
-        // events that either enter the negative coordinate space (because the wayland window is not aligned
-        // with the topleft corner) or are beyond the size of the screen (because the window partially overlaps
-        // the edge of the screen.)
-        // However, Xwayland seems to run into performance bottlenecks as we increase the screen size,
-        // even if an app's window size doesn't change. So we want to choose the minimal size possible.
-        let mut expanded_output = output.clone();
-        expanded_output.mode.dimensions =
-            (output.mode.dimensions.w * 3, output.mode.dimensions.h * 3).into();
-        self.x11_screen_offset =
-            Some((-output.mode.dimensions.w, -output.mode.dimensions.h).into());
-
-        compositor_utils::update_output(local_output, expanded_output);
+    pub(crate) fn new_output(&mut self, output: OutputInfo) -> Output {
+        create_or_update_output::<WprsState>(&mut self.outputs, &self.dh, output)
     }
 
     #[instrument(skip(self), level = "debug")]
@@ -311,22 +426,16 @@ impl WprsCompositorState {
             },
         };
 
-        let mut expanded_output = output.clone();
-        expanded_output.mode.dimensions = (
-            expanded_output.mode.dimensions.w * 3,
-            expanded_output.mode.dimensions.h * 3,
-        )
-            .into();
-        self.x11_screen_offset =
-            Some((-output.mode.dimensions.w, -output.mode.dimensions.h).into());
-
-        compositor_utils::update_output(local_output, expanded_output);
+        compositor_utils::update_output(local_output, output);
     }
 
     #[instrument(skip(self), level = "debug")]
-    pub(crate) fn destroy_output(&mut self, output: OutputInfo) {
-        if let Some((_, (_, global_id))) = self.outputs.remove_entry(&output.id) {
+    pub(crate) fn destroy_output(&mut self, output: OutputInfo) -> Option<Output> {
+        if let Some((_, (local_output, global_id))) = self.outputs.remove_entry(&output.id) {
             self.dh.remove_global::<WprsState>(global_id);
+            Some(local_output)
+        } else {
+            None
         }
     }
 }
@@ -396,6 +505,9 @@ impl XWaylandShellHandler for WprsState {
 }
 
 fn execute_or_defer_commit(state: &mut WprsState, surface: WlSurface) -> Result<()> {
+    if !surface.alive() {
+        return Ok(());
+    }
     commit(&surface, state).location(loc!())?;
 
     let xwayland_surface = state.surfaces.get(&surface.id());
@@ -493,11 +605,7 @@ pub(crate) fn find_x11_parent(
                             -parent_geo.loc.y + toplevel.frame_offset.y,
                         )
                             .into(),
-                        wl_offset: (
-                            -parent_geo.loc.x + toplevel.frame_offset.x - toplevel.x11_offset.x,
-                            -parent_geo.loc.y + toplevel.frame_offset.y - toplevel.x11_offset.y,
-                        )
-                            .into(),
+                        wl_offset: toplevel.frame_offset,
                     }),
                     for_subsurface: X11ParentForSubsurface {
                         surface: toplevel.wl_surface().clone(),
@@ -589,22 +697,24 @@ pub fn commit_inner(
                 .location(loc!())?;
         }
 
-        if let Some(x11_offset) = state.compositor_state.x11_screen_offset {
-            xwayland_surface
-                .update_x11_surface(
-                    x11_surface,
-                    x11_offset,
-                    parent,
-                    &state.client_state.last_focused_window,
-                    &state.client_state.xdg_shell_state,
-                    &state.client_state.shm_state,
-                    state.client_state.subcompositor_state.clone(),
-                    &state.client_state.qh,
-                    state.compositor_state.decoration_behavior,
-                )
-                .location(loc!())?;
-        }
+        xwayland_surface
+            .update_x11_surface(
+                x11_surface,
+                parent,
+                &state.client_state.last_focused_window,
+                &state.client_state.xdg_shell_state,
+                &state.client_state.shm_state,
+                state.client_state.subcompositor_state.clone(),
+                &state.client_state.qh,
+                state.compositor_state.decoration_behavior,
+            )
+            .location(loc!())?;
     }
+
+    let client_transform: SctkTransform =
+        SerTransform::from_smithay(surface_attributes.buffer_transform).into_sctk();
+    xwayland_surface
+        .sync_buffer_scale_and_transform(surface_attributes.buffer_scale, client_transform);
 
     debug!("buffer assignment: {:?}", &surface_attributes.buffer);
 
@@ -624,8 +734,11 @@ pub fn commit_inner(
         },
         Some(BufferAssignment::Removed) => {
             xwayland_surface.buffer = None;
+            xwayland_surface.buffer_attached = false;
             xwayland_surface.damage = FrameDamage::Empty;
-            xwayland_surface.wl_surface().attach(None, 0, 0);
+            if xwayland_surface.has_client_surface() {
+                xwayland_surface.wl_surface().attach(None, 0, 0);
+            }
         },
         None => {},
     }
@@ -716,14 +829,14 @@ impl SeatHandler for WprsState {
     #[instrument(skip(self, _seat), level = "debug")]
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
         // TODO: support multiple seats
-        let themed_pointer = self
+        let Some(themed_pointer) = self
             .client_state
             .seat_objects
             .last()
-            .unwrap()
-            .pointer
-            .as_ref()
-            .unwrap();
+            .and_then(|seat| seat.pointer.as_ref())
+        else {
+            return;
+        };
         let pointer = themed_pointer.pointer();
 
         match image {
@@ -731,28 +844,41 @@ impl SeatHandler for WprsState {
                 themed_pointer.hide_cursor().log_and_ignore(loc!());
             },
             CursorImageStatus::Surface(surface) => {
-                let hotspot = compositor::with_states(&surface, |surface_data| {
-                    surface_data
-                        .data_map
-                        .get::<CursorImageSurfaceData>()
-                        .unwrap()
-                        .lock()
-                        .unwrap()
-                        .hotspot
-                });
-
-                let xwayland_surface = log_and_return!(
-                    self.surfaces.entry(surface.id()).or_insert_with_result(|| {
-                        XWaylandSurface::new(
-                            &surface,
-                            &self.client_state.compositor_state,
-                            &self.client_state.qh,
-                            &mut self.surface_bimap,
+                let (hotspot, buffer_scale, buffer_transform) =
+                    compositor::with_states(&surface, |surface_data| {
+                        let hotspot = surface_data
+                            .data_map
+                            .get::<CursorImageSurfaceData>()
+                            .unwrap()
+                            .lock()
+                            .unwrap()
+                            .hotspot;
+                        let mut guard = surface_data.cached_state.get::<SurfaceAttributes>();
+                        let attrs = guard.current();
+                        (
+                            hotspot,
+                            attrs.buffer_scale,
+                            SerTransform::from_smithay(attrs.buffer_transform).into_sctk(),
                         )
-                    })
-                );
+                    });
+
+                let xwayland_surface = self.surfaces.entry(surface.id()).or_default();
+                if !xwayland_surface.has_client_surface() {
+                    log_and_return!(xwayland_surface.update_local_surface(
+                        &surface,
+                        None,
+                        &self.client_state.compositor_state,
+                        &self.client_state.qh,
+                        &mut self.surface_bimap,
+                    ));
+                }
 
                 xwayland_surface.role = Some(Role::Cursor);
+                xwayland_surface.sync_buffer_scale_and_transform(buffer_scale, buffer_transform);
+                if !xwayland_surface.buffer_attached && xwayland_surface.buffer.is_some() {
+                    xwayland_surface.try_draw_buffer();
+                    xwayland_surface.commit();
+                }
 
                 // TODO: expose serial to this function, then remove
                 // last_enter_serial on client.
@@ -777,3 +903,7 @@ impl PointerConstraintsHandler for WprsState {}
 impl OutputHandler for WprsState {}
 
 smithay::delegate_dispatch2!(WprsState);
+
+#[cfg(test)]
+#[path = "compositor_tests.rs"]
+mod tests;
