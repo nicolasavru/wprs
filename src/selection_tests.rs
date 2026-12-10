@@ -1,0 +1,441 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+
+#[test]
+fn test_echo_marker_helpers() {
+    let mimes = vec!["text/plain".to_string(), "text/html".to_string()];
+    assert!(!is_echo_offer(&mimes));
+
+    let marked = with_echo_marker(&mimes);
+    assert!(is_echo_offer(&marked));
+    assert_eq!(
+        marked,
+        vec![
+            "text/plain".to_string(),
+            "text/html".to_string(),
+            SELECTION_ECHO_MARKER_MIME.to_string(),
+        ]
+    );
+
+    // Deduplicates existing marker instead of appending a second copy.
+    assert_eq!(with_echo_marker(&marked), marked);
+    assert_eq!(strip_echo_marker(marked), mimes);
+}
+
+#[test]
+fn test_resolve_selection_serial_prefers_peer_and_does_not_consume_fallback() {
+    let grab = Some(100);
+    let mouse = Some(200);
+
+    // Mapped peer serial always wins for both clipboard and primary.
+    assert_eq!(
+        resolve_selection_serial(SelectionKind::Clipboard, Some(77), grab, mouse),
+        Some(77)
+    );
+    assert_eq!(
+        resolve_selection_serial(SelectionKind::Primary, Some(88), grab, mouse),
+        Some(88)
+    );
+
+    // Repeated fallback calls reuse the stored serials without mutating them.
+    for _ in 0..3 {
+        assert_eq!(
+            resolve_selection_serial(SelectionKind::Clipboard, None, grab, mouse),
+            Some(100)
+        );
+        assert_eq!(
+            resolve_selection_serial(SelectionKind::Primary, None, grab, mouse),
+            Some(200)
+        );
+    }
+
+    // Primary falls back to implicit grab serial when no mouse-down serial exists.
+    assert_eq!(
+        resolve_selection_serial(SelectionKind::Primary, None, grab, None),
+        Some(100)
+    );
+    assert_eq!(
+        resolve_selection_serial(SelectionKind::Clipboard, None, None, mouse),
+        None
+    );
+    assert_eq!(
+        resolve_selection_serial(SelectionKind::Primary, None, None, None),
+        None
+    );
+}
+
+#[test]
+fn test_selection_coordinator_echo_suppression_and_stale_read_rejection() {
+    let mut coord: SelectionCoordinator<&'static str, u32> = SelectionCoordinator::new();
+
+    // 1. Apply peer offer on Clipboard; echoed local offer with marker must be ignored.
+    let applied = coord.apply_peer_offer(
+        SelectionKind::Clipboard,
+        SelectionId(10),
+        vec![
+            "text/plain".to_string(),
+            SELECTION_ECHO_MARKER_MIME.to_string(),
+        ],
+        false,
+        |mimes| {
+            assert_eq!(mimes, &["text/plain".to_string()]);
+            Some(1)
+        },
+    );
+    assert!(matches!(
+        applied,
+        ApplyPeerOutcome::Applied {
+            previous: SelectionOwner::Empty,
+        }
+    ));
+
+    let echo = coord.set_local(
+        SelectionKind::Clipboard,
+        vec![
+            "text/plain".to_string(),
+            SELECTION_ECHO_MARKER_MIME.to_string(),
+        ],
+        None,
+        "should-not-replace",
+        false,
+    );
+    assert!(matches!(echo, SetLocalOutcome::IgnoredEcho));
+    assert!(coord.matches_peer_read(
+        SelectionKind::Clipboard,
+        SelectionId(10),
+        "text/plain",
+        false
+    ));
+    assert!(!coord.matches_peer_read(
+        SelectionKind::Clipboard,
+        SelectionId(10),
+        SELECTION_ECHO_MARKER_MIME,
+        false,
+    ));
+
+    // 2. Replace with local offer #1, then supersede with local offer #2.
+    let SetLocalOutcome::Updated {
+        previous,
+        outbound_offer,
+    } = coord.set_local(
+        SelectionKind::Clipboard,
+        vec!["text/plain".to_string()],
+        Some(55),
+        "local-1",
+        false,
+    )
+    else {
+        panic!("expected Updated");
+    };
+    assert!(matches!(
+        previous,
+        SelectionOwner::Peer {
+            selection_id: SelectionId(10),
+            handle: 1,
+            ..
+        }
+    ));
+    let Some(SelectionMessage::Offer {
+        kind: SelectionKind::Clipboard,
+        selection_id: id1,
+        serial: Some(55),
+        mime_types,
+    }) = outbound_offer
+    else {
+        panic!("expected outbound Offer");
+    };
+    assert_eq!(mime_types, vec!["text/plain".to_string()]);
+    assert_eq!(
+        coord.local_handle_for_read(SelectionKind::Clipboard, id1, "text/plain", false),
+        Some(&"local-1")
+    );
+    assert_eq!(
+        coord.local_handle_for_read(SelectionKind::Clipboard, id1, "image/png", false),
+        None
+    );
+
+    let SetLocalOutcome::Updated {
+        previous,
+        outbound_offer,
+    } = coord.set_local(
+        SelectionKind::Clipboard,
+        vec!["text/html".to_string()],
+        Some(56),
+        "local-2",
+        false,
+    )
+    else {
+        panic!("expected Updated");
+    };
+    assert!(matches!(
+        previous,
+        SelectionOwner::Local {
+            handle: "local-1",
+            ..
+        }
+    ));
+    let Some(SelectionMessage::Offer {
+        selection_id: id2, ..
+    }) = outbound_offer
+    else {
+        panic!("expected outbound Offer");
+    };
+    assert!(id2 > id1);
+
+    // Stale read for superseded `id1` is rejected; active `id2` succeeds.
+    assert_eq!(
+        coord.local_handle_for_read(SelectionKind::Clipboard, id1, "text/plain", false),
+        None
+    );
+    assert_eq!(
+        coord.local_handle_for_read(SelectionKind::Clipboard, id2, "text/html", false),
+        Some(&"local-2")
+    );
+    // Primary slot remains independent and empty.
+    assert_eq!(
+        coord.local_handle_for_read(SelectionKind::Primary, id2, "text/html", false),
+        None
+    );
+}
+
+#[test]
+fn test_selection_coordinator_lock_unlock_and_resync() {
+    let mut coord: SelectionCoordinator<&'static str, u32> = SelectionCoordinator::new();
+
+    // Clipboard owned locally, Primary owned by peer.
+    let SetLocalOutcome::Updated {
+        outbound_offer:
+            Some(SelectionMessage::Offer {
+                selection_id: clip_id_before,
+                ..
+            }),
+        ..
+    } = coord.set_local(
+        SelectionKind::Clipboard,
+        vec!["text/plain".to_string()],
+        None,
+        "host-clip-1",
+        false,
+    )
+    else {
+        panic!("expected Clipboard local offer");
+    };
+    let applied = coord.apply_peer_offer(
+        SelectionKind::Primary,
+        SelectionId(7),
+        vec!["text/plain".to_string()],
+        false,
+        |_| Some(42),
+    );
+    assert!(matches!(applied, ApplyPeerOutcome::Applied { .. }));
+
+    // While locked: reads against both slots are rejected and peer offers are ignored.
+    assert_eq!(
+        coord.local_handle_for_read(SelectionKind::Clipboard, clip_id_before, "text/plain", true),
+        None
+    );
+    assert!(!coord.matches_peer_read(SelectionKind::Primary, SelectionId(7), "text/plain", true));
+    assert_eq!(
+        coord.peer_read_selection_id(SelectionKind::Primary, "text/plain", true, |&h| h == 42),
+        None
+    );
+    assert!(matches!(
+        coord.apply_peer_offer(
+            SelectionKind::Clipboard,
+            SelectionId(99),
+            vec!["text/plain".to_string()],
+            true,
+            |_| Some(99),
+        ),
+        ApplyPeerOutcome::IgnoredLocked
+    ));
+
+    // Clearing peer slots on lock clears Primary (Peer) without touching Clipboard (Local).
+    let cleared = coord.clear_all_peer();
+    assert_eq!(cleared, vec![(SelectionKind::Primary, 42)]);
+    assert!(matches!(
+        coord.slot(SelectionKind::Primary),
+        SelectionOwner::Empty
+    ));
+    assert!(matches!(
+        coord.slot(SelectionKind::Clipboard),
+        SelectionOwner::Local {
+            handle: "host-clip-1",
+            ..
+        }
+    ));
+
+    // Local update while locked is stored locally without emitting an Offer.
+    let SetLocalOutcome::Updated { outbound_offer, .. } = coord.set_local(
+        SelectionKind::Primary,
+        vec!["text/utf8".to_string()],
+        None,
+        "host-primary-while-locked",
+        true,
+    ) else {
+        panic!("expected suppressed Primary update");
+    };
+    assert!(outbound_offer.is_none());
+
+    // Unlock resyncs both Local slots with fresh monotonic SelectionIds.
+    let resynced = coord.resync_local_offers();
+    assert_eq!(resynced.len(), 2);
+    let SelectionMessage::Offer {
+        kind: SelectionKind::Clipboard,
+        selection_id: clip_id_after,
+        serial: None,
+        mime_types: clip_mimes,
+    } = &resynced[0]
+    else {
+        panic!("expected Clipboard resync offer");
+    };
+    let SelectionMessage::Offer {
+        kind: SelectionKind::Primary,
+        selection_id: primary_id_after,
+        serial: None,
+        mime_types: primary_mimes,
+    } = &resynced[1]
+    else {
+        panic!("expected Primary resync offer");
+    };
+    assert!(*clip_id_after > clip_id_before);
+    assert!(*primary_id_after > *clip_id_after);
+    assert_eq!(clip_mimes, &vec!["text/plain".to_string()]);
+    assert_eq!(primary_mimes, &vec!["text/utf8".to_string()]);
+
+    // Pre-lock selection_id is now stale; post-unlock selection_id succeeds.
+    assert_eq!(
+        coord.local_handle_for_read(
+            SelectionKind::Clipboard,
+            clip_id_before,
+            "text/plain",
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        coord.local_handle_for_read(
+            SelectionKind::Clipboard,
+            *clip_id_after,
+            "text/plain",
+            false
+        ),
+        Some(&"host-clip-1")
+    );
+    assert_eq!(
+        coord.local_handle_for_read(
+            SelectionKind::Primary,
+            *primary_id_after,
+            "text/utf8",
+            false,
+        ),
+        Some(&"host-primary-while-locked")
+    );
+}
+
+#[test]
+fn test_selection_coordinator_clear_races_and_stale_cancel_guard() {
+    let mut coord: SelectionCoordinator<u32, u32> = SelectionCoordinator::new();
+
+    // Empty peer clear does not clobber a Local selection.
+    coord.set_local(
+        SelectionKind::Clipboard,
+        vec!["text/plain".to_string()],
+        None,
+        1,
+        false,
+    );
+    assert!(matches!(
+        coord.apply_peer_offer(
+            SelectionKind::Clipboard,
+            SelectionId(1),
+            Vec::new(),
+            false,
+            |_| Some(1),
+        ),
+        ApplyPeerOutcome::NoChange
+    ));
+    assert!(matches!(
+        coord.slot(SelectionKind::Clipboard),
+        SelectionOwner::Local { handle: 1, .. }
+    ));
+
+    // Destroying a stale local source does not clear the active local source.
+    assert!(matches!(
+        coord.clear_local_if(SelectionKind::Clipboard, false, |&h| h == 999),
+        ClearOutcome::Unchanged
+    ));
+    let ClearOutcome::Cleared {
+        previous,
+        outbound_offer,
+    } = coord.clear_local_if(SelectionKind::Clipboard, false, |&h| h == 1)
+    else {
+        panic!("expected Cleared");
+    };
+    assert!(matches!(previous, SelectionOwner::Local { handle: 1, .. }));
+    assert!(matches!(
+        outbound_offer,
+        Some(SelectionMessage::Offer {
+            kind: SelectionKind::Clipboard,
+            mime_types,
+            ..
+        }) if mime_types.is_empty()
+    ));
+
+    // Superseding peer source: stale cancelled event for old handle 10 must not clear handle 20.
+    coord.apply_peer_offer(
+        SelectionKind::Primary,
+        SelectionId(1),
+        vec!["text/plain".to_string()],
+        false,
+        |_| Some(10),
+    );
+    coord.apply_peer_offer(
+        SelectionKind::Primary,
+        SelectionId(2),
+        vec!["text/plain".to_string()],
+        false,
+        |_| Some(20),
+    );
+    assert_eq!(
+        coord.take_peer_if(SelectionKind::Primary, |&h| h == 10),
+        None
+    );
+    assert_eq!(
+        coord.peer_read_selection_id(SelectionKind::Primary, "text/plain", false, |&h| h == 20),
+        Some(SelectionId(2))
+    );
+    // `clear_local_if_owned` must NOT clear a Peer slot (e.g. host focus loss).
+    assert!(matches!(
+        coord.clear_local_if_owned(SelectionKind::Primary, false),
+        ClearOutcome::Unchanged
+    ));
+    // Peer clear DOES clear the active Peer slot.
+    assert!(matches!(
+        coord.apply_peer_offer(
+            SelectionKind::Primary,
+            SelectionId(3),
+            Vec::new(),
+            false,
+            |_| Some(30),
+        ),
+        ApplyPeerOutcome::ClearedPeer { previous: 20 }
+    ));
+    assert!(matches!(
+        coord.slot(SelectionKind::Primary),
+        SelectionOwner::Empty
+    ));
+}

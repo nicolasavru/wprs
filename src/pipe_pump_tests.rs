@@ -1,0 +1,481 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::VecDeque;
+use std::io;
+use std::io::ErrorKind;
+use std::io::Read;
+use std::io::Write;
+
+use super::*;
+
+struct ScriptedReader {
+    steps: VecDeque<io::Result<Vec<u8>>>,
+}
+
+impl Read for ScriptedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(step) = self.steps.pop_front() else {
+            return Ok(0);
+        };
+        match step {
+            Ok(bytes) => {
+                let n = bytes.len().min(buf.len());
+                buf[..n].copy_from_slice(&bytes[..n]);
+                if n < bytes.len() {
+                    self.steps.push_front(Ok(bytes[n..].to_vec()));
+                }
+                Ok(n)
+            },
+            Err(err) => Err(err),
+        }
+    }
+}
+
+struct ScriptedWriter {
+    max_write: usize,
+    fail_with: Option<ErrorKind>,
+    written: Vec<u8>,
+    would_block_once: bool,
+}
+
+impl Write for ScriptedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(kind) = self.fail_with {
+            return Err(io::Error::new(kind, "injected failure"));
+        }
+        if self.would_block_once {
+            self.would_block_once = false;
+            return Err(io::Error::new(ErrorKind::WouldBlock, "eagain"));
+        }
+        let n = buf.len().min(self.max_write);
+        self.written.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn test_chunk_reader_state_boundaries_eintr_wouldblock_and_cap() {
+    // 1. Empty EOF -> single empty_eof chunk.
+    let mut state = ChunkReaderState::default();
+    let mut chunks = Vec::new();
+    assert_eq!(
+        state.step(&mut &b""[..], 1024, 4, &mut |c| {
+            chunks.push(c);
+            true
+        }),
+        ReadStep::Done
+    );
+    assert_eq!(chunks, vec![DataToTransfer::empty_eof()]);
+
+    // 2. Short reads + EINTR + WouldBlock resume cleanly to a single final chunk.
+    let mut state = ChunkReaderState::default();
+    let mut reader = ScriptedReader {
+        steps: VecDeque::from([
+            Ok(b"hello ".to_vec()),
+            Err(io::Error::new(ErrorKind::Interrupted, "eintr")),
+            Err(io::Error::new(ErrorKind::WouldBlock, "eagain")),
+            Ok(b"world".to_vec()),
+        ]),
+    };
+    let mut chunks = Vec::new();
+    assert_eq!(
+        state.step(&mut reader, 1024, 4, &mut |c| {
+            chunks.push(c);
+            true
+        }),
+        ReadStep::Continue {
+            made_progress: true
+        }
+    );
+    assert!(chunks.is_empty());
+    assert_eq!(
+        state.step(&mut reader, 1024, 4, &mut |c| {
+            chunks.push(c);
+            true
+        }),
+        ReadStep::Done
+    );
+    assert_eq!(
+        chunks,
+        vec![DataToTransfer::final_chunk(b"hello world".to_vec())]
+    );
+
+    // 3. Exact byte cap succeeds; 1 byte over cap returns CapExceeded + EOF.
+    let mut state = ChunkReaderState::default();
+    let exact = vec![0x41u8; 16];
+    let mut chunks = Vec::new();
+    assert_eq!(
+        state.step(&mut exact.as_slice(), 16, 4, &mut |c| {
+            chunks.push(c);
+            true
+        }),
+        ReadStep::Done
+    );
+    assert_eq!(chunks, vec![DataToTransfer::final_chunk(exact)]);
+
+    let mut state = ChunkReaderState::default();
+    let over = vec![0x42u8; 17];
+    let mut chunks = Vec::new();
+    assert_eq!(
+        state.step(&mut over.as_slice(), 16, 4, &mut |c| {
+            chunks.push(c);
+            true
+        }),
+        ReadStep::CapExceeded
+    );
+    assert_eq!(chunks, vec![DataToTransfer::empty_eof()]);
+}
+
+#[test]
+fn test_write_queue_state_backpressure_caps_and_broken_pipe() {
+    let mut q = WriteQueueState::default();
+    q.push(DataToTransfer::chunk(b"abcdef".to_vec(), false), 16, 8)
+        .unwrap();
+    assert_eq!(
+        q.push(DataToTransfer::chunk(b"123".to_vec(), false), 16, 8),
+        Err(WriteLimitError::QueueCapExceeded)
+    );
+    assert_eq!(
+        q.push(DataToTransfer::chunk(vec![0u8; 11], false), 16, 32),
+        Err(WriteLimitError::TransferCapExceeded)
+    );
+
+    // Partial write + WouldBlock preserves front offset accurately.
+    let mut w = ScriptedWriter {
+        max_write: 2,
+        fail_with: None,
+        written: Vec::new(),
+        would_block_once: true,
+    };
+    assert_eq!(
+        q.drain(&mut w, 4),
+        DrainOutcome::Blocked {
+            made_progress: false
+        }
+    );
+    assert_eq!(
+        q.drain(&mut w, 4),
+        DrainOutcome::Blocked {
+            made_progress: true
+        }
+    );
+    assert_eq!(w.written, b"abcd");
+    assert_eq!(
+        q.drain(&mut w, 4),
+        DrainOutcome::DrainedWaitingForMore {
+            made_progress: true
+        }
+    );
+    assert_eq!(w.written, b"abcdef");
+
+    // Final chunk drains and finishes cleanly.
+    q.push(DataToTransfer::final_chunk(b"gh".to_vec()), 16, 8)
+        .unwrap();
+    assert_eq!(q.drain(&mut w, 16), DrainOutcome::Finished);
+    assert_eq!(w.written, b"abcdefgh");
+
+    // BrokenPipe finishes cleanly without error.
+    let mut q2 = WriteQueueState::default();
+    q2.push(DataToTransfer::chunk(b"xyz".to_vec(), false), 16, 8)
+        .unwrap();
+    let mut broken = ScriptedWriter {
+        max_write: 16,
+        fail_with: Some(ErrorKind::BrokenPipe),
+        written: Vec::new(),
+        would_block_once: false,
+    };
+    assert_eq!(q2.drain(&mut broken, 16), DrainOutcome::Finished);
+}
+
+struct TestPumpHost {
+    pump: PipePump<Self>,
+}
+
+impl PipePumpHost for TestPumpHost {
+    fn pipe_pump_mut(&mut self) -> &mut PipePump<Self> {
+        &mut self.pump
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_pipe_pump_multichunk_roundtrip_over_256k_with_eagain_backpressure() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use smithay::reexports::calloop::EventLoop;
+
+    let mut event_loop: EventLoop<TestPumpHost> = EventLoop::try_new().unwrap();
+    let mut host = TestPumpHost {
+        pump: PipePump::new(event_loop.handle()),
+    };
+
+    // 300 KiB > 4x Linux 64 KiB pipe buffer, exercising `EAGAIN` backpressure
+    // on both outbound read and inbound write on a single event-loop thread.
+    let payload: Vec<u8> = (0..(300 * 1024 + 37))
+        .map(|i: usize| (i.wrapping_mul(31) ^ (i >> 7)) as u8)
+        .collect();
+
+    let (src_r, src_w) = create_nonblocking_read_pipe().unwrap();
+    let (dst_r, dst_w) = create_nonblocking_read_pipe().unwrap();
+    set_nonblocking(src_w.as_fd()).unwrap();
+    let mut src_writer = Some(File::from(src_w));
+    let mut dst_reader = File::from(dst_r);
+
+    let chunks: Rc<RefCell<Vec<DataToTransfer>>> = Rc::new(RefCell::new(Vec::new()));
+    let chunks_out = Rc::clone(&chunks);
+    host.pump.start_read(TransferId(1), src_r, move |chunk| {
+        chunks_out.borrow_mut().push(chunk);
+        true
+    });
+    host.pump.start_write(TransferId(2), dst_w);
+
+    let mut written = 0usize;
+    let mut received = Vec::with_capacity(payload.len());
+    let mut dst_eof = false;
+    let mut read_buf = [0u8; 16 * 1024];
+    let mut chunk_count = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    while !dst_eof {
+        assert!(
+            Instant::now() < deadline,
+            "timed out pumping 300 KiB roundtrip"
+        );
+
+        if let Some(file) = src_writer.as_mut() {
+            loop {
+                if written == payload.len() {
+                    src_writer = None;
+                    break;
+                }
+                match file.write(&payload[written..]) {
+                    Ok(n) => written += n,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) => panic!("unexpected src write error: {err}"),
+                }
+            }
+        }
+
+        event_loop
+            .dispatch(Some(Duration::from_millis(2)), &mut host)
+            .unwrap();
+
+        for chunk in chunks.borrow_mut().drain(..) {
+            assert!(chunk.data.len() <= DATA_TRANSFER_CHUNK_BYTES);
+            chunk_count += 1;
+            host.pump.push_chunk(TransferId(2), chunk);
+        }
+
+        loop {
+            match dst_reader.read(&mut read_buf) {
+                Ok(0) => {
+                    dst_eof = true;
+                    break;
+                },
+                Ok(n) => received.extend_from_slice(&read_buf[..n]),
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => panic!("unexpected dst read error: {err}"),
+            }
+        }
+    }
+
+    assert!(chunk_count >= 5, "expected >= 5 chunks, got {chunk_count}");
+    assert_eq!(received, payload);
+    assert!(host.pump.is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_pipe_pump_byte_cap_idle_timeout_epipe_and_cancel_on_drop() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use smithay::reexports::calloop::EventLoop;
+
+    let config = PipePumpConfig {
+        max_transfer_bytes: 128 * 1024,
+        max_queued_write_bytes: 128 * 1024,
+        idle_timeout: Duration::from_millis(200),
+    };
+    let mut event_loop: EventLoop<TestPumpHost> = EventLoop::try_new().unwrap();
+    let mut host = TestPumpHost {
+        pump: PipePump::with_config(event_loop.handle(), config),
+    };
+
+    // 1. Outbound byte cap enforcement: writing > 128 KiB aborts cleanly with EOF.
+    let (r_cap, w_cap) = create_nonblocking_read_pipe().unwrap();
+    set_nonblocking(w_cap.as_fd()).unwrap();
+    let mut w_cap_file = File::from(w_cap);
+    let cap_chunks: Rc<RefCell<Vec<DataToTransfer>>> = Rc::new(RefCell::new(Vec::new()));
+    let cap_chunks_cb = Rc::clone(&cap_chunks);
+    host.pump.start_read(TransferId(10), r_cap, move |chunk| {
+        cap_chunks_cb.borrow_mut().push(chunk);
+        true
+    });
+    let big = vec![0xABu8; 200 * 1024];
+    let mut sent = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.pump.active_reader_count() > 0 {
+        assert!(Instant::now() < deadline, "byte cap did not abort reader");
+        while sent < big.len() {
+            match w_cap_file.write(&big[sent..]) {
+                Ok(n) => sent += n,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == ErrorKind::BrokenPipe => {
+                    sent = big.len();
+                    break;
+                },
+                Err(err) => panic!("unexpected error: {err}"),
+            }
+        }
+        event_loop
+            .dispatch(Some(Duration::from_millis(5)), &mut host)
+            .unwrap();
+    }
+    let received_chunks = cap_chunks.borrow();
+    assert!(received_chunks.last().is_some_and(|c| c.eof));
+    let total_emitted: usize = received_chunks.iter().map(|c| c.data.len()).sum();
+    assert!(
+        total_emitted <= config.max_transfer_bytes,
+        "emitted {total_emitted} > cap {}",
+        config.max_transfer_bytes
+    );
+
+    // 2. Idle timeout aborts stalled reader (emitting EOF) and stalled writer (closing fd).
+    let (r_idle, _w_idle_held_open) = create_nonblocking_read_pipe().unwrap();
+    let idle_eof = Rc::new(RefCell::new(false));
+    let idle_eof_cb = Rc::clone(&idle_eof);
+    host.pump.start_read(TransferId(11), r_idle, move |chunk| {
+        if chunk.eof {
+            *idle_eof_cb.borrow_mut() = true;
+        }
+        true
+    });
+
+    let (r_write_idle, w_write_idle) = create_nonblocking_read_pipe().unwrap();
+    host.pump.start_write(TransferId(12), w_write_idle);
+    assert_eq!(host.pump.active_reader_count(), 1);
+    assert_eq!(host.pump.active_writer_count(), 1);
+
+    let timeout_deadline = Instant::now() + Duration::from_secs(5);
+    while !host.pump.is_empty() {
+        assert!(
+            Instant::now() < timeout_deadline,
+            "idle timeout did not clear stalled transfers"
+        );
+        event_loop
+            .dispatch(Some(Duration::from_millis(25)), &mut host)
+            .unwrap();
+    }
+    assert!(*idle_eof.borrow(), "timed-out reader must emit EOF");
+    let mut got_idle = Vec::new();
+    assert_eq!(
+        File::from(r_write_idle).read_to_end(&mut got_idle).unwrap(),
+        0
+    );
+
+    // 3. Early reader close (EPIPE) cleans up writer without corrupting other transfers.
+    let (r_epipe, w_epipe) = create_nonblocking_read_pipe().unwrap();
+    drop(r_epipe);
+    let (r_ok, w_ok) = create_nonblocking_read_pipe().unwrap();
+    host.pump.start_write(TransferId(20), w_epipe);
+    host.pump.start_write(TransferId(21), w_ok);
+
+    host.pump.push_chunk(
+        TransferId(20),
+        DataToTransfer::chunk(vec![0x55; 1024], false),
+    );
+    // Stale/closed transfer ID chunks are dropped cleanly.
+    host.pump
+        .push_chunk(TransferId(20), DataToTransfer::empty_eof());
+    host.pump.push_chunk(
+        TransferId(999),
+        DataToTransfer::final_chunk(b"stale".to_vec()),
+    );
+    assert_eq!(host.pump.active_writer_count(), 1);
+
+    host.pump.push_chunk(
+        TransferId(21),
+        DataToTransfer::final_chunk(b"intact".to_vec()),
+    );
+    assert!(host.pump.is_empty());
+    let mut got_ok = Vec::new();
+    File::from(r_ok).read_to_end(&mut got_ok).unwrap();
+    assert_eq!(got_ok, b"intact");
+
+    // 4. Pipe-to-pipe relay roundtrip over > 256 KiB and cancellation on drop.
+    let (rel_src_r, rel_src_w) = create_nonblocking_read_pipe().unwrap();
+    let (rel_dst_r, rel_dst_w) = create_nonblocking_read_pipe().unwrap();
+    set_nonblocking(rel_src_w.as_fd()).unwrap();
+    let mut rel_src_file = Some(File::from(rel_src_w));
+    let mut rel_dst_file = File::from(rel_dst_r);
+    let relay_payload: Vec<u8> = (0..(96 * 1024 + 13))
+        .map(|i: usize| (i.wrapping_mul(17) & 0xFF) as u8)
+        .collect();
+    host.pump.start_relay(rel_src_r, rel_dst_w);
+    assert_eq!(host.pump.active_relay_count(), 1);
+
+    let mut r_written = 0usize;
+    let mut r_got = Vec::new();
+    let mut r_eof = false;
+    let mut tmp = [0u8; 8192];
+    let relay_deadline = Instant::now() + Duration::from_secs(5);
+    while !r_eof {
+        assert!(Instant::now() < relay_deadline, "pipe relay timed out");
+        if let Some(f) = rel_src_file.as_mut() {
+            loop {
+                if r_written == relay_payload.len() {
+                    rel_src_file = None;
+                    break;
+                }
+                match f.write(&relay_payload[r_written..]) {
+                    Ok(n) => r_written += n,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(err) => panic!("relay src write error: {err}"),
+                }
+            }
+        }
+        event_loop
+            .dispatch(Some(Duration::from_millis(2)), &mut host)
+            .unwrap();
+        loop {
+            match rel_dst_file.read(&mut tmp) {
+                Ok(0) => {
+                    r_eof = true;
+                    break;
+                },
+                Ok(n) => r_got.extend_from_slice(&tmp[..n]),
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) => panic!("relay dst read error: {err}"),
+            }
+        }
+    }
+    assert_eq!(r_got, relay_payload);
+    assert!(host.pump.is_empty());
+
+    // 5. Dropping PipePump cancels active writers and closes their fds immediately.
+    let (r_drop, w_drop) = create_nonblocking_read_pipe().unwrap();
+    host.pump.start_write(TransferId(30), w_drop);
+    drop(host);
+    let mut got_drop = Vec::new();
+    assert_eq!(File::from(r_drop).read_to_end(&mut got_drop).unwrap(), 0);
+}

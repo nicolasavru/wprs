@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::mem;
 use std::num::NonZeroUsize;
-use std::os::fd::OwnedFd;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
@@ -35,7 +34,6 @@ use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::TraversalAction;
-use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::xdg::PopupSurface;
 use smithay::wayland::shell::xdg::ToplevelSurface;
@@ -44,6 +42,8 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 
+use crate::pipe_pump::PipePump;
+use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
 use crate::serialization::Event;
 use crate::serialization::Request;
@@ -112,8 +112,6 @@ pub(crate) struct ClientSession {
     pub(crate) serial_map: SerialMap,
     pub(crate) pressed_keys: HashSet<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,
-    pub(crate) next_transfer_id: u64,
-    pub(crate) pending_receive_pipes: HashMap<u64, OwnedFd>,
 }
 
 impl ClientSession {
@@ -124,8 +122,6 @@ impl ClientSession {
             serial_map: SerialMap::new(),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
-            next_transfer_id: 1,
-            pending_receive_pipes: HashMap::new(),
         }
     }
 
@@ -201,8 +197,8 @@ pub struct WprsServerState {
     pub shm_state: ShmState,
     pub seat_state: SeatState<Self>,
     pub data_device_state: WprsDataDeviceState,
-    pub primary_selection_state: PrimarySelectionState,
     pub viewporter_state: ViewporterState,
+    pub(crate) pipe_pump: PipePump<Self>,
 
     pub seat: Seat<Self>,
 
@@ -220,6 +216,12 @@ pub struct WprsServerState {
     pub(crate) popup_surfaces: HashMap<ObjectId, PopupSurface>,
     pub outputs: HashMap<u32, (Output, GlobalId)>,
     pub(crate) session: Option<ClientSession>,
+}
+
+impl PipePumpHost for WprsServerState {
+    fn pipe_pump_mut(&mut self) -> &mut PipePump<Self> {
+        &mut self.pipe_pump
+    }
 }
 
 impl WprsServerState {
@@ -243,6 +245,8 @@ impl WprsServerState {
             KdeDecorationMode::Client
         };
 
+        let pipe_pump = PipePump::new(lh.clone());
+
         Ok(Self {
             dh: dh.clone(),
             lh,
@@ -256,8 +260,8 @@ impl WprsServerState {
             shm_state: ShmState::new::<Self>(&dh, Vec::new()),
             seat_state,
             data_device_state: WprsDataDeviceState::new(&dh),
-            primary_selection_state: PrimarySelectionState::new::<Self>(&dh),
             viewporter_state: ViewporterState::new::<Self>(&dh),
+            pipe_pump,
             seat,
             serializer,
             // TODO: try tuning this based on the number of cpus the machine has.

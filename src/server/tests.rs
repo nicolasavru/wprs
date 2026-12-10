@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use nix::fcntl::OFlag;
-use nix::unistd;
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::wayland_server::Display;
 
@@ -43,7 +41,6 @@ fn test_client_session_remove_surface_and_state_isolation() {
     assert!(fresh.surfaces.is_empty());
     assert!(fresh.pressed_keys.is_empty());
     assert!(fresh.pressed_buttons.is_empty());
-    assert!(fresh.pending_receive_pipes.is_empty());
 }
 
 #[test]
@@ -73,7 +70,6 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
         SendType::Object(Request::Capabilities(_))
     ));
 
-    let (_recv_fd, send_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
     let serial = {
         let session = state.session_mut();
         session
@@ -81,7 +77,6 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
             .insert(WlSurfaceId(7), SessionSurfaceState::default());
         session.pressed_keys.insert(30);
         session.pressed_buttons.insert(272);
-        session.pending_receive_pipes.insert(1, send_fd);
         session.serial_map.insert(99)
     };
 
@@ -92,7 +87,6 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
     assert!(session.surfaces.is_empty());
     assert!(session.pressed_keys.is_empty());
     assert!(session.pressed_buttons.is_empty());
-    assert!(session.pending_receive_pipes.is_empty());
     assert_eq!(session.serial_map.get(serial), None);
 
     // If serializer drops connection, active_session/is_connected immediately report false.

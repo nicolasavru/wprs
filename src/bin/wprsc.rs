@@ -67,6 +67,8 @@ fn main() -> Result<()> {
     })?;
     let reader = serializer.reader().location(loc!())?;
 
+    let mut event_loop = EventLoop::try_new()?;
+
     let options = ClientOptions {
         title_prefix: config.title_prefix,
     };
@@ -75,11 +77,10 @@ fn main() -> Result<()> {
         globals,
         conn.clone(),
         serializer,
+        event_loop.handle(),
         options,
     )
     .location(loc!())?;
-
-    let mut event_loop = EventLoop::try_new()?;
 
     event_loop.handle().insert_source(
         reader,

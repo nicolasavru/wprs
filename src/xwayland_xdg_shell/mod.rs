@@ -52,6 +52,8 @@ use tracing::Span;
 use crate::args;
 use crate::client_utils::FrameDamage;
 use crate::compositor_utils;
+use crate::pipe_pump::PipePump;
+use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
 use crate::serialization::geometry::Point;
 use crate::serialization::wayland::KeyState;
@@ -346,9 +348,16 @@ pub struct WprsState {
     pub registration_tokens: Vec<RegistrationToken>,
     pub client_state: XwaylandClientState,
     pub compositor_state: WprsCompositorState,
+    pub pipe_pump: PipePump<Self>,
     pub surface_bimap: BiMap<CompositorObjectId, ClientObjectId>,
     pub surfaces: HashMap<CompositorObjectId, XWaylandSurface>,
     pub outputs: HashMap<u32, Output>,
+}
+
+impl PipePumpHost for WprsState {
+    fn pipe_pump_mut(&mut self) -> &mut PipePump<Self> {
+        &mut self.pipe_pump
+    }
 }
 
 impl WprsState {
@@ -379,6 +388,7 @@ impl WprsState {
                 &mut registration_tokens,
             )
             .location(loc!())?,
+            pipe_pump: PipePump::new(event_loop_handle),
             surface_bimap: BiMap::new(),
             surfaces: HashMap::new(),
             outputs: HashMap::new(),

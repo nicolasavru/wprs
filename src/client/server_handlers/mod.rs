@@ -59,6 +59,7 @@ impl WprsClientState {
             RecvType::Object(Request::CursorImage(cursor_image)) => {
                 self.handle_cursor_image(cursor_image)
             },
+            RecvType::Object(Request::Selection(selection)) => self.handle_selection(selection),
             RecvType::Object(Request::Data(data)) => self.handle_data(data),
             RecvType::Object(Request::ClientDisconnected(client)) => {
                 self.handle_client_disconnected(client)

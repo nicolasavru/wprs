@@ -23,7 +23,7 @@ use wprs::serialization::wayland::DataToTransfer;
 fn serialization_benchmark(c: &mut Criterion) {
     let i: u32 = 100 * 1024 * 1024;
     let buf = (0..i).map(|i| (i % 256) as u8).collect::<Vec<_>>();
-    let message = DataToTransfer(buf);
+    let message = DataToTransfer::final_chunk(buf);
 
     c.bench_function("serialize", |b| {
         b.iter(|| rkyv::to_bytes::<RancorError>(&message));

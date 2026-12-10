@@ -12,34 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Selection, primary selection, and drag-and-drop request handlers.
+//! Drag-and-drop and clipboard/primary selection request handlers.
 
-use std::fs::File;
-use std::io::Read;
-use std::io::Write;
 use std::os::fd::OwnedFd;
-use std::thread;
+use std::sync::atomic::Ordering;
 
 use smithay_client_toolkit::data_device_manager::data_offer;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction;
 use smithay_client_toolkit::shell::WaylandSurface;
 
+use crate::client::HostSelectionSource;
 use crate::client::RemoteSurface;
 use crate::client::WprsClientState;
 use crate::fallible_entry::FallibleEntryExt;
 use crate::prelude::*;
+use crate::selection;
+use crate::selection::ApplyPeerOutcome;
 use crate::serialization::Event;
 use crate::serialization::SendType;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::DataDestinationRequest;
 use crate::serialization::wayland::DataEvent;
 use crate::serialization::wayland::DataRequest;
-use crate::serialization::wayland::DataSource;
 use crate::serialization::wayland::DataSourceEvent;
 use crate::serialization::wayland::DataSourceRequest;
 use crate::serialization::wayland::DataToTransfer;
-use crate::serialization::wayland::DataTransferTarget;
+use crate::serialization::wayland::SelectionKind;
+use crate::serialization::wayland::SelectionMessage;
 
 impl WprsClientState {
     fn send_dnd_cancelled(&self, source_id: u64) {
@@ -50,7 +50,143 @@ impl WprsClientState {
             ))));
     }
 
-    #[instrument(skip(self), level = "debug")]
+    #[instrument(skip_all, level = "debug")]
+    pub(super) fn handle_selection(&mut self, msg: SelectionMessage) -> Result<()> {
+        match msg {
+            SelectionMessage::Offer {
+                kind,
+                selection_id,
+                serial,
+                mime_types,
+            } => {
+                let resolved_serial = self.input.selection_serial(kind, serial);
+                let outcome = self.selection.coordinator.apply_peer_offer(
+                    kind,
+                    selection_id,
+                    mime_types,
+                    false,
+                    |clean_mimes| {
+                        let seat_obj = self.input.seat_objects.last()?;
+                        let serial = resolved_serial?;
+                        let marked = selection::with_echo_marker(clean_mimes);
+                        let mime_strs = marked.iter().map(String::as_str);
+                        match kind {
+                            SelectionKind::Clipboard => {
+                                let source = self
+                                    .globals
+                                    .data_device_manager_state
+                                    .create_copy_paste_source(&self.qh, mime_strs);
+                                source.set_selection(&seat_obj.data_device, serial);
+                                Some(HostSelectionSource::Clipboard(source))
+                            },
+                            SelectionKind::Primary => {
+                                let manager =
+                                    self.globals.primary_selection_manager_state.as_ref()?;
+                                let device = seat_obj.primary_selection_device.as_ref()?;
+                                let source = manager.create_selection_source(&self.qh, mime_strs);
+                                source.set_selection(device, serial);
+                                Some(HostSelectionSource::Primary(source))
+                            },
+                        }
+                    },
+                );
+                match outcome {
+                    ApplyPeerOutcome::BackendUnavailable => {
+                        debug!(
+                            ?kind,
+                            selection_id = selection_id.0,
+                            ?resolved_serial,
+                            "Unable to install peer selection offer on host compositor."
+                        );
+                    },
+                    ApplyPeerOutcome::ClearedPeer { previous } => {
+                        if let (Some(seat_obj), Some(serial)) =
+                            (self.input.seat_objects.last(), resolved_serial)
+                        {
+                            match kind {
+                                SelectionKind::Clipboard => {
+                                    seat_obj.data_device.unset_selection(serial);
+                                },
+                                SelectionKind::Primary => {
+                                    if let Some(device) = &seat_obj.primary_selection_device {
+                                        device.unset_selection(serial);
+                                    }
+                                },
+                            }
+                        }
+                        drop(previous);
+                    },
+                    ApplyPeerOutcome::IgnoredLocked
+                    | ApplyPeerOutcome::NoChange
+                    | ApplyPeerOutcome::Applied { .. } => {},
+                }
+            },
+            SelectionMessage::Read {
+                kind,
+                selection_id,
+                transfer_id,
+                mime_type,
+            } => {
+                let writer = self.serializer.writer().into_inner();
+                let read_fd = self
+                    .selection
+                    .coordinator
+                    .local_handle_for_read(kind, selection_id, &mime_type, false)
+                    .and_then(|offer| offer.receive(mime_type.clone()));
+                if let Some(read_fd) = read_fd {
+                    debug!(
+                        ?kind,
+                        selection_id = selection_id.0,
+                        transfer_id = transfer_id.0,
+                        %mime_type,
+                        "Starting non-blocking outbound selection transfer."
+                    );
+                    _ = self.conn.flush();
+                    self.pipe_pump
+                        .start_read(transfer_id, read_fd, move |chunk| {
+                            debug!(
+                                transfer_id = transfer_id.0,
+                                len = chunk.data.len(),
+                                eof = chunk.eof,
+                                "Streaming selection chunk to server."
+                            );
+                            if !writer.actually_send.load(Ordering::Acquire) {
+                                return false;
+                            }
+                            writer
+                                .send(SendType::Object(Event::Selection(SelectionMessage::Data {
+                                    transfer_id,
+                                    chunk,
+                                })))
+                                .is_ok()
+                        });
+                } else {
+                    debug!(
+                        ?kind,
+                        selection_id = selection_id.0,
+                        transfer_id = transfer_id.0,
+                        "Rejecting selection read with immediate EOF."
+                    );
+                    _ = writer.send(SendType::Object(Event::Selection(SelectionMessage::Data {
+                        transfer_id,
+                        chunk: DataToTransfer::empty_eof(),
+                    })));
+                }
+            },
+            SelectionMessage::Data { transfer_id, chunk } => {
+                debug!(
+                    transfer_id = transfer_id.0,
+                    len = chunk.data.len(),
+                    eof = chunk.eof,
+                    "Received selection chunk from server."
+                );
+                self.pipe_pump.push_chunk(transfer_id, chunk);
+            },
+        }
+        Ok(())
+    }
+
+    #[instrument(skip_all, level = "debug")]
     pub(super) fn handle_data(&mut self, data: DataRequest) -> Result<()> {
         match data {
             DataRequest::SourceRequest(DataSourceRequest::StartDrag(start_drag)) => {
@@ -149,48 +285,6 @@ impl WprsClientState {
                     self.input.pressed_buttons.clear();
                 }
             },
-            DataRequest::SourceRequest(DataSourceRequest::SetSelection(
-                source,
-                mut source_metadata,
-            )) => {
-                match source {
-                    DataSource::Selection => {
-                        // TODO: support multiple seats
-                        if let (Some(seat_obj), Some(serial)) = (
-                            self.input.seat_objects.last(),
-                            self.input.last_implicit_grab_serial.take(),
-                        ) {
-                            source_metadata.mime_types.push("_wprs_marker".to_string());
-                            let mime_types = source_metadata.mime_types.iter().map(String::as_str);
-                            let source = self
-                                .globals
-                                .data_device_manager_state
-                                .create_copy_paste_source(&self.qh, mime_types);
-                            source.set_selection(&seat_obj.data_device, serial);
-                            self.selection.clipboard_source = Some(source);
-                        }
-                    },
-                    DataSource::Primary => {
-                        if let (Some(seat_obj), Some(serial)) = (
-                            self.input.seat_objects.last(),
-                            self.input.last_mouse_down_serial.take(),
-                        ) && let (
-                            Some(primary_selection_manager_state),
-                            Some(primary_selection_device),
-                        ) = (
-                            &self.globals.primary_selection_manager_state,
-                            &seat_obj.primary_selection_device,
-                        ) {
-                            source_metadata.mime_types.push("_wprs_marker".to_string());
-                            let mime_types = source_metadata.mime_types.iter().map(String::as_str);
-                            let source = primary_selection_manager_state
-                                .create_selection_source(&self.qh, mime_types);
-                            source.set_selection(primary_selection_device, serial);
-                            self.selection.primary_source = Some(source);
-                        }
-                    },
-                }
-            },
             DataRequest::DestinationRequest(DataDestinationRequest::DnDAcceptMimeType {
                 offer_id,
                 mime_type,
@@ -202,56 +296,53 @@ impl WprsClientState {
                     dnd_offer.inner().accept(dnd_offer.serial, mime_type);
                 }
             },
-            DataRequest::DestinationRequest(DataDestinationRequest::RequestDataTransfer {
-                target,
+            DataRequest::DestinationRequest(DataDestinationRequest::DnDRequestDataTransfer {
+                offer_id,
                 mime_type,
                 transfer_id,
             }) => {
-                let read_pipe = match target {
-                    DataTransferTarget::Primary => self
-                        .selection
-                        .primary_offer
-                        .as_ref()
-                        .and_then(|offer| offer.receive(mime_type.clone()).ok()),
-                    DataTransferTarget::Selection => self
-                        .selection
-                        .clipboard_offer
-                        .as_ref()
-                        .and_then(|offer| offer.receive(mime_type.clone()).ok()),
-                    DataTransferTarget::DnD(offer_id) => {
-                        self.selection.dnd_offer_by_id(offer_id).and_then(|offer| {
-                            data_offer::receive(offer.inner(), mime_type.clone()).ok()
-                        })
-                    },
-                };
-                let writer = self.serializer.writer().clone().into_inner();
-                if let Some(mut read_pipe) = read_pipe {
-                    debug!("spawning receive thread for mime {mime_type} transfer {transfer_id}");
-                    // The data source application will write to the other end
-                    // of read_pipe at its convenience and then close the file
-                    // descriptor, so spawn off a thread to perform that read
-                    // and send the data to the server whenever the read is
-                    // completed. Always reply (even with empty bytes on error)
-                    // so `wprsd` closes the requesting client's fd.
-                    thread::spawn(move || {
-                        debug!("in receive thread for mime {mime_type} transfer {transfer_id}");
-                        let mut buf = Vec::new();
-                        let bytes_read = read_pipe.read_to_end(&mut buf);
-                        debug!("read selection ({bytes_read:?} bytes): {buf:?}");
-                        writer
-                            .send(SendType::Object(Event::Data(DataEvent::TransferData(
-                                transfer_id,
-                                DataToTransfer(buf),
-                            ))))
-                            .unwrap();
-                    });
+                let writer = self.serializer.writer().into_inner();
+                let read_fd = self
+                    .selection
+                    .dnd_offer_by_id(offer_id)
+                    .and_then(|offer| data_offer::receive(offer.inner(), mime_type.clone()).ok())
+                    .map(OwnedFd::from);
+                if let Some(read_fd) = read_fd {
+                    debug!(
+                        offer_id,
+                        transfer_id = transfer_id.0,
+                        %mime_type,
+                        "Starting non-blocking outbound DnD transfer."
+                    );
+                    _ = self.conn.flush();
+                    self.pipe_pump
+                        .start_read(transfer_id, read_fd, move |chunk| {
+                            debug!(
+                                transfer_id = transfer_id.0,
+                                len = chunk.data.len(),
+                                eof = chunk.eof,
+                                "Streaming DnD chunk to server."
+                            );
+                            if !writer.actually_send.load(Ordering::Acquire) {
+                                return false;
+                            }
+                            writer
+                                .send(SendType::Object(Event::Data(DataEvent::TransferData(
+                                    transfer_id,
+                                    chunk,
+                                ))))
+                                .is_ok()
+                        });
                 } else {
-                    writer
-                        .send(SendType::Object(Event::Data(DataEvent::TransferData(
-                            transfer_id,
-                            DataToTransfer(Vec::new()),
-                        ))))
-                        .unwrap();
+                    debug!(
+                        offer_id,
+                        transfer_id = transfer_id.0,
+                        "Rejecting DnD read with immediate EOF."
+                    );
+                    _ = writer.send(SendType::Object(Event::Data(DataEvent::TransferData(
+                        transfer_id,
+                        DataToTransfer::empty_eof(),
+                    ))));
                 }
             },
             DataRequest::DestinationRequest(DataDestinationRequest::DnDSetDestinationActions {
@@ -285,23 +376,13 @@ impl WprsClientState {
                 }
             },
             DataRequest::TransferData(transfer_id, data) => {
-                let write_pipe = self
-                    .selection
-                    .pending_send_pipes
-                    .remove(&transfer_id)
-                    .location(loc!())?;
-                if data.0.is_empty() {
-                    return Ok(());
-                }
-                let fd = OwnedFd::from(write_pipe);
-                let mut f = File::from(fd);
-                // If data is large, the write may block if the reader (the
-                // application requesting the data) isn't reading it quickly
-                // enough, so do the write in a separate thread to avoid
-                // blocking the event loop. The thread will then terminate.
-                thread::spawn(move || {
-                    f.write_all(&data.0).log_and_ignore(loc!());
-                });
+                debug!(
+                    transfer_id = transfer_id.0,
+                    len = data.data.len(),
+                    eof = data.eof,
+                    "Received DnD chunk from server."
+                );
+                self.pipe_pump.push_chunk(transfer_id, data);
             },
         }
         Ok(())

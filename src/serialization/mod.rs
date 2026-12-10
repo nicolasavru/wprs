@@ -100,6 +100,7 @@ pub enum Request {
     CursorImage(wayland::CursorImage),
     Toplevel(xdg_shell::ToplevelRequest),
     Popup(xdg_shell::PopupRequest),
+    Selection(wayland::SelectionMessage),
     Data(wayland::DataRequest),
     ClientDisconnected(ClientId),
     Capabilities(Capabilities),
@@ -112,6 +113,7 @@ pub enum Event {
     KeyboardEvent(wayland::KeyboardEvent),
     Toplevel(xdg_shell::ToplevelEvent),
     Popup(xdg_shell::PopupEvent),
+    Selection(wayland::SelectionMessage),
     Data(wayland::DataEvent),
     Surface(wayland::SurfaceEvent),
 }

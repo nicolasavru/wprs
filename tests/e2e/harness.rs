@@ -234,12 +234,19 @@ impl WprscNode {
             .reader()
             .expect("wprsc Serializer missing reader channel.");
 
-        let qh = event_queue.handle();
-        let state = WprsClientState::new(qh, globals, conn.clone(), serializer, options)
-            .expect("WprsClientState::new failed.");
-
         let event_loop: EventLoop<WprsClientState> =
             EventLoop::try_new().expect("Failed to create wprsc EventLoop.");
+
+        let qh = event_queue.handle();
+        let state = WprsClientState::new(
+            qh,
+            globals,
+            conn.clone(),
+            serializer,
+            event_loop.handle(),
+            options,
+        )
+        .expect("WprsClientState::new failed.");
         event_loop
             .handle()
             .insert_source(reader, |event, _metadata, state| match event {
