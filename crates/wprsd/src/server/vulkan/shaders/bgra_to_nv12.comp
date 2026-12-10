@@ -1,0 +1,135 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// BT.709 BGRA8 (packed r32ui VRAM shadow) -> NV12 (r8 Y + rg8 UV) compute shader.
+// Supports arbitrary sub-rectangles, optional 2x box downscale, full/limited
+// BT.709 quantization ranges, and edge-pixel replication into coded alignment
+// padding (coded_w > dst_w or coded_h > dst_h).
+//
+// Compile to Vulkan 1.2 / SPIR-V 1.5.
+
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, r32ui) uniform readonly uimage2D src_img;
+layout(set = 0, binding = 1, r8) uniform writeonly image2D dst_y;
+layout(set = 0, binding = 2, rg8) uniform writeonly image2D dst_uv;
+
+layout(push_constant) uniform PushConstants {
+    uint src_x;
+    uint src_y;
+    uint src_w;
+    uint src_h;
+    uint dst_w;
+    uint dst_h;
+    uint coded_w;
+    uint coded_h;
+    uint flags;
+} pc;
+
+const uint BGRA_TO_NV12_FLAG_FULL_RANGE = 1u;
+const uint BGRA_TO_NV12_FLAG_DOWNSCALE_2X = 2u;
+
+uvec3 unpack_bgra_to_rgb(uint px) {
+    // Little-endian BGRA8 packed in r32ui: [B, G, R, A].
+    return uvec3((px >> 16u) & 0xFFu, (px >> 8u) & 0xFFu, px & 0xFFu);
+}
+
+uvec3 sample_rgb(uint dx, uint dy) {
+    // Replicate edge pixels when writing hardware coded-extent alignment padding.
+    uint lx = min(dx, pc.dst_w - 1u);
+    uint ly = min(dy, pc.dst_h - 1u);
+
+    if ((pc.flags & BGRA_TO_NV12_FLAG_DOWNSCALE_2X) == 0u) {
+        uint sx = pc.src_x + min(lx, pc.src_w - 1u);
+        uint sy = pc.src_y + min(ly, pc.src_h - 1u);
+        return unpack_bgra_to_rgb(imageLoad(src_img, ivec2(sx, sy)).r);
+    }
+
+    // Bit-exact 2x2 box average matching CPU `box_downscale_2x_bgra`.
+    uint sx0 = pc.src_x + min(lx * 2u, pc.src_w - 1u);
+    uint sx1 = pc.src_x + min(lx * 2u + 1u, pc.src_w - 1u);
+    uint sy0 = pc.src_y + min(ly * 2u, pc.src_h - 1u);
+    uint sy1 = pc.src_y + min(ly * 2u + 1u, pc.src_h - 1u);
+
+    uvec3 p00 = unpack_bgra_to_rgb(imageLoad(src_img, ivec2(sx0, sy0)).r);
+    uvec3 p01 = unpack_bgra_to_rgb(imageLoad(src_img, ivec2(sx1, sy0)).r);
+    uvec3 p10 = unpack_bgra_to_rgb(imageLoad(src_img, ivec2(sx0, sy1)).r);
+    uvec3 p11 = unpack_bgra_to_rgb(imageLoad(src_img, ivec2(sx1, sy1)).r);
+    return (p00 + p01 + p10 + p11 + uvec3(2u)) >> 2u;
+}
+
+float rgb_to_y(uvec3 rgb, bool full_range) {
+    vec3 f = vec3(rgb);
+    if (full_range) {
+        float y = 0.2126 * f.r + 0.7152 * f.g + 0.0722 * f.b;
+        return clamp(floor(y + 0.5), 0.0, 255.0) / 255.0;
+    }
+    float y = 0.182585882 * f.r + 0.614230588 * f.g + 0.062007059 * f.b + 16.0;
+    return clamp(floor(y + 0.5), 16.0, 235.0) / 255.0;
+}
+
+vec2 rgb_to_uv(uvec3 rgb, bool full_range) {
+    vec3 f = vec3(rgb);
+    if (full_range) {
+        float u = -0.114572106 * f.r - 0.385427894 * f.g + 0.5 * f.b + 128.0;
+        float v = 0.5 * f.r - 0.454152908 * f.g - 0.045847092 * f.b + 128.0;
+        return vec2(
+            clamp(floor(u + 0.5), 0.0, 255.0) / 255.0,
+            clamp(floor(v + 0.5), 0.0, 255.0) / 255.0
+        );
+    }
+    float u = -0.100643732 * f.r - 0.338571954 * f.g + 0.439215686 * f.b + 128.0;
+    float v = 0.439215686 * f.r - 0.398942162 * f.g - 0.040273524 * f.b + 128.0;
+    return vec2(
+        clamp(floor(u + 0.5), 16.0, 240.0) / 255.0,
+        clamp(floor(v + 0.5), 16.0, 240.0) / 255.0
+    );
+}
+
+void main() {
+    uint cx = gl_GlobalInvocationID.x;
+    uint cy = gl_GlobalInvocationID.y;
+    uint x0 = cx * 2u;
+    uint y0 = cy * 2u;
+    if (x0 >= pc.coded_w || y0 >= pc.coded_h) {
+        return;
+    }
+
+    bool full_range = (pc.flags & BGRA_TO_NV12_FLAG_FULL_RANGE) != 0u;
+    uint x1 = x0 + 1u;
+    uint y1 = y0 + 1u;
+
+    uvec3 c00 = sample_rgb(x0, y0);
+    uvec3 c01 = sample_rgb(x1, y0);
+    uvec3 c10 = sample_rgb(x0, y1);
+    uvec3 c11 = sample_rgb(x1, y1);
+
+    imageStore(dst_y, ivec2(x0, y0), vec4(rgb_to_y(c00, full_range), 0.0, 0.0, 1.0));
+    if (x1 < pc.coded_w) {
+        imageStore(dst_y, ivec2(x1, y0), vec4(rgb_to_y(c01, full_range), 0.0, 0.0, 1.0));
+    }
+    if (y1 < pc.coded_h) {
+        imageStore(dst_y, ivec2(x0, y1), vec4(rgb_to_y(c10, full_range), 0.0, 0.0, 1.0));
+    }
+    if (x1 < pc.coded_w && y1 < pc.coded_h) {
+        imageStore(dst_y, ivec2(x1, y1), vec4(rgb_to_y(c11, full_range), 0.0, 0.0, 1.0));
+    }
+
+    // 2x2 box-averaged chroma matching `yuv::bgra_to_yuv420`.
+    uvec3 cuv = (c00 + c01 + c10 + c11 + uvec3(2u)) >> 2u;
+    vec2 uv = rgb_to_uv(cuv, full_range);
+    imageStore(dst_uv, ivec2(cx, cy), vec4(uv.x, uv.y, 0.0, 1.0));
+}

@@ -215,6 +215,7 @@ impl MockControlState {
             dmabuf_mode: "auto".to_string(),
             dmabuf_backend: "inactive".to_string(),
             dmabuf_explicit_sync: false,
+            hw_video_encode_codecs: Vec::new(),
             connected: true,
             compression_mode: hybrid,
             effective_compression_mode: hybrid,

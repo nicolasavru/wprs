@@ -29,7 +29,11 @@ use wprs_proto::serialization::VideoCodec;
 
 use crate::video::tracker::VideoRect;
 
-/// Returns the video codecs supported by this build.
+/// Video codec selection priority order (highest preference first).
+pub const VIDEO_CODEC_PRIORITY: [VideoCodec; 3] =
+    [VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264];
+
+/// Returns the CPU-compiled video codecs supported by this build.
 pub fn supported_video_codecs() -> Vec<VideoCodec> {
     #[cfg(feature = "av1")]
     {
@@ -39,6 +43,63 @@ pub fn supported_video_codecs() -> Vec<VideoCodec> {
     {
         Vec::new()
     }
+}
+
+/// Returns the deduplicated server-advertised video codecs in priority order
+/// (`Av1` > `H265` > `H264`), combining CPU `SVT-AV1` (`av1` feature) with
+/// hardware Vulkan Video encode codecs available on the active GPU.
+///
+/// `VideoCodec::H264` and `VideoCodec::H265` are advertised only when present
+/// in `hw_codecs` (they have no CPU encoder fallback in `wprsd`).
+pub fn server_video_codecs(hw_codecs: &[VideoCodec]) -> Vec<VideoCodec> {
+    let mut out = Vec::with_capacity(VIDEO_CODEC_PRIORITY.len());
+    for codec in VIDEO_CODEC_PRIORITY {
+        let supported = match codec {
+            VideoCodec::Av1 => cfg!(feature = "av1") || hw_codecs.contains(&VideoCodec::Av1),
+            VideoCodec::H265 | VideoCodec::H264 => hw_codecs.contains(&codec),
+        };
+        if supported {
+            out.push(codec);
+        }
+    }
+    out
+}
+
+/// Intersects `client_codecs` with `server_codecs`, returning mutually
+/// supported codecs ordered by [`VIDEO_CODEC_PRIORITY`] (`Av1` > `H265` >
+/// `H264`).
+pub fn negotiate_video_codecs(
+    client_codecs: &[VideoCodec],
+    server_codecs: &[VideoCodec],
+) -> Vec<VideoCodec> {
+    let mut out = Vec::with_capacity(VIDEO_CODEC_PRIORITY.len());
+    for codec in VIDEO_CODEC_PRIORITY {
+        if client_codecs.contains(&codec) && server_codecs.contains(&codec) {
+            out.push(codec);
+        }
+    }
+    out
+}
+
+/// Selects the highest-priority video codec (`Av1` > `H265` > `H264`) from a
+/// mutually negotiated codec list.
+#[inline]
+pub fn select_preferred_video_codec(negotiated: &[VideoCodec]) -> Option<VideoCodec> {
+    VIDEO_CODEC_PRIORITY
+        .into_iter()
+        .find(|codec| negotiated.contains(codec))
+}
+
+/// Selects the highest-priority hardware-accelerated video codec (`Av1` >
+/// `H265` > `H264`) present in both `negotiated` and `hw_codecs`.
+#[inline]
+pub fn select_hw_video_codec(
+    negotiated: &[VideoCodec],
+    hw_codecs: &[VideoCodec],
+) -> Option<VideoCodec> {
+    VIDEO_CODEC_PRIORITY
+        .into_iter()
+        .find(|codec| negotiated.contains(codec) && hw_codecs.contains(codec))
 }
 
 /// Statistics collected while snapshotting a `wl_shm` BGRA frame into a

@@ -209,6 +209,8 @@ use wprs_proto::local_fd::MAX_LOCAL_DMABUF_PLANES;
 use wprs_proto::local_fd::MAX_LOCAL_DMABUF_TIMELINES;
 use wprs_proto::prelude::*;
 use wprs_proto::serialization::Request;
+#[cfg(feature = "vulkan")]
+use wprs_proto::serialization::VideoCodec;
 use wprs_proto::serialization::geometry::Rectangle;
 use wprs_proto::serialization::wayland::BufferFormat;
 use wprs_proto::serialization::wayland::BufferMetadata;
@@ -230,7 +232,15 @@ use crate::server::vulkan::VulkanDirtyPatch;
 #[cfg(feature = "vulkan")]
 use crate::server::vulkan::VulkanFrameOutcome;
 #[cfg(feature = "vulkan")]
+use crate::server::vulkan::VulkanVideoEncodeRequest;
+#[cfg(feature = "vulkan")]
+use crate::server::vulkan::VulkanVideoProcessOutcome;
+#[cfg(feature = "vulkan")]
 use crate::server::vulkan::pipeline::vk_format_for_fourcc;
+#[cfg(feature = "vulkan")]
+use crate::video::tracker::HwVideoEncodeLimits;
+#[cfg(feature = "vulkan")]
+use crate::video::tracker::PendingVideoRefresh;
 
 /// Pixel rectangle in buffer coordinates selected for GLES readback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -734,6 +744,38 @@ impl DmabufCpuBacking {
             ));
         }
         Ok(Some(rects))
+    }
+
+    /// Splices all patches from `frame` directly into an arbitrary raw BGRA
+    /// buffer `dst` matching `metadata`, returning the spliced buffer-space
+    /// rectangles.
+    #[cfg(feature = "vulkan")]
+    pub fn splice_vulkan_frame_into_slice(
+        dst: &mut [u8],
+        metadata: BufferMetadata,
+        frame: &VulkanDirtyFrame,
+    ) -> Result<Vec<Rectangle<i32>>> {
+        metadata.validate().location(loc!())?;
+        let required_len = (metadata.height as usize)
+            .checked_mul(metadata.stride as usize)
+            .context(loc!(), "Destination BGRA buffer byte length overflow.")?;
+        if dst.len() < required_len {
+            bail!(
+                "Destination BGRA slice len {} < required {required_len}.",
+                dst.len()
+            );
+        }
+        let mut rects = Vec::with_capacity(frame.patches.len());
+        for patch in &frame.patches {
+            Self::splice_vulkan_patch(dst, metadata, patch, &frame.packed_pixels)?;
+            rects.push(Rectangle::new(
+                patch.rect.x,
+                patch.rect.y,
+                patch.rect.w,
+                patch.rect.h,
+            ));
+        }
+        Ok(rects)
     }
 }
 
@@ -1637,6 +1679,11 @@ pub(crate) struct SurfaceDmabufState {
     /// Whether this surface has ever dispatched a hardware readback since the
     /// last clear (used to avoid waking the worker for pure `wl_shm` surfaces).
     pub(crate) had_gpu_readback: bool,
+    /// Whether Phase 1's Vulkan VRAM shadow image holds newer pixels than
+    /// `cpu_backing` (set while zero-copy hardware Vulkan Video encoding skips
+    /// staging pixel readbacks, and cleared once VRAM shadow is read back).
+    #[cfg(feature = "vulkan")]
+    pub(crate) vram_shadow_authoritative: bool,
     /// Latest unread dmabuf commit awaiting local passthrough or readback.
     pub(crate) pending_dmabuf: Option<PendingDmabufCommit>,
     /// Weak reference to the latest dmabuf forwarded via zero-copy local
@@ -1662,6 +1709,10 @@ impl SurfaceDmabufState {
         self.generation = self.generation.wrapping_add(1);
         self.cpu_backing = None;
         self.readback_in_flight = None;
+        #[cfg(feature = "vulkan")]
+        {
+            self.vram_shadow_authoritative = false;
+        }
         self.pending_dmabuf = None;
         self.last_local_dmabuf = None;
         self.readback_damage = PendingDamage::None;
@@ -1679,6 +1730,10 @@ impl SurfaceDmabufState {
         self.generation = self.generation.wrapping_add(1);
         self.cpu_backing = None;
         self.readback_in_flight = None;
+        #[cfg(feature = "vulkan")]
+        {
+            self.vram_shadow_authoritative = false;
+        }
         self.pending_dmabuf = None;
         self.readback_damage = PendingDamage::None;
         self.last_local_dmabuf = Some((weak, metadata));
@@ -1723,6 +1778,10 @@ impl SurfaceDmabufState {
                 self.cpu_backing = Some(DmabufCpuBacking::new_full(metadata, pixels)?);
             },
         }
+        #[cfg(feature = "vulkan")]
+        if rect.is_full(metadata.width, metadata.height) {
+            self.vram_shadow_authoritative = false;
+        }
         Ok(true)
     }
 
@@ -1744,18 +1803,71 @@ impl SurfaceDmabufState {
         }
         match outcome {
             VulkanFrameOutcome::Unchanged => Ok(AppliedReadback::Unchanged),
-            VulkanFrameOutcome::Dirty(frame) => match self.cpu_backing.as_mut() {
-                Some(backing) => match backing.apply_vulkan_patches(metadata, &frame)? {
-                    Some(rects) => Ok(AppliedReadback::Rects(rects)),
-                    None => Ok(AppliedReadback::Full),
-                },
-                None => {
-                    self.cpu_backing =
-                        Some(DmabufCpuBacking::new_from_vulkan_patches(metadata, &frame)?);
-                    Ok(AppliedReadback::Full)
-                },
+            VulkanFrameOutcome::Dirty(frame) => {
+                let res = match self.cpu_backing.as_mut() {
+                    Some(backing) => match backing.apply_vulkan_patches(metadata, &frame)? {
+                        Some(rects) => AppliedReadback::Rects(rects),
+                        None => AppliedReadback::Full,
+                    },
+                    None => {
+                        self.cpu_backing =
+                            Some(DmabufCpuBacking::new_from_vulkan_patches(metadata, &frame)?);
+                        AppliedReadback::Full
+                    },
+                };
+                self.vram_shadow_authoritative = false;
+                Ok(res)
             },
         }
+    }
+
+    /// Applies a completed Vulkan VRAM shadow readback (for idle lossless
+    /// refresh or reconnect sync) into `cpu_backing` and clears
+    /// `vram_shadow_authoritative`.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn apply_completed_vulkan_shadow_readback(
+        &mut self,
+        job_id: u64,
+        generation: u64,
+        metadata: BufferMetadata,
+        frame: &VulkanDirtyFrame,
+    ) -> Result<AppliedReadback> {
+        if self.readback_in_flight == Some(job_id) {
+            self.readback_in_flight = None;
+        }
+        if generation != self.generation {
+            return Ok(AppliedReadback::Stale);
+        }
+        let res = match self.cpu_backing.as_mut() {
+            Some(backing) => match backing.apply_vulkan_patches(metadata, frame)? {
+                Some(rects) => AppliedReadback::Rects(rects),
+                None => AppliedReadback::Full,
+            },
+            None => {
+                self.cpu_backing =
+                    Some(DmabufCpuBacking::new_from_vulkan_patches(metadata, frame)?);
+                AppliedReadback::Full
+            },
+        };
+        self.vram_shadow_authoritative = false;
+        Ok(res)
+    }
+
+    /// Splices strictly-disjoint outside overlay patches from a mixed-window
+    /// hardware video frame into `cpu_backing` when metadata matches.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn apply_completed_vulkan_video_overlay(
+        &mut self,
+        metadata: BufferMetadata,
+        overlay: &VulkanDirtyFrame,
+    ) -> Result<Option<Vec<Rectangle<i32>>>> {
+        let Some(backing) = self.cpu_backing.as_mut() else {
+            return Ok(None);
+        };
+        if !backing.matches(metadata) {
+            return Ok(None);
+        }
+        backing.apply_vulkan_patches(metadata, overlay)
     }
 
     /// Handles a failed GLES readback job: clears `readback_in_flight` and
@@ -1770,6 +1882,10 @@ impl SurfaceDmabufState {
             return false;
         }
         self.cpu_backing = None;
+        #[cfg(feature = "vulkan")]
+        {
+            self.vram_shadow_authoritative = false;
+        }
         self.readback_damage.mark_full();
         true
     }
@@ -2958,6 +3074,30 @@ fn readback_dmabuf_with_renderer(
     result
 }
 
+/// Purpose for an explicit VRAM shadow readback job dispatched without a new
+/// application `dmabuf` commit.
+#[cfg(feature = "vulkan")]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum ShadowReadbackPurpose {
+    /// Idle lossless `speshka` refresh after hardware Vulkan Video encoding
+    /// pauses on a surface whose latest pixels live in VRAM shadow.
+    IdleVideoLosslessRefresh(PendingVideoRefresh),
+    /// Full-surface sync on client reconnect when VRAM shadow holds newer
+    /// pixels than `cpu_backing`.
+    ReconnectSync,
+}
+
+#[cfg(feature = "vulkan")]
+impl ShadowReadbackPurpose {
+    #[inline]
+    pub(crate) fn region(self) -> PendingVideoRefresh {
+        match self {
+            Self::IdleVideoLosslessRefresh(region) => region,
+            Self::ReconnectSync => PendingVideoRefresh::FullSurface,
+        }
+    }
+}
+
 /// Payload returned by `"wprsd-gl-readback"` for a completed dmabuf readback.
 #[cfg(feature = "dmabuf")]
 pub(crate) enum DmabufReadbackPayload {
@@ -2969,6 +3109,20 @@ pub(crate) enum DmabufReadbackPayload {
     /// Headless Vulkan compute VRAM diff/scan/pack outcome.
     #[cfg(feature = "vulkan")]
     Vulkan(VulkanFrameOutcome),
+    /// Headless Vulkan compute diff + zero-copy VRAM hardware video encode
+    /// (plus optional strictly-disjoint outside lossless overlay patches).
+    #[cfg(feature = "vulkan")]
+    VulkanVideo {
+        request: VulkanVideoEncodeRequest,
+        outcome: VulkanVideoProcessOutcome,
+    },
+    /// Direct lossless pixel readback from Phase 1's existing VRAM shadow image
+    /// without a new application commit.
+    #[cfg(feature = "vulkan")]
+    VulkanShadowReadback {
+        purpose: ShadowReadbackPurpose,
+        frame: VulkanDirtyFrame,
+    },
 }
 
 #[cfg(feature = "vulkan")]
@@ -3005,6 +3159,19 @@ pub(crate) struct DmabufReadbackJob {
     pub(crate) acquire_point: Option<WprsSyncobjPoint>,
     #[cfg(feature = "vulkan")]
     pub(crate) release_point: SignalSyncobjOnDrop,
+    #[cfg(feature = "vulkan")]
+    pub(crate) video_request: Option<VulkanVideoEncodeRequest>,
+}
+
+/// Direct VRAM shadow readback job submitted to `"wprsd-gl-readback"` without a
+/// new application commit.
+#[cfg(feature = "vulkan")]
+pub(crate) struct DmabufShadowReadbackJob {
+    pub(crate) job_id: u64,
+    pub(crate) surface_id: WlSurfaceId,
+    pub(crate) generation: u64,
+    pub(crate) metadata: BufferMetadata,
+    pub(crate) purpose: ShadowReadbackPurpose,
 }
 
 /// Completed readback result sent from `"wprsd-gl-readback"` back to `wprsd`'s
@@ -3034,6 +3201,10 @@ pub(crate) struct InFlightDmabufReadback {
 enum DmabufWorkerCommand {
     Readback(DmabufReadbackJob),
     #[cfg(feature = "vulkan")]
+    ReadbackShadow(DmabufShadowReadbackJob),
+    #[cfg(feature = "vulkan")]
+    DropVideoSession(WlSurfaceId),
+    #[cfg(feature = "vulkan")]
     DestroySurface(WlSurfaceId),
     #[cfg(feature = "vulkan")]
     DestroyBuffer(WeakDmabuf),
@@ -3046,6 +3217,8 @@ struct WorkerInitInfo {
     vulkan_device_name: Option<String>,
     #[cfg(feature = "vulkan")]
     vulkan_staging_cached: bool,
+    #[cfg(feature = "vulkan")]
+    vulkan_video_encode_codecs: Vec<(VideoCodec, HwVideoEncodeLimits)>,
 }
 
 #[cfg(feature = "dmabuf")]
@@ -3136,6 +3309,19 @@ impl DmabufReadbackWorker {
                     vulkan_staging_cached: vulkan_engine
                         .as_ref()
                         .is_some_and(VulkanComputeEngine::staging_is_cached),
+                    #[cfg(feature = "vulkan")]
+                    vulkan_video_encode_codecs: vulkan_engine
+                        .as_ref()
+                        .map(|e| {
+                            e.hw_video_encode_codecs()
+                                .iter()
+                                .filter_map(|&codec| {
+                                    e.hw_video_codec_caps(codec)
+                                        .map(|caps| (codec, caps.tracker_limits()))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 };
                 if init_tx.send(Ok(init_info)).is_err() {
                     return;
@@ -3178,20 +3364,39 @@ impl DmabufReadbackWorker {
                                 } else {
                                     acquire_point = None;
                                 }
-                                let res = vk.process_dmabuf(
-                                    job.surface_id,
-                                    job.generation,
-                                    &job.dmabuf,
-                                    job.metadata.format,
-                                    job.force_full,
-                                    job.damage_rects.as_deref(),
-                                    &mut acquire_sync_fd,
-                                    &mut release_guard.0,
-                                );
+                                let res = if let Some(video_req) = job.video_request {
+                                    vk.process_dmabuf_video(
+                                        job.surface_id,
+                                        job.generation,
+                                        &job.dmabuf,
+                                        job.metadata.format,
+                                        job.force_full,
+                                        job.damage_rects.as_deref(),
+                                        &mut acquire_sync_fd,
+                                        &mut release_guard.0,
+                                        video_req,
+                                    )
+                                    .map(|outcome| DmabufReadbackPayload::VulkanVideo {
+                                        request: video_req,
+                                        outcome,
+                                    })
+                                } else {
+                                    vk.process_dmabuf(
+                                        job.surface_id,
+                                        job.generation,
+                                        &job.dmabuf,
+                                        job.metadata.format,
+                                        job.force_full,
+                                        job.damage_rects.as_deref(),
+                                        &mut acquire_sync_fd,
+                                        &mut release_guard.0,
+                                    )
+                                    .map(DmabufReadbackPayload::Vulkan)
+                                };
                                 match res {
-                                    Ok(outcome) => {
+                                    Ok(payload) => {
                                         acquire_point = None;
-                                        Some(Ok(DmabufReadbackPayload::Vulkan(outcome)))
+                                        Some(Ok(payload))
                                     },
                                     Err(err) => {
                                         if vk.is_poisoned() {
@@ -3264,6 +3469,57 @@ impl DmabufReadbackWorker {
                             }
                         },
                         #[cfg(feature = "vulkan")]
+                        DmabufWorkerCommand::ReadbackShadow(job) => {
+                            let payload = if let Some(vk) = vulkan_engine.as_mut() {
+                                let res = vk.readback_shadow_region(
+                                    job.surface_id,
+                                    job.metadata.width as u32,
+                                    job.metadata.height as u32,
+                                    job.metadata.format,
+                                    job.purpose.region(),
+                                );
+                                match res {
+                                    Ok(frame) => {
+                                        Ok(DmabufReadbackPayload::VulkanShadowReadback {
+                                            purpose: job.purpose,
+                                            frame,
+                                        })
+                                    },
+                                    Err(err) => {
+                                        if vk.is_poisoned() {
+                                            warn!(
+                                                ?err,
+                                                surface = job.surface_id.0,
+                                                "Vulkan compute engine poisoned during VRAM shadow readback; disabling Vulkan backend."
+                                            );
+                                            vulkan_engine = None;
+                                        }
+                                        Err(err)
+                                    },
+                                }
+                            } else {
+                                Err(anyhow!(
+                                    "Vulkan compute engine is unavailable for VRAM shadow readback."
+                                ))
+                            };
+                            let done = DmabufReadbackDone {
+                                job_id: job.job_id,
+                                surface_id: job.surface_id,
+                                generation: job.generation,
+                                metadata: job.metadata,
+                                payload,
+                            };
+                            if done_tx.send(done).is_err() {
+                                break;
+                            }
+                        },
+                        #[cfg(feature = "vulkan")]
+                        DmabufWorkerCommand::DropVideoSession(surface_id) => {
+                            if let Some(vk) = vulkan_engine.as_mut() {
+                                vk.drop_video_session(surface_id);
+                            }
+                        },
+                        #[cfg(feature = "vulkan")]
                         DmabufWorkerCommand::DestroySurface(surface_id) => {
                             if let Some(vk) = vulkan_engine.as_mut() {
                                 vk.destroy_surface(surface_id);
@@ -3310,6 +3566,15 @@ impl DmabufReadbackWorker {
             .as_ref()
             .context(loc!(), "wprsd-gl-readback channel is closed.")?
             .send(DmabufWorkerCommand::Readback(job))
+            .map_err(|_| anyhow!("wprsd-gl-readback worker thread stopped unexpectedly."))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn enqueue_shadow_readback(&self, job: DmabufShadowReadbackJob) -> Result<()> {
+        self.cmd_tx
+            .as_ref()
+            .context(loc!(), "wprsd-gl-readback channel is closed.")?
+            .send(DmabufWorkerCommand::ReadbackShadow(job))
             .map_err(|_| anyhow!("wprsd-gl-readback worker thread stopped unexpectedly."))
     }
 
@@ -3617,6 +3882,8 @@ pub(crate) struct DmabufBackend {
     pub(crate) drm_syncobj_state: Option<WprsSyncobjState>,
     #[cfg(feature = "vulkan")]
     vulkan_active: bool,
+    #[cfg(feature = "vulkan")]
+    hw_video_encode_codecs: Vec<(VideoCodec, HwVideoEncodeLimits)>,
     worker: DmabufReadbackWorker,
 }
 
@@ -3664,6 +3931,18 @@ impl DmabufBackend {
 
         #[cfg(feature = "vulkan")]
         let vulkan_active = init_info.vulkan_device_name.is_some();
+        #[cfg(feature = "vulkan")]
+        let hw_video_encode_codecs = init_info.vulkan_video_encode_codecs;
+        #[cfg(feature = "vulkan")]
+        let vulkan_video_summary = if hw_video_encode_codecs.is_empty() {
+            "disabled".to_string()
+        } else {
+            hw_video_encode_codecs
+                .iter()
+                .map(|(codec, _)| codec.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
 
         #[cfg(feature = "vulkan")]
         info!(
@@ -3672,6 +3951,7 @@ impl DmabufBackend {
             explicit_sync = drm_syncobj_state.is_some(),
             vulkan_compute = init_info.vulkan_device_name.as_deref().unwrap_or("disabled"),
             vulkan_staging_cached = init_info.vulkan_staging_cached,
+            vulkan_video_encode = %vulkan_video_summary,
             "Initialized Linux DMA-BUF readback backend."
         );
         #[cfg(not(feature = "vulkan"))]
@@ -3691,6 +3971,8 @@ impl DmabufBackend {
             drm_syncobj_state,
             #[cfg(feature = "vulkan")]
             vulkan_active,
+            #[cfg(feature = "vulkan")]
+            hw_video_encode_codecs,
             worker,
         })
     }
@@ -3705,6 +3987,25 @@ impl DmabufBackend {
         {
             false
         }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[inline]
+    pub(crate) fn hw_video_encode_codecs(&self) -> &[(VideoCodec, HwVideoEncodeLimits)] {
+        &self.hw_video_encode_codecs
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn notify_video_session_dropped(&self, surface_id: WlSurfaceId) {
+        if self.vulkan_active && !self.hw_video_encode_codecs.is_empty() {
+            self.worker
+                .send_control(DmabufWorkerCommand::DropVideoSession(surface_id));
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn enqueue_shadow_readback(&self, job: DmabufShadowReadbackJob) -> Result<()> {
+        self.worker.enqueue_shadow_readback(job)
     }
 
     #[cfg(feature = "vulkan")]

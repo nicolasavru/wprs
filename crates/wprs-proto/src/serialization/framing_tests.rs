@@ -119,59 +119,61 @@ fn test_object_compressor_roundtrip_and_errors() {
 
 #[test]
 fn test_video_frame_framing_roundtrip_and_bounds() {
-    for format in [BufferFormat::Argb8888, BufferFormat::Xrgb8888] {
-        for color_space in [VideoColorSpace::Bt709Limited, VideoColorSpace::Bt709Full] {
-            for (dst_x, dst_y, dst_w, dst_h, encoded_w, encoded_h, is_keyframe, expect_full) in [
-                (0u32, 0u32, 1920u32, 1080u32, 1920u32, 1080u32, true, true),
-                (0, 0, 1920, 1080, 960, 540, false, true),
-                // Top-left sub-rect at (0, 0) with smaller dst_width/dst_height is distinct from
-                // a 2x-downscaled full-surface video frame!
-                (0, 0, 960, 540, 960, 540, true, false),
-                (256, 128, 640, 360, 640, 360, true, false),
-                (1280, 720, 640, 360, 320, 180, false, false),
-            ] {
-                let frame = VideoFrame {
-                    frame_seq: 42_001,
-                    client: ClientId(7),
-                    surface: WlSurfaceId(99),
-                    metadata: BufferMetadata {
-                        width: 1920,
-                        height: 1080,
-                        stride: 1920 * 4 + 32,
-                        format,
-                    },
-                    codec: VideoCodec::Av1,
-                    color_space,
-                    dst_x,
-                    dst_y,
-                    dst_width: dst_w,
-                    dst_height: dst_h,
-                    encoded_width: encoded_w,
-                    encoded_height: encoded_h,
-                    is_keyframe,
-                    payload: vec![0x12, 0x00, 0x0A, 0xAB, 0xCD, 0xEF],
-                };
-                frame.validate().unwrap();
-                assert_eq!(frame.is_full_surface(), expect_full);
-                assert_eq!(
-                    frame.dst_rect(),
-                    TileRect {
-                        x: dst_x,
-                        y: dst_y,
-                        w: dst_w,
-                        h: dst_h,
-                    }
-                );
-                let mut wire = Vec::new();
-                frame.framed_write(&mut wire).unwrap();
-                assert_eq!(wire.len() as u64, frame.wire_bytes());
-                assert_eq!(wire.len(), VIDEO_FRAME_HEADER_LEN + 6);
-                let decoded = VideoFrame::framed_read(&mut wire.as_slice()).unwrap();
-                assert_eq!(decoded, frame);
-                let debug_str = format!("{decoded:?}");
-                assert!(debug_str.contains("payload_len: 6"));
-                assert!(debug_str.contains(&format!("dst_x: {dst_x}")));
-                assert!(debug_str.contains(&format!("dst_width: {dst_w}")));
+    for codec in [VideoCodec::Av1, VideoCodec::H264, VideoCodec::H265] {
+        for format in [BufferFormat::Argb8888, BufferFormat::Xrgb8888] {
+            for color_space in [VideoColorSpace::Bt709Limited, VideoColorSpace::Bt709Full] {
+                for (dst_x, dst_y, dst_w, dst_h, encoded_w, encoded_h, is_keyframe, expect_full) in [
+                    (0u32, 0u32, 1920u32, 1080u32, 1920u32, 1080u32, true, true),
+                    (0, 0, 1920, 1080, 960, 540, false, true),
+                    // Top-left sub-rect at (0, 0) with smaller dst_width/dst_height is distinct from
+                    // a 2x-downscaled full-surface video frame!
+                    (0, 0, 960, 540, 960, 540, true, false),
+                    (256, 128, 640, 360, 640, 360, true, false),
+                    (1280, 720, 640, 360, 320, 180, false, false),
+                ] {
+                    let frame = VideoFrame {
+                        frame_seq: 42_001,
+                        client: ClientId(7),
+                        surface: WlSurfaceId(99),
+                        metadata: BufferMetadata {
+                            width: 1920,
+                            height: 1080,
+                            stride: 1920 * 4 + 32,
+                            format,
+                        },
+                        codec,
+                        color_space,
+                        dst_x,
+                        dst_y,
+                        dst_width: dst_w,
+                        dst_height: dst_h,
+                        encoded_width: encoded_w,
+                        encoded_height: encoded_h,
+                        is_keyframe,
+                        payload: vec![0x12, 0x00, 0x0A, 0xAB, 0xCD, 0xEF],
+                    };
+                    frame.validate().unwrap();
+                    assert_eq!(frame.is_full_surface(), expect_full);
+                    assert_eq!(
+                        frame.dst_rect(),
+                        TileRect {
+                            x: dst_x,
+                            y: dst_y,
+                            w: dst_w,
+                            h: dst_h,
+                        }
+                    );
+                    let mut wire = Vec::new();
+                    frame.framed_write(&mut wire).unwrap();
+                    assert_eq!(wire.len() as u64, frame.wire_bytes());
+                    assert_eq!(wire.len(), VIDEO_FRAME_HEADER_LEN + 6);
+                    let decoded = VideoFrame::framed_read(&mut wire.as_slice()).unwrap();
+                    assert_eq!(decoded, frame);
+                    let debug_str = format!("{decoded:?}");
+                    assert!(debug_str.contains("payload_len: 6"));
+                    assert!(debug_str.contains(&format!("dst_x: {dst_x}")));
+                    assert!(debug_str.contains(&format!("dst_width: {dst_w}")));
+                }
             }
         }
     }
@@ -618,9 +620,16 @@ fn test_compression_mode_rkyv_bytecheck_and_serde() {
 
 #[test]
 fn test_video_enum_discriminants_and_invalid_tags() {
-    assert_eq!(u8::from(VideoCodec::Av1), 1);
-    assert_eq!(VideoCodec::try_from(1).unwrap(), VideoCodec::Av1);
-    for bad in [0u8, 2, 255] {
+    for (variant, expected, name) in [
+        (VideoCodec::Av1, 1u8, "av1"),
+        (VideoCodec::H264, 2, "h264"),
+        (VideoCodec::H265, 3, "h265"),
+    ] {
+        assert_eq!(u8::from(variant), expected);
+        assert_eq!(VideoCodec::try_from(expected).unwrap(), variant);
+        assert_eq!(variant.as_str(), name);
+    }
+    for bad in [0u8, 4, 255] {
         assert!(VideoCodec::try_from(bad).is_err());
     }
 

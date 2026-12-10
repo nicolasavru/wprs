@@ -405,7 +405,7 @@ fn test_client_session_remove_surface_and_pruning() {
         4,
         60,
         None,
-        false,
+        Vec::new(),
         false,
         #[cfg(feature = "av1")]
         &wprs_proto::args::VideoModeConfig::default(),
@@ -504,7 +504,7 @@ fn test_client_session_is_surface_paused_combines_session_locked_and_surface_pau
         4,
         60,
         None,
-        false,
+        Vec::new(),
         false,
         #[cfg(feature = "av1")]
         &wprs_proto::args::VideoModeConfig::default(),
@@ -619,7 +619,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
         4,
         60,
         None,
-        false,
+        Vec::new(),
         false,
         #[cfg(feature = "av1")]
         &wprs_proto::args::VideoModeConfig::default(),

@@ -66,6 +66,7 @@ use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase as ClientXdgWm
 use wprs_proto::serialization::JpegQuality;
 use wprs_proto::serialization::JpegSubsamp;
 use wprs_proto::serialization::Serializer;
+use wprs_proto::serialization::VideoCodec;
 
 use super::*;
 use crate::server::smithay_handlers::ClientState;

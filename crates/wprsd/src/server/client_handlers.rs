@@ -96,7 +96,6 @@ use wprs_proto::serialization::RecvType;
 use wprs_proto::serialization::Request;
 use wprs_proto::serialization::SendType;
 use wprs_proto::serialization::TileCacheConfig;
-use wprs_proto::serialization::VideoCodec;
 use wprs_proto::serialization::decide_tile_cache_resume;
 use wprs_proto::serialization::geometry::Point;
 use wprs_proto::serialization::geometry::Rectangle as WprsRectangle;
@@ -159,6 +158,8 @@ use crate::server::WprsServerState;
 use crate::server::dmabuf::DmabufReadRect;
 use crate::server::dmabuf::LocalDmabufServerState;
 use crate::server::dmabuf::LocalPassthroughDmabufGlobal;
+#[cfg(feature = "vulkan")]
+use crate::server::dmabuf::ShadowReadbackPurpose;
 use crate::server::dmabuf::WprsSyncobjState;
 #[cfg(feature = "dmabuf")]
 use crate::server::dmabuf::plan_dmabuf_read_rect;
@@ -169,7 +170,7 @@ use crate::server::smithay_handlers::committed_subsurface_location;
 use crate::server::smithay_handlers::get_surface_z_order;
 use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::touch::ServerTouchState;
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", feature = "vulkan"))]
 use crate::video::tracker::PendingVideoRefresh;
 use wprs_proto::systemd;
 use wprs_proto::time::BootTime;
@@ -394,12 +395,17 @@ impl WprsServerState {
 
         let surface = surface_state_to_send.id;
         match surface_state_to_send.buffer {
-            Some(BufferAssignment::New(_)) => {
+            Some(BufferAssignment::New(buffer_meta)) => {
+                #[cfg(feature = "vulkan")]
+                let has_vram_shadow = tracked.dmabuf.vram_shadow_authoritative;
+                #[cfg(not(feature = "vulkan"))]
+                let has_vram_shadow = false;
                 if tracked.committed_wl_buffer.is_none()
                     && (tracked.dmabuf.pending_dmabuf.is_some()
                         || tracked.dmabuf.readback_in_flight.is_some()
                         || tracked.dmabuf.cpu_backing.is_some()
-                        || tracked.dmabuf.last_local_dmabuf.is_some())
+                        || tracked.dmabuf.last_local_dmabuf.is_some()
+                        || has_vram_shadow)
                 {
                     let is_paused = self.session_ref().is_surface_paused(surface);
                     if tracked.dmabuf.readback_in_flight.is_some() {
@@ -444,7 +450,8 @@ impl WprsServerState {
                                 #[cfg(feature = "dmabuf")]
                                 if self.dmabuf_backend.is_some() {
                                     let has_matching_backing =
-                                        tracked.dmabuf.has_matching_backing(pending.metadata);
+                                        tracked.dmabuf.has_matching_backing(pending.metadata)
+                                            && !has_vram_shadow;
                                     let readback_damage =
                                         tracked.dmabuf.readback_damage.take_rects();
                                     let read_rect = plan_dmabuf_read_rect(
@@ -463,6 +470,8 @@ impl WprsServerState {
                                         readback_damage,
                                         pending.acquire_point,
                                         Some(release),
+                                        #[cfg(feature = "vulkan")]
+                                        None,
                                     ) {
                                         Ok(job_id) => {
                                             tracked.dmabuf.readback_in_flight = Some(job_id);
@@ -490,6 +499,49 @@ impl WprsServerState {
                                     surface_state_to_send.buffer = None;
                                 }
                             },
+                        }
+                    } else if has_vram_shadow {
+                        #[cfg(feature = "vulkan")]
+                        if self
+                            .dmabuf_backend
+                            .as_ref()
+                            .is_some_and(crate::server::dmabuf::DmabufBackend::vulkan_active)
+                        {
+                            if is_paused {
+                                tracked.pending_damage.mark_full();
+                                tracked.dirty = true;
+                                self.session_mut().record_initial_sync_deferred(surface);
+                                return;
+                            }
+                            match self.dispatch_dmabuf_shadow_readback(
+                                surface,
+                                tracked.dmabuf.generation,
+                                buffer_meta,
+                                ShadowReadbackPurpose::ReconnectSync,
+                            ) {
+                                Ok(job_id) => {
+                                    tracked.dmabuf.readback_in_flight = Some(job_id);
+                                    tracked.pending_damage.mark_full();
+                                    tracked.dirty = true;
+                                    self.session_mut().record_initial_sync_deferred(surface);
+                                    return;
+                                },
+                                Err(err) => {
+                                    warn!(
+                                        "skipping VRAM shadow readback during surface sync: {err:?}"
+                                    );
+                                    tracked.dmabuf.vram_shadow_authoritative = false;
+                                    surface_state_to_send.buffer = None;
+                                },
+                            }
+                        } else {
+                            let _ = buffer_meta;
+                            surface_state_to_send.buffer = None;
+                        }
+                        #[cfg(not(feature = "vulkan"))]
+                        {
+                            let _ = buffer_meta;
+                            surface_state_to_send.buffer = None;
                         }
                     } else if let Some(backing) = tracked.dmabuf.cpu_backing.as_ref() {
                         #[cfg(feature = "dmabuf")]
@@ -562,6 +614,8 @@ impl WprsServerState {
                                 true,
                                 None,
                                 None,
+                                None,
+                                #[cfg(feature = "vulkan")]
                                 None,
                             ) {
                                 Ok(job_id) => {
@@ -787,7 +841,7 @@ impl WprsServerState {
                 tracked.state.z_ordered_children = surface_order;
 
                 let mut local_dmabuf_commit_to_send = None;
-                if matches!(tracked.state.buffer, Some(BufferAssignment::New(_)))
+                if let Some(BufferAssignment::New(buffer_meta)) = tracked.state.buffer
                     && tracked.committed_wl_buffer.is_none()
                 {
                     if tracked.dmabuf.readback_in_flight.is_some() {
@@ -813,15 +867,35 @@ impl WprsServerState {
                             Err(release) => {
                                 #[cfg(feature = "dmabuf")]
                                 if self.dmabuf_backend.is_some() {
+                                    #[cfg(feature = "vulkan")]
+                                    let video_request = self.plan_dmabuf_hw_video_request(
+                                        surface_id,
+                                        &tracked.state,
+                                        pending.metadata,
+                                        tracked,
+                                    );
                                     let has_matching_backing =
                                         tracked.dmabuf.has_matching_backing(pending.metadata);
+                                    #[cfg(feature = "vulkan")]
+                                    let gles_backing_fresh = has_matching_backing
+                                        && !tracked.dmabuf.vram_shadow_authoritative;
+                                    #[cfg(not(feature = "vulkan"))]
+                                    let gles_backing_fresh = has_matching_backing;
+                                    #[cfg(feature = "vulkan")]
+                                    let force_full = if video_request.is_some() {
+                                        false
+                                    } else {
+                                        !gles_backing_fresh
+                                    };
+                                    #[cfg(not(feature = "vulkan"))]
+                                    let force_full = !gles_backing_fresh;
                                     let readback_damage =
                                         tracked.dmabuf.readback_damage.take_rects();
                                     let read_rect = plan_dmabuf_read_rect(
                                         pending.metadata.width,
                                         pending.metadata.height,
                                         readback_damage.as_deref(),
-                                        has_matching_backing,
+                                        gles_backing_fresh,
                                     );
                                     let job_id = self.dispatch_dmabuf_readback(
                                         surface_id,
@@ -829,10 +903,12 @@ impl WprsServerState {
                                         pending.dmabuf,
                                         pending.metadata,
                                         read_rect,
-                                        !has_matching_backing,
+                                        force_full,
                                         readback_damage,
                                         pending.acquire_point,
                                         Some(release),
+                                        #[cfg(feature = "vulkan")]
+                                        video_request,
                                     )?;
                                     tracked.dmabuf.readback_in_flight = Some(job_id);
                                     tracked.dmabuf.had_gpu_readback = true;
@@ -844,6 +920,25 @@ impl WprsServerState {
                                 release.release_now();
                             },
                         }
+                    } else {
+                        #[cfg(feature = "vulkan")]
+                        if tracked.dmabuf.vram_shadow_authoritative
+                            && self
+                                .dmabuf_backend
+                                .as_ref()
+                                .is_some_and(crate::server::dmabuf::DmabufBackend::vulkan_active)
+                        {
+                            let job_id = self.dispatch_dmabuf_shadow_readback(
+                                surface_id,
+                                tracked.dmabuf.generation,
+                                buffer_meta,
+                                ShadowReadbackPurpose::ReconnectSync,
+                            )?;
+                            tracked.dmabuf.readback_in_flight = Some(job_id);
+                            return Ok(DeferredFlushOutcome::ReadbackInFlight);
+                        }
+                        #[cfg(not(feature = "vulkan"))]
+                        let _ = buffer_meta;
                     }
                 }
 
@@ -1248,6 +1343,7 @@ impl WprsServerState {
             0,
             optimize_coding,
             surface_state_to_send.content_type,
+            false,
         );
 
         surface_state_to_send.buffer = Some(BufferAssignment::New(metadata));
@@ -1276,7 +1372,7 @@ impl WprsServerState {
         }
     }
 
-    #[cfg(feature = "av1")]
+    #[cfg(any(feature = "av1", feature = "vulkan"))]
     fn run_idle_video_lossless_refresh(&mut self, surface_id: WlSurfaceId) {
         if !self.is_connected()
             || !self.can_start_encode()
@@ -1284,7 +1380,7 @@ impl WprsServerState {
         {
             return;
         }
-        let (synced_meta, pending_refresh) = {
+        let (synced_meta_opt, pending_refresh) = {
             let session = self.session_ref();
             if session.session_locked
                 || session.client_video_only
@@ -1303,18 +1399,20 @@ impl WprsServerState {
             if !surface_state.video_tracker.is_active() && pending_refresh.is_none() {
                 return;
             }
-            let Some(synced) = surface_state.synced_buffer.as_ref() else {
-                return;
-            };
-            (synced.metadata, pending_refresh)
+            (
+                surface_state.synced_buffer.as_ref().map(|s| s.metadata),
+                pending_refresh,
+            )
         };
 
         let Ok((_, _, surface)) = self.object_client_surface_from_id(&surface_id) else {
             self.session_mut().clear_surface_video_state(surface_id);
+            self.notify_dmabuf_video_session_dropped(surface_id);
             return;
         };
         if !surface.is_alive() {
             self.session_mut().clear_surface_video_state(surface_id);
+            self.notify_dmabuf_video_session_dropped(surface_id);
             return;
         }
 
@@ -1326,6 +1424,8 @@ impl WprsServerState {
 
         enum RefreshSurfaceCheck {
             Ready(SurfaceState),
+            #[cfg(feature = "vulkan")]
+            DispatchedVulkanShadowReadback,
             ClearStale,
             DeferToPendingCommit,
         }
@@ -1334,14 +1434,60 @@ impl WprsServerState {
             let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
                 return RefreshSurfaceCheck::ClearStale;
             };
-            let tracked = locked_state.0.lock().unwrap();
-            if !tracked.has_committed
-                || tracked.state.buffer != Some(BufferAssignment::New(synced_meta))
-            {
+            #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))]
+            let mut tracked = locked_state.0.lock().unwrap();
+            if !tracked.has_committed {
                 return RefreshSurfaceCheck::ClearStale;
             }
+            let Some(BufferAssignment::New(tracked_meta)) = tracked.state.buffer else {
+                return RefreshSurfaceCheck::ClearStale;
+            };
             if tracked.dirty || tracked.dmabuf.readback_in_flight.is_some() {
                 return RefreshSurfaceCheck::DeferToPendingCommit;
+            }
+            #[cfg(feature = "vulkan")]
+            if tracked.dmabuf.vram_shadow_authoritative {
+                let Some(region) = pending_refresh else {
+                    return RefreshSurfaceCheck::ClearStale;
+                };
+                if !self
+                    .dmabuf_backend
+                    .as_ref()
+                    .is_some_and(crate::server::dmabuf::DmabufBackend::vulkan_active)
+                {
+                    tracked.dmabuf.vram_shadow_authoritative = false;
+                    return RefreshSurfaceCheck::ClearStale;
+                }
+                let effective_region = if tracked.dmabuf.has_matching_backing(tracked_meta)
+                    && synced_meta_opt == Some(tracked_meta)
+                {
+                    region
+                } else {
+                    PendingVideoRefresh::FullSurface
+                };
+                return match self.dispatch_dmabuf_shadow_readback(
+                    surface_id,
+                    tracked.dmabuf.generation,
+                    tracked_meta,
+                    ShadowReadbackPurpose::IdleVideoLosslessRefresh(effective_region),
+                ) {
+                    Ok(job_id) => {
+                        tracked.dmabuf.readback_in_flight = Some(job_id);
+                        RefreshSurfaceCheck::DispatchedVulkanShadowReadback
+                    },
+                    Err(err) => {
+                        warn!(
+                            ?err,
+                            surface = surface_id.0,
+                            "Failed dispatching VRAM shadow readback for idle lossless refresh."
+                        );
+                        tracked.dmabuf.vram_shadow_authoritative = false;
+                        RefreshSurfaceCheck::ClearStale
+                    },
+                };
+            }
+            if synced_meta_opt != Some(tracked_meta) {
+                return RefreshSurfaceCheck::ClearStale;
             }
             let mut surface_state = tracked.state.clone_without_buffer();
             sync_subsurface_role(
@@ -1362,16 +1508,20 @@ impl WprsServerState {
 
         let mut surface_state_to_send = match check {
             RefreshSurfaceCheck::Ready(surface_state) => surface_state,
+            #[cfg(feature = "vulkan")]
+            RefreshSurfaceCheck::DispatchedVulkanShadowReadback => return,
             RefreshSurfaceCheck::ClearStale => {
                 self.session_mut().clear_surface_video_state(surface_id);
+                self.notify_dmabuf_video_session_dropped(surface_id);
                 return;
             },
             RefreshSurfaceCheck::DeferToPendingCommit => return,
         };
 
-        // Exit AV1 mode and tear down the per-surface encoder immediately to
+        // Exit video mode and tear down the per-surface encoder immediately to
         // reclaim its memory/threads before sending the native-res lossless refresh.
         self.session_mut().clear_surface_video_state(surface_id);
+        self.notify_dmabuf_video_session_dropped(surface_id);
         let Some(pending_refresh) = pending_refresh else {
             return;
         };
@@ -1439,6 +1589,7 @@ impl WprsServerState {
             0,
             false,
             surface_state_to_send.content_type,
+            false,
         );
 
         surface_state_to_send.buffer = Some(BufferAssignment::New(metadata));
@@ -1469,7 +1620,7 @@ impl WprsServerState {
     pub(crate) fn maybe_schedule_or_run_idle_refresh(&mut self, now: Instant) {
         #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
         enum IdleRefreshKind {
-            #[cfg(feature = "av1")]
+            #[cfg(any(feature = "av1", feature = "vulkan"))]
             VideoLossless,
             HybridSharp,
         }
@@ -1499,8 +1650,7 @@ impl WprsServerState {
                         {
                             return None;
                         }
-                        let synced = surface_state.synced_buffer.as_ref()?;
-                        #[cfg(feature = "av1")]
+                        #[cfg(any(feature = "av1", feature = "vulkan"))]
                         let video_due = (!session.client_video_only)
                             .then(|| {
                                 surface_state
@@ -1509,18 +1659,20 @@ impl WprsServerState {
                                     .map(|due_at| (due_at, IdleRefreshKind::VideoLossless, id))
                             })
                             .flatten();
-                        #[cfg(not(feature = "av1"))]
+                        #[cfg(not(any(feature = "av1", feature = "vulkan")))]
                         let video_due: Option<(
                             Instant,
                             IdleRefreshKind,
                             WlSurfaceId,
                         )> = None;
-                        let hybrid_due = hybrid_delay.and_then(|delay| {
-                            (!synced.degraded_quads.is_empty()).then_some((
-                                synced.last_active + delay,
-                                IdleRefreshKind::HybridSharp,
-                                id,
-                            ))
+                        let hybrid_due = surface_state.synced_buffer.as_ref().and_then(|synced| {
+                            hybrid_delay.and_then(|delay| {
+                                (!synced.degraded_quads.is_empty()).then_some((
+                                    synced.last_active + delay,
+                                    IdleRefreshKind::HybridSharp,
+                                    id,
+                                ))
+                            })
                         });
                         match (video_due, hybrid_due) {
                             (Some(v), Some(h)) => Some(if v.0 <= h.0 { v } else { h }),
@@ -1542,7 +1694,7 @@ impl WprsServerState {
             if self.can_start_encode() {
                 self.idle_refresh_timer_deadline = None;
                 match kind {
-                    #[cfg(feature = "av1")]
+                    #[cfg(any(feature = "av1", feature = "vulkan"))]
                     IdleRefreshKind::VideoLossless => {
                         self.run_idle_video_lossless_refresh(surface_id);
                     },
@@ -1627,7 +1779,7 @@ impl WprsServerState {
                         session.link_estimator.record_delivery(sample);
                     }
                     if let Some(surface_state) = session.surfaces.get_mut(&surface_id) {
-                        #[cfg(feature = "av1")]
+                        #[cfg(any(feature = "av1", feature = "vulkan"))]
                         surface_state.video_tracker.note_frame_acked(now);
                         if let Some(synced) = surface_state.synced_buffer.as_mut()
                             && !synced.shadow.is_compressed()
@@ -1990,6 +2142,12 @@ impl WprsServerState {
             drop(dropped_encoders);
             if had_encoders {
                 crate::server::release_freed_heap_memory();
+            }
+        }
+        #[cfg(feature = "vulkan")]
+        for (&surface_id, surface_state) in &session.surfaces {
+            if surface_state.video_tracker.is_active() {
+                self.notify_dmabuf_video_session_dropped(surface_id);
             }
         }
         self.pipe_pump.cancel_all(false);
@@ -3174,14 +3332,12 @@ impl WprsServerState {
         self.refresh_target_framerate();
         self.compression_mode = CompressionMode::Lossless;
         let local_shm_active = attach_info.local_fd_channel.is_some();
-        let server_codecs = crate::video::supported_video_codecs();
-        let negotiated_video_codecs: Vec<VideoCodec> = attach_info
-            .supported_video_codecs
-            .iter()
-            .copied()
-            .filter(|codec| server_codecs.contains(codec))
-            .collect();
-        let peer_supports_av1 = negotiated_video_codecs.contains(&VideoCodec::Av1);
+        let hw_video_codecs = self.hw_video_encode_codecs();
+        let server_codecs = crate::video::server_video_codecs(&hw_video_codecs);
+        let negotiated_video_codecs = crate::video::negotiate_video_codecs(
+            &attach_info.supported_video_codecs,
+            &server_codecs,
+        );
         self.session = Some(ClientSession::new(
             conn_id,
             BootTime::now(),
@@ -3190,7 +3346,7 @@ impl WprsServerState {
             self.worker_count,
             self.resolve_base_framerate_hz(),
             attach_info.local_fd_channel,
-            peer_supports_av1,
+            negotiated_video_codecs.clone(),
             attach_info.video_only,
             #[cfg(feature = "av1")]
             &self.video_mode,
@@ -3705,6 +3861,7 @@ impl WprsServerState {
                 let was_paused = self.session_mut().set_surface_paused(surface_id, paused);
                 if paused {
                     self.session_mut().drop_surface_video_encoder(surface_id);
+                    self.notify_dmabuf_video_session_dropped(surface_id);
                     if let Some(in_flight) = &mut self.encode_in_flight
                         && in_flight.surface_id == surface_id
                     {
@@ -3889,7 +4046,9 @@ impl WprsServerState {
             self.cancel_active_pointer_gesture();
             self.cancel_all_touches();
             self.on_tablet_session_locked();
-            self.session_mut().drop_all_video_encoders();
+            for surface_id in self.session_mut().drop_all_video_encoders() {
+                self.notify_dmabuf_video_session_dropped(surface_id);
+            }
             if let Some(in_flight) = &mut self.encode_in_flight {
                 in_flight.mark_discard_video_encoder();
             }

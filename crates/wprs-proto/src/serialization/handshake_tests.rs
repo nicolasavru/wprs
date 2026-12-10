@@ -55,7 +55,13 @@ fn test_client_and_server_handshake_roundtrip_and_trailing_bytes() {
                 (resume, TileCacheConfig::DEFAULT),
                 (resume, TileCacheConfig::from_l2_bytes(64 * 1024 * 1024)),
             ] {
-                for codecs in [Vec::new(), vec![VideoCodec::Av1]] {
+                for codecs in [
+                    Vec::new(),
+                    vec![VideoCodec::Av1],
+                    vec![VideoCodec::H264],
+                    vec![VideoCodec::H265],
+                    vec![VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264],
+                ] {
                     let client_hs = ClientHandshake::new(
                         force,
                         local_shm,
@@ -275,28 +281,38 @@ fn test_handshake_validation_rejects_malformed_inputs() {
     *bad_codec_count.last_mut().unwrap() = (MAX_HANDSHAKE_VIDEO_CODECS + 1) as u8;
     assert!(ClientHandshake::read_from(&mut bad_codec_count.as_slice()).is_err());
 
-    let mut unknown_codec = Vec::new();
-    ClientHandshake::new(
-        true,
-        false,
-        "v2",
-        no_resume,
-        disabled,
-        vec![VideoCodec::Av1],
-    )
-    .write_to(&mut unknown_codec)
-    .unwrap();
-    *unknown_codec.last_mut().unwrap() = 0xFE;
-    assert!(ClientHandshake::read_from(&mut unknown_codec.as_slice()).is_err());
-
-    let mut dup_codec = Vec::new();
-    ClientHandshake::new(true, false, "v2", no_resume, disabled, Vec::new())
-        .write_to(&mut dup_codec)
+    for bad_tag in [0u8, 4, 255] {
+        let mut unknown_codec = Vec::new();
+        ClientHandshake::new(
+            true,
+            false,
+            "v2",
+            no_resume,
+            disabled,
+            vec![VideoCodec::Av1],
+        )
+        .write_to(&mut unknown_codec)
         .unwrap();
-    *dup_codec.last_mut().unwrap() = 2;
-    dup_codec.push(VideoCodec::Av1.into());
-    dup_codec.push(VideoCodec::Av1.into());
-    assert!(ClientHandshake::read_from(&mut dup_codec.as_slice()).is_err());
+        *unknown_codec.last_mut().unwrap() = bad_tag;
+        assert!(
+            ClientHandshake::read_from(&mut unknown_codec.as_slice()).is_err(),
+            "Unknown VideoCodec tag {bad_tag} must be rejected."
+        );
+    }
+
+    for dup in [VideoCodec::Av1, VideoCodec::H264, VideoCodec::H265] {
+        let mut dup_codec = Vec::new();
+        ClientHandshake::new(true, false, "v2", no_resume, disabled, Vec::new())
+            .write_to(&mut dup_codec)
+            .unwrap();
+        *dup_codec.last_mut().unwrap() = 2;
+        dup_codec.push(dup.into());
+        dup_codec.push(dup.into());
+        assert!(
+            ClientHandshake::read_from(&mut dup_codec.as_slice()).is_err(),
+            "Duplicate VideoCodec {dup:?} must be rejected."
+        );
+    }
 
     // Non-UTF-8 version bytes.
     let mut bad_utf8 = vec![

@@ -98,3 +98,16 @@ pub mod utils;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod wire_trace;
 pub(crate) mod zstd_codec;
+
+impl crate::serialization::wayland::VideoCodec {
+    /// Returns the canonical lowercase identifier for telemetry and web-client
+    /// action payloads.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Av1 => "av1",
+            Self::H264 => "h264",
+            Self::H265 => "h265",
+        }
+    }
+}

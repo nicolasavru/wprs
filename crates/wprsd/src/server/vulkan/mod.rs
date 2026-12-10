@@ -22,6 +22,8 @@
 pub mod abi;
 pub(crate) mod context;
 pub(crate) mod pipeline;
+pub(crate) mod video_encode;
+pub(crate) mod video_encode_av1_abi;
 pub mod wc_read;
 
 pub use abi::VulkanDirtyFrame;
@@ -29,6 +31,8 @@ pub use abi::VulkanDirtyPatch;
 pub(crate) use context::VulkanComputeContext;
 pub(crate) use pipeline::VulkanComputeEngine;
 pub use pipeline::VulkanFrameOutcome;
+pub(crate) use pipeline::VulkanVideoEncodeRequest;
+pub(crate) use pipeline::VulkanVideoProcessOutcome;
 
 #[cfg(test)]
 #[path = "vulkan_tests.rs"]

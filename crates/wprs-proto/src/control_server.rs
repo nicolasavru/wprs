@@ -394,6 +394,8 @@ pub struct WprsdInfo {
     pub dmabuf_mode: String,
     pub dmabuf_backend: String,
     pub dmabuf_explicit_sync: bool,
+    #[serde(default)]
+    pub hw_video_encode_codecs: Vec<String>,
     pub connected: bool,
     #[serde(with = "serde_compression_mode")]
     pub compression_mode: CompressionMode,

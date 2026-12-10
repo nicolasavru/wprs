@@ -117,6 +117,7 @@ use wprs_proto::serialization::Request;
 use wprs_proto::serialization::SendType;
 use wprs_proto::serialization::Serializer;
 use wprs_proto::serialization::TileCacheConfig;
+use wprs_proto::serialization::VideoCodec;
 use wprs_proto::serialization::geometry::Point;
 use wprs_proto::serialization::geometry::Rectangle;
 use wprs_proto::serialization::wayland::BufferAssignment;
@@ -153,11 +154,13 @@ use crate::video::pool::Av1PoolLimits;
 #[cfg(feature = "av1")]
 use crate::video::svt_av1::Av1Encoder;
 use crate::video::tracker::ActiveVideoRegion;
-#[cfg(feature = "av1")]
+#[cfg(feature = "vulkan")]
+use crate::video::tracker::HwVideoEncodeLimits;
+#[cfg(any(feature = "av1", feature = "vulkan"))]
 use crate::video::tracker::SpeshkaFrameObservation;
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", feature = "vulkan"))]
 use crate::video::tracker::VideoModeTracker;
-#[cfg(feature = "av1")]
+#[cfg(any(feature = "av1", feature = "vulkan"))]
 use crate::video::tracker::VideoPolicy;
 
 pub mod client_handlers;
@@ -802,17 +805,17 @@ pub(crate) struct SessionSurfaceState {
     /// Whether this toplevel's committed `xdg_toplevel_icon_v1` changed since
     /// the last `SurfaceRequestPayload::Commit` sent to the active `wprsc`.
     pub(crate) toplevel_icon_dirty: bool,
-    /// Per-surface AV1 video-mode classification, ABR, and auto-downscale state.
-    #[cfg(feature = "av1")]
+    /// Per-surface video-mode classification, ABR, and auto-downscale state.
+    #[cfg(any(feature = "av1", feature = "vulkan"))]
     pub(crate) video_tracker: VideoModeTracker,
 }
 
 impl SessionSurfaceState {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        #[cfg(feature = "av1")]
+        #[cfg(any(feature = "av1", feature = "vulkan"))]
         let video_empty = self.video_tracker.is_empty();
-        #[cfg(not(feature = "av1"))]
+        #[cfg(not(any(feature = "av1", feature = "vulkan")))]
         let video_empty = true;
         self.synced_buffer.is_none()
             && self.pending_pointer_hint.is_none()
@@ -1000,6 +1003,8 @@ pub(crate) struct ClientSession {
     pub(crate) seat_focus: seat_focus::SeatFocusState,
     pub(crate) session_locked: bool,
     pub(crate) file_dnd_enabled: bool,
+    #[cfg_attr(not(any(feature = "av1", feature = "vulkan")), allow(dead_code))]
+    pub(crate) negotiated_video_codecs: Vec<VideoCodec>,
     pub(crate) peer_supports_av1: bool,
     pub(crate) client_video_only: bool,
     #[cfg(feature = "av1")]
@@ -1020,10 +1025,11 @@ impl ClientSession {
         worker_count: usize,
         base_framerate_hz: u32,
         local_fd_channel: Option<OwnedFd>,
-        peer_supports_av1: bool,
+        negotiated_video_codecs: Vec<VideoCodec>,
         client_video_only: bool,
         #[cfg(feature = "av1")] video_mode: &VideoModeConfig,
     ) -> Self {
+        let peer_supports_av1 = negotiated_video_codecs.contains(&VideoCodec::Av1);
         let shared_fd_channel = local_fd_channel.map(LocalFdChannel::new);
         let local_shm = shared_fd_channel.clone().map(LocalShmServerPool::new);
         Self {
@@ -1052,6 +1058,7 @@ impl ClientSession {
             seat_focus: seat_focus::SeatFocusState::new(),
             session_locked: false,
             file_dnd_enabled: false,
+            negotiated_video_codecs,
             peer_supports_av1,
             client_video_only,
             #[cfg(feature = "av1")]
@@ -1160,22 +1167,24 @@ impl ClientSession {
         }
     }
 
-    #[cfg(feature = "av1")]
+    #[cfg(any(feature = "av1", feature = "vulkan"))]
     pub(crate) fn is_surface_subrect_video(&self, surface_id: WlSurfaceId) -> bool {
         self.surfaces
             .get(&surface_id)
             .is_some_and(|s| s.video_tracker.active_subrect().is_some())
     }
 
-    #[cfg(feature = "av1")]
-    pub(crate) fn drop_subrect_video_encoders(&mut self) {
+    #[cfg(any(feature = "av1", feature = "vulkan"))]
+    pub(crate) fn drop_subrect_video_encoders(&mut self) -> Vec<WlSurfaceId> {
         let subrect_ids: Vec<WlSurfaceId> = self
             .surfaces
             .iter()
             .filter_map(|(&id, s)| s.video_tracker.active_subrect().map(|_| id))
             .collect();
+        #[cfg(feature = "av1")]
         let mut dropped_any = false;
-        for id in subrect_ids {
+        for &id in &subrect_ids {
+            #[cfg(feature = "av1")]
             if self.video_encoder_pool.release(id).is_some() {
                 dropped_any = true;
             }
@@ -1183,71 +1192,97 @@ impl ClientSession {
                 s.video_tracker.exit_to_speshka();
             });
         }
+        #[cfg(feature = "av1")]
         if dropped_any {
             release_freed_heap_memory();
         }
+        subrect_ids
     }
 
-    #[cfg(feature = "av1")]
-    pub(crate) fn drop_all_video_encoders(&mut self) {
-        let dropped = self.video_encoder_pool.clear();
-        let dropped_any = !dropped.is_empty();
-        drop(dropped);
-        self.surfaces.retain(|_, surface_state| {
+    #[cfg(any(feature = "av1", feature = "vulkan"))]
+    pub(crate) fn drop_all_video_encoders(&mut self) -> Vec<WlSurfaceId> {
+        #[cfg(feature = "av1")]
+        {
+            let dropped = self.video_encoder_pool.clear();
+            let dropped_any = !dropped.is_empty();
+            drop(dropped);
+            if dropped_any {
+                release_freed_heap_memory();
+            }
+        }
+        let mut dropped_ids = Vec::new();
+        self.surfaces.retain(|&id, surface_state| {
+            if surface_state.video_tracker.is_active() {
+                dropped_ids.push(id);
+            }
             surface_state.video_tracker.exit_to_speshka();
             !surface_state.is_empty()
         });
-        if dropped_any {
-            release_freed_heap_memory();
-        }
+        dropped_ids
     }
 
-    #[cfg(not(feature = "av1"))]
-    pub(crate) fn drop_all_video_encoders(&mut self) {}
+    #[cfg(not(any(feature = "av1", feature = "vulkan")))]
+    pub(crate) fn drop_all_video_encoders(&mut self) -> Vec<WlSurfaceId> {
+        Vec::new()
+    }
 
-    #[cfg(feature = "av1")]
-    pub(crate) fn reset_all_video_state(&mut self) {
-        let dropped = self.video_encoder_pool.clear();
-        let dropped_any = !dropped.is_empty();
-        drop(dropped);
-        self.surfaces.retain(|_, surface_state| {
+    #[cfg(any(feature = "av1", feature = "vulkan"))]
+    pub(crate) fn reset_all_video_state(&mut self) -> Vec<WlSurfaceId> {
+        #[cfg(feature = "av1")]
+        {
+            let dropped = self.video_encoder_pool.clear();
+            let dropped_any = !dropped.is_empty();
+            drop(dropped);
+            if dropped_any {
+                release_freed_heap_memory();
+            }
+        }
+        let mut dropped_ids = Vec::new();
+        self.surfaces.retain(|&id, surface_state| {
+            if surface_state.video_tracker.is_active() {
+                dropped_ids.push(id);
+            }
             surface_state.video_tracker.reset_all();
             !surface_state.is_empty()
         });
-        if dropped_any {
-            release_freed_heap_memory();
-        }
+        dropped_ids
     }
 
-    #[cfg(not(feature = "av1"))]
-    pub(crate) fn reset_all_video_state(&mut self) {}
+    #[cfg(not(any(feature = "av1", feature = "vulkan")))]
+    pub(crate) fn reset_all_video_state(&mut self) -> Vec<WlSurfaceId> {
+        Vec::new()
+    }
 
-    #[cfg(feature = "av1")]
+    #[cfg(any(feature = "av1", feature = "vulkan"))]
     pub(crate) fn clear_surface_video_state(&mut self, surface_id: WlSurfaceId) {
+        #[cfg(feature = "av1")]
         let dropped = self.video_encoder_pool.release(surface_id).is_some();
         self.clear_surface_field(surface_id, |s| {
             s.video_tracker.reset_all();
         });
+        #[cfg(feature = "av1")]
         if dropped {
             release_freed_heap_memory();
         }
     }
 
-    #[cfg(not(feature = "av1"))]
+    #[cfg(not(any(feature = "av1", feature = "vulkan")))]
     pub(crate) fn clear_surface_video_state(&mut self, _surface_id: WlSurfaceId) {}
 
-    #[cfg(feature = "av1")]
+    #[cfg(any(feature = "av1", feature = "vulkan"))]
     pub(crate) fn drop_surface_video_encoder(&mut self, surface_id: WlSurfaceId) {
+        #[cfg(feature = "av1")]
         let dropped = self.video_encoder_pool.release(surface_id).is_some();
         self.clear_surface_field(surface_id, |s| {
             s.video_tracker.exit_to_speshka();
         });
+        #[cfg(feature = "av1")]
         if dropped {
             release_freed_heap_memory();
         }
     }
 
-    #[cfg(not(feature = "av1"))]
+    #[cfg(not(any(feature = "av1", feature = "vulkan")))]
     pub(crate) fn drop_surface_video_encoder(&mut self, _surface_id: WlSurfaceId) {}
 
     fn clear_surface_field<T>(
@@ -1828,7 +1863,7 @@ pub struct WprsServerState {
     framerate_setting: FramerateSetting,
     adaptive_hybrid: AdaptiveHybridConfig,
     pub(crate) video_mode: VideoModeConfig,
-    #[cfg(not(feature = "av1"))]
+    #[cfg(not(any(feature = "av1", feature = "vulkan")))]
     logged_av1_unavailable: bool,
     worker_count: usize,
     pub(crate) idle_refresh_timer_deadline: Option<Instant>,
@@ -2119,7 +2154,7 @@ impl WprsServerState {
             framerate_setting,
             adaptive_hybrid: AdaptiveHybridConfig::default(),
             video_mode: VideoModeConfig::default(),
-            #[cfg(not(feature = "av1"))]
+            #[cfg(not(any(feature = "av1", feature = "vulkan")))]
             logged_av1_unavailable: false,
             worker_count: workers.get(),
             idle_refresh_timer_deadline: None,
@@ -2373,14 +2408,14 @@ impl WprsServerState {
     }
 
     /// Validates and installs a new [`VideoModeConfig`], tearing down any
-    /// active per-surface AV1 encoders immediately when disabled.
+    /// active per-surface video encoders immediately when disabled.
     pub fn set_video_mode_config(&mut self, config: VideoModeConfig) -> Result<()> {
         config.validate().location(loc!())?;
-        #[cfg(not(feature = "av1"))]
+        #[cfg(not(any(feature = "av1", feature = "vulkan")))]
         if config.enabled && !self.logged_av1_unavailable {
             self.logged_av1_unavailable = true;
             info!(
-                "Video mode is enabled in configuration, but this wprsd build does not include the `av1` feature; staying on speshka encoding."
+                "Video mode is enabled in configuration, but this wprsd build does not include the `av1` or `vulkan` feature; staying on speshka encoding."
             );
         }
         let disabled = !config.enabled;
@@ -2391,7 +2426,9 @@ impl WprsServerState {
         }
         if disabled && !matches!(self.compression_mode, CompressionMode::Video) {
             if let Some(session) = self.session.as_mut() {
-                session.drop_all_video_encoders();
+                for id in session.drop_all_video_encoders() {
+                    self.notify_dmabuf_video_session_dropped(id);
+                }
             }
             if let Some(in_flight) = &mut self.encode_in_flight {
                 in_flight.mark_discard_video_encoder();
@@ -2400,7 +2437,7 @@ impl WprsServerState {
         Ok(())
     }
 
-    #[cfg(feature = "av1")]
+    #[cfg(any(feature = "av1", feature = "vulkan"))]
     #[inline]
     pub(crate) fn video_policy(&self) -> VideoPolicy {
         if matches!(self.compression_mode, CompressionMode::Video) {
@@ -2408,6 +2445,49 @@ impl WprsServerState {
         } else {
             VideoPolicy::AutoHybrid
         }
+    }
+
+    /// Returns the hardware Vulkan Video encode codecs available on the active
+    /// GPU render node (empty when Vulkan Video hardware encode is unavailable).
+    pub(crate) fn hw_video_encode_codecs(&self) -> Vec<VideoCodec> {
+        #[cfg(feature = "vulkan")]
+        {
+            self.dmabuf_backend
+                .as_ref()
+                .map(|b| {
+                    b.hw_video_encode_codecs()
+                        .iter()
+                        .map(|&(codec, _)| codec)
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Returns the highest-priority mutually negotiated hardware Vulkan Video
+    /// encode codec (`Av1` > `H265` > `H264`) and its GPU coded-extent limits
+    /// for the active client session, if available.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn negotiated_hw_video_codec_and_limits(
+        &self,
+    ) -> Option<(VideoCodec, HwVideoEncodeLimits)> {
+        let session = self.session.as_ref()?;
+        let backend = self.dmabuf_backend.as_ref()?;
+        let hw_entries = backend.hw_video_encode_codecs();
+        if hw_entries.is_empty() || session.negotiated_video_codecs.is_empty() {
+            return None;
+        }
+        let hw_codecs: Vec<VideoCodec> = hw_entries.iter().map(|&(c, _)| c).collect();
+        let chosen =
+            crate::video::select_hw_video_codec(&session.negotiated_video_codecs, &hw_codecs)?;
+        hw_entries
+            .iter()
+            .find(|&&(codec, _)| codec == chosen)
+            .copied()
     }
 
     /// Returns whether both this `wprsd` build and the active connected `wprsc`
@@ -2418,25 +2498,25 @@ impl WprsServerState {
             .is_some_and(|session| session.peer_supports_av1)
     }
 
-    /// Returns whether `surface_id` is currently streaming in AV1 video mode.
+    /// Returns whether `surface_id` is currently streaming in video mode.
     pub fn is_surface_in_video_mode(&self, surface_id: WlSurfaceId) -> bool {
         self.surface_active_video_region(surface_id).is_some()
     }
 
-    /// Returns the active AV1 video region (`FullSurface` or `SubRect`) for
+    /// Returns the active video region (`FullSurface` or `SubRect`) for
     /// `surface_id`, or `None` when the surface is not in video mode.
     pub fn surface_active_video_region(
         &self,
         surface_id: WlSurfaceId,
     ) -> Option<ActiveVideoRegion> {
-        #[cfg(feature = "av1")]
+        #[cfg(any(feature = "av1", feature = "vulkan"))]
         {
             self.session
                 .as_ref()
                 .and_then(|session| session.surfaces.get(&surface_id))
                 .and_then(|surface| surface.video_tracker.active_region())
         }
-        #[cfg(not(feature = "av1"))]
+        #[cfg(not(any(feature = "av1", feature = "vulkan")))]
         {
             let _ = surface_id;
             None
@@ -2587,11 +2667,24 @@ impl WprsServerState {
         }
         #[cfg(feature = "dmabuf")]
         if let Some(backend) = &self.dmabuf_backend {
+            #[cfg(feature = "vulkan")]
             let prefix = if backend.vulkan_active() {
-                "hardware+vulkan"
+                let hw_codecs = backend.hw_video_encode_codecs();
+                if hw_codecs.is_empty() {
+                    "hardware+vulkan".to_string()
+                } else {
+                    let list = hw_codecs
+                        .iter()
+                        .map(|(codec, _)| codec.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("hardware+vulkan+video({list})")
+                }
             } else {
-                "hardware"
+                "hardware".to_string()
             };
+            #[cfg(not(feature = "vulkan"))]
+            let prefix = "hardware";
             return (
                 format!("{prefix}:{}", backend.render_node_path.display()),
                 backend.drm_syncobj_state.is_some(),
@@ -2615,48 +2708,53 @@ impl WprsServerState {
         }
         let prev_mode = self.compression_mode;
         self.compression_mode = mode;
-        #[cfg(not(feature = "av1"))]
+        #[cfg(not(any(feature = "av1", feature = "vulkan")))]
         if matches!(mode, CompressionMode::Video) {
             self.logged_av1_unavailable = true;
             warn!(
-                "CompressionMode::Video requested, but this wprsd build does not include the `av1` feature; falling back to lossless speshka encoding."
+                "CompressionMode::Video requested, but this wprsd build does not include the `av1` or `vulkan` feature; falling back to lossless speshka encoding."
             );
         }
-        #[cfg(feature = "av1")]
+        #[cfg(any(feature = "av1", feature = "vulkan"))]
         let mut discard_in_flight_encoder = matches!(mode, CompressionMode::Lossless)
             || (matches!(prev_mode, CompressionMode::Video)
                 && matches!(mode, CompressionMode::Hybrid { .. }));
-        #[cfg(not(feature = "av1"))]
+        #[cfg(not(any(feature = "av1", feature = "vulkan")))]
         let discard_in_flight_encoder = matches!(mode, CompressionMode::Lossless);
+        let mut dropped_video_surfaces = Vec::new();
         if let Some(session) = self.session.as_mut() {
-            #[cfg(feature = "av1")]
-            if matches!(mode, CompressionMode::Video) && !session.peer_supports_av1 {
+            #[cfg(any(feature = "av1", feature = "vulkan"))]
+            if matches!(mode, CompressionMode::Video) && session.negotiated_video_codecs.is_empty()
+            {
                 info!(
-                    "CompressionMode::Video requested, but connected client did not advertise AV1 support; falling back to lossless speshka encoding."
+                    "CompressionMode::Video requested, but no mutually supported video codec was negotiated; falling back to lossless speshka encoding."
                 );
             }
             session.link_estimator.set_base_mode(mode);
             session.clear_all_degraded_quads();
             match mode {
                 CompressionMode::Lossless => {
-                    session.reset_all_video_state();
+                    dropped_video_surfaces = session.reset_all_video_state();
                 },
                 CompressionMode::Hybrid { .. } if matches!(prev_mode, CompressionMode::Video) => {
-                    session.drop_all_video_encoders();
+                    dropped_video_surfaces = session.drop_all_video_encoders();
                 },
                 CompressionMode::Video => {
-                    #[cfg(feature = "av1")]
+                    #[cfg(any(feature = "av1", feature = "vulkan"))]
                     {
                         if let Some(in_flight) = &self.encode_in_flight
                             && session.is_surface_subrect_video(in_flight.surface_id)
                         {
                             discard_in_flight_encoder = true;
                         }
-                        session.drop_subrect_video_encoders();
+                        dropped_video_surfaces = session.drop_subrect_video_encoders();
                     }
                 },
                 CompressionMode::Hybrid { .. } => {},
             }
+        }
+        for surface_id in dropped_video_surfaces {
+            self.notify_dmabuf_video_session_dropped(surface_id);
         }
         if let Some(in_flight) = &mut self.encode_in_flight {
             in_flight.clear_degraded_on_return = true;
@@ -2756,17 +2854,18 @@ impl WprsServerState {
                             shadow_buffers.raw_bytes.saturating_add(synced.shadow.len());
                     }
                 }
+                #[cfg(any(feature = "av1", feature = "vulkan"))]
+                let video_active_surfaces = session
+                    .surfaces
+                    .values()
+                    .filter(|surface| surface.video_tracker.is_active())
+                    .count();
+                #[cfg(not(any(feature = "av1", feature = "vulkan")))]
+                let video_active_surfaces = 0usize;
                 #[cfg(feature = "av1")]
-                let (video_active_surfaces, av1_encoders_active) = (
-                    session
-                        .surfaces
-                        .values()
-                        .filter(|surface| surface.video_tracker.is_active())
-                        .count(),
-                    session.video_encoder_pool.active_count(),
-                );
+                let av1_encoders_active = session.video_encoder_pool.active_count();
                 #[cfg(not(feature = "av1"))]
-                let (video_active_surfaces, av1_encoders_active) = (0usize, 0usize);
+                let av1_encoders_active = 0usize;
 
                 let status = session
                     .link_estimator
@@ -2834,6 +2933,12 @@ impl WprsServerState {
         #[cfg(not(feature = "quic"))]
         let (quic_endpoint_id, quic_listen_addrs) = (None, Vec::new());
 
+        let hw_video_encode_codecs: Vec<String> = self
+            .hw_video_encode_codecs()
+            .into_iter()
+            .map(|codec| codec.as_str().to_string())
+            .collect();
+
         WprsdInfo {
             build: crate::build_info(),
             pid: process::id(),
@@ -2843,6 +2948,7 @@ impl WprsServerState {
             dmabuf_mode: self.dmabuf_mode.to_string(),
             dmabuf_backend,
             dmabuf_explicit_sync,
+            hw_video_encode_codecs,
             connected: self.is_connected(),
             compression_mode: self.compression_mode,
             effective_compression_mode,
@@ -2994,16 +3100,16 @@ impl WprsServerState {
             .map_or(0, |session| session.touch.active_slot_count())
     }
 
-    /// Returns whether `surface_id` is currently 2x auto-downscaled in AV1 video mode.
+    /// Returns whether `surface_id` is currently 2x auto-downscaled in video mode.
     pub fn is_surface_video_downscaled(&self, surface_id: WlSurfaceId) -> bool {
-        #[cfg(feature = "av1")]
+        #[cfg(any(feature = "av1", feature = "vulkan"))]
         {
             self.session
                 .as_ref()
                 .and_then(|session| session.surfaces.get(&surface_id))
                 .is_some_and(|surface| surface.video_tracker.is_downscaled())
         }
-        #[cfg(not(feature = "av1"))]
+        #[cfg(not(any(feature = "av1", feature = "vulkan")))]
         {
             let _ = surface_id;
             false
@@ -3114,11 +3220,22 @@ impl WprsServerState {
     }
 
     /// Notifies the hardware readback worker (when Vulkan compute is active)
-    /// to drop `surface_id`'s VRAM shadow image.
+    /// to drop `surface_id`'s VRAM shadow image and hardware video session.
     pub(crate) fn notify_dmabuf_surface_cleared(&self, surface_id: WlSurfaceId) {
         #[cfg(feature = "vulkan")]
         if let Some(backend) = self.dmabuf_backend.as_ref() {
             backend.notify_surface_destroyed(surface_id);
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = surface_id;
+    }
+
+    /// Notifies the hardware readback worker to drop only `surface_id`'s
+    /// hardware Vulkan Video encoder session while preserving its VRAM shadow.
+    pub(crate) fn notify_dmabuf_video_session_dropped(&self, surface_id: WlSurfaceId) {
+        #[cfg(feature = "vulkan")]
+        if let Some(backend) = self.dmabuf_backend.as_ref() {
+            backend.notify_video_session_dropped(surface_id);
         }
         #[cfg(not(feature = "vulkan"))]
         let _ = surface_id;
@@ -3306,6 +3423,7 @@ impl WprsServerState {
                 local_dmabuf.invalidate_surface(surface_id);
             }
         }
+        self.notify_dmabuf_video_session_dropped(surface_id);
         self.discard_in_flight_shadow_for(surface_id);
     }
 
@@ -3396,9 +3514,9 @@ impl WprsServerState {
         self.tile_cache = Some(tile_cache);
 
         let now = Instant::now();
-        #[cfg(feature = "av1")]
+        #[cfg(any(feature = "av1", feature = "vulkan"))]
         let display_w = done.synced.metadata.width as u32;
-        #[cfg(feature = "av1")]
+        #[cfg(any(feature = "av1", feature = "vulkan"))]
         let display_h = done.synced.metadata.height as u32;
         let tiles_disconnected = matches!(
             done.outcome,
@@ -3446,9 +3564,19 @@ impl WprsServerState {
                 .set_synced_buffer(done.surface_id, done.synced);
         }
 
-        #[cfg(feature = "av1")]
+        #[cfg(any(feature = "av1", feature = "vulkan"))]
         {
+            #[cfg(feature = "av1")]
             let policy = self.video_policy();
+            #[cfg(feature = "vulkan")]
+            let hw_limits = if done.is_dmabuf_surface {
+                self.negotiated_hw_video_codec_and_limits()
+                    .map(|(_, limits)| limits)
+            } else {
+                None
+            };
+            #[cfg(not(feature = "vulkan"))]
+            let hw_limits = None;
             let same_session = self
                 .session
                 .as_ref()
@@ -3467,11 +3595,13 @@ impl WprsServerState {
                         cache_hits,
                         ..
                     } => {
+                        let can_encode_video = (cfg!(feature = "av1") && session.peer_supports_av1)
+                            || hw_limits.is_some();
                         if is_hybrid_frame
                             && !in_flight.discard_shadow
                             && matches!(self.compression_mode, CompressionMode::Hybrid { .. })
                             && self.video_mode.enabled
-                            && session.peer_supports_av1
+                            && can_encode_video
                         {
                             let link = session
                                 .link_estimator
@@ -3492,6 +3622,7 @@ impl WprsServerState {
                                         now,
                                     },
                                     link,
+                                    hw_limits,
                                 );
                             }
                         } else if matches!(self.compression_mode, CompressionMode::Video)
@@ -3505,6 +3636,7 @@ impl WprsServerState {
                             surface_state.video_tracker.clear_translucent_fallback();
                         }
                     },
+                    #[cfg(feature = "av1")]
                     EncodeJobOutcome::Video {
                         dst_rect,
                         encoder,
@@ -3545,18 +3677,22 @@ impl WprsServerState {
                                     dst_rect.height,
                                     encode_duration,
                                     now,
+                                    None,
                                 );
                             }
                         }
                     },
                 }
-            } else if let EncodeJobOutcome::Video {
-                encoder: Some(encoder),
-                ..
-            } = done.outcome
-            {
-                drop(encoder);
-                release_freed_heap_memory();
+            } else {
+                #[cfg(feature = "av1")]
+                if let EncodeJobOutcome::Video {
+                    encoder: Some(encoder),
+                    ..
+                } = done.outcome
+                {
+                    drop(encoder);
+                    release_freed_heap_memory();
+                }
             }
         }
 

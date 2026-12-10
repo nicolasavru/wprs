@@ -119,6 +119,7 @@ impl WprsdControlClient for TestWprsdCtrl {
             dmabuf_mode: "off".to_string(),
             dmabuf_backend: "none".to_string(),
             dmabuf_explicit_sync: false,
+            hw_video_encode_codecs: vec![],
             connected: true,
             compression_mode: CompressionMode::Lossless,
             effective_compression_mode: CompressionMode::Lossless,

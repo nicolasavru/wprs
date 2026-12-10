@@ -9229,6 +9229,7 @@ fn test_wprsc_info_ctl_caps_and_pending_server_info_lifecycle() {
         dmabuf_mode: "off".to_string(),
         dmabuf_backend: "disabled".to_string(),
         dmabuf_explicit_sync: false,
+        hw_video_encode_codecs: Vec::new(),
         connected: true,
         compression_mode: hybrid,
         effective_compression_mode: hybrid,

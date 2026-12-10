@@ -56,7 +56,10 @@ use wprs_proto::serialization::Request;
 use wprs_proto::serialization::VideoCodec;
 use wprs_proto::serialization::VideoFrame;
 use wprs_proto::serialization::framing::CompressedTileStream;
+use wprs_proto::serialization::framing::RawBufferHeader;
 use wprs_proto::serialization::framing::RawBufferHeaderExt;
+#[cfg(feature = "av1")]
+use wprs_proto::serialization::framing::TileRect;
 use wprs_proto::serialization::wayland::BufferFormat;
 use wprs_proto::serialization::wayland::BufferMetadata;
 use wprs_proto::serialization::wayland::ClientSurface;
@@ -616,8 +619,26 @@ fn decode_frame(
 }
 
 #[cfg(feature = "av1")]
+#[inline]
+fn tile_rects_intersect(a: TileRect, b: TileRect) -> bool {
+    let ax2 = a.x.saturating_add(a.w);
+    let ay2 = a.y.saturating_add(a.h);
+    let bx2 = b.x.saturating_add(b.w);
+    let by2 = b.y.saturating_add(b.h);
+    a.x < bx2 && b.x < ax2 && a.y < by2 && b.y < ay2
+}
+
+#[cfg(feature = "av1")]
+struct ActiveSurfaceVideoDecoder {
+    encoded_width: u32,
+    encoded_height: u32,
+    last_dst_rect: TileRect,
+    decoder: Av1Decoder,
+}
+
+#[cfg(feature = "av1")]
 struct VideoDecoderMap {
-    decoders: HashMap<ClientSurface, (u32, u32, Av1Decoder)>,
+    decoders: HashMap<ClientSurface, ActiveSurfaceVideoDecoder>,
 }
 
 #[cfg(feature = "av1")]
@@ -630,6 +651,36 @@ impl VideoDecoderMap {
 
     fn remove(&mut self, client: ClientId, surface: WlSurfaceId) {
         self.decoders.remove(&ClientSurface { client, surface });
+    }
+
+    /// Reclaims the per-surface video decoder unless `header` is a strictly
+    /// disjoint incremental lossless overlay update outside the active video
+    /// sub-rectangle (e.g., mixed-window UI chrome updating alongside an active
+    /// video sub-rect). Returns `true` if a decoder was evicted or none was
+    /// active.
+    fn evict_for_speshka_header(
+        &mut self,
+        client: ClientId,
+        surface: WlSurfaceId,
+        header: &RawBufferHeader,
+    ) -> bool {
+        let key = ClientSurface { client, surface };
+        let Some(active) = self.decoders.get(&key) else {
+            return true;
+        };
+        let disjoint_overlay = header.incremental
+            && header.copy_rects.is_empty()
+            && !header.tile_rects.is_empty()
+            && header
+                .tile_rects
+                .iter()
+                .all(|&rect| !tile_rects_intersect(rect, active.last_dst_rect));
+        if disjoint_overlay {
+            false
+        } else {
+            self.decoders.remove(&key);
+            true
+        }
     }
 
     fn drop_client(&mut self, client: ClientId) {
@@ -651,6 +702,15 @@ impl VideoDecoderMap {
     }
 
     fn remove(&mut self, _client: ClientId, _surface: WlSurfaceId) {}
+
+    fn evict_for_speshka_header(
+        &mut self,
+        _client: ClientId,
+        _surface: WlSurfaceId,
+        _header: &RawBufferHeader,
+    ) -> bool {
+        true
+    }
 
     fn drop_client(&mut self, _client: ClientId) {}
 
@@ -719,29 +779,29 @@ fn decode_video_frame(
         let offset = (dst_rect.y as usize) * dst_stride + (dst_rect.x as usize) * 4;
         let decode_res = match video_frame.codec {
             VideoCodec::Av1 => {
-                let needs_new = video_decoders
-                    .decoders
-                    .get(&key)
-                    .is_none_or(|&(ew, eh, _)| {
-                        ew != video_frame.encoded_width || eh != video_frame.encoded_height
-                    });
+                let needs_new = video_decoders.decoders.get(&key).is_none_or(|active| {
+                    active.encoded_width != video_frame.encoded_width
+                        || active.encoded_height != video_frame.encoded_height
+                });
                 if needs_new {
                     let n_threads = default_worker_count().get().min(4) as u32;
                     let decoder = Av1Decoder::new(n_threads).location(loc!())?;
                     video_decoders.decoders.insert(
                         key,
-                        (
-                            video_frame.encoded_width,
-                            video_frame.encoded_height,
+                        ActiveSurfaceVideoDecoder {
+                            encoded_width: video_frame.encoded_width,
+                            encoded_height: video_frame.encoded_height,
+                            last_dst_rect: dst_rect,
                             decoder,
-                        ),
+                        },
                     );
                 }
-                let (_, _, decoder) = video_decoders
+                let active = video_decoders
                     .decoders
                     .get_mut(&key)
                     .expect("video decoder inserted above");
-                decoder.decode_to_bgra(
+                active.last_dst_rect = dst_rect;
+                active.decoder.decode_to_bgra(
                     &video_frame.payload,
                     video_frame.encoded_width,
                     video_frame.encoded_height,
@@ -751,6 +811,12 @@ fn decode_video_frame(
                     dst_rect.w,
                     dst_rect.h,
                 )
+            },
+            VideoCodec::H264 | VideoCodec::H265 => {
+                bail!(
+                    "Received unnegotiated {:?} VideoFrame; this wprsc build only supports AV1 decoding.",
+                    video_frame.codec
+                );
             },
         };
         if let Err(err) = decode_res {
@@ -877,6 +943,10 @@ fn decode_video_frame(
         VideoCodec::Av1 => bail!(
             "Received unexpected AV1 VideoFrame, but this wprsc build does not include the `av1` feature."
         ),
+        VideoCodec::H264 | VideoCodec::H265 => bail!(
+            "Received unnegotiated {:?} VideoFrame; this wprsc build does not support hardware video decoding.",
+            video_frame.codec
+        ),
     }
 }
 
@@ -964,9 +1034,16 @@ fn decode_worker_loop(
                 prev_buffer,
                 overlay_eligible,
             } => {
-                // Switching back to `speshka` reclaims the per-surface AV1 decoder immediately.
-                video_decoders.remove(client_id, surface_id);
-                if let Some(rec) = active_recorder.as_mut() {
+                // Switching back to `speshka` reclaims the per-surface AV1
+                // decoder immediately, while strictly disjoint incremental
+                // lossless overlay tiles outside an active video sub-rect keep
+                // the decoder alive for the next inter frame.
+                let evicted_video = video_decoders.evict_for_speshka_header(
+                    client_id,
+                    surface_id,
+                    &buffer_stream.header,
+                );
+                if evicted_video && let Some(rec) = active_recorder.as_mut() {
                     rec.video_synced_surfaces.remove(&ClientSurface {
                         client: client_id,
                         surface: surface_id,

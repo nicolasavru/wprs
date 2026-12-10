@@ -27,6 +27,8 @@ use std::os::fd::IntoRawFd;
 use std::os::fd::OwnedFd;
 use std::ptr::NonNull;
 use std::slice;
+use std::time::Duration;
+use std::time::Instant;
 
 use ash::vk;
 use bytemuck::Pod;
@@ -37,12 +39,20 @@ use smithay::backend::allocator::Modifier;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::dmabuf::WeakDmabuf;
 use wprs_proto::prelude::*;
+use wprs_proto::serialization::VideoCodec;
+use wprs_proto::serialization::VideoColorSpace;
 use wprs_proto::serialization::geometry::Rectangle;
 use wprs_proto::serialization::wayland::BufferFormat;
 use wprs_proto::serialization::wayland::WlSurfaceId;
 
 use crate::server::dmabuf::WprsSyncobjPoint;
 use crate::server::dmabuf::wait_sync_file_fd;
+#[cfg(all(test, feature = "av1", not(miri)))]
+use crate::server::vulkan::abi::BGRA_TO_NV12_FLAG_DOWNSCALE_2X;
+#[cfg(all(test, feature = "av1", not(miri)))]
+use crate::server::vulkan::abi::BGRA_TO_NV12_FLAG_FULL_RANGE;
+#[cfg(all(test, feature = "av1", not(miri)))]
+use crate::server::vulkan::abi::BgraToNv12PushConstants;
 use crate::server::vulkan::abi::DIFF_FLAG_FORCE_FULL;
 use crate::server::vulkan::abi::DIFF_FLAG_HAS_ALPHA;
 use crate::server::vulkan::abi::DIFF_FLAG_Y_INVERT;
@@ -53,19 +63,279 @@ use crate::server::vulkan::abi::ImageImportCache;
 use crate::server::vulkan::abi::IndirectDispatchHeader;
 use crate::server::vulkan::abi::MAX_DAMAGE_RECTS;
 use crate::server::vulkan::abi::MAX_IMPORT_CACHE_ENTRIES;
+use crate::server::vulkan::abi::META_FLAG_ALL_OPAQUE;
 use crate::server::vulkan::abi::PackPushConstants;
+use crate::server::vulkan::abi::QUAD_H;
+use crate::server::vulkan::abi::QUAD_W;
+use crate::server::vulkan::abi::STAGING_ENTRY_ALIGN;
 use crate::server::vulkan::abi::VulkanDirtyFrame;
 use crate::server::vulkan::abi::clamp_damage_rects_for_gpu;
 use crate::server::vulkan::abi::max_staging_bytes_for_frame;
 use crate::server::vulkan::abi::plan_dirty_quad_patches;
 use crate::server::vulkan::abi::quad_grid_dims;
+use crate::server::vulkan::context::VideoEncodeCodecCaps;
 use crate::server::vulkan::context::VulkanComputeContext;
+use crate::server::vulkan::video_encode::BgraToNv12Pipeline;
+use crate::server::vulkan::video_encode::VideoEncodeFrameParams;
+use crate::server::vulkan::video_encode::VideoEncoderSessionKey;
+use crate::server::vulkan::video_encode::VulkanVideoEncoderSession;
 use crate::server::vulkan::wc_read::read_staging_bytes;
 use crate::server::vulkan::wc_read::select_staging_memory_type;
+use crate::video::tracker::PendingVideoRefresh;
+use crate::video::tracker::VideoRect;
 
 const DIFF_AND_SCAN_SPV: &[u8] = include_bytes!("shaders/diff_and_scan.spv");
 const PACK_DIRTY_TILES_SPV: &[u8] = include_bytes!("shaders/pack_dirty_tiles.spv");
+const BGRA_TO_NV12_SPV: &[u8] = include_bytes!("shaders/bgra_to_nv12.spv");
 const VULKAN_FENCE_TIMEOUT_NS: u64 = 30_000_000_000;
+
+/// Request parameters for zero-copy VRAM hardware Vulkan Video encoding on a
+/// `dmabuf` surface.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct VulkanVideoEncodeRequest {
+    pub(crate) codec: VideoCodec,
+    pub(crate) color_space: VideoColorSpace,
+    pub(crate) dst_rect: VideoRect,
+    pub(crate) encoded_width: u32,
+    pub(crate) encoded_height: u32,
+    pub(crate) downscale_2x: bool,
+    pub(crate) target_bitrate_kbps: u32,
+    pub(crate) framerate_hz: u32,
+    pub(crate) force_keyframe: bool,
+    pub(crate) is_full_surface: bool,
+    /// Previously VRAM-encoded video region that must be read back losslessly
+    /// if this frame falls back to `speshka`.
+    pub(crate) prior_vram_video_region: Option<PendingVideoRefresh>,
+}
+
+/// Encoded bitstream frame produced directly from Phase 1's VRAM shadow image.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct VulkanEncodedVideoFrame {
+    pub(crate) codec: VideoCodec,
+    pub(crate) color_space: VideoColorSpace,
+    pub(crate) dst_rect: VideoRect,
+    pub(crate) encoded_width: u32,
+    pub(crate) encoded_height: u32,
+    pub(crate) is_keyframe: bool,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) encode_duration: Duration,
+    pub(crate) inside_dirty_pixels: u64,
+}
+
+/// Outcome of a Vulkan compute diff + optional zero-copy hardware video encode.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) enum VulkanVideoProcessOutcome {
+    /// Zero quadrants changed relative to the surface's VRAM shadow image.
+    Unchanged,
+    /// Hardware VRAM encode completed (or only strictly-disjoint outside overlay
+    /// quadrants changed while the video rect itself was unchanged).
+    Video {
+        encoded: Option<VulkanEncodedVideoFrame>,
+        /// Compacted dirty quadrants strictly OUTSIDE `dst_rect` (never
+        /// overlapping `dst_rect`), packed for `TextSafe` lossless overlay tiles.
+        overlay: Option<VulkanDirtyFrame>,
+    },
+    /// Fell back cleanly to `speshka` packing (for example translucent alpha,
+    /// partial boundary straddle, or hardware video session failure).
+    FallbackToSpeshka {
+        frame: VulkanDirtyFrame,
+        translucent_alpha: bool,
+        hw_encode_failed: bool,
+    },
+}
+
+/// Pure-Rust classification of GPU-reported dirty quadrants relative to an
+/// active hardware video rectangle `dst_rect`.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct PartitionedVideoQuads {
+    pub(crate) inside_dirty_pixels: u64,
+    pub(crate) translucent_inside: bool,
+    pub(crate) straddles_boundary: bool,
+    pub(crate) outside_metas: Vec<DirtyQuadMeta>,
+    pub(crate) outside_staging_bytes: usize,
+}
+
+#[inline]
+fn align_staging_offset(offset: usize) -> Option<usize> {
+    let align = STAGING_ENTRY_ALIGN as usize;
+    let rem = offset % align;
+    if rem == 0 {
+        Some(offset)
+    } else {
+        offset.checked_add(align - rem)
+    }
+}
+
+/// Partitions dirty quadrants from `diff_and_scan.spv` into inside `dst_rect`
+/// vs strictly disjoint outside quadrants (recomputing contiguous 32-byte
+/// aligned staging offsets for the outside quadrants so `pack_dirty_tiles.spv`
+/// transfers ONLY the outside overlay pixels).
+pub(crate) fn partition_video_dirty_quads(
+    metas: &[DirtyQuadMeta],
+    dst_rect: VideoRect,
+    is_full_surface: bool,
+    has_alpha: bool,
+) -> Result<PartitionedVideoQuads> {
+    let vx0 = dst_rect.x;
+    let vy0 = dst_rect.y;
+    let vx1 = dst_rect.x.saturating_add(dst_rect.width);
+    let vy1 = dst_rect.y.saturating_add(dst_rect.height);
+
+    let mut inside_dirty_pixels = 0u64;
+    let mut translucent_inside = false;
+    let mut straddles_boundary = false;
+    let mut outside_metas = Vec::new();
+    let mut outside_cursor = 0usize;
+
+    for &meta in metas {
+        let qx0 = meta.quad_x.saturating_mul(QUAD_W);
+        let qy0 = meta.quad_y.saturating_mul(QUAD_H);
+        let qx1 = qx0.saturating_add(meta.quad_w);
+        let qy1 = qy0.saturating_add(meta.quad_h);
+
+        let intersects = qx0 < vx1 && vx0 < qx1 && qy0 < vy1 && vy0 < qy1;
+        let fully_inside =
+            is_full_surface || (qx0 >= vx0 && qx1 <= vx1 && qy0 >= vy0 && qy1 <= vy1);
+
+        if fully_inside {
+            let crop_w = u64::from(meta.max_x.saturating_sub(meta.min_x).saturating_add(1));
+            let crop_h = u64::from(meta.max_y.saturating_sub(meta.min_y).saturating_add(1));
+            inside_dirty_pixels = inside_dirty_pixels.saturating_add(crop_w.saturating_mul(crop_h));
+            if has_alpha && (meta.flags & META_FLAG_ALL_OPAQUE) == 0 {
+                translucent_inside = true;
+            }
+        } else if intersects {
+            straddles_boundary = true;
+            if has_alpha && (meta.flags & META_FLAG_ALL_OPAQUE) == 0 {
+                translucent_inside = true;
+            }
+        } else {
+            // Strictly disjoint outside quadrant: pack for mixed-window lossless
+            // overlay tiles!
+            let mut remapped = meta;
+            let aligned = align_staging_offset(outside_cursor)
+                .context(loc!(), "Overflow aligning outside overlay staging offset.")?;
+            let crop_w = meta.max_x.saturating_sub(meta.min_x).saturating_add(1);
+            let crop_h = meta.max_y.saturating_sub(meta.min_y).saturating_add(1);
+            let byte_len = (crop_w as usize)
+                .checked_mul(crop_h as usize)
+                .and_then(|px| px.checked_mul(4))
+                .context(loc!(), "Overflow computing outside overlay byte length.")?;
+            remapped.staging_byte_offset = u32::try_from(aligned)
+                .context(loc!(), "Outside overlay staging offset exceeds u32.")?;
+            remapped.staging_byte_len = u32::try_from(byte_len)
+                .context(loc!(), "Outside overlay byte length exceeds u32.")?;
+            outside_cursor = aligned
+                .checked_add(byte_len)
+                .context(loc!(), "Overflow advancing outside overlay staging cursor.")?;
+            outside_metas.push(remapped);
+        }
+    }
+
+    Ok(PartitionedVideoQuads {
+        inside_dirty_pixels,
+        translucent_inside,
+        straddles_boundary,
+        outside_metas,
+        outside_staging_bytes: outside_cursor,
+    })
+}
+
+/// Builds synthetic full-quadrant [`DirtyQuadMeta`] descriptors covering every
+/// `128x128` quadrant overlapping `region` (plus any extra dirty quadrants in
+/// `extra_metas`, deduplicated by `(quad_x, quad_y)`), with contiguous 32-byte
+/// aligned staging offsets ready for `pack_dirty_tiles.spv`.
+pub(crate) fn build_shadow_readback_metas(
+    width: u32,
+    height: u32,
+    region: Option<PendingVideoRefresh>,
+    extra_metas: &[DirtyQuadMeta],
+) -> Result<(Vec<DirtyQuadMeta>, usize)> {
+    let (quad_cols, quad_rows) = quad_grid_dims(width, height);
+    let mut selected: HashSet<(u32, u32)> = HashSet::new();
+
+    if let Some(region) = region {
+        let (tx0, ty0, tx1, ty1) = match region {
+            PendingVideoRefresh::FullSurface => (0, 0, quad_cols, quad_rows),
+            PendingVideoRefresh::SubRect(rect) => {
+                let x0 = rect.x / QUAD_W;
+                let y0 = rect.y / QUAD_H;
+                let x1 = rect
+                    .x
+                    .saturating_add(rect.width)
+                    .min(width)
+                    .div_ceil(QUAD_W);
+                let y1 = rect
+                    .y
+                    .saturating_add(rect.height)
+                    .min(height)
+                    .div_ceil(QUAD_H);
+                (
+                    x0.min(quad_cols),
+                    y0.min(quad_rows),
+                    x1.min(quad_cols),
+                    y1.min(quad_rows),
+                )
+            },
+        };
+        for qy in ty0..ty1 {
+            for qx in tx0..tx1 {
+                selected.insert((qx, qy));
+            }
+        }
+    }
+    for meta in extra_metas {
+        if meta.quad_x < quad_cols && meta.quad_y < quad_rows {
+            selected.insert((meta.quad_x, meta.quad_y));
+        }
+    }
+
+    let mut coords: Vec<(u32, u32)> = selected.into_iter().collect();
+    coords.sort_unstable_by_key(|&(qx, qy)| (qy, qx));
+
+    let mut metas = Vec::with_capacity(coords.len());
+    let mut cursor = 0usize;
+    for (qx, qy) in coords {
+        let x0 = qx.saturating_mul(QUAD_W);
+        let y0 = qy.saturating_mul(QUAD_H);
+        let qw = width.saturating_sub(x0).min(QUAD_W);
+        let qh = height.saturating_sub(y0).min(QUAD_H);
+        if qw == 0 || qh == 0 {
+            continue;
+        }
+        let aligned = align_staging_offset(cursor)
+            .context(loc!(), "Overflow aligning shadow readback staging offset.")?;
+        let byte_len = (qw as usize)
+            .checked_mul(qh as usize)
+            .and_then(|px| px.checked_mul(4))
+            .context(loc!(), "Overflow computing shadow readback byte length.")?;
+        metas.push(DirtyQuadMeta {
+            quad_x: qx,
+            quad_y: qy,
+            min_x: 0,
+            min_y: 0,
+            max_x: qw - 1,
+            max_y: qh - 1,
+            staging_byte_offset: u32::try_from(aligned)
+                .context(loc!(), "Shadow readback staging offset exceeds u32.")?,
+            staging_byte_len: u32::try_from(byte_len)
+                .context(loc!(), "Shadow readback byte length exceeds u32.")?,
+            solid_px: 0,
+            flags: 0,
+            quad_w: qw,
+            quad_h: qh,
+            hash0: 0,
+            hash1: 0,
+            hash2: 0,
+            hash3: 0,
+        });
+        cursor = aligned
+            .checked_add(byte_len)
+            .context(loc!(), "Overflow advancing shadow readback staging cursor.")?;
+    }
+
+    Ok((metas, cursor))
+}
 
 /// Outcome of a single Vulkan compute diff/scan/pack execution.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -935,6 +1205,7 @@ pub(crate) struct VulkanComputeEngine {
     pack_pipeline_layout: vk::PipelineLayout,
     diff_pipeline: vk::Pipeline,
     pack_pipeline: vk::Pipeline,
+    bgra_to_nv12: BgraToNv12Pipeline,
     descriptor_pool: vk::DescriptorPool,
     diff_set: vk::DescriptorSet,
     pack_set: vk::DescriptorSet,
@@ -946,6 +1217,7 @@ pub(crate) struct VulkanComputeEngine {
     staging_cap_bytes: usize,
     poisoned: bool,
     shadows: HashMap<WlSurfaceId, SurfaceShadowImage>,
+    video_sessions: HashMap<WlSurfaceId, VulkanVideoEncoderSession>,
     import_cache: ImageImportCache<WeakDmabuf, ImportedDmabufImage>,
     // Drop-order invariant: `ctx` is declared LAST and all Vulkan child handles
     // above are explicitly destroyed inside `Drop::drop` before `ctx` drops.
@@ -1190,6 +1462,28 @@ impl VulkanComputeEngine {
             },
         };
 
+        let bgra_to_nv12_words = spirv_bytes_to_words(BGRA_TO_NV12_SPV)?;
+        let bgra_to_nv12 = match BgraToNv12Pipeline::new(&ctx.device, &bgra_to_nv12_words) {
+            Ok(p) => p,
+            Err(err) => {
+                // SAFETY: destroys initialized handles on init error.
+                unsafe {
+                    ctx.device.destroy_descriptor_pool(descriptor_pool, None);
+                    ctx.device.destroy_pipeline(pack_pipeline, None);
+                    ctx.device.destroy_pipeline(diff_pipeline, None);
+                    ctx.device
+                        .destroy_pipeline_layout(pack_pipeline_layout, None);
+                    ctx.device
+                        .destroy_pipeline_layout(diff_pipeline_layout, None);
+                    ctx.device
+                        .destroy_descriptor_set_layout(pack_set_layout, None);
+                    ctx.device
+                        .destroy_descriptor_set_layout(diff_set_layout, None);
+                }
+                return Err(err);
+            },
+        };
+
         let mut engine = Self {
             diff_set_layout,
             pack_set_layout,
@@ -1197,6 +1491,7 @@ impl VulkanComputeEngine {
             pack_pipeline_layout,
             diff_pipeline,
             pack_pipeline,
+            bgra_to_nv12,
             descriptor_pool,
             diff_set: sets[0],
             pack_set: sets[1],
@@ -1208,6 +1503,7 @@ impl VulkanComputeEngine {
             staging_cap_bytes: 0,
             poisoned: false,
             shadows: HashMap::new(),
+            video_sessions: HashMap::new(),
             import_cache: ImageImportCache::new(MAX_IMPORT_CACHE_ENTRIES),
             ctx,
         };
@@ -1232,6 +1528,19 @@ impl VulkanComputeEngine {
     #[inline]
     pub(crate) fn device_name(&self) -> &str {
         &self.ctx.device_name
+    }
+
+    #[inline]
+    pub(crate) fn hw_video_encode_codecs(&self) -> &[VideoCodec] {
+        self.ctx.hw_video_encode_codecs()
+    }
+
+    #[inline]
+    pub(crate) fn hw_video_codec_caps(&self, codec: VideoCodec) -> Option<&VideoEncodeCodecCaps> {
+        self.ctx
+            .video_encode
+            .as_ref()
+            .and_then(|v| v.caps_for(codec))
     }
 
     #[inline]
@@ -1293,11 +1602,23 @@ impl VulkanComputeEngine {
         Ok(())
     }
 
-    /// Destroys `surface_id`'s per-surface VRAM shadow image (called on surface
-    /// unmap, switch to `wl_shm`, readback failure, or surface destruction).
+    /// Destroys `surface_id`'s per-surface VRAM shadow image and any active
+    /// hardware video encoder session (called on surface unmap, switch to
+    /// `wl_shm`, readback failure, or surface destruction).
     pub(crate) fn destroy_surface(&mut self, surface_id: WlSurfaceId) {
+        if let Some(mut session) = self.video_sessions.remove(&surface_id) {
+            session.destroy(&self.ctx);
+        }
         if let Some(shadow) = self.shadows.remove(&surface_id) {
             shadow.destroy(&self.ctx.device);
+        }
+    }
+
+    /// Destroys only `surface_id`'s hardware video encoder session while
+    /// keeping its VRAM shadow image intact.
+    pub(crate) fn drop_video_session(&mut self, surface_id: WlSurfaceId) {
+        if let Some(mut session) = self.video_sessions.remove(&surface_id) {
+            session.destroy(&self.ctx);
         }
     }
 
@@ -1905,6 +2226,1431 @@ impl VulkanComputeEngine {
         )
     }
 
+    /// Runs `pack_dirty_tiles.spv` directly against `surface_id`'s existing VRAM
+    /// shadow image for an explicit list of `DirtyQuadMeta` descriptors (used
+    /// for mixed-window outside overlay tiles, idle lossless shadow readback,
+    /// and seamless HW-to-`speshka` fallbacks).
+    fn pack_selected_quads_from_shadow(
+        &mut self,
+        surface_id: WlSurfaceId,
+        width: u32,
+        height: u32,
+        format: BufferFormat,
+        metas: &[DirtyQuadMeta],
+        total_staging_bytes: usize,
+    ) -> Result<VulkanDirtyFrame> {
+        if self.poisoned {
+            bail!("Vulkan compute engine is poisoned after a prior device/fence error.");
+        }
+        if metas.is_empty() {
+            return Ok(VulkanDirtyFrame {
+                patches: Vec::new(),
+                packed_pixels: Vec::new(),
+            });
+        }
+        self.ensure_frame_buffers(metas.len(), total_staging_bytes)?;
+
+        let shadow = self.shadows.get(&surface_id).with_context(loc!(), || {
+            format!("No VRAM shadow image exists for surface {}.", surface_id.0)
+        })?;
+        if !shadow.initialized || shadow.width != width || shadow.height != height {
+            bail!(
+                "VRAM shadow for surface {} ({}x{}, init={}) does not match {}x{}.",
+                surface_id.0,
+                shadow.width,
+                shadow.height,
+                shadow.initialized,
+                width,
+                height
+            );
+        }
+        let shadow_view = shadow.r32ui_view;
+
+        let dirty_meta_buf = self
+            .dirty_meta_buf
+            .as_mut()
+            .expect("dirty_meta_buf initialized");
+        // SAFETY: engine runs one command buffer at a time and waits on fence before returning.
+        unsafe { dirty_meta_buf.write_bytes(&self.ctx.device, bytemuck::cast_slice(metas)) }?;
+
+        let dirty_meta_buf = self
+            .dirty_meta_buf
+            .as_ref()
+            .expect("dirty_meta_buf initialized");
+        let staging_buf = self.staging_buf.as_ref().expect("staging_buf initialized");
+        let shadow_img_info = [vk::DescriptorImageInfo::default()
+            .image_view(shadow_view)
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let dirty_meta_info = [vk::DescriptorBufferInfo::default()
+            .buffer(dirty_meta_buf.buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        let staging_info = [vk::DescriptorBufferInfo::default()
+            .buffer(staging_buf.buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.pack_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&shadow_img_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.pack_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&dirty_meta_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.pack_set)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&staging_info),
+        ];
+        // SAFETY: no command buffer referencing `pack_set` is pending execution.
+        unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
+
+        let flags = if format.has_alpha() {
+            DIFF_FLAG_HAS_ALPHA
+        } else {
+            0
+        };
+        let max_dirty_quads =
+            u32::try_from(metas.len()).context(loc!(), "Selected dirty quad count exceeds u32.")?;
+        let staging_capacity_bytes = u32::try_from(self.staging_cap_bytes)
+            .context(loc!(), "staging_cap_bytes exceeds u32.")?;
+        let pack_pc = PackPushConstants {
+            flags,
+            max_dirty_quads,
+            staging_word_cap: staging_capacity_bytes / 4,
+            reserved: 0,
+        };
+
+        let cmd = self.ctx.command_buffer;
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cmd` and `self.ctx.fence` are idle.
+        unsafe {
+            self.ctx
+                .device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .context(loc!(), "Failed to reset shadow pack command buffer.")?;
+            self.ctx
+                .device
+                .begin_command_buffer(cmd, &begin_info)
+                .context(loc!(), "Failed to begin shadow pack command buffer.")?;
+            self.ctx.device.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pack_pipeline,
+            );
+            self.ctx.device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pack_pipeline_layout,
+                0,
+                &[self.pack_set],
+                &[],
+            );
+            self.ctx.device.cmd_push_constants(
+                cmd,
+                self.pack_pipeline_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(&pack_pc),
+            );
+            self.ctx.device.cmd_dispatch(cmd, max_dirty_quads, 1, 1);
+
+            let post_barriers = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            self.ctx.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &post_barriers,
+                &[],
+                &[],
+            );
+            self.ctx
+                .device
+                .end_command_buffer(cmd)
+                .context(loc!(), "Failed to end shadow pack command buffer.")?;
+            self.ctx
+                .device
+                .reset_fences(&[self.ctx.fence])
+                .context(loc!(), "Failed to reset shadow pack fence.")?;
+        }
+
+        let cmd_bufs = [cmd];
+        let submit = [vk::SubmitInfo::default().command_buffers(&cmd_bufs)];
+        // SAFETY: `cmd` is executable and all resources stay live until fence wait.
+        if let Err(err) = unsafe {
+            self.ctx
+                .device
+                .queue_submit(self.ctx.compute_queue, &submit, self.ctx.fence)
+        } {
+            if err == vk::Result::ERROR_DEVICE_LOST {
+                self.poisoned = true;
+            }
+            return Err(anyhow!(
+                "Failed to submit shadow pack command buffer: {err}"
+            ));
+        }
+        // SAFETY: waits for GPU pack completion and host visibility barrier.
+        if let Err(err) = unsafe {
+            self.ctx
+                .device
+                .wait_for_fences(&[self.ctx.fence], true, VULKAN_FENCE_TIMEOUT_NS)
+        } {
+            self.poisoned = true;
+            return Err(anyhow!("Failed waiting on shadow pack fence: {err}"));
+        }
+
+        let patches = plan_dirty_quad_patches(metas, width, height, total_staging_bytes)?;
+        let mut packed_pixels = vec![0u8; total_staging_bytes];
+        let staging_buf = self.staging_buf.as_ref().expect("staging_buf initialized");
+        // SAFETY: GPU fence completed and `total_staging_bytes <= staging_buf.size`.
+        unsafe {
+            staging_buf.read_bytes(&self.ctx.device, &mut packed_pixels, staging_buf.is_cached)
+        }?;
+
+        Ok(VulkanDirtyFrame {
+            patches,
+            packed_pixels,
+        })
+    }
+
+    /// Reads exact lossless pixels directly out of `surface_id`'s existing VRAM
+    /// shadow image for all `128x128` quadrants overlapping `region` without
+    /// requiring a new application commit (used for idle lossless `speshka`
+    /// refresh after hardware Vulkan Video encoding pauses).
+    pub(crate) fn readback_shadow_region(
+        &mut self,
+        surface_id: WlSurfaceId,
+        width: u32,
+        height: u32,
+        format: BufferFormat,
+        region: PendingVideoRefresh,
+    ) -> Result<VulkanDirtyFrame> {
+        let (metas, total_bytes) = build_shadow_readback_metas(width, height, Some(region), &[])?;
+        self.pack_selected_quads_from_shadow(surface_id, width, height, format, &metas, total_bytes)
+    }
+
+    /// Runs ONLY `diff_and_scan.spv` against `surface_id`'s VRAM shadow image,
+    /// immediately signals `release_point` once the GPU finishes reading the
+    /// external DMA-BUF, and returns the raw dirty quadrant descriptors.
+    #[allow(clippy::too_many_arguments)]
+    fn run_diff_only(
+        &mut self,
+        surface_id: WlSurfaceId,
+        generation: u64,
+        src_image: vk::Image,
+        src_view: vk::ImageView,
+        width: u32,
+        height: u32,
+        format: BufferFormat,
+        y_inverted: bool,
+        force_full: bool,
+        damage_rects: Option<&[Rectangle<i32>]>,
+        acquire_sync_fd: &mut Option<OwnedFd>,
+        release_point: &mut Option<WprsSyncobjPoint>,
+    ) -> Result<Vec<DirtyQuadMeta>> {
+        if self.poisoned {
+            bail!("Vulkan compute engine is poisoned after a prior device/fence error.");
+        }
+
+        let (quad_cols, quad_rows) = quad_grid_dims(width, height);
+        let max_quads = (quad_cols as usize)
+            .checked_mul(quad_rows as usize)
+            .context(loc!(), "Quadrant grid count overflow.")?;
+        let max_staging = max_staging_bytes_for_frame(width, height)
+            .context(loc!(), "Frame staging byte size overflow.")?
+            as usize;
+
+        self.ensure_frame_buffers(max_quads, max_staging)?;
+        self.ensure_surface_shadow(surface_id, width, height, format, generation)?;
+
+        let shadow = self
+            .shadows
+            .get(&surface_id)
+            .expect("ensure_surface_shadow populated surface");
+        let effective_force_full = force_full || !shadow.initialized;
+        let shadow_image = shadow.image;
+        let shadow_view = shadow.r32ui_view;
+        let shadow_old_layout = shadow.layout;
+
+        let clamped_damage = if effective_force_full {
+            None
+        } else {
+            damage_rects.and_then(|rects| clamp_damage_rects_for_gpu(rects, width, height))
+        };
+        let damage_count = clamped_damage.as_ref().map_or(0u32, |v| v.len() as u32);
+        if let Some(rects) = clamped_damage.as_ref() {
+            let damage_buf = self.damage_buf.as_mut().expect("damage_buf initialized");
+            // SAFETY: worker executes one command buffer at a time and waits on fence.
+            unsafe { damage_buf.write_bytes(&self.ctx.device, bytemuck::cast_slice(rects)) }?;
+        }
+
+        let indirect_buf = self
+            .indirect_buf
+            .as_ref()
+            .expect("indirect_buf initialized");
+        let damage_buf = self.damage_buf.as_ref().expect("damage_buf initialized");
+        let dirty_meta_buf = self
+            .dirty_meta_buf
+            .as_ref()
+            .expect("dirty_meta_buf initialized");
+
+        let src_img_info = [vk::DescriptorImageInfo::default()
+            .sampler(self.ctx.src_sampler)
+            .image_view(src_view)
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let shadow_img_info = [vk::DescriptorImageInfo::default()
+            .image_view(shadow_view)
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let indirect_info = [vk::DescriptorBufferInfo::default()
+            .buffer(indirect_buf.buffer)
+            .offset(0)
+            .range(mem::size_of::<IndirectDispatchHeader>() as vk::DeviceSize)];
+        let dirty_meta_info = [vk::DescriptorBufferInfo::default()
+            .buffer(dirty_meta_buf.buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        let damage_info = [vk::DescriptorBufferInfo::default()
+            .buffer(damage_buf.buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.diff_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&src_img_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.diff_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&shadow_img_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.diff_set)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&indirect_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.diff_set)
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&dirty_meta_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.diff_set)
+                .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&damage_info),
+        ];
+        // SAFETY: no command buffer using `diff_set` is pending execution.
+        unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
+
+        let mut flags = 0u32;
+        if format.has_alpha() {
+            flags |= DIFF_FLAG_HAS_ALPHA;
+        }
+        if effective_force_full {
+            flags |= DIFF_FLAG_FORCE_FULL;
+        }
+        if y_inverted {
+            flags |= DIFF_FLAG_Y_INVERT;
+        }
+        let max_dirty_quads =
+            u32::try_from(self.dirty_meta_cap).context(loc!(), "dirty_meta_cap exceeds u32.")?;
+        let staging_capacity_bytes = u32::try_from(self.staging_cap_bytes)
+            .context(loc!(), "staging_cap_bytes exceeds u32.")?;
+        let diff_pc = DiffScanPushConstants {
+            width,
+            height,
+            quad_cols,
+            quad_rows,
+            flags,
+            damage_rect_count: damage_count,
+            max_dirty_quads,
+            staging_capacity_bytes,
+        };
+
+        let cmd = self.ctx.command_buffer;
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        let init_header = IndirectDispatchHeader::INITIAL;
+        let subresource = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let mut pre_image_barriers = vec![
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(self.ctx.external_queue_family)
+                .dst_queue_family_index(self.ctx.compute_queue_family)
+                .image(src_image)
+                .subresource_range(subresource),
+        ];
+        if shadow_old_layout != vk::ImageLayout::GENERAL {
+            pre_image_barriers.push(
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                    .old_layout(shadow_old_layout)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(shadow_image)
+                    .subresource_range(subresource),
+            );
+        }
+        let pre_mem_barriers = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+        let release_src = [vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .dst_access_mask(vk::AccessFlags::empty())
+            .old_layout(vk::ImageLayout::GENERAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(self.ctx.compute_queue_family)
+            .dst_queue_family_index(self.ctx.external_queue_family)
+            .image(src_image)
+            .subresource_range(subresource)];
+        let post_barriers = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::SHADER_READ)];
+
+        // SAFETY: `cmd` is idle and all bound handles stay live until fence wait.
+        unsafe {
+            self.ctx
+                .device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .context(loc!(), "Failed to reset diff-only command buffer.")?;
+            self.ctx
+                .device
+                .begin_command_buffer(cmd, &begin_info)
+                .context(loc!(), "Failed to begin diff-only command buffer.")?;
+            self.ctx.device.cmd_update_buffer(
+                cmd,
+                indirect_buf.buffer,
+                0,
+                bytemuck::bytes_of(&init_header),
+            );
+            self.ctx.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &pre_mem_barriers,
+                &[],
+                &pre_image_barriers,
+            );
+            self.ctx.device.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.diff_pipeline,
+            );
+            self.ctx.device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.diff_pipeline_layout,
+                0,
+                &[self.diff_set],
+                &[],
+            );
+            self.ctx.device.cmd_push_constants(
+                cmd,
+                self.diff_pipeline_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(&diff_pc),
+            );
+            self.ctx.device.cmd_dispatch(cmd, quad_cols, quad_rows, 1);
+            self.ctx.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &post_barriers,
+                &[],
+                &release_src,
+            );
+            self.ctx
+                .device
+                .end_command_buffer(cmd)
+                .context(loc!(), "Failed to end diff-only command buffer.")?;
+        }
+
+        let mut wait_on_semaphore = false;
+        if let Some(sync_fd) = acquire_sync_fd.take() {
+            if let Some(ext_sem) = self.ctx.external_semaphore_fd.as_ref() {
+                let import_info = vk::ImportSemaphoreFdInfoKHR::default()
+                    .semaphore(self.ctx.acquire_wait_semaphore)
+                    .flags(vk::SemaphoreImportFlags::TEMPORARY)
+                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+                    .fd(sync_fd.as_raw_fd());
+                // SAFETY: `sync_fd` ownership transfers to Vulkan only on `Ok(())`.
+                match unsafe { ext_sem.import_semaphore_fd(&import_info) } {
+                    Ok(()) => {
+                        let _ = sync_fd.into_raw_fd();
+                        wait_on_semaphore = true;
+                    },
+                    Err(_) => wait_sync_file_fd(sync_fd.as_fd()),
+                }
+            } else {
+                wait_sync_file_fd(sync_fd.as_fd());
+            }
+        }
+
+        // SAFETY: `self.ctx.fence` is idle.
+        unsafe { self.ctx.device.reset_fences(&[self.ctx.fence]) }
+            .context(loc!(), "Failed to reset diff-only fence.")?;
+        let cmd_bufs = [cmd];
+        let wait_sems = [self.ctx.acquire_wait_semaphore];
+        let wait_stages = [vk::PipelineStageFlags::COMPUTE_SHADER];
+        let submit_info = if wait_on_semaphore {
+            vk::SubmitInfo::default()
+                .wait_semaphores(&wait_sems)
+                .wait_dst_stage_mask(&wait_stages)
+                .command_buffers(&cmd_bufs)
+        } else {
+            vk::SubmitInfo::default().command_buffers(&cmd_bufs)
+        };
+        // SAFETY: `cmd` is executable and all resources stay live until fence wait.
+        if let Err(err) = unsafe {
+            self.ctx
+                .device
+                .queue_submit(self.ctx.compute_queue, &[submit_info], self.ctx.fence)
+        } {
+            if err == vk::Result::ERROR_DEVICE_LOST {
+                self.poisoned = true;
+            }
+            return Err(anyhow!("Failed to submit diff-only command buffer: {err}"));
+        }
+        // SAFETY: blocks until `diff_and_scan.spv` finishes and writes are visible.
+        if let Err(err) = unsafe {
+            self.ctx
+                .device
+                .wait_for_fences(&[self.ctx.fence], true, VULKAN_FENCE_TIMEOUT_NS)
+        } {
+            self.poisoned = true;
+            return Err(anyhow!("Failed waiting on diff-only fence: {err}"));
+        }
+
+        if let Some(rp) = release_point.take()
+            && let Err(err) = rp.signal()
+        {
+            warn!(
+                ?err,
+                "Failed to signal DRM syncobj release point after Vulkan diff fence."
+            );
+        }
+
+        let shadow_mut = self
+            .shadows
+            .get_mut(&surface_id)
+            .expect("surface shadow exists");
+        shadow_mut.layout = vk::ImageLayout::GENERAL;
+        shadow_mut.initialized = true;
+
+        // SAFETY: `self.ctx.fence` signaled and host barrier flushed writes.
+        let header: IndirectDispatchHeader = unsafe {
+            self.indirect_buf
+                .as_ref()
+                .expect("indirect_buf initialized")
+                .read_pod(&self.ctx.device)
+        }?;
+        let dirty_count = header.group_count_x as usize;
+        if dirty_count == 0 {
+            return Ok(Vec::new());
+        }
+        if dirty_count > self.dirty_meta_cap {
+            bail!(
+                "Vulkan diff_and_scan emitted {dirty_count} dirty quads exceeding capacity {}.",
+                self.dirty_meta_cap
+            );
+        }
+        // SAFETY: `dirty_count <= self.dirty_meta_cap` and GPU finished writing.
+        unsafe {
+            self.dirty_meta_buf
+                .as_ref()
+                .expect("dirty_meta_buf initialized")
+                .read_pod_vec(&self.ctx.device, dirty_count)
+        }
+    }
+
+    /// Processes a DMA-BUF commit for a surface in active hardware Vulkan Video
+    /// mode:
+    /// 1. Runs Phase 1's `diff_and_scan.spv` against VRAM shadow (updating VRAM
+    ///    shadow in place and short-circuiting clean frames with 0 encode & 0
+    ///    wire bytes).
+    /// 2. Checks opacity (`!all_opaque` inside `dst_rect` falls back cleanly to
+    ///    `speshka`).
+    /// 3. For sub-rect video with concurrent dirty quadrants strictly OUTSIDE
+    ///    `dst_rect`, packs ONLY those outside quadrants for `TextSafe` lossless
+    ///    overlay tiles while `bgra_to_nv12.spv` + `VulkanVideoEncoderSession`
+    ///    encodes `dst_rect` straight from VRAM!
+    /// 4. Falls back seamlessly to `speshka` packing (including any prior
+    ///    VRAM-only video region) on any hardware video session error.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn process_dmabuf_video(
+        &mut self,
+        surface_id: WlSurfaceId,
+        generation: u64,
+        dmabuf: &Dmabuf,
+        format: BufferFormat,
+        force_full: bool,
+        damage_rects: Option<&[Rectangle<i32>]>,
+        acquire_sync_fd: &mut Option<OwnedFd>,
+        release_point: &mut Option<WprsSyncobjPoint>,
+        req: VulkanVideoEncodeRequest,
+    ) -> Result<VulkanVideoProcessOutcome> {
+        self.prune_expired_imports();
+
+        let key = dmabuf.weak();
+        let (src_image, src_view, width, height, y_inverted) =
+            if let Some(cached) = self.import_cache.get_mut(&key) {
+                (
+                    cached.image,
+                    cached.view,
+                    cached.width,
+                    cached.height,
+                    cached.y_inverted,
+                )
+            } else {
+                let imported = import_dmabuf_vk_image(&self.ctx, dmabuf)?;
+                let tuple = (
+                    imported.image,
+                    imported.view,
+                    imported.width,
+                    imported.height,
+                    imported.y_inverted,
+                );
+                if let Some(evicted) = self.import_cache.insert(key, imported) {
+                    evicted.destroy(&self.ctx.device);
+                }
+                tuple
+            };
+
+        let metas = self.run_diff_only(
+            surface_id,
+            generation,
+            src_image,
+            src_view,
+            width,
+            height,
+            format,
+            y_inverted,
+            force_full,
+            damage_rects,
+            acquire_sync_fd,
+            release_point,
+        )?;
+        if metas.is_empty() {
+            return Ok(VulkanVideoProcessOutcome::Unchanged);
+        }
+
+        let part = partition_video_dirty_quads(
+            &metas,
+            req.dst_rect,
+            req.is_full_surface,
+            format.has_alpha(),
+        )?;
+
+        if part.translucent_inside || part.straddles_boundary {
+            self.drop_video_session(surface_id);
+            let (fallback_metas, total_bytes) =
+                build_shadow_readback_metas(width, height, req.prior_vram_video_region, &metas)?;
+            let frame = self.pack_selected_quads_from_shadow(
+                surface_id,
+                width,
+                height,
+                format,
+                &fallback_metas,
+                total_bytes,
+            )?;
+            return Ok(VulkanVideoProcessOutcome::FallbackToSpeshka {
+                frame,
+                translucent_alpha: part.translucent_inside,
+                hw_encode_failed: false,
+            });
+        }
+
+        // Pack any strictly disjoint outside quadrants for mixed-window `TextSafe`
+        // lossless overlay tiles (never touching pixels inside `req.dst_rect`).
+        let overlay = if !part.outside_metas.is_empty() {
+            Some(self.pack_selected_quads_from_shadow(
+                surface_id,
+                width,
+                height,
+                format,
+                &part.outside_metas,
+                part.outside_staging_bytes,
+            )?)
+        } else {
+            None
+        };
+
+        if part.inside_dirty_pixels == 0 {
+            return Ok(VulkanVideoProcessOutcome::Video {
+                encoded: None,
+                overlay,
+            });
+        }
+
+        let session_key = VideoEncoderSessionKey {
+            codec: req.codec,
+            encoded_width: req.encoded_width,
+            encoded_height: req.encoded_height,
+            color_space: req.color_space,
+        };
+        let needs_new_session = self
+            .video_sessions
+            .get(&surface_id)
+            .is_none_or(|s| s.key != session_key);
+        if needs_new_session {
+            self.drop_video_session(surface_id);
+            match VulkanVideoEncoderSession::new(
+                &self.ctx,
+                &self.bgra_to_nv12,
+                session_key,
+                req.framerate_hz,
+            ) {
+                Ok(session) => {
+                    self.video_sessions.insert(surface_id, session);
+                },
+                Err(err) => {
+                    warn!(
+                        ?err,
+                        surface = surface_id.0,
+                        codec = ?req.codec,
+                        "Failed to initialize Vulkan Video hardware encoder session; falling back cleanly to CPU/speshka."
+                    );
+                    let (fallback_metas, total_bytes) = build_shadow_readback_metas(
+                        width,
+                        height,
+                        req.prior_vram_video_region,
+                        &metas,
+                    )?;
+                    let frame = self.pack_selected_quads_from_shadow(
+                        surface_id,
+                        width,
+                        height,
+                        format,
+                        &fallback_metas,
+                        total_bytes,
+                    )?;
+                    return Ok(VulkanVideoProcessOutcome::FallbackToSpeshka {
+                        frame,
+                        translucent_alpha: false,
+                        hw_encode_failed: true,
+                    });
+                },
+            }
+        }
+
+        let shadow_view = self
+            .shadows
+            .get(&surface_id)
+            .expect("surface shadow initialized above")
+            .r32ui_view;
+        let encode_start = Instant::now();
+        let encode_res = self
+            .video_sessions
+            .get_mut(&surface_id)
+            .expect("video session initialized above")
+            .encode_from_shadow(
+                &self.ctx,
+                &self.bgra_to_nv12,
+                shadow_view,
+                VideoEncodeFrameParams {
+                    src_rect: req.dst_rect,
+                    downscale_2x: req.downscale_2x,
+                    target_bitrate_kbps: req.target_bitrate_kbps,
+                    framerate_hz: req.framerate_hz,
+                    force_keyframe: req.force_keyframe || needs_new_session,
+                },
+            );
+
+        match encode_res {
+            Ok((payload, is_keyframe)) => Ok(VulkanVideoProcessOutcome::Video {
+                encoded: Some(VulkanEncodedVideoFrame {
+                    codec: req.codec,
+                    color_space: req.color_space,
+                    dst_rect: req.dst_rect,
+                    encoded_width: req.encoded_width,
+                    encoded_height: req.encoded_height,
+                    is_keyframe,
+                    payload,
+                    encode_duration: encode_start.elapsed(),
+                    inside_dirty_pixels: part.inside_dirty_pixels,
+                }),
+                overlay,
+            }),
+            Err(err) => {
+                let session_poisoned = self
+                    .video_sessions
+                    .get(&surface_id)
+                    .is_some_and(|s| s.poisoned);
+                if session_poisoned {
+                    self.poisoned = true;
+                }
+                warn!(
+                    ?err,
+                    surface = surface_id.0,
+                    codec = ?req.codec,
+                    poisoned = session_poisoned,
+                    "Vulkan Video hardware frame encode failed; tearing down session and falling back cleanly."
+                );
+                self.drop_video_session(surface_id);
+                if self.poisoned {
+                    return Err(err);
+                }
+                let (fallback_metas, total_bytes) = build_shadow_readback_metas(
+                    width,
+                    height,
+                    req.prior_vram_video_region,
+                    &metas,
+                )?;
+                let frame = self.pack_selected_quads_from_shadow(
+                    surface_id,
+                    width,
+                    height,
+                    format,
+                    &fallback_metas,
+                    total_bytes,
+                )?;
+                Ok(VulkanVideoProcessOutcome::FallbackToSpeshka {
+                    frame,
+                    translucent_alpha: false,
+                    hw_encode_failed: true,
+                })
+            },
+        }
+    }
+
+    /// Runs `bgra_to_nv12.spv` live on the Vulkan device (Mesa Lavapipe in unit
+    /// tests) reading directly from `surface_id`'s existing Phase 1 VRAM shadow
+    /// `r32ui_view`, exercising either direct `G8_B8R8_2PLANE_420_UNORM`
+    /// per-plane storage views or dedicated `R8_UNORM`/`R8G8_UNORM` storage
+    /// images copied via `vkCmdCopyImage` into an NV12 `G8_B8R8_2PLANE_420_UNORM`
+    /// image, and returning `(y_plane, uv_plane)` read back from the NV12 image.
+    #[cfg(all(test, feature = "av1", not(miri)))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_bgra_to_nv12_for_test(
+        &mut self,
+        surface_id: WlSurfaceId,
+        src_rect: VideoRect,
+        dst_w: u32,
+        dst_h: u32,
+        coded_w: u32,
+        coded_h: u32,
+        color_space: VideoColorSpace,
+        downscale_2x: bool,
+        force_copy_fallback: bool,
+    ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
+        assert_eq!(coded_w % 2, 0, "coded_w must be even for NV12");
+        assert_eq!(coded_h % 2, 0, "coded_h must be even for NV12");
+        let shadow_view = self
+            .shadows
+            .get(&surface_id)
+            .context(
+                loc!(),
+                "Surface VRAM shadow must exist before bgra_to_nv12 test.",
+            )?
+            .r32ui_view;
+
+        // Check whether this Vulkan implementation advertises direct `STORAGE_IMAGE`
+        // on `G8_B8R8_2PLANE_420_UNORM` + `MUTABLE_FORMAT | EXTENDED_USAGE`.
+        // SAFETY: `self.ctx.physical_device` belongs to `self.ctx.instance`.
+        let fmt_props = unsafe {
+            self.ctx.instance.get_physical_device_format_properties(
+                self.ctx.physical_device,
+                vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            )
+        };
+        let can_direct_storage = !force_copy_fallback
+            && fmt_props
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+            && unsafe {
+                self.ctx
+                    .instance
+                    .get_physical_device_image_format_properties(
+                        self.ctx.physical_device,
+                        vk::Format::G8_B8R8_2PLANE_420_UNORM,
+                        vk::ImageType::TYPE_2D,
+                        vk::ImageTiling::OPTIMAL,
+                        vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+                        vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE,
+                    )
+                    .is_ok()
+            };
+
+        let create_opt_image = |format: vk::Format,
+                                width: u32,
+                                height: u32,
+                                flags: vk::ImageCreateFlags,
+                                usage: vk::ImageUsageFlags|
+         -> Result<(vk::Image, vk::DeviceMemory)> {
+            let ci = vk::ImageCreateInfo::default()
+                .flags(flags)
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            // SAFETY: `self.ctx.device` is live.
+            let img = unsafe { self.ctx.device.create_image(&ci, None) }
+                .context(loc!(), "Failed to create test NV12 image.")?;
+            // SAFETY: `img` belongs to `self.ctx.device`.
+            let reqs = unsafe { self.ctx.device.get_image_memory_requirements(img) };
+            let mem_idx =
+                find_device_local_memory_type(reqs.memory_type_bits, self.ctx.memory_types())
+                    .context(loc!(), "No memory type for test NV12 image.")?;
+            let ai = vk::MemoryAllocateInfo::default()
+                .allocation_size(reqs.size)
+                .memory_type_index(mem_idx);
+            // SAFETY: `mem_idx` satisfies `reqs`.
+            let mem = unsafe { self.ctx.device.allocate_memory(&ai, None) }
+                .context(loc!(), "Failed to allocate test NV12 memory.")?;
+            // SAFETY: `mem` satisfies `reqs`.
+            unsafe { self.ctx.device.bind_image_memory(img, mem, 0) }
+                .context(loc!(), "Failed to bind test NV12 memory.")?;
+            Ok((img, mem))
+        };
+
+        let (nv12_flags, nv12_usage) = if can_direct_storage {
+            (
+                vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE,
+                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+            )
+        } else {
+            (
+                vk::ImageCreateFlags::empty(),
+                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
+            )
+        };
+        let (nv12_img, nv12_mem) = create_opt_image(
+            vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            coded_w,
+            coded_h,
+            nv12_flags,
+            nv12_usage,
+        )?;
+
+        let mut cleanup_imgs: Vec<(vk::Image, vk::DeviceMemory)> = vec![(nv12_img, nv12_mem)];
+        let mut cleanup_views: Vec<vk::ImageView> = Vec::new();
+
+        let (y_view, uv_view, staging_pair) = if can_direct_storage {
+            let mut y_usage =
+                vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
+            let y_ci = vk::ImageViewCreateInfo::default()
+                .image(nv12_img)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(vk::Format::R8_UNORM)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::PLANE_0,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .push_next(&mut y_usage);
+            let mut uv_usage =
+                vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
+            let uv_ci = vk::ImageViewCreateInfo::default()
+                .image(nv12_img)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(vk::Format::R8G8_UNORM)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::PLANE_1,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .push_next(&mut uv_usage);
+            // SAFETY: `nv12_img` supports `MUTABLE_FORMAT | EXTENDED_USAGE | STORAGE`.
+            let yv = unsafe { self.ctx.device.create_image_view(&y_ci, None) }
+                .context(loc!(), "Failed to create direct NV12 Y test view.")?;
+            cleanup_views.push(yv);
+            let uvv = unsafe { self.ctx.device.create_image_view(&uv_ci, None) }
+                .context(loc!(), "Failed to create direct NV12 UV test view.")?;
+            cleanup_views.push(uvv);
+            (yv, uvv, None)
+        } else {
+            let (y_img, y_mem) = create_opt_image(
+                vk::Format::R8_UNORM,
+                coded_w,
+                coded_h,
+                vk::ImageCreateFlags::empty(),
+                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+            )?;
+            cleanup_imgs.push((y_img, y_mem));
+            let (uv_img, uv_mem) = create_opt_image(
+                vk::Format::R8G8_UNORM,
+                coded_w / 2,
+                coded_h / 2,
+                vk::ImageCreateFlags::empty(),
+                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+            )?;
+            cleanup_imgs.push((uv_img, uv_mem));
+            let y_ci = vk::ImageViewCreateInfo::default()
+                .image(y_img)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(vk::Format::R8_UNORM)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            let uv_ci = vk::ImageViewCreateInfo::default()
+                .image(uv_img)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(vk::Format::R8G8_UNORM)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            // SAFETY: `y_img` and `uv_img` are bound.
+            let yv = unsafe { self.ctx.device.create_image_view(&y_ci, None) }
+                .context(loc!(), "Failed to create fallback Y test view.")?;
+            cleanup_views.push(yv);
+            let uvv = unsafe { self.ctx.device.create_image_view(&uv_ci, None) }
+                .context(loc!(), "Failed to create fallback UV test view.")?;
+            cleanup_views.push(uvv);
+            (yv, uvv, Some((y_img, uv_img)))
+        };
+
+        let y_bytes = (coded_w as usize) * (coded_h as usize);
+        let uv_bytes = (coded_w as usize) * ((coded_h / 2) as usize);
+        let y_readback =
+            HostMappedBuffer::new(&self.ctx, y_bytes, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let uv_readback =
+            HostMappedBuffer::new(&self.ctx, uv_bytes, vk::BufferUsageFlags::TRANSFER_DST)?;
+
+        let pool_sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_IMAGE)
+            .descriptor_count(3)];
+        let dp_ci = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1)
+            .pool_sizes(&pool_sizes);
+        // SAFETY: `self.ctx.device` is live.
+        let dp = unsafe { self.ctx.device.create_descriptor_pool(&dp_ci, None) }.context(
+            loc!(),
+            "Failed to create test bgra_to_nv12 descriptor pool.",
+        )?;
+        let layouts = [self.bgra_to_nv12.descriptor_set_layout];
+        let ds_alloc = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(dp)
+            .set_layouts(&layouts);
+        // SAFETY: `dp` has capacity for 1 set of 3 storage images.
+        let ds = unsafe { self.ctx.device.allocate_descriptor_sets(&ds_alloc) }.context(
+            loc!(),
+            "Failed to allocate test bgra_to_nv12 descriptor set.",
+        )?[0];
+
+        let src_info = [vk::DescriptorImageInfo::default()
+            .image_view(shadow_view)
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let y_info = [vk::DescriptorImageInfo::default()
+            .image_view(y_view)
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let uv_info = [vk::DescriptorImageInfo::default()
+            .image_view(uv_view)
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(ds)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&src_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(ds)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&y_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(ds)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&uv_info),
+        ];
+        // SAFETY: `ds` is unused and all views belong to `self.ctx.device`.
+        unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
+
+        let mut flags = 0u32;
+        if color_space == VideoColorSpace::Bt709Full {
+            flags |= BGRA_TO_NV12_FLAG_FULL_RANGE;
+        }
+        if downscale_2x {
+            flags |= BGRA_TO_NV12_FLAG_DOWNSCALE_2X;
+        }
+        let push = BgraToNv12PushConstants {
+            src_x: src_rect.x,
+            src_y: src_rect.y,
+            src_w: src_rect.width,
+            src_h: src_rect.height,
+            dst_w,
+            dst_h,
+            coded_w,
+            coded_h,
+            flags,
+        };
+
+        let run_res: Result<(Vec<u8>, Vec<u8>)> = (|| {
+            let cmd = self.ctx.command_buffer;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            let color_sub = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            // SAFETY: `cmd` and `self.ctx.fence` are idle.
+            unsafe {
+                self.ctx
+                    .device
+                    .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+                self.ctx.device.begin_command_buffer(cmd, &begin)?;
+            }
+
+            if let Some((y_img, uv_img)) = staging_pair {
+                let to_gen = [
+                    vk::ImageMemoryBarrier::default()
+                        .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::GENERAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(y_img)
+                        .subresource_range(color_sub),
+                    vk::ImageMemoryBarrier::default()
+                        .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::GENERAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(uv_img)
+                        .subresource_range(color_sub),
+                ];
+                // SAFETY: `cmd` is recording.
+                unsafe {
+                    self.ctx.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &to_gen,
+                    );
+                }
+            } else {
+                let to_gen = [vk::ImageMemoryBarrier::default()
+                    .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(nv12_img)
+                    .subresource_range(color_sub)];
+                // SAFETY: `cmd` is recording.
+                unsafe {
+                    self.ctx.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &to_gen,
+                    );
+                }
+            }
+
+            let gx = (coded_w / 2).div_ceil(16);
+            let gy = (coded_h / 2).div_ceil(16);
+            // SAFETY: pipeline, descriptor set, and push constants match `bgra_to_nv12.comp`.
+            unsafe {
+                self.ctx.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.bgra_to_nv12.pipeline,
+                );
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.bgra_to_nv12.pipeline_layout,
+                    0,
+                    &[ds],
+                    &[],
+                );
+                self.ctx.device.cmd_push_constants(
+                    cmd,
+                    self.bgra_to_nv12.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&push),
+                );
+                self.ctx.device.cmd_dispatch(cmd, gx, gy, 1);
+            }
+
+            if let Some((y_img, uv_img)) = staging_pair {
+                let prep = [
+                    vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .old_layout(vk::ImageLayout::GENERAL)
+                        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(y_img)
+                        .subresource_range(color_sub),
+                    vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .old_layout(vk::ImageLayout::GENERAL)
+                        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(uv_img)
+                        .subresource_range(color_sub),
+                    vk::ImageMemoryBarrier::default()
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(nv12_img)
+                        .subresource_range(color_sub),
+                ];
+                let copy_y = [vk::ImageCopy::default()
+                    .src_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .dst_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::PLANE_0,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .extent(vk::Extent3D {
+                        width: coded_w,
+                        height: coded_h,
+                        depth: 1,
+                    })];
+                let copy_uv = [vk::ImageCopy::default()
+                    .src_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .dst_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::PLANE_1,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .extent(vk::Extent3D {
+                        width: coded_w / 2,
+                        height: coded_h / 2,
+                        depth: 1,
+                    })];
+                let to_read = [vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(nv12_img)
+                    .subresource_range(color_sub)];
+                // SAFETY: staging image extents match NV12 planes.
+                unsafe {
+                    self.ctx.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &prep,
+                    );
+                    self.ctx.device.cmd_copy_image(
+                        cmd,
+                        y_img,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        nv12_img,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &copy_y,
+                    );
+                    self.ctx.device.cmd_copy_image(
+                        cmd,
+                        uv_img,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        nv12_img,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &copy_uv,
+                    );
+                    self.ctx.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &to_read,
+                    );
+                }
+            } else {
+                let to_read = [vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(nv12_img)
+                    .subresource_range(color_sub)];
+                // SAFETY: `cmd` is recording.
+                unsafe {
+                    self.ctx.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &to_read,
+                    );
+                }
+            }
+
+            let y_copy = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::PLANE_0,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: coded_w,
+                    height: coded_h,
+                    depth: 1,
+                })];
+            let uv_copy = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::PLANE_1,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: coded_w / 2,
+                    height: coded_h / 2,
+                    depth: 1,
+                })];
+            let host_barrier = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            // SAFETY: `y_readback` and `uv_readback` sizes match `PLANE_0` and `PLANE_1`.
+            unsafe {
+                self.ctx.device.cmd_copy_image_to_buffer(
+                    cmd,
+                    nv12_img,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    y_readback.buffer,
+                    &y_copy,
+                );
+                self.ctx.device.cmd_copy_image_to_buffer(
+                    cmd,
+                    nv12_img,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    uv_readback.buffer,
+                    &uv_copy,
+                );
+                self.ctx.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &host_barrier,
+                    &[],
+                    &[],
+                );
+                self.ctx.device.end_command_buffer(cmd)?;
+                self.ctx.device.reset_fences(&[self.ctx.fence])?;
+                let cbs = [cmd];
+                let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
+                self.ctx
+                    .device
+                    .queue_submit(self.ctx.compute_queue, &submit, self.ctx.fence)?;
+                self.ctx.device.wait_for_fences(
+                    &[self.ctx.fence],
+                    true,
+                    VULKAN_FENCE_TIMEOUT_NS,
+                )?;
+            }
+
+            let mut y_out = vec![0u8; y_bytes];
+            let mut uv_out = vec![0u8; uv_bytes];
+            // SAFETY: GPU fence completed and host barrier flushed transfer writes.
+            unsafe {
+                y_readback.read_bytes(&self.ctx.device, &mut y_out, y_readback.is_cached)?;
+                uv_readback.read_bytes(&self.ctx.device, &mut uv_out, uv_readback.is_cached)?;
+            }
+            Ok((y_out, uv_out))
+        })();
+
+        // SAFETY: `wait_for_fences` completed (or command buffer wasn't submitted),
+        // so all temporary test handles are idle.
+        unsafe {
+            let _ = self.ctx.device.device_wait_idle();
+            self.ctx.device.destroy_descriptor_pool(dp, None);
+            for view in cleanup_views {
+                self.ctx.device.destroy_image_view(view, None);
+            }
+            for (img, mem) in cleanup_imgs {
+                self.ctx.device.destroy_image(img, None);
+                self.ctx.device.free_memory(mem, None);
+            }
+        }
+        y_readback.destroy(&self.ctx.device);
+        uv_readback.destroy(&self.ctx.device);
+
+        let (y_out, uv_out) = run_res?;
+        Ok((y_out, uv_out, can_direct_storage))
+    }
+
     /// Uploads a raw tightly packed BGRA8/BGRX8 (or RGBA8 when `src_is_rgba`)
     /// pixel buffer into a temporary `VkImage` on the Vulkan device (Lavapipe
     /// in unit tests) and executes the full `diff_and_scan.spv` +
@@ -2184,6 +3930,9 @@ impl Drop for VulkanComputeEngine {
         unsafe {
             let _ = self.ctx.device.device_wait_idle();
         }
+        for (_, mut session) in self.video_sessions.drain() {
+            session.destroy(&self.ctx);
+        }
         for imported in self.import_cache.drain_all() {
             imported.destroy(&self.ctx.device);
         }
@@ -2202,6 +3951,7 @@ impl Drop for VulkanComputeEngine {
         if let Some(buf) = self.indirect_buf.take() {
             buf.destroy(&self.ctx.device);
         }
+        self.bgra_to_nv12.destroy(&self.ctx.device);
         // SAFETY: all descriptor sets are freed implicitly with `descriptor_pool`;
         // pipelines and layouts are destroyed before `self.ctx` drops `device`.
         unsafe {

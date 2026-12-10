@@ -854,3 +854,69 @@ fn video_only_config_handshake_and_validation() {
     assert_eq!(vo_hs.supported_video_codecs, vec![VideoCodec::Av1]);
     assert!(vo_hs.video_only);
 }
+
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn capabilities_and_video_frames_map_h264_and_h265_codecs() {
+    let mut client = WebClient::new(WebClientConfig {
+        av1_supported: true,
+        ..Default::default()
+    })
+    .unwrap();
+    complete_handshake(&mut client, true);
+
+    let mut wire = Vec::new();
+    write_server_request(
+        &Request::Capabilities(Capabilities {
+            xwayland: false,
+            supported_video_codecs: vec![VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264],
+            ..Default::default()
+        }),
+        &mut wire,
+    );
+
+    let meta = BufferMetadata {
+        width: 128,
+        height: 128,
+        stride: 128 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    for (seq, codec) in [(1u64, VideoCodec::H264), (2u64, VideoCodec::H265)] {
+        let vf = VideoFrame {
+            frame_seq: seq,
+            client: ClientId(1),
+            surface: WlSurfaceId(50),
+            metadata: meta,
+            codec,
+            color_space: VideoColorSpace::Bt709Limited,
+            dst_x: 0,
+            dst_y: 0,
+            dst_width: 128,
+            dst_height: 128,
+            encoded_width: 128,
+            encoded_height: 128,
+            is_keyframe: true,
+            payload: vec![0x00, 0x00, 0x00, 0x01, 0x40],
+        };
+        MessageType::VideoFrame.framed_write(&mut wire).unwrap();
+        vf.framed_write(&mut wire).unwrap();
+    }
+
+    client.feed_bytes(&wire).unwrap();
+    let actions = drain_actions(&mut client);
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        ClientAction::Capabilities {
+            supported_video_codecs,
+            ..
+        } if supported_video_codecs == &vec!["av1".to_string(), "h265".to_string(), "h264".to_string()]
+    )));
+    let frame_codecs: Vec<&str> = actions
+        .iter()
+        .filter_map(|a| match a {
+            ClientAction::VideoFrameReady { codec, .. } => Some(codec.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(frame_codecs, vec!["h264", "h265"]);
+}
