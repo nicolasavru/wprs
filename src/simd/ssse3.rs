@@ -14,14 +14,10 @@
 
 use std::arch::x86_64::_mm_shuffle_epi8;
 
-use cfg_if::cfg_if;
-
-cfg_if! {
-    if #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))] {
-        pub use crate::simd::sse2::_mm_extract_epi8;
-        pub use crate::simd::sse2::_mm256_extract_epi8;
-    }
-}
+#[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+pub use crate::simd::sse2::_mm_extract_epi8;
+#[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+pub use crate::simd::sse2::_mm256_extract_epi8;
 pub use crate::simd::sse2_base::*;
 
 #[target_feature(enable = "ssse3")]
