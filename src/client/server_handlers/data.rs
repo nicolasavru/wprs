@@ -219,9 +219,9 @@ impl WprsClientState {
     pub(super) fn handle_data(&mut self, data: DataRequest) -> Result<()> {
         match data {
             DataRequest::SourceRequest(DataSourceRequest::StartDrag(start_drag)) => {
-                if self.input.pressed_buttons.is_empty() {
+                if self.input.pressed_buttons.is_empty() && !self.input.touch.has_active_slots() {
                     debug!(
-                        "cancelling StartDrag {} because no pointer button is pressed on host",
+                        "Cancelling StartDrag {} because no pointer button or touch point is active on host.",
                         start_drag.source_id
                     );
                     self.send_dnd_cancelled(start_drag.source_id);

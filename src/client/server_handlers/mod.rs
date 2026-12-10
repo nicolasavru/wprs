@@ -37,6 +37,7 @@ impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
     fn handle_client_disconnected(&mut self, client: ClientId) -> Result<()> {
         self.cancel_pointer_gestures_for_client(client);
+        self.on_touch_client_disconnected(client);
         self.clear_relative_pointer_focus_for_client(client);
         self.remove_pointer_constraints_for_client(client);
         self.on_text_input_client_disconnected(client);

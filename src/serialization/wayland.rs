@@ -576,6 +576,57 @@ pub struct PointerEvent {
     pub kind: PointerEventKind,
 }
 
+/// Host `wl_touch` capability and multi-touch input events forwarded from
+/// `wprsc` to `wprsd`.
+#[derive(Debug, Copy, Clone, PartialEq, Archive, Deserialize, Serialize)]
+pub enum TouchEvent {
+    /// Advertises whether at least one host `wl_seat` currently exposes
+    /// `wl_seat::Capability::Touch`.
+    Capability(bool),
+    Down {
+        serial: u32,
+        time: u32,
+        surface_id: WlSurfaceId,
+        id: i32,
+        position: Point<f64>,
+    },
+    Up {
+        serial: u32,
+        time: u32,
+        id: i32,
+    },
+    Motion {
+        time: u32,
+        id: i32,
+        position: Point<f64>,
+    },
+    Frame,
+    Cancel,
+    Shape {
+        id: i32,
+        major: f64,
+        minor: f64,
+    },
+    Orientation {
+        id: i32,
+        orientation: f64,
+    },
+}
+
+impl TouchEvent {
+    #[inline]
+    pub const fn has_finite_floats(&self) -> bool {
+        match *self {
+            Self::Down { position, .. } | Self::Motion { position, .. } => {
+                position.x.is_finite() && position.y.is_finite()
+            },
+            Self::Shape { major, minor, .. } => major.is_finite() && minor.is_finite(),
+            Self::Orientation { orientation, .. } => orientation.is_finite(),
+            Self::Capability(_) | Self::Up { .. } | Self::Frame | Self::Cancel => true,
+        }
+    }
+}
+
 /// Identifies which `zwp_pointer_gestures_v1` gesture family an event belongs to.
 #[derive(Debug, Copy, Clone, Hash, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum PointerGestureKind {

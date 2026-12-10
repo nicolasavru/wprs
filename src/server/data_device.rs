@@ -44,6 +44,7 @@ use smithay::input::pointer::GestureSwipeUpdateEvent;
 use smithay::input::pointer::GrabStartData;
 use smithay::input::pointer::MotionEvent;
 use smithay::input::pointer::PointerGrab;
+use smithay::input::pointer::PointerHandle;
 use smithay::input::pointer::PointerInnerHandle;
 use smithay::input::pointer::RelativeMotionEvent;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_device_v1;
@@ -1676,14 +1677,22 @@ impl WprsServerState {
         icon: Option<WlSurface>,
         serial: Serial,
     ) {
-        let Some(pointer) = self.seat.get_pointer() else {
-            if let Some(source) = source {
-                source.cancelled();
-            }
-            return;
+        let pointer = self.seat.get_pointer();
+        let pointer_grab_start = pointer
+            .as_ref()
+            .filter(|p| p.has_grab(serial))
+            .and_then(PointerHandle::grab_start_data);
+        let touch_grab_loc = if pointer_grab_start.is_none() {
+            self.active_session().and_then(|session| {
+                session
+                    .touch
+                    .grab_location_for_serial(u32::from(serial), |surface| surface == &origin)
+            })
+        } else {
+            None
         };
 
-        if !pointer.has_grab(serial) {
+        if pointer_grab_start.is_none() && touch_grab_loc.is_none() {
             debug!(?serial, "denying drag from client without implicit grab");
             if let Some(source) = source {
                 source.cancelled();
@@ -1702,13 +1711,14 @@ impl WprsServerState {
         }
 
         let Some(source) = source else {
-            let start_data = pointer.grab_start_data().unwrap();
-            pointer.set_grab(
-                self,
-                InternalDndGrab::new(start_data, origin),
-                serial,
-                Focus::Clear,
-            );
+            if let (Some(pointer), Some(start_data)) = (pointer, pointer_grab_start) {
+                pointer.set_grab(
+                    self,
+                    InternalDndGrab::new(start_data, origin),
+                    serial,
+                    Focus::Clear,
+                );
+            }
             return;
         };
 
@@ -1758,7 +1768,13 @@ impl WprsServerState {
             dropped: false,
         });
 
-        let start_data = pointer.grab_start_data().unwrap();
+        let start_data = pointer_grab_start.unwrap_or_else(|| GrabStartData {
+            focus: Some((origin.clone(), (0.0, 0.0).into())),
+            button: 0,
+            location: touch_grab_loc
+                .expect("either pointer or touch grab must exist")
+                .into(),
+        });
         self.install_proxy_dnd_grab(start_data, serial);
 
         debug!("START DRAG: id={source_id}, metadata={metadata:?}");

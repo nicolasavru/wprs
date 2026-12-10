@@ -124,8 +124,9 @@ use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::WlSurfaceIdExt;
 use crate::server::smithay_handlers::get_surface_z_order;
 use crate::server::smithay_handlers::sync_subsurface_role;
+use crate::server::touch::ServerTouchState;
 
-enum UnknownSurfaceErr {
+pub(crate) enum UnknownSurfaceErr {
     ObjectId(WlSurfaceId),
     Client(ObjectId),
     Surface(Client),
@@ -152,7 +153,7 @@ fn apply_fallback_fractional_scale(
 }
 
 impl WprsServerState {
-    fn object_client_surface_from_id(
+    pub(crate) fn object_client_surface_from_id(
         &self,
         surface_id: &WlSurfaceId,
     ) -> Result<(ObjectId, Client, WlSurface), UnknownSurfaceErr> {
@@ -722,6 +723,7 @@ impl WprsServerState {
         pressed_keys: Vec<u32>,
         pressed_buttons: Vec<u32>,
         active_pointer_gesture: Option<ActivePointerGesture>,
+        touch: ServerTouchState,
     ) {
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
@@ -751,6 +753,8 @@ impl WprsServerState {
                 true,
             );
         }
+
+        self.cancel_touch_tracker(touch);
 
         if let Some(pointer) = self.seat.get_pointer() {
             let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
@@ -1190,7 +1194,9 @@ impl WprsServerState {
             pressed_keys,
             pressed_buttons,
             session.active_pointer_gesture.take(),
+            mem::take(&mut session.touch),
         );
+        self.seat.remove_touch();
         // Dropping `session` closes any pending transfer pipes and discards all
         // remaining per-session state (`surfaces`, `serial_map`).
     }
@@ -1312,7 +1318,7 @@ impl WprsServerState {
         if self.session.is_some() {
             self.end_session();
         } else {
-            self.reset_input_state(Vec::new(), Vec::new(), None);
+            self.reset_input_state(Vec::new(), Vec::new(), None, ServerTouchState::default());
         }
         self.reset_dnd_state();
         self.session = Some(ClientSession::new());
@@ -1799,6 +1805,7 @@ impl WprsServerState {
             RecvType::Object(Event::PointerConstraint(event)) => {
                 self.handle_pointer_constraint(event)
             },
+            RecvType::Object(Event::Touch(event)) => self.handle_touch_event(event),
             RecvType::Object(Event::TextInput(event)) => self.handle_text_input(event),
             RecvType::Object(Event::Output(output_event)) => self.handle_output(output_event),
             RecvType::Object(Event::Selection(selection_event)) => {

@@ -71,6 +71,7 @@ use crate::remote_app::AppSelectionFocusEvent;
 use crate::remote_app::AppShmBuffer;
 use crate::remote_app::AppTextInputEvent;
 use crate::remote_app::AppToplevel;
+use crate::remote_app::AppTouchEvent;
 use crate::remote_app::PopupPlacement;
 
 /// Generates a deterministic BGRA8888 (`Argb8888`) test frame with a smooth
@@ -6963,6 +6964,480 @@ fn e2e_xdg_system_bell_v1_missing_host_global_degrades_gracefully() {
             .toplevel_buffer(0)
             .is_some_and(|b| b.pixels == frame2)
     });
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wl_touch_multitouch_hidpi_serial_map_and_cancel() {
+    let mut h = E2eHarness::with_mock_host(
+        "wl-touch-multitouch",
+        ClientOptions::default(),
+        MockHost::with_touch(true),
+    );
+    assert_eq!(h.host_touch_resource_count(), 1);
+    assert!(h.server.state().has_touch_capability());
+    h.pump_until(DEFAULT_TIMEOUT, "App 1 binds wl_touch", |h| {
+        h.app.state.has_touch_capability && h.app.state.has_touch()
+    });
+
+    // Map HiDPI Toplevel A (buffer_scale = 2, 160x120 logical / 320x240 buffer)
+    // plus a subsurface on App 1, and Toplevel B on App 2.
+    let tl_a = h
+        .app
+        .create_toplevel("Touch HiDPI A", "org.wprs.e2e.touch.a", None);
+    let tl_a_xdg_id = tl_a.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "Toplevel A initial configure", |h| {
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == tl_a_xdg_id)
+    });
+    let tl_a_serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == tl_a_xdg_id)
+        .unwrap()
+        .serial;
+    let frame_a = make_pattern_frame(320, 240, 17);
+    let buf_a = h
+        .app
+        .create_shm_buffer(320, 240, wl_shm::Format::Argb8888, &frame_a);
+    tl_a.xdg_surface.ack_configure(tl_a_serial);
+    tl_a.xdg_surface.set_window_geometry(0, 0, 160, 120);
+    tl_a.surface.set_buffer_scale(2);
+    tl_a.surface.attach(Some(&buf_a.wl_buffer), 0, 0);
+    tl_a.surface.damage_buffer(0, 0, 320, 240);
+    tl_a.surface.commit();
+
+    let sub_a = h.app.create_subsurface(&tl_a.surface, 20, 15, false);
+    let frame_sub = make_pattern_frame(40, 30, 31);
+    let buf_sub = h
+        .app
+        .create_shm_buffer(40, 30, wl_shm::Format::Argb8888, &frame_sub);
+    sub_a.surface.attach(Some(&buf_sub.wl_buffer), 0, 0);
+    sub_a.surface.damage_buffer(0, 0, 40, 30);
+    sub_a.surface.commit();
+    tl_a.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host maps HiDPI Toplevel A and subsurface",
+        |h| {
+            h.host.toplevel_count() == 1
+                && h.host.toplevel_buffer(0).is_some()
+                && h.host
+                    .state
+                    .surfaces
+                    .values()
+                    .any(|rec| rec.subsurface_location == Some((20, 15)) && rec.buffer.is_some())
+        },
+    );
+    let host_a = h.host.toplevel_surface(0);
+    assert_eq!(
+        h.host
+            .state
+            .surfaces
+            .get(&host_a.id())
+            .unwrap()
+            .buffer_scale,
+        2
+    );
+    let host_sub = h.host.toplevel_child_surface(0, 0);
+
+    let extra_idx = h.add_extra_remote_app();
+    h.pump_until(DEFAULT_TIMEOUT, "App 2 binds wl_touch", |h| {
+        h.extra_apps[extra_idx].state.has_touch_capability
+            && h.extra_apps[extra_idx].state.has_touch()
+    });
+    let frame_b = make_pattern_frame(160, 120, 47);
+    let tl_b = h.extra_apps[extra_idx].create_toplevel("Touch B", "org.wprs.e2e.touch.b", None);
+    let tl_b_xdg_id = tl_b.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "Toplevel B initial configure", |h| {
+        h.extra_apps[extra_idx]
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == tl_b_xdg_id)
+    });
+    let tl_b_serial = h.extra_apps[extra_idx]
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == tl_b_xdg_id)
+        .unwrap()
+        .serial;
+    let buf_b =
+        h.extra_apps[extra_idx].create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame_b);
+    tl_b.xdg_surface.ack_configure(tl_b_serial);
+    tl_b.xdg_surface.set_window_geometry(0, 0, 160, 120);
+    tl_b.surface.attach(Some(&buf_b.wl_buffer), 0, 0);
+    tl_b.surface.damage_buffer(0, 0, 160, 120);
+    tl_b.surface.commit();
+    h.extra_apps[extra_idx].flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host maps Toplevel B", |h| {
+        h.host.toplevel_count() == 2 && h.host.toplevel_buffer(1).is_some()
+    });
+    let host_b = h.host.toplevel_surface(1);
+
+    // 1. Multi-touch across App 1 HiDPI Toplevel A, App 1 subsurface, and App 2
+    //    Toplevel B in one atomic host frame.
+    let host_serial_a = h.host.touch_down(&host_a, 1000, 0, 24.5, 36.25);
+    h.host.touch_shape(&host_a, 0, 14.5, 9.25);
+    h.host.touch_orientation(&host_a, 0, -30.0);
+    let host_serial_sub = h.host.touch_down(&host_sub, 1000, 1, 8.25, 11.5);
+    let _host_serial_b = h.host.touch_down(&host_b, 1000, 2, 42.75, 18.5);
+    h.host.touch_frame(&host_a);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App 1 and App 2 receive isolated multi-touch frame",
+        |h| {
+            h.app.state.touch_events.len() == 5
+                && h.extra_apps[extra_idx].state.touch_events.len() == 2
+        },
+    );
+    let (remote_serial_a, remote_serial_sub) = match h.app.state.touch_events.as_slice() {
+        [
+            AppTouchEvent::Down {
+                serial: s0,
+                time: 1000,
+                surface_id: id0,
+                id: 0,
+                x: x0,
+                y: y0,
+            },
+            AppTouchEvent::Shape {
+                id: 0,
+                major: maj,
+                minor: min,
+            },
+            AppTouchEvent::Orientation {
+                id: 0,
+                orientation: ori,
+            },
+            AppTouchEvent::Down {
+                serial: s1,
+                time: 1000,
+                surface_id: id1,
+                id: 1,
+                x: x1,
+                y: y1,
+            },
+            AppTouchEvent::Frame,
+        ] => {
+            assert_eq!(*id0, tl_a.surface.id());
+            assert_eq!((*x0, *y0), (24.5, 36.25));
+            assert_eq!((*maj, *min, *ori), (14.5, 9.25, -30.0));
+            assert_eq!(*id1, sub_a.surface.id());
+            assert_eq!((*x1, *y1), (8.25, 11.5));
+            (*s0, *s1)
+        },
+        other => panic!("Unexpected App 1 touch events: {other:?}"),
+    };
+    match h.extra_apps[extra_idx].state.touch_events.as_slice() {
+        [
+            AppTouchEvent::Down {
+                time: 1000,
+                surface_id,
+                id: 2,
+                x,
+                y,
+                ..
+            },
+            AppTouchEvent::Frame,
+        ] => {
+            assert_eq!(*surface_id, tl_b.surface.id());
+            assert_eq!((*x, *y), (42.75, 18.5));
+        },
+        other => panic!("Unexpected App 2 touch events: {other:?}"),
+    }
+    h.app.state.touch_events.clear();
+    h.extra_apps[extra_idx].state.touch_events.clear();
+
+    // 2. Motion on slot 0 + Up on slot 1 delivers ONLY to App 1 (zero empty
+    //    frame on App 2).
+    h.host.touch_motion(&host_a, 1016, 0, 50.25, 60.75);
+    let _host_up_sub = h.host.touch_up(&host_a, 1016, 1);
+    h.host.touch_frame(&host_a);
+    h.pump_until(DEFAULT_TIMEOUT, "App 1 receives motion + up + frame", |h| {
+        h.app.state.touch_events.len() == 3
+    });
+    assert!(matches!(
+        h.app.state.touch_events.as_slice(),
+        [
+            AppTouchEvent::Motion {
+                time: 1016,
+                id: 0,
+                x,
+                y,
+            },
+            AppTouchEvent::Up {
+                time: 1016,
+                id: 1,
+                ..
+            },
+            AppTouchEvent::Frame,
+        ] if (*x, *y) == (50.25, 60.75)
+    ));
+    let sync2 = h.extra_apps[extra_idx].start_sync();
+    h.pump_until(DEFAULT_TIMEOUT, "App 2 sync after App 1 motion", |_| {
+        sync2.load(Ordering::Acquire)
+    });
+    assert!(
+        h.extra_apps[extra_idx].state.touch_events.is_empty(),
+        "App 2 must not receive empty frame for App 1 touch events: {:?}",
+        h.extra_apps[extra_idx].state.touch_events
+    );
+    h.app.state.touch_events.clear();
+
+    // 3. `SerialMap` roundtrip: touch-initiated `xdg_toplevel.move` and
+    //    `xdg_popup.grab` arrive on `MockHost` with the original host serials!
+    h.app.request_toplevel_move(&tl_a, remote_serial_a);
+    let popup = h.app.create_grabbed_popup(
+        &tl_a.xdg_surface,
+        PopupPlacement {
+            width: 80,
+            height: 60,
+            anchor_x: 10,
+            anchor_y: 10,
+            anchor_w: 20,
+            anchor_h: 20,
+            offset_x: 0,
+            offset_y: 0,
+        },
+        remote_serial_sub,
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives touch-initiated move and popup grab with original host serials",
+        |h| !h.host.state.move_requests.is_empty() && !h.host.state.popup_grabs.is_empty(),
+    );
+    assert_eq!(
+        h.host.state.move_requests,
+        vec![(host_a.id(), host_serial_a)]
+    );
+    assert_eq!(h.host.state.popup_grabs[0].1, host_serial_sub);
+    popup.xdg_popup.destroy();
+    popup.xdg_surface.destroy();
+    popup.surface.destroy();
+    h.app.flush();
+
+    // 4. Post-frame `wl_touch.cancel` delivers Cancel to BOTH App 1 (slot 0)
+    //    and App 2 (slot 2), and touch input recovers cleanly afterwards.
+    h.host.touch_cancel(&host_a);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "both apps receive post-frame wl_touch.cancel",
+        |h| {
+            h.app.state.touch_events == vec![AppTouchEvent::Cancel]
+                && h.extra_apps[extra_idx].state.touch_events == vec![AppTouchEvent::Cancel]
+                && h.server.state().active_touch_slot_count() == 0
+        },
+    );
+    h.app.state.touch_events.clear();
+    h.extra_apps[extra_idx].state.touch_events.clear();
+
+    let _ = h.host.touch_down(&host_a, 1050, 0, 11.0, 22.0);
+    let _ = h.host.touch_up(&host_a, 1050, 0);
+    h.host.touch_frame(&host_a);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App 1 receives post-cancel touch down+up+frame",
+        |h| h.app.state.touch_events.len() == 3,
+    );
+    assert!(matches!(
+        h.app.state.touch_events.as_slice(),
+        [
+            AppTouchEvent::Down { id: 0, .. },
+            AppTouchEvent::Up { id: 0, .. },
+            AppTouchEvent::Frame,
+        ]
+    ));
+
+    sub_a.subsurface.destroy();
+    sub_a.surface.destroy();
+    tl_a.destroy();
+    tl_b.destroy();
+    drop(buf_sub);
+    drop(buf_a);
+    drop(buf_b);
+    h.app.flush();
+    h.extra_apps[extra_idx].flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down windows cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wl_touch_dynamic_capability_and_reconnect() {
+    // 1. Start on a non-touch host: neither `wprsd` nor `RemoteApp` advertises
+    //    `Capability::Touch`, while normal `wl_pointer` input works cleanly.
+    let mut h = E2eHarness::with_mock_host(
+        "wl-touch-dynamic-lifecycle",
+        ClientOptions::default(),
+        MockHost::with_touch(false),
+    );
+    assert!(!h.server.state().has_touch_capability());
+    assert!(!h.app.state.has_touch_capability);
+    assert!(!h.app.state.has_touch());
+    assert_eq!(h.host_touch_resource_count(), 0);
+
+    let frame = make_pattern_frame(160, 120, 61);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "Dynamic Touch Window",
+        "org.wprs.e2e.touch.dynamic",
+        None,
+        160,
+        120,
+        &frame,
+    );
+    let host_surface = h.host.toplevel_surface(0);
+    let app_surface_id = toplevel.surface.id();
+
+    h.host.pointer_motion(&host_surface, 20.0, 30.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "normal pointer works when host omits touch",
+        |h| {
+            h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Enter { surface_id, .. } if *surface_id == app_surface_id
+                )
+            })
+        },
+    );
+
+    // 2. Dynamically enable `Capability::Touch` on `MockHost`: `wprsc` binds
+    //    `wl_touch`, `wprsd` advertises `Capability::Touch`, and `RemoteApp`
+    //    binds `wl_touch` and receives touch events.
+    h.host.add_touch();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "dynamic Capability::Touch propagates end-to-end",
+        |h| {
+            h.host_touch_resource_count() == 1
+                && h.server.state().has_touch_capability()
+                && h.app.state.has_touch_capability
+                && h.app.state.has_touch()
+        },
+    );
+    let _ = h.host.touch_down(&host_surface, 2000, 0, 15.0, 25.0);
+    h.host.touch_frame(&host_surface);
+    h.pump_until(DEFAULT_TIMEOUT, "App receives dynamic touch down", |h| {
+        h.app.state.touch_events.len() == 2
+    });
+    h.app.state.touch_events.clear();
+
+    // 3. Dynamically removing `Capability::Touch` cancels active touch, drops
+    //    `Capability::Touch` on `wprsd`/`RemoteApp`, and releases host `wl_touch`.
+    h.host.remove_touch();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "dynamic remove_touch cancels and drops Capability::Touch end-to-end",
+        |h| {
+            h.host_touch_resource_count() == 0
+                && !h.server.state().has_touch_capability()
+                && !h.app.state.has_touch_capability
+                && !h.app.state.has_touch()
+                && h.app.state.touch_events == vec![AppTouchEvent::Cancel]
+        },
+    );
+    h.app.state.touch_events.clear();
+
+    // 4. Re-enable touch, touch down, then detach `wprsc`: App receives Cancel
+    //    and loses `Capability::Touch`. Reconnect to a non-touch host (stays
+    //    absent), then reconnect to a touch host (re-advertises and forwards).
+    h.host.add_touch();
+    h.pump_until(DEFAULT_TIMEOUT, "touch re-enabled before detach", |h| {
+        h.host_touch_resource_count() == 1
+            && h.app.state.has_touch_capability
+            && h.app.state.has_touch()
+    });
+    let _ = h.host.touch_down(&host_surface, 2030, 2, 5.0, 6.0);
+    h.host.touch_frame(&host_surface);
+    h.pump_until(DEFAULT_TIMEOUT, "App receives pre-detach touch down", |h| {
+        h.app.state.touch_events.len() == 2
+    });
+    h.app.state.touch_events.clear();
+
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "detach cancels active touch and removes Capability::Touch",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && !h.server.state().has_touch_capability()
+                && h.server.state().active_touch_slot_count() == 0
+                && !h.app.state.has_touch_capability
+                && !h.app.state.has_touch()
+                && h.app.state.touch_events == vec![AppTouchEvent::Cancel]
+        },
+    );
+    h.app.state.touch_events.clear();
+
+    // Reconnect to a non-touch host: capability remains absent.
+    h.reconnect_client_on_host(ClientOptions::default(), MockHost::with_touch(false));
+    h.pump_until(DEFAULT_TIMEOUT, "toplevel resyncs on non-touch host", |h| {
+        h.host.toplevel_count() == 1 && h.host.toplevel_buffer(0).is_some()
+    });
+    h.roundtrip_app();
+    assert!(!h.server.state().has_touch_capability());
+    assert!(!h.app.state.has_touch_capability);
+    assert!(!h.app.state.has_touch());
+
+    // Disconnect and reconnect to a touch-capable host: capability re-appears
+    // and multi-touch forwarding resumes cleanly.
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd detaches before touch reconnect",
+        |h| !h.server.state().serializer.other_end_connected(),
+    );
+    h.reconnect_client_on_host(ClientOptions::default(), MockHost::with_touch(true));
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "toplevel and touch capability resync on touch host",
+        |h| {
+            h.host.toplevel_count() == 1
+                && h.host.toplevel_buffer(0).is_some()
+                && h.host_touch_resource_count() == 1
+                && h.server.state().has_touch_capability()
+                && h.app.state.has_touch_capability
+                && h.app.state.has_touch()
+        },
+    );
+    let new_host_surface = h.host.toplevel_surface(0);
+    let _ = h.host.touch_down(&new_host_surface, 2040, 0, 12.0, 34.0);
+    let _ = h.host.touch_up(&new_host_surface, 2040, 0);
+    h.host.touch_frame(&new_host_surface);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App receives post-reconnect touch down+up+frame",
+        |h| h.app.state.touch_events.len() == 3,
+    );
+    assert!(matches!(
+        h.app.state.touch_events.as_slice(),
+        [
+            AppTouchEvent::Down { id: 0, x, y, .. },
+            AppTouchEvent::Up { id: 0, .. },
+            AppTouchEvent::Frame,
+        ] if (*x, *y) == (12.0, 34.0)
+    ));
 
     toplevel.destroy();
     h.app.flush();

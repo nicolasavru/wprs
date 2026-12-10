@@ -118,6 +118,7 @@ pub enum Event {
     PointerRelativeMotion(wayland::PointerRelativeMotionEvent),
     PointerGesture(wayland::PointerGestureEvent),
     PointerConstraint(wayland::PointerConstraintEvent),
+    Touch(wayland::TouchEvent),
     TextInput(wayland::TextInputEvent),
     KeyboardEvent(wayland::KeyboardEvent),
     Toplevel(xdg_shell::ToplevelEvent),
