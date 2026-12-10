@@ -35,6 +35,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_shm;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::Type as ClientContentType;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape as ClientCursorShape;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1;
+use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ClientDecoMode;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel as client_xdg_toplevel;
 use wprs::client::ClientOptions;
@@ -48,6 +49,10 @@ use wprs::serialization::wayland::PointerConstraintLifetime;
 use wprs::serialization::wayland::RectangleKind;
 use wprs::serialization::wayland::Region;
 use wprs::serialization::wayland::SinglePixelBuffer;
+use wprs::serialization::wayland::TextInputChangeCause;
+use wprs::serialization::wayland::TextInputContentPurpose;
+use wprs::serialization::wayland::TextInputContentType;
+use wprs::serialization::wayland::TextInputSurroundingText;
 use wprs::serialization::wayland::ToplevelIcon;
 use wprs::serialization::wayland::ToplevelIconBuffer;
 
@@ -64,6 +69,7 @@ use crate::remote_app::AppPointerGestureEvent;
 use crate::remote_app::AppRelativePointerEvent;
 use crate::remote_app::AppSelectionFocusEvent;
 use crate::remote_app::AppShmBuffer;
+use crate::remote_app::AppTextInputEvent;
 use crate::remote_app::AppToplevel;
 use crate::remote_app::PopupPlacement;
 
@@ -6096,6 +6102,431 @@ fn e2e_zwp_pointer_constraints_v1_missing_global_graceful_noop() {
     );
     assert!(h.app.state.pointer_constraint_events.is_empty());
     assert_eq!(h.host.state.pc_created, 0);
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_text_input_v3_roundtrip_multi_app_serial_and_reconnect() {
+    let mut h = E2eHarness::with_mock_host(
+        "text-input-v3-roundtrip",
+        ClientOptions::default(),
+        MockHost::with_text_input(true),
+    );
+    assert_eq!(h.host.state.ti_created, 1);
+
+    // 1. Map App 1 and App 2 (two separate Wayland clients with independent
+    //    `zwp_text_input_v3` commit counters).
+    let frame1 = make_pattern_frame(160, 120, 191);
+    let (tl1, _buf1) = map_initial_toplevel(
+        &mut h,
+        "IME App 1",
+        "org.wprs.e2e.text_input.app1",
+        None,
+        160,
+        120,
+        &frame1,
+    );
+    let host_surf1 = h.host.toplevel_surface(0);
+    let app1_surf_id = tl1.surface.id();
+    let ti1 = h.app.get_text_input(1);
+    h.roundtrip_app();
+
+    let extra_idx = h.add_extra_remote_app();
+    let frame2 = make_pattern_frame(160, 120, 193);
+    let tl2 =
+        h.extra_apps[extra_idx].create_toplevel("IME App 2", "org.wprs.e2e.text_input.app2", None);
+    let tl2_xdg_id = tl2.xdg_surface.id();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App 2 receives initial toplevel configure",
+        |h| {
+            h.extra_apps[extra_idx]
+                .state
+                .toplevel_configures
+                .iter()
+                .any(|cfg| cfg.xdg_surface_id == tl2_xdg_id)
+        },
+    );
+    let tl2_serial = h.extra_apps[extra_idx]
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == tl2_xdg_id)
+        .unwrap()
+        .serial;
+    let buf2 =
+        h.extra_apps[extra_idx].create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame2);
+    tl2.xdg_surface.ack_configure(tl2_serial);
+    tl2.xdg_surface.set_window_geometry(0, 0, 160, 120);
+    tl2.surface.attach(Some(&buf2.wl_buffer), 0, 0);
+    tl2.surface.damage_buffer(0, 0, 160, 120);
+    tl2.surface.commit();
+    h.extra_apps[extra_idx].flush();
+    h.pump_until(DEFAULT_TIMEOUT, "App 2 toplevel mapped on host", |h| {
+        h.host.toplevel_count() == 2 && h.host.toplevel_buffer(1).is_some()
+    });
+    let host_surf2 = h.host.toplevel_surface(1);
+    let app2_surf_id = tl2.surface.id();
+    let ti2 = h.extra_apps[extra_idx].get_text_input(2);
+    let sync2 = h.extra_apps[extra_idx].start_sync();
+    h.pump_until(DEFAULT_TIMEOUT, "App 2 get_text_input synced", |_| {
+        sync2.load(Ordering::Acquire)
+    });
+
+    // 2. Host enters App 1 -> ONLY App 1 receives `enter(surf1)`.
+    h.host.send_text_input_enter(&host_surf1);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App 1 receives zwp_text_input_v3.enter",
+        |h| {
+            h.app.state.text_input_events
+                == vec![AppTextInputEvent::Enter {
+                    tag: 1,
+                    surface_id: app1_surf_id.clone(),
+                }]
+        },
+    );
+    assert!(h.extra_apps[extra_idx].state.text_input_events.is_empty());
+
+    // 3. App 1 enables with UTF-8 surrounding text, change cause, content type,
+    //    and cursor rectangle (App 1 local serial = 1, host serial = 1), then
+    //    commits an incremental cursor rectangle update (App 1 local serial = 2,
+    //    host serial = 2) WITHOUT triggering a second host `enable()`.
+    ti1.enable();
+    ti1.set_surrounding_text("hello 世界".to_string(), 12, 6);
+    ti1.set_text_change_cause(zwp_text_input_v3::ChangeCause::Other);
+    ti1.set_content_type(
+        zwp_text_input_v3::ContentHint::Spellcheck
+            | zwp_text_input_v3::ContentHint::AutoCapitalization,
+        zwp_text_input_v3::ContentPurpose::Email,
+    );
+    ti1.set_cursor_rectangle(10, 20, 2, 18);
+    ti1.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives App 1 initial Enable commit",
+        |h| h.host.state.ti_commits.len() == 1,
+    );
+    let c1 = &h.host.state.ti_commits[0];
+    assert_eq!(c1.commit_serial, 1);
+    assert!(c1.enabled);
+    assert!(c1.enable_called);
+    assert_eq!(
+        c1.surrounding_text,
+        Some(TextInputSurroundingText {
+            text: "hello 世界".to_string(),
+            cursor: 12,
+            anchor: 6,
+        })
+    );
+    assert_eq!(c1.text_change_cause, Some(TextInputChangeCause::Other));
+    assert_eq!(
+        c1.content_type,
+        Some(TextInputContentType {
+            hint: (zwp_text_input_v3::ContentHint::Spellcheck
+                | zwp_text_input_v3::ContentHint::AutoCapitalization)
+                .bits(),
+            purpose: TextInputContentPurpose::Email,
+        })
+    );
+    assert_eq!(
+        c1.cursor_rectangle,
+        Some(WireRectangle {
+            loc: (10, 20).into(),
+            size: (2, 18).into(),
+        })
+    );
+
+    ti1.set_cursor_rectangle(24, 20, 2, 18);
+    ti1.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives App 1 incremental Update commit",
+        |h| h.host.state.ti_commits.len() == 2,
+    );
+    let c2 = &h.host.state.ti_commits[1];
+    assert_eq!(c2.commit_serial, 2);
+    assert!(c2.enabled);
+    assert!(
+        !c2.enable_called,
+        "Incremental Update must not call enable()"
+    );
+    assert_eq!(h.host.state.ti_enable_calls, 1);
+    assert_eq!(
+        c2.cursor_rectangle,
+        Some(WireRectangle {
+            loc: (24, 20).into(),
+            size: (2, 18).into(),
+        })
+    );
+
+    // 4. Host sends preedit + `done(2)` -> App 1 receives `Preedit` + `Done(2)`.
+    h.app.state.text_input_events.clear();
+    h.host
+        .send_text_input_done(&host_surf1, Some((Some("にほん"), 0, 9)), None, None, 2);
+    h.pump_until(DEFAULT_TIMEOUT, "App 1 receives Preedit and Done(2)", |h| {
+        h.app.state.text_input_events.len() == 2
+    });
+    assert_eq!(
+        h.app.state.text_input_events,
+        vec![
+            AppTextInputEvent::Preedit {
+                tag: 1,
+                text: Some("にほん".to_string()),
+                cursor_begin: 0,
+                cursor_end: 9,
+            },
+            AppTextInputEvent::Done { tag: 1, serial: 2 },
+        ]
+    );
+
+    // 5. Switch focus from App 1 to App 2: App 2 enables with local serial = 1
+    //    while host serial advances to 3! Host sends atomic preedit + commit +
+    //    delete + `done(3)` -> App 2 MUST receive `Done { serial: 1 }`!
+    h.app.state.text_input_events.clear();
+    h.host.send_text_input_leave(&host_surf1);
+    h.host.send_text_input_enter(&host_surf2);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App 1 receives Leave and App 2 receives Enter",
+        |h| {
+            h.app.state.text_input_events
+                == vec![AppTextInputEvent::Leave {
+                    tag: 1,
+                    surface_id: app1_surf_id.clone(),
+                }]
+                && h.extra_apps[extra_idx].state.text_input_events
+                    == vec![AppTextInputEvent::Enter {
+                        tag: 2,
+                        surface_id: app2_surf_id.clone(),
+                    }]
+        },
+    );
+
+    ti2.enable();
+    ti2.set_surrounding_text("ab".to_string(), 2, 2);
+    ti2.commit();
+    h.extra_apps[extra_idx].flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives App 2 Enable commit at host serial 3",
+        |h| h.host.state.ti_commits.len() == 3,
+    );
+    assert_eq!(h.host.state.ti_commits[2].commit_serial, 3);
+    assert!(h.host.state.ti_commits[2].enable_called);
+
+    h.extra_apps[extra_idx].state.text_input_events.clear();
+    h.host.send_text_input_done(
+        &host_surf2,
+        Some((None, 0, 0)),
+        Some(Some("日本")),
+        Some((2, 1)),
+        3,
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App 2 receives atomic IME batch with translated local serial 1",
+        |h| h.extra_apps[extra_idx].state.text_input_events.len() == 4,
+    );
+    assert_eq!(
+        h.extra_apps[extra_idx].state.text_input_events,
+        vec![
+            AppTextInputEvent::Preedit {
+                tag: 2,
+                text: None,
+                cursor_begin: 0,
+                cursor_end: 0,
+            },
+            AppTextInputEvent::CommitString {
+                tag: 2,
+                text: Some("日本".to_string()),
+            },
+            AppTextInputEvent::DeleteSurrounding {
+                tag: 2,
+                before_length: 2,
+                after_length: 1,
+            },
+            AppTextInputEvent::Done { tag: 2, serial: 1 },
+        ]
+    );
+
+    // 6. `disconnect_client()` destroys host `zwp_text_input_v3` and manager
+    //    cleanly and sends `leave` to App 2; reconnecting on a fresh host
+    //    resets host serial to 1 while App 2's local serial advances to 2!
+    h.extra_apps[extra_idx].state.text_input_events.clear();
+    h.disconnect_client();
+    h.host.dispatch();
+    assert_eq!(h.host.state.ti_destroyed, 1);
+    assert_eq!(h.host.state.ti_manager_destroyed, 1);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App 2 receives Leave on wprsc disconnect",
+        |h| {
+            h.extra_apps[extra_idx].state.text_input_events
+                == vec![AppTextInputEvent::Leave {
+                    tag: 2,
+                    surface_id: app2_surf_id.clone(),
+                }]
+        },
+    );
+
+    h.reconnect_client_on_host(ClientOptions::default(), MockHost::with_text_input(true));
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host receives both resynced toplevels",
+        |h| h.host.toplevel_count() == 2,
+    );
+    let fresh_app2_idx = (0..h.host.toplevel_count())
+        .find(|&idx| h.host.toplevel_app_id(idx).as_deref() == Some("org.wprs.e2e.text_input.app2"))
+        .expect("Fresh host must resync App 2 toplevel.");
+    let fresh_host_surf2 = h.host.toplevel_surface(fresh_app2_idx);
+
+    h.extra_apps[extra_idx].state.text_input_events.clear();
+    h.host.send_text_input_enter(&fresh_host_surf2);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App 2 receives Enter on fresh host after reconnect",
+        |h| {
+            h.extra_apps[extra_idx].state.text_input_events
+                == vec![AppTextInputEvent::Enter {
+                    tag: 2,
+                    surface_id: app2_surf_id.clone(),
+                }]
+        },
+    );
+
+    ti2.enable();
+    ti2.commit();
+    h.extra_apps[extra_idx].flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host receives App 2 Enable commit at fresh host serial 1",
+        |h| h.host.state.ti_commits.len() == 1,
+    );
+    assert_eq!(h.host.state.ti_commits[0].commit_serial, 1);
+
+    h.extra_apps[extra_idx].state.text_input_events.clear();
+    h.host
+        .send_text_input_done(&fresh_host_surf2, None, Some(Some("reconnected")), None, 1);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "App 2 receives post-reconnect IME commit with translated local serial 2",
+        |h| h.extra_apps[extra_idx].state.text_input_events.len() == 2,
+    );
+    assert_eq!(
+        h.extra_apps[extra_idx].state.text_input_events,
+        vec![
+            AppTextInputEvent::CommitString {
+                tag: 2,
+                text: Some("reconnected".to_string()),
+            },
+            AppTextInputEvent::Done { tag: 2, serial: 2 },
+        ]
+    );
+
+    ti1.destroy();
+    ti2.destroy();
+    tl1.destroy();
+    tl2.destroy();
+    drop(buf2);
+    h.app.flush();
+    h.extra_apps[extra_idx].flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host tears down windows cleanly",
+        |h| h.host.toplevel_count() == 0,
+    );
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_text_input_v3_missing_global_graceful_noop() {
+    const KEY_A: u32 = 30;
+
+    let mut h = E2eHarness::with_mock_host(
+        "text-input-v3-absent",
+        ClientOptions::default(),
+        MockHost::with_text_input(false),
+    );
+    assert_eq!(h.host.state.ti_created, 0);
+
+    let frame = make_pattern_frame(160, 120, 197);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "No Text Input Global Window",
+        "org.wprs.e2e.text_input.absent",
+        None,
+        160,
+        120,
+        &frame,
+    );
+    let host_surface = h.host.toplevel_surface(0);
+    let app_surface_id = toplevel.surface.id();
+
+    let ti = h.app.get_text_input(1);
+    ti.enable();
+    ti.set_surrounding_text("graceful noop".to_string(), 13, 13);
+    ti.set_text_change_cause(zwp_text_input_v3::ChangeCause::InputMethod);
+    ti.set_content_type(
+        zwp_text_input_v3::ContentHint::None,
+        zwp_text_input_v3::ContentPurpose::Normal,
+    );
+    ti.set_cursor_rectangle(0, 0, 1, 16);
+    ti.commit();
+    ti.disable();
+    ti.commit();
+    ti.destroy();
+    h.app.flush();
+    h.roundtrip_app();
+
+    // Normal `wl_keyboard` input keeps working cleanly when host omits the global.
+    h.host.keyboard_focus(Some(&host_surface));
+    h.host.keyboard_key(KEY_A, true);
+    h.host.keyboard_key(KEY_A, false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "normal wl_keyboard events work when host omits zwp_text_input_manager_v3",
+        |h| {
+            h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface_id
+                )
+            }) && h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Key {
+                        key: KEY_A,
+                        pressed: true,
+                        ..
+                    }
+                )
+            }) && h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Key {
+                        key: KEY_A,
+                        pressed: false,
+                        ..
+                    }
+                )
+            })
+        },
+    );
+    assert!(h.app.state.text_input_events.is_empty());
+    assert_eq!(h.host.state.ti_created, 0);
 
     toplevel.destroy();
     h.app.flush();

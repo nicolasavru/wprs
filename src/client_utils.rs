@@ -22,13 +22,17 @@ use crate::constants;
 use crate::serialization::geometry::Rectangle;
 
 #[derive(Debug)]
-pub(crate) struct SeatObject<P, D = ()> {
-    pub(crate) seat: WlSeat,
+pub(crate) struct SeatObject<P, D = (), T = ()> {
+    // Child proxies declared ahead of `seat` so RAII drops destroy
+    // seat-derived objects (`zwp_text_input_v3`, `wl_pointer`, data devices)
+    // before `seat` drops.
     pub(crate) keyboard: Option<WlKeyboard>,
     pub(crate) pointer: Option<P>,
     pub(crate) data_device: DataDevice,
     pub(crate) primary_selection_device: Option<PrimarySelectionDevice>,
     pub(crate) data_control_device: Option<D>,
+    pub(crate) text_input: Option<T>,
+    pub(crate) seat: WlSeat,
 }
 
 /// Accumulated buffer-space surface damage. `Full` stays sticky until

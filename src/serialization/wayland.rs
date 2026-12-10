@@ -950,6 +950,313 @@ impl PointerConstraintEvent {
     }
 }
 
+/// Maximum UTF-8 byte length accepted for `zwp_text_input_v3` strings
+/// (`surrounding_text`, `preedit_string`, and `commit_string`) per protocol
+/// specification to stay safely inside Wayland's 4096-byte wire message limit.
+pub const MAX_TEXT_INPUT_STRING_LEN: usize = 4000;
+
+/// Valid `zwp_text_input_v3::content_hint` bitmask in protocol version 1
+/// (`completion` `0x001` through `multiline` `0x200`).
+pub const TEXT_INPUT_CONTENT_HINT_V1_MASK: u32 = 0x3ff;
+
+/// Monotonic identifier for a remote `zwp_text_input_v3` resource on `wprsd`.
+#[derive(
+    Debug, Copy, Clone, Hash, Eq, PartialEq, Ord, PartialOrd, Archive, Deserialize, Serialize,
+)]
+pub struct TextInputId(pub u64);
+
+/// Returns `Some(text)` when `text` is within [`MAX_TEXT_INPUT_STRING_LEN`]
+/// bytes and contains no interior NUL bytes (empty strings are valid).
+pub fn sanitize_text_input_string(text: String) -> Option<String> {
+    (text.len() <= MAX_TEXT_INPUT_STRING_LEN && !text.contains('\0')).then_some(text)
+}
+
+#[derive(Debug, Default, Copy, Clone, Hash, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum TextInputChangeCause {
+    #[default]
+    InputMethod,
+    Other,
+}
+
+#[derive(Debug, Default, Copy, Clone, Hash, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum TextInputContentPurpose {
+    #[default]
+    Normal,
+    Alpha,
+    Digits,
+    Number,
+    Phone,
+    Url,
+    Email,
+    Name,
+    Password,
+    Pin,
+    Date,
+    Time,
+    Datetime,
+    Terminal,
+}
+
+#[derive(Debug, Default, Copy, Clone, Hash, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct TextInputContentType {
+    pub hint: u32,
+    pub purpose: TextInputContentPurpose,
+}
+
+impl TextInputContentType {
+    #[inline]
+    pub const fn sanitized(self) -> Self {
+        Self {
+            hint: self.hint & TEXT_INPUT_CONTENT_HINT_V1_MASK,
+            purpose: self.purpose,
+        }
+    }
+}
+
+/// Validated `zwp_text_input_v3.set_surrounding_text` payload.
+#[derive(Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct TextInputSurroundingText {
+    pub text: String,
+    pub cursor: u32,
+    pub anchor: u32,
+}
+
+impl TextInputSurroundingText {
+    /// Validates `text` (`<= MAX_TEXT_INPUT_STRING_LEN`, no NUL) and UTF-8
+    /// char-boundary byte offsets `0 <= cursor, anchor <= text.len()`.
+    pub fn sanitize(text: String, cursor: i32, anchor: i32) -> Option<Self> {
+        let text = sanitize_text_input_string(text)?;
+        let cursor = usize::try_from(cursor).ok()?;
+        let anchor = usize::try_from(anchor).ok()?;
+        if cursor > text.len()
+            || anchor > text.len()
+            || !text.is_char_boundary(cursor)
+            || !text.is_char_boundary(anchor)
+        {
+            return None;
+        }
+        Some(Self {
+            text,
+            cursor: cursor as u32,
+            anchor: anchor as u32,
+        })
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let cursor = self.cursor as usize;
+        let anchor = self.anchor as usize;
+        self.text.len() <= MAX_TEXT_INPUT_STRING_LEN
+            && !self.text.contains('\0')
+            && cursor <= self.text.len()
+            && anchor <= self.text.len()
+            && self.text.is_char_boundary(cursor)
+            && self.text.is_char_boundary(anchor)
+    }
+}
+
+impl fmt::Debug for TextInputSurroundingText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TextInputSurroundingText")
+            .field(
+                "text",
+                if args::get_log_priv_data() {
+                    &self.text as &dyn fmt::Debug
+                } else {
+                    &"<redacted>"
+                },
+            )
+            .field("len", &self.text.len())
+            .field("cursor", &self.cursor)
+            .field("anchor", &self.anchor)
+            .finish()
+    }
+}
+
+/// Double-buffered `zwp_text_input_v3` client state fields committed on
+/// `zwp_text_input_v3.commit`.
+#[derive(Debug, Default, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct TextInputStateUpdate {
+    pub surrounding_text: Option<TextInputSurroundingText>,
+    pub text_change_cause: Option<TextInputChangeCause>,
+    pub content_type: Option<TextInputContentType>,
+    pub cursor_rectangle: Option<Rectangle<i32>>,
+}
+
+impl TextInputStateUpdate {
+    pub fn is_valid(&self) -> bool {
+        self.surrounding_text
+            .as_ref()
+            .is_none_or(TextInputSurroundingText::is_valid)
+            && self
+                .cursor_rectangle
+                .is_none_or(|r| r.size.w >= 0 && r.size.h >= 0)
+    }
+}
+
+/// Committed transition for a remote `zwp_text_input_v3`.
+#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum TextInputCommitAction {
+    /// Remote client called `enable` (resetting prior IME state), optional
+    /// field setters, and `commit`.
+    Enable(TextInputStateUpdate),
+    /// Remote client updated state while already enabled and called `commit`
+    /// without `enable` (preserving active IME composition).
+    Update(TextInputStateUpdate),
+    /// Remote client called `disable` and `commit`.
+    Disable,
+}
+
+/// `zwp_text_input_v3` requests forwarded from `wprsd` to `wprsc`.
+#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum TextInputRequest {
+    Commit {
+        id: TextInputId,
+        surface: ClientSurface,
+        commit_serial: u32,
+        action: TextInputCommitAction,
+    },
+    /// Sent when an enabled remote `zwp_text_input_v3` or its focused surface
+    /// is destroyed so `wprsc` disables the host IME immediately.
+    Deactivate { id: TextInputId },
+}
+
+/// Validated `zwp_text_input_v3.preedit_string` payload.
+#[derive(Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct TextInputPreedit {
+    pub text: Option<String>,
+    pub cursor_begin: i32,
+    pub cursor_end: i32,
+}
+
+impl TextInputPreedit {
+    /// Validates optional `text` (`<= MAX_TEXT_INPUT_STRING_LEN`, no NUL) and
+    /// cursor offsets (either both `-1` to hide the cursor, or valid UTF-8
+    /// char-boundary byte offsets in `0..=text.len()`).
+    pub fn sanitize(text: Option<String>, cursor_begin: i32, cursor_end: i32) -> Option<Self> {
+        let text = match text {
+            Some(s) => Some(sanitize_text_input_string(s)?),
+            None => None,
+        };
+        let preedit = Self {
+            text,
+            cursor_begin,
+            cursor_end,
+        };
+        preedit.is_valid().then_some(preedit)
+    }
+
+    pub fn is_valid(&self) -> bool {
+        if let Some(text) = &self.text
+            && (text.len() > MAX_TEXT_INPUT_STRING_LEN || text.contains('\0'))
+        {
+            return false;
+        }
+        if self.cursor_begin == -1 && self.cursor_end == -1 {
+            return true;
+        }
+        let s = self.text.as_deref().unwrap_or("");
+        let (Ok(begin), Ok(end)) = (
+            usize::try_from(self.cursor_begin),
+            usize::try_from(self.cursor_end),
+        ) else {
+            return false;
+        };
+        begin <= s.len() && end <= s.len() && s.is_char_boundary(begin) && s.is_char_boundary(end)
+    }
+}
+
+impl fmt::Debug for TextInputPreedit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TextInputPreedit")
+            .field(
+                "text",
+                if args::get_log_priv_data() {
+                    &self.text as &dyn fmt::Debug
+                } else if self.text.is_some() {
+                    &"Some(<redacted>)"
+                } else {
+                    &"None"
+                },
+            )
+            .field("len", &self.text.as_ref().map(String::len))
+            .field("cursor_begin", &self.cursor_begin)
+            .field("cursor_end", &self.cursor_end)
+            .finish()
+    }
+}
+
+/// Validated `zwp_text_input_v3.commit_string` payload.
+#[derive(Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct TextInputCommitString(pub Option<String>);
+
+impl TextInputCommitString {
+    pub fn sanitize(text: Option<String>) -> Option<Self> {
+        match text {
+            Some(s) => sanitize_text_input_string(s).map(|s| Self(Some(s))),
+            None => Some(Self(None)),
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|s| s.len() <= MAX_TEXT_INPUT_STRING_LEN && !s.contains('\0'))
+    }
+}
+
+impl fmt::Debug for TextInputCommitString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TextInputCommitString")
+            .field(
+                "text",
+                if args::get_log_priv_data() {
+                    &self.0 as &dyn fmt::Debug
+                } else if self.0.is_some() {
+                    &"Some(<redacted>)"
+                } else {
+                    &"None"
+                },
+            )
+            .field("len", &self.0.as_ref().map(String::len))
+            .finish()
+    }
+}
+
+/// Validated `zwp_text_input_v3.delete_surrounding_text` payload.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct TextInputDeleteSurrounding {
+    pub before_length: u32,
+    pub after_length: u32,
+}
+
+/// Atomic double-buffered `zwp_text_input_v3` batch flushed by `done(serial)`.
+#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct TextInputDone {
+    pub target_id: TextInputId,
+    pub serial: u32,
+    pub preedit: Option<TextInputPreedit>,
+    pub commit_string: Option<TextInputCommitString>,
+    pub delete_surrounding: Option<TextInputDeleteSurrounding>,
+}
+
+impl TextInputDone {
+    pub fn is_valid(&self) -> bool {
+        self.preedit.as_ref().is_none_or(TextInputPreedit::is_valid)
+            && self
+                .commit_string
+                .as_ref()
+                .is_none_or(TextInputCommitString::is_valid)
+    }
+}
+
+/// `zwp_text_input_v3` events forwarded from `wprsc` to `wprsd`.
+#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum TextInputEvent {
+    Enter { surface: ClientSurface },
+    Leave { surface: ClientSurface },
+    Done(TextInputDone),
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum Transform {
     Normal,

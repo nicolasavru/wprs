@@ -22,6 +22,8 @@ use smithay::output::Subpixel as SmithaySubpixel;
 use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as SmithayContentType;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::Shape as SmithayCursorShape;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_pointer_constraints_v1::Lifetime as SmithayPointerConstraintLifetime;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ChangeCause as SmithayTextInputChangeCause;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ContentPurpose as SmithayTextInputContentPurpose;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgToplevelState;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::Mode as KdeDecorationMode;
@@ -65,6 +67,8 @@ use crate::serialization::wayland::RegionRect;
 use crate::serialization::wayland::SinglePixelBuffer;
 use crate::serialization::wayland::Subpixel;
 use crate::serialization::wayland::SurfaceState;
+use crate::serialization::wayland::TextInputChangeCause;
+use crate::serialization::wayland::TextInputContentPurpose;
 use crate::serialization::wayland::Transform;
 use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
@@ -646,6 +650,38 @@ impl TryFromSmithay<SmithayPointerConstraintLifetime> for PointerConstraintLifet
             SmithayPointerConstraintLifetime::Oneshot => Ok(Self::Oneshot),
             SmithayPointerConstraintLifetime::Persistent => Ok(Self::Persistent),
             _ => bail!("Unknown pointer constraint lifetime {lifetime:?}."),
+        }
+    }
+}
+
+impl FromSmithay<SmithayTextInputChangeCause> for TextInputChangeCause {
+    fn from_smithay(cause: SmithayTextInputChangeCause) -> Self {
+        match cause {
+            SmithayTextInputChangeCause::InputMethod => Self::InputMethod,
+            SmithayTextInputChangeCause::Other => Self::Other,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl FromSmithay<SmithayTextInputContentPurpose> for TextInputContentPurpose {
+    fn from_smithay(purpose: SmithayTextInputContentPurpose) -> Self {
+        match purpose {
+            SmithayTextInputContentPurpose::Normal => Self::Normal,
+            SmithayTextInputContentPurpose::Alpha => Self::Alpha,
+            SmithayTextInputContentPurpose::Digits => Self::Digits,
+            SmithayTextInputContentPurpose::Number => Self::Number,
+            SmithayTextInputContentPurpose::Phone => Self::Phone,
+            SmithayTextInputContentPurpose::Url => Self::Url,
+            SmithayTextInputContentPurpose::Email => Self::Email,
+            SmithayTextInputContentPurpose::Name => Self::Name,
+            SmithayTextInputContentPurpose::Password => Self::Password,
+            SmithayTextInputContentPurpose::Pin => Self::Pin,
+            SmithayTextInputContentPurpose::Date => Self::Date,
+            SmithayTextInputContentPurpose::Time => Self::Time,
+            SmithayTextInputContentPurpose::Datetime => Self::Datetime,
+            SmithayTextInputContentPurpose::Terminal => Self::Terminal,
+            _ => Self::Normal,
         }
     }
 }

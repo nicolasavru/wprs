@@ -28,6 +28,9 @@ use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::Type as SctkContentType;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape as SctkCursorShape;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime as SctkPointerConstraintLifetime;
+use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ChangeCause as SctkTextInputChangeCause;
+use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ContentHint as SctkTextInputContentHint;
+use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ContentPurpose as SctkTextInputContentPurpose;
 use smithay_client_toolkit::seat::keyboard::RawModifiers as SctkRawModifiers;
 use smithay_client_toolkit::seat::keyboard::RepeatInfo as SctkRepeatInfo;
 use smithay_client_toolkit::seat::pointer::AxisScroll as SctkAxisScroll;
@@ -56,6 +59,10 @@ use crate::serialization::wayland::RectangleKind;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::RepeatInfo;
 use crate::serialization::wayland::Subpixel;
+use crate::serialization::wayland::TEXT_INPUT_CONTENT_HINT_V1_MASK;
+use crate::serialization::wayland::TextInputChangeCause;
+use crate::serialization::wayland::TextInputContentPurpose;
+use crate::serialization::wayland::TextInputContentType;
 use crate::serialization::wayland::Transform;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell::DecorationMode;
@@ -420,6 +427,47 @@ impl IntoSctk<SctkPointerConstraintLifetime> for PointerConstraintLifetime {
             Self::Oneshot => SctkPointerConstraintLifetime::Oneshot,
             Self::Persistent => SctkPointerConstraintLifetime::Persistent,
         }
+    }
+}
+
+impl IntoSctk<SctkTextInputChangeCause> for TextInputChangeCause {
+    fn into_sctk(self) -> SctkTextInputChangeCause {
+        match self {
+            Self::InputMethod => SctkTextInputChangeCause::InputMethod,
+            Self::Other => SctkTextInputChangeCause::Other,
+        }
+    }
+}
+
+impl IntoSctk<SctkTextInputContentPurpose> for TextInputContentPurpose {
+    fn into_sctk(self) -> SctkTextInputContentPurpose {
+        match self {
+            Self::Normal => SctkTextInputContentPurpose::Normal,
+            Self::Alpha => SctkTextInputContentPurpose::Alpha,
+            Self::Digits => SctkTextInputContentPurpose::Digits,
+            Self::Number => SctkTextInputContentPurpose::Number,
+            Self::Phone => SctkTextInputContentPurpose::Phone,
+            Self::Url => SctkTextInputContentPurpose::Url,
+            Self::Email => SctkTextInputContentPurpose::Email,
+            Self::Name => SctkTextInputContentPurpose::Name,
+            Self::Password => SctkTextInputContentPurpose::Password,
+            Self::Pin => SctkTextInputContentPurpose::Pin,
+            Self::Date => SctkTextInputContentPurpose::Date,
+            Self::Time => SctkTextInputContentPurpose::Time,
+            Self::Datetime => SctkTextInputContentPurpose::Datetime,
+            Self::Terminal => SctkTextInputContentPurpose::Terminal,
+        }
+    }
+}
+
+/// Client-side [`TextInputContentType`] helper decoding v1 `ContentHint` bits.
+pub trait TextInputContentTypeExt {
+    fn sctk_hint(self) -> SctkTextInputContentHint;
+}
+
+impl TextInputContentTypeExt for TextInputContentType {
+    fn sctk_hint(self) -> SctkTextInputContentHint {
+        SctkTextInputContentHint::from_bits_truncate(self.hint & TEXT_INPUT_CONTENT_HINT_V1_MASK)
     }
 }
 

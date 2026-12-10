@@ -63,6 +63,10 @@ use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zw
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1::ZwpRelativePointerV1 as ServerRp;
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1 as server_spb_mgr;
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1 as ServerSinglePixelManager;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3 as server_ti_mgr;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3::ZwpTextInputManagerV3 as ServerTiManager;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3 as server_ti;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ZwpTextInputV3 as ServerTi;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1 as server_primary_mgr;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 as ServerPrimaryManager;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1 as server_primary_device;
@@ -375,10 +379,42 @@ fn snapshot_mock_region(region: Option<ServerWlRegion>) -> Option<wayland::Regio
     })
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostTextInputLifecycleReq {
+    Create,
+    Destroy,
+    ManagerDestroy,
+    SeatRelease,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum HostTextInputReq {
+    Enable,
+    Disable,
+    SetSurroundingText {
+        text: String,
+        cursor: i32,
+        anchor: i32,
+    },
+    SetTextChangeCause(u32),
+    SetContentType {
+        hint: u32,
+        purpose: u32,
+    },
+    SetCursorRectangle {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    Commit,
+}
+
 #[derive(Default)]
 struct MockHostState {
     client: Option<ServerClient>,
     seat: Option<ServerWlSeat>,
+    seat_global: Option<ServerGlobalId>,
     pointer: Option<ServerWlPointer>,
     pointer_released: usize,
     pg_global: Option<ServerGlobalId>,
@@ -395,6 +431,10 @@ struct MockHostState {
     pc_set_regions: Vec<MockPcSetRegion>,
     pc_cursor_hints: Vec<MockPcCursorHint>,
     pc_lifecycle: Vec<HostPointerConstraintLifecycleReq>,
+    ti_global: Option<ServerGlobalId>,
+    ti_proxies: Vec<ServerTi>,
+    ti_lifecycle: Vec<HostTextInputLifecycleReq>,
+    ti_reqs: Vec<HostTextInputReq>,
     regions_created: usize,
     regions_destroyed: usize,
     cursor_set_has_surface: Vec<bool>,
@@ -1318,8 +1358,16 @@ impl ServerDispatch<ServerWlSeat, ()> for MockHostState {
         _dh: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        if let server_seat::Request::GetPointer { id } = request {
-            state.pointer = Some(data_init.init(id, ()));
+        match request {
+            server_seat::Request::GetPointer { id } => {
+                state.pointer = Some(data_init.init(id, ()));
+            },
+            server_seat::Request::Release => {
+                state
+                    .ti_lifecycle
+                    .push(HostTextInputLifecycleReq::SeatRelease);
+            },
+            _ => {},
         }
     }
 }
@@ -1654,6 +1702,107 @@ impl ServerDispatch<ServerPcConfined, u32> for MockHostState {
                     .push(HostPointerConstraintLifecycleReq::ConfinedDestroy(
                         surface_id,
                     ));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl GlobalDispatch<ServerTiManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerTiManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerTiManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerTiManager,
+        request: server_ti_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_ti_mgr::Request::GetTextInput { id, .. } => {
+                state.ti_lifecycle.push(HostTextInputLifecycleReq::Create);
+                state.ti_proxies.push(data_init.init(id, ()));
+            },
+            server_ti_mgr::Request::Destroy => {
+                state
+                    .ti_lifecycle
+                    .push(HostTextInputLifecycleReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerTi, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerTi,
+        request: server_ti::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_ti::Request::Enable => {
+                state.ti_reqs.push(HostTextInputReq::Enable);
+            },
+            server_ti::Request::Disable => {
+                state.ti_reqs.push(HostTextInputReq::Disable);
+            },
+            server_ti::Request::SetSurroundingText {
+                text,
+                cursor,
+                anchor,
+            } => {
+                state.ti_reqs.push(HostTextInputReq::SetSurroundingText {
+                    text,
+                    cursor,
+                    anchor,
+                });
+            },
+            server_ti::Request::SetTextChangeCause { cause } => {
+                state
+                    .ti_reqs
+                    .push(HostTextInputReq::SetTextChangeCause(cause.into()));
+            },
+            server_ti::Request::SetContentType { hint, purpose } => {
+                state.ti_reqs.push(HostTextInputReq::SetContentType {
+                    hint: hint.into(),
+                    purpose: purpose.into(),
+                });
+            },
+            server_ti::Request::SetCursorRectangle {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                state.ti_reqs.push(HostTextInputReq::SetCursorRectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+            },
+            server_ti::Request::Commit => {
+                state.ti_reqs.push(HostTextInputReq::Commit);
+            },
+            server_ti::Request::Destroy => {
+                state.ti_lifecycle.push(HostTextInputLifecycleReq::Destroy);
             },
             _ => {},
         }
@@ -2123,6 +2272,7 @@ impl ClientDndHarness {
         pointer_gestures_version: Option<u32>,
         advertise_relative_pointer: bool,
         advertise_pointer_constraints: bool,
+        advertise_text_input: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
@@ -2148,7 +2298,7 @@ impl ClientDndHarness {
                 dh.create_global::<MockHostState, ServerExtDcManager, _>(1, ());
             },
         }
-        dh.create_global::<MockHostState, ServerWlSeat, _>(7, ());
+        let seat_global = Some(dh.create_global::<MockHostState, ServerWlSeat, _>(7, ()));
         if let Some(version) = cursor_shape_version {
             dh.create_global::<MockHostState, ServerCursorShapeManager, _>(version, ());
         }
@@ -2167,6 +2317,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerRpManager, _>(1, ()));
         let pc_global = advertise_pointer_constraints
             .then(|| dh.create_global::<MockHostState, ServerPcManager, _>(1, ()));
+        let ti_global = advertise_text_input
+            .then(|| dh.create_global::<MockHostState, ServerTiManager, _>(1, ()));
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 1);
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 2);
 
@@ -2176,9 +2328,11 @@ impl ClientDndHarness {
             .unwrap();
         let mut host = MockHostState {
             client: Some(server_client),
+            seat_global,
             pg_global,
             rp_global,
             pc_global,
+            ti_global,
             ..Default::default()
         };
 
@@ -2257,6 +2411,7 @@ impl ClientDndHarness {
             None,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2270,6 +2425,7 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
             false,
             false,
         );
@@ -2287,6 +2443,7 @@ impl ClientDndHarness {
             None,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2300,6 +2457,7 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
             false,
             false,
         )
@@ -2317,6 +2475,7 @@ impl ClientDndHarness {
             None,
             false,
             false,
+            false,
         );
         (h, initial_sizes)
     }
@@ -2332,6 +2491,7 @@ impl ClientDndHarness {
             None,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2345,6 +2505,7 @@ impl ClientDndHarness {
             None,
             false,
             version,
+            false,
             false,
             false,
         )
@@ -2365,6 +2526,7 @@ impl ClientDndHarness {
             None,
             advertise_relative_pointer,
             false,
+            false,
         )
         .0
     }
@@ -2383,8 +2545,51 @@ impl ClientDndHarness {
             None,
             false,
             advertise_pointer_constraints,
+            false,
         )
         .0
+    }
+
+    fn new_with_text_input(advertise_text_input: bool) -> Self {
+        Self::new_with_options(
+            HostDataControlMode::None,
+            5,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            advertise_text_input,
+        )
+        .0
+    }
+
+    fn publish_text_input_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerTiManager, _>(1, ());
+        self.host.ti_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_text_input_global(&mut self) {
+        if let Some(global) = self.host.ti_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
+    fn remove_seat_global(&mut self) {
+        if let Some(global) = self.host.seat_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
     }
 
     fn publish_pointer_constraints_global(&mut self) {
@@ -6172,5 +6377,457 @@ fn test_wprsc_pointer_constraints_region_hint_commit_frame_order_churn_and_globa
         h.host.pc_lifecycle.is_empty(),
         "Idempotent resync Create must not recreate live host constraint: {:?}",
         h.host.pc_lifecycle
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_text_input_raii_drop_remove_seat_and_dynamic_global_lifecycle() {
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::TextInputCommitAction;
+    use crate::serialization::wayland::TextInputEvent;
+    use crate::serialization::wayland::TextInputId;
+    use crate::serialization::wayland::TextInputRequest;
+    use crate::serialization::wayland::TextInputStateUpdate;
+
+    // 1. `WprsClientState::drop`: `zwp_text_input_v3.destroy` MUST be sent
+    //    strictly BEFORE `wl_seat.release` AND strictly BEFORE
+    //    `zwp_text_input_manager_v3.destroy`.
+    let mut h = ClientDndHarness::new_with_text_input(true);
+    assert_eq!(h.host.ti_lifecycle, vec![HostTextInputLifecycleReq::Create]);
+    h.host.ti_lifecycle.clear();
+
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+    drop(client);
+    let _ = conn.flush();
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+
+    let ti_destroy_idx = host
+        .ti_lifecycle
+        .iter()
+        .position(|r| *r == HostTextInputLifecycleReq::Destroy)
+        .expect("zwp_text_input_v3.destroy must be sent on drop");
+    let seat_release_idx = host
+        .ti_lifecycle
+        .iter()
+        .position(|r| *r == HostTextInputLifecycleReq::SeatRelease)
+        .expect("wl_seat.release must be sent on drop");
+    let mgr_destroy_idx = host
+        .ti_lifecycle
+        .iter()
+        .position(|r| *r == HostTextInputLifecycleReq::ManagerDestroy)
+        .expect("zwp_text_input_manager_v3.destroy must be sent on drop");
+    assert!(
+        ti_destroy_idx < seat_release_idx,
+        "zwp_text_input_v3.destroy must precede wl_seat.release: {:?}",
+        host.ti_lifecycle
+    );
+    assert!(
+        ti_destroy_idx < mgr_destroy_idx,
+        "zwp_text_input_v3.destroy must precede zwp_text_input_manager_v3.destroy: {:?}",
+        host.ti_lifecycle
+    );
+
+    // 2. Runtime `remove_seat`: destroys `zwp_text_input_v3` strictly BEFORE
+    //    `wl_seat.release` and emits `Leave` if a remote surface was focused.
+    let mut h_seat = ClientDndHarness::new_with_text_input(true);
+    let surf_s = h_seat.create_remote_surface(1, 990);
+    let cs_s = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(990),
+    };
+    let ti_s = h_seat.host.ti_proxies[0].clone();
+    ti_s.enter(&surf_s);
+    h_seat.sync();
+    assert_eq!(
+        h_seat.drain_events(),
+        vec![Event::TextInput(TextInputEvent::Enter { surface: cs_s })]
+    );
+    h_seat.host.ti_lifecycle.clear();
+    h_seat.remove_seat_global();
+    assert_eq!(
+        h_seat.drain_events(),
+        vec![Event::TextInput(TextInputEvent::Leave { surface: cs_s })]
+    );
+    let ti_destroy_idx = h_seat
+        .host
+        .ti_lifecycle
+        .iter()
+        .position(|r| *r == HostTextInputLifecycleReq::Destroy)
+        .expect("zwp_text_input_v3.destroy must be sent on remove_seat");
+    let seat_release_idx = h_seat
+        .host
+        .ti_lifecycle
+        .iter()
+        .position(|r| *r == HostTextInputLifecycleReq::SeatRelease)
+        .expect("wl_seat.release must be sent on remove_seat");
+    assert!(
+        ti_destroy_idx < seat_release_idx,
+        "remove_seat must destroy zwp_text_input_v3 before wl_seat.release: {:?}",
+        h_seat.host.ti_lifecycle
+    );
+
+    // 3. Missing global is a clean no-op; publishing the global dynamically
+    //    attaches `zwp_text_input_v3` to the existing seat; removing it emits
+    //    `Leave`, destroys proxy before manager, and ignores stale proxy events.
+    let mut h_dyn = ClientDndHarness::new_with_text_input(false);
+    assert!(h_dyn.host.ti_lifecycle.is_empty());
+    let surf_d = h_dyn.create_remote_surface(1, 991);
+    let cs_d = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(991),
+    };
+    h_dyn
+        .client
+        .handle_request(RecvType::Object(Request::TextInput(
+            TextInputRequest::Commit {
+                id: TextInputId(1),
+                surface: cs_d,
+                commit_serial: 1,
+                action: TextInputCommitAction::Enable(TextInputStateUpdate::default()),
+            },
+        )));
+    h_dyn
+        .client
+        .handle_request(RecvType::Object(Request::TextInput(
+            TextInputRequest::Deactivate { id: TextInputId(1) },
+        )));
+    h_dyn.sync();
+    assert!(h_dyn.host.ti_reqs.is_empty());
+
+    h_dyn.publish_text_input_global();
+    assert_eq!(
+        h_dyn.host.ti_lifecycle,
+        vec![HostTextInputLifecycleReq::Create]
+    );
+    let ti_dyn = h_dyn.host.ti_proxies[0].clone();
+    ti_dyn.enter(&surf_d);
+    h_dyn.sync();
+    assert_eq!(
+        h_dyn.drain_events(),
+        vec![Event::TextInput(TextInputEvent::Enter { surface: cs_d })]
+    );
+
+    h_dyn.host.ti_lifecycle.clear();
+    h_dyn.remove_text_input_global();
+    assert_eq!(
+        h_dyn.host.ti_lifecycle,
+        vec![
+            HostTextInputLifecycleReq::Destroy,
+            HostTextInputLifecycleReq::ManagerDestroy,
+        ]
+    );
+    assert_eq!(
+        h_dyn.drain_events(),
+        vec![Event::TextInput(TextInputEvent::Leave { surface: cs_d })]
+    );
+
+    // Stale events on the removed proxy must be ignored.
+    ti_dyn.enter(&surf_d);
+    ti_dyn.commit_string(Some("stale".to_string()));
+    ti_dyn.done(0);
+    h_dyn.sync();
+    assert!(h_dyn.drain_events().is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_text_input_serial_translation_double_buffering_and_teardown() {
+    use crate::serialization::geometry::Rectangle;
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::TextInputChangeCause;
+    use crate::serialization::wayland::TextInputCommitAction;
+    use crate::serialization::wayland::TextInputCommitString;
+    use crate::serialization::wayland::TextInputContentPurpose;
+    use crate::serialization::wayland::TextInputContentType;
+    use crate::serialization::wayland::TextInputDeleteSurrounding;
+    use crate::serialization::wayland::TextInputDone;
+    use crate::serialization::wayland::TextInputEvent;
+    use crate::serialization::wayland::TextInputId;
+    use crate::serialization::wayland::TextInputPreedit;
+    use crate::serialization::wayland::TextInputRequest;
+    use crate::serialization::wayland::TextInputStateUpdate;
+    use crate::serialization::wayland::TextInputSurroundingText;
+
+    let mut h = ClientDndHarness::new_with_text_input(true);
+    let surf1 = h.create_remote_surface(1, 995);
+    let surf2 = h.create_remote_surface(2, 996);
+    let cs1 = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(995),
+    };
+    let cs2 = ClientSurface {
+        client: ClientId(2),
+        surface: WlSurfaceId(996),
+    };
+
+    // Local non-remote surface (not in `object_bimap`).
+    let _non_remote = h
+        .client
+        .globals
+        .compositor_state
+        .create_surface(&h.client.qh);
+    h.sync();
+    let unknown_host_surf = h.host.surfaces.last().unwrap().clone();
+    assert_ne!(unknown_host_surf.id(), surf1.id());
+    assert_ne!(unknown_host_surf.id(), surf2.id());
+
+    let ti = h.host.ti_proxies[0].clone();
+
+    // 1. Entering a non-remote host surface is ignored cleanly.
+    ti.enter(&unknown_host_surf);
+    ti.commit_string(Some("ignored".to_string()));
+    ti.done(0);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    // 2. Enter App 1 (`cs1`), commit `Enable` (`remote_serial = 7` ->
+    //    `host_serial = 1`), then incremental `Update` (`remote_serial = 8` ->
+    //    `host_serial = 2`, NO second `Enable`).
+    ti.enter(&surf1);
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::TextInput(TextInputEvent::Enter { surface: cs1 })]
+    );
+
+    h.client.handle_request(RecvType::Object(Request::TextInput(
+        TextInputRequest::Commit {
+            id: TextInputId(1),
+            surface: cs1,
+            commit_serial: 7,
+            action: TextInputCommitAction::Enable(TextInputStateUpdate {
+                surrounding_text: Some(TextInputSurroundingText {
+                    text: "hello".to_string(),
+                    cursor: 5,
+                    anchor: 5,
+                }),
+                text_change_cause: Some(TextInputChangeCause::InputMethod),
+                content_type: Some(TextInputContentType {
+                    hint: 0x5,
+                    purpose: TextInputContentPurpose::Normal,
+                }),
+                cursor_rectangle: Some(Rectangle {
+                    loc: (10, 20).into(),
+                    size: (2, 16).into(),
+                }),
+            }),
+        },
+    )));
+    h.sync();
+    assert_eq!(
+        h.host.ti_reqs,
+        vec![
+            HostTextInputReq::Enable,
+            HostTextInputReq::SetSurroundingText {
+                text: "hello".to_string(),
+                cursor: 5,
+                anchor: 5,
+            },
+            HostTextInputReq::SetTextChangeCause(0),
+            HostTextInputReq::SetContentType {
+                hint: 0x5,
+                purpose: 0,
+            },
+            HostTextInputReq::SetCursorRectangle {
+                x: 10,
+                y: 20,
+                width: 2,
+                height: 16,
+            },
+            HostTextInputReq::Commit,
+        ]
+    );
+
+    h.host.ti_reqs.clear();
+    h.client.handle_request(RecvType::Object(Request::TextInput(
+        TextInputRequest::Commit {
+            id: TextInputId(1),
+            surface: cs1,
+            commit_serial: 8,
+            action: TextInputCommitAction::Update(TextInputStateUpdate {
+                surrounding_text: None,
+                text_change_cause: None,
+                content_type: None,
+                cursor_rectangle: Some(Rectangle {
+                    loc: (14, 20).into(),
+                    size: (2, 16).into(),
+                }),
+            }),
+        },
+    )));
+    h.sync();
+    assert_eq!(
+        h.host.ti_reqs,
+        vec![
+            HostTextInputReq::SetCursorRectangle {
+                x: 14,
+                y: 20,
+                width: 2,
+                height: 16,
+            },
+            HostTextInputReq::Commit,
+        ]
+    );
+
+    // 3. Double-buffered host `preedit_string` + `commit_string` +
+    //    `delete_surrounding_text` + `done(2)` bundles into ONE wire `Done`
+    //    translated to `(id=1, serial=8)`; repeated unsolicited `done(2)` also
+    //    translates; unknown `done(99)` is dropped.
+    ti.preedit_string(Some("あ".to_string()), 0, 3);
+    ti.commit_string(Some("漢".to_string()));
+    ti.delete_surrounding_text(1, 2);
+    h.sync();
+    assert!(
+        h.drain_events().is_empty(),
+        "Double-buffered host events must wait for done(serial)."
+    );
+
+    ti.done(2);
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::TextInput(TextInputEvent::Done(TextInputDone {
+            target_id: TextInputId(1),
+            serial: 8,
+            preedit: Some(TextInputPreedit {
+                text: Some("あ".to_string()),
+                cursor_begin: 0,
+                cursor_end: 3,
+            }),
+            commit_string: Some(TextInputCommitString(Some("漢".to_string()))),
+            delete_surrounding: Some(TextInputDeleteSurrounding {
+                before_length: 1,
+                after_length: 2,
+            }),
+        }))]
+    );
+
+    // Second unsolicited `done(2)` reuses the same mapping cleanly, and
+    // previous staged fields were reset after the first `done`.
+    ti.preedit_string(Some("い".to_string()), 0, 3);
+    ti.done(2);
+    ti.commit_string(Some("stale".to_string()));
+    ti.done(99);
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::TextInput(TextInputEvent::Done(TextInputDone {
+            target_id: TextInputId(1),
+            serial: 8,
+            preedit: Some(TextInputPreedit {
+                text: Some("い".to_string()),
+                cursor_begin: 0,
+                cursor_end: 3,
+            }),
+            commit_string: None,
+            delete_surrounding: None,
+        }))]
+    );
+
+    // 4. Switch focus to App 2 (`cs2`): `host_serial = 3` maps to
+    //    `(id=2, remote_serial=1)`, and stale `done(2)` from App 1 is dropped!
+    ti.leave(&surf1);
+    ti.enter(&surf2);
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::TextInput(TextInputEvent::Leave { surface: cs1 }),
+            Event::TextInput(TextInputEvent::Enter { surface: cs2 }),
+        ]
+    );
+
+    h.host.ti_reqs.clear();
+    h.client.handle_request(RecvType::Object(Request::TextInput(
+        TextInputRequest::Commit {
+            id: TextInputId(2),
+            surface: cs2,
+            commit_serial: 1,
+            action: TextInputCommitAction::Enable(TextInputStateUpdate::default()),
+        },
+    )));
+    h.sync();
+    assert_eq!(
+        h.host.ti_reqs,
+        vec![HostTextInputReq::Enable, HostTextInputReq::Commit]
+    );
+
+    ti.commit_string(Some("stale-app1".to_string()));
+    ti.done(2);
+    ti.commit_string(Some("app2-ok".to_string()));
+    ti.done(3);
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::TextInput(TextInputEvent::Done(TextInputDone {
+            target_id: TextInputId(2),
+            serial: 1,
+            preedit: None,
+            commit_string: Some(TextInputCommitString(Some("app2-ok".to_string()))),
+            delete_surrounding: None,
+        }))]
+    );
+
+    // 5. `Deactivate` sends `Disable + Commit` (host serial = 4).
+    h.host.ti_reqs.clear();
+    h.client.handle_request(RecvType::Object(Request::TextInput(
+        TextInputRequest::Deactivate { id: TextInputId(2) },
+    )));
+    h.sync();
+    assert_eq!(
+        h.host.ti_reqs,
+        vec![HostTextInputReq::Disable, HostTextInputReq::Commit]
+    );
+
+    // 6. Focused surface destruction sends `Disable + Commit` on host;
+    //    client disconnect on focused surface likewise sends `Disable + Commit`.
+    h.client.handle_request(RecvType::Object(Request::TextInput(
+        TextInputRequest::Commit {
+            id: TextInputId(2),
+            surface: cs2,
+            commit_serial: 2,
+            action: TextInputCommitAction::Enable(TextInputStateUpdate::default()),
+        },
+    )));
+    h.sync();
+    h.host.ti_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs2,
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.ti_reqs,
+        vec![HostTextInputReq::Disable, HostTextInputReq::Commit]
+    );
+
+    ti.enter(&surf1);
+    h.sync();
+    let _ = h.drain_events();
+    h.client.handle_request(RecvType::Object(Request::TextInput(
+        TextInputRequest::Commit {
+            id: TextInputId(1),
+            surface: cs1,
+            commit_serial: 9,
+            action: TextInputCommitAction::Enable(TextInputStateUpdate::default()),
+        },
+    )));
+    h.sync();
+    h.host.ti_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::ClientDisconnected(ClientId(1))));
+    h.sync();
+    assert_eq!(
+        h.host.ti_reqs,
+        vec![HostTextInputReq::Disable, HostTextInputReq::Commit]
     );
 }
