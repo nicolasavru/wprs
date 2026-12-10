@@ -400,7 +400,7 @@ mod tests {
         assert!(!state.is_connected());
 
         // Connecting installs a fresh ClientSession and emits Capabilities.
-        state.handle_event(RecvType::Object(Event::WprsClientConnect));
+        state.handle_event(RecvType::Connected);
         assert!(state.is_connected());
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -422,7 +422,7 @@ mod tests {
         };
 
         // Reconnect tears down the previous session atomically before creating a new one.
-        state.handle_event(RecvType::Object(Event::WprsClientConnect));
+        state.handle_event(RecvType::Connected);
         assert!(cancelled.load(Ordering::Acquire));
         assert!(state.is_connected());
         let session = state.session_mut();
