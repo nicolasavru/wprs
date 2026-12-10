@@ -233,6 +233,35 @@ impl Backend {
         }
     }
 
+    /// # Safety
+    /// Caller guarantees `base` is valid for reads across every row in `rect`
+    /// with row pitch `stride`, and that `self` is supported on the host CPU.
+    unsafe fn hash_rect_only<const HAS_ALPHA: bool>(
+        self,
+        key: &TileHashKey,
+        base: *const u8,
+        stride: usize,
+        rect: TileRect,
+    ) -> TileHash {
+        // SAFETY: Caller guarantees `base` is readable over `rect` with pitch
+        // `stride` and that `self`'s target features are supported.
+        unsafe {
+            match self {
+                Self::Portable => {
+                    portable::hash_rect_only_raw::<HAS_ALPHA>(key, base, stride, rect)
+                },
+                #[cfg(target_arch = "x86_64")]
+                Self::X86Aes => x86_aes::hash_rect_only_raw::<HAS_ALPHA>(key, base, stride, rect),
+                #[cfg(target_arch = "x86_64")]
+                Self::X86Vaes => x86_vaes::hash_rect_only_raw::<HAS_ALPHA>(key, base, stride, rect),
+                #[cfg(target_arch = "aarch64")]
+                Self::Aarch64Aes => {
+                    aarch64_aes::hash_rect_only_raw::<HAS_ALPHA>(key, base, stride, rect)
+                },
+            }
+        }
+    }
+
     fn combine(self, key: &TileHashKey, w: u32, h: u32, quads: &[TileHash]) -> TileHash {
         match self {
             Self::Portable => portable::combine_quad_hashes(key, w, h, quads),
@@ -307,10 +336,19 @@ fn check_rect_parity_case(
 
     // Xrgb8888 (`HAS_ALPHA = false`)
     let h_shadow_xrgb = unsafe { backend.hash_shadow::<false>(key, src.as_ptr(), stride, rect) };
+    // SAFETY: `rect` lies strictly within `src` (`full_h * stride` bytes) and
+    // `backend` comes from `Backend::all_supported()`.
+    let h_only_xrgb = unsafe { backend.hash_rect_only::<false>(key, src.as_ptr(), stride, rect) };
     let h_ptr_xrgb =
         unsafe { backend.hash_shadow::<false>(key, aos_bp.ptr().cast::<u8>(), stride, rect) };
     let h_garbage_xrgb =
         unsafe { backend.hash_shadow::<false>(key, x_aos_bp.ptr().cast::<u8>(), stride, rect) };
+    assert_eq!(
+        h_only_xrgb,
+        h_shadow_xrgb.hash,
+        "{}: Xrgb hash_rect_only mismatch on {tw}x{th}",
+        backend.name()
+    );
     assert_eq!(
         h_shadow_xrgb,
         h_ptr_xrgb,
@@ -326,8 +364,17 @@ fn check_rect_parity_case(
 
     // Argb8888 (`HAS_ALPHA = true`)
     let h_shadow_argb = unsafe { backend.hash_shadow::<true>(key, src.as_ptr(), stride, rect) };
+    // SAFETY: `rect` lies strictly within `src` (`full_h * stride` bytes) and
+    // `backend` comes from `Backend::all_supported()`.
+    let h_only_argb = unsafe { backend.hash_rect_only::<true>(key, src.as_ptr(), stride, rect) };
     let h_ptr_argb =
         unsafe { backend.hash_shadow::<true>(key, aos_bp.ptr().cast::<u8>(), stride, rect) };
+    assert_eq!(
+        h_only_argb,
+        h_shadow_argb.hash,
+        "{}: Argb hash_rect_only mismatch on {tw}x{th}",
+        backend.name()
+    );
     assert_eq!(
         h_shadow_argb,
         h_ptr_argb,
@@ -663,7 +710,7 @@ fn test_tile_hash_miri_uninit_and_edge_widths() {
         }
 
         let edge_widths: &[usize] = if cfg!(miri) {
-            &[1, 4, 15, 16, 17]
+            &[1, 2, 4, 15, 16, 17, 33]
         } else {
             &[1, 2, 3, 4, 5, 15, 16, 17, 33]
         };
@@ -2049,5 +2096,512 @@ fn test_tile_hash_cross_arch_aes_golden_vectors() {
             "{}: combine golden mismatch",
             backend.name()
         );
+    }
+}
+
+/// Hardware `PROT_NONE` guard-page bounds test across every supported
+/// [`Backend`] (`Portable`, `X86Aes`, `X86Vaes`, `Aarch64Aes`) and the runtime
+/// dispatchers, placing both `src` and `shadow` flush against trailing and
+/// leading `PROT_NONE` pages across widths `0..=130` and alignments `0..=64`.
+#[cfg(all(target_os = "linux", not(miri)))]
+#[test]
+fn test_tile_hash_guard_page_bounds() {
+    use crate::filtering::tests::guard_page::GuardPageBuf;
+    use crate::filtering::tests::guard_page::Placement;
+
+    let key = TileHashKey::from_seed(0x6A0D_AE55_0123_4567);
+    let mut g_src = GuardPageBuf::new(8192);
+    let mut g_sh = GuardPageBuf::new(8192);
+    let placements = [Placement::FlushEnd, Placement::FlushStart];
+
+    for backend in Backend::all_supported() {
+        for tw in 0..=130usize {
+            for th in [1usize, 3] {
+                let stride = tw * 4;
+                let byte_len = th * stride;
+                let mut src_data = vec![0u8; byte_len];
+                fill_pseudo_random(&mut src_data, ((tw as u64) << 8) ^ th as u64);
+                let rect = TileRect {
+                    x: 0,
+                    y: 0,
+                    w: tw as u32,
+                    h: th as u32,
+                };
+
+                for has_alpha in [false, true] {
+                    let ref_res = if has_alpha {
+                        // SAFETY: `rect` matches `src_data` (`th * stride == byte_len`).
+                        unsafe {
+                            backend.hash_shadow::<true>(&key, src_data.as_ptr(), stride, rect)
+                        }
+                    } else {
+                        // SAFETY: `rect` matches `src_data` (`th * stride == byte_len`).
+                        unsafe {
+                            backend.hash_shadow::<false>(&key, src_data.as_ptr(), stride, rect)
+                        }
+                    };
+
+                    for &pl in &placements {
+                        let src = g_src.place_bytes_from(&src_data, pl);
+                        let src_ptr = src.as_ptr();
+                        // SAFETY: `src` stays live inside `g_src` for this scope.
+                        let bp = unsafe { BufferPointer::new(&src_ptr, byte_len) };
+
+                        let (got_sh, got_only) = if has_alpha {
+                            // SAFETY: `src` has exact `byte_len` readable bytes.
+                            unsafe {
+                                (
+                                    backend.hash_shadow::<true>(&key, src.as_ptr(), stride, rect),
+                                    backend.hash_rect_only::<true>(
+                                        &key,
+                                        src.as_ptr(),
+                                        stride,
+                                        rect,
+                                    ),
+                                )
+                            }
+                        } else {
+                            // SAFETY: `src` has exact `byte_len` readable bytes.
+                            unsafe {
+                                (
+                                    backend.hash_shadow::<false>(&key, src.as_ptr(), stride, rect),
+                                    backend.hash_rect_only::<false>(
+                                        &key,
+                                        src.as_ptr(),
+                                        stride,
+                                        rect,
+                                    ),
+                                )
+                            }
+                        };
+                        assert_eq!(got_sh, ref_res);
+                        assert_eq!(got_only, ref_res.hash);
+
+                        for copy_from_ry in [0usize, th / 2] {
+                            let sh = g_sh.place_bytes_mut(byte_len, pl, 0xCC);
+                            for ry in 0..copy_from_ry {
+                                let off = ry * stride;
+                                sh[off..off + stride].copy_from_slice(&src_data[off..off + stride]);
+                            }
+                            let got_cp = if has_alpha {
+                                // SAFETY: `bp` readable and `sh` exclusively writable for `byte_len` bytes.
+                                unsafe {
+                                    backend.copy_and_hash::<true>(
+                                        &key,
+                                        bp,
+                                        sh.as_mut_ptr(),
+                                        stride,
+                                        rect,
+                                        copy_from_ry,
+                                    )
+                                }
+                            } else {
+                                // SAFETY: `bp` readable and `sh` exclusively writable for `byte_len` bytes.
+                                unsafe {
+                                    backend.copy_and_hash::<false>(
+                                        &key,
+                                        bp,
+                                        sh.as_mut_ptr(),
+                                        stride,
+                                        rect,
+                                        copy_from_ry,
+                                    )
+                                }
+                            };
+                            assert_eq!(got_cp, ref_res);
+                            assert_eq!(sh, src_data.as_slice());
+                        }
+
+                        if tw > 0 {
+                            let n_qx = tw.div_ceil(SUBTILE_W);
+                            let mut scans = SlotScans::new(n_qx, key);
+                            let sh = g_sh.place_bytes_mut(byte_len, pl, 0xCC);
+                            // SAFETY: `src` readable, `sh` exclusively writable for `byte_len` bytes,
+                            // and `scans` has `n_qx` slots.
+                            unsafe {
+                                if has_alpha {
+                                    backend.overwrite_and_hash_band::<true>(
+                                        &key,
+                                        src.as_ptr(),
+                                        sh.as_mut_ptr(),
+                                        stride,
+                                        tw,
+                                        0,
+                                        th,
+                                        0,
+                                        &scans,
+                                    );
+                                } else {
+                                    backend.overwrite_and_hash_band::<false>(
+                                        &key,
+                                        src.as_ptr(),
+                                        sh.as_mut_ptr(),
+                                        stride,
+                                        tw,
+                                        0,
+                                        th,
+                                        0,
+                                        &scans,
+                                    );
+                                }
+                            }
+                            assert_eq!(sh, src_data.as_slice());
+                            if n_qx == 1 {
+                                assert_eq!(scans.as_slice()[0], ref_res);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Alignment sweep `0..=64` on `overwrite_and_hash_band` (exercises
+        // 64B/16B aligned NT stores and unaligned regular stores near both guards).
+        for align in 0..=64usize {
+            for &tw in &[1usize, 15, 16, 17, 64, 128, 130] {
+                let th = 2usize;
+                let stride = tw * 4;
+                let byte_len = th * stride;
+                let mut src_data = vec![0u8; byte_len];
+                fill_pseudo_random(&mut src_data, (tw as u64) * 31 + align as u64);
+                let n_qx = tw.div_ceil(SUBTILE_W);
+
+                let src = g_src.place_bytes_from(&src_data, Placement::FlushEnd);
+                let sh = g_sh.place_bytes_mut(byte_len, Placement::StartOffset(align), 0xCC);
+                let scans = SlotScans::new(n_qx, key);
+                // SAFETY: Exact bounds enforced by `GuardPageBuf`; `scans` has `n_qx` slots.
+                unsafe {
+                    backend.overwrite_and_hash_band::<true>(
+                        &key,
+                        src.as_ptr(),
+                        sh.as_mut_ptr(),
+                        stride,
+                        tw,
+                        0,
+                        th,
+                        0,
+                        &scans,
+                    );
+                }
+                assert_eq!(sh, src_data.as_slice());
+
+                let src2 = g_src.place_bytes_from(&src_data, Placement::StartOffset(align));
+                let sh2 = g_sh.place_bytes_mut(byte_len, Placement::EndWithSlack(align), 0xCC);
+                let scans2 = SlotScans::new(n_qx, key);
+                // SAFETY: Exact bounds enforced by `GuardPageBuf`; `scans2` has `n_qx` slots.
+                unsafe {
+                    backend.overwrite_and_hash_band::<false>(
+                        &key,
+                        src2.as_ptr(),
+                        sh2.as_mut_ptr(),
+                        stride,
+                        tw,
+                        0,
+                        th,
+                        0,
+                        &scans2,
+                    );
+                }
+                g_sh.check_end_slack(align, "tile_hash overwrite_and_hash_band end slack");
+                assert_eq!(
+                    g_sh.view_bytes(byte_len, Placement::EndWithSlack(align)),
+                    src_data.as_slice()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(miri))]
+fn scalar_rect_scan_meta(
+    buf: &[u8],
+    stride: usize,
+    rect: TileRect,
+    has_alpha: bool,
+) -> RectScanMeta {
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+    if tw == 0 || th == 0 {
+        return RectScanMeta::EMPTY;
+    }
+    let first_off = rect.y as usize * stride + rect.x as usize * 4;
+    let first_px = [
+        buf[first_off],
+        buf[first_off + 1],
+        buf[first_off + 2],
+        if has_alpha { buf[first_off + 3] } else { 0xFF },
+    ];
+    let mut all_same = true;
+    let mut all_opaque = true;
+    for ry in 0..th {
+        for rx in 0..tw {
+            let off = (rect.y as usize + ry) * stride + (rect.x as usize + rx) * 4;
+            let px = [
+                buf[off],
+                buf[off + 1],
+                buf[off + 2],
+                if has_alpha { buf[off + 3] } else { 0xFF },
+            ];
+            if px != first_px {
+                all_same = false;
+            }
+            if px[3] != 0xFF {
+                all_opaque = false;
+            }
+        }
+    }
+    RectScanMeta {
+        solid_px: all_same.then_some(first_px),
+        all_opaque,
+    }
+}
+
+#[cfg(not(miri))]
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig {
+        cases: 96,
+        failure_persistence: None,
+        ..proptest::prelude::ProptestConfig::default()
+    })]
+
+    #[test]
+    fn proptest_tile_hash_backends_and_sentinels(
+        tw in 0usize..=300,
+        th in 1usize..=8,
+        x0 in 0usize..=15,
+        pad_px in 0usize..=15,
+        src_misalign in 0usize..64,
+        dst_misalign in 0usize..64,
+        dist_kind in 0u8..8u8,
+        seed in proptest::prelude::any::<u64>(),
+        base_px in proptest::prelude::any::<[u8; 4]>(),
+        diff_pos in proptest::prelude::any::<usize>(),
+    ) {
+        use crate::filtering::tests::GuardedUninitBuf;
+        use crate::filtering::tests::SENTINEL_BYTE;
+
+        let stride_px = x0 + tw + pad_px;
+        let stride = stride_px * 4;
+        let byte_len = th * stride;
+        let mut src_raw = vec![0u8; byte_len];
+        match dist_kind {
+            0 => src_raw.fill(0x00),
+            1 => src_raw.fill(0x7F),
+            2 => src_raw.fill(0x80),
+            3 => src_raw.fill(0xFF),
+            4 => {
+                for (i, b) in src_raw.iter_mut().enumerate() {
+                    *b = if i.is_multiple_of(2) { 0x00 } else { 0xFF };
+                }
+            },
+            5 => {
+                // Solid opaque with single perturbed pixel (RGB or alpha 0xFE/0x00).
+                let solid = [base_px[0], base_px[1], base_px[2], 0xFF];
+                for px in src_raw.as_chunks_mut::<4>().0 {
+                    *px = solid;
+                }
+                if tw > 0 {
+                    let rx = diff_pos % tw;
+                    let ry = (diff_pos / tw) % th;
+                    let off = ry * stride + (x0 + rx) * 4;
+                    match seed & 3 {
+                        0 => src_raw[off] ^= 0x01,
+                        1 => src_raw[off + 3] = 0xFE,
+                        2 => src_raw[off + 3] = 0x00,
+                        _ => {},
+                    }
+                }
+            },
+            6 => {
+                // Solid translucent or garbage-X solid.
+                for (i, px) in src_raw.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let a = if (seed & 1) == 0 {
+                        0x80
+                    } else {
+                        ((i.wrapping_mul(37).wrapping_add(seed as usize)) & 0xFF) as u8
+                    };
+                    *px = [base_px[0], base_px[1], base_px[2], a];
+                }
+            },
+            _ => fill_pseudo_random(&mut src_raw, seed),
+        }
+
+        let mut src_padded = vec![SENTINEL_BYTE; byte_len + 192];
+        let src_base_align = (64 - (src_padded.as_ptr() as usize & 63)) & 63;
+        let src_off = 64 + src_base_align + (src_misalign & 63);
+        src_padded[src_off..src_off + byte_len].copy_from_slice(&src_raw);
+        let src_sl = &src_padded[src_off..src_off + byte_len];
+
+        let rect = TileRect {
+            x: x0 as u32,
+            y: 0,
+            w: tw as u32,
+            h: th as u32,
+        };
+        let key = TileHashKey::from_seed(seed ^ 0xA350_5120_C0DE_BEEF);
+        let backends = Backend::all_supported();
+        let mut g_sh = GuardedUninitBuf::new();
+
+        for has_alpha in [false, true] {
+            let exp_meta = scalar_rect_scan_meta(src_sl, stride, rect, has_alpha);
+            #[cfg(target_arch = "x86_64")]
+            let mut aes_res: Option<TileHashResult> = None;
+
+            for &backend in &backends {
+                let res_sh = if has_alpha {
+                    // SAFETY: `rect` lies strictly within `src_sl`.
+                    unsafe { backend.hash_shadow::<true>(&key, src_sl.as_ptr(), stride, rect) }
+                } else {
+                    // SAFETY: `rect` lies strictly within `src_sl`.
+                    unsafe { backend.hash_shadow::<false>(&key, src_sl.as_ptr(), stride, rect) }
+                };
+                assert_eq!(
+                    res_sh.meta,
+                    exp_meta,
+                    "{}: meta mismatch tw={tw} th={th} has_alpha={has_alpha}",
+                    backend.name()
+                );
+
+                let only_h = if has_alpha {
+                    // SAFETY: `rect` lies strictly within `src_sl`.
+                    unsafe { backend.hash_rect_only::<true>(&key, src_sl.as_ptr(), stride, rect) }
+                } else {
+                    // SAFETY: `rect` lies strictly within `src_sl`.
+                    unsafe { backend.hash_rect_only::<false>(&key, src_sl.as_ptr(), stride, rect) }
+                };
+                assert_eq!(only_h, res_sh.hash);
+
+                // `copy_and_hash` into sentinel-guarded buffer with genuine uninit payload
+                // on `copy_from_ry = 0` and partial overlap `th / 2`.
+                for copy_from_ry in [0usize, th / 2] {
+                    let sh_u = g_sh.prepare_bytes(byte_len, dst_misalign);
+                    // Initialize rows `0..copy_from_ry` of `rect` and bytes outside `rect`
+                    // so we can read back the full frame safely after `copy_and_hash`.
+                    for (dst_slot, &src_b) in sh_u.iter_mut().zip(src_sl.iter()) {
+                        dst_slot.write(src_b);
+                    }
+                    // Leave target rows `copy_from_ry..th` inside `rect` genuinely uninit.
+                    for ry in copy_from_ry..th {
+                        let off = ry * stride + x0 * 4;
+                        sh_u[off..off + tw * 4].fill(MaybeUninit::uninit());
+                    }
+                    let sp = src_sl.as_ptr();
+                    // SAFETY: `src_sl` remains live for this scope.
+                    let bp = unsafe { BufferPointer::new(&sp, byte_len) };
+                    let res_cp = if has_alpha {
+                        // SAFETY: `bp` readable, `sh_u` writable for `byte_len` bytes,
+                        // rows `0..copy_from_ry` of `rect` initialized above.
+                        unsafe {
+                            backend.copy_and_hash::<true>(
+                                &key,
+                                bp,
+                                sh_u.as_mut_ptr().cast(),
+                                stride,
+                                rect,
+                                copy_from_ry,
+                            )
+                        }
+                    } else {
+                        // SAFETY: `bp` readable, `sh_u` writable for `byte_len` bytes,
+                        // rows `0..copy_from_ry` of `rect` initialized above.
+                        unsafe {
+                            backend.copy_and_hash::<false>(
+                                &key,
+                                bp,
+                                sh_u.as_mut_ptr().cast(),
+                                stride,
+                                rect,
+                                copy_from_ry,
+                            )
+                        }
+                    };
+                    assert_eq!(res_cp, res_sh);
+                    // SAFETY: All bytes outside `rect` rows `copy_from_ry..th` were written
+                    // before the call, and `copy_and_hash` wrote all `rect` rows `copy_from_ry..th`.
+                    let got_sh = unsafe { g_sh.assume_init_bytes_and_check_guards(backend.name()) };
+                    assert_eq!(got_sh, src_sl);
+                }
+
+                // `overwrite_and_hash_band` when `x0 == 0 && tw > 0`.
+                if x0 == 0 && tw > 0 {
+                    let n_qx = tw.div_ceil(SUBTILE_W);
+                    let mut scans = SlotScans::new(n_qx, key);
+                    let sh_u = g_sh.prepare_bytes(byte_len, dst_misalign);
+                    // Initialize stride padding bytes outside `0..tw*4`, leaving pixel
+                    // columns `0..tw*4` genuinely uninit.
+                    for ry in 0..th {
+                        let pad_start = ry * stride + tw * 4;
+                        sh_u[pad_start..ry * stride + stride].fill(MaybeUninit::new(SENTINEL_BYTE));
+                    }
+                    // SAFETY: `src_sl` readable and `sh_u` writable for `byte_len` bytes;
+                    // `scans` has `n_qx` slots.
+                    unsafe {
+                        if has_alpha {
+                            backend.overwrite_and_hash_band::<true>(
+                                &key,
+                                src_sl.as_ptr(),
+                                sh_u.as_mut_ptr().cast(),
+                                stride,
+                                tw,
+                                0,
+                                th,
+                                0,
+                                &scans,
+                            );
+                        } else {
+                            backend.overwrite_and_hash_band::<false>(
+                                &key,
+                                src_sl.as_ptr(),
+                                sh_u.as_mut_ptr().cast(),
+                                stride,
+                                tw,
+                                0,
+                                th,
+                                0,
+                                &scans,
+                            );
+                        }
+                    }
+                    // SAFETY: Pixel columns were initialized by `overwrite_and_hash_band` and
+                    // stride padding columns were initialized to `SENTINEL_BYTE` above.
+                    let got_sh = unsafe { g_sh.assume_init_bytes_and_check_guards(backend.name()) };
+                    for ry in 0..th {
+                        let row_off = ry * stride;
+                        assert_eq!(&got_sh[row_off..row_off + tw * 4], &src_sl[row_off..row_off + tw * 4]);
+                        assert!(got_sh[row_off + tw * 4..row_off + stride].iter().all(|&b| b == SENTINEL_BYTE));
+                    }
+                    for qx in 0..n_qx {
+                        let qx0 = qx * SUBTILE_W;
+                        let cw = (tw - qx0).min(SUBTILE_W);
+                        let qrect = TileRect {
+                            x: qx0 as u32,
+                            y: 0,
+                            w: cw as u32,
+                            h: th as u32,
+                        };
+                        let exp_q = if has_alpha {
+                            // SAFETY: `qrect` lies strictly within `src_sl`.
+                            unsafe { backend.hash_shadow::<true>(&key, src_sl.as_ptr(), stride, qrect) }
+                        } else {
+                            // SAFETY: `qrect` lies strictly within `src_sl`.
+                            unsafe { backend.hash_shadow::<false>(&key, src_sl.as_ptr(), stride, qrect) }
+                        };
+                        assert_eq!(scans.as_slice()[qx], exp_q);
+                    }
+                }
+
+                // Cross-backend exact digest parity between `x86_aes` and `x86_vaes`.
+                #[cfg(target_arch = "x86_64")]
+                match backend {
+                    Backend::X86Aes => aes_res = Some(res_sh),
+                    Backend::X86Vaes => {
+                        if let Some(expected) = aes_res {
+                            assert_eq!(res_sh, expected, "X86Vaes != X86Aes on {tw}x{th}");
+                        }
+                    },
+                    Backend::Portable => {},
+                }
+            }
+        }
     }
 }
