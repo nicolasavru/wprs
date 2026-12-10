@@ -58,6 +58,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
+use smithay_client_toolkit::reexports::client::protocol::wl_touch::WlTouch;
 use smithay_client_toolkit::reexports::protocols::ext::data_control::v1::client::ext_data_control_source_v1::ExtDataControlSourceV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
@@ -130,6 +131,7 @@ use crate::serialization::wayland::SelectionMessage;
 use crate::serialization::wayland::SinglePixelBuffer;
 use crate::serialization::wayland::SubsurfacePosition;
 use crate::serialization::wayland::TextInputEvent;
+use crate::serialization::wayland::TouchEvent;
 use crate::serialization::wayland::UncompressedBufferData;
 use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
@@ -148,6 +150,7 @@ mod system_bell;
 #[cfg(test)]
 mod tests;
 mod text_input;
+mod touch;
 mod xdg_shell;
 
 use data_control::HostDataControlDevice;
@@ -175,6 +178,8 @@ use subsurface::RemoteSubSurface;
 use system_bell::HostSystemBell;
 use text_input::HostTextInput;
 use text_input::HostTextInputManager;
+use touch::HostTouch;
+use touch::TouchTracker;
 use xdg_shell::RemoteXdgPopup;
 use xdg_shell::RemoteXdgToplevel;
 
@@ -770,13 +775,16 @@ impl HostPointer {
 /// Host seat objects, input serials, pressed pointer button state, and cursor state.
 #[derive(Default)]
 pub(crate) struct InputState {
-    pub(crate) seat_objects: Vec<SeatObject<HostPointer, HostDataControlDevice, HostTextInput>>,
+    pub(crate) seat_objects:
+        Vec<SeatObject<HostPointer, HostDataControlDevice, HostTextInput, HostTouch>>,
     pub(crate) last_enter_serial: Option<u32>,
     pub(crate) last_implicit_grab_serial: Option<u32>,
     pub(crate) last_mouse_down_serial: Option<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,
     pub(crate) pointer_gestures: PointerGestureTracker<SctkObjectId>,
     pub(crate) pointer_constraints: ClientPointerConstraintState<SctkObjectId>,
+    pub(crate) touch: TouchTracker<SctkObjectId>,
+    pub(crate) touch_capability_advertised: bool,
     pub(crate) current_cursor_image: Option<CursorImage>,
 }
 
@@ -1085,6 +1093,7 @@ impl WprsClientState {
         self.input.seat_objects.push(SeatObject {
             keyboard: None,
             pointer: None,
+            touch: None,
             data_device,
             primary_selection_device,
             data_control_device,
@@ -1342,6 +1351,50 @@ impl WprsClientState {
             .pointer_gestures
             .cancel_for_surface(client_id, surface_id);
         self.send_pointer_gesture_events(events);
+    }
+
+    pub(crate) fn send_touch_event(&self, event: TouchEvent) {
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::Touch(event)));
+    }
+
+    pub(crate) fn sync_touch_capability(&mut self) {
+        let has_touch = self
+            .input
+            .seat_objects
+            .iter()
+            .any(|seat| seat.touch.is_some());
+        if has_touch != self.input.touch_capability_advertised {
+            self.input.touch_capability_advertised = has_touch;
+            self.send_touch_event(TouchEvent::Capability(has_touch));
+        }
+    }
+
+    pub(crate) fn on_host_touch_removed(&mut self, touch_id: &SctkObjectId) {
+        if let Some(cancel) = self.input.touch.on_touch_removed(touch_id) {
+            self.send_touch_event(cancel);
+        }
+    }
+
+    pub(crate) fn is_live_host_touch(&self, proxy: &WlTouch) -> bool {
+        self.input.seat_objects.iter().any(|seat| {
+            seat.touch
+                .as_ref()
+                .is_some_and(|host_touch| host_touch.touch() == proxy)
+        })
+    }
+
+    pub(crate) fn on_touch_surface_destroyed(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    ) {
+        self.input.touch.on_surface_destroyed(client_id, surface_id);
+    }
+
+    pub(crate) fn on_touch_client_disconnected(&mut self, client_id: ClientId) {
+        self.input.touch.on_client_disconnected(client_id);
     }
 
     pub(crate) fn cancel_pointer_gestures_for_surface_id(&mut self, surface_id: WlSurfaceId) {

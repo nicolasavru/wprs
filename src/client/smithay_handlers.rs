@@ -110,6 +110,7 @@ use crate::client::HostRelativePointerManager;
 use crate::client::HostSelectionOffer;
 use crate::client::HostSystemBell;
 use crate::client::HostTextInputManager;
+use crate::client::HostTouch;
 use crate::client::IconShmBufferData;
 use crate::client::RemoteClient;
 use crate::client::Role;
@@ -454,9 +455,7 @@ impl SeatHandler for WprsClientState {
                 .get_keyboard(qh, &seat, None)
                 .expect("Failed to create keyboard");
             seat_obj.keyboard.replace(keyboard);
-        }
-
-        if capability == Capability::Pointer && seat_obj.pointer.is_none() {
+        } else if capability == Capability::Pointer && seat_obj.pointer.is_none() {
             debug!("set pointer capability");
             let host_pointer =
                 if let Some(cursor_shape_manager) = self.globals.cursor_shape_manager.as_ref() {
@@ -503,6 +502,10 @@ impl SeatHandler for WprsClientState {
                 };
             seat_obj.pointer.replace(host_pointer);
             self.materialize_all_pointer_constraints();
+        } else if capability == Capability::Touch && seat_obj.touch.is_none() {
+            debug!("set touch capability");
+            seat_obj.touch.replace(HostTouch::new(&seat, qh));
+            self.sync_touch_capability();
         }
     }
 
@@ -514,6 +517,7 @@ impl SeatHandler for WprsClientState {
         capability: Capability,
     ) {
         let mut removed_pointer_id = None;
+        let mut removed_touch_id = None;
         if let Some(seat_obj) = self.input.seat_objects.iter_mut().find(|s| s.seat == seat) {
             match capability {
                 Capability::Keyboard if let Some(k) = seat_obj.keyboard.take() => {
@@ -527,6 +531,11 @@ impl SeatHandler for WprsClientState {
                         self.input.last_enter_serial = None;
                     }
                 },
+                Capability::Touch => {
+                    if let Some(host_touch) = seat_obj.touch.take() {
+                        removed_touch_id = Some(host_touch.touch().id());
+                    }
+                },
                 _ => {},
             }
         }
@@ -534,10 +543,15 @@ impl SeatHandler for WprsClientState {
             self.cancel_pointer_gestures_for_pointer(&pointer_id);
             self.on_host_pointer_removed_constraints(&pointer_id);
         }
+        if let Some(touch_id) = removed_touch_id {
+            self.on_host_touch_removed(&touch_id);
+            self.sync_touch_capability();
+        }
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: WlSeat) {
         let mut removed_pointer_ids = Vec::new();
+        let mut removed_touch_ids = Vec::new();
         let mut text_input_leaves = Vec::new();
         for seat_obj in &mut self.input.seat_objects {
             if seat_obj.seat != seat {
@@ -545,6 +559,9 @@ impl SeatHandler for WprsClientState {
             }
             if let Some(pointer) = seat_obj.pointer.as_ref() {
                 removed_pointer_ids.push(pointer.pointer().id());
+            }
+            if let Some(touch) = seat_obj.touch.as_ref() {
+                removed_touch_ids.push(touch.touch().id());
             }
             if let Some(mut host_ti) = seat_obj.text_input.take()
                 && let Some(leave) = host_ti.on_proxy_removed()
@@ -560,6 +577,10 @@ impl SeatHandler for WprsClientState {
             self.cancel_pointer_gestures_for_pointer(&pointer_id);
             self.on_host_pointer_removed_constraints(&pointer_id);
         }
+        for touch_id in removed_touch_ids {
+            self.on_host_touch_removed(&touch_id);
+        }
+        self.sync_touch_capability();
         for leave in text_input_leaves {
             self.send_text_input_event(leave);
         }
@@ -817,6 +838,7 @@ impl PointerHandler for WprsClientState {
                     // `dnd_source` is undropped means the host denied
                     // `start_drag` (e.g., button released in flight).
                     if self.input.pressed_buttons.is_empty()
+                        && !self.input.touch.has_active_slots()
                         && !self.selection.dnd_source_dropped
                         && let Some((source_id, _)) = self.selection.dnd_source.take()
                     {

@@ -803,6 +803,7 @@ impl SeatHandler for WprsState {
             self.client_state.seat_objects.push(SeatObject {
                 keyboard: None,
                 pointer: None,
+                touch: None,
                 data_device,
                 primary_selection_device,
                 data_control_device: None,
