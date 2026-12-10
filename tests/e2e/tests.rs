@@ -6535,3 +6535,312 @@ fn e2e_zwp_text_input_v3_missing_global_graceful_noop() {
     });
     h.roundtrip_app();
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_idle_inhibit_v1_refcount_reconnect_and_teardown() {
+    let mut h = E2eHarness::with_mock_host(
+        "idle-inhibit-v1-roundtrip",
+        ClientOptions::default(),
+        MockHost::with_idle_inhibit(true),
+    );
+
+    // 1. Map two toplevels on `MockHost`.
+    let frame_a = make_pattern_frame(160, 120, 211);
+    let (tl_a, _buf_a) = map_initial_toplevel(
+        &mut h,
+        "Idle Inhibit A",
+        "org.wprs.e2e.idle_inhibit.a",
+        None,
+        160,
+        120,
+        &frame_a,
+    );
+    let frame_b = make_pattern_frame(160, 120, 223);
+    let tl_b = h
+        .app
+        .create_toplevel("Idle Inhibit B", "org.wprs.e2e.idle_inhibit.b", None);
+    let tl_b_xdg_id = tl_b.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "toplevel B initial configure", |h| {
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == tl_b_xdg_id)
+    });
+    let tl_b_serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == tl_b_xdg_id)
+        .unwrap()
+        .serial;
+    let buf_b = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame_b);
+    tl_b.xdg_surface.ack_configure(tl_b_serial);
+    tl_b.xdg_surface.set_window_geometry(0, 0, 160, 120);
+    tl_b.surface.attach(Some(&buf_b.wl_buffer), 0, 0);
+    tl_b.surface.damage_buffer(0, 0, 160, 120);
+    tl_b.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "toplevel B mapped on host", |h| {
+        h.host.toplevel_count() == 2 && h.host.toplevel_buffer(1).is_some()
+    });
+    let host_a = h.host.toplevel_surface(0);
+    let host_b = h.host.toplevel_surface(1);
+
+    // 2. Multi-inhibitor refcounting on surface A (0 -> 1 -> 2 -> 1 -> 0)
+    //    takes effect immediately without committing `tl_a.surface`, creating
+    //    only ONE host inhibitor.
+    let inh_a1 = h.app.create_idle_inhibitor(&tl_a.surface);
+    h.pump_until(DEFAULT_TIMEOUT, "host inhibitor created for A", |h| {
+        h.host.is_surface_idle_inhibited(&host_a)
+    });
+    assert_eq!(h.host.state.ii_created, 1);
+    assert_eq!(h.host.active_idle_inhibitor_count(), 1);
+    assert_eq!(h.server.state().live_idle_inhibitor_count(), 1);
+    assert_eq!(h.server.state().inhibited_surface_count(), 1);
+
+    let inh_a2 = h.app.create_idle_inhibitor(&tl_a.surface);
+    h.roundtrip_app();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd tracks 2 inhibitors on A", |h| {
+        h.server.state().live_idle_inhibitor_count() == 2
+    });
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert_eq!(
+        h.host.state.ii_created, 1,
+        "Second inhibitor on same surface must not create a duplicate host inhibitor."
+    );
+    assert_eq!(h.host.surface_idle_inhibitor_count(&host_a), 1);
+
+    inh_a1.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd drops to 1 inhibitor on A", |h| {
+        h.server.state().live_idle_inhibitor_count() == 1
+    });
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert!(h.host.is_surface_idle_inhibited(&host_a));
+    assert_eq!(h.host.state.ii_destroyed, 0);
+
+    inh_a2.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host destroys inhibitor for A on 1 -> 0",
+        |h| h.host.active_idle_inhibitor_count() == 0,
+    );
+    assert_eq!(h.host.state.ii_destroyed, 1);
+    assert_eq!(h.server.state().inhibited_surface_count(), 0);
+
+    // 3. Re-inhibit both A and B, then uninhibit B so only A stays inhibited.
+    let inh_a3 = h.app.create_idle_inhibitor(&tl_a.surface);
+    let inh_b1 = h.app.create_idle_inhibitor(&tl_b.surface);
+    h.pump_until(DEFAULT_TIMEOUT, "host inhibits both A and B", |h| {
+        h.host.is_surface_idle_inhibited(&host_a) && h.host.is_surface_idle_inhibited(&host_b)
+    });
+    assert_eq!(h.host.active_idle_inhibitor_count(), 2);
+
+    inh_b1.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host uninhibits B while A remains inhibited",
+        |h| {
+            h.host.is_surface_idle_inhibited(&host_a)
+                && !h.host.is_surface_idle_inhibited(&host_b)
+                && h.host.active_idle_inhibitor_count() == 1
+        },
+    );
+
+    // 4. Disconnect and reconnect `wprsc` onto a fresh `MockHost`:
+    //    - Old host must have destroyed inhibitor strictly before surface/manager.
+    //    - Fresh host must receive resynced inhibitor for A (and NOT B).
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "old host tears down inhibitor and manager",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.host.active_idle_inhibitor_count() == 0
+                && h.host.state.ii_manager_destroyed == 1
+        },
+    );
+    assert_eq!(h.host.state.ii_destroyed_after_surface, 0);
+
+    h.reconnect_client_on_host(ClientOptions::default(), MockHost::with_idle_inhibit(true));
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host resyncs both toplevels and A's idle inhibitor",
+        |h| h.host.toplevel_count() == 2 && h.host.active_idle_inhibitor_count() == 1,
+    );
+    let idx_a = (0..h.host.toplevel_count())
+        .find(|&idx| h.host.toplevel_title(idx).as_deref() == Some("Idle Inhibit A"))
+        .expect("Idle Inhibit A must resync on fresh host.");
+    let idx_b = (0..h.host.toplevel_count())
+        .find(|&idx| h.host.toplevel_title(idx).as_deref() == Some("Idle Inhibit B"))
+        .expect("Idle Inhibit B must resync on fresh host.");
+    let new_host_a = h.host.toplevel_surface(idx_a);
+    let new_host_b = h.host.toplevel_surface(idx_b);
+    assert!(h.host.is_surface_idle_inhibited(&new_host_a));
+    assert!(!h.host.is_surface_idle_inhibited(&new_host_b));
+
+    // 5. Destroying surface A while `inh_a3` is still alive destroys the host
+    //    inhibitor strictly before `wl_surface.destroy`, and later destroying
+    //    `inh_a3` is a clean no-op.
+    tl_a.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host destroys inhibitor and surface A cleanly",
+        |h| h.host.toplevel_count() == 1 && h.host.active_idle_inhibitor_count() == 0,
+    );
+    assert_eq!(h.host.state.ii_destroyed_after_surface, 0);
+    assert_eq!(h.server.state().inhibited_surface_count(), 0);
+    assert_eq!(h.server.state().live_idle_inhibitor_count(), 0);
+
+    inh_a3.destroy();
+    h.app.flush();
+    h.roundtrip_app();
+    assert_eq!(h.host.active_idle_inhibitor_count(), 0);
+
+    // 6. Extra remote app creates an inhibitor and disconnects abruptly without
+    //    calling `destroy()`: both `wprsd` and `MockHost` must tear it down cleanly.
+    let extra_idx = h.add_extra_remote_app();
+    let frame_c = make_pattern_frame(160, 120, 229);
+    let tl_c = h.extra_apps[extra_idx].create_toplevel(
+        "Idle Inhibit C",
+        "org.wprs.e2e.idle_inhibit.c",
+        None,
+    );
+    let tl_c_xdg_id = tl_c.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "extra app toplevel configure", |h| {
+        h.extra_apps[extra_idx]
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == tl_c_xdg_id)
+    });
+    let tl_c_serial = h.extra_apps[extra_idx]
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == tl_c_xdg_id)
+        .unwrap()
+        .serial;
+    let buf_c =
+        h.extra_apps[extra_idx].create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame_c);
+    tl_c.xdg_surface.ack_configure(tl_c_serial);
+    tl_c.xdg_surface.set_window_geometry(0, 0, 160, 120);
+    tl_c.surface.attach(Some(&buf_c.wl_buffer), 0, 0);
+    tl_c.surface.damage_buffer(0, 0, 160, 120);
+    tl_c.surface.commit();
+    h.extra_apps[extra_idx].flush();
+    h.pump_until(DEFAULT_TIMEOUT, "extra app toplevel mapped on host", |h| {
+        h.host.toplevel_count() == 2
+    });
+    let inh_c = h.extra_apps[extra_idx].create_idle_inhibitor(&tl_c.surface);
+    h.pump_until(DEFAULT_TIMEOUT, "extra app inhibitor reaches host", |h| {
+        h.host.active_idle_inhibitor_count() == 1
+    });
+
+    // Drop the extra app connection abruptly without destroying `inh_c` or `tl_c`.
+    drop(inh_c);
+    drop(tl_c);
+    drop(buf_c);
+    h.extra_apps.remove(extra_idx);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "abrupt extra app disconnect clears idle inhibitor on wprsd and host",
+        |h| {
+            h.host.toplevel_count() == 1
+                && h.host.active_idle_inhibitor_count() == 0
+                && h.server.state().inhibited_surface_count() == 0
+                && h.server.state().live_idle_inhibitor_count() == 0
+        },
+    );
+    assert_eq!(h.host.state.ii_destroyed_after_surface, 0);
+
+    tl_b.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "remaining toplevel B destroyed", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_idle_inhibit_v1_missing_host_global_degrades_gracefully() {
+    let mut h = E2eHarness::with_mock_host(
+        "idle-inhibit-v1-missing-host",
+        ClientOptions::default(),
+        MockHost::with_idle_inhibit(false),
+    );
+    let frame1 = make_pattern_frame(160, 120, 233);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "No Idle Inhibit Host",
+        "org.wprs.e2e.idle_inhibit.missing",
+        None,
+        160,
+        120,
+        &frame1,
+    );
+
+    // Remote app still sees `zwp_idle_inhibit_manager_v1` on `wprsd`; creating
+    // and destroying inhibitors must be clean no-ops on a host without the
+    // global.
+    let inh1 = h.app.create_idle_inhibitor(&toplevel.surface);
+    let inh2 = h.app.create_idle_inhibitor(&toplevel.surface);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd tracks inhibitors on missing host",
+        |h| h.server.state().live_idle_inhibitor_count() == 2,
+    );
+    assert_eq!(h.host.state.ii_created, 0);
+    assert_eq!(h.host.active_idle_inhibitor_count(), 0);
+    assert_eq!(
+        h.client
+            .as_ref()
+            .unwrap()
+            .state
+            .active_idle_inhibitor_count(),
+        0
+    );
+
+    inh1.destroy();
+    inh2.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd clears inhibitors cleanly", |h| {
+        h.server.state().live_idle_inhibitor_count() == 0
+    });
+    assert_eq!(h.host.state.ii_created, 0);
+
+    // Rendering keeps working cleanly.
+    let frame2 = make_pattern_frame(160, 120, 239);
+    let buf2 = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame2);
+    toplevel.surface.attach(Some(&buf2.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 160, 120);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "second frame rendered cleanly", |h| {
+        h.host
+            .toplevel_buffer(0)
+            .is_some_and(|b| b.pixels == frame2)
+    });
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}

@@ -43,6 +43,10 @@ use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_curs
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1 as ServerCursorShapeDevice;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1 as server_cursor_shape_mgr;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 as ServerCursorShapeManager;
+use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibit_manager_v1 as server_ii_mgr;
+use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1 as ServerIiManager;
+use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1 as server_ii;
+use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1 as ServerIi;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1 as server_pc_confined;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1::ZwpConfinedPointerV1 as ServerPcConfined;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_locked_pointer_v1 as server_pc_locked;
@@ -410,6 +414,14 @@ enum HostTextInputReq {
     Commit,
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostIdleInhibitLifecycleReq {
+    Create(u32),
+    Destroy(u32),
+    ManagerDestroy,
+    SurfaceDestroy(u32),
+}
+
 #[derive(Default)]
 struct MockHostState {
     client: Option<ServerClient>,
@@ -435,6 +447,8 @@ struct MockHostState {
     ti_proxies: Vec<ServerTi>,
     ti_lifecycle: Vec<HostTextInputLifecycleReq>,
     ti_reqs: Vec<HostTextInputReq>,
+    ii_global: Option<ServerGlobalId>,
+    ii_lifecycle: Vec<HostIdleInhibitLifecycleReq>,
     regions_created: usize,
     regions_destroyed: usize,
     cursor_set_has_surface: Vec<bool>,
@@ -944,6 +958,9 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                     .push(HostPointerConstraintLifecycleReq::SurfaceDestroy(
                         surface_id,
                     ));
+                state
+                    .ii_lifecycle
+                    .push(HostIdleInhibitLifecycleReq::SurfaceDestroy(surface_id));
             },
             _ => {},
         }
@@ -1809,6 +1826,65 @@ impl ServerDispatch<ServerTi, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ServerIiManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerIiManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerIiManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerIiManager,
+        request: server_ii_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_ii_mgr::Request::CreateInhibitor { id, surface } => {
+                let surface_id = surface.id().protocol_id();
+                state
+                    .ii_lifecycle
+                    .push(HostIdleInhibitLifecycleReq::Create(surface_id));
+                data_init.init(id, surface_id);
+            },
+            server_ii_mgr::Request::Destroy => {
+                state
+                    .ii_lifecycle
+                    .push(HostIdleInhibitLifecycleReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerIi, u32> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerIi,
+        request: server_ii::Request,
+        &surface_id: &u32,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let server_ii::Request::Destroy = request {
+            state
+                .ii_lifecycle
+                .push(HostIdleInhibitLifecycleReq::Destroy(surface_id));
+        }
+    }
+}
+
 impl GlobalDispatch<ServerWlDataDeviceManager, ()> for MockHostState {
     fn bind(
         _state: &mut Self,
@@ -2273,6 +2349,7 @@ impl ClientDndHarness {
         advertise_relative_pointer: bool,
         advertise_pointer_constraints: bool,
         advertise_text_input: bool,
+        advertise_idle_inhibit: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
@@ -2319,6 +2396,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerPcManager, _>(1, ()));
         let ti_global = advertise_text_input
             .then(|| dh.create_global::<MockHostState, ServerTiManager, _>(1, ()));
+        let ii_global = advertise_idle_inhibit
+            .then(|| dh.create_global::<MockHostState, ServerIiManager, _>(1, ()));
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 1);
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 2);
 
@@ -2333,6 +2412,7 @@ impl ClientDndHarness {
             rp_global,
             pc_global,
             ti_global,
+            ii_global,
             ..Default::default()
         };
 
@@ -2412,6 +2492,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2425,6 +2506,7 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -2444,6 +2526,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2457,6 +2540,7 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -2476,6 +2560,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
         );
         (h, initial_sizes)
     }
@@ -2492,6 +2577,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2505,6 +2591,7 @@ impl ClientDndHarness {
             None,
             false,
             version,
+            false,
             false,
             false,
             false,
@@ -2527,6 +2614,7 @@ impl ClientDndHarness {
             advertise_relative_pointer,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2546,6 +2634,7 @@ impl ClientDndHarness {
             false,
             advertise_pointer_constraints,
             false,
+            false,
         )
         .0
     }
@@ -2562,8 +2651,44 @@ impl ClientDndHarness {
             false,
             false,
             advertise_text_input,
+            false,
         )
         .0
+    }
+
+    fn new_with_idle_inhibit(advertise_idle_inhibit: bool) -> Self {
+        Self::new_with_options(
+            HostDataControlMode::None,
+            5,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            advertise_idle_inhibit,
+        )
+        .0
+    }
+
+    fn publish_idle_inhibit_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerIiManager, _>(1, ());
+        self.host.ii_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_idle_inhibit_global(&mut self) {
+        if let Some(global) = self.host.ii_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
     }
 
     fn publish_text_input_global(&mut self) {
@@ -6830,4 +6955,277 @@ fn test_wprsc_text_input_serial_translation_double_buffering_and_teardown() {
         h.host.ti_reqs,
         vec![HostTextInputReq::Disable, HostTextInputReq::Commit]
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_idle_inhibit_raii_ordering_dedup_and_pre_commit() {
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::IdleInhibitRequest;
+
+    let mut h = ClientDndHarness::new_with_idle_inhibit(true);
+    let surf_a = h.create_remote_surface(1, 1001);
+    let proto_a = surf_a.id().protocol_id();
+    let cs_a = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1001),
+    };
+    let cs_b = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1002),
+    };
+    let surf_c = h.create_remote_surface(2, 1003);
+    let proto_c = surf_c.id().protocol_id();
+    let cs_c = ClientSurface {
+        client: ClientId(2),
+        surface: WlSurfaceId(1003),
+    };
+    let surf_d = h.create_remote_surface(3, 1004);
+    let proto_d = surf_d.id().protocol_id();
+    let cs_d = ClientSurface {
+        client: ClientId(3),
+        surface: WlSurfaceId(1004),
+    };
+    h.host.ii_lifecycle.clear();
+    h.host.xdg_reqs.clear();
+
+    // 1. Immediate create (no `wl_surface.commit()`), duplicate `inhibit = true`
+    //    does NOT create a second proxy, and `inhibit = false` is idempotent.
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_a,
+            inhibit: true,
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_a,
+            inhibit: true,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![HostIdleInhibitLifecycleReq::Create(proto_a)]
+    );
+    assert!(
+        !h.host.xdg_reqs.iter().any(
+            |req| matches!(req, HostXdgReq::SurfaceCommit { surface_id } if *surface_id == proto_a)
+        ),
+        "Creating a host idle inhibitor must not issue an unsolicited wl_surface.commit: {:?}",
+        h.host.xdg_reqs
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 1);
+
+    h.host.ii_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_a,
+            inhibit: false,
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_a,
+            inhibit: false,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![HostIdleInhibitLifecycleReq::Destroy(proto_a)]
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 0);
+
+    // 2. `inhibit = true` arriving BEFORE `Surface(Commit)` materializes as
+    //    soon as `Commit` creates the host `wl_surface`.
+    h.host.ii_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_b,
+            inhibit: true,
+        })));
+    h.sync();
+    assert!(h.host.ii_lifecycle.is_empty());
+    assert_eq!(h.client.active_idle_inhibitor_count(), 0);
+
+    let commit_b = make_client_surface_state(
+        cs_b.client,
+        cs_b.surface,
+        Some(wayland::Role::XdgToplevel(Default::default())),
+    );
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_b,
+            payload: SurfaceRequestPayload::Commit(commit_b),
+        })));
+    h.sync();
+    let proto_b = h
+        .client
+        .remote_display
+        .clients
+        .get(&cs_b.client)
+        .unwrap()
+        .surfaces
+        .get(&cs_b.surface)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![HostIdleInhibitLifecycleReq::Create(proto_b)]
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 1);
+
+    // 3. Re-inhibit A, uninhibit B, inhibit C and D.
+    h.host.ii_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_a,
+            inhibit: true,
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_b,
+            inhibit: false,
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_c,
+            inhibit: true,
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_d,
+            inhibit: true,
+        })));
+    h.sync();
+    assert_eq!(h.client.active_idle_inhibitor_count(), 3);
+
+    // 4. `Surface(Destroyed)` (even without preceding `inhibit = false`)
+    //    destroys host `zwp_idle_inhibitor_v1` strictly BEFORE `wl_surface.destroy`.
+    h.host.ii_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_a,
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![
+            HostIdleInhibitLifecycleReq::Destroy(proto_a),
+            HostIdleInhibitLifecycleReq::SurfaceDestroy(proto_a),
+        ]
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 2);
+
+    // 5. `ClientDisconnected` destroys host `zwp_idle_inhibitor_v1` strictly
+    //    BEFORE `wl_surface.destroy`.
+    h.host.ii_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::ClientDisconnected(cs_c.client)));
+    h.sync();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![
+            HostIdleInhibitLifecycleReq::Destroy(proto_c),
+            HostIdleInhibitLifecycleReq::SurfaceDestroy(proto_c),
+        ]
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 1);
+
+    // 6. `WprsClientState::drop` destroys remaining host `zwp_idle_inhibitor_v1`
+    //    strictly BEFORE BOTH `zwp_idle_inhibit_manager_v1.destroy` AND
+    //    `wl_surface.destroy`.
+    h.host.ii_lifecycle.clear();
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+    drop(client);
+    let _ = conn.flush();
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+
+    let inh_destroy_idx = host
+        .ii_lifecycle
+        .iter()
+        .position(|r| *r == HostIdleInhibitLifecycleReq::Destroy(proto_d))
+        .expect("zwp_idle_inhibitor_v1.destroy must be sent on drop");
+    let mgr_destroy_idx = host
+        .ii_lifecycle
+        .iter()
+        .position(|r| *r == HostIdleInhibitLifecycleReq::ManagerDestroy)
+        .expect("zwp_idle_inhibit_manager_v1.destroy must be sent on drop");
+    let surf_destroy_idx = host
+        .ii_lifecycle
+        .iter()
+        .position(|r| *r == HostIdleInhibitLifecycleReq::SurfaceDestroy(proto_d))
+        .expect("wl_surface.destroy must be sent on drop");
+    assert!(
+        inh_destroy_idx < mgr_destroy_idx,
+        "zwp_idle_inhibitor_v1.destroy must precede manager destroy: {:?}",
+        host.ii_lifecycle
+    );
+    assert!(
+        inh_destroy_idx < surf_destroy_idx,
+        "zwp_idle_inhibitor_v1.destroy must precede wl_surface.destroy: {:?}",
+        host.ii_lifecycle
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_idle_inhibit_missing_global_and_dynamic_global_lifecycle() {
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::IdleInhibitRequest;
+
+    // 1. Missing global at startup is a clean no-op while remembering desired state.
+    let mut h = ClientDndHarness::new_with_idle_inhibit(false);
+    let surf_a = h.create_remote_surface(1, 1010);
+    let proto_a = surf_a.id().protocol_id();
+    let cs_a = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1010),
+    };
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_a,
+            inhibit: true,
+        })));
+    h.sync();
+    assert!(h.host.ii_lifecycle.is_empty());
+    assert_eq!(h.client.active_idle_inhibitor_count(), 0);
+
+    // 2. Dynamic global advertisement binds v1 and immediately materializes
+    //    inhibitors for already-inhibited surfaces.
+    h.publish_idle_inhibit_global();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![HostIdleInhibitLifecycleReq::Create(proto_a)]
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 1);
+
+    // 3. Dynamic global removal destroys host inhibitors strictly BEFORE
+    //    destroying the manager global while preserving desired state.
+    h.host.ii_lifecycle.clear();
+    h.remove_idle_inhibit_global();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![
+            HostIdleInhibitLifecycleReq::Destroy(proto_a),
+            HostIdleInhibitLifecycleReq::ManagerDestroy,
+        ]
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 0);
+
+    // 4. Re-advertising binds the manager and re-materializes inhibitors.
+    h.host.ii_lifecycle.clear();
+    h.publish_idle_inhibit_global();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![HostIdleInhibitLifecycleReq::Create(proto_a)]
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 1);
 }

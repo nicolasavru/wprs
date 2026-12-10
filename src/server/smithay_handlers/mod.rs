@@ -14,6 +14,7 @@
 
 //! Handlers for events from Smithay.
 
+pub(crate) mod idle_inhibit;
 pub(crate) mod pointer_constraints;
 mod seat;
 mod surface;
@@ -25,6 +26,7 @@ pub(crate) mod xdg_activation;
 mod xdg_shell;
 
 use crossbeam_channel::Sender;
+pub use idle_inhibit::IdleInhibitManagerState;
 pub use pointer_constraints::PointerConstraintsManagerState;
 use smithay::reexports::wayland_server::backend::ClientData;
 use smithay::reexports::wayland_server::backend::ClientId as BackendClientId;

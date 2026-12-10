@@ -105,6 +105,7 @@ pub enum Request {
     Activation(wayland::ActivationRequest),
     PointerConstraint(wayland::PointerConstraintRequest),
     TextInput(wayland::TextInputRequest),
+    IdleInhibit(wayland::IdleInhibitRequest),
     ClientDisconnected(ClientId),
     Capabilities(Capabilities),
 }
