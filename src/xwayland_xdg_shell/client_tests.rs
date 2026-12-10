@@ -637,33 +637,58 @@ fn test_should_raise_window_on_enter() {
 
 #[test]
 fn test_desired_decoration_mode_and_size_hints() {
-    // Auto: CSD X11 window requests Client (avoid double titlebar on SSD
-    // compositors); undecorated X11 window requests Server (fallback to
-    // AdwaitaFrame if host configures Client).
+    use smithay::xwayland::xwm::MwmDecorationsHint;
+    use smithay::xwayland::xwm::MwmHints;
+
+    let decorated = MotifDecorationPolicy::from_hints(&MwmHints::default());
+    let borderless = MotifDecorationPolicy::from_hints(&MwmHints {
+        decorations: Some(MwmDecorationsHint::empty()),
+        ..MwmHints::default()
+    });
+    let border_only = MotifDecorationPolicy::from_hints(&MwmHints {
+        decorations: Some(MwmDecorationsHint::BORDER | MwmDecorationsHint::RESIZEH),
+        ..MwmHints::default()
+    });
+    let all_except_title = MotifDecorationPolicy::from_hints(&MwmHints {
+        decorations: Some(MwmDecorationsHint::ALL | MwmDecorationsHint::TITLE),
+        ..MwmHints::default()
+    });
+
+    // Auto: borderless/titleless X11 windows request Client (avoid adding a
+    // titlebar on SSD compositors); decorated X11 windows request Server
+    // (falling back to AdwaitaFrame if host configures Client).
     assert_eq!(
-        desired_decoration_mode(DecorationBehavior::Auto, true),
+        desired_decoration_mode(DecorationBehavior::Auto, borderless),
         DecorationMode::Client
     );
     assert_eq!(
-        desired_decoration_mode(DecorationBehavior::Auto, false),
+        desired_decoration_mode(DecorationBehavior::Auto, border_only),
+        DecorationMode::Client
+    );
+    assert_eq!(
+        desired_decoration_mode(DecorationBehavior::Auto, all_except_title),
+        DecorationMode::Client
+    );
+    assert_eq!(
+        desired_decoration_mode(DecorationBehavior::Auto, decorated),
         DecorationMode::Server
     );
     // Explicit AlwaysEnabled / AlwaysDisabled both request Client so host
     // SSD never stacks on top of AdwaitaFrame or overrides AlwaysDisabled.
     assert_eq!(
-        desired_decoration_mode(DecorationBehavior::AlwaysEnabled, false),
+        desired_decoration_mode(DecorationBehavior::AlwaysEnabled, decorated),
         DecorationMode::Client
     );
     assert_eq!(
-        desired_decoration_mode(DecorationBehavior::AlwaysEnabled, true),
+        desired_decoration_mode(DecorationBehavior::AlwaysEnabled, borderless),
         DecorationMode::Client
     );
     assert_eq!(
-        desired_decoration_mode(DecorationBehavior::AlwaysDisabled, false),
+        desired_decoration_mode(DecorationBehavior::AlwaysDisabled, decorated),
         DecorationMode::Client
     );
     assert_eq!(
-        desired_decoration_mode(DecorationBehavior::AlwaysDisabled, true),
+        desired_decoration_mode(DecorationBehavior::AlwaysDisabled, borderless),
         DecorationMode::Client
     );
     assert_eq!(
@@ -1239,12 +1264,21 @@ fn test_xdg_decoration_move_resize_and_selection_wire() {
     roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
     let seat = client.seat.clone().expect("seat advertised");
 
-    // 1. Decoration mode requests: Auto+CSD -> ClientSide, Auto+SSD -> ServerSide,
+    // 1. Decoration mode requests: Auto+borderless -> ClientSide, Auto+decorated -> ServerSide,
     //    dynamic toggle ServerSide -> ClientSide.
+    let borderless_policy = MotifDecorationPolicy::from_hints(&smithay::xwayland::xwm::MwmHints {
+        decorations: Some(smithay::xwayland::xwm::MwmDecorationsHint::empty()),
+        ..Default::default()
+    });
+    let decorated_policy =
+        MotifDecorationPolicy::from_hints(&smithay::xwayland::xwm::MwmHints::default());
     let csd_surf = compositor.create_surface(&qh);
     let csd_win = xdg_shell.create_window(
         csd_surf,
-        window_decorations_for_mode(desired_decoration_mode(DecorationBehavior::Auto, true)),
+        window_decorations_for_mode(desired_decoration_mode(
+            DecorationBehavior::Auto,
+            borderless_policy,
+        )),
         &qh,
     );
     csd_win.commit();
@@ -1252,7 +1286,10 @@ fn test_xdg_decoration_move_resize_and_selection_wire() {
     let ssd_surf = compositor.create_surface(&qh);
     let ssd_win = xdg_shell.create_window(
         ssd_surf,
-        window_decorations_for_mode(desired_decoration_mode(DecorationBehavior::Auto, false)),
+        window_decorations_for_mode(desired_decoration_mode(
+            DecorationBehavior::Auto,
+            decorated_policy,
+        )),
         &qh,
     );
     ssd_win.commit();

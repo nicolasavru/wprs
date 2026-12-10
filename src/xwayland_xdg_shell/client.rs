@@ -15,6 +15,8 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use calloop::LoopHandle;
+use calloop::RegistrationToken;
 use enum_as_inner::EnumAsInner;
 use sctk_adwaita::AdwaitaFrame;
 use sctk_adwaita::FrameConfig;
@@ -149,7 +151,13 @@ use crate::xwayland_xdg_shell::compositor::X11ParentForPopup;
 use crate::xwayland_xdg_shell::compositor::clear_seat_focus_and_selection;
 use crate::xwayland_xdg_shell::compositor::focus_seat_with_selection;
 use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
+use crate::xwayland_xdg_shell::decoration::MotifDecorationPolicy;
 use crate::xwayland_xdg_shell::decoration::handle_window_frame_pointer_event;
+use crate::xwayland_xdg_shell::decoration::should_decorate_toplevel;
+use crate::xwayland_xdg_shell::dnd::XWaylandDndState;
+use crate::xwayland_xdg_shell::dnd::XWaylandPointerFocus;
+use crate::xwayland_xdg_shell::dnd::should_suppress_leave_button_release;
+use crate::xwayland_xdg_shell::dnd::x11_surface_accepts_input;
 use crate::xwayland_xdg_shell::keyboard_grab::OuterKeyboardShortcutsInhibitManager;
 use crate::xwayland_xdg_shell::keyboard_grab::OuterKeyboardShortcutsInhibitor;
 use crate::xwayland_xdg_shell::keyboard_grab::XWaylandKeyboardGrabBridge;
@@ -245,16 +253,17 @@ fn configure_popup_positioner(
 /// Determines which `xdg-decoration` mode to request from the host Wayland
 /// compositor for a toplevel window.
 ///
-/// Under `Auto`, client-side-decorated X11 windows (`x11_is_decorated == true`)
-/// request `DecorationMode::Client` so SSD compositors don't add a second
-/// titlebar, while undecorated X11 windows request `DecorationMode::Server` and
-/// fall back to `AdwaitaFrame` if the host configures `Client`.
+/// Under `Auto`, X11 windows that disable titlebar/frame decorations via
+/// `_MOTIF_WM_HINTS` (`!policy.wants_wm_decorations`) request
+/// `DecorationMode::Client` so SSD compositors don't add chrome, while
+/// decorated X11 windows request `DecorationMode::Server` and fall back to
+/// `AdwaitaFrame` if the host configures `Client`.
 pub(crate) fn desired_decoration_mode(
     behavior: DecorationBehavior,
-    x11_is_decorated: bool,
+    policy: MotifDecorationPolicy,
 ) -> DecorationMode {
     match behavior {
-        DecorationBehavior::Auto if !x11_is_decorated => DecorationMode::Server,
+        DecorationBehavior::Auto if policy.wants_wm_decorations => DecorationMode::Server,
         DecorationBehavior::Auto
         | DecorationBehavior::AlwaysEnabled
         | DecorationBehavior::AlwaysDisabled => DecorationMode::Client,
@@ -324,9 +333,12 @@ pub struct XwaylandClientState {
     pub qh: QueueHandle<WprsState>,
     pub(crate) conn: Connection,
 
-    // Declared ahead of `keyboard_shortcuts_inhibit_manager`, `seat_state`,
-    // and `seat_objects` so outer `zwp_keyboard_shortcuts_inhibitor_v1.destroy`
-    // always precedes outer manager `destroy()` and `wl_seat.release()`.
+    // Declared ahead of `keyboard_shortcuts_inhibit_manager`,
+    // `data_device_manager_state`, `seat_state`, and `seat_objects` so outer
+    // DnD (`wl_data_source` / `wl_data_offer`) and
+    // `zwp_keyboard_shortcuts_inhibitor_v1` proxies drop strictly before outer
+    // manager `destroy()`, `wl_data_device.release()`, and `wl_seat.release()`.
+    pub(crate) dnd: XWaylandDndState,
     pub(crate) keyboard_shortcuts_inhibit_bridge:
         XWaylandKeyboardGrabBridge<ObjectId, ClientObjectId, OuterKeyboardShortcutsInhibitor>,
     pub(crate) keyboard_shortcuts_inhibit_manager: Option<OuterKeyboardShortcutsInhibitManager>,
@@ -350,6 +362,7 @@ pub struct XwaylandClientState {
     pub(crate) last_implicit_grab_serial: u32,
     pub(crate) last_implicit_grab_seat: Option<WlSeat>,
     pub(crate) last_pointer_press: Option<(WlSeat, u32)>,
+    pub(crate) last_pointer_press_surface: Option<ObjectId>,
     pub(crate) last_pointer_surface: Option<ObjectId>,
     pub(crate) last_keyboard_surface: Option<ObjectId>,
 
@@ -362,7 +375,13 @@ pub struct XwaylandClientState {
 }
 
 impl XwaylandClientState {
-    pub fn new(globals: &GlobalList, qh: QueueHandle<WprsState>, conn: Connection) -> Result<Self> {
+    pub fn new(
+        globals: &GlobalList,
+        qh: QueueHandle<WprsState>,
+        conn: Connection,
+        event_loop_handle: &LoopHandle<'static, WprsState>,
+        registration_tokens: &mut Vec<RegistrationToken>,
+    ) -> Result<Self> {
         let shm_state = Shm::bind(globals, &qh).context(loc!(), "wl_shm is not available")?;
         let pool =
             Some(SlotPool::new(3840 * 2160, &shm_state).context(loc!(), "failed to create pool")?);
@@ -374,6 +393,7 @@ impl XwaylandClientState {
             SubcompositorState::bind(compositor_state.wl_compositor().clone(), globals, &qh)
                 .context(loc!(), "wl_subcompositor is not available")?,
         );
+        let dnd = XWaylandDndState::new(event_loop_handle, registration_tokens).location(loc!())?;
         let xdg_shell_state =
             XdgShell::bind(globals, &qh).context(loc!(), "xdg shell is not available")?;
         let xdg_dialog_manager = HostXdgWmDialog::bind(globals, &xdg_shell_state, &qh);
@@ -388,6 +408,7 @@ impl XwaylandClientState {
         Ok(Self {
             qh: qh.clone(),
             conn,
+            dnd,
             keyboard_shortcuts_inhibit_bridge: XWaylandKeyboardGrabBridge::new(),
             keyboard_shortcuts_inhibit_manager: OuterKeyboardShortcutsInhibitManager::bind(
                 globals, &qh,
@@ -419,6 +440,7 @@ impl XwaylandClientState {
             last_implicit_grab_serial: 0,
             last_implicit_grab_seat: None,
             last_pointer_press: None,
+            last_pointer_press_surface: None,
             last_pointer_surface: None,
             last_keyboard_surface: None,
 
@@ -643,7 +665,8 @@ impl WindowHandler for WprsState {
             .log_and_ignore(loc!());
 
         xdg_toplevel.last_configure = Some(configure.clone());
-        xdg_toplevel.sync_decoration_mode(x11_surface.is_decorated());
+        let motif_policy = MotifDecorationPolicy::for_x11_surface(x11_surface);
+        xdg_toplevel.sync_decoration_mode(motif_policy);
 
         let target_size = xdg_toplevel.apply_decoration(
             x11_surface,
@@ -895,8 +918,9 @@ impl SeatHandler for WprsState {
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: WlSeat) {
-        // Destroy outer `zwp_keyboard_shortcuts_inhibitor_v1` proxies strictly
-        // before releasing `wl_seat`.
+        // Destroy outer DnD proxies and `zwp_keyboard_shortcuts_inhibitor_v1`
+        // proxies strictly before releasing `wl_data_device` / `wl_seat`.
+        self.on_dnd_seat_removed(&seat);
         self.on_outer_seat_removed_keyboard_shortcuts_inhibit(&seat.id());
         self.client_state.seat_objects.retain(|s| s.seat != seat);
         if seat.version() >= 5 && seat.is_alive() {
@@ -909,6 +933,7 @@ impl SeatHandler for WprsState {
             .is_some_and(|(s, _)| *s == seat)
         {
             self.client_state.last_pointer_press = None;
+            self.client_state.last_pointer_press_surface = None;
         }
         if self.client_state.last_implicit_grab_seat.as_ref() == Some(&seat) {
             self.client_state.last_implicit_grab_seat = None;
@@ -1198,8 +1223,12 @@ impl PointerHandler for WprsState {
 
             match event.kind {
                 PointerEventKind::Enter { serial } => {
+                    if !x11_surface_accepts_input(&x11_surface, event.position) {
+                        continue;
+                    }
                     self.client_state.last_enter_serial = serial;
                     self.client_state.last_pointer_surface = Some(compositor_surface_id);
+                    self.client_state.dnd.last_global_pointer_loc = global_loc;
                     if should_raise_window_on_enter(
                         x11_surface.is_override_redirect(),
                         has_mapped_popup_children,
@@ -1210,7 +1239,7 @@ impl PointerHandler for WprsState {
                     let serial = SERIAL_COUNTER.next_serial();
                     compositor_pointer.motion(
                         self,
-                        Some((x11_surface, surface_loc.to_f64())),
+                        Some((XWaylandPointerFocus::X11(x11_surface), surface_loc.to_f64())),
                         &MotionEvent {
                             location: global_loc,
                             serial,
@@ -1220,6 +1249,15 @@ impl PointerHandler for WprsState {
                 },
                 PointerEventKind::Leave { serial: _ } => {
                     let serial = SERIAL_COUNTER.next_serial();
+                    if self.is_inner_x11_dnd_grab_active() && !self.has_active_outer_drag() {
+                        let _ = self.try_flush_pending_outgoing_drag(true);
+                    }
+                    if should_suppress_leave_button_release(self.has_active_outer_drag()) {
+                        // Outer Wayland `start_drag` sends `wl_pointer.leave`
+                        // while the host compositor holds the drag grab; keep
+                        // pressed buttons and the inner XWM `DnDGrab` intact.
+                        continue;
+                    }
                     if !has_xwayland_enter && !self.compositor_state.pressed_buttons.is_empty() {
                         let time = InputTime::from_millis(
                             self.compositor_state.start_time.elapsed().as_millis() as u32,
@@ -1249,9 +1287,20 @@ impl PointerHandler for WprsState {
                     );
                 },
                 PointerEventKind::Motion { time } => {
+                    self.client_state.dnd.last_global_pointer_loc = global_loc;
+                    if self.on_inner_dnd_probe_motion(
+                        global_loc,
+                        0.into(),
+                        InputTime::from_millis(time),
+                    ) {
+                        continue;
+                    }
+                    if !x11_surface_accepts_input(&x11_surface, event.position) {
+                        continue;
+                    }
                     compositor_pointer.motion(
                         self,
-                        Some((x11_surface, surface_loc.to_f64())),
+                        Some((XWaylandPointerFocus::X11(x11_surface), surface_loc.to_f64())),
                         &MotionEvent {
                             location: global_loc,
                             serial: 0.into(), // unused
@@ -1265,10 +1314,12 @@ impl PointerHandler for WprsState {
                     serial,
                 } => {
                     self.client_state.last_implicit_grab_serial = serial;
+                    self.client_state.dnd.last_global_pointer_loc = global_loc;
                     if let Some(pointer_data) = pointer.data::<PointerData<()>>() {
                         let seat = pointer_data.seat().clone();
                         self.client_state.last_implicit_grab_seat = Some(seat.clone());
                         self.client_state.last_pointer_press = Some((seat, serial));
+                        self.client_state.last_pointer_press_surface = Some(compositor_surface_id);
                     }
                     self.compositor_state.pressed_buttons.insert(button);
                     let serial = SERIAL_COUNTER.next_serial();
@@ -1299,11 +1350,13 @@ impl PointerHandler for WprsState {
                         },
                     );
                     if !compositor_pointer.is_grabbed()
-                        && compositor_pointer.current_focus().as_ref() != Some(&x11_surface)
+                        && compositor_pointer.current_focus().as_ref()
+                            != Some(&XWaylandPointerFocus::X11(x11_surface.clone()))
+                        && x11_surface_accepts_input(&x11_surface, event.position)
                     {
                         compositor_pointer.motion(
                             self,
-                            Some((x11_surface, surface_loc.to_f64())),
+                            Some((XWaylandPointerFocus::X11(x11_surface), surface_loc.to_f64())),
                             &MotionEvent {
                                 location: global_loc,
                                 serial,
@@ -1555,6 +1608,7 @@ impl XWaylandXdgToplevel {
                     .location(loc!())?,
             );
         }
+        let motif_policy = MotifDecorationPolicy::for_x11_surface(x11_surface);
         let window_frame = self
             .window_frame
             .as_mut()
@@ -1563,9 +1617,10 @@ impl XWaylandXdgToplevel {
         if was_hidden {
             window_frame.set_title(x11_surface.title());
         }
+        window_frame.set_resizable(motif_policy.resizable);
 
-        let desired_caps =
-            configure.map_or_else(WindowManagerCapabilities::all, |c| c.capabilities);
+        let base_caps = configure.map_or_else(WindowManagerCapabilities::all, |c| c.capabilities);
+        let desired_caps = motif_policy.filter_wm_capabilities(base_caps);
         let caps_changed = self.frame_wm_capabilities != Some(desired_caps);
         if caps_changed {
             window_frame.update_wm_capabilities(desired_caps);
@@ -1708,38 +1763,29 @@ impl XWaylandXdgToplevel {
         client_state: &XwaylandClientState,
         x11_location: impl FnOnce(i32, i32) -> Point<i32>,
     ) -> Result<(i32, i32)> {
+        let policy = MotifDecorationPolicy::for_x11_surface(x11_surface);
         match self.decoration_behavior {
             DecorationBehavior::Auto if let Some(configure) = configure => {
-                match configure.decoration_mode {
-                    DecorationMode::Server => {
-                        // wayland compositor has drawn decorations so it doesn't need ours
-                        self.disable_decoration(
-                            x11_surface,
-                            Some(configure),
-                            buffer_metadata,
-                            x11_location,
-                        )
-                    },
-                    DecorationMode::Client => {
-                        // X11 app drew its own CSD; skip our Adwaita frame.
-                        if x11_surface.is_decorated() {
-                            self.disable_decoration(
-                                x11_surface,
-                                Some(configure),
-                                buffer_metadata,
-                                x11_location,
-                            )
-                        } else {
-                            self.enable_decorations(
-                                x11_surface,
-                                Some(configure),
-                                buffer_metadata,
-                                committed_size,
-                                client_state,
-                                x11_location,
-                            )
-                        }
-                    },
+                if should_decorate_toplevel(
+                    self.decoration_behavior,
+                    configure.decoration_mode,
+                    policy,
+                ) {
+                    self.enable_decorations(
+                        x11_surface,
+                        Some(configure),
+                        buffer_metadata,
+                        committed_size,
+                        client_state,
+                        x11_location,
+                    )
+                } else {
+                    self.disable_decoration(
+                        x11_surface,
+                        Some(configure),
+                        buffer_metadata,
+                        x11_location,
+                    )
                 }
             },
             DecorationBehavior::AlwaysEnabled => self.enable_decorations(
@@ -1756,10 +1802,32 @@ impl XWaylandXdgToplevel {
         }
     }
 
+    pub(crate) fn sync_frame_motif_policy(&mut self, policy: MotifDecorationPolicy) {
+        let Some(frame) = self.window_frame.as_mut() else {
+            return;
+        };
+        frame.set_resizable(policy.resizable);
+        let base_caps = self
+            .last_configure
+            .as_ref()
+            .map_or_else(WindowManagerCapabilities::all, |c| c.capabilities);
+        let desired_caps = policy.filter_wm_capabilities(base_caps);
+        if self.frame_wm_capabilities != Some(desired_caps) {
+            frame.update_wm_capabilities(desired_caps);
+            self.frame_wm_capabilities = Some(desired_caps);
+            // TODO: Remove once upstream `sctk-adwaita` re-arranges button
+            // offsets inside `update_wm_capabilities` instead of only in
+            // `resize`.
+            if let Some((width, height)) = self.frame_size {
+                frame.resize(width, height);
+            }
+        }
+    }
+
     /// Requests the appropriate host `xdg-decoration` mode when the desired
     /// mode changed (avoiding redundant requests and configure loops).
-    pub fn sync_decoration_mode(&mut self, x11_is_decorated: bool) -> bool {
-        let desired = desired_decoration_mode(self.decoration_behavior, x11_is_decorated);
+    pub(crate) fn sync_decoration_mode(&mut self, policy: MotifDecorationPolicy) -> bool {
+        let desired = desired_decoration_mode(self.decoration_behavior, policy);
         if self.requested_decoration_mode != desired {
             self.requested_decoration_mode = desired;
             self.local_window.request_decoration_mode(Some(desired));
@@ -1847,8 +1915,8 @@ impl XWaylandXdgToplevel {
     ) -> Result<()> {
         let local_surface = surface.local_surface.take().location(loc!())?;
         let x11_surface = surface.get_x11_surface().location(loc!())?;
-        let requested_decoration_mode =
-            desired_decoration_mode(decoration_behavior, x11_surface.is_decorated());
+        let motif_policy = MotifDecorationPolicy::for_x11_surface(x11_surface);
+        let requested_decoration_mode = desired_decoration_mode(decoration_behavior, motif_policy);
         let local_window = client_state.xdg_shell_state.create_window(
             local_surface,
             window_decorations_for_mode(requested_decoration_mode),
@@ -2001,46 +2069,34 @@ impl XdgSurface for XWaylandXdgPopup {
 }
 
 impl DataDeviceHandler for WprsState {
-    // Smithay 0.7's `X11Wm` does not implement the Xdnd protocol (`XdndAware`,
-    // `XdndEnter`/`Position`/`Status`/`Drop`/`Finished`, `XdndSelection`), so
-    // Wayland <-> X11 drag-and-drop bridging is not yet wired here.
+    #[instrument(skip(self, _conn, _qh, data_device, wl_surface), level = "debug")]
     fn enter(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         data_device: &WlDataDevice,
-        _x: f64,
-        _y: f64,
-        _wl_surface: &WlSurface,
+        x: f64,
+        y: f64,
+        wl_surface: &WlSurface,
     ) {
-        let Some(seat_obj) = self
-            .client_state
-            .seat_objects
-            .iter()
-            .find(|seat| seat.data_device.inner() == data_device)
-        else {
-            return;
-        };
-        if let Some(drag_offer) = seat_obj.data_device.data().drag_offer() {
-            debug!(
-                "data offer entered x: {:.2} y: {:.2}",
-                drag_offer.x, drag_offer.y
-            );
-        }
+        self.on_outer_data_device_enter(data_device, x, y, wl_surface);
     }
 
-    fn leave(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _data_device: &WlDataDevice) {
-        debug!("data offer left");
+    #[instrument(skip(self, _conn, _qh, data_device), level = "debug")]
+    fn leave(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, data_device: &WlDataDevice) {
+        self.on_outer_data_device_leave(data_device);
     }
 
+    #[instrument(skip(self, _conn, _qh, data_device), level = "debug")]
     fn motion(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _data_device: &WlDataDevice,
-        _x: f64,
-        _y: f64,
+        data_device: &WlDataDevice,
+        x: f64,
+        y: f64,
     ) {
+        self.on_outer_data_device_motion(data_device, x, y);
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -2077,46 +2133,51 @@ impl DataDeviceHandler for WprsState {
         }
     }
 
+    #[instrument(skip(self, _conn, _qh, data_device), level = "debug")]
     fn drop_performed(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _data_device: &WlDataDevice,
+        data_device: &WlDataDevice,
     ) {
+        self.on_outer_data_device_drop_performed(data_device);
     }
 }
 
 impl DataOfferHandler for WprsState {
+    #[instrument(skip(self, _conn, _qh, offer), level = "debug")]
     fn source_actions(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _offer: &mut DragOffer,
+        offer: &mut DragOffer,
         actions: DndAction,
     ) {
-        debug!("Source actions: {actions:?}");
+        self.on_outer_data_offer_source_actions(offer, actions);
     }
 
+    #[instrument(skip(self, _conn, _qh, offer), level = "debug")]
     fn selected_action(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _offer: &mut DragOffer,
+        offer: &mut DragOffer,
         actions: DndAction,
     ) {
-        debug!("Selected action: {actions:?}");
+        self.on_outer_data_offer_selected_action(offer, actions);
     }
 }
 
 impl DataSourceHandler for WprsState {
+    #[instrument(skip(self, _conn, _qh, source), level = "debug")]
     fn accept_mime(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _source: &WlDataSource,
+        source: &WlDataSource,
         mime: Option<String>,
     ) {
-        debug!("Source mime type: {mime:?} was accepted");
+        self.on_outer_data_source_accept_mime(source, mime);
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
@@ -2128,6 +2189,13 @@ impl DataSourceHandler for WprsState {
         mime: String,
         write_pipe: WritePipe,
     ) {
+        let mut write_pipe = Some(write_pipe);
+        if self.on_outer_data_source_send_request(source, &mime, &mut write_pipe) {
+            return;
+        }
+        let Some(write_pipe) = write_pipe else {
+            return;
+        };
         if !is_active_source(
             self.client_state.selection_source.as_ref(),
             source,
@@ -2144,6 +2212,9 @@ impl DataSourceHandler for WprsState {
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
     fn cancelled(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, source: &WlDataSource) {
+        if self.on_outer_data_source_cancelled(source) {
+            return;
+        }
         clear_if_active_source(
             &mut self.client_state.selection_source,
             source,
@@ -2151,27 +2222,25 @@ impl DataSourceHandler for WprsState {
         );
     }
 
-    #[instrument(skip_all, level = "debug")]
-    fn dnd_dropped(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _source: &WlDataSource) {
+    #[instrument(skip(self, _conn, _qh, source), level = "debug")]
+    fn dnd_dropped(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, source: &WlDataSource) {
+        self.on_outer_data_source_dnd_dropped(source);
     }
 
-    #[instrument(skip_all, level = "debug")]
-    fn dnd_finished(
-        &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _source: &WlDataSource,
-    ) {
+    #[instrument(skip(self, _conn, _qh, source), level = "debug")]
+    fn dnd_finished(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, source: &WlDataSource) {
+        self.on_outer_data_source_dnd_finished(source);
     }
 
-    #[instrument(skip_all, level = "debug")]
+    #[instrument(skip(self, _conn, _qh, source), level = "debug")]
     fn action(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _source: &WlDataSource,
-        _action: DndAction,
+        source: &WlDataSource,
+        action: DndAction,
     ) {
+        self.on_outer_data_source_action(source, action);
     }
 }
 

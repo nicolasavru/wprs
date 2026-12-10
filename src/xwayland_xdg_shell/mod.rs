@@ -35,6 +35,7 @@ use smithay::utils::Serial;
 use smithay::xwayland::X11Surface;
 use smithay::xwayland::xwm::WmWindowType;
 use smithay_client_toolkit::compositor::CompositorState;
+use smithay_client_toolkit::compositor::Region;
 use smithay_client_toolkit::compositor::Surface;
 use smithay_client_toolkit::compositor::SurfaceData;
 use smithay_client_toolkit::output::OutputData;
@@ -62,6 +63,7 @@ use crate::server::proto_conv::IntoSmithay;
 pub mod client;
 pub mod compositor;
 pub mod decoration;
+pub mod dnd;
 #[cfg(test)]
 #[path = "fixes_tests.rs"]
 mod fixes_tests;
@@ -304,9 +306,23 @@ impl XWaylandSurface {
         client_state: &XwaylandClientState,
         decoration_behavior: DecorationBehavior,
     ) -> Result<()> {
+        let is_dnd_icon = x11_surface.window_type() == Some(WmWindowType::Dnd);
         self.x11_surface = Some(x11_surface);
         if self.role.is_some() {
             return Ok(());
+        }
+
+        // X11 drag-icon windows (`_NET_WM_WINDOW_TYPE_DND`) follow the cursor
+        // during XDND; giving their outer surface an empty input region lets
+        // the host compositor route pointer and DnD hit-testing through to the
+        // target window underneath.
+        if is_dnd_icon
+            && let Some(local_surface) = &self.local_surface
+            && let Ok(empty_region) = Region::new(&*client_state.compositor_state)
+        {
+            local_surface
+                .wl_surface()
+                .set_input_region(Some(empty_region.wl_region()));
         }
 
         match role_target {
@@ -384,12 +400,19 @@ impl WprsState {
         decoration_behavior: DecorationBehavior,
     ) -> Result<Self> {
         let outer_registry_teardown = HostRegistryTeardown::new(globals, conn.clone());
-        let client_state = XwaylandClientState::new(outer_registry_teardown.globals(), qh, conn)
-            .location(loc!())?;
+        let mut registration_tokens = Vec::new();
+        let client_state = XwaylandClientState::new(
+            outer_registry_teardown.globals(),
+            qh,
+            conn,
+            &event_loop_handle,
+            &mut registration_tokens,
+        )
+        .location(loc!())?;
         Ok(Self {
             dh: dh.clone(),
             event_loop_handle: event_loop_handle.clone(),
-            registration_tokens: Vec::new(),
+            registration_tokens,
             client_state,
             compositor_state: WprsCompositorState::new_for_test(dh, decoration_behavior)
                 .location(loc!())?,
@@ -415,9 +438,15 @@ impl WprsState {
         V: AsRef<OsStr>,
     {
         let outer_registry_teardown = HostRegistryTeardown::new(globals, conn.clone());
-        let client_state = XwaylandClientState::new(outer_registry_teardown.globals(), qh, conn)
-            .location(loc!())?;
         let mut registration_tokens = vec![];
+        let client_state = XwaylandClientState::new(
+            outer_registry_teardown.globals(),
+            qh,
+            conn,
+            &event_loop_handle,
+            &mut registration_tokens,
+        )
+        .location(loc!())?;
         let compositor_state = WprsCompositorState::new(
             dh.clone(),
             &event_loop_handle,
@@ -475,9 +504,10 @@ impl WprsState {
             }
         }
 
-        // Destroy any outer `zwp_keyboard_shortcuts_inhibitor_v1` proxies
-        // strictly BEFORE dropping `XWaylandSurface` (which destroys the outer
-        // `wl_surface`).
+        // Tear down any active outer DnD state and
+        // `zwp_keyboard_shortcuts_inhibitor_v1` proxies strictly BEFORE
+        // dropping `XWaylandSurface` (which destroys the outer `wl_surface`).
+        self.on_dnd_surface_removed(surface_id);
         self.drop_outer_keyboard_shortcuts_inhibitors_for_surface(surface_id);
 
         let removed_parent_id = self
@@ -496,6 +526,9 @@ impl WprsState {
         let fallback_focus = removed_parent_id.filter(|id| self.surfaces.contains_key(id));
         if self.client_state.last_pointer_surface.as_ref() == Some(surface_id) {
             self.client_state.last_pointer_surface = fallback_focus.clone();
+        }
+        if self.client_state.last_pointer_press_surface.as_ref() == Some(surface_id) {
+            self.client_state.last_pointer_press_surface = None;
         }
         if self.client_state.last_keyboard_surface.as_ref() == Some(surface_id) {
             self.client_state.last_keyboard_surface = fallback_focus;
@@ -721,9 +754,12 @@ impl WprsState {
 
 impl Drop for WprsState {
     fn drop(&mut self) {
-        // Destroy all outer `zwp_keyboard_shortcuts_inhibitor_v1` proxies
-        // strictly BEFORE outer manager `destroy()`, outer `wl_seat.release()`,
-        // and outer `wl_surface.destroy()`.
+        // Destroy all outer DnD (`wl_data_source` / `wl_data_offer`) and
+        // `zwp_keyboard_shortcuts_inhibitor_v1` proxies strictly BEFORE outer
+        // manager `destroy()`, outer `wl_data_device.release()`, outer
+        // `wl_seat.release()`, outer `wl_surface.destroy()`, and
+        // `HostRegistryTeardown`.
+        self.teardown_dnd();
         self.clear_all_outer_keyboard_shortcuts_inhibitors();
         // Destroy child `xdg_popup`s strictly before their parent `xdg_surface`s,
         // and drop all surfaces (including every toplevel's `HostXdgDialog` and

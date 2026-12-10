@@ -30,6 +30,7 @@ use smithay::input::Seat;
 use smithay::input::SeatHandler;
 use smithay::input::SeatState;
 use smithay::input::dnd::DndGrabHandler;
+use smithay::input::dnd::DndTarget;
 use smithay::input::keyboard::KeyboardHandle;
 use smithay::input::pointer::CursorImageStatus;
 use smithay::input::pointer::CursorImageSurfaceData;
@@ -45,6 +46,7 @@ use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::IsAlive;
 use smithay::utils::Logical;
+use smithay::utils::Point as SmithayPoint;
 use smithay::utils::Rectangle;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::buffer::BufferHandler;
@@ -99,6 +101,7 @@ use crate::server::proto_conv::IntoSmithay;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::XWaylandSurface;
 use crate::xwayland_xdg_shell::client::Role;
+use crate::xwayland_xdg_shell::dnd::XWaylandPointerFocus;
 use crate::xwayland_xdg_shell::keyboard_grab::XWaylandKeyboardGrabServerState;
 use crate::xwayland_xdg_shell::wmname;
 
@@ -542,7 +545,21 @@ impl PrimarySelectionHandler for WprsState {
     }
 }
 
-impl DndGrabHandler for WprsState {}
+impl DndGrabHandler for WprsState {
+    fn dropped(
+        &mut self,
+        _target: Option<DndTarget<'_, Self>>,
+        _validated: bool,
+        _seat: Seat<Self>,
+        _location: SmithayPoint<f64, Logical>,
+    ) {
+        self.on_inner_dnd_grab_dropped();
+    }
+
+    fn cancelled(&mut self, _seat: Seat<Self>, _location: SmithayPoint<f64, Logical>) {
+        self.on_inner_dnd_grab_cancelled();
+    }
+}
 impl WaylandDndGrabHandler for WprsState {}
 
 impl XWaylandShellHandler for WprsState {
@@ -1140,8 +1157,8 @@ impl ShmHandler for WprsState {
 
 impl SeatHandler for WprsState {
     type KeyboardFocus = X11Surface;
-    type PointerFocus = X11Surface;
-    type TouchFocus = X11Surface;
+    type PointerFocus = XWaylandPointerFocus;
+    type TouchFocus = XWaylandPointerFocus;
 
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.compositor_state.seat_state
