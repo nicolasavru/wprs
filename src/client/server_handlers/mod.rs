@@ -20,6 +20,7 @@ mod surface;
 mod xdg_shell;
 
 use crate::client::WprsClientState;
+use crate::client::subsurface;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
 use crate::serialization::ClientId;
@@ -30,7 +31,9 @@ use crate::serialization::wayland::UncompressedBufferData;
 impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
     fn handle_client_disconnected(&mut self, client: ClientId) -> Result<()> {
-        self.remote_display.clients.remove(&client);
+        if let Some(mut remote_client) = self.remote_display.clients.remove(&client) {
+            subsurface::detach_all_subsurfaces(&mut remote_client.surfaces);
+        }
         self.object_bimap.retain(|cs, _| cs.client != client);
         Ok(())
     }

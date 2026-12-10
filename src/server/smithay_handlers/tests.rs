@@ -622,3 +622,424 @@ fn test_move_and_resize_serial_lookup_is_nondestructive() {
         ToplevelRequestPayload::Resize(Resize { serial: 777, .. })
     ));
 }
+
+#[test]
+fn test_sync_subsurface_role() {
+    use crate::serialization::wayland::Role;
+    use crate::serialization::wayland::SubSurfaceState;
+    use crate::serialization::wayland::SurfaceState;
+
+    let make_surface_state = |id: u64, role: Option<Role>| SurfaceState {
+        client: WireClientId(1),
+        id: WlSurfaceId(id),
+        buffer: None,
+        role,
+        buffer_scale: 1,
+        buffer_transform: None,
+        opaque_region: None,
+        input_region: None,
+        z_ordered_children: Vec::new(),
+        damage: None,
+        output_ids: Vec::new(),
+        viewport_state: None,
+        xdg_surface_state: None,
+    };
+
+    let p1 = WlSurfaceId(10);
+    let p2 = WlSurfaceId(20);
+
+    // Initial attach creates `Role::SubSurface`.
+    let mut state = make_surface_state(1, None);
+    sync_subsurface_role(&mut state, true, Some(p1));
+    assert_eq!(
+        state.role,
+        Some(Role::SubSurface(SubSurfaceState {
+            parent: p1,
+            location: (0, 0).into(),
+            sync: true,
+        }))
+    );
+
+    // Reparenting updates `parent` in place.
+    sync_subsurface_role(&mut state, true, Some(p2));
+    assert_eq!(
+        state.role,
+        Some(Role::SubSurface(SubSurfaceState {
+            parent: p2,
+            location: (0, 0).into(),
+            sync: true,
+        }))
+    );
+
+    // Detached subsurface clears `role` to `None`.
+    sync_subsurface_role(&mut state, true, None);
+    assert_eq!(state.role, None);
+
+    // Non-subsurface roles are untouched.
+    let mut toplevel = make_surface_state(2, Some(Role::XdgToplevel(Default::default())));
+    sync_subsurface_role(&mut toplevel, false, None);
+    assert!(matches!(toplevel.role, Some(Role::XdgToplevel(_))));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_subsurface_reparent_and_detach_wire() {
+    use smithay::reexports::calloop::EventLoop;
+    use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+    use crate::serialization::RecvType;
+    use crate::serialization::Serializer;
+    use crate::serialization::wayland::Role;
+    use crate::serialization::wayland::SubSurfaceState;
+    use crate::serialization::wayland::SubsurfacePosition;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+
+    #[derive(Default)]
+    struct WireClientData {
+        compositor: Option<wl_compositor::WlCompositor>,
+        subcompositor: Option<WlSubcompositor>,
+        xdg_wm_base: Option<XdgWmBase>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                                name,
+                                version.min(6),
+                                qh,
+                                (),
+                            ));
+                    },
+                    "wl_subcompositor" => {
+                        state.subcompositor = Some(registry.bind::<WlSubcompositor, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                    },
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base =
+                            Some(registry.bind::<XdgWmBase, _, _>(name, version.min(6), qh, ()));
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for WireClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    delegate_noop!(WireClientData: ignore wl_compositor::WlCompositor);
+    delegate_noop!(WireClientData: ignore WlSubcompositor);
+    delegate_noop!(WireClientData: ignore ClientWlSurface);
+    delegate_noop!(WireClientData: ignore WlSubsurface);
+    delegate_noop!(WireClientData: ignore xdg_toplevel::XdgToplevel);
+
+    impl Dispatch<XdgWmBase, ()> for WireClientData {
+        fn event(
+            _state: &mut Self,
+            wm_base: &XdgWmBase,
+            event: <XdgWmBase as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for WireClientData {
+        fn event(
+            _state: &mut Self,
+            xdg_surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                xdg_surface.ack_configure(serial);
+            }
+        }
+    }
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let (serializer, rx) = Serializer::new_test();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    state.handle_event(RecvType::Connected);
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+        )
+        .unwrap();
+
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut event_queue: EventQueue<WireClientData> = conn.new_event_queue();
+    let qh = event_queue.handle();
+    let mut client_data = WireClientData::default();
+    let _registry = conn.display().get_registry(&qh, ());
+
+    let roundtrip = |display: &mut Display<WprsServerState>,
+                     state: &mut WprsServerState,
+                     conn: &Connection,
+                     event_queue: &mut EventQueue<WireClientData>,
+                     client_data: &mut WireClientData| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn
+            .display()
+            .sync(&event_queue.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(state).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            event_queue.dispatch_pending(client_data).unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+        }
+    };
+    let drain_requests = || -> Vec<Request> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let SendType::Object(req) = msg {
+                out.push(req);
+            }
+        }
+        out
+    };
+    let server_surface_id = |state: &WprsServerState, surface: &ClientWlSurface| -> WlSurfaceId {
+        let protocol_id = surface.id().protocol_id();
+        *state
+            .object_map
+            .iter()
+            .find_map(|(sid, oid)| (oid.protocol_id() == protocol_id).then_some(sid))
+            .expect("surface not registered in object_map")
+    };
+
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    drain_requests();
+
+    let compositor = client_data.compositor.clone().unwrap();
+    let subcompositor = client_data.subcompositor.clone().unwrap();
+    let xdg_wm_base = client_data.xdg_wm_base.clone().unwrap();
+
+    let p1 = compositor.create_surface(&qh, ());
+    let p2 = compositor.create_surface(&qh, ());
+    let child = compositor.create_surface(&qh, ());
+
+    // Attach `child` to `p1` (desync, offset (10, 20)) and commit both.
+    let sub1 = subcompositor.get_subsurface(&child, &p1, &qh, ());
+    sub1.set_desync();
+    sub1.set_position(10, 20);
+    child.commit();
+    p1.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+
+    let p1_id = server_surface_id(&state, &p1);
+    let child_id = server_surface_id(&state, &child);
+    let reqs = drain_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == child_id
+            && st.role == Some(Role::SubSurface(SubSurfaceState {
+                parent: p1_id,
+                location: (10, 20).into(),
+                sync: false,
+            }))
+    )));
+
+    // Destroy `p1` BEFORE `sub1` (orphans `child`, leaving `child` desync
+    // and parentless): `child`'s next commit must clear `role` to `None`
+    // and must not leak `child_id` into `sync_tree`.
+    p1.destroy();
+    child.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    let reqs = drain_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Destroyed,
+        }) if surface.surface == p1_id
+    )));
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == child_id && st.role.is_none()
+    )));
+    assert!(!state.session_mut().sync_tree.is_dirty_sync(child_id));
+
+    // Destroy old inert `sub1` and reparent the reused `child` onto `p2`
+    // (default sync=true, offset (30, 40)), like Firefox reusing a tooltip
+    // child surface across tooltip windows.
+    sub1.destroy();
+    let sub2 = subcompositor.get_subsurface(&child, &p2, &qh, ());
+    sub2.set_position(30, 40);
+    child.commit();
+    p2.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+
+    let p2_id = server_surface_id(&state, &p2);
+    let reqs = drain_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == child_id
+            && st.role == Some(Role::SubSurface(SubSurfaceState {
+                parent: p2_id,
+                location: (30, 40).into(),
+                sync: true,
+            }))
+    )));
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == p2_id
+            && st.z_ordered_children.contains(&SubsurfacePosition {
+                id: child_id,
+                position: (30, 40).into(),
+            })
+    )));
+
+    // Direct reparent from live `p2` to toplevel `p3` without an
+    // intermediate detached commit on `child` must update `parent` to `p3`
+    // and survive reconnect `sync_surface_tree`.
+    let p3 = compositor.create_surface(&qh, ());
+    let p3_xdg = xdg_wm_base.get_xdg_surface(&p3, &qh, ());
+    let _p3_toplevel = p3_xdg.get_toplevel(&qh, ());
+    sub2.destroy();
+    let _sub3 = subcompositor.get_subsurface(&child, &p3, &qh, ());
+    child.commit();
+    p3.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+
+    let p3_id = server_surface_id(&state, &p3);
+    let reqs = drain_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == child_id
+            && matches!(
+                st.role,
+                Some(Role::SubSurface(SubSurfaceState { parent, .. })) if parent == p3_id
+            )
+    )));
+
+    // Reconnect: `sync_surface_tree` must send live `parent == p3_id` and
+    // live `z_ordered_children` without deadlocking `PrivateSurfaceData`.
+    state.handle_event(RecvType::Connected);
+    let sync_reqs = drain_requests();
+    assert!(sync_reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == p3_id
+            && st.z_ordered_children.iter().any(|c| c.id == child_id)
+    )));
+    assert!(sync_reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == child_id
+            && matches!(
+                st.role,
+                Some(Role::SubSurface(SubSurfaceState { parent, .. })) if parent == p3_id
+            )
+    )));
+}

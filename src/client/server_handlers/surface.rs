@@ -106,6 +106,7 @@ impl WprsClientState {
         subsurface::populate_subsurfaces(
             client.id,
             surface_id,
+            &surface_state.z_ordered_children,
             surfaces,
             &self.globals.compositor_state,
             &self.globals.subcompositor,
@@ -145,7 +146,9 @@ impl WprsClientState {
                 &self.qh,
             )
             .location(loc!())?,
-            None => {},
+            None => {
+                subsurface::detach_subsurface(surface_id, surfaces);
+            },
         }
 
         if frame_callback_completed {
@@ -170,15 +173,8 @@ impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
     pub(super) fn handle_surface_destroy(&mut self, surface: ClientSurface) {
         self.object_bimap.remove_by_left(&surface);
-        if let Some(client) = self.remote_display.clients.get_mut(&surface.client)
-            && let Some(surface) = client.surfaces.remove(&surface.surface)
-            && let Ok(Role::SubSurface(subsurface)) = surface.get_role()
-            // The parent surface may have already been destroyed.
-            && let Some(parent) = client.surfaces.get_mut(&subsurface.parent)
-        {
-            parent
-                .z_ordered_children
-                .retain(|child| child.id != surface.id);
+        if let Some(client) = self.remote_display.clients.get_mut(&surface.client) {
+            subsurface::destroy_surface(surface.surface, &mut client.surfaces);
         }
     }
 
