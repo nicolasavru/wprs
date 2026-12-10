@@ -14,7 +14,6 @@
 
 //! Handlers for events from Smithay.
 
-mod data_device;
 mod seat;
 mod surface;
 #[cfg(test)]
@@ -25,8 +24,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use crossbeam_channel::Sender;
-pub(crate) use data_device::DndGrab;
-pub(crate) use data_device::RemoteDndSource;
 use smithay::reexports::wayland_server::backend::ClientData;
 use smithay::reexports::wayland_server::backend::ClientId as BackendClientId;
 use smithay::reexports::wayland_server::backend::DisconnectReason;

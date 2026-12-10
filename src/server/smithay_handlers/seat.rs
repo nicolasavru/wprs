@@ -36,10 +36,10 @@ use crate::serialization::geometry::Point;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
-use crate::serialization::wayland::DataDestinationRequest;
 use crate::serialization::wayland::DataRequest;
 use crate::serialization::wayland::DataSource;
 use crate::serialization::wayland::DataSourceRequest;
+use crate::serialization::wayland::DataTransferTarget;
 use crate::serialization::wayland::Role;
 use crate::serialization::wayland::SourceMetadata;
 use crate::server::LockedSurfaceState;
@@ -143,30 +143,11 @@ impl SelectionHandler for WprsServerState {
         _seat: Seat<Self>,
         _user_data: &Self::SelectionUserData,
     ) {
-        let Some(session) = self.active_session_mut() else {
-            return;
+        let target = match ty {
+            SelectionTarget::Clipboard => DataTransferTarget::Selection,
+            SelectionTarget::Primary => DataTransferTarget::Primary,
         };
-        let data_source = match ty {
-            SelectionTarget::Clipboard => {
-                session.selection_pipe = Some(fd);
-
-                DataSource::Selection
-            },
-            SelectionTarget::Primary => {
-                session.primary_selection_pipe = Some(fd);
-
-                DataSource::Primary
-            },
-        };
-
-        self.serializer
-            .writer()
-            .send(SendType::Object(Request::Data(
-                DataRequest::DestinationRequest(DataDestinationRequest::RequestDataTransfer(
-                    data_source,
-                    mime_type,
-                )),
-            )));
+        self.request_host_data_transfer(target, mime_type, fd);
     }
 }
 

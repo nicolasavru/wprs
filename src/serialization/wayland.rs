@@ -640,12 +640,30 @@ impl SourceMetadata {
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum DataSource {
     Selection,
-    DnD,
     Primary,
+}
+
+/// Identifies the source or offer of a data transfer request: clipboard
+/// selection, primary selection, or a specific DnD offer/source by ID.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum DataTransferTarget {
+    Selection,
+    Primary,
+    DnD(u64),
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct StartDrag {
+    pub source_id: u64,
+    pub source: SourceMetadata,
+    pub origin: ClientSurface,
+    pub icon: Option<ClientSurface>,
+    pub serial: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub struct DragEnter {
+    pub offer_id: u64,
     pub serial: u32,
     pub surface: WlSurfaceId,
     pub loc: Point<f64>,
@@ -674,97 +692,94 @@ impl fmt::Debug for DataToTransfer {
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum DataSourceRequest {
-    // wl_data_source requests
-    // DnDSetSourceActions(u32),
-
     // wl_data_device requests
-    StartDrag(SourceMetadata, Option<ClientSurface>),
+    StartDrag(StartDrag),
+    CancelDrag(u64),
     SetSelection(DataSource, SourceMetadata),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum DataSourceEvent {
     // wl_data_source events
-    DnDMimeTypeAcceptedByDestination(Option<String>),
-    MimeTypeSendRequestedByDestination(DataSource, String),
-    DnDActionSelected(u32),
-    DnDDropPerformed,
-    DnDCancelled,
-    DnDFinished,
+    DnDMimeTypeAcceptedByDestination {
+        source_id: u64,
+        mime_type: Option<String>,
+    },
+    MimeTypeSendRequestedByDestination {
+        target: DataTransferTarget,
+        mime_type: String,
+        transfer_id: u64,
+    },
+    DnDActionSelected {
+        source_id: u64,
+        action: u32,
+    },
+    DnDDropPerformed {
+        source_id: u64,
+    },
+    DnDCancelled {
+        source_id: u64,
+    },
+    DnDFinished {
+        source_id: u64,
+    },
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum DataDestinationRequest {
     // wl_data_offer requests
-    DnDAcceptMimeType(Option<String>),
-    RequestDataTransfer(DataSource, String),
-    DnDFinish,
-    DnDSetDestinationActions(u32),
+    DnDAcceptMimeType {
+        offer_id: u64,
+        mime_type: Option<String>,
+    },
+    RequestDataTransfer {
+        target: DataTransferTarget,
+        mime_type: String,
+        transfer_id: u64,
+    },
+    DnDFinish {
+        offer_id: u64,
+    },
+    DnDCancel {
+        offer_id: u64,
+    },
+    DnDSetDestinationActions {
+        offer_id: u64,
+        dnd_actions: u32,
+        preferred_action: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub enum DataDestinationEvent {
     // wl_data_offer events
-    // DnDActionsOfferedBySource(u32),
-    DnDActionSelected(u32),
+    DnDSourceActions { offer_id: u64, actions: u32 },
+    DnDActionSelected { offer_id: u64, action: u32 },
 
     // wl_data_device events
     DnDEnter(DragEnter),
-    DnDLeave,
-    DnDMotion(Point<f64>),
-    DnDDrop,
+    DnDLeave { offer_id: u64 },
+    DnDMotion { offer_id: u64, loc: Point<f64> },
+    DnDDrop { offer_id: u64 },
     SelectionSet(DataSource, SourceMetadata),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum DataRequest {
-    // source is remote application, destination is local application
-    // Requests from remote source application to local compositor.
-    // E.g.: set the selection, start a dnd.
+    // Requests from remote source application to host compositor.
     SourceRequest(DataSourceRequest),
-
-    // // source -is local application, destination is remote application
-    // // Feedback from wprsd compositor to local source application.
-    // // E.g.: destination accepted a mime type, destination requested data transfer.
-    // SourceEvent(DataSourceEvent),
-
-    // source is remote application, destination is local application Not needed
-    // because wprsd forwards the source events to the local compositor and lets
-    // it interpret them and generate events for the local destination.
-    // DestinationEvent(DataDestinationEvent),
-
-    // source is local application, destination is remote application
-    // Feedback from remote destination to local compositor.
-    // E.g.: accept mime type, request data transfer.
+    // Requests from remote destination application to host compositor.
     DestinationRequest(DataDestinationRequest),
-
-    TransferData(DataSource, DataToTransfer),
+    TransferData(u64, DataToTransfer),
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub enum DataEvent {
-    // source is remote application, destination is local application
-    // Feedback from local compositor to remote source application.
-    // E.g., destination accepted a mime type, destination requested data transfer.
+    // Feedback from host compositor to remote source application.
     SourceEvent(DataSourceEvent),
-
-    // // source -is local application, destination is remote application
-    // // Events from local compositor to wprsd as remote compositor.
-    // //
-    // // E.g., a selection was set so set one for remote clients, a dnd was
-    // // started, so tart one for remote clients.
-    // SourceRequest(DataSourceRequest),
-
-    // source is local application, destination is remote application
-    // Events for remote data destination.
-    // E.g.: a selection was set, dnd motion over dest's surface.
+    // Events from host compositor for remote data destination.
     DestinationEvent(DataDestinationEvent),
-
-    // // source is remote application, destination is local application
-    // // Feedback from local destination to wprsd as remote compositor.
-    // // E.g.: accept mime type, request data transfer.
-    // DestinationRequest(DataDestinationRequest),
-    TransferData(DataSource, DataToTransfer),
+    TransferData(u64, DataToTransfer),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Deserialize, Serialize)]

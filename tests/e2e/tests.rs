@@ -1943,20 +1943,10 @@ fn e2e_clipboard_bidirectional_and_dnd_roundtrip() {
         .collect();
     let dnd_handle = h.host.start_host_dnd(
         vec![MIME_PLAIN.to_string()],
-        &[SmithayDndAction::Copy],
-        dnd_payload,
+        &[SmithayDndAction::Copy, SmithayDndAction::Move],
+        dnd_payload.clone(),
     );
-    // Enter on host triggers `DnDEnter` (installing `wprsd`'s `DnDGrab`); a
-    // subsequent drag motion delivers `wl_data_device.enter` to the remote app.
     h.host.pointer_motion(&host_surface, 32.0, 48.0);
-    h.pump_until(DEFAULT_TIMEOUT, "wprsd installs DnD grab", |h| {
-        h.server
-            .state()
-            .seat
-            .get_pointer()
-            .is_some_and(|p| p.is_grabbed())
-    });
-    h.host.pointer_motion(&host_surface, 64.0, 96.0);
 
     h.pump_until(DEFAULT_TIMEOUT, "remote app receives DnD enter", |h| {
         h.app.state.dnd_events.iter().any(|ev| {
@@ -1974,8 +1964,18 @@ fn e2e_clipboard_bidirectional_and_dnd_roundtrip() {
         .dnd_events
         .iter()
         .find_map(|ev| match ev {
-            AppDndEvent::Enter { serial, x, y, .. } => {
-                assert!((*x - 64.0).abs() < 1e-3 && (*y - 96.0).abs() < 1e-3);
+            AppDndEvent::Enter {
+                serial,
+                x,
+                y,
+                source_actions,
+                ..
+            } => {
+                assert!((*x - 32.0).abs() < 1e-3 && (*y - 48.0).abs() < 1e-3);
+                assert_eq!(
+                    *source_actions,
+                    ClientDndAction::Copy | ClientDndAction::Move
+                );
                 Some(*serial)
             },
             _ => None,
@@ -1998,17 +1998,119 @@ fn e2e_clipboard_bidirectional_and_dnd_roundtrip() {
         },
     );
 
+    // Renegotiate with distinct (dnd_actions, preferred_action) to confirm
+    // both fields survive the proxy intact.
+    h.app
+        .state
+        .dnd_offer
+        .as_ref()
+        .expect("Remote app has no active DnD offer.")
+        .offer
+        .set_actions(
+            ClientDndAction::Copy | ClientDndAction::Move,
+            ClientDndAction::Move,
+        );
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host DnD action renegotiated to preferred Move",
+        |h| {
+            dnd_handle.chosen_action() == SmithayDndAction::Move
+                && h.app
+                    .state
+                    .dnd_events
+                    .iter()
+                    .any(|ev| matches!(ev, AppDndEvent::Action(ClientDndAction::Move)))
+        },
+    );
+
     // Motion during drag.
-    h.host.pointer_motion(&host_surface, 80.0, 112.0);
+    h.host.pointer_motion(&host_surface, 64.0, 96.0);
     h.pump_until(DEFAULT_TIMEOUT, "remote app receives DnD motion", |h| {
         h.app.state.dnd_events.iter().any(|ev| {
             matches!(
                 ev,
                 AppDndEvent::Motion { x, y }
-                    if (*x - 80.0).abs() < 1e-3 && (*y - 112.0).abs() < 1e-3
+                    if (*x - 64.0).abs() < 1e-3 && (*y - 96.0).abs() < 1e-3
             )
         })
     });
+
+    // Drop and read payload end-to-end.
+    h.host.dnd_drop();
+    h.pump_until(DEFAULT_TIMEOUT, "remote app receives DnD drop", |h| {
+        dnd_handle.dropped()
+            && h.app
+                .state
+                .dnd_events
+                .iter()
+                .any(|ev| matches!(ev, AppDndEvent::Drop))
+    });
+    assert_eq!(h.host.state.last_dnd_drop_validated, Some(true));
+
+    let mut dnd_reader = h.app.receive_dnd_offer(MIME_PLAIN);
+    let dropped_bytes = h.read_pipe_to_end(&mut dnd_reader, "remote app reads DnD payload");
+    assert_eq!(
+        dropped_bytes, dnd_payload,
+        "Host-to-remote DnD payload mismatch.",
+    );
+
+    h.app.finish_dnd_offer();
+    h.pump_until(DEFAULT_TIMEOUT, "host DnD source observes finished", |_| {
+        dnd_handle.finished()
+    });
+
+    let drop_idx = h
+        .app
+        .state
+        .dnd_events
+        .iter()
+        .position(|ev| matches!(ev, AppDndEvent::Drop))
+        .expect("Remote app must record AppDndEvent::Drop.");
+    let leave_indices: Vec<usize> = h
+        .app
+        .state
+        .dnd_events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ev)| matches!(ev, AppDndEvent::Leave).then_some(i))
+        .collect();
+    assert_eq!(
+        leave_indices.len(),
+        1,
+        "Expected exactly one AppDndEvent::Leave after drop, got {:?}.",
+        h.app.state.dnd_events,
+    );
+    assert!(
+        leave_indices[0] > drop_idx,
+        "AppDndEvent::Leave must follow AppDndEvent::Drop: {:?}.",
+        h.app.state.dnd_events,
+    );
+    assert!(
+        !h.server
+            .state()
+            .seat
+            .get_pointer()
+            .is_some_and(|p| p.is_grabbed()),
+        "wprsd pointer grab must be released after DnD drop.",
+    );
+
+    h.app.state.pointer_events.clear();
+    h.host.pointer_motion(&host_surface, 100.0, 120.0);
+    h.host.pointer_motion(&host_surface, 110.0, 130.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "normal pointer input resumes after DnD drop",
+        |h| {
+            h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Motion { x, y }
+                        if (*x - 110.0).abs() < 1e-3 && (*y - 130.0).abs() < 1e-3
+                )
+            })
+        },
+    );
 }
 
 #[test]
