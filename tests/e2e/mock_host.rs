@@ -64,6 +64,10 @@ use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_da
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::ExtDataControlOfferV1;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1;
+use smithay::reexports::wayland_protocols::ext::idle_notify::v1::server::ext_idle_notification_v1;
+use smithay::reexports::wayland_protocols::ext::idle_notify::v1::server::ext_idle_notification_v1::ExtIdleNotificationV1;
+use smithay::reexports::wayland_protocols::ext::idle_notify::v1::server::ext_idle_notifier_v1;
+use smithay::reexports::wayland_protocols::ext::idle_notify::v1::server::ext_idle_notifier_v1::ExtIdleNotifierV1;
 use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibit_manager_v1;
 use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1;
@@ -195,6 +199,7 @@ use wprs::compositor_utils;
 use wprs::serialization::geometry::Rectangle as WireRectangle;
 use wprs::serialization::wayland::BufferFormat;
 use wprs::serialization::wayland::ContentType;
+use wprs::serialization::wayland::IdleNotifyKey;
 use wprs::serialization::wayland::PointerConstraintKind;
 use wprs::serialization::wayland::PointerConstraintLifetime;
 use wprs::serialization::wayland::Region;
@@ -630,6 +635,7 @@ pub struct MockHostState {
     pointer_constraints_global: Option<GlobalId>,
     text_input_global: Option<GlobalId>,
     idle_inhibit_global: Option<GlobalId>,
+    idle_notify_global: Option<GlobalId>,
     keyboard_shortcuts_inhibit_global: Option<GlobalId>,
     system_bell_global: Option<GlobalId>,
     initial_fractional_scale: Option<f64>,
@@ -688,6 +694,13 @@ pub struct MockHostState {
     pub ii_destroyed: usize,
     pub ii_manager_destroyed: usize,
     pub ii_destroyed_after_surface: usize,
+    in_managers: Vec<ExtIdleNotifierV1>,
+    in_notifications: Vec<(IdleNotifyKey, ExtIdleNotificationV1)>,
+    pub in_get_idle_calls: usize,
+    pub in_get_input_idle_calls: usize,
+    pub in_destroyed: usize,
+    pub in_manager_destroyed: usize,
+    pub in_destroyed_after_manager: usize,
     ksi_managers: Vec<ZwpKeyboardShortcutsInhibitManagerV1>,
     ksi_inhibitors: HashMap<ObjectId, ZwpKeyboardShortcutsInhibitorV1>,
     pub ksi_created: usize,
@@ -2374,6 +2387,95 @@ impl Dispatch<ZwpIdleInhibitorV1, ObjectId> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ExtIdleNotifierV1, ()> for MockHostState {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ExtIdleNotifierV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        state.in_managers.push(mgr);
+    }
+}
+
+impl Dispatch<ExtIdleNotifierV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ExtIdleNotifierV1,
+        request: ext_idle_notifier_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            ext_idle_notifier_v1::Request::GetIdleNotification { id, timeout, .. } => {
+                let key = IdleNotifyKey {
+                    timeout_ms: timeout,
+                    ignore_inhibitors: false,
+                };
+                state.in_get_idle_calls += 1;
+                let notif = data_init.init(id, key);
+                state.in_notifications.push((key, notif));
+            },
+            ext_idle_notifier_v1::Request::GetInputIdleNotification { id, timeout, .. } => {
+                let key = IdleNotifyKey {
+                    timeout_ms: timeout,
+                    ignore_inhibitors: true,
+                };
+                state.in_get_input_idle_calls += 1;
+                let notif = data_init.init(id, key);
+                state.in_notifications.push((key, notif));
+            },
+            ext_idle_notifier_v1::Request::Destroy => {
+                state.in_manager_destroyed += 1;
+                state.in_managers.retain(|mgr| mgr != resource);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ExtIdleNotificationV1, IdleNotifyKey> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ExtIdleNotificationV1,
+        request: ext_idle_notification_v1::Request,
+        _key: &IdleNotifyKey,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let ext_idle_notification_v1::Request::Destroy = request {
+            state.in_destroyed += 1;
+            if !state
+                .in_managers
+                .iter()
+                .any(|mgr| mgr.is_alive() && mgr.client() == resource.client())
+            {
+                state.in_destroyed_after_manager += 1;
+            }
+            state
+                .in_notifications
+                .retain(|(_, notif)| notif != resource);
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client_id: ClientId,
+        resource: &ExtIdleNotificationV1,
+        _key: &IdleNotifyKey,
+    ) {
+        state
+            .in_notifications
+            .retain(|(_, notif)| notif != resource);
+    }
+}
+
 impl GlobalDispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for MockHostState {
     fn bind(
         state: &mut Self,
@@ -2844,6 +2946,21 @@ impl MockHost {
         host
     }
 
+    pub fn with_idle_notify(version: Option<u32>) -> Self {
+        let mut host = Self::new();
+        if let Some(global) = host.state.idle_notify_global.take() {
+            host.display.handle().remove_global::<MockHostState>(global);
+        }
+        if let Some(version) = version {
+            host.state.idle_notify_global = Some(
+                host.display
+                    .handle()
+                    .create_global::<MockHostState, ExtIdleNotifierV1, _>(version, ()),
+            );
+        }
+        host
+    }
+
     pub fn with_data_control(data_control: MockHostDataControl) -> Self {
         Self::with_options(
             data_control,
@@ -2978,6 +3095,9 @@ impl MockHost {
                 .then(|| dh.create_global::<MockHostState, ZwpTextInputManagerV3, _>(1, ())),
             idle_inhibit_global: advertise_idle_inhibit
                 .then(|| dh.create_global::<MockHostState, ZwpIdleInhibitManagerV1, _>(1, ())),
+            idle_notify_global: Some(
+                dh.create_global::<MockHostState, ExtIdleNotifierV1, _>(2, ()),
+            ),
             keyboard_shortcuts_inhibit_global: Some(
                 dh.create_global::<MockHostState, ZwpKeyboardShortcutsInhibitManagerV1, _>(1, ()),
             ),
@@ -3040,6 +3160,13 @@ impl MockHost {
             ii_destroyed: 0,
             ii_manager_destroyed: 0,
             ii_destroyed_after_surface: 0,
+            in_managers: Vec::new(),
+            in_notifications: Vec::new(),
+            in_get_idle_calls: 0,
+            in_get_input_idle_calls: 0,
+            in_destroyed: 0,
+            in_manager_destroyed: 0,
+            in_destroyed_after_manager: 0,
             ksi_managers: Vec::new(),
             ksi_inhibitors: HashMap::new(),
             ksi_created: 0,
@@ -3682,6 +3809,81 @@ impl MockHost {
 
     pub fn active_idle_inhibitor_count(&self) -> usize {
         self.state.ii_active.values().copied().sum()
+    }
+
+    pub fn advertises_idle_notify(&self) -> bool {
+        self.state.idle_notify_global.is_some()
+    }
+
+    pub fn client_has_bound_idle_notify(&self, client: &Client) -> bool {
+        if self.state.idle_notify_global.is_none() {
+            return true;
+        }
+        self.state
+            .in_managers
+            .iter()
+            .any(|mgr| mgr.is_alive() && mgr.client().as_ref() == Some(client))
+    }
+
+    pub fn active_idle_notification_count(&self) -> usize {
+        self.state
+            .in_notifications
+            .iter()
+            .filter(|(_, notif)| notif.is_alive())
+            .count()
+    }
+
+    pub fn has_idle_notification(&self, timeout_ms: u32, ignore_inhibitors: bool) -> bool {
+        let target = IdleNotifyKey {
+            timeout_ms,
+            ignore_inhibitors,
+        };
+        self.state
+            .in_notifications
+            .iter()
+            .any(|(key, notif)| *key == target && notif.is_alive())
+    }
+
+    pub fn send_idle_notify_idled(&mut self, timeout_ms: u32, ignore_inhibitors: bool) {
+        let target = IdleNotifyKey {
+            timeout_ms,
+            ignore_inhibitors,
+        };
+        let mut sent = 0usize;
+        for (key, notif) in &self.state.in_notifications {
+            if *key == target && notif.is_alive() {
+                notif.idled();
+                sent += 1;
+            }
+        }
+        assert!(
+            sent > 0,
+            "Mock host missing live ext_idle_notification_v1 for {target:?}.",
+        );
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn send_idle_notify_resumed(&mut self, timeout_ms: u32, ignore_inhibitors: bool) {
+        let target = IdleNotifyKey {
+            timeout_ms,
+            ignore_inhibitors,
+        };
+        let mut sent = 0usize;
+        for (key, notif) in &self.state.in_notifications {
+            if *key == target && notif.is_alive() {
+                notif.resumed();
+                sent += 1;
+            }
+        }
+        assert!(
+            sent > 0,
+            "Mock host missing live ext_idle_notification_v1 for {target:?}.",
+        );
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
     }
 
     pub fn advertises_keyboard_shortcuts_inhibit(&self) -> bool {

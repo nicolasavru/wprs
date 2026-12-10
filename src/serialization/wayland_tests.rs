@@ -1620,3 +1620,52 @@ fn test_alpha_multiplier_normalization_and_surface_state_wire_roundtrip() {
         );
     }
 }
+
+#[test]
+fn test_idle_notify_wire_roundtrip() {
+    use crate::serialization::Event;
+    use crate::serialization::Request;
+
+    let keys = [
+        IdleNotifyKey {
+            timeout_ms: 0,
+            ignore_inhibitors: false,
+        },
+        IdleNotifyKey {
+            timeout_ms: 0,
+            ignore_inhibitors: true,
+        },
+        IdleNotifyKey {
+            timeout_ms: 300_000,
+            ignore_inhibitors: false,
+        },
+        IdleNotifyKey {
+            timeout_ms: u32::MAX,
+            ignore_inhibitors: true,
+        },
+    ];
+
+    for key in keys {
+        let req_sub = Request::IdleNotify(key.request(true));
+        let req_unsub = Request::IdleNotify(key.request(false));
+        assert_eq!(key.request(true).key(), key);
+        assert_eq!(key.request(false).key(), key);
+
+        for req in [req_sub, req_unsub] {
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+            let decoded = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&bytes).unwrap();
+            assert_eq!(decoded, req);
+        }
+
+        let ev_idled = Event::IdleNotify(key.event(true));
+        let ev_resumed = Event::IdleNotify(key.event(false));
+        assert_eq!(key.event(true).key(), key);
+        assert_eq!(key.event(false).key(), key);
+
+        for ev in [ev_idled, ev_resumed] {
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&ev).unwrap();
+            let decoded = rkyv::from_bytes::<Event, rkyv::rancor::Error>(&bytes).unwrap();
+            assert_eq!(decoded, ev);
+        }
+    }
+}

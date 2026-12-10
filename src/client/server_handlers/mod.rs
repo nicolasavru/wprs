@@ -18,6 +18,7 @@ mod activation;
 mod cursor;
 mod data;
 mod idle_inhibit;
+mod idle_notify;
 mod keyboard_shortcuts_inhibit;
 mod pointer_constraints;
 mod surface;
@@ -83,6 +84,9 @@ impl WprsClientState {
             RecvType::Object(Request::TextInput(text_input)) => self.handle_text_input(text_input),
             RecvType::Object(Request::IdleInhibit(idle_inhibit)) => {
                 self.handle_idle_inhibit(idle_inhibit)
+            },
+            RecvType::Object(Request::IdleNotify(idle_notify)) => {
+                self.handle_idle_notify(idle_notify)
             },
             RecvType::Object(Request::KeyboardShortcutsInhibit(inhibit)) => {
                 self.handle_keyboard_shortcuts_inhibit(inhibit)

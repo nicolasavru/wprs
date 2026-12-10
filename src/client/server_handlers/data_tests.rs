@@ -39,6 +39,10 @@ use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_da
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::ExtDataControlOfferV1 as ServerExtDcOffer;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1 as server_ext_dc_source;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1 as ServerExtDcSource;
+use smithay::reexports::wayland_protocols::ext::idle_notify::v1::server::ext_idle_notification_v1 as server_in;
+use smithay::reexports::wayland_protocols::ext::idle_notify::v1::server::ext_idle_notification_v1::ExtIdleNotificationV1 as ServerIn;
+use smithay::reexports::wayland_protocols::ext::idle_notify::v1::server::ext_idle_notifier_v1 as server_in_mgr;
+use smithay::reexports::wayland_protocols::ext::idle_notify::v1::server::ext_idle_notifier_v1::ExtIdleNotifierV1 as ServerInManager;
 use smithay::reexports::wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_surface_v1 as server_am_surface;
 use smithay::reexports::wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1 as ServerAlphaModifierSurface;
 use smithay::reexports::wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_v1 as server_am_mgr;
@@ -440,6 +444,25 @@ enum HostIdleInhibitLifecycleReq {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostIdleNotifyLifecycleReq {
+    GetIdleNotification {
+        timeout_ms: u32,
+        seat_id: u32,
+    },
+    GetInputIdleNotification {
+        timeout_ms: u32,
+        seat_id: u32,
+    },
+    Destroy {
+        timeout_ms: u32,
+        ignore_inhibitors: bool,
+        seat_id: u32,
+    },
+    ManagerDestroy,
+    SeatRelease(u32),
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum HostSystemBellReq {
     Ring(Option<u32>),
     Destroy,
@@ -515,6 +538,9 @@ struct MockHostState {
     ti_reqs: Vec<HostTextInputReq>,
     ii_global: Option<ServerGlobalId>,
     ii_lifecycle: Vec<HostIdleInhibitLifecycleReq>,
+    in_global: Option<ServerGlobalId>,
+    in_proxies: Vec<(u32, bool, u32, ServerIn)>,
+    in_lifecycle: Vec<HostIdleNotifyLifecycleReq>,
     ksi_global: Option<ServerGlobalId>,
     ksi_proxies: Vec<(u32, u32, ServerKsi)>,
     ksi_lifecycle: Vec<HostKeyboardShortcutsInhibitLifecycleReq>,
@@ -1493,6 +1519,11 @@ impl ServerDispatch<ServerWlSeat, ()> for MockHostState {
                     .push(HostKeyboardShortcutsInhibitLifecycleReq::SeatRelease(
                         resource.id().protocol_id(),
                     ));
+                state
+                    .in_lifecycle
+                    .push(HostIdleNotifyLifecycleReq::SeatRelease(
+                        resource.id().protocol_id(),
+                    ));
             },
             _ => {},
         }
@@ -2007,6 +2038,85 @@ impl ServerDispatch<ServerIi, u32> for MockHostState {
             state
                 .ii_lifecycle
                 .push(HostIdleInhibitLifecycleReq::Destroy(surface_id));
+        }
+    }
+}
+
+impl GlobalDispatch<ServerInManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerInManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerInManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerInManager,
+        request: server_in_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_in_mgr::Request::GetIdleNotification { id, timeout, seat } => {
+                let seat_id = seat.id().protocol_id();
+                state
+                    .in_lifecycle
+                    .push(HostIdleNotifyLifecycleReq::GetIdleNotification {
+                        timeout_ms: timeout,
+                        seat_id,
+                    });
+                let proxy = data_init.init(id, (timeout, false, seat_id));
+                state.in_proxies.push((timeout, false, seat_id, proxy));
+            },
+            server_in_mgr::Request::GetInputIdleNotification { id, timeout, seat } => {
+                let seat_id = seat.id().protocol_id();
+                state
+                    .in_lifecycle
+                    .push(HostIdleNotifyLifecycleReq::GetInputIdleNotification {
+                        timeout_ms: timeout,
+                        seat_id,
+                    });
+                let proxy = data_init.init(id, (timeout, true, seat_id));
+                state.in_proxies.push((timeout, true, seat_id, proxy));
+            },
+            server_in_mgr::Request::Destroy => {
+                state
+                    .in_lifecycle
+                    .push(HostIdleNotifyLifecycleReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerIn, (u32, bool, u32)> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &ServerIn,
+        request: server_in::Request,
+        &(timeout_ms, ignore_inhibitors, seat_id): &(u32, bool, u32),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let server_in::Request::Destroy = request {
+            state
+                .in_lifecycle
+                .push(HostIdleNotifyLifecycleReq::Destroy {
+                    timeout_ms,
+                    ignore_inhibitors,
+                    seat_id,
+                });
+            state.in_proxies.retain(|(_, _, _, p)| p != resource);
         }
     }
 }
@@ -2756,6 +2866,7 @@ impl ClientDndHarness {
             advertise_pointer_constraints,
             advertise_text_input,
             advertise_idle_inhibit,
+            None,
             false,
             advertise_system_bell,
             false,
@@ -2779,6 +2890,7 @@ impl ClientDndHarness {
         advertise_pointer_constraints: bool,
         advertise_text_input: bool,
         advertise_idle_inhibit: bool,
+        idle_notify_version: Option<u32>,
         advertise_keyboard_shortcuts_inhibit: bool,
         advertise_system_bell: bool,
         advertise_alpha_modifier: bool,
@@ -2834,6 +2946,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerTiManager, _>(1, ()));
         let ii_global = advertise_idle_inhibit
             .then(|| dh.create_global::<MockHostState, ServerIiManager, _>(1, ()));
+        let in_global = idle_notify_version
+            .map(|version| dh.create_global::<MockHostState, ServerInManager, _>(version, ()));
         let ksi_global = advertise_keyboard_shortcuts_inhibit
             .then(|| dh.create_global::<MockHostState, ServerKsiManager, _>(1, ()));
         let sb_global = advertise_system_bell
@@ -2858,6 +2972,7 @@ impl ClientDndHarness {
             pc_global,
             ti_global,
             ii_global,
+            in_global,
             ksi_global,
             sb_global,
             am_global,
@@ -2951,6 +3066,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             false,
             false,
             false,
@@ -2974,6 +3090,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             advertise_keyboard_shortcuts_inhibit,
             false,
             false,
@@ -2997,6 +3114,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             false,
             false,
             advertise_alpha_modifier,
@@ -3020,10 +3138,35 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             false,
             false,
             false,
             advertise_toplevel_tag,
+            7,
+            false,
+        )
+        .0
+    }
+
+    fn new_with_idle_notify(idle_notify_version: Option<u32>) -> Self {
+        Self::new_with_options_and_seat(
+            HostDataControlMode::None,
+            5,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            idle_notify_version,
+            false,
+            false,
+            false,
+            false,
             7,
             false,
         )
@@ -3264,6 +3407,47 @@ impl ClientDndHarness {
 
     fn remove_system_bell_global(&mut self) {
         if let Some(global) = self.host.sb_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
+    fn publish_extra_seat_global(&mut self, seat_version: u32) -> (ServerGlobalId, u32) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerWlSeat, _>(seat_version, ());
+        self.sync();
+        self.sync();
+        let seat_id = self
+            .host
+            .seat
+            .as_ref()
+            .expect("extra seat must bind")
+            .id()
+            .protocol_id();
+        (global, seat_id)
+    }
+
+    fn remove_extra_seat_global(&mut self, global: ServerGlobalId) {
+        self.display.handle().remove_global::<MockHostState>(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn publish_idle_notify_global(&mut self, version: u32) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerInManager, _>(version, ());
+        self.host.in_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_idle_notify_global(&mut self) {
+        if let Some(global) = self.host.in_global.take() {
             self.display.handle().remove_global::<MockHostState>(global);
             self.sync();
             self.sync();
@@ -9568,4 +9752,387 @@ fn test_wprsc_toplevel_tag_v1_missing_global_and_dynamic_remove_readd_wire() {
                 description: "Secondary".to_string(),
             })
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_ext_idle_notify_v2_v1_fallback_stale_and_drop_order() {
+    use crate::serialization::wayland::IdleNotifyKey;
+
+    // 1. Host advertises v2: `ignore_inhibitors = false` calls
+    //    `get_idle_notification`, `ignore_inhibitors = true` calls
+    //    `get_input_idle_notification`.
+    let mut h = ClientDndHarness::new_with_idle_notify(Some(2));
+    assert_eq!(
+        h.client
+            .globals
+            .idle_notifier
+            .as_ref()
+            .map(crate::client::HostIdleNotifier::version),
+        Some(2)
+    );
+    let seat_id = h.host.seat.as_ref().unwrap().id().protocol_id();
+
+    let key_std = IdleNotifyKey {
+        timeout_ms: 0,
+        ignore_inhibitors: false,
+    };
+    let key_input = IdleNotifyKey {
+        timeout_ms: 5_000,
+        ignore_inhibitors: true,
+    };
+
+    // Duplicate `active: true` is idempotent (creates only one host proxy per seat).
+    h.host.in_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::IdleNotify(key_std.request(true))));
+    h.client
+        .handle_request(RecvType::Object(Request::IdleNotify(key_std.request(true))));
+    h.client
+        .handle_request(RecvType::Object(Request::IdleNotify(
+            key_input.request(true),
+        )));
+    h.sync();
+    assert_eq!(
+        h.host.in_lifecycle,
+        vec![
+            HostIdleNotifyLifecycleReq::GetIdleNotification {
+                timeout_ms: 0,
+                seat_id,
+            },
+            HostIdleNotifyLifecycleReq::GetInputIdleNotification {
+                timeout_ms: 5_000,
+                seat_id,
+            },
+        ]
+    );
+    assert_eq!(h.client.active_idle_notification_count(), 2);
+
+    let proxy_std = h
+        .host
+        .in_proxies
+        .iter()
+        .find(|(t, ign, _, _)| *t == 0 && !*ign)
+        .unwrap()
+        .3
+        .clone();
+    let proxy_input = h
+        .host
+        .in_proxies
+        .iter()
+        .find(|(t, ign, _, _)| *t == 5_000 && *ign)
+        .unwrap()
+        .3
+        .clone();
+
+    proxy_std.idled();
+    proxy_input.idled();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::IdleNotify(key_std.event(true)),
+            Event::IdleNotify(key_input.event(true)),
+        ]
+    );
+
+    proxy_std.resumed();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::IdleNotify(key_std.event(false))]
+    );
+
+    let key_extra = IdleNotifyKey {
+        timeout_ms: 10_000,
+        ignore_inhibitors: false,
+    };
+    h.host.in_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::IdleNotify(
+            key_extra.request(true),
+        )));
+    h.sync();
+    assert_eq!(
+        h.host.in_lifecycle,
+        vec![HostIdleNotifyLifecycleReq::GetIdleNotification {
+            timeout_ms: 10_000,
+            seat_id,
+        }]
+    );
+    assert_eq!(h.client.active_idle_notification_count(), 3);
+
+    // 2. Unsubscribing destroys host proxy immediately; stale events on the
+    //    destroyed proxy are ignored cleanly.
+    h.host.in_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::IdleNotify(
+            key_std.request(false),
+        )));
+    h.client
+        .handle_request(RecvType::Object(Request::IdleNotify(
+            key_extra.request(false),
+        )));
+    h.sync();
+    assert_eq!(
+        h.host.in_lifecycle,
+        vec![
+            HostIdleNotifyLifecycleReq::Destroy {
+                timeout_ms: 0,
+                ignore_inhibitors: false,
+                seat_id,
+            },
+            HostIdleNotifyLifecycleReq::Destroy {
+                timeout_ms: 10_000,
+                ignore_inhibitors: false,
+                seat_id,
+            },
+        ]
+    );
+    assert_eq!(h.client.active_idle_notification_count(), 1);
+    proxy_std.idled();
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    // 3. `WprsClientState::drop` destroys remaining `ext_idle_notification_v1`
+    //    strictly BEFORE `ext_idle_notifier_v1.destroy` and `wl_seat.release`.
+    h.host.in_lifecycle.clear();
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+    drop(client);
+    let _ = conn.flush();
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+
+    let notif_idx = host
+        .in_lifecycle
+        .iter()
+        .position(|r| {
+            *r == HostIdleNotifyLifecycleReq::Destroy {
+                timeout_ms: 5_000,
+                ignore_inhibitors: true,
+                seat_id,
+            }
+        })
+        .expect("ext_idle_notification_v1.destroy must be sent on drop");
+    let mgr_idx = host
+        .in_lifecycle
+        .iter()
+        .position(|r| *r == HostIdleNotifyLifecycleReq::ManagerDestroy)
+        .expect("ext_idle_notifier_v1.destroy must be sent on drop");
+    let seat_idx = host
+        .in_lifecycle
+        .iter()
+        .position(|r| *r == HostIdleNotifyLifecycleReq::SeatRelease(seat_id))
+        .expect("wl_seat.release must be sent on drop");
+    assert!(
+        notif_idx < mgr_idx,
+        "notification destroy must precede notifier destroy: {:?}",
+        host.in_lifecycle
+    );
+    assert!(
+        notif_idx < seat_idx,
+        "notification destroy must precede wl_seat.release: {:?}",
+        host.in_lifecycle
+    );
+
+    // 4. Host advertises v1 only: `ignore_inhibitors = true` gracefully falls
+    //    back to `get_idle_notification` while still tagging events with the
+    //    original `ignore_inhibitors = true` key.
+    let mut h_v1 = ClientDndHarness::new_with_idle_notify(Some(1));
+    assert_eq!(
+        h_v1.client
+            .globals
+            .idle_notifier
+            .as_ref()
+            .map(crate::client::HostIdleNotifier::version),
+        Some(1)
+    );
+    let seat_v1 = h_v1.host.seat.as_ref().unwrap().id().protocol_id();
+    h_v1.host.in_lifecycle.clear();
+    h_v1.client
+        .handle_request(RecvType::Object(Request::IdleNotify(
+            key_input.request(true),
+        )));
+    h_v1.sync();
+    assert_eq!(
+        h_v1.host.in_lifecycle,
+        vec![HostIdleNotifyLifecycleReq::GetIdleNotification {
+            timeout_ms: 5_000,
+            seat_id: seat_v1,
+        }]
+    );
+    h_v1.host.in_proxies[0].3.idled();
+    h_v1.host.in_proxies[0].3.resumed();
+    h_v1.sync();
+    assert_eq!(
+        h_v1.drain_events(),
+        vec![
+            Event::IdleNotify(key_input.event(true)),
+            Event::IdleNotify(key_input.event(false)),
+        ]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_ext_idle_notify_missing_global_dynamic_churn_and_multi_seat_aggregation() {
+    use crate::serialization::wayland::IdleNotifyKey;
+
+    // 1. Missing global at startup is a clean no-op while retaining desired keys.
+    let mut h = ClientDndHarness::new_with_idle_notify(None);
+    let seat_1 = h.host.seat.as_ref().unwrap().id().protocol_id();
+    let key = IdleNotifyKey {
+        timeout_ms: 60_000,
+        ignore_inhibitors: true,
+    };
+
+    h.client
+        .handle_request(RecvType::Object(Request::IdleNotify(key.request(true))));
+    h.sync();
+    assert!(h.host.in_lifecycle.is_empty());
+    assert_eq!(h.client.active_idle_notification_count(), 0);
+
+    // 2. Dynamic v2 global advertisement binds v2 and materializes immediately.
+    h.publish_idle_notify_global(2);
+    assert_eq!(
+        h.client
+            .globals
+            .idle_notifier
+            .as_ref()
+            .map(crate::client::HostIdleNotifier::version),
+        Some(2)
+    );
+    assert_eq!(
+        h.host.in_lifecycle,
+        vec![HostIdleNotifyLifecycleReq::GetInputIdleNotification {
+            timeout_ms: 60_000,
+            seat_id: seat_1,
+        }]
+    );
+    assert_eq!(h.client.active_idle_notification_count(), 1);
+
+    // Mark seat 1 idle -> single seat idles aggregate.
+    h.host.in_proxies[0].3.idled();
+    h.sync();
+    assert_eq!(h.drain_events(), vec![Event::IdleNotify(key.event(true))]);
+
+    // 3. Adding a second (initially active) host seat while idle materializes
+    //    seat 2 and transitions aggregate `idled -> resumed`!
+    h.host.in_lifecycle.clear();
+    let (seat_2_global, seat_2) = h.publish_extra_seat_global(7);
+    assert_eq!(
+        h.host.in_lifecycle,
+        vec![HostIdleNotifyLifecycleReq::GetInputIdleNotification {
+            timeout_ms: 60_000,
+            seat_id: seat_2,
+        }]
+    );
+    assert_eq!(h.client.active_idle_notification_count(), 2);
+    assert_eq!(h.drain_events(), vec![Event::IdleNotify(key.event(false))]);
+
+    // 4. Seat 2 idles -> both seats now idle -> aggregate transitions `resumed -> idled`.
+    let proxy_seat_1 = h
+        .host
+        .in_proxies
+        .iter()
+        .find(|(_, _, s, _)| *s == seat_1)
+        .unwrap()
+        .3
+        .clone();
+    let proxy_seat_2 = h
+        .host
+        .in_proxies
+        .iter()
+        .find(|(_, _, s, _)| *s == seat_2)
+        .unwrap()
+        .3
+        .clone();
+    proxy_seat_2.idled();
+    h.sync();
+    assert_eq!(h.drain_events(), vec![Event::IdleNotify(key.event(true))]);
+
+    // 5. Seat 2 resumes -> aggregate transitions `idled -> resumed`, leaving
+    //    seat 1 idle and seat 2 active.
+    proxy_seat_2.resumed();
+    h.sync();
+    assert_eq!(h.drain_events(), vec![Event::IdleNotify(key.event(false))]);
+
+    // 6. Removing active seat 2 destroys seat 2's notification strictly BEFORE
+    //    `wl_seat.release`, leaving only idle seat 1 -> aggregate transitions
+    //    `resumed -> idled`!
+    h.host.in_lifecycle.clear();
+    h.remove_extra_seat_global(seat_2_global);
+    assert_eq!(
+        h.host.in_lifecycle,
+        vec![
+            HostIdleNotifyLifecycleReq::Destroy {
+                timeout_ms: 60_000,
+                ignore_inhibitors: true,
+                seat_id: seat_2,
+            },
+            HostIdleNotifyLifecycleReq::SeatRelease(seat_2),
+        ]
+    );
+    assert_eq!(h.drain_events(), vec![Event::IdleNotify(key.event(true))]);
+    assert_eq!(h.client.active_idle_notification_count(), 1);
+    let _ = proxy_seat_1;
+
+    // 7. Dynamic global removal destroys seat 1's notification strictly BEFORE
+    //    notifier `destroy()`, emits `resumed`, and preserves desired key.
+    h.host.in_lifecycle.clear();
+    h.remove_idle_notify_global();
+    assert_eq!(
+        h.host.in_lifecycle,
+        vec![
+            HostIdleNotifyLifecycleReq::Destroy {
+                timeout_ms: 60_000,
+                ignore_inhibitors: true,
+                seat_id: seat_1,
+            },
+            HostIdleNotifyLifecycleReq::ManagerDestroy,
+        ]
+    );
+    assert_eq!(h.drain_events(), vec![Event::IdleNotify(key.event(false))]);
+    assert_eq!(h.client.active_idle_notification_count(), 0);
+
+    // 8. Re-advertising the global at v1 gracefully falls back to
+    //    `get_idle_notification` for the preserved `ignore_inhibitors = true` key.
+    h.host.in_lifecycle.clear();
+    h.publish_idle_notify_global(1);
+    assert_eq!(
+        h.host.in_lifecycle,
+        vec![HostIdleNotifyLifecycleReq::GetIdleNotification {
+            timeout_ms: 60_000,
+            seat_id: seat_1,
+        }]
+    );
+    assert_eq!(h.client.active_idle_notification_count(), 1);
+
+    // 9. Removing the final seat while idle destroys its notification strictly
+    //    BEFORE `wl_seat.release` and emits `resumed`.
+    h.host.in_proxies[0].3.idled();
+    h.sync();
+    assert_eq!(h.drain_events(), vec![Event::IdleNotify(key.event(true))]);
+
+    h.host.in_lifecycle.clear();
+    h.remove_seat_global();
+    assert_eq!(
+        h.host.in_lifecycle,
+        vec![
+            HostIdleNotifyLifecycleReq::Destroy {
+                timeout_ms: 60_000,
+                ignore_inhibitors: false,
+                seat_id: seat_1,
+            },
+            HostIdleNotifyLifecycleReq::SeatRelease(seat_1),
+        ]
+    );
+    assert_eq!(h.drain_events(), vec![Event::IdleNotify(key.event(false))]);
+    assert_eq!(h.client.active_idle_notification_count(), 0);
 }
