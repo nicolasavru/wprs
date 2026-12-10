@@ -1857,6 +1857,24 @@ pub enum ActivationRequest {
     },
 }
 
+/// `zwp_keyboard_shortcuts_inhibit_v1` (and bridged
+/// `zwp_xwayland_keyboard_grab_v1`) surface inhibition toggle forwarded from
+/// `wprsd` to `wprsc` on `0 -> 1` (`inhibit = true`) and `1 -> 0`
+/// (`inhibit = false`) transitions (and reconnect resync).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct KeyboardShortcutsInhibitRequest {
+    pub surface: ClientSurface,
+    pub inhibit: bool,
+}
+
+/// Host `zwp_keyboard_shortcuts_inhibitor_v1` `active` / `inactive` state
+/// transition forwarded from `wprsc` to `wprsd`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct KeyboardShortcutsInhibitEvent {
+    pub surface: ClientSurface,
+    pub active: bool,
+}
+
 #[cfg(test)]
 #[path = "wayland_tests.rs"]
 mod tests;

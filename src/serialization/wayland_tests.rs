@@ -1536,3 +1536,43 @@ fn test_touch_event_wire_finite_and_roundtrip() {
         );
     }
 }
+
+#[test]
+fn test_keyboard_shortcuts_inhibit_wire_roundtrip() {
+    use crate::serialization::Event;
+    use crate::serialization::Request;
+
+    let surface = ClientSurface {
+        client: ClientId(7),
+        surface: WlSurfaceId(99),
+    };
+    let req_on = Request::KeyboardShortcutsInhibit(KeyboardShortcutsInhibitRequest {
+        surface,
+        inhibit: true,
+    });
+    let req_off = Request::KeyboardShortcutsInhibit(KeyboardShortcutsInhibitRequest {
+        surface,
+        inhibit: false,
+    });
+
+    for req in [req_on, req_off] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, req);
+    }
+
+    let ev_active = Event::KeyboardShortcutsInhibit(KeyboardShortcutsInhibitEvent {
+        surface,
+        active: true,
+    });
+    let ev_inactive = Event::KeyboardShortcutsInhibit(KeyboardShortcutsInhibitEvent {
+        surface,
+        active: false,
+    });
+
+    for ev in [ev_active, ev_inactive] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&ev).unwrap();
+        let decoded = rkyv::from_bytes::<Event, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, ev);
+    }
+}

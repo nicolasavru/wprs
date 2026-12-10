@@ -60,6 +60,7 @@ use crate::server::proto_conv::IntoSmithay;
 pub mod client;
 pub mod compositor;
 pub mod decoration;
+pub(crate) mod keyboard_grab;
 pub mod wmname;
 pub mod xwayland;
 
@@ -330,6 +331,28 @@ impl PipePumpHost for WprsState {
 }
 
 impl WprsState {
+    #[cfg(all(test, not(miri)))]
+    pub(crate) fn new_for_test(
+        dh: DisplayHandle,
+        globals: &GlobalList,
+        qh: QueueHandle<Self>,
+        conn: Connection,
+        event_loop_handle: LoopHandle<'static, Self>,
+        decoration_behavior: DecorationBehavior,
+    ) -> Result<Self> {
+        Ok(Self {
+            dh: dh.clone(),
+            event_loop_handle: event_loop_handle.clone(),
+            client_state: XwaylandClientState::new(globals, qh, conn).location(loc!())?,
+            compositor_state: WprsCompositorState::new_for_test(dh, decoration_behavior)
+                .location(loc!())?,
+            pipe_pump: PipePump::new(event_loop_handle),
+            surface_bimap: BiMap::new(),
+            surfaces: HashMap::new(),
+            registration_tokens: Vec::new(),
+        })
+    }
+
     pub fn new<K, V, I>(
         dh: DisplayHandle,
         globals: &GlobalList,
@@ -399,6 +422,11 @@ impl WprsState {
                 }
             }
         }
+
+        // Destroy any outer `zwp_keyboard_shortcuts_inhibitor_v1` proxies
+        // strictly BEFORE dropping `XWaylandSurface` (which destroys the outer
+        // `wl_surface`).
+        self.drop_outer_keyboard_shortcuts_inhibitors_for_surface(surface_id);
 
         let removed_parent_id = self
             .surfaces
@@ -641,6 +669,10 @@ impl WprsState {
 
 impl Drop for WprsState {
     fn drop(&mut self) {
+        // Destroy all outer `zwp_keyboard_shortcuts_inhibitor_v1` proxies
+        // strictly BEFORE outer manager `destroy()`, outer `wl_seat.release()`,
+        // and outer `wl_surface.destroy()`.
+        self.clear_all_outer_keyboard_shortcuts_inhibitors();
         for token in self.registration_tokens.drain(..) {
             self.event_loop_handle.remove(token);
         }

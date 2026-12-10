@@ -82,6 +82,7 @@ mod touch;
 
 use data_device::WprsDataDeviceState;
 use smithay_handlers::IdleInhibitManagerState;
+use smithay_handlers::KeyboardShortcutsInhibitManagerState;
 use smithay_handlers::PointerConstraintsManagerState;
 use smithay_handlers::TextInputManagerState;
 use smithay_handlers::XdgActivationManagerState;
@@ -299,6 +300,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
         state.on_pointer_constraint_surface_destroyed(surface_state.id);
         state.on_text_input_surface_destroyed(surface, surface_state.id);
         state.on_idle_inhibit_surface_destroyed(surface_state.id);
+        state.on_keyboard_shortcuts_inhibit_surface_destroyed(surface_state.id);
 
         let writer = state.serializer.writer();
 
@@ -352,6 +354,7 @@ pub struct WprsServerState {
     pub pointer_constraints_state: PointerConstraintsManagerState,
     pub text_input_manager_state: TextInputManagerState,
     pub idle_inhibit_manager_state: IdleInhibitManagerState,
+    pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitManagerState,
     pub xdg_system_bell_state: XdgSystemBellState,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
@@ -433,6 +436,7 @@ impl WprsServerState {
             pointer_constraints_state: PointerConstraintsManagerState::new(&dh),
             text_input_manager_state: TextInputManagerState::new(&dh),
             idle_inhibit_manager_state: IdleInhibitManagerState::new(&dh),
+            keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitManagerState::new(&dh),
             xdg_system_bell_state: XdgSystemBellState::new::<Self>(&dh),
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             single_pixel_buffer_state: SinglePixelBufferState::new::<Self>(&dh),
@@ -545,6 +549,27 @@ impl WprsServerState {
     /// tracked by `wprsd`.
     pub fn live_idle_inhibitor_count(&self) -> usize {
         self.idle_inhibit_manager_state.live_inhibitor_count()
+    }
+
+    /// Returns the number of surfaces with at least one active
+    /// `zwp_keyboard_shortcuts_inhibitor_v1` or bridged
+    /// `zwp_xwayland_keyboard_grab_v1` tracked by `wprsd`.
+    pub fn keyboard_shortcuts_inhibited_surface_count(&self) -> usize {
+        self.keyboard_shortcuts_inhibit_state
+            .inhibited_surface_count()
+    }
+
+    /// Returns the total number of live `zwp_keyboard_shortcuts_inhibitor_v1`
+    /// objects tracked by `wprsd`.
+    pub fn live_keyboard_shortcuts_inhibitor_count(&self) -> usize {
+        self.keyboard_shortcuts_inhibit_state.live_inhibitor_count()
+    }
+
+    /// Returns the total number of live `zwp_xwayland_keyboard_grab_v1`
+    /// objects tracked by `wprsd`.
+    pub fn live_xwayland_keyboard_grab_count(&self) -> usize {
+        self.keyboard_shortcuts_inhibit_state
+            .live_xwayland_grab_count()
     }
 
     /// Returns whether the `wprs` seat currently advertises

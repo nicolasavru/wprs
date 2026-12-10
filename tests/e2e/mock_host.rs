@@ -68,6 +68,10 @@ use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_id
 use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1;
 use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
+use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibit_manager_v1;
+use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
+use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibitor_v1;
+use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_locked_pointer_v1;
@@ -614,6 +618,7 @@ pub struct MockHostState {
     pointer_constraints_global: Option<GlobalId>,
     text_input_global: Option<GlobalId>,
     idle_inhibit_global: Option<GlobalId>,
+    keyboard_shortcuts_inhibit_global: Option<GlobalId>,
     system_bell_global: Option<GlobalId>,
     initial_fractional_scale: Option<f64>,
     initial_toplevel_bounds: Option<(i32, i32)>,
@@ -671,6 +676,13 @@ pub struct MockHostState {
     pub ii_destroyed: usize,
     pub ii_manager_destroyed: usize,
     pub ii_destroyed_after_surface: usize,
+    ksi_managers: Vec<ZwpKeyboardShortcutsInhibitManagerV1>,
+    ksi_inhibitors: HashMap<ObjectId, ZwpKeyboardShortcutsInhibitorV1>,
+    pub ksi_created: usize,
+    pub ksi_destroyed: usize,
+    pub ksi_manager_destroyed: usize,
+    pub ksi_destroyed_after_surface: usize,
+    pub ksi_already_inhibited_errors: usize,
     sb_proxies: Vec<XdgSystemBellV1>,
     pub sb_rings: Vec<Option<ObjectId>>,
     pub sb_destroyed: usize,
@@ -1027,6 +1039,9 @@ impl CompositorHandler for MockHostState {
         }
         if self.ii_active.remove(&surface.id()).is_some_and(|n| n > 0) {
             self.ii_destroyed_after_surface += 1;
+        }
+        if self.ksi_inhibitors.remove(&surface.id()).is_some() {
+            self.ksi_destroyed_after_surface += 1;
         }
         self.surfaces.remove(&surface.id());
         self.requested_decoration_modes.remove(&surface.id());
@@ -2331,6 +2346,82 @@ impl Dispatch<ZwpIdleInhibitorV1, ObjectId> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for MockHostState {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwpKeyboardShortcutsInhibitManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        state.ksi_managers.push(mgr);
+    }
+}
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwpKeyboardShortcutsInhibitManagerV1,
+        request: zwp_keyboard_shortcuts_inhibit_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_keyboard_shortcuts_inhibit_manager_v1::Request::InhibitShortcuts {
+                id,
+                surface,
+                ..
+            } => {
+                let surface_id = surface.id();
+                if state
+                    .ksi_inhibitors
+                    .get(&surface_id)
+                    .is_some_and(Resource::is_alive)
+                {
+                    state.ksi_already_inhibited_errors += 1;
+                    resource.post_error(
+                        zwp_keyboard_shortcuts_inhibit_manager_v1::Error::AlreadyInhibited,
+                        "keyboard shortcuts already inhibited for surface",
+                    );
+                    data_init.init(id, surface_id);
+                    return;
+                }
+                state.ksi_created += 1;
+                let inhibitor = data_init.init(id, surface_id.clone());
+                state.ksi_inhibitors.insert(surface_id, inhibitor);
+            },
+            zwp_keyboard_shortcuts_inhibit_manager_v1::Request::Destroy => {
+                state.ksi_manager_destroyed += 1;
+                state.ksi_managers.retain(|mgr| mgr != resource);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ObjectId> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwpKeyboardShortcutsInhibitorV1,
+        request: zwp_keyboard_shortcuts_inhibitor_v1::Request,
+        surface_id: &ObjectId,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let zwp_keyboard_shortcuts_inhibitor_v1::Request::Destroy = request {
+            state.ksi_destroyed += 1;
+            if state.ksi_inhibitors.get(surface_id) == Some(resource) {
+                state.ksi_inhibitors.remove(surface_id);
+            }
+        }
+    }
+}
+
 impl GlobalDispatch<XdgSystemBellV1, ()> for MockHostState {
     fn bind(
         state: &mut Self,
@@ -2627,6 +2718,16 @@ impl MockHost {
         host
     }
 
+    pub fn with_keyboard_shortcuts_inhibit(advertise_keyboard_shortcuts_inhibit: bool) -> Self {
+        let mut host = Self::new();
+        if !advertise_keyboard_shortcuts_inhibit
+            && let Some(global) = host.state.keyboard_shortcuts_inhibit_global.take()
+        {
+            host.display.handle().remove_global::<MockHostState>(global);
+        }
+        host
+    }
+
     pub fn with_data_control(data_control: MockHostDataControl) -> Self {
         Self::with_options(
             data_control,
@@ -2757,6 +2858,9 @@ impl MockHost {
                 .then(|| dh.create_global::<MockHostState, ZwpTextInputManagerV3, _>(1, ())),
             idle_inhibit_global: advertise_idle_inhibit
                 .then(|| dh.create_global::<MockHostState, ZwpIdleInhibitManagerV1, _>(1, ())),
+            keyboard_shortcuts_inhibit_global: Some(
+                dh.create_global::<MockHostState, ZwpKeyboardShortcutsInhibitManagerV1, _>(1, ()),
+            ),
             system_bell_global: advertise_system_bell
                 .then(|| dh.create_global::<MockHostState, XdgSystemBellV1, _>(1, ())),
             initial_fractional_scale: initial_fractional_scale120.map(|scale120| {
@@ -2816,6 +2920,13 @@ impl MockHost {
             ii_destroyed: 0,
             ii_manager_destroyed: 0,
             ii_destroyed_after_surface: 0,
+            ksi_managers: Vec::new(),
+            ksi_inhibitors: HashMap::new(),
+            ksi_created: 0,
+            ksi_destroyed: 0,
+            ksi_manager_destroyed: 0,
+            ksi_destroyed_after_surface: 0,
+            ksi_already_inhibited_errors: 0,
             sb_proxies: Vec::new(),
             sb_rings: Vec::new(),
             sb_destroyed: 0,
@@ -3447,6 +3558,59 @@ impl MockHost {
 
     pub fn active_idle_inhibitor_count(&self) -> usize {
         self.state.ii_active.values().copied().sum()
+    }
+
+    pub fn advertises_keyboard_shortcuts_inhibit(&self) -> bool {
+        self.state.keyboard_shortcuts_inhibit_global.is_some()
+    }
+
+    pub fn client_has_bound_keyboard_shortcuts_inhibit(&self, client: &Client) -> bool {
+        if self.state.keyboard_shortcuts_inhibit_global.is_none() {
+            return true;
+        }
+        self.state
+            .ksi_managers
+            .iter()
+            .any(|mgr| mgr.is_alive() && mgr.client().as_ref() == Some(client))
+    }
+
+    pub fn is_surface_keyboard_shortcuts_inhibited(&self, surface: &WlSurface) -> bool {
+        self.state
+            .ksi_inhibitors
+            .get(&surface.id())
+            .is_some_and(Resource::is_alive)
+    }
+
+    pub fn active_keyboard_shortcuts_inhibitor_count(&self) -> usize {
+        self.state
+            .ksi_inhibitors
+            .values()
+            .filter(|res| res.is_alive())
+            .count()
+    }
+
+    pub fn activate_keyboard_shortcuts_inhibitor(&mut self, surface: &WlSurface) {
+        let inhibitor = self
+            .state
+            .ksi_inhibitors
+            .get(&surface.id())
+            .expect("Mock host missing keyboard shortcuts inhibitor for surface.");
+        inhibitor.active();
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn deactivate_keyboard_shortcuts_inhibitor(&mut self, surface: &WlSurface) {
+        let inhibitor = self
+            .state
+            .ksi_inhibitors
+            .get(&surface.id())
+            .expect("Mock host missing keyboard shortcuts inhibitor for surface.");
+        inhibitor.inactive();
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
     }
 
     pub fn advertises_system_bell(&self) -> bool {

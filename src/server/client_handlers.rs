@@ -1176,6 +1176,7 @@ impl WprsServerState {
         self.activation_manager_state
             .complete_all_pending_with_fallback();
         self.deactivate_all_pointer_constraints();
+        self.deactivate_all_keyboard_shortcuts_inhibitors();
         self.clear_text_input_focus();
         if self.session.is_none() {
             return;
@@ -1351,6 +1352,7 @@ impl WprsServerState {
         }
         self.resync_pointer_constraints();
         self.resync_idle_inhibitors();
+        self.resync_keyboard_shortcuts_inhibitors();
 
         Ok(())
     }
@@ -1807,6 +1809,10 @@ impl WprsServerState {
             },
             RecvType::Object(Event::Touch(event)) => self.handle_touch_event(event),
             RecvType::Object(Event::TextInput(event)) => self.handle_text_input(event),
+            RecvType::Object(Event::KeyboardShortcutsInhibit(event)) => {
+                self.handle_keyboard_shortcuts_inhibit_event(event);
+                Ok(())
+            },
             RecvType::Object(Event::Output(output_event)) => self.handle_output(output_event),
             RecvType::Object(Event::Selection(selection_event)) => {
                 self.handle_selection_event(selection_event)

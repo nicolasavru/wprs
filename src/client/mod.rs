@@ -118,6 +118,7 @@ use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
 use crate::serialization::wayland::CursorShape;
+use crate::serialization::wayland::KeyboardShortcutsInhibitEvent;
 use crate::serialization::wayland::MAX_PENDING_ACTIVATION_TOKENS;
 use crate::serialization::wayland::MAX_TOPLEVEL_ICON_SIZES;
 use crate::serialization::wayland::PointerConstraintEvent;
@@ -139,6 +140,7 @@ use crate::vec4u8::Vec4u8s;
 
 mod data_control;
 mod idle_inhibit;
+mod keyboard_shortcuts_inhibit;
 mod pointer_constraints;
 mod pointer_gestures;
 pub mod proto_conv;
@@ -160,6 +162,9 @@ use data_control::HostDataControlSource;
 use idle_inhibit::ClientIdleInhibitState;
 use idle_inhibit::HostIdleInhibitManager;
 use idle_inhibit::HostIdleInhibitor;
+use keyboard_shortcuts_inhibit::ClientKeyboardShortcutsInhibitState;
+use keyboard_shortcuts_inhibit::HostKeyboardShortcutsInhibitManager;
+use keyboard_shortcuts_inhibit::HostKeyboardShortcutsInhibitor;
 use pointer_constraints::ClientPointerConstraintState;
 use pointer_constraints::HostPointerConstraint;
 use pointer_constraints::HostPointerConstraintsManager;
@@ -395,6 +400,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) pointer_constraints_manager: Option<HostPointerConstraintsManager>,
     pub(crate) text_input_manager: Option<HostTextInputManager>,
     pub(crate) idle_inhibit_manager: Option<HostIdleInhibitManager>,
+    pub(crate) keyboard_shortcuts_inhibit_manager: Option<HostKeyboardShortcutsInhibitManager>,
     pub(crate) system_bell: Option<HostSystemBell>,
     pub(crate) data_device_manager_state: DataDeviceManagerState,
     pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
@@ -446,6 +452,9 @@ impl WaylandGlobals {
             pointer_constraints_manager: HostPointerConstraintsManager::bind(globals, qh),
             text_input_manager: HostTextInputManager::bind(globals, qh),
             idle_inhibit_manager: HostIdleInhibitManager::bind(globals, qh),
+            keyboard_shortcuts_inhibit_manager: HostKeyboardShortcutsInhibitManager::bind(
+                globals, qh,
+            ),
             system_bell: HostSystemBell::bind(globals, qh),
             data_device_manager_state: DataDeviceManagerState::bind(globals, qh)
                 .context(loc!(), "data device manager is not available")?,
@@ -991,11 +1000,13 @@ pub struct WprsClientState {
     conn: Connection,
     pub capabilities: Arc<CapabilitiesLatch>,
 
-    // Declared ahead of `globals` and `remote_display` (and also cleared
-    // explicitly in `Drop`) so every host `zwp_idle_inhibitor_v1.destroy`
-    // strictly precedes both `zwp_idle_inhibit_manager_v1.destroy` and
-    // `wl_surface.destroy`.
+    // Declared ahead of `globals`, `input`, and `remote_display` (and also
+    // cleared explicitly in `Drop`) so every host `zwp_idle_inhibitor_v1` and
+    // `zwp_keyboard_shortcuts_inhibitor_v1` `destroy` strictly precedes
+    // manager `destroy`, `wl_seat.release`, and `wl_surface.destroy`.
     idle_inhibit: ClientIdleInhibitState<HostIdleInhibitor>,
+    keyboard_shortcuts_inhibit:
+        ClientKeyboardShortcutsInhibitState<SctkObjectId, HostKeyboardShortcutsInhibitor>,
     globals: WaylandGlobals,
     pool: SlotPool,
     input: InputState,
@@ -1038,6 +1049,7 @@ impl WprsClientState {
             conn,
             capabilities: Arc::default(),
             idle_inhibit: ClientIdleInhibitState::new(),
+            keyboard_shortcuts_inhibit: ClientKeyboardShortcutsInhibitState::new(),
             globals,
             pool,
             input: InputState::new(),
@@ -1100,7 +1112,9 @@ impl WprsClientState {
             text_input,
             seat,
         });
-        self.input.seat_objects.len() - 1
+        let idx = self.input.seat_objects.len() - 1;
+        self.materialize_all_keyboard_shortcuts_inhibitors();
+        idx
     }
 
     /// Returns the active host data-control protocol on the primary seat, if
@@ -1984,6 +1998,141 @@ impl WprsClientState {
         self.globals.idle_inhibit_manager = None;
     }
 
+    /// Returns the number of materialized host
+    /// `zwp_keyboard_shortcuts_inhibitor_v1` proxies currently held by `wprsc`.
+    pub fn active_keyboard_shortcuts_inhibitor_count(&self) -> usize {
+        self.keyboard_shortcuts_inhibit.materialized_count()
+    }
+
+    pub(crate) fn send_keyboard_shortcuts_inhibit_event(
+        &self,
+        event: KeyboardShortcutsInhibitEvent,
+    ) {
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::KeyboardShortcutsInhibit(event)));
+    }
+
+    pub(crate) fn materialize_keyboard_shortcuts_inhibitor_for_surface(
+        &mut self,
+        surface: ClientSurface,
+    ) {
+        if !self.keyboard_shortcuts_inhibit.is_desired(surface) {
+            return;
+        }
+        let Some(manager) = self.globals.keyboard_shortcuts_inhibit_manager.as_ref() else {
+            return;
+        };
+        let Some(wl_surface) = self
+            .remote_display
+            .clients
+            .get(&surface.client)
+            .and_then(|client| client.surfaces.get(&surface.surface))
+            .map(|s| s.wl_surface().clone())
+            .filter(Proxy::is_alive)
+        else {
+            return;
+        };
+        for seat_obj in &self.input.seat_objects {
+            if !seat_obj.seat.is_alive() {
+                continue;
+            }
+            let seat_id = seat_obj.seat.id();
+            if self.keyboard_shortcuts_inhibit.has_proxy(surface, &seat_id) {
+                continue;
+            }
+            let inhibitor =
+                manager.inhibit_shortcuts(&wl_surface, &seat_obj.seat, surface, &self.qh);
+            self.keyboard_shortcuts_inhibit
+                .insert_proxy(surface, seat_id, inhibitor);
+        }
+    }
+
+    pub(crate) fn materialize_all_keyboard_shortcuts_inhibitors(&mut self) {
+        if self.globals.keyboard_shortcuts_inhibit_manager.is_none()
+            || self.keyboard_shortcuts_inhibit.is_empty()
+        {
+            return;
+        }
+        for surface in self.keyboard_shortcuts_inhibit.desired_surfaces_sorted() {
+            self.materialize_keyboard_shortcuts_inhibitor_for_surface(surface);
+        }
+    }
+
+    pub(crate) fn clear_all_host_keyboard_shortcuts_inhibitors(&mut self) {
+        let _ = self.keyboard_shortcuts_inhibit.clear_all_proxies();
+    }
+
+    pub(crate) fn remove_keyboard_shortcuts_inhibit_for_surface(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    ) {
+        let _ = self
+            .keyboard_shortcuts_inhibit
+            .remove_surface(ClientSurface {
+                client: client_id,
+                surface: surface_id,
+            });
+    }
+
+    pub(crate) fn remove_keyboard_shortcuts_inhibit_for_client(&mut self, client_id: ClientId) {
+        let _ = self.keyboard_shortcuts_inhibit.remove_client(client_id);
+    }
+
+    pub(crate) fn on_host_seat_removed_keyboard_shortcuts_inhibit(
+        &mut self,
+        seat_id: &SctkObjectId,
+    ) {
+        let deactivated = self.keyboard_shortcuts_inhibit.on_seat_removed(seat_id);
+        for surface in deactivated {
+            self.send_keyboard_shortcuts_inhibit_event(KeyboardShortcutsInhibitEvent {
+                surface,
+                active: false,
+            });
+        }
+    }
+
+    pub(crate) fn on_keyboard_shortcuts_inhibit_global_added(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        name: u32,
+    ) {
+        if self.globals.keyboard_shortcuts_inhibit_manager.is_some() {
+            return;
+        }
+        let Some(manager) = HostKeyboardShortcutsInhibitManager::bind_runtime(
+            &self.globals.registry_state,
+            qh,
+            name,
+        ) else {
+            return;
+        };
+        self.globals.keyboard_shortcuts_inhibit_manager = Some(manager);
+        self.materialize_all_keyboard_shortcuts_inhibitors();
+    }
+
+    pub(crate) fn on_keyboard_shortcuts_inhibit_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .keyboard_shortcuts_inhibit_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        // Destroy every host inhibitor strictly BEFORE dropping the manager
+        // global while preserving desired surface keys for re-advertisement.
+        let deactivated = self.keyboard_shortcuts_inhibit.clear_all_proxies();
+        self.globals.keyboard_shortcuts_inhibit_manager = None;
+        for surface in deactivated {
+            self.send_keyboard_shortcuts_inhibit_event(KeyboardShortcutsInhibitEvent {
+                surface,
+                active: false,
+            });
+        }
+    }
+
     pub(crate) fn on_system_bell_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
         if self.globals.system_bell.is_some() {
             return;
@@ -2015,10 +2164,12 @@ impl Drop for WprsClientState {
         // `wl_seat.release()` and before `globals` destroys
         // `zwp_text_input_manager_v3`.
         self.clear_all_host_text_inputs();
-        // Destroy host `zwp_idle_inhibitor_v1` proxies strictly before
-        // `globals` destroys `zwp_idle_inhibit_manager_v1` and before
-        // `remote_display` destroys host `wl_surface`s.
+        // Destroy host `zwp_idle_inhibitor_v1` and
+        // `zwp_keyboard_shortcuts_inhibitor_v1` proxies strictly before
+        // `wl_seat.release()`, before `globals` destroys manager globals, and
+        // before `remote_display` destroys host `wl_surface`s.
         self.clear_all_host_idle_inhibitors();
+        self.clear_all_host_keyboard_shortcuts_inhibitors();
         let seats: Vec<WlSeat> = self
             .input
             .seat_objects
