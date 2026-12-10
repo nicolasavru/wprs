@@ -139,6 +139,7 @@ pub struct HostSurfaceRecord {
     pub buffer: Option<HostBufferSnapshot>,
     active_buffer: Option<WlBuffer>,
     pub commit_count: usize,
+    pub frame_callback_requests: usize,
     pub subsurface_location: Option<(i32, i32)>,
     pub subsurface_sync: Option<bool>,
     pub z_order: Vec<ObjectId>,
@@ -303,6 +304,8 @@ pub struct MockHostState {
     pub popups: Vec<PopupSurface>,
     pub requested_decoration_modes: HashMap<ObjectId, XdgDecorationMode>,
     pub popup_reposition_requests: Vec<(ObjectId, Rectangle<i32, Logical>, u32)>,
+    pub destroyed_with_live_children: Vec<ObjectId>,
+    pub hold_frame_callbacks: bool,
     pub client_clipboard_mimes: Option<Vec<String>>,
     pub last_dnd_drop_validated: Option<bool>,
 
@@ -375,8 +378,13 @@ impl MockHostState {
                     None => {},
                 }
 
-                for callback in attrs.frame_callbacks.drain(..) {
-                    callback.done(now_ms);
+                record.frame_callback_requests += attrs.frame_callbacks.len();
+                if self.hold_frame_callbacks {
+                    attrs.frame_callbacks.clear();
+                } else {
+                    for callback in attrs.frame_callbacks.drain(..) {
+                        callback.done(now_ms);
+                    }
                 }
             });
         }
@@ -448,6 +456,9 @@ impl CompositorHandler for MockHostState {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        if !compositor::get_children(surface).is_empty() {
+            self.destroyed_with_live_children.push(surface.id());
+        }
         self.surfaces.remove(&surface.id());
         self.requested_decoration_modes.remove(&surface.id());
     }
@@ -672,6 +683,8 @@ impl MockHost {
             popups: Vec::new(),
             requested_decoration_modes: HashMap::new(),
             popup_reposition_requests: Vec::new(),
+            destroyed_with_live_children: Vec::new(),
+            hold_frame_callbacks: false,
             client_clipboard_mimes: None,
             last_dnd_drop_validated: None,
             active_dnd: None,

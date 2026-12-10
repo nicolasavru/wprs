@@ -39,6 +39,7 @@ use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 
+use super::surface::get_surface_z_order;
 use crate::prelude::*;
 use crate::serialization;
 use crate::serialization::Request;
@@ -441,6 +442,7 @@ impl XdgShellHandler for WprsServerState {
         popup.send_repositioned(token);
 
         let xdg_positioner = XdgPositioner::from_smithay(&positioner);
+        let surface_order = get_surface_z_order(surface);
         compositor::with_states(surface, |surface_data| {
             let locked_state = surface_data
                 .data_map
@@ -454,6 +456,7 @@ impl XdgShellHandler for WprsServerState {
                 error!("reposition called on surface that wasn't a popup");
                 return;
             }
+            surface_state.z_ordered_children = surface_order;
 
             let surface_state_to_send = surface_state.clone_without_buffer();
             let surface = surface_state_to_send.client_surface();

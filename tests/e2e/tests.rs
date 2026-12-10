@@ -16,6 +16,12 @@
 
 #![cfg_attr(miri, allow(dead_code, unused_imports))]
 
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
+
 use smithay::backend::input::Axis;
 use smithay::backend::input::AxisRelativeDirection;
 use smithay::input::dnd::DndAction as SmithayDndAction;
@@ -31,6 +37,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_shm;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ClientDecoMode;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel as client_xdg_toplevel;
 use wprs::client::ClientOptions;
+use wprs::server::smithay_handlers::ClientState;
 
 use crate::harness::DEFAULT_TIMEOUT;
 use crate::harness::E2eHarness;
@@ -40,6 +47,7 @@ use crate::remote_app::AppPointerEvent;
 use crate::remote_app::AppShmBuffer;
 use crate::remote_app::AppToplevel;
 use crate::remote_app::PopupPlacement;
+use crate::remote_app::RemoteApp;
 
 /// Generates a deterministic BGRA8888 (`Argb8888`) test frame with a smooth
 /// gradient region on the left and sharp UI-like stripe/box geometry on the right.
@@ -577,6 +585,647 @@ fn e2e_subsurfaces_sync_desync_and_position() {
             .commit_count,
         prev_parent_commits,
         "Parent must not need a commit to flush a desynchronized subsurface.",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_subsurface_parent_destroy_reparent_inversion_and_disconnect() {
+    let mut h = E2eHarness::with_default_options("subsurface-lifecycle");
+
+    // 1. Map toplevel `p1`, toplevel `p2` (destination for reparenting), and
+    // popup `pop1`, with live desync child subsurfaces on `p1` and `pop1`.
+    let p1_pixels = make_pattern_frame(200, 150, 11);
+    let (p1, _p1_buf) = map_initial_toplevel(
+        &mut h,
+        "Subsurface Parent 1",
+        "org.wprs.e2e.sublifecycle.p1",
+        None,
+        200,
+        150,
+        &p1_pixels,
+    );
+    let host_p1_id = h.host.toplevel_surface(0).id();
+
+    let p2_pixels = make_pattern_frame(240, 180, 21);
+    let p2 = h
+        .app
+        .create_toplevel("Subsurface Parent 2", "org.wprs.e2e.sublifecycle.p2", None);
+    let p2_xdg_id = p2.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "p2 initial configure", |h| {
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == p2_xdg_id)
+    });
+    let p2_cfg = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == p2_xdg_id)
+        .expect("p2 configure missing.")
+        .clone();
+    p2.xdg_surface.ack_configure(p2_cfg.serial);
+    p2.xdg_surface.set_window_geometry(0, 0, 240, 180);
+    let p2_buf = h
+        .app
+        .create_shm_buffer(240, 180, wl_shm::Format::Argb8888, &p2_pixels);
+    p2.surface.attach(Some(&p2_buf.wl_buffer), 0, 0);
+    p2.surface.damage_buffer(0, 0, 240, 180);
+    p2.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "p2 initial buffer on host", |h| {
+        h.host.toplevel_count() == 2
+            && h.host
+                .toplevel_buffer(1)
+                .is_some_and(|snap| snap.commit_count >= 1)
+    });
+    let host_p2_id = h.host.toplevel_surface(1).id();
+
+    let pop_placement = PopupPlacement {
+        width: 100,
+        height: 80,
+        anchor_x: 10,
+        anchor_y: 10,
+        anchor_w: 20,
+        anchor_h: 20,
+        offset_x: 4,
+        offset_y: 6,
+    };
+    let pop1 = h.app.create_popup(&p1.xdg_surface, pop_placement);
+    let pop1_xdg_id = pop1.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "pop1 initial configure", |h| {
+        h.app
+            .state
+            .popup_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == pop1_xdg_id)
+    });
+    let pop1_cfg = h
+        .app
+        .state
+        .popup_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == pop1_xdg_id)
+        .expect("pop1 configure missing.")
+        .clone();
+    pop1.xdg_surface.ack_configure(pop1_cfg.serial);
+    let pop1_pixels = make_pattern_frame(100, 80, 12);
+    let pop1_buf = h
+        .app
+        .create_shm_buffer(100, 80, wl_shm::Format::Argb8888, &pop1_pixels);
+    pop1.surface.attach(Some(&pop1_buf.wl_buffer), 0, 0);
+    pop1.surface.damage_buffer(0, 0, 100, 80);
+    pop1.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "pop1 mapped on host", |h| {
+        h.host.popup_count() == 1
+            && h.host
+                .popup_buffer(0)
+                .is_some_and(|snap| snap.commit_count >= 1)
+    });
+    let host_pop1_id = h.host.state.popups[0].wl_surface().id();
+
+    let tl_child = h.app.create_subsurface(&p1.surface, 8, 8, false);
+    let tl_child_pixels = make_pattern_frame(40, 30, 13);
+    let tl_child_buf = h
+        .app
+        .create_shm_buffer(40, 30, wl_shm::Format::Argb8888, &tl_child_pixels);
+    tl_child.surface.attach(Some(&tl_child_buf.wl_buffer), 0, 0);
+    tl_child.surface.damage_buffer(0, 0, 40, 30);
+    tl_child.surface.commit();
+    p1.surface.commit();
+
+    let child = h.app.create_subsurface(&pop1.surface, 10, 12, false);
+    let child_pixels1 = make_pattern_frame(64, 48, 14);
+    let child_buf1 = h
+        .app
+        .create_shm_buffer(64, 48, wl_shm::Format::Argb8888, &child_pixels1);
+    child.surface.attach(Some(&child_buf1.wl_buffer), 0, 0);
+    child.surface.damage_buffer(0, 0, 64, 48);
+    child.surface.commit();
+    pop1.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "initial toplevel and popup subsurfaces mapped on host",
+        |h| {
+            let tl_ready = h.host.toplevel_z_order(0).len() == 2
+                && h.host.toplevel_z_order(0).iter().all(|id| {
+                    h.host
+                        .surface_record(id)
+                        .is_some_and(|rec| rec.buffer.is_some())
+                });
+            let pop_z = h
+                .host
+                .surface_record(&host_pop1_id)
+                .map_or(&[][..], |r| r.z_order.as_slice());
+            let pop_ready = pop_z.len() == 2
+                && pop_z.iter().all(|id| {
+                    h.host
+                        .surface_record(id)
+                        .is_some_and(|rec| rec.buffer.is_some())
+                });
+            tl_ready && pop_ready
+        },
+    );
+    let host_child_id = h
+        .host
+        .surface_record(&host_pop1_id)
+        .expect("pop1 record.")
+        .z_order
+        .iter()
+        .find(|id| **id != host_pop1_id)
+        .expect("child host id missing.")
+        .clone();
+
+    // 2. Withhold host `wl_callback.done` so `child` has an in-flight
+    // `wl_surface.frame` (`frame_callback_completed == false`) when `pop1` is
+    // destroyed.
+    h.host.state.hold_frame_callbacks = true;
+    let child_rec_before_step2 = h
+        .host
+        .surface_record(&host_child_id)
+        .expect("child record.");
+    let prev_child_commits = child_rec_before_step2.commit_count;
+    let prev_child_frame_reqs = child_rec_before_step2.frame_callback_requests;
+    let child_pixels_inflight = make_pattern_frame(64, 48, 15);
+    let child_buf_inflight =
+        h.app
+            .create_shm_buffer(64, 48, wl_shm::Format::Argb8888, &child_pixels_inflight);
+    child
+        .surface
+        .attach(Some(&child_buf_inflight.wl_buffer), 0, 0);
+    child.surface.damage_buffer(0, 0, 64, 48);
+    child.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "child in-flight frame commit reaches host",
+        |h| {
+            h.host
+                .surface_record(&host_child_id)
+                .is_some_and(|rec| rec.commit_count > prev_child_commits)
+        },
+    );
+    let child_frame_reqs_before_detach = h
+        .host
+        .surface_record(&host_child_id)
+        .expect("child record.")
+        .frame_callback_requests;
+    assert_eq!(child_frame_reqs_before_detach, prev_child_frame_reqs + 1);
+
+    // 3. Destroy BOTH `pop1` (before `child.subsurface`) and `p1` (before
+    // `tl_child.subsurface`). `wprsc` must destroy every child `wl_subsurface`
+    // before the parent `wl_surface`.
+    pop1.xdg_popup.destroy();
+    pop1.xdg_surface.destroy();
+    pop1.surface.destroy();
+    p1.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "pop1 and p1 destroyed on host", |h| {
+        h.host.popup_count() == 0
+            && h.host.toplevel_count() == 1
+            && h.host.surface_record(&host_pop1_id).is_none()
+            && h.host.surface_record(&host_p1_id).is_none()
+    });
+    assert!(
+        h.host.state.destroyed_with_live_children.is_empty(),
+        "Host parents must never be destroyed while child subsurfaces are alive: {:?}",
+        h.host.state.destroyed_with_live_children,
+    );
+
+    // 4. Commit a new buffer on detached (`role: None`) `child` while frame
+    // callbacks remain withheld, then destroy inert `child.subsurface` and
+    // reparent `child` onto `p2` WITHOUT attaching a second buffer yet.
+    //
+    // Because Smithay's `SubsurfaceUserData::destroyed` resets a detached host
+    // subsurface's `sync` flag to `true`, `MockHost` caches the roleless
+    // commit until `p2` commits after reparenting. Checking
+    // `frame_callback_requests == child_frame_reqs_before_detach` proves the
+    // roleless commit suppressed `wl_surface.frame` in `draw_buffer_impl`, and
+    // the subsequent independent desync commit below proves
+    // `detach_local_subsurface` reset `frame_callback_completed`.
+    let child_pixels_detached = make_pattern_frame(64, 48, 16);
+    let child_buf_detached =
+        h.app
+            .create_shm_buffer(64, 48, wl_shm::Format::Argb8888, &child_pixels_detached);
+    child
+        .surface
+        .attach(Some(&child_buf_detached.wl_buffer), 0, 0);
+    child.surface.damage_buffer(0, 0, 64, 48);
+    child.surface.commit();
+    // FIFO barrier across `RemoteApp -> wprsd -> wprsc -> MockHost` so `wprsc`
+    // has definitely processed the roleless commit before reparenting.
+    let roleless_fence =
+        h.app
+            .create_toplevel("Roleless Fence", "org.wprs.e2e.sublifecycle.fence", None);
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "roleless commit FIFO fence reaches host",
+        |h| h.host.toplevel_count() == 2,
+    );
+    roleless_fence.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "roleless commit FIFO fence destroyed",
+        |h| h.host.toplevel_count() == 1,
+    );
+
+    // 5. Destroy inert `child.subsurface`, reparent `child` onto `p2` (still
+    // with `hold_frame_callbacks == true`), and commit `p2` first so `MockHost`
+    // flushes the detached commit cached in step 4.
+    child.subsurface.destroy();
+    let child_sub2 = h
+        .app
+        .attach_subsurface(&child.surface, &p2.surface, 15, 25, false);
+    p2.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "detached role:None commit flushes after reparent onto p2",
+        |h| {
+            h.host.toplevel_z_order(0).contains(&host_child_id)
+                && h.host
+                    .surface_record(&host_child_id)
+                    .and_then(|rec| rec.buffer.as_ref())
+                    .is_some_and(|snap| snap.pixels == child_pixels_detached)
+        },
+    );
+    assert_eq!(
+        h.host
+            .surface_record(&host_child_id)
+            .expect("detached-then-reparented child record.")
+            .frame_callback_requests,
+        child_frame_reqs_before_detach,
+        "Roleless (role: None) commit must not request wl_surface.frame.",
+    );
+
+    // Still with `hold_frame_callbacks == true`, commit a fresh buffer on the
+    // reparented desync `child` independently of `p2` and verify its pixels,
+    // location, and sync mode on `MockHost`.
+    let child_pixels_reparented = make_pattern_frame(64, 48, 22);
+    let child_buf_reparented =
+        h.app
+            .create_shm_buffer(64, 48, wl_shm::Format::Argb8888, &child_pixels_reparented);
+    child
+        .surface
+        .attach(Some(&child_buf_reparented.wl_buffer), 0, 0);
+    child.surface.damage_buffer(0, 0, 64, 48);
+    child.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "reparented desync child renders new frame under p2 on host",
+        |h| {
+            h.host
+                .surface_record(&host_child_id)
+                .and_then(|rec| rec.buffer.as_ref())
+                .is_some_and(|snap| snap.pixels == child_pixels_reparented)
+        },
+    );
+    let reparented_rec = h
+        .host
+        .surface_record(&host_child_id)
+        .expect("reparented child record.");
+    assert_eq!(reparented_rec.subsurface_location, Some((15, 25)));
+    assert_eq!(reparented_rec.subsurface_sync, Some(false));
+
+    // Re-enable host frame callbacks, detach `child` while `p2` stays alive
+    // via `child_sub2.destroy()` + `p2.surface.commit()`, and verify `child`
+    // is removed from `p2`'s `z_order` while its host `wl_surface` stays alive.
+    h.host.state.hold_frame_callbacks = false;
+    child_sub2.destroy();
+    p2.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "p2 detaches stale child_sub2 without destroying child wl_surface",
+        |h| {
+            h.host.toplevel_z_order(0) == [host_p2_id.clone()]
+                && h.host.surface_record(&host_child_id).is_some()
+        },
+    );
+    child.surface.destroy();
+    tl_child.subsurface.destroy();
+    tl_child.surface.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "detached child destroyed on host", |h| {
+        h.host.surface_record(&host_child_id).is_none()
+    });
+
+    // 6. Parent-child subsurface inversions (`p2 -> a -> b` -> `p2 -> b -> a`
+    // and back to `p2 -> a -> b`) must succeed in both commit orders
+    // (`Commit(former_child)` first and `Commit(former_parent)` first) without
+    // triggering a spurious cycle rejection in `handle_commit`.
+    let sub_a = h.app.create_subsurface(&p2.surface, 5, 5, false);
+    let sub_b = h.app.create_subsurface(&sub_a.surface, 7, 7, false);
+    let pixels_a1 = make_pattern_frame(48, 32, 31);
+    let pixels_b1 = make_pattern_frame(32, 24, 32);
+    let buf_a1 = h
+        .app
+        .create_shm_buffer(48, 32, wl_shm::Format::Argb8888, &pixels_a1);
+    let buf_b1 = h
+        .app
+        .create_shm_buffer(32, 24, wl_shm::Format::Argb8888, &pixels_b1);
+    sub_a.surface.attach(Some(&buf_a1.wl_buffer), 0, 0);
+    sub_a.surface.damage_buffer(0, 0, 48, 32);
+    sub_a.surface.commit();
+    sub_b.surface.attach(Some(&buf_b1.wl_buffer), 0, 0);
+    sub_b.surface.damage_buffer(0, 0, 32, 24);
+    sub_b.surface.commit();
+    p2.surface.commit();
+    h.app.flush();
+
+    h.pump_until(DEFAULT_TIMEOUT, "p2 -> a -> b mapped on host", |h| {
+        let p2_z = h.host.toplevel_z_order(0);
+        if p2_z.len() != 2 {
+            return false;
+        }
+        let Some(host_a_id) = p2_z.iter().find(|id| **id != host_p2_id) else {
+            return false;
+        };
+        h.host
+            .surface_record(host_a_id)
+            .is_some_and(|rec| rec.z_order.len() == 2)
+    });
+    let host_a_id = h
+        .host
+        .toplevel_z_order(0)
+        .iter()
+        .find(|id| **id != host_p2_id)
+        .expect("host_a_id missing.")
+        .clone();
+    let host_b_id = h
+        .host
+        .surface_record(&host_a_id)
+        .expect("host_a record.")
+        .z_order
+        .iter()
+        .find(|id| **id != host_a_id)
+        .expect("host_b_id missing.")
+        .clone();
+
+    // Invert `p2 -> a -> b` into `p2 -> b -> a` and commit ONLY former child `b`.
+    sub_a.subsurface.destroy();
+    sub_b.subsurface.destroy();
+    let inv_b = h
+        .app
+        .attach_subsurface(&sub_b.surface, &p2.surface, 9, 11, false);
+    let inv_a = h
+        .app
+        .attach_subsurface(&sub_a.surface, &sub_b.surface, 13, 15, false);
+    let pixels_b2 = make_pattern_frame(32, 24, 33);
+    let buf_b2 = h
+        .app
+        .create_shm_buffer(32, 24, wl_shm::Format::Argb8888, &pixels_b2);
+    sub_b.surface.attach(Some(&buf_b2.wl_buffer), 0, 0);
+    sub_b.surface.damage_buffer(0, 0, 32, 24);
+    sub_b.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "inverted p2 -> b -> a committed by b before a",
+        |h| {
+            h.host.surface_record(&host_b_id).is_some_and(|rec| {
+                rec.buffer
+                    .as_ref()
+                    .is_some_and(|snap| snap.pixels == pixels_b2)
+                    && rec.z_order.contains(&host_a_id)
+            })
+        },
+    );
+
+    // Settle `p2 -> b -> a` on `wprsd` and `MockHost` by committing `a` and
+    // `p2` so both surfaces' server `LockedSurfaceState` reflect the inverted
+    // tree before re-inverting back to `p2 -> a -> b`.
+    sub_a.surface.commit();
+    p2.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "inverted p2 -> b -> a settled on host",
+        |h| {
+            let p2_z = h.host.toplevel_z_order(0);
+            p2_z.contains(&host_b_id)
+                && !p2_z.contains(&host_a_id)
+                && h.host
+                    .surface_record(&host_b_id)
+                    .is_some_and(|rec| rec.z_order.contains(&host_a_id))
+        },
+    );
+
+    // Invert `p2 -> b -> a` back to `p2 -> a -> b` and commit former parent
+    // `b` BEFORE `a` and `p2` (pins `detach_stale_subsurfaces` running before
+    // `surface_id`'s own role update in `handle_commit`). If `Commit(b)` hit a
+    // false cycle error before `RemoteSubSurface::apply`, `Commit(a)` would
+    // attach `b` via `attach_subsurfaces` with default `sync = true` instead of
+    // `b`'s `desync` mode.
+    inv_a.destroy();
+    inv_b.destroy();
+    let _inv2_a = h
+        .app
+        .attach_subsurface(&sub_a.surface, &p2.surface, 5, 5, false);
+    let _inv2_b = h
+        .app
+        .attach_subsurface(&sub_b.surface, &sub_a.surface, 7, 7, false);
+    sub_b.surface.commit();
+    sub_a.surface.commit();
+    p2.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "re-inverted p2 -> a -> b committed by former parent b first",
+        |h| {
+            let p2_z = h.host.toplevel_z_order(0);
+            p2_z.contains(&host_a_id)
+                && !p2_z.contains(&host_b_id)
+                && h.host
+                    .surface_record(&host_a_id)
+                    .is_some_and(|rec| rec.z_order.contains(&host_b_id))
+                && h.host
+                    .surface_record(&host_b_id)
+                    .is_some_and(|rec| !rec.z_order.contains(&host_a_id))
+        },
+    );
+    let reinverted_b_rec = h
+        .host
+        .surface_record(&host_b_id)
+        .expect("re-inverted host_b record.");
+    assert_eq!(reinverted_b_rec.subsurface_sync, Some(false));
+
+    // Confirm re-inverted desync `b` renders fresh pixels independently of `a`
+    // and `p2`, and commits its `(7, 7)` subsurface location on host.
+    let pixels_b3 = make_pattern_frame(32, 24, 34);
+    let buf_b3 = h
+        .app
+        .create_shm_buffer(32, 24, wl_shm::Format::Argb8888, &pixels_b3);
+    sub_b.surface.attach(Some(&buf_b3.wl_buffer), 0, 0);
+    sub_b.surface.damage_buffer(0, 0, 32, 24);
+    sub_b.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "re-inverted desync b renders fresh pixels under a",
+        |h| {
+            h.host
+                .surface_record(&host_b_id)
+                .and_then(|rec| rec.buffer.as_ref())
+                .is_some_and(|snap| snap.pixels == pixels_b3)
+        },
+    );
+    assert_eq!(
+        h.host
+            .surface_record(&host_b_id)
+            .expect("re-inverted host_b record after pixel commit.")
+            .subsurface_location,
+        Some((7, 7)),
+    );
+
+    // 7. Connect a second remote app owning a toplevel and a 10-deep nested
+    // subsurface chain, then disconnect it abruptly: `handle_client_disconnected`
+    // must detach all subsurfaces before dropping `remote_client.surfaces`.
+    let (server_extra_sock, client_extra_sock) =
+        UnixStream::pair().expect("UnixStream pair for extra app.");
+    let writer = h.server.state().serializer.writer().into_inner();
+    let mut dh = h.server.state().dh.clone();
+    dh.insert_client(server_extra_sock, Arc::new(ClientState::new(writer)))
+        .expect("Insert extra app into wprsd.");
+    let mut extra_app = RemoteApp::from_socket(client_extra_sock, h.app.shm_dir().to_path_buf());
+
+    let pump_with_extra =
+        |h: &mut E2eHarness,
+         extra: &mut RemoteApp,
+         desc: &str,
+         pred: &mut dyn FnMut(&E2eHarness, &RemoteApp) -> bool| {
+            let deadline = Instant::now() + DEFAULT_TIMEOUT;
+            loop {
+                extra.pump();
+                h.pump_once();
+                if pred(h, extra) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "Timed out waiting for: {desc}",);
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+    pump_with_extra(
+        &mut h,
+        &mut extra_app,
+        "extra app globals ready",
+        &mut |_, e| e.state.is_ready(),
+    );
+    let extra_tl = extra_app.create_toplevel(
+        "Disconnecting App",
+        "org.wprs.e2e.sublifecycle.disconnect",
+        None,
+    );
+    let extra_xdg_id = extra_tl.xdg_surface.id();
+    pump_with_extra(
+        &mut h,
+        &mut extra_app,
+        "extra app toplevel configure",
+        &mut |_, e| {
+            e.state
+                .toplevel_configures
+                .iter()
+                .any(|cfg| cfg.xdg_surface_id == extra_xdg_id)
+        },
+    );
+    let extra_cfg = extra_app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == extra_xdg_id)
+        .expect("extra toplevel configure.")
+        .clone();
+    extra_tl.xdg_surface.ack_configure(extra_cfg.serial);
+    let extra_pixels = make_pattern_frame(32, 32, 41);
+    let extra_buf = extra_app.create_shm_buffer(32, 32, wl_shm::Format::Argb8888, &extra_pixels);
+    extra_tl.surface.attach(Some(&extra_buf.wl_buffer), 0, 0);
+    extra_tl.surface.damage_buffer(0, 0, 32, 32);
+
+    let mut chain = Vec::new();
+    let mut prev_surface = extra_tl.surface.clone();
+    for _ in 0..10 {
+        let sub = extra_app.create_subsurface(&prev_surface, 1, 1, true);
+        prev_surface = sub.surface.clone();
+        chain.push(sub);
+    }
+    for sub in chain.iter().rev() {
+        sub.surface.commit();
+    }
+    extra_tl.surface.commit();
+    extra_app.flush();
+
+    pump_with_extra(
+        &mut h,
+        &mut extra_app,
+        "extra app 10-deep subsurface chain mapped on host",
+        &mut |h, _| {
+            if h.host.toplevel_count() != 2 {
+                return false;
+            }
+            let mut cur = h.host.toplevel_surface(1).id();
+            for _ in 0..10 {
+                let Some(rec) = h.host.surface_record(&cur) else {
+                    return false;
+                };
+                let Some(next) = rec.z_order.iter().find(|id| **id != cur) else {
+                    return false;
+                };
+                cur = next.clone();
+            }
+            true
+        },
+    );
+
+    let mut host_extra_ids = Vec::with_capacity(11);
+    let mut cur = h.host.toplevel_surface(1).id();
+    host_extra_ids.push(cur.clone());
+    for _ in 0..10 {
+        let next = h
+            .host
+            .surface_record(&cur)
+            .expect("extra chain record.")
+            .z_order
+            .iter()
+            .find(|id| **id != cur)
+            .expect("extra chain child id.")
+            .clone();
+        host_extra_ids.push(next.clone());
+        cur = next;
+    }
+
+    // Drop the extra app client without manually destroying its surfaces.
+    drop(chain);
+    drop(extra_buf);
+    drop(extra_tl);
+    drop(extra_app);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "disconnected extra app surfaces removed from host",
+        |h| {
+            h.host.toplevel_count() == 1
+                && host_extra_ids
+                    .iter()
+                    .all(|id| h.host.surface_record(id).is_none())
+        },
+    );
+    assert!(
+        h.host.state.destroyed_with_live_children.is_empty(),
+        "Host parents must never be destroyed while child subsurfaces are alive: {:?}",
+        h.host.state.destroyed_with_live_children,
     );
 }
 

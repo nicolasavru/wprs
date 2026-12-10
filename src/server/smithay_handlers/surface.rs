@@ -39,10 +39,12 @@ use super::xdg_shell::set_xdg_surface_attributes;
 use super::xdg_shell::set_xdg_toplevel_attributes;
 use crate::compositor_utils;
 use crate::prelude::*;
+use crate::serialization::ClientId;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::geometry::Point;
 use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::Role;
 use crate::serialization::wayland::SubSurfaceState;
@@ -55,6 +57,7 @@ use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
+use crate::server::proto_conv::ClientIdExt;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::SurfaceStateExt;
@@ -69,9 +72,57 @@ impl CompositorHandler for WprsServerState {
         &client.get_data::<ClientState>().unwrap().compositor_state
     }
 
+    fn new_surface(&mut self, surface: &WlSurface) {
+        // Capture `ClientId` while `surface.client()` is still live so
+        // `destroyed` can clean up uncommitted wire-exposed placeholders
+        // (whose `Resource::client()` returns `None` once destroyed).
+        let client = surface
+            .client()
+            .expect("wl_compositor.create_surface dispatches from a live client");
+        let client_id = ClientId::from_client(&client);
+        compositor::with_states(surface, |surface_data| {
+            surface_data
+                .data_map
+                .insert_if_missing_threadsafe(|| client_id);
+        });
+    }
+
     #[instrument(skip(self), level = "debug")]
     fn commit(&mut self, surface: &WlSurface) {
         commit(surface, self).log_and_ignore(loc!());
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        // Surfaces inserted via `insert_surface` (committed, xdg_shell, and
+        // cursor surfaces) install `LockedSurfaceState` and emit `Destroyed`
+        // via `surface_destruction_callback`. Uncommitted surfaces with a
+        // minted `WlSurfaceId` (e.g., placeholder subsurface children/parents,
+        // DnD icons, or descendants walked by
+        // `SyncTreeTracker::drain_dirty_descendants`) emit `Destroyed` here so
+        // placeholders do not leak on `wprsc` until client disconnect; `wprsc`
+        // ignores unknown IDs.
+        let uncommitted_exposed = compositor::with_states(surface, |surface_data| {
+            if surface_data.data_map.get::<LockedSurfaceState>().is_some() {
+                return None;
+            }
+            let surface_id = *surface_data.data_map.get::<WlSurfaceId>()?;
+            let client = *surface_data
+                .data_map
+                .get::<ClientId>()
+                .expect("ClientId inserted in new_surface");
+            Some(ClientSurface {
+                client,
+                surface: surface_id,
+            })
+        });
+        if let Some(client_surface) = uncommitted_exposed {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::Surface(SurfaceRequest {
+                    surface: client_surface,
+                    payload: SurfaceRequestPayload::Destroyed,
+                })));
+        }
     }
 }
 
@@ -94,12 +145,50 @@ pub fn get_child_positions(surface: &WlSurface) -> Vec<SubsurfacePosition> {
         .collect()
 }
 
+pub(crate) fn get_surface_z_order(surface: &WlSurface) -> Vec<SubsurfacePosition> {
+    let mut surface_order = get_child_positions(surface);
+    // TODO: get actual surface position, for now put it at the end
+    surface_order.push(SubsurfacePosition {
+        id: WlSurfaceId::from_surface(surface),
+        position: (0, 0).into(),
+    });
+    surface_order
+}
+
+pub(crate) fn sync_subsurface_role(
+    surface_state: &mut SurfaceState,
+    is_subsurface_role: bool,
+    parent_id: Option<WlSurfaceId>,
+) {
+    if !is_subsurface_role {
+        return;
+    }
+
+    match parent_id {
+        Some(parent_id) => match &mut surface_state.role {
+            Some(Role::SubSurface(subsurface_state)) => {
+                subsurface_state.parent = parent_id;
+            },
+            _ => {
+                surface_state.role = Some(Role::SubSurface(SubSurfaceState::new(parent_id)));
+            },
+        },
+        None => {
+            debug!("NO PARENT FOR SUBSURFACE {:?}", surface_state);
+            surface_state.role = None;
+        },
+    }
+}
+
 #[instrument(skip_all, level = "debug")]
 pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
-    let surface_order = get_child_positions(surface);
+    let surface_order = get_surface_z_order(surface);
 
     // TODO: https://github.com/Smithay/smithay/issues/538 - move into commit.
     let parent = compositor::get_parent(surface);
+    // Smithay resets `SubsurfaceState::sync` to `true` when `wl_subsurface` is
+    // destroyed while clearing `parent`; a parentless surface has no ancestor
+    // to flush it.
     let sync = parent.is_some() && compositor::is_sync_subsurface(surface);
     let parent_id = parent.as_ref().map(WlSurfaceId::from_surface);
     let surface_id = WlSurfaceId::from_surface(surface);
@@ -191,24 +280,13 @@ pub fn commit_impl(
         .unwrap();
     let prev_without_buffer = surface_state.clone_without_buffer();
 
-    if matches!(surface_data.role, Some("subsurface")) && surface_state.role.is_none() {
-        // TODO: figure out why some subsurfaces don't have parents. Probably a
-        // race condition related to commits and other events.
-        // let parent = parent.unwrap();  // every subsurface has a parent
-        if let Some(parent_id) = parent_id {
-            surface_state.role = Some(Role::SubSurface(SubSurfaceState::new(parent_id)));
-        } else {
-            debug!("NO PARENT FOR SUBSURFACE {:?}", surface_state)
-        }
-    }
+    sync_subsurface_role(
+        surface_state,
+        matches!(surface_data.role, Some("subsurface")),
+        parent_id,
+    );
 
     surface_state.z_ordered_children = surface_order;
-
-    // TODO: get actual surface position, for now put it at the end
-    surface_state.z_ordered_children.push(SubsurfacePosition {
-        id: WlSurfaceId::from_surface_data(surface_data),
-        position: (0, 0).into(),
-    });
 
     let mut guard = surface_data.cached_state.get::<ViewportCachedState>();
     let viewport_state = guard.current();

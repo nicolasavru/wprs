@@ -22,6 +22,7 @@ use std::io::ErrorKind;
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -937,8 +938,19 @@ impl Drop for AppShmBuffer {
 pub struct AppToplevel {
     pub surface: WlSurface,
     pub xdg_surface: XdgSurface,
-    _xdg_toplevel: XdgToplevel,
-    _decoration: Option<ZxdgToplevelDecorationV1>,
+    xdg_toplevel: XdgToplevel,
+    decoration: Option<ZxdgToplevelDecorationV1>,
+}
+
+impl AppToplevel {
+    pub fn destroy(self) {
+        if let Some(decoration) = self.decoration {
+            decoration.destroy();
+        }
+        self.xdg_toplevel.destroy();
+        self.xdg_surface.destroy();
+        self.surface.destroy();
+    }
 }
 
 /// Handle to a remote app subsurface.
@@ -991,6 +1003,10 @@ impl RemoteApp {
             state: AppClientState::default(),
             shm_dir,
         }
+    }
+
+    pub fn shm_dir(&self) -> &Path {
+        &self.shm_dir
     }
 
     pub fn pump(&mut self) {
@@ -1113,9 +1129,32 @@ impl RemoteApp {
         AppToplevel {
             surface,
             xdg_surface,
-            _xdg_toplevel: xdg_toplevel,
-            _decoration: decoration,
+            xdg_toplevel,
+            decoration,
         }
+    }
+
+    pub fn attach_subsurface(
+        &self,
+        surface: &WlSurface,
+        parent: &WlSurface,
+        x: i32,
+        y: i32,
+        sync: bool,
+    ) -> WlSubsurface {
+        let subcompositor = self
+            .state
+            .subcompositor
+            .as_ref()
+            .expect("Remote app has not bound wl_subcompositor.");
+        let subsurface = subcompositor.get_subsurface(surface, parent, &self.qh, ());
+        subsurface.set_position(x, y);
+        if sync {
+            subsurface.set_sync();
+        } else {
+            subsurface.set_desync();
+        }
+        subsurface
     }
 
     pub fn create_subsurface(
@@ -1130,19 +1169,8 @@ impl RemoteApp {
             .compositor
             .as_ref()
             .expect("Remote app has not bound wl_compositor.");
-        let subcompositor = self
-            .state
-            .subcompositor
-            .as_ref()
-            .expect("Remote app has not bound wl_subcompositor.");
         let surface = compositor.create_surface(&self.qh, ());
-        let subsurface = subcompositor.get_subsurface(&surface, parent, &self.qh, ());
-        subsurface.set_position(x, y);
-        if sync {
-            subsurface.set_sync();
-        } else {
-            subsurface.set_desync();
-        }
+        let subsurface = self.attach_subsurface(&surface, parent, x, y, sync);
         AppSubsurface {
             surface,
             subsurface,

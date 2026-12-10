@@ -40,12 +40,15 @@ use smithay::input::pointer::MotionEvent;
 use smithay::output::Output;
 use smithay::output::PhysicalProperties;
 use smithay::reexports::wayland_server::Client;
+use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Rectangle;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::Serial;
 use smithay::wayland::compositor;
+use smithay::wayland::compositor::SubsurfaceCachedState;
+use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::selection::data_device;
 use smithay::wayland::selection::primary_selection;
 
@@ -57,6 +60,8 @@ use crate::serialization::Event;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::SendType;
+use crate::serialization::geometry::Point;
+use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::DataDestinationEvent;
 use crate::serialization::wayland::DataEvent;
 use crate::serialization::wayland::DataRequest;
@@ -70,6 +75,7 @@ use crate::serialization::wayland::OutputEvent;
 use crate::serialization::wayland::PointerEvent;
 use crate::serialization::wayland::PointerEventKind;
 use crate::serialization::wayland::RepeatInfo;
+use crate::serialization::wayland::Role;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
 use crate::serialization::wayland::SurfaceRequest;
@@ -83,9 +89,13 @@ use crate::serialization::xdg_shell::ToplevelEvent;
 use crate::server::ClientSession;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
+use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
+use crate::server::proto_conv::WlSurfaceIdExt;
 use crate::server::smithay_handlers::DndGrab;
 use crate::server::smithay_handlers::RemoteDndSource;
+use crate::server::smithay_handlers::get_surface_z_order;
+use crate::server::smithay_handlers::sync_subsurface_role;
 
 enum UnknownSurfaceErr {
     ObjectId(WlSurfaceId),
@@ -672,6 +682,93 @@ impl WprsServerState {
         // remaining per-session state (`surfaces`, `serial_map`).
     }
 
+    fn sync_surface_tree(&mut self, root: &WlSurface) {
+        // Collect the tree first so `get_parent` and `get_surface_z_order`
+        // never re-lock `PrivateSurfaceData` while `with_surface_tree_downward`
+        // holds ancestor mutexes. Collect in `post_filter` rather than the
+        // Z-order callback so all descendants (both `place_above` and
+        // `place_below`) are emitted strictly before their parent, and skip
+        // dead surfaces in the loop below because `post_filter` still runs on
+        // a dead root after `PrivateSurfaceData::cleanup` drains `children`.
+        let mut surfaces = Vec::new();
+        compositor::with_surface_tree_downward(
+            root,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |_, _, _| {},
+            |surface, _, _| {
+                surfaces.push(surface.clone());
+                true
+            },
+        );
+        for surface in &surfaces {
+            if !surface.is_alive() {
+                continue;
+            }
+            // Skip uncommitted surfaces before querying `get_parent` or
+            // `get_surface_z_order` so we do not mint `WlSurfaceId`s on
+            // unexposed descendants (which `CompositorHandler::destroyed`
+            // treats as wire-exposed placeholders).
+            let has_locked_state = compositor::with_states(surface, |surface_data| {
+                surface_data.data_map.get::<LockedSurfaceState>().is_some()
+            });
+            if !has_locked_state {
+                continue;
+            }
+            let parent_id = compositor::get_parent(surface)
+                .as_ref()
+                .map(WlSurfaceId::from_surface);
+            let sync = parent_id.is_some() && compositor::is_sync_subsurface(surface);
+            let z_ordered_children = get_surface_z_order(surface);
+            compositor::with_states(surface, |surface_data| {
+                let locked_state = surface_data
+                    .data_map
+                    .get::<LockedSurfaceState>()
+                    .expect("LockedSurfaceState checked above");
+                let mut surface_state = locked_state.0.lock().unwrap();
+                sync_subsurface_role(
+                    &mut surface_state,
+                    matches!(surface_data.role, Some("subsurface")),
+                    parent_id,
+                );
+                if let Some(Role::SubSurface(subsurface_state)) = &mut surface_state.role {
+                    subsurface_state.sync = sync;
+                    subsurface_state.location = Point::from_smithay(
+                        surface_data
+                            .cached_state
+                            .get::<SubsurfaceCachedState>()
+                            .pending()
+                            .location,
+                    );
+                }
+                surface_state.z_ordered_children = z_ordered_children;
+
+                let mut surface_state_to_send = surface_state.clone_without_buffer();
+                let raw_buffer_to_send =
+                    matches!(surface_state.buffer, Some(BufferAssignment::New(_))).then(|| {
+                        surface_state_to_send
+                            .update_with_external_buffer(&surface_state.buffer)
+                            .unwrap()
+                    });
+                let client_surface = surface_state.client_surface();
+                drop(surface_state);
+
+                if let Some(raw_buffer_to_send) = raw_buffer_to_send {
+                    self.serializer
+                        .writer()
+                        .send(SendType::RawBuffer(raw_buffer_to_send));
+                }
+
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Request::Surface(SurfaceRequest {
+                        surface: client_surface,
+                        payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+                    })));
+            });
+        }
+    }
+
     #[instrument(skip_all, level = "debug")]
     fn handle_connect(&mut self) -> Result<()> {
         let old_outputs: Vec<_> = self.outputs.drain().collect();
@@ -696,33 +793,23 @@ impl WprsServerState {
                 xwayland: self.xwayland_enabled,
             })));
 
-        self.for_each_surface(|_, surface_data| {
-            let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
-                return;
-            };
-            let surface_state = locked_state.0.lock().unwrap().clone();
-
-            let mut surface_state_to_send = surface_state.clone_without_buffer();
-
-            if let Some(crate::serialization::wayland::BufferAssignment::New(_)) =
-                &surface_state.buffer
-            {
-                let raw_buffer_to_send = surface_state_to_send
-                    .update_with_external_buffer(&surface_state.buffer)
-                    .unwrap();
-
-                self.serializer
-                    .writer()
-                    .send(SendType::RawBuffer(raw_buffer_to_send));
-            }
-
-            self.serializer
-                .writer()
-                .send(SendType::Object(Request::Surface(SurfaceRequest {
-                    surface: surface_state.client_surface(),
-                    payload: SurfaceRequestPayload::Commit(surface_state_to_send),
-                })));
-        });
+        let roots: Vec<WlSurface> = self
+            .xdg_shell_state
+            .toplevel_surfaces()
+            .iter()
+            .filter(|surface| surface.alive())
+            .map(|surface| surface.wl_surface().clone())
+            .chain(
+                self.xdg_shell_state
+                    .popup_surfaces()
+                    .iter()
+                    .filter(|surface| surface.alive())
+                    .map(|surface| surface.wl_surface().clone()),
+            )
+            .collect();
+        for root in &roots {
+            self.sync_surface_tree(root);
+        }
 
         Ok(())
     }

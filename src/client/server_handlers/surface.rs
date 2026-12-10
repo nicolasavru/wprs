@@ -14,6 +14,8 @@
 
 //! Surface commit and lifecycle request handlers.
 
+use std::mem;
+
 use smithay_client_toolkit::shell::WaylandSurface;
 
 use crate::client::RemoteSurface;
@@ -51,7 +53,7 @@ impl WprsClientState {
         let client = self.remote_display.client(&client_id);
         let surfaces = &mut client.surfaces;
 
-        let frame_callback_completed = {
+        {
             let remote_surface = surfaces
                 .entry(surface_id)
                 .or_insert_with_result(|| {
@@ -102,21 +104,19 @@ impl WprsClientState {
                     .frame_damage
                     .merge_commit(surface_state.damage.take(), had_new_buffer);
             }
+        }
 
-            remote_surface.frame_callback_completed
-        };
-
-        subsurface::populate_subsurfaces(
-            client.id,
-            surface_id,
-            surfaces,
-            &self.globals.compositor_state,
-            &self.globals.subcompositor,
-            &self.qh,
-            &mut self.object_bimap,
-        )
-        .location(loc!())?;
-        subsurface::reorder_subsurfaces(surface_id, &surface_state, surfaces).location(loc!())?;
+        // Split subsurface updates around applying `surface_id`'s own role:
+        // 1. Detach stale children first so parent-child inversions where the
+        //    former parent commits first clear its old child edge before
+        //    reparenting beneath that child.
+        // 2. Apply `surface_id`'s own role (reparenting or detaching
+        //    `surface_id`) before attaching incoming children so inversions
+        //    where the former child commits first clear its old parent edge
+        //    instead of hitting a false cycle error.
+        let z_ordered_children = mem::take(&mut surface_state.z_ordered_children);
+        subsurface::detach_stale_subsurfaces(surface_id, &z_ordered_children, surfaces)
+            .location(loc!())?;
 
         match &surface_state.role {
             Some(wayland::Role::Cursor(_)) => {},
@@ -148,14 +148,34 @@ impl WprsClientState {
                 &self.qh,
             )
             .location(loc!())?,
-            None => {},
+            None => {
+                subsurface::detach_subsurface(surface_id, surfaces);
+            },
         }
 
-        if frame_callback_completed {
+        subsurface::attach_subsurfaces(
+            client.id,
+            surface_id,
+            &z_ordered_children,
+            surfaces,
+            &self.globals.compositor_state,
+            &self.globals.subcompositor,
+            &self.qh,
+            &mut self.object_bimap,
+        )
+        .location(loc!())?;
+        subsurface::reorder_subsurfaces(surface_id, &z_ordered_children, surfaces)
+            .location(loc!())?;
+
+        // Read `frame_callback_completed` after role updates so detaching or
+        // reparenting a subsurface with an in-flight frame callback unblocks
+        // this commit too.
+        let surface = surfaces.get(&surface_id).location(loc!())?;
+        if surface.frame_callback_completed {
             // Keep synchronized child subsurfaces buffered across an unconfigured
             // toplevel/popup initial commit so `commit_children_and_draw` commits
             // them atomically with the parent on initial `configure`.
-            match &surfaces.get(&surface_id).location(loc!())?.role {
+            match &surface.role {
                 Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
                 Some(Role::XdgToplevel(toplevel)) if !toplevel.configured => {
                     toplevel.commit();
@@ -163,7 +183,10 @@ impl WprsClientState {
                 Some(Role::XdgPopup(popup)) if !popup.configured => {
                     popup.commit();
                 },
-                _ => {
+                None
+                | Some(
+                    Role::Cursor | Role::SubSurface(_) | Role::XdgToplevel(_) | Role::XdgPopup(_),
+                ) => {
                     subsurface::commit_sync_children(surface_id, surfaces).location(loc!())?;
                     surfaces
                         .get_mut(&surface_id)
@@ -179,15 +202,8 @@ impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
     pub(super) fn handle_surface_destroy(&mut self, surface: ClientSurface) {
         self.object_bimap.remove_by_left(&surface);
-        if let Some(client) = self.remote_display.clients.get_mut(&surface.client)
-            && let Some(surface) = client.surfaces.remove(&surface.surface)
-            && let Ok(Role::SubSurface(subsurface)) = surface.get_role()
-            // The parent surface may have already been destroyed.
-            && let Some(parent) = client.surfaces.get_mut(&subsurface.parent)
-        {
-            parent
-                .z_ordered_children
-                .retain(|child| child.id != surface.id);
+        if let Some(client) = self.remote_display.clients.get_mut(&surface.client) {
+            subsurface::destroy_surface(surface.surface, &mut client.surfaces);
         }
     }
 
