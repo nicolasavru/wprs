@@ -294,24 +294,42 @@ impl WprsServerState {
     where
         F: FnMut(&WlSurface, &SurfaceData),
     {
+        // Invoke `processor` in the `post_filter` callback rather than the
+        // Z-order callback so all descendants (both `place_above` and
+        // `place_below`) are emitted strictly before their parent. Skip dead
+        // roots explicitly because `XdgShellState` retains handles until the
+        // role object is destroyed, and `post_filter` still runs after
+        // `PrivateSurfaceData::cleanup` drains `children`.
         for surface in self.xdg_shell_state.toplevel_surfaces() {
+            if !surface.alive() {
+                continue;
+            }
             compositor::with_surface_tree_downward(
                 surface.wl_surface(),
                 (),
                 |_, _, _| TraversalAction::DoChildren(()),
-                |surface, surface_data, _| processor(surface, surface_data),
-                |_, _, _| true,
+                |_, _, _| {},
+                |surface, surface_data, _| {
+                    processor(surface, surface_data);
+                    true
+                },
             );
         }
 
         for surface in self.xdg_shell_state.popup_surfaces() {
+            if !surface.alive() {
+                continue;
+            }
             compositor::with_surface_tree_downward(
                 surface.wl_surface(),
                 (),
                 |_, _, _| TraversalAction::DoChildren(()),
-                |surface, surface_data, _| processor(surface, surface_data),
-                |_, _, _| true,
-            )
+                |_, _, _| {},
+                |surface, surface_data, _| {
+                    processor(surface, surface_data);
+                    true
+                },
+            );
         }
     }
 }
@@ -405,7 +423,7 @@ mod tests {
         assert!(!state.is_connected());
 
         // Connecting installs a fresh ClientSession and emits Capabilities.
-        state.handle_event(RecvType::Object(Event::WprsClientConnect));
+        state.handle_event(RecvType::Connected);
         assert!(state.is_connected());
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -427,7 +445,7 @@ mod tests {
         };
 
         // Reconnect tears down the previous session atomically before creating a new one.
-        state.handle_event(RecvType::Object(Event::WprsClientConnect));
+        state.handle_event(RecvType::Connected);
         assert!(cancelled.load(Ordering::Acquire));
         assert!(state.is_connected());
         let session = state.session_mut();

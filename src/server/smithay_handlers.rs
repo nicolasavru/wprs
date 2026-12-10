@@ -1316,6 +1316,7 @@ smithay::delegate_dispatch2!(WprsServerState);
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::io;
     use std::num::NonZeroU32;
     use std::os::fd::AsFd;
@@ -1359,6 +1360,7 @@ mod tests {
     use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
     use smithay_client_toolkit::reexports::client::protocol::wl_callback;
     use smithay_client_toolkit::reexports::client::protocol::wl_compositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_output;
     use smithay_client_toolkit::reexports::client::protocol::wl_registry;
     use smithay_client_toolkit::reexports::client::protocol::wl_seat;
     use smithay_client_toolkit::reexports::client::protocol::wl_shm;
@@ -1373,6 +1375,13 @@ mod tests {
     use crate::serialization::Event;
     use crate::serialization::RecvType;
     use crate::serialization::Serializer;
+    use crate::serialization::wayland::Mode;
+    use crate::serialization::wayland::Output;
+    use crate::serialization::wayland::OutputEvent;
+    use crate::serialization::wayland::OutputInfo;
+    use crate::serialization::wayland::Subpixel;
+    use crate::serialization::wayland::SurfaceEvent;
+    use crate::serialization::wayland::SurfaceEventPayload;
     use crate::serialization::xdg_shell::PopupConfigure;
     use crate::serialization::xdg_shell::PopupConfigureKind;
     use crate::serialization::xdg_shell::PopupEvent;
@@ -2000,6 +2009,10 @@ mod tests {
         xdg_wm_base: Option<xdg_wm_base::XdgWmBase>,
         kde_deco_mgr:
             Option<org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager>,
+        output_names: HashMap<u32, String>,
+        removed_globals: Vec<u32>,
+        surface_enters: Vec<(u32, u32)>,
+        surface_leaves: Vec<(u32, u32)>,
         toplevel_configures: Vec<(u32, i32, i32)>,
         toplevel_closes: Vec<u32>,
         popup_configures: Vec<(u32, i32, i32, i32, i32)>,
@@ -2010,6 +2023,27 @@ mod tests {
             self.toplevel_configures.clear();
             self.toplevel_closes.clear();
             self.popup_configures.clear();
+        }
+
+        fn clear_output_events(&mut self) {
+            self.removed_globals.clear();
+            self.surface_enters.clear();
+            self.surface_leaves.clear();
+        }
+
+        fn output_global_by_name(&self, expected: &str) -> u32 {
+            let mut matches = self
+                .output_names
+                .iter()
+                .filter_map(|(&global, name)| (name == expected).then_some(global));
+            let global = matches
+                .next()
+                .unwrap_or_else(|| panic!("Missing wl_output global named {expected:?}."));
+            assert!(
+                matches.next().is_none(),
+                "Duplicate wl_output global named {expected:?}."
+            );
+            global
         }
     }
 
@@ -2022,32 +2056,80 @@ mod tests {
             _: &Connection,
             qh: &QueueHandle<Self>,
         ) {
-            let wl_registry::Event::Global {
-                name,
-                interface,
-                version,
-            } = event
-            else {
-                return;
-            };
-            match interface.as_str() {
-                "wl_compositor" => {
-                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+            match event {
+                wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } => match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                    },
+                    "wl_shm" => {
+                        state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                    },
+                    "wl_subcompositor" => {
+                        state.subcompositor = Some(registry.bind(name, version.min(1), qh, ()));
+                    },
+                    "wl_seat" => {
+                        state.seat = Some(registry.bind(name, version.min(7), qh, ()));
+                    },
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                    },
+                    "org_kde_kwin_server_decoration_manager" => {
+                        state.kde_deco_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                    },
+                    "wl_output" => {
+                        let _: wl_output::WlOutput = registry.bind(name, version.min(4), qh, name);
+                    },
+                    _ => {},
                 },
-                "wl_shm" => {
-                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                wl_registry::Event::GlobalRemove { name } => {
+                    state.removed_globals.push(name);
+                    state.output_names.remove(&name);
                 },
-                "wl_subcompositor" => {
-                    state.subcompositor = Some(registry.bind(name, version.min(1), qh, ()));
+                _ => {},
+            }
+        }
+    }
+
+    impl Dispatch<wl_output::WlOutput, u32> for FullClient {
+        fn event(
+            state: &mut Self,
+            _: &wl_output::WlOutput,
+            event: wl_output::Event,
+            &global_name: &u32,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_output::Event::Name { name } = event {
+                state.output_names.insert(global_name, name);
+            }
+        }
+    }
+
+    impl Dispatch<wl_surface::WlSurface, ()> for FullClient {
+        fn event(
+            state: &mut Self,
+            surface: &wl_surface::WlSurface,
+            event: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                wl_surface::Event::Enter { output } => {
+                    let global_name = *output.data::<u32>().unwrap();
+                    state
+                        .surface_enters
+                        .push((surface.id().protocol_id(), global_name));
                 },
-                "wl_seat" => {
-                    state.seat = Some(registry.bind(name, version.min(7), qh, ()));
-                },
-                "xdg_wm_base" => {
-                    state.xdg_wm_base = Some(registry.bind(name, version.min(6), qh, ()));
-                },
-                "org_kde_kwin_server_decoration_manager" => {
-                    state.kde_deco_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                wl_surface::Event::Leave { output } => {
+                    let global_name = *output.data::<u32>().unwrap();
+                    state
+                        .surface_leaves
+                        .push((surface.id().protocol_id(), global_name));
                 },
                 _ => {},
             }
@@ -2137,7 +2219,6 @@ mod tests {
     delegate_noop!(FullClient: ignore wl_shm_pool::WlShmPool);
     delegate_noop!(FullClient: ignore wl_subcompositor::WlSubcompositor);
     delegate_noop!(FullClient: ignore wl_subsurface::WlSubsurface);
-    delegate_noop!(FullClient: ignore wl_surface::WlSurface);
     delegate_noop!(FullClient: ignore xdg_wm_base::XdgWmBase);
     delegate_noop!(FullClient: ignore xdg_positioner::XdgPositioner);
     delegate_noop!(FullClient: ignore org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager);
@@ -2217,7 +2298,7 @@ mod tests {
                 false,
             )
             .unwrap();
-            state.handle_event(RecvType::Object(Event::WprsClientConnect));
+            state.handle_event(RecvType::Connected);
             let _ = rx.try_iter().count();
             Self {
                 display,
@@ -2331,9 +2412,7 @@ mod tests {
         let parent_id =
             WlSurfaceId::new(harness.state.xdg_shell_state.toplevel_surfaces()[0].wl_surface());
 
-        harness
-            .state
-            .handle_event(RecvType::Object(Event::WprsClientConnect));
+        harness.state.handle_event(RecvType::Connected);
 
         assert_eq!(harness.drain_committed_surface_ids(), vec![parent_id]);
     }
@@ -2476,6 +2555,11 @@ mod tests {
         assert!(harness.state.find_toplevel_surface(live_tl_id).is_none());
         assert!(harness.state.find_popup_surface(live_pop_id).is_none());
         let _ = harness.drain_requests();
+
+        // Reconnecting while orphaned role objects outlive their destroyed
+        // `wl_surface`s must not resurrect either dead surface from `XdgShellState`.
+        harness.state.handle_event(RecvType::Connected);
+        assert_eq!(harness.drain_committed_surface_ids(), vec![parent_id]);
 
         live_tl.set_maximized();
         live_tl.set_minimized();
@@ -2904,6 +2988,259 @@ mod tests {
                 }),
                 ToplevelRequestPayload::Move(Move { serial: 777 }),
             ]
+        );
+    }
+
+    fn test_output_info(id: u32, name: &str) -> OutputInfo {
+        OutputInfo {
+            id,
+            model: "TestModel".to_string(),
+            make: "TestMake".to_string(),
+            location: (0, 0).into(),
+            physical_size: (300, 200).into(),
+            subpixel: Subpixel::Unknown,
+            transform: Transform::Normal,
+            scale_factor: 1,
+            mode: Mode {
+                dimensions: (1920, 1080).into(),
+                refresh_rate: 60_000,
+                current: true,
+                preferred: true,
+            },
+            name: Some(name.to_string()),
+            description: None,
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_output_sync_lifecycle_and_out_of_order_races() {
+        let mut harness = ServerHarness::new();
+        let mut cli = harness.connect_client();
+
+        let surf = cli.compositor().create_surface(&cli.qh, ());
+        let xdg = cli.xdg_wm_base().get_xdg_surface(&surf, &cli.qh, ());
+        let _tl = xdg.get_toplevel(&cli.qh, ());
+        surf.commit();
+        harness.roundtrip(&mut cli);
+        let surf_proto_id = surf.id().protocol_id();
+        let surf_id = *harness.state.object_map.keys().next().unwrap();
+
+        // 1. OutputsChanged arrives before OutputEvent::New (zxdg_output_v1 race):
+        // output 10 must backfill wl_surface.enter once OutputEvent::New(10) binds.
+        // 2. Output 20 is also in OutputsChanged but Destroy(20) arrives before New(20):
+        // output 20 must be pruned so a subsequent New(20) does not enter the surface.
+        harness
+            .state
+            .handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
+                surface_id: surf_id,
+                payload: SurfaceEventPayload::OutputsChanged(vec![
+                    Output { id: 10 },
+                    Output { id: 20 },
+                ]),
+            })));
+        harness
+            .state
+            .handle_event(RecvType::Object(Event::Output(OutputEvent::Destroy(
+                test_output_info(20, "out20"),
+            ))));
+        harness
+            .state
+            .handle_event(RecvType::Object(Event::Output(OutputEvent::New(
+                test_output_info(10, "out10"),
+            ))));
+        harness
+            .state
+            .handle_event(RecvType::Object(Event::Output(OutputEvent::New(
+                test_output_info(20, "out20"),
+            ))));
+        // Two roundtrips: first receives wl_registry.global and queues bind,
+        // second delivers wl_output.name and wl_surface.enter from bind.
+        harness.roundtrip(&mut cli);
+        harness.roundtrip(&mut cli);
+
+        let global_10 = cli.data.output_global_by_name("10_out10");
+        let global_20 = cli.data.output_global_by_name("20_out20");
+        assert_eq!(cli.data.surface_enters, vec![(surf_proto_id, global_10)]);
+        assert!(cli.data.surface_leaves.is_empty());
+        cli.data.clear_output_events();
+
+        // 3. Destroying active output 10 emits wl_surface.leave + global_remove
+        // and prunes output 10 so re-adding ID 10 does not spuriously re-enter.
+        harness
+            .state
+            .handle_event(RecvType::Object(Event::Output(OutputEvent::Destroy(
+                test_output_info(10, "out10"),
+            ))));
+        harness.roundtrip(&mut cli);
+        assert_eq!(cli.data.surface_leaves, vec![(surf_proto_id, global_10)]);
+        assert_eq!(cli.data.removed_globals, vec![global_10]);
+        cli.data.clear_output_events();
+
+        harness
+            .state
+            .handle_event(RecvType::Object(Event::Output(OutputEvent::New(
+                test_output_info(10, "out10_readded"),
+            ))));
+        harness.roundtrip(&mut cli);
+        harness.roundtrip(&mut cli);
+        let global_10_readded = cli.data.output_global_by_name("10_out10_readded");
+        assert!(cli.data.surface_enters.is_empty());
+        cli.data.clear_output_events();
+
+        // 4. Reconnect (RecvType::Connected) leaves live outputs, removes old
+        // wl_output globals, and clears pending pre-New output_ids so reused IDs
+        // in the new session do not falsely re-enter.
+        harness
+            .state
+            .handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
+                surface_id: surf_id,
+                payload: SurfaceEventPayload::OutputsChanged(vec![
+                    Output { id: 10 },
+                    Output { id: 30 },
+                ]),
+            })));
+        harness.roundtrip(&mut cli);
+        assert_eq!(
+            cli.data.surface_enters,
+            vec![(surf_proto_id, global_10_readded)]
+        );
+        cli.data.clear_output_events();
+
+        harness.state.handle_event(RecvType::Connected);
+        harness.roundtrip(&mut cli);
+        assert_eq!(
+            cli.data.surface_leaves,
+            vec![(surf_proto_id, global_10_readded)]
+        );
+        let mut removed = cli.data.removed_globals.clone();
+        removed.sort_unstable();
+        let mut expected_removed = vec![global_20, global_10_readded];
+        expected_removed.sort_unstable();
+        assert_eq!(removed, expected_removed);
+        cli.data.clear_output_events();
+
+        // Reusing output IDs 10 and 30 in the new session must not re-enter.
+        harness
+            .state
+            .handle_event(RecvType::Object(Event::Output(OutputEvent::New(
+                test_output_info(10, "out10_next"),
+            ))));
+        harness
+            .state
+            .handle_event(RecvType::Object(Event::Output(OutputEvent::New(
+                test_output_info(30, "out30_next"),
+            ))));
+        harness.roundtrip(&mut cli);
+        harness.roundtrip(&mut cli);
+        let _ = cli.data.output_global_by_name("10_out10_next");
+        let _ = cli.data.output_global_by_name("30_out30_next");
+        assert!(cli.data.surface_enters.is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_handle_connect_emits_place_above_and_place_below_subsurfaces_before_parent() {
+        let mut harness = ServerHarness::new();
+        let mut cli = harness.connect_client();
+
+        let tl_parent = cli.compositor().create_surface(&cli.qh, ());
+        let tl_xdg = cli.xdg_wm_base().get_xdg_surface(&tl_parent, &cli.qh, ());
+        let _tl = tl_xdg.get_toplevel(&cli.qh, ());
+
+        let tl_above = cli.compositor().create_surface(&cli.qh, ());
+        let tl_above_sub = cli
+            .subcompositor()
+            .get_subsurface(&tl_above, &tl_parent, &cli.qh, ());
+        tl_above_sub.place_above(&tl_parent);
+
+        let tl_below = cli.compositor().create_surface(&cli.qh, ());
+        let tl_below_sub = cli
+            .subcompositor()
+            .get_subsurface(&tl_below, &tl_parent, &cli.qh, ());
+        tl_below_sub.place_below(&tl_parent);
+
+        let tl_grandchild = cli.compositor().create_surface(&cli.qh, ());
+        let tl_grandchild_sub =
+            cli.subcompositor()
+                .get_subsurface(&tl_grandchild, &tl_below, &cli.qh, ());
+        tl_grandchild_sub.place_below(&tl_below);
+
+        tl_grandchild.commit();
+        tl_above.commit();
+        tl_below.commit();
+        tl_parent.commit();
+
+        let pos = cli.make_positioner();
+        let pop_parent = cli.compositor().create_surface(&cli.qh, ());
+        let pop_xdg = cli.xdg_wm_base().get_xdg_surface(&pop_parent, &cli.qh, ());
+        let _pop = pop_xdg.get_popup(Some(&tl_xdg), &pos, &cli.qh, ());
+
+        let pop_above = cli.compositor().create_surface(&cli.qh, ());
+        let pop_above_sub =
+            cli.subcompositor()
+                .get_subsurface(&pop_above, &pop_parent, &cli.qh, ());
+        pop_above_sub.place_above(&pop_parent);
+
+        let pop_below = cli.compositor().create_surface(&cli.qh, ());
+        let pop_below_sub =
+            cli.subcompositor()
+                .get_subsurface(&pop_below, &pop_parent, &cli.qh, ());
+        pop_below_sub.place_below(&pop_parent);
+
+        pop_above.commit();
+        pop_below.commit();
+        pop_parent.commit();
+        harness.roundtrip(&mut cli);
+        let _ = harness.drain_requests();
+
+        let surface_id_of = |surf: &wl_surface::WlSurface| {
+            let proto_id = surf.id().protocol_id();
+            *harness
+                .state
+                .object_map
+                .iter()
+                .find_map(|(id, obj_id)| (obj_id.protocol_id() == proto_id).then_some(id))
+                .unwrap()
+        };
+        let tl_parent_id = surface_id_of(&tl_parent);
+        let tl_above_id = surface_id_of(&tl_above);
+        let tl_below_id = surface_id_of(&tl_below);
+        let tl_grandchild_id = surface_id_of(&tl_grandchild);
+        let pop_parent_id = surface_id_of(&pop_parent);
+        let pop_above_id = surface_id_of(&pop_above);
+        let pop_below_id = surface_id_of(&pop_below);
+
+        harness.state.handle_event(RecvType::Connected);
+        let emitted = harness.drain_committed_surface_ids();
+        let pos_of = |id| {
+            emitted
+                .iter()
+                .position(|&seen| seen == id)
+                .unwrap_or_else(|| {
+                    panic!("Surface {id:?} missing from reconnect commits: {emitted:?}.")
+                })
+        };
+
+        assert!(
+            pos_of(tl_grandchild_id) < pos_of(tl_below_id),
+            "Nested place_below grandchild must precede its parent subsurface: {emitted:?}."
+        );
+        assert!(
+            pos_of(tl_above_id) < pos_of(tl_parent_id),
+            "place_above toplevel child must precede parent: {emitted:?}."
+        );
+        assert!(
+            pos_of(tl_below_id) < pos_of(tl_parent_id),
+            "place_below toplevel child must precede parent: {emitted:?}."
+        );
+        assert!(
+            pos_of(pop_above_id) < pos_of(pop_parent_id),
+            "place_above popup child must precede parent: {emitted:?}."
+        );
+        assert!(
+            pos_of(pop_below_id) < pos_of(pop_parent_id),
+            "place_below popup child must precede parent: {emitted:?}."
         );
     }
 }

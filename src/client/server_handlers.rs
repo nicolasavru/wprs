@@ -169,9 +169,10 @@ impl WprsClientState {
         }
 
         if frame_callback_completed {
-            subsurface::commit_sync_children(surface_id, surfaces).location(loc!())?;
-            let remote_surface = surfaces.get_mut(&surface_id).location(loc!())?;
-            match &remote_surface.role {
+            // Keep synchronized child subsurfaces buffered across an unconfigured
+            // toplevel/popup initial commit so `commit_children_and_draw` commits
+            // them atomically with the parent on initial `configure`.
+            match &surfaces.get(&surface_id).location(loc!())?.role {
                 Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
                 Some(Role::XdgToplevel(toplevel)) if !toplevel.configured => {
                     toplevel.commit();
@@ -179,9 +180,14 @@ impl WprsClientState {
                 Some(Role::XdgPopup(popup)) if !popup.configured => {
                     popup.commit();
                 },
-                _ => remote_surface
-                    .draw_buffer_send_frame(&self.qh)
-                    .location(loc!())?,
+                _ => {
+                    subsurface::commit_sync_children(surface_id, surfaces).location(loc!())?;
+                    surfaces
+                        .get_mut(&surface_id)
+                        .location(loc!())?
+                        .draw_buffer_send_frame(&self.qh)
+                        .location(loc!())?;
+                },
             }
         }
         Ok(())
@@ -554,10 +560,7 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     fn handle_capabilities(&mut self, caps: Capabilities) -> Result<()> {
-        self.capabilities
-            .set(caps)
-            .map_err(|_| anyhow!("attempted to set capabilities more than once"))
-            .location(loc!())
+        self.capabilities.set(caps).location(loc!())
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -569,6 +572,7 @@ impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
     pub fn handle_request(&mut self, request: RecvType<Request>) {
         match request {
+            RecvType::Connected => unreachable!("client never receives RecvType::Connected"),
             RecvType::Object(Request::Surface(surface)) => self.handle_surface(surface),
             RecvType::Object(Request::Toplevel(toplevel)) => self.handle_toplevel(toplevel),
             RecvType::Object(Request::Popup(popup)) => self.handle_popup(popup),
