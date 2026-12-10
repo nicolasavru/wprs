@@ -456,3 +456,23 @@ fn test_pointer_constraint_lifetime_from_smithay() {
         PointerConstraintLifetime::Persistent
     );
 }
+
+#[test]
+fn test_text_input_enums_from_smithay() {
+    assert_eq!(
+        TextInputChangeCause::from_smithay(SmithayTextInputChangeCause::InputMethod),
+        TextInputChangeCause::InputMethod
+    );
+    assert_eq!(
+        TextInputChangeCause::from_smithay(SmithayTextInputChangeCause::Other),
+        TextInputChangeCause::Other
+    );
+    assert_eq!(
+        TextInputContentPurpose::from_smithay(SmithayTextInputContentPurpose::Password),
+        TextInputContentPurpose::Password
+    );
+    assert_eq!(
+        TextInputContentPurpose::from_smithay(SmithayTextInputContentPurpose::Terminal),
+        TextInputContentPurpose::Terminal
+    );
+}

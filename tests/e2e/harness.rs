@@ -425,6 +425,8 @@ impl E2eHarness {
                         || h.host.client_has_bound_relative_pointer(host_client))
                     && (!h.host.advertises_pointer_constraints()
                         || h.host.client_has_bound_pointer_constraints(host_client))
+                    && (!h.host.advertises_text_input()
+                        || h.host.client_has_bound_text_input(host_client))
             },
         );
         if focus_host_data_device {

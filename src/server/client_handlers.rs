@@ -104,6 +104,7 @@ use crate::serialization::wayland::SurfaceEventPayload;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
+use crate::serialization::wayland::TextInputEvent;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::wayland::fractional_scale_to_f64;
 use crate::serialization::xdg_shell::FullscreenState;
@@ -1171,6 +1172,7 @@ impl WprsServerState {
         self.activation_manager_state
             .complete_all_pending_with_fallback();
         self.deactivate_all_pointer_constraints();
+        self.clear_text_input_focus();
         if self.session.is_none() {
             return;
         }
@@ -1762,6 +1764,12 @@ impl WprsServerState {
         Ok(())
     }
 
+    #[instrument(skip_all, level = "debug")]
+    fn handle_text_input(&mut self, event: TextInputEvent) -> Result<()> {
+        self.handle_text_input_event(event);
+        Ok(())
+    }
+
     #[instrument(skip(self), level = "debug")]
     pub fn handle_event(&mut self, event: RecvType<Event>) {
         if matches!(event, RecvType::Disconnected) {
@@ -1790,6 +1798,7 @@ impl WprsServerState {
             RecvType::Object(Event::PointerConstraint(event)) => {
                 self.handle_pointer_constraint(event)
             },
+            RecvType::Object(Event::TextInput(event)) => self.handle_text_input(event),
             RecvType::Object(Event::Output(output_event)) => self.handle_output(output_event),
             RecvType::Object(Event::Selection(selection_event)) => {
                 self.handle_selection_event(selection_event)

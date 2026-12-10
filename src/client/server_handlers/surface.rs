@@ -252,6 +252,7 @@ impl WprsClientState {
         self.cancel_pointer_gestures_for_surface(surface.client, surface.surface);
         self.clear_relative_pointer_focus_for_surface(surface.client, surface.surface);
         self.remove_pointer_constraints_for_surface(surface.client, surface.surface);
+        self.on_text_input_surface_destroyed(surface.client, surface.surface);
         self.input
             .clear_cursor_for_surface(surface.client, surface.surface);
         self.object_bimap.remove_by_left(&surface);

@@ -82,6 +82,10 @@ use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zw
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1;
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1::ZwpRelativePointerV1;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ZwpTextInputV3;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1::XdgActivationTokenV1;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_v1;
@@ -174,6 +178,7 @@ use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::viewporter::ViewportCachedState;
 use smithay::wayland::viewporter::ViewporterState;
 use wprs::compositor_utils;
+use wprs::serialization::geometry::Rectangle as WireRectangle;
 use wprs::serialization::wayland::BufferFormat;
 use wprs::serialization::wayland::ContentType;
 use wprs::serialization::wayland::PointerConstraintKind;
@@ -181,6 +186,10 @@ use wprs::serialization::wayland::PointerConstraintLifetime;
 use wprs::serialization::wayland::Region;
 use wprs::serialization::wayland::SelectionKind;
 use wprs::serialization::wayland::SinglePixelBuffer;
+use wprs::serialization::wayland::TextInputChangeCause;
+use wprs::serialization::wayland::TextInputContentPurpose;
+use wprs::serialization::wayland::TextInputContentType;
+use wprs::serialization::wayland::TextInputSurroundingText;
 use wprs::serialization::wayland::ToplevelIcon;
 use wprs::serialization::wayland::ToplevelIconBuffer;
 use wprs::serialization::wayland::fractional_scale_to_f64;
@@ -547,6 +556,30 @@ pub struct HostPointerConstraintRecord {
     confined_resource: Option<ZwpConfinedPointerV1>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostTextInputCommitRecord {
+    pub commit_serial: u32,
+    pub enabled: bool,
+    pub enable_called: bool,
+    pub disable_called: bool,
+    pub surrounding_text: Option<TextInputSurroundingText>,
+    pub text_change_cause: Option<TextInputChangeCause>,
+    pub content_type: Option<TextInputContentType>,
+    pub cursor_rectangle: Option<WireRectangle<i32>>,
+}
+
+#[derive(Default)]
+struct MockHostTextInputData {
+    commit_serial: u32,
+    enabled: bool,
+    pending_enable: bool,
+    pending_disable: bool,
+    pending_surrounding_text: Option<TextInputSurroundingText>,
+    pending_text_change_cause: Option<TextInputChangeCause>,
+    pending_content_type: Option<TextInputContentType>,
+    pending_cursor_rectangle: Option<WireRectangle<i32>>,
+}
+
 /// Inner state driven by Smithay's `Display<MockHostState>`.
 pub struct MockHostState {
     dh: DisplayHandle,
@@ -573,6 +606,7 @@ pub struct MockHostState {
     pointer_gestures_version: Option<u32>,
     relative_pointer_global: Option<GlobalId>,
     pointer_constraints_global: Option<GlobalId>,
+    text_input_global: Option<GlobalId>,
     initial_fractional_scale: Option<f64>,
     initial_toplevel_bounds: Option<(i32, i32)>,
     ignore_unmapped_window_geometry: bool,
@@ -616,6 +650,13 @@ pub struct MockHostState {
     pub pc_manager_destroyed: usize,
     pub pc_already_constrained_errors: usize,
     pub pc_destroyed_after_surface: usize,
+    ti_proxies: Vec<ZwpTextInputV3>,
+    pub ti_created: usize,
+    pub ti_destroyed: usize,
+    pub ti_manager_destroyed: usize,
+    pub ti_enable_calls: usize,
+    pub ti_disable_calls: usize,
+    pub ti_commits: Vec<HostTextInputCommitRecord>,
     pub last_pointer_button_serial: Option<u32>,
     pub cursor_events: Vec<HostCursorEvent>,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
@@ -2058,6 +2099,146 @@ impl Dispatch<ZwpConfinedPointerV1, ObjectId> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ZwpTextInputManagerV3, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwpTextInputManagerV3>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ZwpTextInputManagerV3, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZwpTextInputManagerV3,
+        request: zwp_text_input_manager_v3::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_text_input_manager_v3::Request::GetTextInput { id, .. } => {
+                state.ti_created += 1;
+                state
+                    .ti_proxies
+                    .push(data_init.init(id, Mutex::new(MockHostTextInputData::default())));
+            },
+            zwp_text_input_manager_v3::Request::Destroy => {
+                state.ti_manager_destroyed += 1;
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, Mutex<MockHostTextInputData>> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwpTextInputV3,
+        request: zwp_text_input_v3::Request,
+        data: &Mutex<MockHostTextInputData>,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_text_input_v3::Request::Enable => {
+                state.ti_enable_calls += 1;
+                let mut d = data.lock().unwrap();
+                d.pending_enable = true;
+                d.pending_disable = false;
+                d.pending_surrounding_text = None;
+                d.pending_text_change_cause = None;
+                d.pending_content_type = None;
+                d.pending_cursor_rectangle = None;
+            },
+            zwp_text_input_v3::Request::Disable => {
+                state.ti_disable_calls += 1;
+                let mut d = data.lock().unwrap();
+                d.pending_enable = false;
+                d.pending_disable = true;
+                d.pending_surrounding_text = None;
+                d.pending_text_change_cause = None;
+                d.pending_content_type = None;
+                d.pending_cursor_rectangle = None;
+            },
+            zwp_text_input_v3::Request::SetSurroundingText {
+                text,
+                cursor,
+                anchor,
+            } => {
+                let mut d = data.lock().unwrap();
+                d.pending_surrounding_text = Some(TextInputSurroundingText {
+                    text,
+                    cursor: u32::try_from(cursor).expect("Non-negative cursor offset."),
+                    anchor: u32::try_from(anchor).expect("Non-negative anchor offset."),
+                });
+            },
+            zwp_text_input_v3::Request::SetTextChangeCause {
+                cause: WEnum::Value(val),
+            } => {
+                data.lock().unwrap().pending_text_change_cause =
+                    Some(TextInputChangeCause::from_smithay(val));
+            },
+            zwp_text_input_v3::Request::SetContentType {
+                hint,
+                purpose: WEnum::Value(purpose),
+            } => {
+                data.lock().unwrap().pending_content_type = Some(TextInputContentType {
+                    hint: hint.into(),
+                    purpose: TextInputContentPurpose::from_smithay(purpose),
+                });
+            },
+            zwp_text_input_v3::Request::SetCursorRectangle {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                data.lock().unwrap().pending_cursor_rectangle = Some(WireRectangle {
+                    loc: (x, y).into(),
+                    size: (width, height).into(),
+                });
+            },
+            zwp_text_input_v3::Request::Commit => {
+                let record = {
+                    let mut d = data.lock().unwrap();
+                    d.commit_serial = d.commit_serial.wrapping_add(1);
+                    let enable_called = mem::take(&mut d.pending_enable);
+                    let disable_called = mem::take(&mut d.pending_disable);
+                    if enable_called {
+                        d.enabled = true;
+                    } else if disable_called {
+                        d.enabled = false;
+                    }
+                    HostTextInputCommitRecord {
+                        commit_serial: d.commit_serial,
+                        enabled: d.enabled,
+                        enable_called,
+                        disable_called,
+                        surrounding_text: d.pending_surrounding_text.take(),
+                        text_change_cause: d.pending_text_change_cause.take(),
+                        content_type: d.pending_content_type.take(),
+                        cursor_rectangle: d.pending_cursor_rectangle.take(),
+                    }
+                };
+                state.ti_commits.push(record);
+            },
+            zwp_text_input_v3::Request::Destroy => {
+                state.ti_destroyed += 1;
+                state.ti_proxies.retain(|ti| ti != resource);
+            },
+            _ => {},
+        }
+    }
+}
+
 smithay::delegate_dispatch2!(MockHostState);
 
 /// Minimal Smithay mock host compositor driving the host end of `wprsc`.
@@ -2083,6 +2264,7 @@ impl MockHost {
             Some(3),
             true,
             true,
+            true,
             None,
         )
     }
@@ -2097,6 +2279,7 @@ impl MockHost {
             Some(vec![24, 48]),
             true,
             Some(3),
+            true,
             true,
             true,
             None,
@@ -2118,6 +2301,7 @@ impl MockHost {
             Some(3),
             true,
             true,
+            true,
             initial_scale120,
         )
     }
@@ -2132,6 +2316,7 @@ impl MockHost {
             Some(vec![24, 48]),
             true,
             Some(3),
+            true,
             true,
             true,
             None,
@@ -2150,6 +2335,7 @@ impl MockHost {
             Some(3),
             true,
             true,
+            true,
             None,
         )
     }
@@ -2164,6 +2350,7 @@ impl MockHost {
             Some(vec![24, 48]),
             advertise_xdg_activation,
             Some(3),
+            true,
             true,
             true,
             None,
@@ -2182,6 +2369,7 @@ impl MockHost {
             pointer_gestures_version,
             true,
             true,
+            true,
             None,
         )
     }
@@ -2197,6 +2385,7 @@ impl MockHost {
             true,
             Some(3),
             advertise_relative_pointer,
+            true,
             true,
             None,
         )
@@ -2214,6 +2403,24 @@ impl MockHost {
             Some(3),
             true,
             advertise_pointer_constraints,
+            true,
+            None,
+        )
+    }
+
+    pub fn with_text_input(advertise_text_input: bool) -> Self {
+        Self::with_options(
+            MockHostDataControl::None,
+            true,
+            true,
+            true,
+            true,
+            Some(vec![24, 48]),
+            true,
+            Some(3),
+            true,
+            true,
+            advertise_text_input,
             None,
         )
     }
@@ -2237,6 +2444,7 @@ impl MockHost {
             Some(3),
             true,
             true,
+            true,
             None,
         )
     }
@@ -2253,6 +2461,7 @@ impl MockHost {
         pointer_gestures_version: Option<u32>,
         advertise_relative_pointer: bool,
         advertise_pointer_constraints: bool,
+        advertise_text_input: bool,
         initial_fractional_scale120: Option<u32>,
     ) -> Self {
         let display: Display<MockHostState> =
@@ -2345,6 +2554,8 @@ impl MockHost {
                 .then(|| dh.create_global::<MockHostState, ZwpRelativePointerManagerV1, _>(1, ())),
             pointer_constraints_global: advertise_pointer_constraints
                 .then(|| dh.create_global::<MockHostState, ZwpPointerConstraintsV1, _>(1, ())),
+            text_input_global: advertise_text_input
+                .then(|| dh.create_global::<MockHostState, ZwpTextInputManagerV3, _>(1, ())),
             initial_fractional_scale: initial_fractional_scale120.map(|scale120| {
                 fractional_scale_to_f64(scale120).expect("Non-zero initial fractional scale.")
             }),
@@ -2389,6 +2600,13 @@ impl MockHost {
             pc_manager_destroyed: 0,
             pc_already_constrained_errors: 0,
             pc_destroyed_after_surface: 0,
+            ti_proxies: Vec::new(),
+            ti_created: 0,
+            ti_destroyed: 0,
+            ti_manager_destroyed: 0,
+            ti_enable_calls: 0,
+            ti_disable_calls: 0,
+            ti_commits: Vec::new(),
             last_pointer_button_serial: None,
             cursor_events: Vec::new(),
             surfaces: HashMap::new(),
@@ -2799,6 +3017,72 @@ impl MockHost {
             .pc_managers
             .iter()
             .any(|mgr| mgr.is_alive() && mgr.client().as_ref() == Some(client))
+    }
+
+    pub fn advertises_text_input(&self) -> bool {
+        self.state.text_input_global.is_some()
+    }
+
+    pub fn client_has_bound_text_input(&self, client: &Client) -> bool {
+        if self.state.text_input_global.is_none() {
+            return true;
+        }
+        self.state
+            .ti_proxies
+            .iter()
+            .any(|ti| ti.is_alive() && ti.client().as_ref() == Some(client))
+    }
+
+    pub fn send_text_input_enter(&mut self, surface: &WlSurface) {
+        let target_client = surface.client();
+        for ti in &self.state.ti_proxies {
+            if ti.is_alive() && ti.client() == target_client {
+                ti.enter(surface);
+            }
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn send_text_input_leave(&mut self, surface: &WlSurface) {
+        let target_client = surface.client();
+        for ti in &self.state.ti_proxies {
+            if ti.is_alive() && ti.client() == target_client {
+                ti.leave(surface);
+            }
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn send_text_input_done(
+        &mut self,
+        surface: &WlSurface,
+        preedit: Option<(Option<&str>, i32, i32)>,
+        commit_string: Option<Option<&str>>,
+        delete_surrounding: Option<(u32, u32)>,
+        serial: u32,
+    ) {
+        let target_client = surface.client();
+        for ti in &self.state.ti_proxies {
+            if ti.is_alive() && ti.client() == target_client {
+                if let Some((text, cursor_begin, cursor_end)) = preedit {
+                    ti.preedit_string(text.map(str::to_string), cursor_begin, cursor_end);
+                }
+                if let Some(text) = commit_string {
+                    ti.commit_string(text.map(str::to_string));
+                }
+                if let Some((before, after)) = delete_surrounding {
+                    ti.delete_surrounding_text(before, after);
+                }
+                ti.done(serial);
+            }
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
     }
 
     pub fn pointer_constraint(&self, surface: &WlSurface) -> Option<&HostPointerConstraintRecord> {

@@ -472,3 +472,28 @@ fn test_pointer_constraint_lifetime_into_sctk() {
         SctkPointerConstraintLifetime::Persistent
     );
 }
+
+#[test]
+fn test_text_input_into_sctk_and_hint_mask() {
+    assert_eq!(
+        TextInputChangeCause::InputMethod.into_sctk(),
+        SctkTextInputChangeCause::InputMethod
+    );
+    assert_eq!(
+        TextInputChangeCause::Other.into_sctk(),
+        SctkTextInputChangeCause::Other
+    );
+    assert_eq!(
+        TextInputContentPurpose::Password.into_sctk(),
+        SctkTextInputContentPurpose::Password
+    );
+    assert_eq!(
+        TextInputContentPurpose::Terminal.into_sctk(),
+        SctkTextInputContentPurpose::Terminal
+    );
+    let ct = TextInputContentType {
+        hint: 0xffff_ffff,
+        purpose: TextInputContentPurpose::Password,
+    };
+    assert_eq!(ct.sctk_hint().bits(), TEXT_INPUT_CONTENT_HINT_V1_MASK);
+}

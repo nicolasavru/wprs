@@ -801,12 +801,13 @@ impl SeatHandler for WprsState {
                 .map(|x| x.get_selection_device(qh, &seat));
 
             self.client_state.seat_objects.push(SeatObject {
-                seat: seat.clone(),
                 keyboard: None,
                 pointer: None,
                 data_device,
                 primary_selection_device,
                 data_control_device: None,
+                text_input: None,
+                seat: seat.clone(),
             });
             self.client_state.seat_objects.last_mut().unwrap()
         };
