@@ -1576,3 +1576,47 @@ fn test_keyboard_shortcuts_inhibit_wire_roundtrip() {
         assert_eq!(decoded, ev);
     }
 }
+
+#[test]
+fn test_alpha_multiplier_normalization_and_surface_state_wire_roundtrip() {
+    assert_eq!(normalize_alpha_multiplier(None), None);
+    assert_eq!(normalize_alpha_multiplier(Some(u32::MAX)), None);
+    for factor in [0, 1, 0x4000_0001, 0x8000_0000, u32::MAX - 1] {
+        assert_eq!(normalize_alpha_multiplier(Some(factor)), Some(factor));
+    }
+
+    for alpha_multiplier in [
+        None,
+        Some(0),
+        Some(1),
+        Some(0x8000_0001),
+        Some(u32::MAX - 1),
+    ] {
+        let state = SurfaceState {
+            client: ClientId(7),
+            id: WlSurfaceId(42),
+            buffer: None,
+            role: None,
+            buffer_delta: None,
+            buffer_scale: 1,
+            buffer_transform: None,
+            opaque_region: None,
+            input_region: None,
+            z_ordered_children: Vec::new(),
+            damage: None,
+            output_ids: Vec::new(),
+            viewport_state: None,
+            content_type: ContentType::None,
+            alpha_multiplier,
+            xdg_surface_state: None,
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&state).unwrap();
+        let decoded = rkyv::from_bytes::<SurfaceState, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, state);
+        assert_eq!(decoded.alpha_multiplier, alpha_multiplier);
+        assert_eq!(
+            decoded.clone_without_buffer().alpha_multiplier,
+            alpha_multiplier
+        );
+    }
+}

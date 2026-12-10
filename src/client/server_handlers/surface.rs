@@ -115,6 +115,11 @@ impl WprsClientState {
                 &self.globals.wp_content_type_manager,
                 &self.qh,
             );
+            remote_surface.set_alpha_multiplier(
+                surface_state.alpha_multiplier,
+                self.globals.alpha_modifier_manager.as_ref(),
+                &self.qh,
+            );
 
             remote_surface
                 .set_input_region(

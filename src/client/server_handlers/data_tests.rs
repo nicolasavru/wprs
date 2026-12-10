@@ -39,6 +39,10 @@ use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_da
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::ExtDataControlOfferV1 as ServerExtDcOffer;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1 as server_ext_dc_source;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1 as ServerExtDcSource;
+use smithay::reexports::wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_surface_v1 as server_am_surface;
+use smithay::reexports::wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1 as ServerAlphaModifierSurface;
+use smithay::reexports::wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_v1 as server_am_mgr;
+use smithay::reexports::wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_v1::WpAlphaModifierV1 as ServerAlphaModifierManager;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1 as server_cursor_shape_device;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1 as ServerCursorShapeDevice;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1 as server_cursor_shape_mgr;
@@ -119,6 +123,7 @@ use smithay::reexports::wayland_server::GlobalDispatch;
 use smithay::reexports::wayland_server::New;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::WEnum as ServerWEnum;
+use smithay::reexports::wayland_server::Weak as ServerWeak;
 use smithay::reexports::wayland_server::backend::ClientData;
 use smithay::reexports::wayland_server::backend::ClientId as ServerClientId;
 use smithay::reexports::wayland_server::backend::DisconnectReason;
@@ -437,6 +442,16 @@ enum HostSystemBellReq {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostAlphaModifierLifecycleReq {
+    GetSurface(u32),
+    SetMultiplier { surface_id: u32, factor: u32 },
+    SurfaceDestroy(u32),
+    ManagerDestroy,
+    WlSurfaceCommit(u32),
+    WlSurfaceDestroy(u32),
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum HostKeyboardShortcutsInhibitLifecycleReq {
     Create { surface_id: u32, seat_id: u32 },
     Destroy { surface_id: u32, seat_id: u32 },
@@ -487,6 +502,9 @@ struct MockHostState {
     ksi_lifecycle: Vec<HostKeyboardShortcutsInhibitLifecycleReq>,
     sb_global: Option<ServerGlobalId>,
     sb_reqs: Vec<HostSystemBellReq>,
+    am_global: Option<ServerGlobalId>,
+    am_proxies: Vec<(u32, ServerAlphaModifierSurface)>,
+    am_lifecycle: Vec<HostAlphaModifierLifecycleReq>,
     regions_created: usize,
     regions_destroyed: usize,
     cursor_set_has_surface: Vec<bool>,
@@ -973,6 +991,9 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                 state
                     .xdg_reqs
                     .push(HostXdgReq::SurfaceCommit { surface_id });
+                state
+                    .am_lifecycle
+                    .push(HostAlphaModifierLifecycleReq::WlSurfaceCommit(surface_id));
                 if let Some(buf) = state.pending_buffers.remove(&surface_id) {
                     state.committed_buffers.push((
                         surface_id,
@@ -1004,6 +1025,9 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                     .push(HostKeyboardShortcutsInhibitLifecycleReq::SurfaceDestroy(
                         surface_id,
                     ));
+                state
+                    .am_lifecycle
+                    .push(HostAlphaModifierLifecycleReq::WlSurfaceDestroy(surface_id));
             },
             _ => {},
         }
@@ -2076,6 +2100,104 @@ impl ServerDispatch<ServerSystemBell, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ServerAlphaModifierManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerAlphaModifierManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerAlphaModifierManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &ServerAlphaModifierManager,
+        request: server_am_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_am_mgr::Request::GetSurface { id, surface } => {
+                let surface_id = surface.id().protocol_id();
+                if state
+                    .am_proxies
+                    .iter()
+                    .any(|(s, p)| *s == surface_id && p.is_alive())
+                {
+                    resource.post_error(
+                        server_am_mgr::Error::AlreadyConstructed,
+                        "wl_surface already has a wp_alpha_modifier_surface_v1",
+                    );
+                    data_init.init(id, (surface_id, surface.downgrade()));
+                    return;
+                }
+                state
+                    .am_lifecycle
+                    .push(HostAlphaModifierLifecycleReq::GetSurface(surface_id));
+                let proxy = data_init.init(id, (surface_id, surface.downgrade()));
+                state.am_proxies.push((surface_id, proxy));
+            },
+            server_am_mgr::Request::Destroy => {
+                state
+                    .am_lifecycle
+                    .push(HostAlphaModifierLifecycleReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerAlphaModifierSurface, (u32, ServerWeak<ServerWlSurface>)>
+    for MockHostState
+{
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &ServerAlphaModifierSurface,
+        request: server_am_surface::Request,
+        (surface_id, weak_surface): &(u32, ServerWeak<ServerWlSurface>),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        let surface_id = *surface_id;
+        match request {
+            server_am_surface::Request::SetMultiplier { factor } => {
+                if weak_surface.upgrade().is_err() {
+                    resource.post_error(
+                        server_am_surface::Error::NoSurface,
+                        "wl_surface was destroyed before set_multiplier",
+                    );
+                    return;
+                }
+                state
+                    .am_lifecycle
+                    .push(HostAlphaModifierLifecycleReq::SetMultiplier { surface_id, factor });
+            },
+            server_am_surface::Request::Destroy => {
+                if weak_surface.upgrade().is_err() {
+                    resource.post_error(
+                        server_am_surface::Error::NoSurface,
+                        "wl_surface was destroyed before wp_alpha_modifier_surface_v1.destroy",
+                    );
+                    return;
+                }
+                state
+                    .am_lifecycle
+                    .push(HostAlphaModifierLifecycleReq::SurfaceDestroy(surface_id));
+                state.am_proxies.retain(|(_, p)| p != resource);
+            },
+            _ => {},
+        }
+    }
+}
+
 impl GlobalDispatch<ServerWlDataDeviceManager, ()> for MockHostState {
     fn bind(
         _state: &mut Self,
@@ -2557,6 +2679,7 @@ impl ClientDndHarness {
             advertise_idle_inhibit,
             false,
             advertise_system_bell,
+            false,
             7,
             false,
         );
@@ -2578,6 +2701,7 @@ impl ClientDndHarness {
         advertise_idle_inhibit: bool,
         advertise_keyboard_shortcuts_inhibit: bool,
         advertise_system_bell: bool,
+        advertise_alpha_modifier: bool,
         seat_version: u32,
         advertise_touch: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>, Vec<bool>) {
@@ -2633,6 +2757,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerKsiManager, _>(1, ()));
         let sb_global = advertise_system_bell
             .then(|| dh.create_global::<MockHostState, ServerSystemBell, _>(1, ()));
+        let am_global = advertise_alpha_modifier
+            .then(|| dh.create_global::<MockHostState, ServerAlphaModifierManager, _>(1, ()));
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 1);
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 2);
 
@@ -2651,6 +2777,7 @@ impl ClientDndHarness {
             ii_global,
             ksi_global,
             sb_global,
+            am_global,
             ..Default::default()
         };
 
@@ -2742,6 +2869,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             seat_version,
             advertise_touch,
         );
@@ -2763,6 +2891,29 @@ impl ClientDndHarness {
             false,
             advertise_keyboard_shortcuts_inhibit,
             false,
+            false,
+            7,
+            false,
+        )
+        .0
+    }
+
+    fn new_with_alpha_modifier(advertise_alpha_modifier: bool) -> Self {
+        Self::new_with_options_and_seat(
+            HostDataControlMode::None,
+            5,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            advertise_alpha_modifier,
             7,
             false,
         )
@@ -3075,6 +3226,24 @@ impl ClientDndHarness {
 
     fn remove_keyboard_shortcuts_inhibit_global(&mut self) {
         if let Some(global) = self.host.ksi_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
+    fn publish_alpha_modifier_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerAlphaModifierManager, _>(1, ());
+        self.host.am_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_alpha_modifier_global(&mut self) {
+        if let Some(global) = self.host.am_global.take() {
             self.display.handle().remove_global::<MockHostState>(global);
             self.sync();
             self.sync();
@@ -4415,6 +4584,7 @@ fn make_client_surface_state(
         output_ids: Vec::new(),
         viewport_state: None,
         content_type: wayland::ContentType::None,
+        alpha_multiplier: None,
         xdg_surface_state: None,
     }
 }
@@ -8449,4 +8619,423 @@ fn test_wprsc_keyboard_shortcuts_inhibit_missing_global_dynamic_global_and_seat_
         }]
     );
     assert_eq!(h.client.active_keyboard_shortcuts_inhibitor_count(), 1);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_alpha_modifier_commit_dedup_reset_and_raii_destroy_ordering() {
+    let mut h = ClientDndHarness::new_with_alpha_modifier(true);
+    let surf_1 = h.create_remote_surface(1, 2001);
+    let surf_2 = h.create_remote_surface(1, 2002);
+    let surf_3 = h.create_remote_surface(2, 2003);
+    let proto_1 = surf_1.id().protocol_id();
+    let proto_2 = surf_2.id().protocol_id();
+    let proto_3 = surf_3.id().protocol_id();
+    assert!(h.client.globals.alpha_modifier_manager.is_some());
+
+    let commit_alpha =
+        |h: &mut ClientDndHarness, client: u64, sid: u64, alpha_multiplier: Option<u32>| {
+            let mut state = make_client_surface_state(ClientId(client), WlSurfaceId(sid), None);
+            state.alpha_multiplier = alpha_multiplier;
+            h.client
+                .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                    surface: ClientSurface {
+                        client: ClientId(client),
+                        surface: WlSurfaceId(sid),
+                    },
+                    payload: SurfaceRequestPayload::Commit(state),
+                })));
+            h.sync();
+        };
+
+    // 1. Default `None` and `Some(u32::MAX)` must NOT create a host
+    //    `wp_alpha_modifier_surface_v1`.
+    h.host.am_lifecycle.clear();
+    commit_alpha(&mut h, 1, 2001, None);
+    commit_alpha(&mut h, 1, 2001, Some(u32::MAX));
+    assert_eq!(
+        h.host.am_lifecycle,
+        vec![
+            HostAlphaModifierLifecycleReq::WlSurfaceCommit(proto_1),
+            HostAlphaModifierLifecycleReq::WlSurfaceCommit(proto_1),
+        ]
+    );
+
+    // 2. Non-default multiplier lazily creates proxy + sets exact `u32` + commits;
+    //    unchanged commit skips redundant `set_multiplier`; changed value reuses proxy.
+    h.host.am_lifecycle.clear();
+    commit_alpha(&mut h, 1, 2001, Some(0x8000_0001));
+    assert_eq!(
+        h.host.am_lifecycle,
+        vec![
+            HostAlphaModifierLifecycleReq::GetSurface(proto_1),
+            HostAlphaModifierLifecycleReq::SetMultiplier {
+                surface_id: proto_1,
+                factor: 0x8000_0001,
+            },
+            HostAlphaModifierLifecycleReq::WlSurfaceCommit(proto_1),
+        ]
+    );
+
+    h.host.am_lifecycle.clear();
+    commit_alpha(&mut h, 1, 2001, Some(0x8000_0001));
+    assert_eq!(
+        h.host.am_lifecycle,
+        vec![HostAlphaModifierLifecycleReq::WlSurfaceCommit(proto_1)]
+    );
+
+    h.host.am_lifecycle.clear();
+    commit_alpha(&mut h, 1, 2001, Some(0x4000_0003));
+    assert_eq!(
+        h.host.am_lifecycle,
+        vec![
+            HostAlphaModifierLifecycleReq::SetMultiplier {
+                surface_id: proto_1,
+                factor: 0x4000_0003,
+            },
+            HostAlphaModifierLifecycleReq::WlSurfaceCommit(proto_1),
+        ]
+    );
+
+    // 3. Resetting to `None` destroys host proxy strictly BEFORE `wl_surface.commit()`;
+    //    re-applying `0` creates a fresh proxy; resetting via `Some(u32::MAX)` also
+    //    destroys host proxy strictly BEFORE `wl_surface.commit()`.
+    h.host.am_lifecycle.clear();
+    commit_alpha(&mut h, 1, 2001, None);
+    assert_eq!(
+        h.host.am_lifecycle,
+        vec![
+            HostAlphaModifierLifecycleReq::SurfaceDestroy(proto_1),
+            HostAlphaModifierLifecycleReq::WlSurfaceCommit(proto_1),
+        ]
+    );
+
+    h.host.am_lifecycle.clear();
+    commit_alpha(&mut h, 1, 2001, None);
+    assert_eq!(
+        h.host.am_lifecycle,
+        vec![HostAlphaModifierLifecycleReq::WlSurfaceCommit(proto_1)]
+    );
+
+    h.host.am_lifecycle.clear();
+    commit_alpha(&mut h, 1, 2001, Some(0));
+    commit_alpha(&mut h, 1, 2001, Some(u32::MAX));
+    assert_eq!(
+        h.host.am_lifecycle,
+        vec![
+            HostAlphaModifierLifecycleReq::GetSurface(proto_1),
+            HostAlphaModifierLifecycleReq::SetMultiplier {
+                surface_id: proto_1,
+                factor: 0,
+            },
+            HostAlphaModifierLifecycleReq::WlSurfaceCommit(proto_1),
+            HostAlphaModifierLifecycleReq::SurfaceDestroy(proto_1),
+            HostAlphaModifierLifecycleReq::WlSurfaceCommit(proto_1),
+        ]
+    );
+
+    // 4. RAII destroy ordering on `Surface(Destroyed)`, `ClientDisconnected`,
+    //    and `WprsClientState::drop`: `wp_alpha_modifier_surface_v1.destroy`
+    //    must strictly precede `wl_surface.destroy` AND `wp_alpha_modifier_v1.destroy`.
+    commit_alpha(&mut h, 1, 2001, Some(0x1111_2222));
+    commit_alpha(&mut h, 1, 2002, Some(0x3333_4444));
+    commit_alpha(&mut h, 2, 2003, Some(0x5555_6666));
+
+    h.host.am_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2001),
+            },
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.am_lifecycle,
+        vec![
+            HostAlphaModifierLifecycleReq::SurfaceDestroy(proto_1),
+            HostAlphaModifierLifecycleReq::WlSurfaceDestroy(proto_1),
+        ]
+    );
+
+    h.host.am_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::ClientDisconnected(ClientId(2))));
+    h.sync();
+    assert_eq!(
+        h.host.am_lifecycle,
+        vec![
+            HostAlphaModifierLifecycleReq::SurfaceDestroy(proto_3),
+            HostAlphaModifierLifecycleReq::WlSurfaceDestroy(proto_3),
+        ]
+    );
+
+    h.host.am_lifecycle.clear();
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+    drop(client);
+    let _ = conn.flush();
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    assert_eq!(
+        host.am_lifecycle,
+        vec![
+            HostAlphaModifierLifecycleReq::SurfaceDestroy(proto_2),
+            HostAlphaModifierLifecycleReq::ManagerDestroy,
+            HostAlphaModifierLifecycleReq::WlSurfaceDestroy(proto_2),
+        ]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_alpha_modifier_missing_global_and_dynamic_global_lifecycle() {
+    // 1. Missing host global at startup is a clean no-op while remembering
+    //    each surface's desired multiplier.
+    let mut h = ClientDndHarness::new_with_alpha_modifier(false);
+    assert!(h.client.globals.alpha_modifier_manager.is_none());
+
+    let parent = h.create_remote_surface(1, 2100);
+    let child = h.create_remote_surface(1, 2101);
+    let other = h.create_remote_surface(1, 2102);
+    let surf_b = h.create_remote_surface(2, 2103);
+    let proto_parent = parent.id().protocol_id();
+    let proto_child = child.id().protocol_id();
+    let proto_other = other.id().protocol_id();
+    let proto_b = surf_b.id().protocol_id();
+
+    // Commit `child` as a synchronized subsurface of `parent` with non-default
+    // alpha, `other` with default alpha, and `surf_b` with non-default alpha.
+    let mut child_state = make_client_surface_state(
+        ClientId(1),
+        WlSurfaceId(2101),
+        Some(wayland::Role::SubSurface(wayland::SubSurfaceState {
+            parent: WlSurfaceId(2100),
+            location: (0, 0).into(),
+            sync: true,
+        })),
+    );
+    child_state.alpha_multiplier = Some(0x4000_0003);
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2101),
+            },
+            payload: SurfaceRequestPayload::Commit(child_state),
+        })));
+
+    let mut parent_state = make_client_surface_state(ClientId(1), WlSurfaceId(2100), None);
+    parent_state.z_ordered_children = vec![
+        wayland::SubsurfacePosition {
+            id: WlSurfaceId(2100),
+            position: (0, 0).into(),
+        },
+        wayland::SubsurfacePosition {
+            id: WlSurfaceId(2101),
+            position: (0, 0).into(),
+        },
+    ];
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2100),
+            },
+            payload: SurfaceRequestPayload::Commit(parent_state),
+        })));
+
+    let other_state = make_client_surface_state(ClientId(1), WlSurfaceId(2102), None);
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2102),
+            },
+            payload: SurfaceRequestPayload::Commit(other_state),
+        })));
+
+    let mut b_state = make_client_surface_state(ClientId(2), WlSurfaceId(2103), None);
+    b_state.alpha_multiplier = Some(0x8000_0001);
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: ClientId(2),
+                surface: WlSurfaceId(2103),
+            },
+            payload: SurfaceRequestPayload::Commit(b_state),
+        })));
+    h.sync();
+    assert!(
+        !h.host.am_lifecycle.iter().any(|req| matches!(
+            req,
+            HostAlphaModifierLifecycleReq::GetSurface(_)
+                | HostAlphaModifierLifecycleReq::SetMultiplier { .. }
+        )),
+        "Missing host global must emit zero alpha modifier requests: {:?}",
+        h.host.am_lifecycle
+    );
+
+    // 2. Dynamic global advertisement binds manager, materializes ONLY surfaces
+    //    with non-default alpha, commits sync `child` strictly before `parent`,
+    //    and never touches default-alpha `other`.
+    h.host.am_lifecycle.clear();
+    h.publish_alpha_modifier_global();
+    assert!(h.client.globals.alpha_modifier_manager.is_some());
+    assert!(
+        h.host
+            .am_lifecycle
+            .contains(&HostAlphaModifierLifecycleReq::GetSurface(proto_child))
+            && h.host
+                .am_lifecycle
+                .contains(&HostAlphaModifierLifecycleReq::SetMultiplier {
+                    surface_id: proto_child,
+                    factor: 0x4000_0003,
+                })
+            && h.host
+                .am_lifecycle
+                .contains(&HostAlphaModifierLifecycleReq::GetSurface(proto_b))
+            && h.host
+                .am_lifecycle
+                .contains(&HostAlphaModifierLifecycleReq::SetMultiplier {
+                    surface_id: proto_b,
+                    factor: 0x8000_0001,
+                }),
+        "Dynamic global add must materialize both non-default surfaces: {:?}",
+        h.host.am_lifecycle
+    );
+    assert!(
+        !h.host.am_lifecycle.iter().any(|req| matches!(
+            req,
+            HostAlphaModifierLifecycleReq::GetSurface(s)
+                | HostAlphaModifierLifecycleReq::SetMultiplier { surface_id: s, .. }
+                | HostAlphaModifierLifecycleReq::WlSurfaceCommit(s)
+                if *s == proto_other
+        )),
+        "Unchanged default-alpha surface must not get alpha requests or unsolicited commit: {:?}",
+        h.host.am_lifecycle
+    );
+    assert!(
+        !h.host
+            .am_lifecycle
+            .contains(&HostAlphaModifierLifecycleReq::GetSurface(proto_parent)),
+        "Default-alpha parent must not get a wp_alpha_modifier_surface_v1: {:?}",
+        h.host.am_lifecycle
+    );
+    let child_commit_idx = h
+        .host
+        .am_lifecycle
+        .iter()
+        .position(|req| *req == HostAlphaModifierLifecycleReq::WlSurfaceCommit(proto_child))
+        .expect("Sync child must commit on dynamic global add.");
+    let parent_commit_idx = h
+        .host
+        .am_lifecycle
+        .iter()
+        .position(|req| *req == HostAlphaModifierLifecycleReq::WlSurfaceCommit(proto_parent))
+        .expect("Desync parent must commit after sync child on dynamic global add.");
+    assert!(
+        child_commit_idx < parent_commit_idx,
+        "Sync child commit must precede desync parent commit: {:?}",
+        h.host.am_lifecycle
+    );
+
+    // 3. Dynamic global removal destroys all per-surface proxies strictly BEFORE
+    //    `wp_alpha_modifier_v1.destroy`, with zero unsolicited `wl_surface.commit()`.
+    h.host.am_lifecycle.clear();
+    h.remove_alpha_modifier_global();
+    assert!(h.client.globals.alpha_modifier_manager.is_none());
+    let mgr_destroy_idx = h
+        .host
+        .am_lifecycle
+        .iter()
+        .position(|req| *req == HostAlphaModifierLifecycleReq::ManagerDestroy)
+        .expect("Dynamic global removal must destroy wp_alpha_modifier_v1 manager.");
+    let child_destroy_idx = h
+        .host
+        .am_lifecycle
+        .iter()
+        .position(|req| *req == HostAlphaModifierLifecycleReq::SurfaceDestroy(proto_child))
+        .expect("Dynamic global removal must destroy child alpha proxy.");
+    let b_destroy_idx = h
+        .host
+        .am_lifecycle
+        .iter()
+        .position(|req| *req == HostAlphaModifierLifecycleReq::SurfaceDestroy(proto_b))
+        .expect("Dynamic global removal must destroy surf_b alpha proxy.");
+    assert!(child_destroy_idx < mgr_destroy_idx && b_destroy_idx < mgr_destroy_idx);
+    assert!(
+        !h.host
+            .am_lifecycle
+            .iter()
+            .any(|req| matches!(req, HostAlphaModifierLifecycleReq::WlSurfaceCommit(_))),
+        "Dynamic global removal must not emit unsolicited wl_surface.commit: {:?}",
+        h.host.am_lifecycle
+    );
+
+    // Updates while global is absent update desired state without host requests.
+    h.host.am_lifecycle.clear();
+    let mut child_reset = make_client_surface_state(
+        ClientId(1),
+        WlSurfaceId(2101),
+        Some(wayland::Role::SubSurface(wayland::SubSurfaceState {
+            parent: WlSurfaceId(2100),
+            location: (0, 0).into(),
+            sync: true,
+        })),
+    );
+    child_reset.alpha_multiplier = None;
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2101),
+            },
+            payload: SurfaceRequestPayload::Commit(child_reset),
+        })));
+    let mut b_updated = make_client_surface_state(ClientId(2), WlSurfaceId(2103), None);
+    b_updated.alpha_multiplier = Some(0x9999_AAAA);
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: ClientId(2),
+                surface: WlSurfaceId(2103),
+            },
+            payload: SurfaceRequestPayload::Commit(b_updated),
+        })));
+    h.sync();
+    assert!(
+        !h.host.am_lifecycle.iter().any(|req| matches!(
+            req,
+            HostAlphaModifierLifecycleReq::GetSurface(_)
+                | HostAlphaModifierLifecycleReq::SetMultiplier { .. }
+                | HostAlphaModifierLifecycleReq::SurfaceDestroy(_)
+        )),
+        "Updates while global is removed must be clean no-ops: {:?}",
+        h.host.am_lifecycle
+    );
+
+    // 4. Re-advertising binds cleanly and materializes ONLY `surf_b` with its
+    //    updated multiplier (`child` was reset to `None`, so neither `child`
+    //    nor `parent` nor `other` receives any request or commit).
+    h.host.am_lifecycle.clear();
+    h.publish_alpha_modifier_global();
+    assert!(h.client.globals.alpha_modifier_manager.is_some());
+    assert_eq!(
+        h.host.am_lifecycle,
+        vec![
+            HostAlphaModifierLifecycleReq::GetSurface(proto_b),
+            HostAlphaModifierLifecycleReq::SetMultiplier {
+                surface_id: proto_b,
+                factor: 0x9999_AAAA,
+            },
+            HostAlphaModifierLifecycleReq::WlSurfaceCommit(proto_b),
+        ]
+    );
 }

@@ -136,8 +136,10 @@ use crate::serialization::wayland::TouchEvent;
 use crate::serialization::wayland::UncompressedBufferData;
 use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::serialization::wayland::normalize_alpha_multiplier;
 use crate::vec4u8::Vec4u8s;
 
+mod alpha_modifier;
 mod data_control;
 mod idle_inhibit;
 mod keyboard_shortcuts_inhibit;
@@ -155,6 +157,11 @@ mod text_input;
 mod touch;
 mod xdg_shell;
 
+use alpha_modifier::AlphaModifierAction;
+use alpha_modifier::HostAlphaModifierManager;
+use alpha_modifier::HostAlphaModifierSurface;
+use alpha_modifier::collect_alpha_modifier_commit_order;
+use alpha_modifier::plan_alpha_modifier_update;
 use data_control::HostDataControlDevice;
 use data_control::HostDataControlManager;
 use data_control::HostDataControlOffer;
@@ -389,6 +396,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) xdg_shell_state: XdgShell,
     pub(crate) wp_viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
     pub(crate) wp_content_type_manager: Option<SimpleGlobal<WpContentTypeManagerV1, 1>>,
+    pub(crate) alpha_modifier_manager: Option<HostAlphaModifierManager>,
     pub(crate) wp_fractional_scale_manager: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
     pub(crate) wp_single_pixel_buffer_manager:
         Option<SimpleGlobal<WpSinglePixelBufferManagerV1, 1>>,
@@ -429,6 +437,7 @@ impl WaylandGlobals {
                 .context(loc!(), "wp_content_type_manager_v1 is not available")
                 .warn(loc!())
                 .ok(),
+            alpha_modifier_manager: HostAlphaModifierManager::bind(globals, qh),
             wp_fractional_scale_manager: SimpleGlobal::<WpFractionalScaleManagerV1, 1>::bind(
                 globals, qh,
             )
@@ -2152,6 +2161,95 @@ impl WprsClientState {
             self.globals.system_bell = None;
         }
     }
+
+    fn clear_all_host_alpha_modifiers(&mut self) {
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                surface.clear_host_alpha_modifier();
+            }
+        }
+    }
+
+    fn materialize_all_alpha_modifiers(&mut self) {
+        let Some(manager) = self.globals.alpha_modifier_manager.as_ref() else {
+            return;
+        };
+        for client in self.remote_display.clients.values_mut() {
+            let mut updated = Vec::new();
+            for (&surface_id, surface) in &mut client.surfaces {
+                if surface.desired_alpha_multiplier.is_some()
+                    && surface.set_alpha_multiplier(
+                        surface.desired_alpha_multiplier,
+                        Some(manager),
+                        &self.qh,
+                    )
+                {
+                    updated.push(surface_id);
+                }
+            }
+            let committable_updated: Vec<WlSurfaceId> = updated
+                .into_iter()
+                .filter(|id| {
+                    client
+                        .surfaces
+                        .get(id)
+                        .is_some_and(RemoteSurface::can_commit_alpha_modifier_update)
+                })
+                .collect();
+            if committable_updated.is_empty() {
+                continue;
+            }
+            let max_depth = client.surfaces.len();
+            let commit_order =
+                collect_alpha_modifier_commit_order(&committable_updated, max_depth, |id| {
+                    client.surfaces.get(&id).and_then(|s| {
+                        if !s.can_commit_alpha_modifier_update() {
+                            return None;
+                        }
+                        match &s.role {
+                            Some(Role::SubSurface(sub)) if sub.sync => Some(sub.parent),
+                            _ => None,
+                        }
+                    })
+                });
+            for surface_id in commit_order {
+                if let Some(surface) = client.surfaces.get_mut(&surface_id)
+                    && surface.can_commit_alpha_modifier_update()
+                {
+                    surface.commit();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn on_alpha_modifier_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.alpha_modifier_manager.is_some() {
+            return;
+        }
+        let Some(manager) =
+            HostAlphaModifierManager::bind_runtime(&self.globals.registry_state, qh, name)
+        else {
+            return;
+        };
+        self.globals.alpha_modifier_manager = Some(manager);
+        self.materialize_all_alpha_modifiers();
+    }
+
+    pub(crate) fn on_alpha_modifier_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .alpha_modifier_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        // Destroy every per-surface `wp_alpha_modifier_surface_v1` proxy
+        // strictly BEFORE dropping the manager global while remembering each
+        // surface's desired alpha multiplier for future re-advertisement.
+        self.clear_all_host_alpha_modifiers();
+        self.globals.alpha_modifier_manager = None;
+    }
 }
 
 impl Drop for WprsClientState {
@@ -2170,6 +2268,10 @@ impl Drop for WprsClientState {
         // before `remote_display` destroys host `wl_surface`s.
         self.clear_all_host_idle_inhibitors();
         self.clear_all_host_keyboard_shortcuts_inhibitors();
+        // Destroy host `wp_alpha_modifier_surface_v1` proxies strictly before
+        // `globals` destroys `wp_alpha_modifier_v1` and before `remote_display`
+        // destroys host `wl_surface`s.
+        self.clear_all_host_alpha_modifiers();
         let seats: Vec<WlSeat> = self
             .input
             .seat_objects
@@ -2599,6 +2701,12 @@ pub struct RemoteSurface {
     pub id: WlSurfaceId,
     pub buffer: Option<RemoteBuffer>,
     pub(crate) single_pixel_buffer: Option<SinglePixelSurfaceBuffer>,
+    // Declared ahead of `local_surface` and `role` (and also dropped explicitly
+    // first in `Drop`) so `wp_alpha_modifier_surface_v1.destroy` always
+    // precedes `wl_surface.destroy`.
+    pub(crate) alpha_modifier_surface: Option<HostAlphaModifierSurface>,
+    pub(crate) desired_alpha_multiplier: Option<u32>,
+    pub(crate) applied_alpha_multiplier: Option<u32>,
     // None when the surface is owned by a role object (e.g., a Window).
     pub local_surface: Option<Surface>,
     pub role: Option<Role>,
@@ -2655,6 +2763,9 @@ impl RemoteSurface {
             id,
             buffer: None,
             single_pixel_buffer: None,
+            alpha_modifier_surface: None,
+            desired_alpha_multiplier: None,
+            applied_alpha_multiplier: None,
             local_surface: Some(local_surface),
             role: None,
             opaque_region: None,
@@ -2694,6 +2805,12 @@ impl RemoteSurface {
     /// buffer attributes ahead of a pending buffer attachment.
     pub(crate) fn can_commit_constraint_update(&self) -> bool {
         !self.has_dirty_buffer() && self.pending_buffer_delta.is_none()
+    }
+
+    pub(crate) fn can_commit_alpha_modifier_update(&self) -> bool {
+        self.can_commit_constraint_update()
+            && !matches!(&self.role, Some(Role::XdgToplevel(t)) if !t.configured)
+            && !matches!(&self.role, Some(Role::XdgPopup(p)) if !p.configured)
     }
 
     #[cfg(test)]
@@ -3045,6 +3162,41 @@ impl RemoteSurface {
         self.current_content_type = content_type;
     }
 
+    pub(crate) fn set_alpha_multiplier(
+        &mut self,
+        alpha_multiplier: Option<u32>,
+        manager: Option<&HostAlphaModifierManager>,
+        qh: &QueueHandle<WprsClientState>,
+    ) -> bool {
+        let desired = normalize_alpha_multiplier(alpha_multiplier);
+        self.desired_alpha_multiplier = desired;
+        let Some(manager) = manager else {
+            return false;
+        };
+        match plan_alpha_modifier_update(self.applied_alpha_multiplier, desired) {
+            AlphaModifierAction::Noop => false,
+            AlphaModifierAction::SetMultiplier(factor) => {
+                let wl_surface = self.wl_surface().clone();
+                let obj = self
+                    .alpha_modifier_surface
+                    .get_or_insert_with(|| manager.get_surface(&wl_surface, qh));
+                obj.set_multiplier(factor);
+                self.applied_alpha_multiplier = Some(factor);
+                true
+            },
+            AlphaModifierAction::DestroySurface => {
+                self.alpha_modifier_surface = None;
+                self.applied_alpha_multiplier = None;
+                true
+            },
+        }
+    }
+
+    pub(crate) fn clear_host_alpha_modifier(&mut self) {
+        self.alpha_modifier_surface = None;
+        self.applied_alpha_multiplier = None;
+    }
+
     pub fn set_input_region(
         &mut self,
         region: Option<Region>,
@@ -3142,6 +3294,7 @@ impl RemoteSurface {
 
 impl Drop for RemoteSurface {
     fn drop(&mut self) {
+        self.alpha_modifier_surface = None;
         if let Some(viewport) = &self.viewport {
             viewport.destroy();
         }
