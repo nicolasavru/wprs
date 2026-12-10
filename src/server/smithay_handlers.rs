@@ -137,6 +137,7 @@ use crate::serialization::xdg_shell::XdgSurfaceState;
 use crate::serialization::xdg_shell::XdgToplevelState;
 use crate::serialization::Request;
 use crate::serialization::SendType;
+use crate::server::DrainedDirtySync;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
 
@@ -600,35 +601,8 @@ impl CompositorHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn commit(&mut self, surface: &WlSurface) {
-        // Send over the updated buffers from the children first so that the
-        // client already has them when the parent is comitted.
-        let children_dirty = commit_sync_children(self, surface, &commit).unwrap();
-        commit(surface, self, children_dirty, false).log_and_ignore(loc!());
+        commit(surface, self).log_and_ignore(loc!());
     }
-}
-
-#[instrument(skip(state, commit_fn), level = "debug")]
-pub(crate) fn commit_sync_children<T, F>(
-    state: &mut T,
-    surface: &WlSurface,
-    commit_fn: &F,
-) -> Result<bool>
-where
-    F: Fn(&WlSurface, &mut T, bool, bool) -> Result<bool>,
-{
-    compositor::get_children(surface)
-        .iter()
-        .filter(|child| compositor::is_sync_subsurface(child))
-        .map(|child| {
-            let children_dirty = commit_sync_children(state, child, commit_fn).location(loc!())?;
-            commit_fn(child, state, children_dirty, true).location(loc!())
-        })
-        .collect::<Result<Vec<bool>>>()
-        .location(loc!())?
-        .into_iter()
-        .reduce(|acc, elem| acc || elem)
-        .map(Ok)
-        .unwrap_or(Ok(false))
 }
 
 #[instrument(ret, level = "debug")]
@@ -650,37 +624,63 @@ pub fn get_child_positions(surface: &WlSurface) -> Vec<SubsurfacePosition> {
 }
 
 #[instrument(skip_all, level = "debug")]
-pub fn commit(
-    surface: &WlSurface,
-    state: &mut WprsServerState,
-    children_dirty: bool,
-    skip_buffer: bool,
-) -> Result<bool> {
+pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     let surface_order = get_child_positions(surface);
 
     // TODO: https://github.com/Smithay/smithay/issues/538 - move into commit.
-    let sync = compositor::is_sync_subsurface(surface);
-    let parent_id = compositor::get_parent(surface)
-        .as_ref()
-        .map(WlSurfaceId::new);
+    let parent = compositor::get_parent(surface);
+    let sync = parent.is_some() && compositor::is_sync_subsurface(surface);
+    let parent_id = parent.as_ref().map(WlSurfaceId::new);
+    let surface_id = WlSurfaceId::new(surface);
 
-    state.insert_surface(surface).location(loc!())?;
+    // Smithay's `Transaction::apply` commits synchronized descendants before
+    // their desynchronized parent: each sync descendant sends its buffer/Commit
+    // and marks `sync_tree`, and the desync parent drains those marks here to
+    // force `Commit(parent)` so `wprsc`'s `commit_sync_children` flushes them.
+    let drained_dirty = if sync {
+        DrainedDirtySync::empty()
+    } else if let Some(session) = state.session.as_mut() {
+        session.sync_tree.drain_dirty_descendants(surface)
+    } else {
+        DrainedDirtySync::empty()
+    };
+    let children_dirty = !drained_dirty.is_empty();
 
-    let dirty = compositor::with_states(surface, |surface_data| {
-        commit_impl(
-            surface,
-            surface_data,
-            state,
-            sync,
-            parent_id,
-            surface_order,
-            children_dirty,
-            skip_buffer,
-        )
-    })
-    .location(loc!())?;
+    let res = state
+        .insert_surface(surface)
+        .location(loc!())
+        .and_then(|()| {
+            compositor::with_states(surface, |surface_data| {
+                commit_impl(
+                    surface,
+                    surface_data,
+                    state,
+                    sync,
+                    parent_id,
+                    surface_order,
+                    children_dirty,
+                )
+            })
+            .location(loc!())
+        });
+    let sent = match res {
+        Ok(sent) => sent,
+        Err(err) => {
+            // Restore drained descendant marks so an errored parent commit does
+            // not leave already-applied sync children unflushed.
+            if let Some(session) = state.session.as_mut() {
+                session.sync_tree.restore_dirty(drained_dirty);
+            }
+            return Err(err);
+        },
+    };
+    if let Some(session) = state.session.as_mut() {
+        session
+            .sync_tree
+            .record_commit_outcome(surface_id, sync, sent);
+    }
     on_commit_buffer_handler::<WprsServerState>(surface);
-    Ok(dirty)
+    Ok(())
 }
 
 // TODO: maybe make these methods on the relevant states
@@ -764,10 +764,6 @@ pub fn commit_impl(
     parent_id: Option<WlSurfaceId>,
     surface_order: Vec<SubsurfacePosition>,
     children_dirty: bool,
-    // TODO: This is a hack to stop sending the same buffer over twice. The
-    // subsurface logic needs another pass overall, we shouldn be able to avoid
-    // two back-to-back commits in a better way.
-    skip_buffer: bool,
 ) -> Result<bool> {
     let surface_state = &mut surface_data
         .data_map
@@ -873,7 +869,7 @@ pub fn commit_impl(
     // TODO: make a function and dedupe with compositor.rs.
     debug!("buffer assignment: {:?}", &surface_attributes.buffer);
     match &surface_attributes.buffer {
-        Some(SmithayBufferAssignment::NewBuffer(buffer)) if !skip_buffer => {
+        Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
             compositor_utils::with_buffer_contents(buffer, |data, spec| {
                 surface_state.set_buffer(&spec, data, &mut state.compressor)
             })
@@ -893,11 +889,8 @@ pub fn commit_impl(
             surface_state.buffer = None;
             surface_state_to_send.buffer = Some(BufferAssignment::Removed);
         },
-        Some(SmithayBufferAssignment::NewBuffer(_)) | None => {
+        None => {
             if (surface_state_to_send == prev_without_buffer) && !children_dirty {
-                return Ok(false);
-            }
-            if children_dirty && sync {
                 return Ok(false);
             }
         },
