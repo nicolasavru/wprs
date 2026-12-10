@@ -679,7 +679,7 @@ mod wire {
             let event_loop: EventLoop<WprsState> = EventLoop::try_new().unwrap();
             let state = WprsState::new_for_test(
                 inner_display.handle(),
-                &globals,
+                globals,
                 outer_queue.handle(),
                 outer_conn.clone(),
                 event_loop.handle(),

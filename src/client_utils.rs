@@ -14,12 +14,67 @@
 
 use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
 use smithay_client_toolkit::primary_selection::device::PrimarySelectionDevice;
+use smithay_client_toolkit::reexports::client::Connection;
+use smithay_client_toolkit::reexports::client::Proxy;
+use smithay_client_toolkit::reexports::client::globals::GlobalList;
 use smithay_client_toolkit::reexports::client::protocol::wl_keyboard::WlKeyboard;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 
 use crate::constants;
 use crate::serialization::geometry::Rectangle;
+
+// TODO: Drop `HostRegistryTeardown` once `smithay-client-toolkit` (currently
+// 0.21.1) owns `GlobalList` inside `RegistryState` (or `wayland-client` 0.31.15
+// implements `Drop` on `GlobalList`) and calls `GlobalList::destroy()` on
+// teardown. `wayland-client` 0.31.15's `registry_queue_init` already auto-binds
+// `wl_fixes` (v1) into `GlobalList` on initial enumeration and runtime
+// `wl_registry.global` events (retaining it across `global_remove` in a
+// `OnceLock`, though re-advertising `wl_fixes` after removal binds an extra
+// unused proxy upstream).
+
+/// RAII teardown guard owning the [`GlobalList`] returned by
+/// `registry_queue_init` so `wl_fixes.destroy_registry` and `wl_fixes.destroy`
+/// run strictly after all other Wayland proxies have been destroyed.
+///
+/// Declare this as the **last** field on client state structs so Rust drops
+/// every child proxy, manager global, surface, and buffer before destroying
+/// `wl_registry` and flushing the [`Connection`].
+#[derive(Debug)]
+pub(crate) struct HostRegistryTeardown {
+    globals: Option<GlobalList>,
+    conn: Connection,
+}
+
+impl HostRegistryTeardown {
+    pub(crate) fn new(globals: GlobalList, conn: Connection) -> Self {
+        Self {
+            globals: Some(globals),
+            conn,
+        }
+    }
+
+    pub(crate) fn globals(&self) -> &GlobalList {
+        self.globals
+            .as_ref()
+            .expect("HostRegistryTeardown globals are only taken in Drop")
+    }
+}
+
+impl Drop for HostRegistryTeardown {
+    fn drop(&mut self) {
+        if let Some(globals) = self.globals.take()
+            && globals.registry().is_alive()
+        {
+            globals.destroy();
+        }
+        // Best-effort non-blocking flush so queued teardown requests (including
+        // `wl_fixes.destroy_registry` and `wl_fixes.destroy`) reach the
+        // compositor before the Wayland socket closes; ignore I/O errors if the
+        // compositor has already disconnected.
+        let _ = self.conn.flush();
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct SeatObject<P, D = (), T = (), H = ()> {

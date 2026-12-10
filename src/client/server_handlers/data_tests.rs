@@ -168,6 +168,8 @@ use smithay::reexports::wayland_server::protocol::wl_data_offer as server_data_o
 use smithay::reexports::wayland_server::protocol::wl_data_offer::WlDataOffer as ServerWlDataOffer;
 use smithay::reexports::wayland_server::protocol::wl_data_source as server_data_source;
 use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource as ServerWlDataSource;
+use smithay::reexports::wayland_server::protocol::wl_fixes as server_fixes;
+use smithay::reexports::wayland_server::protocol::wl_fixes::WlFixes as ServerWlFixes;
 use smithay::reexports::wayland_server::protocol::wl_output as server_output;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput as ServerWlOutput;
 use smithay::reexports::wayland_server::protocol::wl_pointer as server_pointer;
@@ -501,6 +503,16 @@ enum HostPointerWarpReq {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostFixesLifecycleReq {
+    Bind(u32),
+    SeatRelease(u32),
+    PointerWarpDestroy,
+    WlSurfaceDestroy(u32),
+    DestroyRegistry(u32),
+    Destroy,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum HostAlphaModifierLifecycleReq {
     GetSurface(u32),
     SetMultiplier { surface_id: u32, factor: u32 },
@@ -618,6 +630,8 @@ struct MockHostState {
     sb_reqs: Vec<HostSystemBellReq>,
     pw_global: Option<ServerGlobalId>,
     pw_reqs: Vec<HostPointerWarpReq>,
+    fixes_global: Option<ServerGlobalId>,
+    fixes_lifecycle: Vec<HostFixesLifecycleReq>,
     am_global: Option<ServerGlobalId>,
     am_proxies: Vec<(u32, ServerAlphaModifierSurface)>,
     am_lifecycle: Vec<HostAlphaModifierLifecycleReq>,
@@ -1153,6 +1167,9 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                 state
                     .am_lifecycle
                     .push(HostAlphaModifierLifecycleReq::WlSurfaceDestroy(surface_id));
+                state
+                    .fixes_lifecycle
+                    .push(HostFixesLifecycleReq::WlSurfaceDestroy(surface_id));
             },
             _ => {},
         }
@@ -1602,6 +1619,11 @@ impl ServerDispatch<ServerWlSeat, ()> for MockHostState {
                 state
                     .tablet_lifecycle
                     .push(HostTabletLifecycleReq::SeatRelease(
+                        resource.id().protocol_id(),
+                    ));
+                state
+                    .fixes_lifecycle
+                    .push(HostFixesLifecycleReq::SeatRelease(
                         resource.id().protocol_id(),
                     ));
             },
@@ -2358,6 +2380,54 @@ impl ServerDispatch<ServerPointerWarp, ()> for MockHostState {
             },
             server_pw::Request::Destroy => {
                 state.pw_reqs.push(HostPointerWarpReq::Destroy);
+                state
+                    .fixes_lifecycle
+                    .push(HostFixesLifecycleReq::PointerWarpDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl GlobalDispatch<ServerWlFixes, ()> for MockHostState {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerWlFixes>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let fixes = data_init.init(resource, ());
+        state
+            .fixes_lifecycle
+            .push(HostFixesLifecycleReq::Bind(fixes.version()));
+    }
+}
+
+impl ServerDispatch<ServerWlFixes, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerWlFixes,
+        request: server_fixes::Request,
+        _data: &(),
+        dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_fixes::Request::DestroyRegistry { registry } => {
+                state
+                    .fixes_lifecycle
+                    .push(HostFixesLifecycleReq::DestroyRegistry(
+                        registry.id().protocol_id(),
+                    ));
+                dh.backend_handle()
+                    .destroy_object::<Self>(&registry.id())
+                    .expect("MockHostState destroy_object(registry) must succeed.");
+            },
+            server_fixes::Request::Destroy => {
+                state.fixes_lifecycle.push(HostFixesLifecycleReq::Destroy);
             },
             _ => {},
         }
@@ -3224,6 +3294,7 @@ struct ClientDndHarness {
     event_queue: EventQueue<WprsClientState>,
     event_loop: EventLoop<'static, WprsClientState>,
     client: WprsClientState,
+    global_list_registry_id: smithay_client_toolkit::reexports::client::backend::ObjectId,
     rx: Receiver<SendType<Event>>,
 }
 
@@ -3261,6 +3332,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             None,
             7,
             false,
@@ -3285,6 +3357,7 @@ impl ClientDndHarness {
         advertise_keyboard_shortcuts_inhibit: bool,
         advertise_system_bell: bool,
         advertise_pointer_warp: bool,
+        advertise_fixes: bool,
         advertise_alpha_modifier: bool,
         advertise_toplevel_tag: bool,
         tablet_version: Option<u32>,
@@ -3347,6 +3420,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerSystemBell, _>(1, ()));
         let pw_global = advertise_pointer_warp
             .then(|| dh.create_global::<MockHostState, ServerPointerWarp, _>(1, ()));
+        let fixes_global =
+            advertise_fixes.then(|| dh.create_global::<MockHostState, ServerWlFixes, _>(1, ()));
         let am_global = advertise_alpha_modifier
             .then(|| dh.create_global::<MockHostState, ServerAlphaModifierManager, _>(1, ()));
         let toplevel_tag_global = advertise_toplevel_tag
@@ -3373,6 +3448,7 @@ impl ClientDndHarness {
             ksi_global,
             sb_global,
             pw_global,
+            fixes_global,
             am_global,
             toplevel_tag_global,
             tablet_global,
@@ -3394,6 +3470,7 @@ impl ClientDndHarness {
         });
 
         let (globals, event_queue) = registry_queue_init::<WprsClientState>(&conn).unwrap();
+        let global_list_registry_id = globals.registry().id();
         done.store(true, Ordering::Release);
         let (display, host) = bg.join().unwrap();
 
@@ -3418,6 +3495,7 @@ impl ClientDndHarness {
             event_queue,
             event_loop,
             client,
+            global_list_registry_id,
             rx,
         };
         // Pump seat capabilities -> pointer + data_device creation and initial outputs.
@@ -3471,6 +3549,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             None,
             seat_version,
             advertise_touch,
@@ -3493,6 +3572,7 @@ impl ClientDndHarness {
             false,
             None,
             advertise_keyboard_shortcuts_inhibit,
+            false,
             false,
             false,
             false,
@@ -3521,6 +3601,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             advertise_alpha_modifier,
             false,
             None,
@@ -3544,6 +3625,7 @@ impl ClientDndHarness {
             false,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -3575,6 +3657,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             None,
             7,
             false,
@@ -3596,6 +3679,7 @@ impl ClientDndHarness {
             false,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -3625,6 +3709,34 @@ impl ClientDndHarness {
             false,
             false,
             advertise_pointer_warp,
+            false,
+            false,
+            false,
+            None,
+            7,
+            false,
+        )
+        .0
+    }
+
+    fn new_with_fixes(advertise_fixes: bool, advertise_pointer_warp: bool) -> Self {
+        Self::new_with_options_and_seat(
+            HostDataControlMode::None,
+            5,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            advertise_pointer_warp,
+            advertise_fixes,
             false,
             false,
             None,
@@ -4059,6 +4171,39 @@ impl ClientDndHarness {
         self.host.seat_global = Some(global);
         self.sync();
         self.sync();
+    }
+
+    fn publish_fixes_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerWlFixes, _>(1, ());
+        self.host.fixes_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_fixes_global(&mut self) {
+        if let Some(global) = self.host.fixes_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
+    fn server_object_count(&self, iface: &str) -> usize {
+        let client = self.host.client.as_ref().expect("MockHost missing client.");
+        let mut count = 0;
+        self.display
+            .handle()
+            .backend_handle()
+            .with_all_objects_for(client.id(), |obj| {
+                if obj.interface().name == iface {
+                    count += 1;
+                }
+            })
+            .unwrap();
+        count
     }
 
     fn publish_pointer_warp_global(&mut self) {
@@ -11588,4 +11733,240 @@ fn test_wprsc_pointer_warp_missing_global_and_dynamic_global_lifecycle() {
             serial: 902,
         }]
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_wl_fixes_destroy_registry_order_and_silence_on_drop() {
+    let mut h = ClientDndHarness::new_with_fixes(true, true);
+    assert_eq!(
+        h.host.fixes_lifecycle,
+        vec![HostFixesLifecycleReq::Bind(1)],
+        "wprsc must bind wl_fixes at version 1 exactly once."
+    );
+    let registry = h.client.globals.registry_state.registry().clone();
+    assert_eq!(
+        registry.id(),
+        h.global_list_registry_id,
+        "RegistryState::registry() and GlobalList::registry() must share the exact same ObjectId."
+    );
+    let registry_proto_id = registry.id().protocol_id();
+    let seat0_id = h
+        .host
+        .seat
+        .as_ref()
+        .expect("seat0 must bind wl_seat")
+        .id()
+        .protocol_id();
+    let surf = h.create_remote_surface(1, 1050);
+    let surf_proto_id = surf.id().protocol_id();
+    assert_eq!(h.server_object_count("wl_registry"), 1);
+    assert_eq!(h.server_object_count("wl_fixes"), 1);
+
+    h.host.fixes_lifecycle.clear();
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+
+    drop(client);
+    assert!(
+        !registry.is_alive(),
+        "Host wl_registry client proxy must be dead immediately after WprsClientState::drop."
+    );
+
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+
+    let pos = |ev: HostFixesLifecycleReq| {
+        host.fixes_lifecycle
+            .iter()
+            .position(|e| *e == ev)
+            .unwrap_or_else(|| panic!("Missing {ev:?} in {:?}", host.fixes_lifecycle))
+    };
+    let seat_rel = pos(HostFixesLifecycleReq::SeatRelease(seat0_id));
+    let pw_d = pos(HostFixesLifecycleReq::PointerWarpDestroy);
+    let surf_d = pos(HostFixesLifecycleReq::WlSurfaceDestroy(surf_proto_id));
+    let reg_d = pos(HostFixesLifecycleReq::DestroyRegistry(registry_proto_id));
+    let fixes_d = pos(HostFixesLifecycleReq::Destroy);
+
+    assert!(
+        seat_rel < reg_d && pw_d < reg_d && surf_d < reg_d,
+        "Seat release, manager destroy, and surface destroy must strictly precede wl_fixes.destroy_registry: {:?}",
+        host.fixes_lifecycle
+    );
+    assert!(
+        reg_d < fixes_d,
+        "wl_fixes.destroy_registry must strictly precede wl_fixes.destroy: {:?}",
+        host.fixes_lifecycle
+    );
+
+    let server_client = host.client.as_ref().unwrap();
+    let mut reg_count = 0;
+    let mut fixes_count = 0;
+    display
+        .handle()
+        .backend_handle()
+        .with_all_objects_for(server_client.id(), |obj| match obj.interface().name {
+            "wl_registry" => reg_count += 1,
+            "wl_fixes" => fixes_count += 1,
+            _ => {},
+        })
+        .unwrap();
+    assert_eq!(reg_count, 0);
+    assert_eq!(fixes_count, 0);
+
+    let extra = display
+        .handle()
+        .create_global::<MockHostState, ServerWlOutput, u32>(4, 99);
+    display.flush_clients().unwrap();
+    display.handle().remove_global::<MockHostState>(extra);
+    display.flush_clients().unwrap();
+    if let Some(guard) = conn.prepare_read() {
+        let _ = guard.read();
+    }
+    assert!(
+        conn.protocol_error().is_none(),
+        "Host connection must have zero protocol errors after WprsClientState::drop."
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_wl_fixes_missing_global_and_dynamic_lifecycle() {
+    // 1. Missing `wl_fixes` global degrades cleanly to a no-op on drop.
+    let h_missing = ClientDndHarness::new_with_fixes(false, false);
+    assert!(h_missing.host.fixes_lifecycle.is_empty());
+    assert_eq!(h_missing.server_object_count("wl_registry"), 1);
+    assert_eq!(h_missing.server_object_count("wl_fixes"), 0);
+    let missing_registry = h_missing.client.globals.registry_state.registry().clone();
+
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h_missing;
+    drop(client);
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    assert!(
+        !host.fixes_lifecycle.iter().any(|ev| matches!(
+            ev,
+            HostFixesLifecycleReq::Bind(_)
+                | HostFixesLifecycleReq::DestroyRegistry(_)
+                | HostFixesLifecycleReq::Destroy
+        )),
+        "Missing wl_fixes must emit zero wl_fixes requests: {:?}",
+        host.fixes_lifecycle
+    );
+    assert!(missing_registry.is_alive());
+    assert!(conn.protocol_error().is_none());
+
+    // 2. Dynamic `wl_fixes` advertisement after startup binds v1 and destroys
+    //    `wl_registry` cleanly on drop.
+    let mut h_late = ClientDndHarness::new_with_fixes(false, false);
+    assert_eq!(h_late.server_object_count("wl_fixes"), 0);
+    h_late.publish_fixes_global();
+    assert_eq!(
+        h_late.host.fixes_lifecycle,
+        vec![HostFixesLifecycleReq::Bind(1)]
+    );
+    assert_eq!(h_late.server_object_count("wl_fixes"), 1);
+    let late_reg = h_late.client.globals.registry_state.registry().clone();
+    let late_reg_id = late_reg.id().protocol_id();
+    h_late.host.fixes_lifecycle.clear();
+
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h_late;
+    drop(client);
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    let reg_d = host
+        .fixes_lifecycle
+        .iter()
+        .position(|e| *e == HostFixesLifecycleReq::DestroyRegistry(late_reg_id))
+        .expect("Dynamic wl_fixes must send destroy_registry on drop.");
+    let fixes_d = host
+        .fixes_lifecycle
+        .iter()
+        .position(|e| *e == HostFixesLifecycleReq::Destroy)
+        .expect("Dynamic wl_fixes must send wl_fixes.destroy on drop.");
+    assert!(reg_d < fixes_d);
+    assert!(!late_reg.is_alive());
+    assert!(conn.protocol_error().is_none());
+
+    // 3. Dynamic global removal after bind still destroys `wl_registry` cleanly
+    //    via the already-bound live `wl_fixes` object on drop.
+    let mut h_removed = ClientDndHarness::new_with_fixes(true, false);
+    h_removed.remove_fixes_global();
+    let removed_reg = h_removed.client.globals.registry_state.registry().clone();
+    let removed_reg_id = removed_reg.id().protocol_id();
+    h_removed.host.fixes_lifecycle.clear();
+
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h_removed;
+    drop(client);
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    let reg_d = host
+        .fixes_lifecycle
+        .iter()
+        .position(|e| *e == HostFixesLifecycleReq::DestroyRegistry(removed_reg_id))
+        .expect("Bound wl_fixes must still send destroy_registry after global_remove.");
+    let fixes_d = host
+        .fixes_lifecycle
+        .iter()
+        .position(|e| *e == HostFixesLifecycleReq::Destroy)
+        .expect("Bound wl_fixes must still send wl_fixes.destroy after global_remove.");
+    assert!(reg_d < fixes_d);
+    assert!(!removed_reg.is_alive());
+    assert!(conn.protocol_error().is_none());
+
+    // 4. Dynamic remove followed by re-add still tears down `wl_registry`
+    //    cleanly on drop with zero protocol errors.
+    let mut h_readd = ClientDndHarness::new_with_fixes(true, false);
+    h_readd.remove_fixes_global();
+    h_readd.publish_fixes_global();
+    let readd_reg = h_readd.client.globals.registry_state.registry().clone();
+    let readd_reg_id = readd_reg.id().protocol_id();
+    h_readd.host.fixes_lifecycle.clear();
+
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h_readd;
+    drop(client);
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    let reg_d = host
+        .fixes_lifecycle
+        .iter()
+        .position(|e| *e == HostFixesLifecycleReq::DestroyRegistry(readd_reg_id))
+        .expect("Re-added wl_fixes lifecycle must send destroy_registry on drop.");
+    let fixes_d = host
+        .fixes_lifecycle
+        .iter()
+        .position(|e| *e == HostFixesLifecycleReq::Destroy)
+        .expect("Re-added wl_fixes lifecycle must send wl_fixes.destroy on drop.");
+    assert!(reg_d < fixes_d);
+    assert!(!readd_reg.is_alive());
+    assert!(conn.protocol_error().is_none());
 }

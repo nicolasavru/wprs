@@ -90,6 +90,7 @@ use smithay_client_toolkit::shm::slot::Buffer as SlotBuffer;
 use smithay_client_toolkit::shm::slot::SlotPool;
 
 use crate::client_utils::FrameDamage;
+use crate::client_utils::HostRegistryTeardown;
 use crate::client_utils::SeatObject;
 use crate::filtering;
 use crate::pipe_pump::PipePump;
@@ -1086,6 +1087,11 @@ pub struct WprsClientState {
 
     title_prefix: String,
     buffer_cache: Option<UncompressedBufferData>,
+
+    // Declared LAST so `wl_fixes.destroy_registry`, `wl_fixes.destroy`, and
+    // the final `Connection::flush` run strictly after every child proxy,
+    // manager global, surface, and buffer in `WprsClientState` has dropped.
+    _host_registry_teardown: HostRegistryTeardown,
 }
 
 impl PipePumpHost for WprsClientState {
@@ -1103,7 +1109,9 @@ impl WprsClientState {
         lh: LoopHandle<'static, Self>,
         options: ClientOptions,
     ) -> Result<Self> {
-        let globals = WaylandGlobals::bind(&globals, &qh).location(loc!())?;
+        let host_registry_teardown = HostRegistryTeardown::new(globals, conn.clone());
+        let globals =
+            WaylandGlobals::bind(host_registry_teardown.globals(), &qh).location(loc!())?;
 
         // size doesn't really matter, the pool will be automatically grown as
         // necessary.
@@ -1128,6 +1136,7 @@ impl WprsClientState {
             object_bimap: BiMap::new(),
             title_prefix: options.title_prefix,
             buffer_cache: None,
+            _host_registry_teardown: host_registry_teardown,
         };
         let initial_seats: Vec<WlSeat> = state.globals.seat_state.seats().collect();
         for seat in initial_seats {

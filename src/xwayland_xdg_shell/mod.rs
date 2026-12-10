@@ -50,6 +50,7 @@ use tracing::Span;
 
 use crate::args;
 use crate::client_utils::FrameDamage;
+use crate::client_utils::HostRegistryTeardown;
 use crate::compositor_utils;
 use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
@@ -60,6 +61,9 @@ use crate::server::proto_conv::IntoSmithay;
 pub mod client;
 pub mod compositor;
 pub mod decoration;
+#[cfg(test)]
+#[path = "fixes_tests.rs"]
+mod fixes_tests;
 pub(crate) mod keyboard_grab;
 pub mod wmname;
 pub mod xwayland;
@@ -322,6 +326,11 @@ pub struct WprsState {
     pub pipe_pump: PipePump<Self>,
     pub surface_bimap: BiMap<CompositorObjectId, ClientObjectId>,
     pub surfaces: HashMap<CompositorObjectId, XWaylandSurface>,
+    // Declared LAST so outer `wl_fixes.destroy_registry`, `wl_fixes.destroy`,
+    // and the final `Connection::flush` run strictly after every outer proxy,
+    // manager global, seat, buffer, and surface in `client_state` and
+    // `surfaces` has dropped.
+    _outer_registry_teardown: HostRegistryTeardown,
 }
 
 impl PipePumpHost for WprsState {
@@ -334,28 +343,32 @@ impl WprsState {
     #[cfg(all(test, not(miri)))]
     pub(crate) fn new_for_test(
         dh: DisplayHandle,
-        globals: &GlobalList,
+        globals: GlobalList,
         qh: QueueHandle<Self>,
         conn: Connection,
         event_loop_handle: LoopHandle<'static, Self>,
         decoration_behavior: DecorationBehavior,
     ) -> Result<Self> {
+        let outer_registry_teardown = HostRegistryTeardown::new(globals, conn.clone());
+        let client_state = XwaylandClientState::new(outer_registry_teardown.globals(), qh, conn)
+            .location(loc!())?;
         Ok(Self {
             dh: dh.clone(),
             event_loop_handle: event_loop_handle.clone(),
-            client_state: XwaylandClientState::new(globals, qh, conn).location(loc!())?,
+            registration_tokens: Vec::new(),
+            client_state,
             compositor_state: WprsCompositorState::new_for_test(dh, decoration_behavior)
                 .location(loc!())?,
             pipe_pump: PipePump::new(event_loop_handle),
             surface_bimap: BiMap::new(),
             surfaces: HashMap::new(),
-            registration_tokens: Vec::new(),
+            _outer_registry_teardown: outer_registry_teardown,
         })
     }
 
     pub fn new<K, V, I>(
         dh: DisplayHandle,
-        globals: &GlobalList,
+        globals: GlobalList,
         qh: QueueHandle<Self>,
         conn: Connection,
         event_loop_handle: LoopHandle<'static, Self>,
@@ -367,23 +380,28 @@ impl WprsState {
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
+        let outer_registry_teardown = HostRegistryTeardown::new(globals, conn.clone());
+        let client_state = XwaylandClientState::new(outer_registry_teardown.globals(), qh, conn)
+            .location(loc!())?;
         let mut registration_tokens = vec![];
+        let compositor_state = WprsCompositorState::new(
+            dh.clone(),
+            &event_loop_handle,
+            decoration_behavior,
+            xwayland_options,
+            &mut registration_tokens,
+        )
+        .location(loc!())?;
         Ok(Self {
-            dh: dh.clone(),
+            dh,
             event_loop_handle: event_loop_handle.clone(),
-            client_state: XwaylandClientState::new(globals, qh, conn).location(loc!())?,
-            compositor_state: WprsCompositorState::new(
-                dh,
-                &event_loop_handle,
-                decoration_behavior,
-                xwayland_options,
-                &mut registration_tokens,
-            )
-            .location(loc!())?,
+            registration_tokens,
+            client_state,
+            compositor_state,
             pipe_pump: PipePump::new(event_loop_handle),
             surface_bimap: BiMap::new(),
             surfaces: HashMap::new(),
-            registration_tokens,
+            _outer_registry_teardown: outer_registry_teardown,
         })
     }
 

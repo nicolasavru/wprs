@@ -55,6 +55,7 @@ use smithay::wayland::compositor::CompositorHandler;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::SurfaceData;
+use smithay::wayland::fixes::FixesState;
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::output::WlOutputData;
@@ -304,6 +305,7 @@ pub struct WprsCompositorState {
     pub xwayland_shell_state: XWaylandShellState,
     pub xwayland_keyboard_grab_state: XWaylandKeyboardGrabServerState,
     pub primary_selection_state: PrimarySelectionState,
+    pub fixes_state: FixesState,
     pub decoration_behavior: DecorationBehavior,
 
     pub seat: Seat<WprsState>,
@@ -372,6 +374,7 @@ impl WprsCompositorState {
             xwayland_keyboard_grab_state: XWaylandKeyboardGrabServerState::new(&dh),
             data_device_state: DataDeviceState::new::<WprsState>(&dh),
             primary_selection_state: PrimarySelectionState::new::<WprsState>(&dh),
+            fixes_state: FixesState::new::<WprsState>(&dh),
             decoration_behavior,
             seat,
             outputs: HashMap::new(),
