@@ -306,6 +306,8 @@ impl MockControlState {
             shortcuts_inhibited_toplevels: 0,
             escaped_toplevels: 0,
             hw_video_decode_codecs: Vec::new(),
+            standby: false,
+            output_count: 1,
         };
         Self {
             info,
@@ -529,6 +531,7 @@ mod tests {
                     },
                     WprscControlRequest::Caps
                     | WprscControlRequest::SetFullscreen { .. }
+                    | WprscControlRequest::Reattach { .. }
                     | WprscControlRequest::StartWireRecord { .. }
                     | WprscControlRequest::StopWireRecord => Ok("null".to_string()),
                 }

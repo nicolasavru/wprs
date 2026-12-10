@@ -373,19 +373,23 @@ Three standalone pure/self-contained Rust companion workspaces forward periphera
 When you want a full desktop environment (window manager, panels, notifications, lockscreen) instead of rootless windows, `wprs` launches a nested Wayland compositor inside `wprsd` managed by the persistent user unit [wprs-desktop.service](wprs-desktop.service):
 
 ```bash
-# Auto-detect and start/attach to a persistent nested desktop
+# Auto-detect and start/attach to a persistent nested desktop (fullscreen, empty title prefix, shortcut inhibit on by default)
 wprs <remote_host> desktop
 
-# Choose a specific compositor, multiple virtual monitors, and fullscreen mode
-wprs <remote_host> desktop --de=sway --outputs=2 --fullscreen
+# Choose a specific compositor and automatically match the local monitor count
+wprs <remote_host> desktop --de=sway --outputs=auto
+
+# Run windowed instead of fullscreen
+wprs <remote_host> desktop --no-fullscreen
 
 # Stop the persistent nested desktop without stopping wprsd
 wprs <remote_host> desktop --stop
 ```
 
 - **Supported nested compositors** (`--de`): `auto` (default, probes in order), `sway`, `labwc`, `plasma`, `gnome`, `niri`, and `weston`. Persistent defaults can also be configured in `~/.config/wprs/desktop.env` (`WPRS_DESKTOP_DE`, `WPRS_DESKTOP_OUTPUTS`, `WAYLAND_DISPLAY`).
-- **Multi-monitor restore**: with `--outputs=N`, `xdg_session_manager_v1` / `xx_session_manager_v1` remembers per-monitor window placement across detach/reattach on compositors that support session restoration.
-- **Fullscreen & keyboard-grab escape**: toggle fullscreen live with `wprs ctl <dest> fullscreen [on|off|toggle]` (or start with `--fullscreen`). When the nested compositor grabs host shortcuts or constrains the pointer, press the local `--ungrab-chord` (default `ctrl+alt+shift+g`; also accepts `<mods>+<key>`, `right-ctrl-double-tap`, `double-tap:<key>`, or `none`/`off`) to toggle grab release without leaking keystrokes to the remote desktop. `wprsc` appends `[grabbed]` or `[ungrabbed]` to the window title to indicate active grab state.
+- **Multi-monitor pinning & restore**: `--outputs=auto` matches the attached client's live `wl_output` count (`WprscInfo.output_count`, with `wlr-randr` / DRM sysfs fallbacks). When `--fullscreen` is enabled without host `xdg_session_manager_v1` placement restore, `wprsc` pins toplevels deterministically across host monitors in spatial layout order (`set_fullscreen(Some(&output))`). On compositors that support `xdg_session_manager_v1` / `xx_session_manager_v1`, saved per-monitor placement is preserved across detach/reattach.
+- **Fullscreen, keyboard-grab escape & standby**: `wprs desktop` defaults to `--fullscreen`, an empty `--title-prefix=`, and `--inhibit-shortcuts` (toggle fullscreen live with `wprs ctl <dest> fullscreen [on|off|toggle]`, or pass `--no-fullscreen`). Press `--ungrab-chord` (default `ctrl+alt+shift+g`; also accepts `<mods>+<key>`, `right-ctrl-double-tap`, `double-tap:<key>`, or `none`/`off`) to toggle grab release without leaking keystrokes to the remote desktop (`[grabbed]` / `[ungrabbed]` title indicator). Pass `--standby-on-displace` to `wprsc` (with optional `--on-displace-command`) to park cleanly in idle standby when displaced by a remote client instead of exiting, reclaiming automatically on host unlock or via `wprs ctl <dest> reattach`.
+- **Portable local `labwc` workstation session**: packages install `/usr/share/wayland-sessions/wprs-portable.desktop` and `/usr/bin/wprs-portable-session` (`wprs portable-session`), which launches a minimal `labwc` kiosk shell (stripped WM keybinds, `kanshi`/`swayidle` DPMS integration, `C-A-S-r` reattach, `C-A-S-l` lock, `C-A-S-q` exit) attached to local `wprsd` + `wprs-desktop.service` with `--standby-on-displace` and automatic lock-on-displace / reclaim-on-unlock so you can seamlessly roam between your local desk and remote machines.
 
 ## macOS Client Setup (Experimental, Untested on Physical Hardware)
 

@@ -15673,6 +15673,9 @@ fn e2e_wprsc_auto_reconnect_stops_on_displaced_and_no_force() {
             ..Default::default()
         },
         auto_reconnect: true,
+        standby_on_displace: false,
+        on_displace_command: None,
+        control_socket_path: None,
         initial_backoff: Duration::from_millis(20),
         max_backoff: Duration::from_millis(100),
         stability_window: Duration::from_secs(5),
@@ -15781,6 +15784,9 @@ fn e2e_wprsc_auto_reconnect_waits_for_wprsd_startup() {
         quic_dialer: None,
         connect_options: ClientConnectOptions::default(),
         auto_reconnect: false,
+        standby_on_displace: false,
+        on_displace_command: None,
+        control_socket_path: None,
         initial_backoff: Duration::from_millis(20),
         max_backoff: Duration::from_millis(100),
         stability_window: Duration::from_secs(5),
@@ -15806,6 +15812,9 @@ fn e2e_wprsc_auto_reconnect_waits_for_wprsd_startup() {
         quic_dialer: None,
         connect_options: ClientConnectOptions::default(),
         auto_reconnect: true,
+        standby_on_displace: false,
+        on_displace_command: None,
+        control_socket_path: None,
         initial_backoff: Duration::from_millis(20),
         max_backoff: Duration::from_millis(100),
         stability_window: Duration::from_secs(5),
@@ -26043,4 +26052,342 @@ fn e2e_opt_in_full_av1_mode_caps_and_video_only() {
         );
         drop(win);
     }
+}
+
+#[test]
+#[cfg(not(miri))]
+fn e2e_client_fullscreen_deterministic_multi_output_pinning_and_inhibit_shortcuts() {
+    use wprs_proto::control_server::WprscControlRequest;
+    use wprs_proto::control_server::WprscInfo;
+
+    let mut host = MockHost::new();
+    // Simulate a kiosk compositor like labwc/sway without `xdg_session_manager_v1`
+    // and add a second output spatially to the LEFT of `MOCK-1` (0, 0) so
+    // layout order (`MOCK-LEFT` then `MOCK-1`) differs from registry ID order.
+    host.remove_xdg_session_manager_global();
+    let (_left_out, left_global) = host.add_extra_output_at("MOCK-LEFT", (-1280, 0));
+
+    let mut h = E2eHarness::with_auto_reconnect_mock_host_and_state_dir(
+        "multi-output-pin",
+        ClientOptions {
+            fullscreen: true,
+            inhibit_shortcuts: true,
+            ..ClientOptions::default()
+        },
+        true,
+        host,
+        Duration::from_millis(20),
+        None,
+    );
+    let ctrl_sock = h.temp_dir_path().join("wprsc-multi-out-ctrl.sock");
+    let _ctrl_guard = h.client.as_ref().unwrap().start_control_socket(&ctrl_sock);
+
+    let info_json = send_control_while_pumping(
+        &mut h,
+        &ctrl_sock,
+        serde_json::to_string(&WprscControlRequest::Info {
+            include_server: false,
+        })
+        .unwrap(),
+    )
+    .expect("WprscControlRequest::Info must succeed");
+    let info: WprscInfo = serde_json::from_str(&info_json).expect("WprscInfo must deserialize");
+    assert!(info.fullscreen);
+    assert_eq!(info.output_count, 2);
+
+    // 1. First toplevel pins deterministically to leftmost monitor `MOCK-LEFT`
+    //    (1280x720) with host `zwp_keyboard_shortcuts_inhibitor_v1` active.
+    let frame1 = make_pattern_frame(320, 200, 71);
+    let (w1, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Output 1",
+        "org.wprs.e2e.pin1",
+        None,
+        320,
+        200,
+        &frame1,
+    );
+    let host_w1_id = h.host.toplevel_surface_id(0);
+    assert!(h.host.toplevel_is_fullscreen(0));
+    assert_eq!(h.host.toplevel_output_name(0).as_deref(), Some("MOCK-LEFT"));
+    assert!(
+        h.host
+            .fullscreen_requests()
+            .iter()
+            .any(|(id, out, fs)| id == &host_w1_id && out.is_some() && *fs),
+        "first fullscreen toplevel must pass an explicit wl_output"
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "W1 activates client-driven zwp_keyboard_shortcuts_inhibitor_v1",
+        |h| h.host.active_keyboard_shortcuts_inhibitor_count() == 1,
+    );
+
+    // 2. Second toplevel pins deterministically to `MOCK-1` (1920x1080) without
+    //    piling onto `MOCK-LEFT`.
+    let frame2 = make_pattern_frame(320, 200, 73);
+    let (w2, _buf2) = map_initial_toplevel(
+        &mut h,
+        "Output 2",
+        "org.wprs.e2e.pin2",
+        None,
+        320,
+        200,
+        &frame2,
+    );
+    assert!(h.host.toplevel_is_fullscreen(1));
+    assert_eq!(h.host.toplevel_output_name(1).as_deref(), Some("MOCK-1"));
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "W2 also activates client-driven zwp_keyboard_shortcuts_inhibitor_v1",
+        |h| h.host.active_keyboard_shortcuts_inhibitor_count() == 2,
+    );
+    let info2: WprscInfo = serde_json::from_str(
+        &send_control_while_pumping(
+            &mut h,
+            &ctrl_sock,
+            serde_json::to_string(&WprscControlRequest::Info {
+                include_server: false,
+            })
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(info2.shortcuts_inhibited_toplevels, 2);
+
+    // 3. Unplugging `MOCK-LEFT` dynamically re-pins W1 onto surviving `MOCK-1`.
+    h.host.remove_extra_output(left_global);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "unplugging MOCK-LEFT re-pins W1 to MOCK-1",
+        |h| {
+            h.host.toplevel_output_name(0).as_deref() == Some("MOCK-1")
+                && h.client.as_ref().unwrap().state.collect_info().output_count == 1
+        },
+    );
+    drop((w1, w2));
+}
+
+#[test]
+#[cfg(not(miri))]
+fn e2e_standby_on_displace_lock_unlock_reclaim_and_ctl_reattach() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use wprs_proto::control_server::ReattachResponse;
+    use wprs_proto::control_server::ReattachState;
+    use wprs_proto::control_server::WprscControlRequest;
+    use wprs_proto::control_server::WprscInfo;
+
+    let hook_dir = SystemdTempDir::new("standby-hook");
+    let ctrl_sock = hook_dir.path().join("wprsc1-ctrl.sock");
+    let hook_marker = hook_dir.path().join("displace-hook.txt");
+    let hook_script = hook_dir.path().join("on-displace.sh");
+    std::fs::write(
+        &hook_script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$WPRS_CONTROL_SOCKET\" >> \"{}\"\n",
+            hook_marker.display()
+        ),
+    )
+    .expect("write hook script");
+    std::fs::set_permissions(&hook_script, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod hook script");
+
+    let mut h = E2eHarness::with_standby_on_displace(
+        "standby-displace",
+        ClientOptions::default(),
+        Some(hook_script.to_string_lossy().into_owned()),
+        Some(ctrl_sock.clone()),
+    );
+    let _ctrl1_guard = h.client.as_ref().unwrap().start_control_socket(&ctrl_sock);
+
+    let pixels = make_pattern_frame(128, 96, 83);
+    let (win, _buf) = map_initial_toplevel(
+        &mut h,
+        "Standby Window",
+        "org.wprs.e2e.standby",
+        None,
+        128,
+        96,
+        &pixels,
+    );
+
+    // 1. Remote client2 displaces client1 -> client1 enters standby, tears down
+    //    windows, stays alive, runs `--on-displace-command`, and never ping-pongs.
+    let (mut client1, mut host1, _host1_client) =
+        h.displace_client_on_fresh_host(ClientOptions::default());
+
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !client1.state.is_in_standby()
+        || host1.toplevel_count() > 0
+        || h.host.toplevel_count() != 1
+        || h.host.toplevel_buffer(0).is_none()
+        || !hook_marker.exists()
+    {
+        client1.pump();
+        host1.dispatch();
+        h.pump_once();
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for client1 standby + hook + client2 render"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!client1.state.is_transport_stopped());
+    assert!(client1.state.is_in_standby());
+    assert!(client1.state.collect_info().standby);
+    assert_eq!(
+        std::fs::read_to_string(&hook_marker).unwrap().trim(),
+        ctrl_sock.to_string_lossy()
+    );
+
+    // Verify zero ping-pong over 100ms while client1 stays parked in standby.
+    let observe_until = Instant::now() + Duration::from_millis(100);
+    while Instant::now() < observe_until {
+        client1.pump();
+        host1.dispatch();
+        h.pump_once();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(client1.state.is_in_standby());
+    assert_eq!(client1.state.reconnect_attempts(), 0);
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels);
+
+    // 2. Host lock -> unlock transition on client1 automatically reclaims wprsd.
+    client1.state.set_session_locked(true);
+    assert!(client1.state.is_in_standby());
+    client1.state.set_session_locked(false);
+
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while client1.state.connected_sessions() < 2
+        || client1.state.is_in_standby()
+        || host1.toplevel_count() != 1
+        || host1.toplevel_buffer(0).is_none()
+        || !h.client.as_ref().unwrap().state.is_transport_closed()
+    {
+        client1.pump();
+        host1.dispatch();
+        h.pump_once();
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for unlock auto-reclaim on client1"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(host1.toplevel_buffer(0).unwrap().pixels, pixels);
+
+    // 3. Displace client1 again with client3 and reclaim via `WprscControlRequest::Reattach`.
+    let mut host3 = MockHost::new();
+    let cfg3 = ReconnectConfig::new(
+        TransportEndpoint::Unix(h.socket_path()),
+        ClientConnectOptions::default(),
+        false,
+    );
+    let (mut client3, _host3_client) = crate::harness::WprscNode::connect_with_reconnect_config(
+        &mut host3,
+        ClientOptions::default(),
+        cfg3,
+    )
+    .expect("client3 connect");
+
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !client1.state.is_in_standby() || host1.toplevel_count() > 0 {
+        client1.pump();
+        host1.dispatch();
+        client3.pump();
+        host3.dispatch();
+        h.pump_once();
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for second standby"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let send_ctrl_client1 = |req_json: String,
+                             h: &mut E2eHarness,
+                             client1: &mut crate::harness::WprscNode,
+                             host1: &mut MockHost,
+                             client3: &mut crate::harness::WprscNode,
+                             host3: &mut MockHost|
+     -> String {
+        let sock = ctrl_sock.clone();
+        let handle = thread::spawn(move || {
+            wprs_proto::control_server::send_request(&sock, &req_json, DEFAULT_TIMEOUT)
+        });
+        let deadline = Instant::now() + DEFAULT_TIMEOUT;
+        while !handle.is_finished() {
+            client1.pump();
+            host1.dispatch();
+            client3.pump();
+            host3.dispatch();
+            h.pump_once();
+            assert!(Instant::now() < deadline, "control request timed out");
+            thread::sleep(Duration::from_millis(1));
+        }
+        handle.join().unwrap().expect("control request failed")
+    };
+
+    let info_standby: WprscInfo = serde_json::from_str(&send_ctrl_client1(
+        serde_json::to_string(&WprscControlRequest::Info {
+            include_server: false,
+        })
+        .unwrap(),
+        &mut h,
+        &mut client1,
+        &mut host1,
+        &mut client3,
+        &mut host3,
+    ))
+    .unwrap();
+    assert!(info_standby.standby);
+    assert!(!info_standby.connected);
+
+    let reattach_resp: ReattachResponse = serde_json::from_str(&send_ctrl_client1(
+        serde_json::to_string(&WprscControlRequest::Reattach { force: Some(true) }).unwrap(),
+        &mut h,
+        &mut client1,
+        &mut host1,
+        &mut client3,
+        &mut host3,
+    ))
+    .unwrap();
+    assert_eq!(reattach_resp.state, ReattachState::Reattaching);
+
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while client1.state.connected_sessions() < 3
+        || client1.state.is_in_standby()
+        || host1.toplevel_count() != 1
+        || host1.toplevel_buffer(0).is_none()
+        || !client3.state.is_transport_stopped()
+    {
+        client1.pump();
+        host1.dispatch();
+        client3.pump();
+        host3.dispatch();
+        h.pump_once();
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for ctl reattach"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(host1.toplevel_buffer(0).unwrap().pixels, pixels);
+
+    // Calling Reattach while already connected is an idempotent no-op.
+    let already_resp: ReattachResponse = serde_json::from_str(&send_ctrl_client1(
+        serde_json::to_string(&WprscControlRequest::Reattach { force: None }).unwrap(),
+        &mut h,
+        &mut client1,
+        &mut host1,
+        &mut client3,
+        &mut host3,
+    ))
+    .unwrap();
+    assert_eq!(already_resp.state, ReattachState::AlreadyConnected);
+
+    client3.close();
+    client1.close();
+    drop(win);
 }

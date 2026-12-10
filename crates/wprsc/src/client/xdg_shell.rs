@@ -22,6 +22,7 @@ use std::time::Instant;
 use smithay_client_toolkit::output::OutputState;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
+use smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
@@ -345,6 +346,46 @@ pub fn should_retry_post_restore_fullscreen(
         && !already_retried
 }
 
+/// Spatial metadata for a host `wl_output` used to compute deterministic
+/// left-to-right, top-to-bottom fullscreen monitor pinning.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct HostOutputLayoutEntry {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub name: String,
+}
+
+/// Returns host output IDs sorted deterministically in spatial layout order
+/// (`x`, then `y`, then output `name`, then global `id`).
+pub fn ordered_host_output_ids(outputs: &[HostOutputLayoutEntry]) -> Vec<u32> {
+    let mut sorted: Vec<&HostOutputLayoutEntry> = outputs.iter().collect();
+    sorted
+        .sort_by(|a, b| (a.x, a.y, a.name.as_str(), a.id).cmp(&(b.x, b.y, b.name.as_str(), b.id)));
+    sorted.into_iter().map(|entry| entry.id).collect()
+}
+
+/// Selects the host output ID for a client-driven `--fullscreen` toplevel.
+///
+/// Picks the first host output in `ordered_outputs` not already occupied by
+/// another pinned toplevel; when all outputs are already occupied, wraps around
+/// deterministically by `occupied_count % ordered_outputs.len()`.
+pub fn select_client_fullscreen_output_id(
+    ordered_outputs: &[u32],
+    occupied_output_ids: &[u32],
+) -> Option<u32> {
+    if ordered_outputs.is_empty() {
+        return None;
+    }
+    if let Some(&free_id) = ordered_outputs
+        .iter()
+        .find(|id| !occupied_output_ids.contains(id))
+    {
+        return Some(free_id);
+    }
+    Some(ordered_outputs[occupied_output_ids.len() % ordered_outputs.len()])
+}
+
 /// Tracks desired vs. host-applied `xdg_surface.set_window_geometry` state.
 ///
 /// Host compositors ignore or clamp `set_window_geometry` committed before an
@@ -447,6 +488,7 @@ pub struct RemoteXdgToplevel {
     pub(crate) pending_close: bool,
     pub(crate) maximized: Option<bool>,
     pub(crate) fullscreen: Option<FullscreenState>,
+    pub(crate) pinned_fullscreen_output_id: Option<u32>,
     pending_fullscreen_request: Option<bool>,
     pub(crate) resize_pacer: DragResizePacer,
     pub(crate) desired_parent: Option<ClientSurface>,
@@ -470,6 +512,10 @@ pub struct RemoteXdgToplevel {
 }
 
 impl RemoteXdgToplevel {
+    pub(crate) fn has_host_toplevel_session(&self) -> bool {
+        self.host_toplevel_session.is_some()
+    }
+
     pub(crate) fn apply_parent_update(
         &mut self,
         desired_parent: Option<ClientSurface>,
@@ -498,6 +544,7 @@ impl RemoteXdgToplevel {
         qh: &QueueHandle<WprsClientState>,
         title_prefix: &str,
         client_fullscreen: bool,
+        pinned_fullscreen_output: Option<(u32, WlOutput)>,
     ) -> Result<Option<String>> {
         {
             let surface = surfaces.get(&surface_id).location(loc!())?;
@@ -578,25 +625,33 @@ impl RemoteXdgToplevel {
             }
         }
 
-        let pending_fullscreen_request = match toplevel_state.fullscreen {
-            Some(FullscreenState::Set(output_id)) => {
-                let output = output_id.and_then(|id| find_output(output_state, id));
-                local_window.set_fullscreen(output.as_ref());
-                Some(true)
-            },
-            Some(FullscreenState::Unset) => {
-                local_window.unset_fullscreen();
-                Some(false)
-            },
-            None if client_fullscreen => {
-                // Pass `None` for output so the host compositor applies
-                // fullscreen on the monitor restored by
-                // `xdg_session_manager_v1`.
-                local_window.set_fullscreen(None);
-                Some(true)
-            },
-            None => None,
-        };
+        let (pending_fullscreen_request, pinned_fullscreen_output_id) =
+            match toplevel_state.fullscreen {
+                Some(FullscreenState::Set(output_id)) => {
+                    let output = output_id.and_then(|id| find_output(output_state, id));
+                    local_window.set_fullscreen(output.as_ref());
+                    (Some(true), None)
+                },
+                Some(FullscreenState::Unset) => {
+                    local_window.unset_fullscreen();
+                    (Some(false), None)
+                },
+                None if client_fullscreen => {
+                    if host_toplevel_session.is_some() {
+                        // Pass `None` for output when `xdg_session_manager_v1` is
+                        // restoring placement so saved monitor placement is kept.
+                        local_window.set_fullscreen(None);
+                        (Some(true), None)
+                    } else if let Some((output_id, output)) = pinned_fullscreen_output {
+                        local_window.set_fullscreen(Some(&output));
+                        (Some(true), Some(output_id))
+                    } else {
+                        local_window.set_fullscreen(None);
+                        (Some(true), None)
+                    }
+                },
+                None => (None, None),
+            };
 
         let new_toplevel = Self {
             window_border: None,
@@ -614,6 +669,7 @@ impl RemoteXdgToplevel {
             pending_close: false,
             maximized: toplevel_state.maximized,
             fullscreen: toplevel_state.fullscreen,
+            pinned_fullscreen_output_id,
             pending_fullscreen_request,
             resize_pacer: DragResizePacer::default(),
             desired_parent,
@@ -726,11 +782,13 @@ impl RemoteXdgToplevel {
             self.fullscreen = fullscreen;
             match fullscreen {
                 Some(FullscreenState::Set(output_id)) => {
+                    self.pinned_fullscreen_output_id = None;
                     self.pending_fullscreen_request = Some(true);
                     let output = output_id.and_then(|id| find_output(output_state, id));
                     self.local_window.set_fullscreen(output.as_ref());
                 },
                 Some(FullscreenState::Unset) => {
+                    self.pinned_fullscreen_output_id = None;
                     self.pending_fullscreen_request = Some(false);
                     self.local_window.unset_fullscreen();
                 },
@@ -972,6 +1030,7 @@ impl RemoteXdgToplevel {
     pub(crate) fn reset_on_unmap(&mut self) {
         self.configured = false;
         self.post_restore_fullscreen_retried = false;
+        self.pinned_fullscreen_output_id = None;
         self.window_geometry.reset();
     }
 
@@ -1156,6 +1215,7 @@ impl RemoteXdgToplevel {
         qh: &QueueHandle<WprsClientState>,
         title_prefix: &str,
         client_fullscreen: bool,
+        pinned_fullscreen_output: Option<(u32, WlOutput)>,
         rebound_from_preserve: bool,
     ) -> Result<(bool, Option<String>)> {
         let registered_session_key = Self::set_role(
@@ -1172,6 +1232,7 @@ impl RemoteXdgToplevel {
             qh,
             title_prefix,
             client_fullscreen,
+            pinned_fullscreen_output,
         )
         .location(loc!())?;
         let icon_updated = Self::update(

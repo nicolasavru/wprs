@@ -22,6 +22,7 @@ use wprs_proto::serialization::DisconnectReason;
 use wprs_proto::time::BootTime;
 
 use super::ReconnectBackoff;
+use super::should_enter_standby;
 use super::should_preserve_windows_on_disconnect;
 use super::should_retry_disconnect;
 
@@ -109,6 +110,9 @@ fn verify_disconnect_retry_and_preserve_terminal_invariants() {
     let retry = should_retry_disconnect(auto_reconnect, &reason);
     let preserve =
         should_preserve_windows_on_disconnect(auto_reconnect, &reason, server_instance_id);
+    let standby_enabled: bool = kani::any();
+    let force: bool = kani::any();
+    let standby = should_enter_standby(standby_enabled, force, &reason);
 
     if is_terminal {
         assert!(!retry);
@@ -116,8 +120,17 @@ fn verify_disconnect_retry_and_preserve_terminal_invariants() {
     } else {
         assert_eq!(retry, auto_reconnect);
         assert_eq!(preserve, auto_reconnect && server_instance_id.is_some());
+        assert!(!standby);
     }
     if preserve {
         assert!(retry && server_instance_id.is_some());
+    }
+    if standby {
+        assert!(standby_enabled);
+        assert!(!retry);
+        assert!(
+            matches!(reason, DisconnectReason::Displaced)
+                || (!force && matches!(reason, DisconnectReason::AlreadyConnected))
+        );
     }
 }

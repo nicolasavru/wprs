@@ -677,4 +677,55 @@ fn fullscreen_control_protocol_and_info_compat() {
     assert_eq!(parsed.ungrab_chord, "");
     assert_eq!(parsed.shortcuts_inhibited_toplevels, 0);
     assert_eq!(parsed.escaped_toplevels, 0);
+    assert!(!parsed.standby);
+    assert_eq!(parsed.output_count, 0);
+}
+
+#[test]
+fn reattach_control_protocol_roundtrip() {
+    assert_eq!(
+        serde_json::from_str::<WprscControlRequest>(r#"{"cmd":"reattach"}"#).unwrap(),
+        WprscControlRequest::Reattach { force: None }
+    );
+    for (req, expected_json) in [
+        (
+            WprscControlRequest::Reattach { force: None },
+            r#"{"cmd":"reattach"}"#,
+        ),
+        (
+            WprscControlRequest::Reattach { force: Some(true) },
+            r#"{"cmd":"reattach","force":true}"#,
+        ),
+        (
+            WprscControlRequest::Reattach { force: Some(false) },
+            r#"{"cmd":"reattach","force":false}"#,
+        ),
+    ] {
+        let encoded = serde_json::to_string(&req).unwrap();
+        assert_eq!(encoded, expected_json);
+        assert_eq!(
+            serde_json::from_str::<WprscControlRequest>(&encoded).unwrap(),
+            req
+        );
+    }
+
+    for (state, expected_json) in [
+        (ReattachState::Reattaching, r#"{"state":"reattaching"}"#),
+        (
+            ReattachState::AlreadyConnected,
+            r#"{"state":"already_connected"}"#,
+        ),
+        (
+            ReattachState::AlreadyConnecting,
+            r#"{"state":"already_connecting"}"#,
+        ),
+    ] {
+        let resp = ReattachResponse { state };
+        let encoded = serde_json::to_string(&resp).unwrap();
+        assert_eq!(encoded, expected_json);
+        assert_eq!(
+            serde_json::from_str::<ReattachResponse>(&encoded).unwrap(),
+            resp
+        );
+    }
 }

@@ -586,7 +586,13 @@ impl WprscNode {
         options: ClientOptions,
         mut reconnect_config: ReconnectConfig,
     ) -> std::result::Result<(Self, Client), DisconnectReason> {
-        let (serializer, initial_retry_reason) = match connect_client_with_fallback(
+        enum InitialStart {
+            Connected,
+            Reconnecting(DisconnectReason),
+            Standby(DisconnectReason),
+        }
+
+        let (serializer, initial_start) = match connect_client_with_fallback(
             &reconnect_config.endpoint,
             reconnect_config.fallback_endpoint.as_ref(),
             reconnect_config.allow_insecure_tcp,
@@ -595,10 +601,23 @@ impl WprscNode {
         ) {
             Ok((serializer, active_endpoint)) => {
                 reconnect_config.endpoint = active_endpoint;
-                (serializer, None)
+                (serializer, InitialStart::Connected)
             },
-            Err(reason) if should_retry_disconnect(reconnect_config.auto_reconnect, &reason) => {
-                (Serializer::new_disconnected_client(), Some(reason))
+            Err(reason) if should_retry_disconnect(reconnect_config.auto_reconnect, &reason) => (
+                Serializer::new_disconnected_client(),
+                InitialStart::Reconnecting(reason),
+            ),
+            Err(reason)
+                if wprsc::client::should_enter_standby(
+                    reconnect_config.standby_on_displace,
+                    reconnect_config.connect_options.force,
+                    &reason,
+                ) =>
+            {
+                (
+                    Serializer::new_disconnected_client(),
+                    InitialStart::Standby(reason),
+                )
             },
             Err(reason) => return Err(reason),
         };
@@ -637,12 +656,15 @@ impl WprscNode {
             .take_decode_result_channel()
             .expect("WprsClientState missing decode result channel.");
 
-        match initial_retry_reason {
-            None => state
+        match initial_start {
+            InitialStart::Connected => state
                 .start_connected_transport(reconnect_config, None, BootTime::now())
                 .expect("start_connected_transport failed."),
-            Some(reason) => {
+            InitialStart::Reconnecting(reason) => {
                 state.start_reconnecting_transport(reconnect_config, None, reason, BootTime::now());
+            },
+            InitialStart::Standby(reason) => {
+                state.start_standby_transport(reconnect_config, None, reason);
             },
         }
 
@@ -1410,7 +1432,7 @@ impl E2eHarness {
         bind_endpoint: &TransportEndpoint,
         options: ClientOptions,
         auto_reconnect: bool,
-        mut host: MockHost,
+        host: MockHost,
         initial_backoff: Duration,
         server_state_dir: Option<PathBuf>,
         allow_local_shm: bool,
@@ -1448,11 +1470,94 @@ impl E2eHarness {
                 video_only: false,
             },
             auto_reconnect,
+            standby_on_displace: false,
+            on_displace_command: None,
+            control_socket_path: None,
             initial_backoff,
             max_backoff: initial_backoff.max(Duration::from_millis(100)),
             stability_window: Duration::from_secs(5),
             heartbeat_interval: Duration::from_secs(60),
         };
+        Self::finish_auto_reconnect_harness(
+            temp_dir,
+            server,
+            endpoint,
+            app,
+            host,
+            options,
+            reconnect_config,
+            expected_mode,
+            expected_tile_cache_l2,
+        )
+    }
+
+    pub fn with_standby_on_displace(
+        tag: &str,
+        options: ClientOptions,
+        on_displace_command: Option<String>,
+        control_socket_path: Option<PathBuf>,
+    ) -> Self {
+        let temp_dir = TempSocketDir::new(tag);
+        let expected_mode = options.compression_mode;
+        let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
+        let bind_endpoint = TransportEndpoint::Unix(temp_dir.path().join("wprs.sock"));
+        let server = WprsdNode::new_at_endpoint_with_options_and_state_dir(
+            &bind_endpoint,
+            ServerOptions::default(),
+            None,
+        );
+        let endpoint = server.local_endpoint();
+        let (server_app_sock, client_app_sock) =
+            UnixStream::pair().expect("Failed to create UnixStream pair for app <-> wprsd.");
+        server.insert_app_client(server_app_sock);
+        let app = RemoteApp::from_socket(client_app_sock, temp_dir.path().to_path_buf());
+        let reconnect_config = ReconnectConfig {
+            endpoint: endpoint.clone(),
+            fallback_endpoint: None,
+            allow_insecure_tcp: false,
+            quic_dialer: None,
+            connect_options: ClientConnectOptions {
+                force: true,
+                tile_cache_l2: options.tile_cache_l2.clamped(),
+                cache_resume: TileCacheResumeToken::NONE,
+                allow_local_shm: false,
+                supported_video_codecs: video::supported_video_codecs(),
+                video_only: false,
+            },
+            auto_reconnect: true,
+            standby_on_displace: true,
+            on_displace_command,
+            control_socket_path,
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(100),
+            stability_window: Duration::from_secs(5),
+            heartbeat_interval: Duration::from_secs(60),
+        };
+        Self::finish_auto_reconnect_harness(
+            temp_dir,
+            server,
+            endpoint,
+            app,
+            MockHost::new(),
+            options,
+            reconnect_config,
+            expected_mode,
+            expected_tile_cache_l2,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_auto_reconnect_harness(
+        temp_dir: TempSocketDir,
+        server: WprsdNode,
+        endpoint: TransportEndpoint,
+        app: RemoteApp,
+        mut host: MockHost,
+        options: ClientOptions,
+        reconnect_config: ReconnectConfig,
+        expected_mode: CompressionMode,
+        expected_tile_cache_l2: TileCacheConfig,
+    ) -> Self {
         let (client, host_client) =
             WprscNode::connect_with_reconnect_config(&mut host, options, reconnect_config)
                 .expect("wprsc connect_with_reconnect_config failed.");

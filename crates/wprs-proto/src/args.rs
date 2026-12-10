@@ -1840,12 +1840,46 @@ pub fn debug_overlay() -> impl Parser<Option<bool>> {
 
 pub fn fullscreen() -> impl Parser<Option<bool>> {
     let enable = bpaf::long("fullscreen")
-        .help("Request fullscreen for remote toplevel windows while preserving host session per-monitor placement (default false).")
+        .help("Request fullscreen for remote toplevel windows, pinning across host outputs in layout order (default false).")
         .req_flag(true);
     let disable = bpaf::long("no-fullscreen")
         .help("Do not request fullscreen for remote toplevel windows by default.")
         .req_flag(false);
     bpaf::construct!([enable, disable]).optional()
+}
+
+pub fn inhibit_shortcuts() -> impl Parser<Option<bool>> {
+    let enable = bpaf::long("inhibit-shortcuts")
+        .help("Request host zwp_keyboard_shortcuts_inhibit_v1 for remote toplevel windows by default (default false; press --ungrab-chord to escape).")
+        .req_flag(true);
+    let disable = bpaf::long("no-inhibit-shortcuts")
+        .help("Do not request host zwp_keyboard_shortcuts_inhibit_v1 automatically for remote toplevels.")
+        .req_flag(false);
+    bpaf::construct!([enable, disable]).optional()
+}
+
+pub fn standby_on_displace() -> impl Parser<Option<bool>> {
+    let enable = bpaf::long("standby-on-displace")
+        .help("Stay alive in idle standby when displaced by another wprsc client instead of exiting, reclaiming on host unlock or `wprs ctl reattach` (default false).")
+        .req_flag(true);
+    let disable = bpaf::long("no-standby-on-displace")
+        .help("Exit cleanly when displaced by another wprsc client (default).")
+        .req_flag(false);
+    bpaf::construct!([enable, disable]).optional()
+}
+
+pub fn on_displace_command() -> impl Parser<Option<Option<String>>> {
+    bpaf::long("on-displace-command")
+        .argument::<String>("PATH")
+        .help("Optional executable invoked without a shell when --standby-on-displace enters standby (receives WPRS_CONTROL_SOCKET in env; useful for locking the host session).")
+        .parse(|s| {
+            if s.is_empty() || s.contains('\0') {
+                bail!("Invalid --on-displace-command: expected a non-empty executable path without NUL bytes.");
+            }
+            Ok(s)
+        })
+        .optional()
+        .map(|cmd| cmd.map(Some))
 }
 
 /// Modifier set required for a modifier+key [`UngrabChord`].

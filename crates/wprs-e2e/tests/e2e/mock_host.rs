@@ -6763,6 +6763,10 @@ impl MockHost {
     }
 
     pub fn add_extra_output(&mut self, name: &str) -> (Output, GlobalId) {
+        self.add_extra_output_at(name, (1920, 0))
+    }
+
+    pub fn add_extra_output_at(&mut self, name: &str, location: (i32, i32)) -> (Output, GlobalId) {
         let output = Output::new(
             name.to_string(),
             PhysicalProperties {
@@ -6781,7 +6785,7 @@ impl MockHost {
             Some(mode),
             Some(Transform::Normal),
             Some(OutputScale::Integer(1)),
-            Some((1920, 0).into()),
+            Some(location.into()),
         );
         output.set_preferred(mode);
         let global = output.create_global::<MockHostState>(&self.display.handle());

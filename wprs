@@ -24,6 +24,7 @@ import tempfile
 import time
 from types import TracebackType
 from typing import Any, TextIO, TypeVar, overload
+from xml.sax import saxutils
 
 
 original_excepthook = sys.excepthook
@@ -65,6 +66,29 @@ def _positive_int(arg: str) -> int:
     )
   else:
     return value
+
+
+def _non_negative_int(arg: str) -> int:
+  try:
+    value = int(arg)
+  except ValueError as ex:
+    raise argparse.ArgumentTypeError(
+        f'Expected a non-negative integer, got {arg!r}.'
+    ) from ex
+
+  if value < 0:
+    raise argparse.ArgumentTypeError(
+        f'Expected a non-negative integer, got {arg!r}.'
+    )
+  else:
+    return value
+
+
+def _desktop_outputs_arg(arg: str) -> int | str:
+  if arg.strip().lower() == 'auto':
+    return 'auto'
+  else:
+    return _positive_int(arg)
 
 
 def _positive_float(arg: str) -> float:
@@ -2106,6 +2130,20 @@ def _wprsc_args_without_fullscreen(wprsc_args: Sequence[str]) -> list[str]:
   return [tok for tok in wprsc_args if tok != '--fullscreen']
 
 
+def _wprsc_args_with_inhibit_shortcuts(wprsc_args: Sequence[str]) -> list[str]:
+  if '--inhibit-shortcuts' in wprsc_args or '--no-inhibit-shortcuts' in wprsc_args:
+    return list(wprsc_args)
+  else:
+    return list(wprsc_args) + ['--inhibit-shortcuts']
+
+
+def _wprsc_args_has_title_prefix(wprsc_args: Sequence[str]) -> bool:
+  return any(
+      tok == '--title-prefix' or tok.startswith('--title-prefix=')
+      for tok in wprsc_args
+  )
+
+
 def maybe_start_wprsc(
     args: argparse.Namespace,
     *,
@@ -2131,21 +2169,57 @@ def maybe_start_wprsc(
     socket_args.append('--allow-insecure-tcp')
 
   is_desktop = getattr(args, 'subcommands', None) == 'desktop'
-  request_fullscreen = is_desktop and bool(getattr(args, 'fullscreen', False))
   fullscreen_explicit = is_desktop and bool(
       getattr(args, 'desktop_fullscreen_explicit', False)
   )
+  if is_desktop:
+    if fullscreen_explicit:
+      request_fullscreen = bool(getattr(args, 'fullscreen', False))
+    else:
+      request_fullscreen = bool(getattr(args, 'fullscreen', True)) and (
+          '--no-fullscreen' not in args.wprsc_args
+      )
+  else:
+    request_fullscreen = False
+
   title_prefix = get_title_prefix(args)
+  if (
+      is_desktop
+      and not title_prefix
+      and not getattr(args, 'cli_title_prefix_explicit', False)
+      and not _wprsc_args_has_title_prefix(args.wprsc_args)
+  ):
+    desktop_title_prefix = ['--title-prefix=']
+  else:
+    desktop_title_prefix = title_prefix
+
+  desktop_wprsc_args = (
+      _wprsc_args_with_inhibit_shortcuts(args.wprsc_args)
+      if is_desktop
+      else list(args.wprsc_args)
+  )
   base_cmd = (
       [args.wprsc_path] + list(args.wprsc_args) + title_prefix + socket_args
   )
   fullscreen_cmd = (
       [args.wprsc_path]
+      + _wprsc_args_with_fullscreen(desktop_wprsc_args)
+      + desktop_title_prefix
+      + socket_args
+  )
+  no_fullscreen_cmd = (
+      [args.wprsc_path]
+      + _wprsc_args_without_fullscreen(desktop_wprsc_args)
+      + desktop_title_prefix
+      + socket_args
+  )
+  legacy_fullscreen_cmd = (
+      [args.wprsc_path]
       + _wprsc_args_with_fullscreen(args.wprsc_args)
       + title_prefix
       + socket_args
   )
-  no_fullscreen_cmd = (
+  legacy_no_fullscreen_cmd = (
       [args.wprsc_path]
       + _wprsc_args_without_fullscreen(args.wprsc_args)
       + title_prefix
@@ -2155,6 +2229,8 @@ def maybe_start_wprsc(
     launch_cmd = fullscreen_cmd
   elif fullscreen_explicit:
     launch_cmd = no_fullscreen_cmd
+  elif is_desktop:
+    launch_cmd = no_fullscreen_cmd
   else:
     launch_cmd = base_cmd
 
@@ -2162,7 +2238,14 @@ def maybe_start_wprsc(
   session_entry = find_session_by_hash(dest_hash)
   expected_env = wprsc_env(args.wprsc_wayland_debug)
   reusable_cmds = (
-      (launch_cmd, base_cmd, fullscreen_cmd, no_fullscreen_cmd)
+      (
+          launch_cmd,
+          base_cmd,
+          fullscreen_cmd,
+          no_fullscreen_cmd,
+          legacy_fullscreen_cmd,
+          legacy_no_fullscreen_cmd,
+      )
       if is_desktop
       else (launch_cmd,)
   )
@@ -4447,10 +4530,14 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
     else:
       caps_str = 'not received'
 
+    standby_suffix = (
+        '  standby=True' if client_info.get('standby') is True else ''
+    )
     lines.append(
         f'  pid={client_info.get("pid")}'
         f'  connected={client_info.get("connected")}'
         f'  transport_closed={client_info.get("transport_closed")}'
+        f'{standby_suffix}'
         f'  local_fd={client_info.get("local_fd_channel_active")}'
         f'  locked={client_info.get("session_locked")}'
     )
@@ -4979,6 +5066,45 @@ def run_ctl(args: argparse.Namespace) -> int:
         print(f'fullscreen: {state}{suffix}')
       else:
         print(f'fullscreen: {parsed_reply}')
+
+      return 0
+
+  elif args.ctl_action == 'reattach':
+    payload: dict[str, Any] = {
+        'cmd': 'reattach',
+        'force': bool(args.reattach_force),
+    }
+    try:
+      raw_reply = _send_control_request(ctrl_sock, payload, timeout_s=10.0)
+    except FileNotFoundError:
+      attach_cmd = f'wprs attach {shlex.quote(args.destination)}'
+      print(
+          f'No active wprsc control socket found at {ctrl_sock} for'
+          f' {args.destination!r}. Run `{attach_cmd}` first.',
+          file=sys.stderr,
+      )
+      return 1
+    except (OSError, RuntimeError, ValueError) as ex:
+      print(
+          f'Failed to reattach on {ctrl_sock}: {ex}',
+          file=sys.stderr,
+      )
+      return 1
+    else:
+      try:
+        parsed_reply = json.loads(raw_reply)
+      except ValueError:
+        print(f'reattach: {raw_reply}')
+        return 0
+
+      if args.json:
+        print(json.dumps(parsed_reply))
+      elif isinstance(parsed_reply, Mapping) and isinstance(
+          parsed_reply.get('state'), str
+      ):
+        print(f'reattach: {parsed_reply["state"]}')
+      else:
+        print(f'reattach: {parsed_reply}')
 
       return 0
 
@@ -7032,23 +7158,115 @@ def _apply_desktop_launch_env(
   return env
 
 
+def detect_local_output_count(
+    ctrl_sock: str | None = None,
+    *,
+    drm_sysfs_dir: str = '/sys/class/drm',
+    which_fn: Callable[[str], str | None] | None = None,
+) -> int:
+  """Detects the number of active local monitors (`>= 1`).
+
+  Probes in order:
+  1. An active local `wprsc` control socket (`WprscInfo.output_count`), which
+     reads the live Wayland `wl_output` registry directly on any compositor.
+  2. `wlr-randr --json` (wlroots compositors such as `labwc` and `sway`).
+  3. Linux DRM sysfs (`/sys/class/drm/card*-*/status`, ignoring writeback).
+  4. Fallback `1` when none of the above report active outputs.
+  """
+  if ctrl_sock:
+    try:
+      raw_info = _send_control_request(
+          ctrl_sock,
+          {'cmd': 'info', 'include_server': False},
+          timeout_s=2.0,
+      )
+      parsed = json.loads(raw_info)
+    except (OSError, RuntimeError, ValueError):
+      parsed = None
+
+    if isinstance(parsed, Mapping):
+      count = parsed.get('output_count')
+      if isinstance(count, int) and not isinstance(count, bool) and count >= 1:
+        return count
+
+  lookup = shutil.which if which_fn is None else which_fn
+  wlr_randr = lookup('wlr-randr')
+  if wlr_randr is not None:
+    try:
+      proc = subprocess.run(
+          [wlr_randr, '--json'],
+          capture_output=True,
+          text=True,
+          timeout=2.0,
+      )
+    except (OSError, subprocess.SubprocessError):
+      proc = None
+
+    if proc is not None and proc.returncode == 0:
+      try:
+        outputs_json = json.loads(proc.stdout)
+      except ValueError:
+        outputs_json = None
+
+      if isinstance(outputs_json, list):
+        enabled_count = sum(
+            1
+            for entry in outputs_json
+            if isinstance(entry, Mapping) and entry.get('enabled', True) is True
+        )
+        if enabled_count >= 1:
+          return enabled_count
+
+  if os.path.isdir(drm_sysfs_dir):
+    connected = 0
+    try:
+      entries = sorted(os.listdir(drm_sysfs_dir))
+    except OSError:
+      entries = []
+
+    for entry in entries:
+      if not entry.startswith('card') or '-' not in entry:
+        continue
+
+      if 'writeback' in entry.lower():
+        continue
+
+      status_path = os.path.join(drm_sysfs_dir, entry, 'status')
+      try:
+        with open(status_path, 'r', encoding='utf-8') as f:
+          status = f.read().strip().lower()
+      except OSError:
+        continue
+
+      if status == 'connected':
+        connected += 1
+
+    if connected >= 1:
+      return connected
+
+  return 1
+
+
 def _parse_desktop_outputs_env(raw_outputs: str) -> int:
   stripped = raw_outputs.strip()
   if not stripped:
     return 1
+
+  if stripped.lower() == 'auto':
+    return detect_local_output_count()
 
   try:
     value = int(stripped)
   except ValueError as ex:
     raise ValueError(
         f'Invalid WPRS_DESKTOP_OUTPUTS={raw_outputs!r}: expected a positive'
-        ' integer.'
+        " integer or 'auto'."
     ) from ex
 
   if value < 1:
     raise ValueError(
         f'Invalid WPRS_DESKTOP_OUTPUTS={raw_outputs!r}: expected a positive'
-        ' integer.'
+        " integer or 'auto'."
     )
   else:
     return value
@@ -7624,23 +7842,681 @@ def run_desktop(args: argparse.Namespace) -> int:
   if args.stop:
     return run_remote_command(args, _build_remote_desktop_stop_cmd(), {})
 
-  if args.de == 'niri' and args.outputs > 1:
+  attach(args)
+  if args.outputs == 'auto':
+    resolved_outputs = detect_local_output_count(
+        ctrl_sock=get_wprs_control_socket_path(args)
+    )
+  else:
+    resolved_outputs = int(args.outputs)
+
+  if args.de == 'niri' and resolved_outputs > 1:
     print(
         'Warning: Nested niri opens a single winit output unless configured in'
-        f' niri config; requested --outputs={args.outputs} cannot be enforced'
-        ' via CLI/env.',
+        f' niri config; requested --outputs={resolved_outputs} cannot be'
+        ' enforced via CLI/env.',
         file=sys.stderr,
     )
 
-  attach(args)
   start_cmd = _build_remote_desktop_start_cmd(
       args.de,
       de_explicit=bool(getattr(args, 'desktop_de_explicit', False)),
-      outputs=args.outputs,
+      outputs=resolved_outputs,
       outputs_explicit=bool(getattr(args, 'desktop_outputs_explicit', False)),
       wayland_display=args.wprsd_wayland_display,
   )
   return run_remote_command(args, start_cmd, {})
+
+
+_PORTABLE_DEFAULT_REATTACH_CHORD = 'C-A-S-r'
+_PORTABLE_DEFAULT_LOCK_CHORD = 'C-A-S-l'
+_PORTABLE_DEFAULT_LOGOUT_CHORD = 'C-A-S-q'
+_PORTABLE_DEFAULT_DPMS_TIMEOUT_S = 300
+_PORTABLE_DEFAULT_LOCK_TIMEOUT_S = 600
+_PORTABLE_LOCKER_CANDIDATES = ('swaylock', 'waylock', 'gtklock', 'hyprlock')
+_PORTABLE_CHORD_RE = re.compile(r'^[A-Za-z0-9_+:-]+$')
+
+
+def _validate_labwc_chord(chord: str, label: str) -> str:
+  cleaned = chord.strip()
+  if not cleaned or not _PORTABLE_CHORD_RE.match(cleaned):
+    raise ValueError(
+        f'Invalid {label}={chord!r}: expected a labwc keybind chord such as'
+        f' {_PORTABLE_DEFAULT_REATTACH_CHORD!r}.'
+    )
+  else:
+    return cleaned
+
+
+def _load_portable_session_env_file(path: str) -> dict[str, str]:
+  """Reads optional KEY=VALUE defaults from `portable-session.env`."""
+  if not os.path.isfile(path):
+    return {}
+
+  values: dict[str, str] = {}
+  with open(path, 'r', encoding='utf-8') as f:
+    for raw_line in f:
+      line = raw_line.strip()
+      if not line or line.startswith('#') or '=' not in line:
+        continue
+
+      key, raw_val = line.split('=', 1)
+      key = key.strip()
+      val = raw_val.strip()
+      if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        val = val[1:-1]
+
+      if key:
+        values[key] = val
+
+  return values
+
+
+def _default_portable_session_env_path() -> str:
+  xdg_config_home = os.getenv('XDG_CONFIG_HOME')
+  base = (
+      xdg_config_home
+      if xdg_config_home
+      else os.path.join(os.path.expanduser('~'), '.config')
+  )
+  return os.path.join(base, 'wprs', 'portable-session.env')
+
+
+def _default_portable_control_socket() -> str:
+  return os.path.join(local_wprsd_socket_dir(), 'wprsc-portable-ctrl.sock')
+
+
+def render_labwc_kiosk_rc_xml(
+    *,
+    reattach_cmd: str,
+    lock_cmd: str,
+    reattach_chord: str = _PORTABLE_DEFAULT_REATTACH_CHORD,
+    lock_chord: str = _PORTABLE_DEFAULT_LOCK_CHORD,
+    logout_chord: str = _PORTABLE_DEFAULT_LOGOUT_CHORD,
+) -> str:
+  """Renders a minimal `labwc` kiosk `rc.xml` with WM keybinds stripped."""
+  reattach_key = _validate_labwc_chord(reattach_chord, '--reattach-chord')
+  lock_key = _validate_labwc_chord(lock_chord, '--lock-chord')
+  logout_key = _validate_labwc_chord(logout_chord, '--logout-chord')
+  if len({reattach_key, lock_key, logout_key}) != 3:
+    raise ValueError(
+        'Portable session chords (--reattach-chord, --lock-chord,'
+        ' --logout-chord) must be distinct.'
+    )
+
+  reattach_xml = saxutils.escape(reattach_cmd)
+  lock_xml = saxutils.escape(lock_cmd)
+  return (
+      '<?xml version="1.0"?>\n'
+      '<openbox_config xmlns="http://openbox.org/3.4/rc">\n'
+      '  <core>\n'
+      '    <decoration>server</decoration>\n'
+      '  </core>\n'
+      '  <keyboard default="no">\n'
+      f'    <keybind key="{saxutils.escape(reattach_key)}">\n'
+      '      <action name="Execute">\n'
+      f'        <command>{reattach_xml}</command>\n'
+      '      </action>\n'
+      '    </keybind>\n'
+      f'    <keybind key="{saxutils.escape(lock_key)}">\n'
+      '      <action name="Execute">\n'
+      f'        <command>{lock_xml}</command>\n'
+      '      </action>\n'
+      '    </keybind>\n'
+      f'    <keybind key="{saxutils.escape(logout_key)}">\n'
+      '      <action name="Exit" />\n'
+      '    </keybind>\n'
+      '  </keyboard>\n'
+      '  <mouse default="no">\n'
+      '    <context name="Client">\n'
+      '      <mousebind button="Left" action="Press">\n'
+      '        <action name="Focus" />\n'
+      '        <action name="Raise" />\n'
+      '      </mousebind>\n'
+      '    </context>\n'
+      '  </mouse>\n'
+      '</openbox_config>\n'
+  )
+
+
+def render_labwc_kiosk_autostart(
+    *,
+    lock_cmd: str,
+    dpms_timeout_s: int = _PORTABLE_DEFAULT_DPMS_TIMEOUT_S,
+    lock_timeout_s: int = _PORTABLE_DEFAULT_LOCK_TIMEOUT_S,
+) -> str:
+  """Renders the `labwc` kiosk `autostart` script (`kanshi` + `swayidle`)."""
+  lines = [
+      '#!/bin/sh',
+      'if command -v kanshi >/dev/null 2>&1; then',
+      '  kanshi >/dev/null 2>&1 &',
+      'fi',
+  ]
+  swayidle_args: list[str] = ['swayidle', '-w']
+  if lock_timeout_s > 0:
+    swayidle_args.extend(['timeout', str(lock_timeout_s), lock_cmd])
+
+  swayidle_args.extend(['before-sleep', lock_cmd, 'lock', lock_cmd])
+  quoted_swayidle = ' '.join(shlex.quote(tok) for tok in swayidle_args)
+  lines.append('if command -v swayidle >/dev/null 2>&1; then')
+  if dpms_timeout_s > 0:
+    lines.append('  if command -v wlopm >/dev/null 2>&1; then')
+    lines.append(
+        f'    {quoted_swayidle}'
+        f' timeout {dpms_timeout_s} {shlex.quote("wlopm --off *")}'
+        f' resume {shlex.quote("wlopm --on *")}'
+        ' >/dev/null 2>&1 &'
+    )
+    lines.append('  else')
+    lines.append(f'    {quoted_swayidle} >/dev/null 2>&1 &')
+    lines.append('  fi')
+  else:
+    lines.append(f'  {quoted_swayidle} >/dev/null 2>&1 &')
+
+  lines.append('fi')
+  return '\n'.join(lines) + '\n'
+
+
+def resolve_portable_locker(
+    lock_cmd: str | None = None,
+    *,
+    which_fn: Callable[[str], str | None] | None = None,
+) -> tuple[list[str], bool] | None:
+  """Resolves the host locker command and whether it blocks until unlock.
+
+  Returns:
+    `(argv, is_foreground_locker)` or `None` when no locker is available.
+  """
+  if lock_cmd is not None:
+    _validate_non_empty_no_ctrl(lock_cmd, '--lock-cmd')
+    argv = shlex.split(lock_cmd)
+    if not argv:
+      raise ValueError('--lock-cmd must contain at least one command token.')
+    else:
+      return (argv, True)
+
+  lookup = shutil.which if which_fn is None else which_fn
+  for candidate in _PORTABLE_LOCKER_CANDIDATES:
+    resolved = lookup(candidate)
+    if resolved is not None:
+      return ([resolved], True)
+
+  loginctl = lookup('loginctl')
+  if loginctl is not None:
+    return ([loginctl, 'lock-session'], False)
+  else:
+    return None
+
+
+def _write_private_text_file(path: str, content: str, mode: int) -> None:
+  if os.path.islink(path):
+    raise RuntimeError(f'Refusing to write through symlink {path!r}.')
+
+  parent = os.path.dirname(path) or '.'
+  fd, tmp_path = tempfile.mkstemp(prefix='.wprs-portable-', dir=parent)
+  try:
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+      f.write(content)
+
+    os.chmod(tmp_path, mode)
+    os.replace(tmp_path, path)
+  except BaseException:
+    try:
+      os.unlink(tmp_path)
+    except OSError:
+      pass
+
+    raise
+
+
+def write_portable_labwc_config(
+    config_dir: str,
+    *,
+    wprs_bin: str,
+    ctrl_sock: str,
+    lock_cmd_override: str | None = None,
+    reattach_chord: str = _PORTABLE_DEFAULT_REATTACH_CHORD,
+    lock_chord: str = _PORTABLE_DEFAULT_LOCK_CHORD,
+    logout_chord: str = _PORTABLE_DEFAULT_LOGOUT_CHORD,
+    dpms_timeout_s: int = _PORTABLE_DEFAULT_DPMS_TIMEOUT_S,
+    lock_timeout_s: int = _PORTABLE_DEFAULT_LOCK_TIMEOUT_S,
+) -> tuple[str, str, str]:
+  """Generates `rc.xml`, `autostart`, and `on-displace` helper in `config_dir`."""
+  if os.path.islink(config_dir):
+    raise RuntimeError(
+        f'Refusing to use symlink portable session directory {config_dir!r}.'
+    )
+
+  os.makedirs(config_dir, mode=0o700, exist_ok=True)
+  os.chmod(config_dir, 0o700)
+
+  reattach_argv = [
+      wprs_bin,
+      'portable-session',
+      '--reattach',
+      f'--control-socket={ctrl_sock}',
+  ]
+  lock_argv = [
+      wprs_bin,
+      'portable-session',
+      '--lock',
+      f'--control-socket={ctrl_sock}',
+  ]
+  on_displace_argv = [
+      wprs_bin,
+      'portable-session',
+      '--on-displace',
+      f'--control-socket={ctrl_sock}',
+  ]
+  if lock_cmd_override is not None:
+    lock_argv.append(f'--lock-cmd={lock_cmd_override}')
+    on_displace_argv.append(f'--lock-cmd={lock_cmd_override}')
+
+  reattach_cmd_str = ' '.join(shlex.quote(tok) for tok in reattach_argv)
+  lock_cmd_str = ' '.join(shlex.quote(tok) for tok in lock_argv)
+  on_displace_cmd_str = ' '.join(shlex.quote(tok) for tok in on_displace_argv)
+
+  rc_path = os.path.join(config_dir, 'rc.xml')
+  autostart_path = os.path.join(config_dir, 'autostart')
+  on_displace_path = os.path.join(config_dir, 'on-displace')
+
+  _write_private_text_file(
+      rc_path,
+      render_labwc_kiosk_rc_xml(
+          reattach_cmd=reattach_cmd_str,
+          lock_cmd=lock_cmd_str,
+          reattach_chord=reattach_chord,
+          lock_chord=lock_chord,
+          logout_chord=logout_chord,
+      ),
+      0o600,
+  )
+  _write_private_text_file(
+      autostart_path,
+      render_labwc_kiosk_autostart(
+          lock_cmd=lock_cmd_str,
+          dpms_timeout_s=dpms_timeout_s,
+          lock_timeout_s=lock_timeout_s,
+      ),
+      0o700,
+  )
+  _write_private_text_file(
+      on_displace_path,
+      f'#!/bin/sh\nexec {on_displace_cmd_str}\n',
+      0o700,
+  )
+  return (rc_path, autostart_path, on_displace_path)
+
+
+def _portable_reattach(ctrl_sock: str) -> int:
+  try:
+    raw_reply = _send_control_request(
+        ctrl_sock,
+        {'cmd': 'reattach', 'force': True},
+        timeout_s=10.0,
+    )
+  except (OSError, RuntimeError, ValueError) as ex:
+    print(
+        f'Failed to reattach portable session on {ctrl_sock}: {ex}',
+        file=sys.stderr,
+    )
+    return 1
+  else:
+    try:
+      parsed = json.loads(raw_reply)
+    except ValueError:
+      print(f'reattach: {raw_reply}')
+      return 0
+
+    if isinstance(parsed, Mapping) and isinstance(parsed.get('state'), str):
+      print(f'reattach: {parsed["state"]}')
+    else:
+      print(f'reattach: {parsed}')
+
+    return 0
+
+
+def _portable_lock_and_reattach(
+    ctrl_sock: str,
+    lock_cmd_override: str | None = None,
+    *,
+    which_fn: Callable[[str], str | None] | None = None,
+) -> int:
+  resolved = resolve_portable_locker(lock_cmd_override, which_fn=which_fn)
+  if resolved is None:
+    print(
+        'No host Wayland screen locker found (swaylock, waylock, gtklock,'
+        ' hyprlock, or loginctl); wprsc remains in standby until reattached.',
+        file=sys.stderr,
+    )
+    return 0
+
+  locker_argv, is_foreground = resolved
+  proc = subprocess.run(locker_argv)
+  if not is_foreground:
+    # Non-blocking `loginctl lock-session` relies on wprsc's SessionLockMonitor
+    # receiving the D-Bus Unlock signal to reclaim standby automatically.
+    return proc.returncode
+
+  if proc.returncode != 0:
+    print(
+        f'Host screen locker exited with status {proc.returncode}; leaving'
+        ' wprsc in standby without auto-reattach.',
+        file=sys.stderr,
+    )
+    return proc.returncode
+  else:
+    return _portable_reattach(ctrl_sock)
+
+
+def _ensure_local_wprsd_ready(
+    sock_path: str,
+    *,
+    which_fn: Callable[[str], str | None] | None = None,
+) -> None:
+  if os.path.exists(sock_path):
+    return
+
+  lookup = shutil.which if which_fn is None else which_fn
+  systemctl = lookup('systemctl')
+  if systemctl is not None:
+    sd_state = subprocess.run(
+        [systemctl, '--user', 'is-system-running'],
+        capture_output=True,
+        text=True,
+    )
+    if sd_state.stdout.strip() in ('running', 'degraded', 'starting'):
+      load_state = subprocess.run(
+          [
+              systemctl,
+              '--user',
+              'show',
+              '-p',
+              'LoadState',
+              '--value',
+              'wprsd.socket',
+          ],
+          capture_output=True,
+          text=True,
+      )
+      if load_state.stdout.strip() == 'loaded':
+        subprocess.run(
+            [systemctl, '--user', 'start', 'wprsd.socket'],
+            check=True,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+          if os.path.exists(sock_path):
+            return
+
+          time.sleep(0.05)
+
+  if not os.path.exists(sock_path):
+    raise FileNotFoundError(
+        f'Local wprsd socket not found at {sock_path}. Enable or start'
+        ' wprsd.socket (`systemctl --user enable --now wprsd.socket`) or start'
+        ' `wprsd` first.'
+    )
+
+
+def _wait_for_wprsc_output_count(
+    ctrl_sock: str,
+    proc: subprocess.Popen[Any],
+    timeout_s: float = 5.0,
+) -> int:
+  deadline = time.monotonic() + timeout_s
+  while time.monotonic() < deadline:
+    if proc.poll() is not None:
+      break
+
+    if os.path.exists(ctrl_sock):
+      try:
+        raw_info = _send_control_request(
+            ctrl_sock,
+            {'cmd': 'info', 'include_server': False},
+            timeout_s=1.0,
+        )
+        parsed = json.loads(raw_info)
+      except (OSError, RuntimeError, ValueError):
+        parsed = None
+
+      if isinstance(parsed, Mapping):
+        count = parsed.get('output_count')
+        if isinstance(count, int) and not isinstance(count, bool) and count >= 1:
+          return count
+
+    time.sleep(0.05)
+
+  return detect_local_output_count(ctrl_sock=ctrl_sock)
+
+
+def _resolve_portable_wprs_bin(explicit: str | None) -> str:
+  if explicit is not None:
+    _validate_non_empty_no_ctrl(explicit, '--wprs-path')
+    return explicit
+
+  on_path = shutil.which('wprs')
+  if on_path is not None:
+    return on_path
+  else:
+    return os.path.abspath(sys.argv[0])
+
+
+def run_portable_session(args: argparse.Namespace) -> int:
+  """Runs or controls a turnkey local `labwc` kiosk + `wprs` desktop session."""
+  env_defaults = _load_portable_session_env_file(
+      _default_portable_session_env_path()
+  )
+
+  def _env_or_file(name: str, default: str) -> str:
+    env_val = os.getenv(name)
+    if env_val is not None and env_val.strip():
+      return env_val.strip()
+
+    file_val = env_defaults.get(name, '').strip()
+    return file_val if file_val else default
+
+  ctrl_sock = (
+      args.control_socket
+      if args.control_socket is not None
+      else _env_or_file(
+          'WPRS_PORTABLE_CONTROL_SOCKET', _default_portable_control_socket()
+      )
+  )
+  lock_cmd_override = (
+      args.lock_cmd
+      if args.lock_cmd is not None
+      else (_env_or_file('WPRS_PORTABLE_LOCK_CMD', '') or None)
+  )
+
+  if args.reattach:
+    return _portable_reattach(ctrl_sock)
+
+  if args.on_displace or args.lock:
+    return _portable_lock_and_reattach(ctrl_sock, lock_cmd_override)
+
+  de_explicit = args.de is not None
+  de = args.de if de_explicit else _env_or_file('WPRS_PORTABLE_DE', 'auto')
+  if de not in _DESKTOP_DE_CHOICES:
+    choices = ', '.join(_DESKTOP_DE_CHOICES)
+    raise ValueError(
+        f'Unsupported portable session DE {de!r}. Supported values: {choices}.'
+    )
+
+  outputs_explicit = args.outputs is not None
+  raw_outputs: int | str = (
+      args.outputs
+      if outputs_explicit
+      else _desktop_outputs_arg(_env_or_file('WPRS_PORTABLE_OUTPUTS', 'auto'))
+  )
+  config_dir = (
+      args.config_dir
+      if args.config_dir is not None
+      else os.path.join(
+          local_wprsd_socket_dir(), 'wprs-portable-session', 'labwc'
+      )
+  )
+  reattach_chord = (
+      args.reattach_chord
+      if args.reattach_chord is not None
+      else _env_or_file(
+          'WPRS_PORTABLE_REATTACH_CHORD', _PORTABLE_DEFAULT_REATTACH_CHORD
+      )
+  )
+  lock_chord = (
+      args.lock_chord
+      if args.lock_chord is not None
+      else _env_or_file(
+          'WPRS_PORTABLE_LOCK_CHORD', _PORTABLE_DEFAULT_LOCK_CHORD
+      )
+  )
+  logout_chord = (
+      args.logout_chord
+      if args.logout_chord is not None
+      else _env_or_file(
+          'WPRS_PORTABLE_LOGOUT_CHORD', _PORTABLE_DEFAULT_LOGOUT_CHORD
+      )
+  )
+  dpms_timeout_s = (
+      args.dpms_timeout
+      if args.dpms_timeout is not None
+      else _non_negative_int(
+          _env_or_file(
+              'WPRS_PORTABLE_DPMS_TIMEOUT',
+              str(_PORTABLE_DEFAULT_DPMS_TIMEOUT_S),
+          )
+      )
+  )
+  lock_timeout_s = (
+      args.lock_timeout
+      if args.lock_timeout is not None
+      else _non_negative_int(
+          _env_or_file(
+              'WPRS_PORTABLE_LOCK_TIMEOUT',
+              str(_PORTABLE_DEFAULT_LOCK_TIMEOUT_S),
+          )
+      )
+  )
+  wayland_display = _validate_wayland_display(args.wprsd_wayland_display)
+  wprs_bin = _resolve_portable_wprs_bin(args.wprs_path)
+
+  if args.attach:
+    wprsd_sock = os.path.join(local_wprsd_socket_dir(), 'wprs.sock')
+    _ensure_local_wprsd_ready(wprsd_sock)
+    wprsc_cmd = [
+        args.wprsc_path,
+        *list(args.wprsc_args),
+        '--fullscreen',
+        '--inhibit-shortcuts',
+        '--standby-on-displace',
+        '--title-prefix=',
+        f'--socket={wprsd_sock}',
+        f'--control-socket={ctrl_sock}',
+    ]
+    on_displace_path = os.path.join(config_dir, 'on-displace')
+    if not args.no_lock_on_displace and os.path.exists(on_displace_path):
+      wprsc_cmd.append(f'--on-displace-command={on_displace_path}')
+
+    proc = subprocess.Popen(
+        wprsc_cmd, env=wprsc_env(args.wprsc_wayland_debug)
+    )
+
+    def _forward_signal(signum: int, _frame: Any) -> None:
+      try:
+        proc.send_signal(signum)
+      except OSError:
+        pass
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _forward_signal)
+    prev_sigint = signal.signal(signal.SIGINT, _forward_signal)
+    try:
+      resolved_outputs = (
+          _wait_for_wprsc_output_count(ctrl_sock, proc)
+          if raw_outputs == 'auto'
+          else int(raw_outputs)
+      )
+      start_cmd = _build_remote_desktop_start_cmd(
+          de,
+          de_explicit=de_explicit,
+          outputs=resolved_outputs,
+          outputs_explicit=outputs_explicit,
+          wayland_display=wayland_display,
+      )
+      desktop_res = subprocess.run(start_cmd)
+      if desktop_res.returncode != 0:
+        proc.terminate()
+        try:
+          proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+          proc.kill()
+          proc.wait()
+
+        return desktop_res.returncode
+
+      return proc.wait()
+    finally:
+      signal.signal(signal.SIGTERM, prev_sigterm)
+      signal.signal(signal.SIGINT, prev_sigint)
+
+  labwc_bin = shutil.which('labwc')
+  if labwc_bin is None and not args.dry_run:
+    raise FileNotFoundError(
+        "Portable local session requires 'labwc', which was not found in PATH."
+    )
+
+  rc_path, autostart_path, on_displace_path = write_portable_labwc_config(
+      config_dir,
+      wprs_bin=wprs_bin,
+      ctrl_sock=ctrl_sock,
+      lock_cmd_override=lock_cmd_override,
+      reattach_chord=reattach_chord,
+      lock_chord=lock_chord,
+      logout_chord=logout_chord,
+      dpms_timeout_s=dpms_timeout_s,
+      lock_timeout_s=lock_timeout_s,
+  )
+  attach_argv = [
+      wprs_bin,
+      f'--wprsc-path={args.wprsc_path}',
+      f'--wprsd-wayland-display={wayland_display}',
+      'portable-session',
+      '--attach',
+      f'--config-dir={config_dir}',
+      f'--control-socket={ctrl_sock}',
+  ]
+  if args.wprsc_args:
+    attach_argv.insert(
+        2,
+        '--wprsc-args='
+        + ' '.join(shlex.quote(tok) for tok in args.wprsc_args),
+    )
+
+  if de_explicit:
+    attach_argv.append(f'--de={de}')
+
+  if outputs_explicit:
+    attach_argv.append(f'--outputs={raw_outputs}')
+
+  if args.no_lock_on_displace:
+    attach_argv.append('--no-lock-on-displace')
+
+  attach_cmd_str = ' '.join(shlex.quote(tok) for tok in attach_argv)
+  labwc_argv = [
+      labwc_bin or 'labwc',
+      '-C',
+      config_dir,
+      '-S',
+      attach_cmd_str,
+  ]
+  if args.dry_run:
+    print(f'rc_xml: {rc_path}')
+    print(f'autostart: {autostart_path}')
+    print(f'on_displace: {on_displace_path}')
+    print('exec: ' + ' '.join(shlex.quote(tok) for tok in labwc_argv))
+    return 0
+  else:
+    os.execvpe(labwc_argv[0], labwc_argv, os.environ.copy())
+    return 0
 
 
 _DEST_SUBCOMMANDS = frozenset((
@@ -8120,11 +8996,14 @@ class _WprsArgumentParser(argparse.ArgumentParser):
     cli_has_title_prefix = any(
         hasattr(parsed, dest) for dest in _TITLE_PREFIX_DESTS
     )
+    setattr(parsed, 'cli_title_prefix_explicit', cli_has_title_prefix)
     for spec in _LAUNCHER_CONFIG_SPECS.values():
       if hasattr(parsed, spec.dest):
         continue
 
       if cli_has_title_prefix and spec.dest in _TITLE_PREFIX_DESTS:
+        setattr(parsed, spec.dest, _option_default(spec))
+      elif subcmd == 'desktop' and spec.dest in _TITLE_PREFIX_DESTS:
         setattr(parsed, spec.dest, _option_default(spec))
       elif spec.dest in config_values:
         val = config_values[spec.dest]
@@ -8285,7 +9164,7 @@ class _WprsArgumentParser(argparse.ArgumentParser):
         setattr(parsed, 'outputs', 1)
 
       if not fullscreen_explicit:
-        setattr(parsed, 'fullscreen', False)
+        setattr(parsed, 'fullscreen', not bool(getattr(parsed, 'stop', False)))
 
       try:
         _validate_wayland_display(
@@ -8302,6 +9181,28 @@ class _WprsArgumentParser(argparse.ArgumentParser):
           _validate_wayland_display(explicit_display, '--wayland-display')
         except ValueError as ex:
           self.error(str(ex))
+
+    elif subcmd == 'portable-session':
+      for opt_flag, attr_name in (
+          ('--config-dir', 'config_dir'),
+          ('--control-socket', 'control_socket'),
+          ('--wprs-path', 'wprs_path'),
+          ('--lock-cmd', 'lock_cmd'),
+      ):
+        val = getattr(parsed, attr_name, None)
+        if val is not None:
+          try:
+            _validate_non_empty_no_ctrl(val, opt_flag)
+          except ValueError as ex:
+            self.error(str(ex))
+
+      try:
+        _validate_wayland_display(
+            str(getattr(parsed, 'wprsd_wayland_display', 'wprs-0')),
+            '--wprsd-wayland-display',
+        )
+      except ValueError as ex:
+        self.error(str(ex))
 
     return parsed
 
@@ -8833,6 +9734,23 @@ def build_parser() -> argparse.ArgumentParser:
       default=False,
       help='Print the JSON response from wprsc.',
   )
+  parser_ctl_reattach = ctl_subparsers.add_parser(
+      'reattach',
+      help='Reclaim wprsd from displaced standby or reconnect immediately.',
+  )
+  parser_ctl_reattach.add_argument(
+      '--no-force',
+      dest='reattach_force',
+      action='store_false',
+      default=True,
+      help='Do not displace another active wprsc client when reattaching.',
+  )
+  parser_ctl_reattach.add_argument(
+      '--json',
+      action='store_true',
+      default=False,
+      help='Print the JSON response from wprsc.',
+  )
   parser_ctl_record_wire = ctl_subparsers.add_parser(
       'record-wire',
       help='Start, stop, or inspect opt-in .wprst wire-stream recording on wprsc.',
@@ -8944,10 +9862,13 @@ def build_parser() -> argparse.ArgumentParser:
   )
   parser_desktop.add_argument(
       '--outputs',
-      type=_positive_int,
+      type=_desktop_outputs_arg,
       default=argparse.SUPPRESS,
-      metavar='N',
-      help='Number of nested desktop outputs (>= 1, default: 1).',
+      metavar='N|auto',
+      help=(
+          'Number of nested desktop outputs (>= 1, or "auto" to match local'
+          ' monitor count; default: 1).'
+      ),
   )
   desktop_fullscreen_group = parser_desktop.add_mutually_exclusive_group()
   desktop_fullscreen_group.add_argument(
@@ -8955,14 +9876,17 @@ def build_parser() -> argparse.ArgumentParser:
       dest='fullscreen',
       action='store_true',
       default=argparse.SUPPRESS,
-      help='Enable fullscreen mode on wprsc for the nested desktop windows.',
+      help=(
+          'Enable fullscreen mode on wprsc for the nested desktop windows'
+          ' (default).'
+      ),
   )
   desktop_fullscreen_group.add_argument(
       '--no-fullscreen',
       dest='fullscreen',
       action='store_false',
       default=argparse.SUPPRESS,
-      help='Keep nested desktop windows non-fullscreen (default).',
+      help='Keep nested desktop windows non-fullscreen.',
   )
   parser_desktop.add_argument(
       '--stop',
@@ -9003,6 +9927,121 @@ def build_parser() -> argparse.ArgumentParser:
       help='Override WAYLAND_DISPLAY (default: env or wprs-0).',
   )
 
+  parser_portable = subparsers.add_parser(
+      'portable-session',
+      help=(
+          'Launch or control a minimal labwc kiosk shell attached to a'
+          ' persistent local wprs desktop session.'
+      ),
+  )
+  parser_portable.set_defaults(destination=None)
+  portable_action = parser_portable.add_mutually_exclusive_group()
+  portable_action.add_argument(
+      '--attach',
+      action='store_true',
+      default=False,
+      help='Run inside labwc -S to ensure wprsd/desktop and exec wprsc.',
+  )
+  portable_action.add_argument(
+      '--on-displace',
+      action='store_true',
+      default=False,
+      help='Lock host session when displaced and reattach cleanly on unlock.',
+  )
+  portable_action.add_argument(
+      '--lock',
+      action='store_true',
+      default=False,
+      help='Lock host session and reattach if displaced while locked.',
+  )
+  portable_action.add_argument(
+      '--reattach',
+      action='store_true',
+      default=False,
+      help='Send a reattach command to the local portable wprsc control socket.',
+  )
+  parser_portable.add_argument(
+      '--de',
+      choices=_DESKTOP_DE_CHOICES,
+      default=None,
+      help='Nested Wayland DE (default: WPRS_PORTABLE_DE or auto).',
+  )
+  parser_portable.add_argument(
+      '--outputs',
+      type=_desktop_outputs_arg,
+      default=None,
+      metavar='N|auto',
+      help='Nested desktop output count (default: auto matching local monitors).',
+  )
+  parser_portable.add_argument(
+      '--lock-cmd',
+      default=None,
+      metavar='CMD',
+      help='Explicit foreground Wayland screen locker command.',
+  )
+  parser_portable.add_argument(
+      '--no-lock-on-displace',
+      action='store_true',
+      default=False,
+      help='Park in standby on displacement without invoking the host locker.',
+  )
+  parser_portable.add_argument(
+      '--dpms-timeout',
+      type=_non_negative_int,
+      default=None,
+      metavar='SECONDS',
+      help='Idle seconds before wlopm DPMS off (0 disables; default: 300).',
+  )
+  parser_portable.add_argument(
+      '--lock-timeout',
+      type=_non_negative_int,
+      default=None,
+      metavar='SECONDS',
+      help='Idle seconds before swayidle lock (0 disables; default: 600).',
+  )
+  parser_portable.add_argument(
+      '--reattach-chord',
+      default=None,
+      metavar='CHORD',
+      help=f'labwc reattach keybind chord (default: {_PORTABLE_DEFAULT_REATTACH_CHORD}).',
+  )
+  parser_portable.add_argument(
+      '--lock-chord',
+      default=None,
+      metavar='CHORD',
+      help=f'labwc lock keybind chord (default: {_PORTABLE_DEFAULT_LOCK_CHORD}).',
+  )
+  parser_portable.add_argument(
+      '--logout-chord',
+      default=None,
+      metavar='CHORD',
+      help=f'labwc exit keybind chord (default: {_PORTABLE_DEFAULT_LOGOUT_CHORD}).',
+  )
+  parser_portable.add_argument(
+      '--config-dir',
+      default=None,
+      metavar='DIR',
+      help='Directory for generated labwc kiosk config files.',
+  )
+  parser_portable.add_argument(
+      '--control-socket',
+      default=None,
+      metavar='PATH',
+      help='Control socket path for the portable wprsc instance.',
+  )
+  parser_portable.add_argument(
+      '--wprs-path',
+      default=None,
+      metavar='PATH',
+      help='Explicit path to wprs used in generated labwc commands.',
+  )
+  parser_portable.add_argument(
+      '--dry-run',
+      action='store_true',
+      default=False,
+      help='Generate the labwc kiosk config and print the launch command without execing.',
+  )
+
   return parser
 
 
@@ -9027,6 +10066,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
   elif parsed_args.subcommands == 'desktop':
     return run_desktop(parsed_args)
+  elif parsed_args.subcommands == 'portable-session':
+    return run_portable_session(parsed_args)
 
   print(f'Args: {parsed_args}')
   if parsed_args.subcommands == 'attach':

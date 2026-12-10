@@ -1,4 +1,5 @@
 wprs usr/bin
+wprs-portable-session usr/bin
 target/release-lto/wprs-open usr/bin
 target/release-lto/wprs-replay usr/bin
 target/release-lto/wprs-tray usr/bin
@@ -10,4 +11,5 @@ wprs-tray.service usr/lib/systemd/user
 wprsd.service usr/lib/systemd/user
 wprsd.socket usr/lib/systemd/user
 xwayland-xdg-shell.service usr/lib/systemd/user
+wprs-portable.desktop usr/share/wayland-sessions
 debian/50-wprsd.preset usr/lib/systemd/user-preset

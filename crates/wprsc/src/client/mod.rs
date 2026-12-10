@@ -124,6 +124,7 @@ use wprs_proto::control_server::FullscreenAction;
 use wprs_proto::control_server::LogLevels;
 use wprs_proto::control_server::LogScope;
 use wprs_proto::control_server::MAX_SERVER_INFO_JSON_BYTES;
+use wprs_proto::control_server::ReattachResponse;
 use wprs_proto::control_server::SetDebugOverlayResponse;
 use wprs_proto::control_server::SetFullscreenResponse;
 use wprs_proto::control_server::SetLogLevelResponse;
@@ -315,6 +316,7 @@ use reconnect::ClientTransportDriver;
 pub use reconnect::ReconnectBackoff;
 pub use reconnect::ReconnectConfig;
 pub use reconnect::connect_client_with_fallback;
+pub use reconnect::should_enter_standby;
 pub use reconnect::should_preserve_windows_on_disconnect;
 pub use reconnect::should_retry_disconnect;
 use relative_pointer::HostRelativePointer;
@@ -356,8 +358,11 @@ use xdg_session::is_valid_session_string;
 use xdg_session::normalize_desktop_env;
 use xdg_session::unix_epoch_secs_now;
 use xdg_shell::GrabTitleStatus;
+use xdg_shell::HostOutputLayoutEntry;
 use xdg_shell::RemoteXdgPopup;
 use xdg_shell::RemoteXdgToplevel;
+use xdg_shell::ordered_host_output_ids;
+use xdg_shell::select_client_fullscreen_output_id;
 use xdg_toplevel_drag::ActiveHostDragMeta;
 use xdg_toplevel_drag::HostDndDragSlot;
 use xdg_toplevel_drag::HostXdgToplevelDrag;
@@ -381,6 +386,7 @@ pub struct ClientOptions {
     pub allow_file_dnd: bool,
     pub debug_overlay: bool,
     pub fullscreen: bool,
+    pub inhibit_shortcuts: bool,
     pub ungrab_chord: UngrabChord,
     pub record_wire: Option<PathBuf>,
     #[cfg(all(target_os = "linux", feature = "vulkan"))]
@@ -405,6 +411,7 @@ impl Default for ClientOptions {
             allow_file_dnd: false,
             debug_overlay: false,
             fullscreen: false,
+            inhibit_shortcuts: false,
             ungrab_chord: UngrabChord::default(),
             record_wire: None,
             #[cfg(all(target_os = "linux", feature = "vulkan"))]
@@ -465,6 +472,37 @@ pub(crate) fn find_output(output_state: &OutputState, output_id: u32) -> Option<
             .data::<OutputData>()
             .is_some_and(|data| data.with_output_info(|info| info.id == output_id))
     })
+}
+
+pub(crate) fn ordered_host_outputs(
+    output_state: &OutputState,
+    excluded_output_id: Option<u32>,
+) -> Vec<(u32, WlOutput)> {
+    let mut entries = Vec::new();
+    let mut by_id = HashMap::new();
+    for output in output_state.outputs() {
+        let Some(data) = output.data::<OutputData>() else {
+            continue;
+        };
+        let entry = data.with_output_info(|info| {
+            let (x, y) = info.logical_position.unwrap_or(info.location);
+            HostOutputLayoutEntry {
+                id: info.id,
+                x,
+                y,
+                name: info.name.clone().unwrap_or_default(),
+            }
+        });
+        if Some(entry.id) == excluded_output_id {
+            continue;
+        }
+        by_id.insert(entry.id, output);
+        entries.push(entry);
+    }
+    ordered_host_output_ids(&entries)
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id).map(|output| (id, output)))
+        .collect()
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -1935,6 +1973,10 @@ pub enum ClientControlCommand {
         action: FullscreenAction,
         reply_tx: ControlReplySender<SetFullscreenResponse>,
     },
+    Reattach {
+        force: Option<bool>,
+        reply_tx: ControlReplySender<ReattachResponse>,
+    },
     StartWireRecord {
         path: String,
         reply_tx: ControlReplySender<WireRecordStatus>,
@@ -2025,6 +2067,15 @@ pub fn handle_wprsc_control_line(
             let response = reply_rx.recv_timeout(timeout)?;
             serde_json::to_string(&response)
                 .context(loc!(), "Failed to serialize fullscreen response.")
+        },
+        WprscControlRequest::Reattach { force } => {
+            let (reply_tx, reply_rx) = control_reply_channel();
+            cmd_tx
+                .send(ClientControlCommand::Reattach { force, reply_tx })
+                .map_err(|_| anyhow!("wprsc is shutting down."))?;
+            let response = reply_rx.recv_timeout(timeout)?;
+            serde_json::to_string(&response)
+                .context(loc!(), "Failed to serialize reattach response.")
         },
         WprscControlRequest::StartWireRecord { path } => {
             let (reply_tx, reply_rx) = control_reply_channel();
@@ -2161,6 +2212,7 @@ pub struct WprsClientState {
     log_reloader: LogReloader,
     debug_overlay: bool,
     pub(crate) client_fullscreen: bool,
+    pub(crate) client_inhibit_shortcuts: bool,
     pub(crate) pending_debug_overlay_refresh: bool,
 
     // Declared LAST so `wl_fixes.destroy_registry`, `wl_fixes.destroy`, and
@@ -2309,6 +2361,7 @@ impl WprsClientState {
             log_reloader: LogReloader::global(),
             debug_overlay: options.debug_overlay,
             client_fullscreen: options.fullscreen,
+            client_inhibit_shortcuts: options.inhibit_shortcuts,
             pending_debug_overlay_refresh: false,
             _host_registry_teardown: host_registry_teardown,
         };
@@ -2518,6 +2571,8 @@ impl WprsClientState {
             shortcuts_inhibited_toplevels,
             escaped_toplevels: self.local_grab_overrides.escaped_count(),
             hw_video_decode_codecs: self.decode_pipeline.hw_video_decode_codecs(),
+            standby: self.is_in_standby(),
+            output_count: self.globals.output_state.outputs().count(),
         }
     }
 
@@ -2597,6 +2652,126 @@ impl WprsClientState {
         }
     }
 
+    pub(crate) fn pick_client_fullscreen_output(&self) -> Option<(u32, WlOutput)> {
+        let ordered = ordered_host_outputs(&self.globals.output_state, None);
+        if ordered.is_empty() {
+            return None;
+        }
+        let ordered_ids: Vec<u32> = ordered.iter().map(|(id, _)| *id).collect();
+        let occupied: Vec<u32> = self
+            .remote_display
+            .clients
+            .values()
+            .flat_map(|client| client.surfaces.values())
+            .filter_map(|surface| match surface.role.as_ref() {
+                Some(Role::XdgToplevel(toplevel)) => toplevel
+                    .pinned_fullscreen_output_id
+                    .filter(|id| ordered_ids.contains(id)),
+                _ => None,
+            })
+            .collect();
+        let chosen_id = select_client_fullscreen_output_id(&ordered_ids, &occupied)?;
+        ordered.into_iter().find(|(id, _)| *id == chosen_id)
+    }
+
+    /// Re-spreads client-fullscreen toplevels across host outputs in layout
+    /// order after host monitor hotplug/unplug or un-restored multi-output
+    /// startup.
+    pub(crate) fn reconcile_client_fullscreen_outputs(&mut self, excluded_output_id: Option<u32>) {
+        if !self.client_fullscreen {
+            return;
+        }
+        let ordered = ordered_host_outputs(&self.globals.output_state, excluded_output_id);
+        let ordered_ids: Vec<u32> = ordered.iter().map(|(id, _)| *id).collect();
+
+        let mut targets: Vec<ClientSurface> = self
+            .remote_display
+            .clients
+            .iter()
+            .flat_map(|(&client_id, client)| {
+                client
+                    .surfaces
+                    .iter()
+                    .filter_map(move |(&surface_id, surface)| {
+                        let Role::XdgToplevel(toplevel) = surface.role.as_ref()? else {
+                            return None;
+                        };
+                        if toplevel.fullscreen.is_some()
+                            || toplevel.session_restored
+                            || !toplevel.local_window.wl_surface().is_alive()
+                        {
+                            return None;
+                        }
+                        if toplevel.has_host_toplevel_session() && !toplevel.configured {
+                            return None;
+                        }
+                        Some(ClientSurface {
+                            client: client_id,
+                            surface: surface_id,
+                        })
+                    })
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        targets.sort_unstable_by_key(|cs| (cs.client.0, cs.surface.0));
+
+        // Preserve `xdg_session_manager_v1` placement when a single session-
+        // tracked toplevel is running (e.g. a saved window on a secondary monitor).
+        if targets.len() == 1
+            && self
+                .remote_display
+                .clients
+                .get(&targets[0].client)
+                .and_then(|c| c.surfaces.get(&targets[0].surface))
+                .and_then(|s| s.role.as_ref())
+                .and_then(|r| match r {
+                    Role::XdgToplevel(tl) => Some(tl.has_host_toplevel_session()),
+                    _ => None,
+                })
+                .unwrap_or(false)
+        {
+            return;
+        }
+
+        let mut used_ids: Vec<u32> = Vec::with_capacity(targets.len());
+        let mut changed = false;
+        for target in targets {
+            let Some(Role::XdgToplevel(toplevel)) = self
+                .remote_display
+                .clients
+                .get_mut(&target.client)
+                .and_then(|client| client.surfaces.get_mut(&target.surface))
+                .and_then(|surface| surface.role.as_mut())
+            else {
+                continue;
+            };
+            let current_valid = toplevel
+                .pinned_fullscreen_output_id
+                .filter(|id| ordered_ids.contains(id) && !used_ids.contains(id));
+            if let Some(id) = current_valid {
+                used_ids.push(id);
+                continue;
+            }
+            let next_id = select_client_fullscreen_output_id(&ordered_ids, &used_ids);
+            if let Some(id) = next_id {
+                used_ids.push(id);
+            }
+            if toplevel.pinned_fullscreen_output_id != next_id {
+                toplevel.pinned_fullscreen_output_id = next_id;
+                let output = next_id
+                    .and_then(|id| ordered.iter().find(|(oid, _)| *oid == id).map(|(_, o)| o));
+                toplevel.on_fullscreen_request(true);
+                toplevel.local_window.set_fullscreen(output);
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.conn.flush();
+        }
+    }
+
     fn apply_client_fullscreen_to_live_toplevels(&mut self, enabled: bool) -> usize {
         let mut targets: Vec<ClientSurface> = self
             .remote_display
@@ -2621,13 +2796,32 @@ impl WprsClientState {
             .collect();
         targets.sort_unstable_by_key(|cs| (cs.client.0, cs.surface.0));
 
+        let ordered_outputs = if enabled {
+            ordered_host_outputs(&self.globals.output_state, None)
+        } else {
+            Vec::new()
+        };
+        let keep_session_placement = enabled
+            && targets.len() == 1
+            && self
+                .remote_display
+                .clients
+                .get(&targets[0].client)
+                .and_then(|c| c.surfaces.get(&targets[0].surface))
+                .and_then(|s| s.role.as_ref())
+                .and_then(|r| match r {
+                    Role::XdgToplevel(tl) => Some(tl.has_host_toplevel_session()),
+                    _ => None,
+                })
+                .unwrap_or(false);
+
         let border_ctx = self.globals.border_sync_context(
             self.resolved_border_color,
             self.border_width.get(),
             &self.qh,
         );
         let mut updated = 0usize;
-        for target in targets {
+        for (idx, target) in targets.into_iter().enumerate() {
             let Some(client) = self.remote_display.clients.get_mut(&target.client) else {
                 continue;
             };
@@ -2640,10 +2834,16 @@ impl WprsClientState {
             };
             if enabled {
                 toplevel.on_fullscreen_request(true);
-                // Pass `None` so the host compositor keeps the window's current
-                // (or session-restored) monitor placement.
-                toplevel.local_window.set_fullscreen(None);
+                if keep_session_placement || ordered_outputs.is_empty() {
+                    toplevel.pinned_fullscreen_output_id = None;
+                    toplevel.local_window.set_fullscreen(None);
+                } else {
+                    let (output_id, output) = &ordered_outputs[idx % ordered_outputs.len()];
+                    toplevel.pinned_fullscreen_output_id = Some(*output_id);
+                    toplevel.local_window.set_fullscreen(Some(output));
+                }
             } else {
+                toplevel.pinned_fullscreen_output_id = None;
                 toplevel.on_fullscreen_request(false);
                 toplevel.local_window.unset_fullscreen();
             }
@@ -2840,6 +3040,12 @@ impl WprsClientState {
                     enabled,
                     updated_toplevels,
                 }));
+            },
+            ClientControlCommand::Reattach { force, reply_tx } => {
+                let res = self
+                    .reattach_transport(force)
+                    .map(|state| ReattachResponse { state });
+                reply_tx.send(res);
             },
             ClientControlCommand::StartWireRecord { path, reply_tx } => {
                 if let Err(err) = wire_trace::validate_record_wire_path(Path::new(&path)) {
@@ -3667,6 +3873,14 @@ impl WprsClientState {
             self.on_text_input_session_unlocked();
             self.materialize_all_idle_inhibitors();
             self.materialize_all_keyboard_shortcuts_inhibitors();
+            if self.is_in_standby() {
+                info!(
+                    "Host session unlocked while in displaced standby; reclaiming wprsd session."
+                );
+                if let Err(err) = self.reattach_transport(None) {
+                    warn!("Failed to auto-reattach from standby on unlock: {err:#}");
+                }
+            }
         }
     }
 
@@ -4649,7 +4863,8 @@ impl WprsClientState {
         let remote_desires_grab = self
             .keyboard_shortcuts_inhibit
             .any_remote_desired_matching(|s| self.resolve_root_toplevel(s) == Some(toplevel))
-            || self.has_desired_pointer_constraint_under(toplevel);
+            || self.has_desired_pointer_constraint_under(toplevel)
+            || self.client_inhibit_shortcuts;
         let next = self
             .local_grab_overrides
             .toggle(toplevel, has_active_grab, remote_desires_grab);
@@ -4701,7 +4916,7 @@ impl WprsClientState {
             },
             LocalGrabOverride::None => {
                 self.keyboard_shortcuts_inhibit
-                    .set_local_override(toplevel, false);
+                    .set_local_override(toplevel, self.client_inhibit_shortcuts);
                 if prev == LocalGrabOverride::Escaped {
                     let to_materialize: Vec<ClientSurface> = self
                         .keyboard_shortcuts_inhibit
@@ -4717,7 +4932,7 @@ impl WprsClientState {
                         client = toplevel.client.0,
                         surface = toplevel.surface.0,
                         %chord,
-                        "Restored remote-driven host shortcuts and pointer constraints on focused toplevel.",
+                        "Restored host shortcuts and pointer constraints on focused toplevel.",
                     );
                 } else {
                     info!(
@@ -4744,6 +4959,15 @@ impl WprsClientState {
             },
         }
         let _ = self.conn.flush();
+    }
+
+    pub(crate) fn apply_client_inhibit_shortcuts_for_toplevel(&mut self, toplevel: ClientSurface) {
+        if !self.client_inhibit_shortcuts || self.local_grab_overrides.is_escaped(toplevel) {
+            return;
+        }
+        self.keyboard_shortcuts_inhibit
+            .set_local_override(toplevel, true);
+        self.materialize_keyboard_shortcuts_inhibitor_for_surface(toplevel);
     }
 
     pub(crate) fn clear_local_grab_override_on_unmap(&mut self, toplevel: ClientSurface) {

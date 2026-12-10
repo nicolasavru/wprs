@@ -231,6 +231,8 @@ fn sample_client_info() -> WprscInfo {
         shortcuts_inhibited_toplevels: 0,
         escaped_toplevels: 0,
         hw_video_decode_codecs: Vec::new(),
+        standby: false,
+        output_count: 1,
     }
 }
 

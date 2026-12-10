@@ -58,6 +58,7 @@ use wprsc::client::ReconnectConfig;
 use wprsc::client::SessionLockMonitor;
 use wprsc::client::WprsClientState;
 use wprsc::client::connect_client_with_fallback;
+use wprsc::client::should_enter_standby;
 use wprsc::client::should_retry_disconnect;
 use wprsc::video;
 
@@ -93,6 +94,9 @@ wprs_proto::define_bin_config! {
         pub allow_file_dnd: bool = false => args::allow_file_dnd(),
         pub debug_overlay: bool = false => args::debug_overlay(),
         pub fullscreen: bool = false => args::fullscreen(),
+        pub inhibit_shortcuts: bool = false => args::inhibit_shortcuts(),
+        pub standby_on_displace: bool = false => args::standby_on_displace(),
+        pub on_displace_command: Option<String> = None => args::on_displace_command(),
         pub ungrab_chord: UngrabChord = UngrabChord::default() => args::ungrab_chord(),
         pub record_wire: Option<PathBuf> = None => args::record_wire(),
     }
@@ -172,6 +176,13 @@ fn main() -> Result<()> {
         && (cmd.is_empty() || cmd.contains('\0'))
     {
         bail!("Invalid open_url_command: expected a non-empty executable path without NUL bytes.");
+    }
+    if let Some(cmd) = config.on_displace_command.as_deref()
+        && (cmd.is_empty() || cmd.contains('\0'))
+    {
+        bail!(
+            "Invalid on_displace_command: expected a non-empty executable path without NUL bytes."
+        );
     }
     if let Some(path) = config.record_wire.as_deref() {
         wprs_proto::wire_trace::validate_record_wire_path(path).location(loc!())?;
@@ -272,14 +283,24 @@ fn main() -> Result<()> {
         None => None,
     };
 
-    let (serializer, active_endpoint, initial_retry_reason) = match connect_client_with_fallback(
+    enum InitialTransportStart {
+        Connected,
+        Reconnecting(DisconnectReason),
+        Standby(DisconnectReason),
+    }
+
+    let (serializer, active_endpoint, initial_start) = match connect_client_with_fallback(
         &config.socket,
         config.fallback_socket.as_ref(),
         config.allow_insecure_tcp,
         quic_dialer.as_ref(),
         connect_options.clone(),
     ) {
-        Ok((serializer, active_endpoint)) => (serializer, active_endpoint, None),
+        Ok((serializer, active_endpoint)) => (
+            serializer,
+            active_endpoint,
+            InitialTransportStart::Connected,
+        ),
         Err(reason) if should_retry_disconnect(config.auto_reconnect, &reason) => {
             info!(
                 endpoint = %config.socket,
@@ -289,7 +310,19 @@ fn main() -> Result<()> {
             (
                 Serializer::new_disconnected_client(),
                 config.socket.clone(),
-                Some(reason),
+                InitialTransportStart::Reconnecting(reason),
+            )
+        },
+        Err(reason) if should_enter_standby(config.standby_on_displace, config.force, &reason) => {
+            info!(
+                endpoint = %config.socket,
+                %reason,
+                "Starting in displaced standby; waiting for host unlock or `wprs ctl reattach`.",
+            );
+            (
+                Serializer::new_disconnected_client(),
+                config.socket.clone(),
+                InitialTransportStart::Standby(reason),
             )
         },
         Err(reason) => {
@@ -315,6 +348,7 @@ fn main() -> Result<()> {
         allow_file_dnd: config.allow_file_dnd,
         debug_overlay: config.debug_overlay,
         fullscreen: config.fullscreen,
+        inhibit_shortcuts: config.inhibit_shortcuts,
         ungrab_chord: config.ungrab_chord,
         record_wire: config.record_wire,
         #[cfg(all(target_os = "linux", feature = "vulkan"))]
@@ -335,21 +369,27 @@ fn main() -> Result<()> {
         ReconnectConfig::new(active_endpoint, connect_options, config.auto_reconnect)
             .with_allow_insecure_tcp(config.allow_insecure_tcp)
             .with_fallback_endpoint(config.fallback_socket.clone())
-            .with_quic_dialer(quic_dialer);
-    match initial_retry_reason {
-        None => state
+            .with_quic_dialer(quic_dialer)
+            .with_standby_on_displace(config.standby_on_displace)
+            .with_on_displace_command(config.on_displace_command.clone())
+            .with_control_socket_path(Some(config.control_socket.clone()));
+    match initial_start {
+        InitialTransportStart::Connected => state
             .start_connected_transport(
                 reconnect_config,
                 Some(event_loop.get_signal()),
                 BootTime::now(),
             )
             .location(loc!())?,
-        Some(reason) => state.start_reconnecting_transport(
+        InitialTransportStart::Reconnecting(reason) => state.start_reconnecting_transport(
             reconnect_config,
             Some(event_loop.get_signal()),
             reason,
             BootTime::now(),
         ),
+        InitialTransportStart::Standby(reason) => {
+            state.start_standby_transport(reconnect_config, Some(event_loop.get_signal()), reason)
+        },
     }
 
     let term_loop_signal = event_loop.get_signal();
