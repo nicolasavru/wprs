@@ -793,6 +793,10 @@ impl WprsServerState {
                             .location,
                     );
                 }
+                if let Some(Role::XdgPopup(popup_state)) = &mut surface_state.role {
+                    // Never replay an explicit grab serial from a prior connection on sync.
+                    popup_state.grab_serial = None;
+                }
                 surface_state.z_ordered_children = z_ordered_children;
 
                 let mut surface_state_to_send = surface_state.clone_without_buffer();
@@ -826,12 +830,16 @@ impl WprsServerState {
     fn handle_connect(&mut self) -> Result<()> {
         let old_outputs: Vec<_> = self.outputs.drain().collect();
         // Clear all previous-session `output_ids` unconditionally (including IDs
-        // recorded by `OutputsChanged` before `OutputEvent::New` arrived).
+        // recorded by `OutputsChanged` before `OutputEvent::New` arrived), and
+        // clear any pending popup grab serials captured in a previous session.
         self.for_each_mapped_surface(|surface, surface_state| {
             for (_, (local_output, _)) in &old_outputs {
                 local_output.leave(surface);
             }
             surface_state.output_ids.clear();
+            if let Some(Role::XdgPopup(popup_state)) = &mut surface_state.role {
+                popup_state.grab_serial = None;
+            }
         });
         for (_, (_, global_id)) in old_outputs {
             self.dh.remove_global::<Self>(global_id);

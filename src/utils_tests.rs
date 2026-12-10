@@ -27,6 +27,9 @@ fn test_serial_map_get_is_nondestructive() {
         map.get(Serial::from(u32::from(s2).wrapping_add(1000))),
         None
     );
+    map.clear();
+    assert_eq!(map.get(s1), None);
+    assert_eq!(map.get(s2), None);
 }
 
 #[test]

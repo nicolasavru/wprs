@@ -452,16 +452,31 @@ impl XdgShellHandler for WprsServerState {
         };
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
-        // TODO: this works in sway but breaks popups in mutter
-        // "This means it requests to be sent a popup_done event when the pointer leaves the grab area.", do we need to do something here?
-        // maybe mutter is denying the grab? maybe because we're passing 0 as the serial?
+    #[instrument(skip_all, level = "debug")]
+    fn grab(&mut self, surface: PopupSurface, _seat: wl_seat::WlSeat, serial: Serial) {
+        let Some(session) = self.active_session() else {
+            return;
+        };
+        let surface_id = WlSurfaceId::from_surface(surface.wl_surface());
+        if session.is_surface_committed(surface_id) {
+            warn!("Ignoring popup grab request for already-committed surface {surface_id:?}.");
+            return;
+        }
+        let Some(host_serial) = session.serial_map.get(serial) else {
+            warn!("Received popup grab request with unknown serial {serial:?}.");
+            return;
+        };
 
-        // let mut surface_state = self
-        //     .surfaces
-        //     .get_mut(&serialization::wayland::WlSurfaceId::new(surface.wl_surface()))
-        //     .unwrap();
-        // surface_state.xdg_popup().unwrap().grab_requested = true;
+        compositor::with_states(surface.wl_surface(), |surface_data| {
+            let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
+                return;
+            };
+            let mut tracked = locked_state.0.lock().unwrap();
+            if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
+                popup_state.grab_serial = Some(host_serial);
+                tracked.dirty = true;
+            }
+        });
     }
 
     fn ack_configure(&mut self, _surface: wl_surface::WlSurface, _configure: Configure) {}

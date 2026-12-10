@@ -17,6 +17,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use smithay_client_toolkit::reexports::client::QueueHandle;
+use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
 use smithay_client_toolkit::shell::xdg;
@@ -440,6 +441,7 @@ impl RemoteXdgPopup {
         surface_id: WlSurfaceId,
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
         xdg_shell_state: &XdgShell,
+        seat: Option<&WlSeat>,
         qh: &QueueHandle<WprsClientState>,
     ) -> Result<()> {
         {
@@ -477,11 +479,9 @@ impl RemoteXdgPopup {
         )
         .location(loc!())?;
 
-        // if popup_state.grab_requested {
-        //     local_popup
-        //         .xdg_popup()
-        //         .grab(&seat_state.seats().next().location(loc!())?, 0); // TODO: serial
-        // }
+        if let (Some(grab_serial), Some(seat)) = (popup_state.grab_serial, seat) {
+            local_popup.xdg_popup().grab(seat, grab_serial);
+        }
 
         let new_popup = Self {
             local_popup,
@@ -540,10 +540,18 @@ impl RemoteXdgPopup {
         surface_id: WlSurfaceId,
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
         xdg_shell_state: &XdgShell,
+        seat: Option<&WlSeat>,
         qh: &QueueHandle<WprsClientState>,
     ) -> Result<()> {
-        Self::set_role(&surface_state, surface_id, surfaces, xdg_shell_state, qh)
-            .location(loc!())?;
+        Self::set_role(
+            &surface_state,
+            surface_id,
+            surfaces,
+            xdg_shell_state,
+            seat,
+            qh,
+        )
+        .location(loc!())?;
         let surface = surfaces.get_mut(&surface_id).location(loc!())?;
         Self::update(surface_state, surface, xdg_shell_state)
     }

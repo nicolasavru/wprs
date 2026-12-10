@@ -216,7 +216,7 @@ impl XdgPopupStateExt for XdgPopupState {
                 &popup.get_parent_surface().location(loc!())?,
             ),
             positioner: XdgPositioner::from_smithay(positioner),
-            grab_requested: false,
+            grab_serial: None,
             reposition_token: None,
         })
     }

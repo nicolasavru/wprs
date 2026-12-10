@@ -126,6 +126,10 @@ impl SerialMap {
     pub fn get(&self, server_serial: Serial) -> Option<u32> {
         self.map.get(&server_serial.into()).copied()
     }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
 }
 
 impl Default for SerialMap {

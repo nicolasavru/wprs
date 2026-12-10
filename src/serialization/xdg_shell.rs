@@ -67,7 +67,7 @@ pub struct XdgToplevelState {
 pub struct XdgPopupState {
     pub parent_surface_id: WlSurfaceId,
     pub positioner: XdgPositioner,
-    pub grab_requested: bool,
+    pub grab_serial: Option<u32>,
     pub reposition_token: Option<u32>,
 }
 

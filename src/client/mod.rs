@@ -417,6 +417,14 @@ impl WprsClientState {
     /// Ensures `seat` has an entry in `self.input.seat_objects` with its
     /// `wl_data_device`, optional `zwp_primary_selection_device_v1`, and
     /// optional host data-control device, returning its index.
+    pub(crate) fn primary_seat(&self) -> Option<WlSeat> {
+        self.input
+            .seat_objects
+            .last()
+            .map(|seat_obj| seat_obj.seat.clone())
+            .or_else(|| self.globals.seat_state.seats().next())
+    }
+
     pub(crate) fn ensure_seat_object(&mut self, seat: WlSeat) -> usize {
         if let Some(idx) = self.input.seat_objects.iter().position(|s| s.seat == seat) {
             return idx;

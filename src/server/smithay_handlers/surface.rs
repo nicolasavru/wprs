@@ -377,6 +377,9 @@ pub fn commit_impl(
     tracked.has_committed = true;
 
     let Some(prev_without_buffer) = prev_without_buffer else {
+        if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
+            popup_state.grab_serial = None;
+        }
         if unmapped_xdg_surface {
             tracked.dirty = true;
         }
@@ -467,6 +470,9 @@ pub fn commit_impl(
         })));
     if let Some(session) = state.active_session_mut() {
         session.mark_surface_committed(surface_id);
+    }
+    if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
+        popup_state.grab_serial = None;
     }
     // Keep `dirty = true` after an `xdg_shell` unmap (`attach(NULL)`) so the
     // subsequent bufferless remap commit is not deduplicated away.
