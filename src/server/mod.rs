@@ -58,6 +58,10 @@ use crate::utils::SerialMap;
 
 pub mod client_handlers;
 pub mod smithay_handlers;
+mod sync_tree;
+
+pub(crate) use sync_tree::DrainedDirtySync;
+pub(crate) use sync_tree::SyncTreeTracker;
 
 struct LockedSurfaceState(Mutex<SurfaceState>);
 
@@ -72,6 +76,7 @@ pub(crate) struct SessionSurfaceState {}
 /// `wprsc` reconnects.
 pub(crate) struct ClientSession {
     pub(crate) surfaces: HashMap<WlSurfaceId, SessionSurfaceState>,
+    pub(crate) sync_tree: SyncTreeTracker,
     pub(crate) serial_map: SerialMap,
     pub(crate) pressed_keys: HashSet<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,
@@ -85,6 +90,7 @@ impl ClientSession {
     pub(crate) fn new() -> Self {
         Self {
             surfaces: HashMap::new(),
+            sync_tree: SyncTreeTracker::default(),
             serial_map: SerialMap::new(),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
@@ -97,6 +103,7 @@ impl ClientSession {
 
     /// Removes all session-scoped state for `surface_id`.
     pub(crate) fn remove_surface(&mut self, surface_id: WlSurfaceId) {
+        self.sync_tree.remove_surface(surface_id);
         self.surfaces.remove(&surface_id);
     }
 }
