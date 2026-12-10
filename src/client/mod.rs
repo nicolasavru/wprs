@@ -433,6 +433,10 @@ pub struct RemoteSurface {
     pub z_ordered_children: Vec<SubsurfacePosition>,
     pub frame_callback_completed: bool,
     pub frame_damage: FrameDamage,
+    /// True once a non-null buffer has been attached and committed to this
+    /// host `wl_surface` since creation or the last `BufferAssignment::Removed`
+    /// unmap.
+    pub(crate) has_committed_buffer: bool,
     pub viewport: Option<WpViewport>,
     pub current_viewport_state: Option<ViewportState>,
 }
@@ -469,6 +473,7 @@ impl RemoteSurface {
             }],
             frame_callback_completed: true,
             frame_damage: FrameDamage::Empty,
+            has_committed_buffer: false,
             viewport: None,
             current_viewport_state: None,
         })
@@ -524,6 +529,7 @@ impl RemoteSurface {
         let wl_surface = self.wl_surface().clone();
         self.buffer = None;
         self.frame_damage = FrameDamage::Empty;
+        self.has_committed_buffer = false;
         wl_surface.attach(None, 0, 0);
         // Unmapping a surface (`attach(NULL)`) can prevent a pending frame
         // callback on the prior frame from ever firing; unblock future commits
@@ -570,6 +576,17 @@ impl RemoteSurface {
         Ok(())
     }
 
+    pub(crate) fn flush_pending_window_geometry(&mut self) {
+        if !self.has_committed_buffer {
+            return;
+        }
+        match &mut self.role {
+            Some(Role::XdgToplevel(toplevel)) => toplevel.flush_pending_window_geometry(),
+            Some(Role::XdgPopup(popup)) => popup.flush_pending_window_geometry(),
+            _ => {},
+        }
+    }
+
     fn draw_buffer_impl(&mut self, frame_qh: Option<&QueueHandle<WprsClientState>>) -> Result<()> {
         let wl_surface = &self.wl_surface().clone();
         let attached = if let Some(buffer) = &mut self.buffer
@@ -585,6 +602,10 @@ impl RemoteSurface {
         } else {
             false
         };
+        if attached {
+            self.has_committed_buffer = true;
+        }
+        self.flush_pending_window_geometry();
         if attached && let Some(qh) = frame_qh {
             self.frame(qh);
             self.frame_callback_completed = false;

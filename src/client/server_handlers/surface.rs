@@ -170,8 +170,8 @@ impl WprsClientState {
 
         if buffer_removed && let Some(remote_surface) = surfaces.get_mut(&surface_id) {
             match &mut remote_surface.role {
-                Some(Role::XdgToplevel(toplevel)) => toplevel.configured = false,
-                Some(Role::XdgPopup(popup)) => popup.configured = false,
+                Some(Role::XdgToplevel(toplevel)) => toplevel.reset_on_unmap(),
+                Some(Role::XdgPopup(popup)) => popup.reset_on_unmap(),
                 _ => {},
             }
         }

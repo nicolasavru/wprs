@@ -86,6 +86,7 @@ pub struct AppToplevelConfigure {
     pub serial: u32,
     pub width: i32,
     pub height: i32,
+    pub configure_bounds: Option<(i32, i32)>,
     pub states: Vec<xdg_toplevel::State>,
     pub decoration_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
 }
@@ -180,6 +181,7 @@ pub enum AppDndEvent {
 struct PendingToplevelConfigure {
     width: i32,
     height: i32,
+    configure_bounds: Option<(i32, i32)>,
     states: Vec<xdg_toplevel::State>,
     decoration_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
 }
@@ -625,6 +627,7 @@ impl Dispatch<XdgSurface, ()> for AppClientState {
                     serial,
                     width: pending.width,
                     height: pending.height,
+                    configure_bounds: pending.configure_bounds,
                     states: pending.states,
                     decoration_mode: pending.decoration_mode,
                 });
@@ -652,25 +655,36 @@ impl Dispatch<XdgToplevel, ObjectId> for AppClientState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let xdg_toplevel::Event::Configure {
-            width,
-            height,
-            states,
-        } = event
-        {
-            let parsed_states = states
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter_map(|&chunk| xdg_toplevel::State::try_from(u32::from_ne_bytes(chunk)).ok())
-                .collect();
-            let entry = state
-                .pending_toplevel_configures
-                .entry(xdg_surface_id.clone())
-                .or_default();
-            entry.width = width;
-            entry.height = height;
-            entry.states = parsed_states;
+        match event {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
+                let parsed_states = states
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter_map(|&chunk| {
+                        xdg_toplevel::State::try_from(u32::from_ne_bytes(chunk)).ok()
+                    })
+                    .collect();
+                let entry = state
+                    .pending_toplevel_configures
+                    .entry(xdg_surface_id.clone())
+                    .or_default();
+                entry.width = width;
+                entry.height = height;
+                entry.states = parsed_states;
+            },
+            xdg_toplevel::Event::ConfigureBounds { width, height } => {
+                state
+                    .pending_toplevel_configures
+                    .entry(xdg_surface_id.clone())
+                    .or_default()
+                    .configure_bounds = Some((width, height));
+            },
+            _ => {},
         }
     }
 }

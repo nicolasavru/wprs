@@ -33,6 +33,7 @@ use wprs::client::ClientOptions;
 
 use crate::harness::DEFAULT_TIMEOUT;
 use crate::harness::E2eHarness;
+use crate::mock_host::MockHost;
 use crate::remote_app::AppDndEvent;
 use crate::remote_app::AppKeyboardEvent;
 use crate::remote_app::AppPointerEvent;
@@ -1409,5 +1410,177 @@ fn e2e_skip_zombie_roleless_commit_and_nonreactive_popup_configure() {
     assert_eq!(
         h.host.state.created_surfaces, created_before_teardown,
         "No zombie host wl_surface may be created during teardown.",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_initial_window_geometry_atomic_and_configure_bounds() {
+    let mut h = E2eHarness::with_default_options("window-geometry-configure-bounds");
+    h.host.set_initial_toplevel_bounds(Some((1920, 1040)));
+    h.host.set_ignore_unmapped_window_geometry(true);
+
+    // 1. Create a CSD toplevel and verify initial `configure_bounds(1920, 1040)`.
+    let toplevel = h.app.create_toplevel(
+        "CSD Geometry Bounds",
+        "org.wprs.e2e.geometry.bounds",
+        Some(ClientDecoMode::ClientSide),
+    );
+    let xdg_id = toplevel.xdg_surface.id();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "initial toplevel configure with bounds",
+        |h| {
+            h.app
+                .state
+                .toplevel_configures
+                .iter()
+                .any(|c| c.xdg_surface_id == xdg_id)
+        },
+    );
+    let init_cfg = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|c| c.xdg_surface_id == xdg_id)
+        .expect("Initial toplevel configure missing.")
+        .clone();
+    assert_eq!(init_cfg.configure_bounds, Some((1920, 1040)));
+
+    // 2. App maps a CSD buffer (`252x202`) with non-zero drop-shadow margins
+    //    (`window_geometry = (26, 23, 200, 150)`).
+    let (buf_w, buf_h) = (252i32, 202i32);
+    let csd_geom = Rectangle::new((26, 23).into(), (200, 150).into());
+    let pixels = make_pattern_frame(buf_w as usize, buf_h as usize, 187);
+    toplevel.xdg_surface.ack_configure(init_cfg.serial);
+    toplevel.xdg_surface.set_window_geometry(26, 23, 200, 150);
+    let _buf = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        buf_w,
+        buf_h,
+        (0, 0, buf_w, buf_h),
+        &pixels,
+        1,
+    );
+
+    assert_eq!(h.host.toplevel_window_geometry(0), Some(csd_geom));
+    assert_eq!(
+        h.host.toplevel_window_geometry_on_bufferless_commit(0),
+        None
+    );
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Initial CSD buffer.")
+            .pixels,
+        pixels,
+    );
+
+    // 3. Host compositor updates `configure_bounds` to `(1280, 720)` and then
+    //    clears bounds (`None` -> `(0, 0)` per xdg-shell v4).
+    let prev_cfg_count = h.app.state.toplevel_configures.len();
+    h.host.send_toplevel_configure_with_bounds(
+        0,
+        None,
+        Some((1280, 720)),
+        &[host_xdg_toplevel::State::Activated],
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives updated configure_bounds(1280, 720)",
+        |h| h.app.state.toplevel_configures.len() > prev_cfg_count,
+    );
+    assert_eq!(
+        h.app
+            .state
+            .toplevel_configures
+            .last()
+            .expect("Updated bounds configure missing.")
+            .configure_bounds,
+        Some((1280, 720)),
+    );
+
+    let prev_cfg_count = h.app.state.toplevel_configures.len();
+    h.host.send_toplevel_configure_with_bounds(
+        0,
+        None,
+        None,
+        &[host_xdg_toplevel::State::Activated],
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives cleared configure_bounds(0, 0)",
+        |h| h.app.state.toplevel_configures.len() > prev_cfg_count,
+    );
+    assert_eq!(
+        h.app
+            .state
+            .toplevel_configures
+            .last()
+            .expect("Cleared bounds configure missing.")
+            .configure_bounds,
+        Some((0, 0)),
+    );
+
+    // 4. Disconnect `wprsc` and reconnect on a fresh host compositor that drops
+    //    unmapped `set_window_geometry` commits and advertises
+    //    `configure_bounds(1600, 900)`: without the remote app committing any
+    //    new frame, `wprsc` must emit `set_window_geometry(26, 23, 200, 150)`
+    //    atomically on the first mapped commit after `ack_configure` and
+    //    forward `configure_bounds(1600, 900)`.
+    h.disconnect_client();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd transitions to detached", |h| {
+        !h.server.state().serializer.other_end_connected()
+    });
+    h.roundtrip_app();
+    let cfg_count_before_reconnect = h.app.state.toplevel_configures.len();
+
+    let mut fresh_host = MockHost::new();
+    fresh_host.set_initial_toplevel_bounds(Some((1600, 900)));
+    fresh_host.set_ignore_unmapped_window_geometry(true);
+    h.reconnect_client_on_host(
+        ClientOptions {
+            title_prefix: String::new(),
+        },
+        fresh_host,
+    );
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "resynced CSD toplevel mapped on fresh host and bounds forwarded",
+        |h| {
+            h.host.toplevel_count() == 1
+                && h.host.toplevel_buffer(0).is_some()
+                && h.app.state.toplevel_configures.len() > cfg_count_before_reconnect
+        },
+    );
+
+    assert_eq!(
+        h.host.toplevel_window_geometry_on_bufferless_commit(0),
+        None,
+        "wprsc must not emit set_window_geometry on unmapped pre-configure commits",
+    );
+    assert_eq!(
+        h.host.toplevel_window_geometry(0),
+        Some(csd_geom),
+        "wprsc must apply CSD window_geometry atomically on the mapped commit after initial configure",
+    );
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Resynced CSD buffer.")
+            .pixels,
+        pixels,
+    );
+    assert_eq!(
+        h.app
+            .state
+            .toplevel_configures
+            .last()
+            .expect("Reconnect bounds configure missing.")
+            .configure_bounds,
+        Some((1600, 900)),
     );
 }
