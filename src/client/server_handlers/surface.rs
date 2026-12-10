@@ -84,6 +84,7 @@ impl WprsClientState {
                         client.id,
                         surface_id,
                         &self.globals.compositor_state,
+                        self.globals.fractional_scale_manager(),
                         &self.qh,
                         &mut self.object_bimap,
                     )
@@ -142,6 +143,7 @@ impl WprsClientState {
             surfaces,
             &self.globals.compositor_state,
             &self.globals.subcompositor,
+            self.globals.fractional_scale_manager(),
             &self.qh,
             &mut self.object_bimap,
         )
@@ -157,6 +159,7 @@ impl WprsClientState {
                 surfaces,
                 &self.globals.compositor_state,
                 &self.globals.subcompositor,
+                self.globals.fractional_scale_manager(),
                 &self.qh,
                 &mut self.object_bimap,
             )
