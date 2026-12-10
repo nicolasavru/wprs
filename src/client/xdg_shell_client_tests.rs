@@ -84,6 +84,8 @@ use crate::serialization::wayland::SubSurfaceState;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
+use crate::serialization::xdg_shell::ToplevelRequest;
+use crate::serialization::xdg_shell::ToplevelRequestPayload;
 use crate::serialization::xdg_shell::XdgPopupState;
 use crate::serialization::xdg_shell::XdgPositioner;
 use crate::serialization::xdg_shell::XdgToplevelState;
@@ -180,6 +182,7 @@ struct MiniHostState {
     xdg_shell_state: XdgShellState,
     data_device_state: DataDeviceState,
     seat_state: SeatState<Self>,
+    created_surfaces: usize,
     surfaces: HashMap<HostObjectId, MiniHostSurfaceRecord>,
     toplevels: Vec<ToplevelSurface>,
     popups: Vec<PopupSurface>,
@@ -201,6 +204,7 @@ impl CompositorHandler for MiniHostState {
     }
 
     fn new_surface(&mut self, surface: &HostWlSurface) {
+        self.created_surfaces += 1;
         self.surfaces.entry(surface.id()).or_default();
     }
 
@@ -387,6 +391,7 @@ impl ClientTestHarness {
             xdg_shell_state: XdgShellState::new::<MiniHostState>(&dh),
             data_device_state: DataDeviceState::new::<MiniHostState>(&dh),
             seat_state: SeatState::new(),
+            created_surfaces: 0,
             surfaces: HashMap::new(),
             toplevels: Vec::new(),
             popups: Vec::new(),
@@ -976,4 +981,145 @@ fn test_xdg_set_role_mismatch_bails_and_popup_local_surface_survival() {
         Some(Role::XdgPopup(_))
     ));
     h.roundtrip();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_handle_commit_roleless_guard_skips_absent_empty_and_preserves_valid_commits() {
+    let mut h = ClientTestHarness::new();
+    let client_id = ClientId(42);
+    let absent_id = WlSurfaceId(1);
+    let baseline_created = h.host_state.created_surfaces;
+    let baseline_surfaces = h.host_state.surfaces.len();
+
+    // 1. Unknown client/surface with `role: None`, `buffer: None | Removed`,
+    // and no non-self children inserts no `RemoteClient` and allocates no host
+    // `wl_surface`.
+    for (buffer, children) in [
+        (None, Vec::new()),
+        (None, vec![pos(absent_id)]),
+        (Some(BufferAssignment::Removed), Vec::new()),
+        (Some(BufferAssignment::Removed), vec![pos(absent_id)]),
+    ] {
+        h.send_commit(client_id, absent_id, None, buffer, children);
+    }
+    h.roundtrip();
+    assert!(
+        !h.client_state
+            .remote_display
+            .clients
+            .contains_key(&client_id),
+        "Skipped absent roleless commits must not insert a RemoteClient.",
+    );
+    assert_eq!(h.host_state.created_surfaces, baseline_created);
+    assert_eq!(h.host_state.surfaces.len(), baseline_surfaces);
+
+    // 2. An absent surface with a role (`role: Some(...)`) and no buffer still
+    // creates the host surface, and after `ToplevelRequestPayload::Destroyed`,
+    // a trailing roleless `Removed` commit must not recreate a zombie host
+    // `wl_surface`.
+    let tl_id = WlSurfaceId(2);
+    h.send_commit(
+        client_id,
+        tl_id,
+        Some(wayland::Role::XdgToplevel(XdgToplevelState::default())),
+        None,
+        vec![pos(tl_id)],
+    );
+    h.roundtrip();
+    assert_eq!(h.host_state.created_surfaces, baseline_created + 1);
+    assert!(!h.host_record(client_id, tl_id).has_buffer);
+
+    h.send_commit(
+        client_id,
+        tl_id,
+        Some(wayland::Role::XdgToplevel(XdgToplevelState::default())),
+        Some(test_1x1_buffer()),
+        vec![pos(tl_id)],
+    );
+    h.roundtrip();
+    assert_eq!(h.host_state.created_surfaces, baseline_created + 1);
+    assert!(h.host_record(client_id, tl_id).has_buffer);
+
+    h.client_state
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: tl_id,
+            },
+            payload: ToplevelRequestPayload::Destroyed,
+        })));
+    h.roundtrip();
+    assert!(
+        !h.client_state.remote_display.clients[&client_id]
+            .surfaces
+            .contains_key(&tl_id)
+    );
+    assert_eq!(h.host_state.surfaces.len(), baseline_surfaces);
+
+    let created_after_destroy = h.host_state.created_surfaces;
+    h.send_commit(
+        client_id,
+        tl_id,
+        None,
+        Some(BufferAssignment::Removed),
+        vec![pos(tl_id)],
+    );
+    h.roundtrip();
+    assert!(
+        !h.client_state.remote_display.clients[&client_id]
+            .surfaces
+            .contains_key(&tl_id),
+        "Trailing roleless unmap commit after toplevel destroy must not recreate RemoteSurface.",
+    );
+    assert_eq!(h.host_state.created_surfaces, created_after_destroy);
+
+    // 3. An absent roleless surface with a new buffer still creates a host
+    // surface, and a subsequent roleless `Removed` commit (`surface_exists`)
+    // still clears its host buffer.
+    let buf_id = WlSurfaceId(3);
+    h.send_commit(
+        client_id,
+        buf_id,
+        None,
+        Some(test_1x1_buffer()),
+        vec![pos(buf_id)],
+    );
+    h.roundtrip();
+    assert_eq!(h.host_state.created_surfaces, created_after_destroy + 1);
+    assert!(h.host_record(client_id, buf_id).has_buffer);
+
+    h.send_commit(
+        client_id,
+        buf_id,
+        None,
+        Some(BufferAssignment::Removed),
+        vec![pos(buf_id)],
+    );
+    h.roundtrip();
+    assert!(
+        !h.host_record(client_id, buf_id).has_buffer,
+        "Existing roleless surface must still process BufferAssignment::Removed.",
+    );
+
+    // 4. An absent roleless parent with `buffer: None` and a non-self child in
+    // `z_ordered_children` still creates the parent and attaches the child.
+    let created_before_parent = h.host_state.created_surfaces;
+    let parent_id = WlSurfaceId(4);
+    let child_id = WlSurfaceId(5);
+    h.send_commit(
+        client_id,
+        parent_id,
+        None,
+        None,
+        vec![pos(parent_id), pos(child_id)],
+    );
+    h.roundtrip();
+    let surfaces = &h.client_state.remote_display.clients[&client_id].surfaces;
+    assert!(surfaces.contains_key(&parent_id));
+    assert!(matches!(
+        surfaces.get(&child_id).and_then(|s| s.role.as_ref()),
+        Some(Role::SubSurface(sub)) if sub.parent == parent_id,
+    ));
+    assert_eq!(h.host_state.created_surfaces, created_before_parent + 2);
 }

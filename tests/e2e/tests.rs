@@ -30,6 +30,8 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel as h
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_shm as host_wl_shm;
 use smithay::utils::Rectangle;
+use smithay::wayland::compositor;
+use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction as ClientDndAction;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
@@ -2197,4 +2199,152 @@ fn e2e_toplevel_min_max_size_without_window_geometry() {
     assert_eq!(h.host.toplevel_window_geometry(0), None);
     assert_eq!(h.host.toplevel_min_size(0), Some((500, 300)));
     assert_eq!(h.host.toplevel_max_size(0), Some((500, 0)));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_skip_zombie_roleless_commit_and_nonreactive_popup_configure() {
+    let mut h = E2eHarness::with_default_options("zombie-roleless-popup");
+    let baseline_surfaces = h.host.state.surfaces.len();
+
+    let parent_pixels = make_pattern_frame(320, 240, 11);
+    let (parent, _parent_buf) = map_initial_toplevel(
+        &mut h,
+        "Main Window",
+        "org.wprs.e2e.zombie.main",
+        Some(ClientDecoMode::ClientSide),
+        320,
+        240,
+        &parent_pixels,
+    );
+
+    let popup_placement = PopupPlacement {
+        width: 120,
+        height: 80,
+        anchor_x: 16,
+        anchor_y: 20,
+        anchor_w: 24,
+        anchor_h: 16,
+        offset_x: 4,
+        offset_y: 4,
+    };
+    let popup = h.app.create_popup(&parent.xdg_surface, popup_placement);
+    let popup_xdg_id = popup.xdg_surface.id();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "initial non-reactive popup configure",
+        |h| {
+            h.app
+                .state
+                .popup_configures
+                .iter()
+                .any(|cfg| cfg.xdg_surface_id == popup_xdg_id)
+        },
+    );
+    let init_popup_cfg = h
+        .app
+        .state
+        .popup_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == popup_xdg_id)
+        .expect("Initial popup configure must exist.")
+        .clone();
+    popup.xdg_surface.ack_configure(init_popup_cfg.serial);
+    popup.xdg_surface.set_window_geometry(0, 0, 120, 80);
+    let popup_pixels = make_pattern_frame(120, 80, 44);
+    let popup_buf = h
+        .app
+        .create_shm_buffer(120, 80, wl_shm::Format::Argb8888, &popup_pixels);
+    popup.surface.attach(Some(&popup_buf.wl_buffer), 0, 0);
+    popup.surface.damage_buffer(0, 0, 120, 80);
+    popup.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "popup mapped on host", |h| {
+        h.host.popup_count() == 1
+            && h.host
+                .popup_buffer(0)
+                .is_some_and(|snap| snap.commit_count >= 1)
+    });
+
+    // Extra host configure on an already-mapped non-reactive popup is ignored.
+    bidirectional_toplevel_fence(&mut h);
+    let configures_before_spurious = h.app.state.popup_configures.len();
+    h.host.send_spurious_popup_configure(0, 99, 77, 150, 95);
+    bidirectional_toplevel_fence(&mut h);
+    assert_eq!(
+        h.app.state.popup_configures.len(),
+        configures_before_spurious,
+        "Extra host xdg_popup.configure on non-reactive popup must be ignored cleanly.",
+    );
+    assert_eq!(h.host.popup_count(), 1);
+    {
+        let popups = h.server.state().xdg_shell_state.popup_surfaces();
+        assert_eq!(popups.len(), 1);
+        let server_pending_is_none = compositor::with_states(popups[0].wl_surface(), |states| {
+            states
+                .data_map
+                .get::<XdgPopupSurfaceData>()
+                .expect("Popup surface missing XdgPopupSurfaceData.")
+                .lock()
+                .unwrap()
+                .server_pending
+                .is_none()
+        });
+        assert!(
+            server_pending_is_none,
+            "Ignored non-reactive host popup configure must not leave dirty server_pending.",
+        );
+    }
+
+    // Teardown via role destroy + trailing attach(NULL) + commit creates zero
+    // zombie host `wl_surface` objects. Each `bidirectional_toplevel_fence`
+    // below creates one host `wl_surface` for its temporary fence toplevel
+    // (`expected_created += 1`), so any extra surface is a zombie.
+    let mut expected_created = h.host.state.created_surfaces;
+
+    popup.xdg_popup.destroy();
+    popup.xdg_surface.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host popup destroyed", |h| {
+        h.host.popup_count() == 0
+    });
+    popup.surface.attach(None, 0, 0);
+    popup.surface.commit();
+    h.app.flush();
+    bidirectional_toplevel_fence(&mut h);
+    expected_created += 1;
+    assert_eq!(
+        h.host.state.created_surfaces, expected_created,
+        "Trailing roleless unmap commit on torn-down popup created a zombie host surface.",
+    );
+    popup.surface.destroy();
+    h.app.flush();
+
+    let parent_surface = parent.destroy_role();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host toplevel destroyed", |h| {
+        h.host.toplevel_count() == 0
+    });
+    parent_surface.attach(None, 0, 0);
+    parent_surface.commit();
+    h.app.flush();
+    bidirectional_toplevel_fence(&mut h);
+    expected_created += 1;
+    assert_eq!(
+        h.host.state.created_surfaces, expected_created,
+        "Trailing roleless unmap commit on torn-down toplevel created a zombie host surface.",
+    );
+    parent_surface.destroy();
+    h.app.flush();
+    bidirectional_toplevel_fence(&mut h);
+    expected_created += 1;
+    assert_eq!(
+        h.host.state.surfaces.len(),
+        baseline_surfaces,
+        "All host surfaces should be cleaned up after teardown.",
+    );
+    assert_eq!(
+        h.host.state.created_surfaces, expected_created,
+        "No zombie host wl_surface may be created during teardown.",
+    );
 }
