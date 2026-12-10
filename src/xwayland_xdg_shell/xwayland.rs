@@ -151,13 +151,17 @@ impl XwmHandler for WprsState {
     fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
 
     fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.track_x11_window_shape(&window);
         window.set_mapped(true).log_and_ignore(loc!());
     }
 
-    fn mapped_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+    fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.track_x11_window_shape(&window);
+    }
 
     #[instrument(skip(self, _xwm), level = "debug")]
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.untrack_x11_window_shape(window.window_id());
         let surface_id = window.wl_surface().map(|s| s.id()).or_else(|| {
             let win_id = window.window_id();
             self.surfaces.iter().find_map(|(id, xws)| {

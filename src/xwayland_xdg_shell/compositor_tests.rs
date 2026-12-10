@@ -37,8 +37,13 @@ use smithay_client_toolkit::reexports::protocols::xdg::xdg_output::zv1::client::
 use smithay_client_toolkit::reexports::protocols::xdg::xdg_output::zv1::client::zxdg_output_v1;
 
 use super::*;
+use crate::serialization::geometry::Rectangle as SerRect;
 use crate::serialization::wayland::Mode as SerMode;
+use crate::serialization::wayland::RectangleKind;
+use crate::serialization::wayland::RegionRect;
 use crate::serialization::wayland::Subpixel as SerSubpixel;
+use crate::xwayland_xdg_shell::normalize_surface_opaque_region;
+use crate::xwayland_xdg_shell::resolve_surface_input_region;
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
     Rectangle::new((x, y).into(), (w, h).into())
@@ -933,4 +938,388 @@ fn test_xwayland_compositor_initial_keyboard_repeat_info_wire() {
     do_roundtrip(&mut display, &mut state, &conn, &mut queue, &mut client);
 
     assert_eq!(client.repeat_infos, vec![(25, 600)]);
+}
+
+#[test]
+fn test_resolve_surface_input_region_and_normalize_opaque_region() {
+    let rect_a = SerRegion::from_rects([RegionRect {
+        kind: RectangleKind::Add,
+        rect: SerRect::new(10, 20, 100, 50),
+    }]);
+    let rect_b = SerRegion::from_rects([RegionRect {
+        kind: RectangleKind::Add,
+        rect: SerRect::new(5, 5, 40, 30),
+    }]);
+    let empty = SerRegion::new();
+    let subtract_only = SerRegion::from_rects([RegionRect {
+        kind: RectangleKind::Subtract,
+        rect: SerRect::new(0, 0, 50, 50),
+    }]);
+    let zero_area_add = SerRegion::from_rects([RegionRect {
+        kind: RectangleKind::Add,
+        rect: SerRect::new(0, 0, 0, 50),
+    }]);
+
+    // Infinite `None` vs explicit empty click-through `Some(empty)` remain distinct.
+    assert_eq!(resolve_surface_input_region(None, None, false), None);
+    assert_eq!(
+        resolve_surface_input_region(Some(empty.clone()), None, false),
+        Some(empty.clone())
+    );
+    assert_eq!(
+        resolve_surface_input_region(Some(rect_a.clone()), None, false),
+        Some(rect_a.clone())
+    );
+
+    // Active X11 SHAPE input region takes precedence over inner input region.
+    assert_eq!(
+        resolve_surface_input_region(Some(rect_a.clone()), Some(rect_b.clone()), false),
+        Some(rect_b.clone())
+    );
+    assert_eq!(
+        resolve_surface_input_region(None, Some(empty.clone()), false),
+        Some(empty.clone())
+    );
+
+    // X11 DnD icons always resolve to an empty click-through region.
+    assert_eq!(
+        resolve_surface_input_region(None, None, true),
+        Some(empty.clone())
+    );
+    assert_eq!(
+        resolve_surface_input_region(Some(rect_a.clone()), Some(rect_b), true),
+        Some(empty.clone())
+    );
+
+    // Opaque regions without positive-area `Add` rectangles collapse to `None`,
+    // and any active X11 bounding shape clears opaque region to `None`.
+    assert_eq!(normalize_surface_opaque_region(None, false), None);
+    assert_eq!(normalize_surface_opaque_region(Some(empty), false), None);
+    assert_eq!(
+        normalize_surface_opaque_region(Some(subtract_only), false),
+        None
+    );
+    assert_eq!(
+        normalize_surface_opaque_region(Some(zero_area_add), false),
+        None
+    );
+    assert_eq!(
+        normalize_surface_opaque_region(Some(rect_a.clone()), false),
+        Some(rect_a.clone())
+    );
+    assert_eq!(normalize_surface_opaque_region(Some(rect_a), true), None);
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_commit_inner_tracks_input_and_opaque_regions_wire() {
+    use calloop::EventLoop;
+    use smithay::input::SeatHandler;
+    use smithay::input::SeatState;
+    use smithay::input::dnd::DndGrabHandler;
+    use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerWlSurface;
+    use smithay::wayland::selection::SelectionHandler;
+    use smithay::wayland::selection::data_device::DataDeviceHandler;
+    use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
+    use smithay::wayland::shell::xdg::PopupSurface;
+    use smithay::wayland::shell::xdg::PositionerState;
+    use smithay::wayland::shell::xdg::ToplevelSurface;
+    use smithay::wayland::shell::xdg::XdgShellHandler;
+    use smithay::wayland::shell::xdg::XdgShellState;
+    use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
+    use smithay_client_toolkit::reexports::client::protocol::wl_region::WlRegion as ClientWlRegion;
+
+    struct MinimalOuterHost {
+        compositor_state: CompositorState,
+        shm_state: ShmState,
+        seat_state: SeatState<Self>,
+        xdg_shell_state: XdgShellState,
+        data_device_state: DataDeviceState,
+    }
+
+    impl CompositorHandler for MinimalOuterHost {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor_state
+        }
+
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client
+                .get_data::<TestClientState>()
+                .unwrap()
+                .compositor_state
+        }
+
+        fn commit(&mut self, _surface: &WlSurface) {}
+    }
+
+    impl BufferHandler for MinimalOuterHost {
+        fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+    }
+
+    impl ShmHandler for MinimalOuterHost {
+        fn shm_state(&self) -> &ShmState {
+            &self.shm_state
+        }
+    }
+
+    impl SeatHandler for MinimalOuterHost {
+        type KeyboardFocus = ServerWlSurface;
+        type PointerFocus = ServerWlSurface;
+        type TouchFocus = ServerWlSurface;
+
+        fn seat_state(&mut self) -> &mut SeatState<Self> {
+            &mut self.seat_state
+        }
+    }
+
+    impl XdgShellHandler for MinimalOuterHost {
+        fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+            &mut self.xdg_shell_state
+        }
+
+        fn new_toplevel(&mut self, _surface: ToplevelSurface) {}
+
+        fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {}
+
+        fn grab(
+            &mut self,
+            _surface: PopupSurface,
+            _seat: smithay::reexports::wayland_server::protocol::wl_seat::WlSeat,
+            _serial: smithay::utils::Serial,
+        ) {
+        }
+
+        fn reposition_request(
+            &mut self,
+            _surface: PopupSurface,
+            _positioner: PositionerState,
+            _token: u32,
+        ) {
+        }
+    }
+
+    impl SelectionHandler for MinimalOuterHost {
+        type SelectionUserData = ();
+    }
+
+    impl DndGrabHandler for MinimalOuterHost {}
+    impl WaylandDndGrabHandler for MinimalOuterHost {}
+
+    impl DataDeviceHandler for MinimalOuterHost {
+        fn data_device_state(&mut self) -> &mut DataDeviceState {
+            &mut self.data_device_state
+        }
+    }
+
+    impl PointerConstraintsHandler for MinimalOuterHost {}
+    smithay::delegate_dispatch2!(MinimalOuterHost);
+
+    #[derive(Default)]
+    struct RegionClient {
+        compositor: Option<WlCompositor>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for RegionClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+                && interface == "wl_compositor"
+            {
+                state.compositor =
+                    Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for RegionClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Dispatch<WlCompositor, ()> for RegionClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &WlCompositor,
+            _event: <WlCompositor as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ClientWlSurface, ()> for RegionClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &ClientWlSurface,
+            _event: <ClientWlSurface as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ClientWlRegion, ()> for RegionClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &ClientWlRegion,
+            _event: <ClientWlRegion as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    let do_roundtrip = |display: &mut Display<WprsState>,
+                        state: &mut WprsState,
+                        conn: &Connection,
+                        queue: &mut EventQueue<RegionClient>,
+                        client: &mut RegionClient| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&queue.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(state).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            queue.blocking_dispatch(client).unwrap();
+        }
+    };
+
+    let (outer_server_sock, outer_client_sock) = UnixStream::pair().unwrap();
+    let stop_outer = Arc::new(AtomicBool::new(false));
+    let stop_outer_thread = Arc::clone(&stop_outer);
+    let outer_thread = std::thread::spawn(move || {
+        let mut outer_display: Display<MinimalOuterHost> = Display::new().unwrap();
+        let mut dh = outer_display.handle();
+        let mut host = MinimalOuterHost {
+            compositor_state: CompositorState::new::<MinimalOuterHost>(&dh),
+            shm_state: ShmState::new::<MinimalOuterHost>(&dh, Vec::new()),
+            seat_state: SeatState::new(),
+            xdg_shell_state: XdgShellState::new::<MinimalOuterHost>(&dh),
+            data_device_state: DataDeviceState::new::<MinimalOuterHost>(&dh),
+        };
+        dh.insert_client(outer_server_sock, Arc::new(TestClientState::default()))
+            .unwrap();
+        while !stop_outer_thread.load(Ordering::Acquire) {
+            let _ = outer_display.dispatch_clients(&mut host);
+            let _ = outer_display.flush_clients();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    });
+
+    let outer_conn = Connection::from_socket(outer_client_sock).unwrap();
+    let (globals, event_queue) = registry_queue_init::<WprsState>(&outer_conn).unwrap();
+    let mut display: Display<WprsState> = Display::new().unwrap();
+    let event_loop: EventLoop<'static, WprsState> = EventLoop::try_new().unwrap();
+    let mut state = WprsState::new_for_test(
+        display.handle(),
+        globals,
+        event_queue.handle(),
+        outer_conn,
+        event_loop.handle(),
+        DecorationBehavior::Auto,
+    )
+    .unwrap();
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(server_sock, Arc::new(TestXWaylandClientData::default()))
+        .unwrap();
+
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut queue: EventQueue<RegionClient> = conn.new_event_queue();
+    let qh = queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut client = RegionClient::default();
+
+    do_roundtrip(&mut display, &mut state, &conn, &mut queue, &mut client);
+    let comp = client.compositor.clone().unwrap();
+    let surf = comp.create_surface(&qh, ());
+
+    // 1. Commit custom input + opaque regions with add + subtract ops.
+    let in_reg = comp.create_region(&qh, ());
+    in_reg.add(10, 20, 100, 60);
+    in_reg.subtract(20, 30, 10, 10);
+    let op_reg = comp.create_region(&qh, ());
+    op_reg.add(0, 0, 80, 40);
+    surf.set_input_region(Some(&in_reg));
+    surf.set_opaque_region(Some(&op_reg));
+    in_reg.destroy();
+    op_reg.destroy();
+    surf.commit();
+    do_roundtrip(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+    assert_eq!(state.surfaces.len(), 1);
+    let tracked = state.surfaces.values().next().unwrap();
+    assert_eq!(
+        tracked.input_region,
+        Some(SerRegion::from_rects([
+            RegionRect {
+                kind: RectangleKind::Add,
+                rect: SerRect::new(10, 20, 100, 60),
+            },
+            RegionRect {
+                kind: RectangleKind::Subtract,
+                rect: SerRect::new(20, 30, 10, 10),
+            },
+        ]))
+    );
+    assert_eq!(
+        tracked.opaque_region,
+        Some(SerRegion::from_rects([RegionRect {
+            kind: RectangleKind::Add,
+            rect: SerRect::new(0, 0, 80, 40),
+        }]))
+    );
+
+    // 2. Empty `input_region` stays `Some(empty)` (click-through) while empty
+    //    `opaque_region` collapses to `None`.
+    let empty_in = comp.create_region(&qh, ());
+    let empty_op = comp.create_region(&qh, ());
+    surf.set_input_region(Some(&empty_in));
+    surf.set_opaque_region(Some(&empty_op));
+    empty_in.destroy();
+    empty_op.destroy();
+    surf.commit();
+    do_roundtrip(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+    let tracked = state.surfaces.values().next().unwrap();
+    assert_eq!(tracked.input_region, Some(SerRegion::new()));
+    assert_eq!(tracked.opaque_region, None);
+
+    // 3. `set_input_region(None)` restores infinite `None`.
+    surf.set_input_region(None);
+    surf.commit();
+    do_roundtrip(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+    let tracked = state.surfaces.values().next().unwrap();
+    assert_eq!(tracked.input_region, None);
+    assert_eq!(tracked.opaque_region, None);
+
+    drop(state);
+    stop_outer.store(true, Ordering::Release);
+    outer_thread.join().unwrap();
 }
