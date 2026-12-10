@@ -2279,14 +2279,26 @@ fn test_attach_null_without_prior_buffer_not_treated_as_unmap() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-        }) if surface.surface == tl_id && st.buffer == Some(BufferAssignment::Removed)
+        }) if surface.surface == tl_id
+            && st.buffer == Some(BufferAssignment::Removed)
+            && st
+                .xdg_surface_state
+                .as_ref()
+                .and_then(|s| s.window_geometry)
+                .is_none()
     ));
     assert!(matches!(
         &real_unmaps[1],
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-        }) if surface.surface == pop_id && st.buffer == Some(BufferAssignment::Removed)
+        }) if surface.surface == pop_id
+            && st.buffer == Some(BufferAssignment::Removed)
+            && st
+                .xdg_surface_state
+                .as_ref()
+                .and_then(|s| s.window_geometry)
+                .is_none()
     ));
 
     tl_surf.attach(None, 0, 0);
@@ -2299,7 +2311,82 @@ fn test_attach_null_without_prior_buffer_not_treated_as_unmap() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-        }) if surface.surface == tl_id && st.buffer.is_none()
+        }) if surface.surface == tl_id
+            && st.buffer.is_none()
+            && st
+                .xdg_surface_state
+                .as_ref()
+                .and_then(|s| s.window_geometry)
+                .is_none()
+    ));
+
+    // 4. An unmap commit carrying a distinct `set_window_geometry(g2)` must
+    // clear both current and pending cached geometry so a subsequent remap
+    // without `set_window_geometry` emits `window_geometry == None`.
+    harness.ensure_initial_toplevel_configure(&mut cli, 0);
+    let tl_buf2 = cli.make_1x1_buffer();
+    tl_xdg.set_window_geometry(1, 2, 120, 90);
+    tl_surf.attach(Some(&tl_buf2), 0, 0);
+    tl_surf.commit();
+    harness.roundtrip(&mut cli);
+    let _ = harness.drain_requests();
+
+    tl_xdg.set_window_geometry(3, 4, 200, 150);
+    tl_surf.attach(None, 0, 0);
+    tl_surf.commit();
+    harness.roundtrip(&mut cli);
+    let unmap_with_new_geom = harness.drain_requests();
+    assert_eq!(unmap_with_new_geom.len(), 1);
+    assert!(matches!(
+        &unmap_with_new_geom[0],
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == tl_id
+            && st.buffer == Some(BufferAssignment::Removed)
+            && st
+                .xdg_surface_state
+                .as_ref()
+                .and_then(|s| s.window_geometry)
+                .is_none()
+    ));
+
+    tl_surf.commit();
+    harness.roundtrip(&mut cli);
+    let remap_without_geom = harness.drain_requests();
+    assert_eq!(remap_without_geom.len(), 1);
+    assert!(matches!(
+        &remap_without_geom[0],
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == tl_id
+            && st.buffer.is_none()
+            && st
+                .xdg_surface_state
+                .as_ref()
+                .and_then(|s| s.window_geometry)
+                .is_none()
+    ));
+
+    harness.ensure_initial_toplevel_configure(&mut cli, 0);
+    let tl_buf3 = cli.make_1x1_buffer();
+    tl_surf.attach(Some(&tl_buf3), 0, 0);
+    tl_surf.commit();
+    harness.roundtrip(&mut cli);
+    let remapped_buf_commit = harness.drain_requests();
+    assert_eq!(remapped_buf_commit.len(), 1);
+    assert!(matches!(
+        &remapped_buf_commit[0],
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == tl_id
+            && st
+                .xdg_surface_state
+                .as_ref()
+                .and_then(|s| s.window_geometry)
+                .is_none()
     ));
 }
 
@@ -5977,4 +6064,234 @@ fn test_xdg_decoration_defers_while_connected_and_uncommitted_wire() {
         &synced_surf1[0].role,
         Some(Role::XdgToplevel(tl)) if tl.decoration_mode.is_none()
     ));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_toplevel_configure_forwards_suggested_bounds_wire() {
+    use smithay::reexports::calloop::EventLoop;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::Serializer;
+    use crate::serialization::geometry::Size;
+    use crate::serialization::xdg_shell::DecorationMode;
+    use crate::serialization::xdg_shell::ToplevelConfigure;
+    use crate::serialization::xdg_shell::ToplevelEvent;
+    use crate::serialization::xdg_shell::WindowState;
+
+    #[derive(Default)]
+    struct BoundsClientData {
+        compositor: Option<wl_compositor::WlCompositor>,
+        xdg_wm_base: Option<XdgWmBase>,
+        surface_configures: usize,
+        toplevel_configure_bounds: Vec<(i32, i32)>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for BoundsClientData {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                                name,
+                                version.min(6),
+                                qh,
+                                (),
+                            ));
+                    },
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base =
+                            Some(registry.bind::<XdgWmBase, _, _>(name, version.min(6), qh, ()));
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for BoundsClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    delegate_noop!(BoundsClientData: ignore wl_compositor::WlCompositor);
+    delegate_noop!(BoundsClientData: ignore ClientWlSurface);
+
+    impl Dispatch<XdgWmBase, ()> for BoundsClientData {
+        fn event(
+            _state: &mut Self,
+            wm_base: &XdgWmBase,
+            event: <XdgWmBase as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for BoundsClientData {
+        fn event(
+            state: &mut Self,
+            xdg_surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                state.surface_configures += 1;
+                xdg_surface.ack_configure(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for BoundsClientData {
+        fn event(
+            state: &mut Self,
+            _proxy: &xdg_toplevel::XdgToplevel,
+            event: xdg_toplevel::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_toplevel::Event::ConfigureBounds { width, height } = event {
+                state.toplevel_configure_bounds.push((width, height));
+            }
+        }
+    }
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let (serializer, _rx) = Serializer::new_test();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    state.handle_event(RecvType::Connected);
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+        )
+        .unwrap();
+
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut eq: EventQueue<BoundsClientData> = conn.new_event_queue();
+    let qh = eq.handle();
+    let mut cd = BoundsClientData::default();
+    let _registry = conn.display().get_registry(&qh, ());
+
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let compositor = cd.compositor.clone().unwrap();
+    let wm_base = cd.xdg_wm_base.clone().unwrap();
+
+    let surface = compositor.create_surface(&qh, ());
+    let xdg_surf = wm_base.get_xdg_surface(&surface, &qh, ());
+    let _toplevel = xdg_surf.get_toplevel(&qh, ());
+    surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let protocol_id = surface.id().protocol_id();
+    let sid = *state
+        .object_map
+        .iter()
+        .find_map(|(sid, oid)| (oid.protocol_id() == protocol_id).then_some(sid))
+        .expect("surface registered");
+    cd.surface_configures = 0;
+    cd.toplevel_configure_bounds.clear();
+
+    let mut send_bounds = |suggested_bounds: Option<Size<u32>>| {
+        state.handle_event(RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+            ToplevelConfigure {
+                surface_id: sid,
+                new_size: (None, None).into(),
+                suggested_bounds,
+                decoration_mode: DecorationMode::Client,
+                state: WindowState::ACTIVATED,
+            },
+        ))));
+        roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+        (
+            cd.surface_configures,
+            std::mem::take(&mut cd.toplevel_configure_bounds),
+        )
+    };
+
+    // 1. Initial configure with `suggested_bounds: Some((1920, 1040))`.
+    assert_eq!(
+        send_bounds(Some(Size { w: 1920, h: 1040 })),
+        (1, vec![(1920, 1040)])
+    );
+
+    // 2. Identical bounds do not re-emit `configure_bounds`.
+    assert_eq!(send_bounds(Some(Size { w: 1920, h: 1040 })), (2, vec![]));
+
+    // 3. Updated bounds emit `configure_bounds(1280, 720)`.
+    assert_eq!(
+        send_bounds(Some(Size { w: 1280, h: 720 })),
+        (3, vec![(1280, 720)])
+    );
+
+    // 4. Clearing bounds (`None`) emits `configure_bounds(0, 0)` per xdg-shell v4.
+    assert_eq!(send_bounds(None), (4, vec![(0, 0)]));
+
+    // 5. `(0, 0)` normalizes to `None` and does not re-emit `configure_bounds`.
+    assert_eq!(send_bounds(Some(Size { w: 0, h: 0 })), (5, vec![]));
+
+    // 6. Single-axis zero bounds are preserved per xdg-shell v4.
+    assert_eq!(
+        send_bounds(Some(Size { w: 1280, h: 0 })),
+        (6, vec![(1280, 0)]),
+    );
+    assert_eq!(
+        send_bounds(Some(Size { w: 0, h: 720 })),
+        (7, vec![(0, 720)]),
+    );
+
+    // 7. Out-of-range `u32` bounds clamp to `i32::MAX` instead of wrapping negative.
+    assert_eq!(
+        send_bounds(Some(Size {
+            w: u32::MAX,
+            h: 900,
+        })),
+        (8, vec![(i32::MAX, 900)]),
+    );
 }

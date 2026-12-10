@@ -330,7 +330,14 @@ impl ToplevelConfigureExt for ToplevelConfigure {
         Self {
             surface_id: *surface_id,
             new_size: configure.new_size.into(),
-            suggested_bounds: configure.suggested_bounds.map(Into::into),
+            // SCTK casts signed Wayland `configure_bounds` dimensions with
+            // `as u32` (after mapping `(0, 0)` to `None`); drop wrapped
+            // negative values here so invalid host bounds are ignored instead
+            // of clamped to `i32::MAX`.
+            suggested_bounds: configure
+                .suggested_bounds
+                .filter(|&(w, h)| i32::try_from(w).is_ok() && i32::try_from(h).is_ok())
+                .map(Into::into),
             decoration_mode: DecorationMode::from_sctk(configure.decoration_mode),
             state: WindowState::from_sctk(configure.state),
         }

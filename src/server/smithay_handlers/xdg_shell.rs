@@ -88,6 +88,27 @@ pub fn set_xdg_surface_attributes(surface_data: &SurfaceData, surface_state: &mu
 }
 
 #[instrument(skip_all, level = "debug")]
+pub(super) fn clear_xdg_window_geometry(
+    surface_data: &SurfaceData,
+    surface_state: &mut SurfaceState,
+) {
+    if surface_data.cached_state.has::<SurfaceCachedState>() {
+        let mut cached = surface_data.cached_state.get::<SurfaceCachedState>();
+        let prev_current = cached.current().geometry;
+        cached.current().geometry = None;
+        // Smithay's `SurfaceCachedState::commit` copies `pending` to `current`
+        // without resetting `pending`. Clear `pending` too unless a newer
+        // uncommitted `set_window_geometry` already replaced it.
+        if cached.pending().geometry == prev_current {
+            cached.pending().geometry = None;
+        }
+    }
+    if let Some(xdg_surface_state) = &mut surface_state.xdg_surface_state {
+        xdg_surface_state.window_geometry = None;
+    }
+}
+
+#[instrument(skip_all, level = "debug")]
 pub fn set_xdg_toplevel_attributes(
     surface_data: &SurfaceData,
     toplevel_state: &mut XdgToplevelState,

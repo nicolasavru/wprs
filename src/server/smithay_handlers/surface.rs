@@ -40,6 +40,7 @@ use smithay::wayland::viewporter;
 use smithay::wayland::viewporter::ViewportCachedState;
 
 use super::ClientState;
+use super::xdg_shell::clear_xdg_window_geometry;
 use super::xdg_shell::set_xdg_surface_attributes;
 use super::xdg_shell::set_xdg_toplevel_attributes;
 use crate::compositor_utils;
@@ -604,13 +605,16 @@ pub fn commit_impl(
             tracked.state.role,
             Some(Role::XdgToplevel(_) | Role::XdgPopup(_))
         );
-    if unmapped_xdg_surface && let Some(Role::XdgToplevel(toplevel_state)) = &mut tracked.state.role
-    {
-        // Per `xdg-shell`, unmapping an `xdg_toplevel` discards its window
-        // state requests (maximized/fullscreen); keep `decoration_mode`
+    if unmapped_xdg_surface {
+        // Per `xdg-shell`, unmapping an `xdg_surface` discards its window
+        // geometry, and unmapping an `xdg_toplevel` discards its window state
+        // requests (maximized/fullscreen) while keeping `decoration_mode`
         // because `zxdg_toplevel_decoration_v1` persists across unmap/remap.
-        toplevel_state.maximized = None;
-        toplevel_state.fullscreen = None;
+        clear_xdg_window_geometry(surface_data, &mut tracked.state);
+        if let Some(Role::XdgToplevel(toplevel_state)) = &mut tracked.state.role {
+            toplevel_state.maximized = None;
+            toplevel_state.fullscreen = None;
+        }
     }
     tracked.has_committed = true;
 

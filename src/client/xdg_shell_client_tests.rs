@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
+use std::mem;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -41,6 +42,7 @@ use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback as Hos
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat as HostWlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as HostWlSurface;
 use smithay::utils::Logical;
+use smithay::utils::Rectangle as SmithayRectangle;
 use smithay::utils::Serial;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor;
@@ -57,6 +59,7 @@ use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
 use smithay::wayland::shell::xdg::PopupSurface;
 use smithay::wayland::shell::xdg::PositionerState;
+use smithay::wayland::shell::xdg::SurfaceCachedState;
 use smithay::wayland::shell::xdg::ToplevelSurface;
 use smithay::wayland::shell::xdg::XdgShellHandler;
 use smithay::wayland::shell::xdg::XdgShellState;
@@ -88,6 +91,7 @@ use crate::serialization::xdg_shell::ToplevelRequest;
 use crate::serialization::xdg_shell::ToplevelRequestPayload;
 use crate::serialization::xdg_shell::XdgPopupState;
 use crate::serialization::xdg_shell::XdgPositioner;
+use crate::serialization::xdg_shell::XdgSurfaceState;
 use crate::serialization::xdg_shell::XdgToplevelState;
 
 #[test]
@@ -174,6 +178,7 @@ struct MiniHostSurfaceRecord {
     buffer_attach_count: usize,
     has_buffer: bool,
     active_buffer: Option<HostWlBuffer>,
+    window_geometry_commits: Vec<SmithayRectangle<i32, Logical>>,
 }
 
 struct MiniHostState {
@@ -253,6 +258,13 @@ impl CompositorHandler for MiniHostState {
                     }
                 } else {
                     self.held_frame_callbacks.append(&mut attrs.frame_callbacks);
+                }
+                if s == surface && surface_data.cached_state.has::<SurfaceCachedState>() {
+                    let mut xdg_guard = surface_data.cached_state.get::<SurfaceCachedState>();
+                    if let Some(geom) = xdg_guard.current().geometry.take() {
+                        record.window_geometry_commits.push(geom);
+                    }
+                    xdg_guard.pending().geometry = None;
                 }
             });
         }
@@ -530,6 +542,23 @@ impl ClientTestHarness {
         panic!("ClientTestHarness roundtrip did not complete within 64 iterations.");
     }
 
+    fn send_surface_state(&mut self, state: SurfaceState) {
+        if let Some(BufferAssignment::New(buf)) = &state.buffer {
+            let byte_len = (buf.metadata.height * buf.metadata.stride) as usize;
+            self.client_state
+                .handle_request(RecvType::RawBuffer(vec![0u8; byte_len]));
+        }
+        let surface = ClientSurface {
+            client: state.client,
+            surface: state.id,
+        };
+        self.client_state
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(state),
+            })));
+    }
+
     fn send_commit(
         &mut self,
         client_id: ClientId,
@@ -538,21 +567,10 @@ impl ClientTestHarness {
         buffer: Option<BufferAssignment>,
         z_ordered_children: Vec<SubsurfacePosition>,
     ) {
-        if matches!(buffer, Some(BufferAssignment::New(_))) {
-            self.client_state
-                .handle_request(RecvType::RawBuffer(vec![0u8; 4]));
-        }
         let mut state = SurfaceState::new(client_id, surface_id, buffer);
         state.role = role;
         state.z_ordered_children = z_ordered_children;
-        self.client_state
-            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-                surface: ClientSurface {
-                    client: client_id,
-                    surface: surface_id,
-                },
-                payload: SurfaceRequestPayload::Commit(state),
-            })));
+        self.send_surface_state(state);
     }
 
     fn insert_bare_surface(&mut self, client_id: ClientId, surface_id: WlSurfaceId) {
@@ -571,34 +589,60 @@ impl ClientTestHarness {
             .insert(surface_id, surface);
     }
 
-    fn host_record(&self, client_id: ClientId, surface_id: WlSurfaceId) -> &MiniHostSurfaceRecord {
-        let local_id = self
+    fn host_surface_object_id(&self, client_id: ClientId, surface_id: WlSurfaceId) -> HostObjectId {
+        let proto_id = self
             .client_state
             .object_bimap
             .get_by_left(&ClientSurface {
                 client: client_id,
                 surface: surface_id,
             })
-            .expect("Missing surface in object_bimap.");
-        let proto_id = local_id.protocol_id();
+            .expect("Missing surface in object_bimap.")
+            .protocol_id();
         self.host_state
             .surfaces
-            .iter()
-            .find_map(|(oid, rec)| (oid.protocol_id() == proto_id).then_some(rec))
+            .keys()
+            .find(|oid| oid.protocol_id() == proto_id)
             .expect("Missing surface record on MiniHost.")
+            .clone()
+    }
+
+    fn take_window_geometry_commits(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    ) -> Vec<SmithayRectangle<i32, Logical>> {
+        let oid = self.host_surface_object_id(client_id, surface_id);
+        mem::take(
+            &mut self
+                .host_state
+                .surfaces
+                .get_mut(&oid)
+                .expect("Missing surface record on MiniHost.")
+                .window_geometry_commits,
+        )
+    }
+
+    fn host_record(&self, client_id: ClientId, surface_id: WlSurfaceId) -> &MiniHostSurfaceRecord {
+        let oid = self.host_surface_object_id(client_id, surface_id);
+        &self.host_state.surfaces[&oid]
     }
 }
 
-fn test_1x1_buffer() -> BufferAssignment {
+fn test_buffer(width: i32, height: i32) -> BufferAssignment {
     BufferAssignment::New(Buffer {
         metadata: BufferMetadata {
-            width: 1,
-            height: 1,
-            stride: 4,
+            width,
+            height,
+            stride: width * 4,
             format: BufferFormat::Argb8888,
         },
         data: BufferData::External,
     })
+}
+
+fn test_1x1_buffer() -> BufferAssignment {
+    test_buffer(1, 1)
 }
 
 fn valid_positioner() -> XdgPositioner {
@@ -1122,4 +1166,357 @@ fn test_handle_commit_roleless_guard_skips_absent_empty_and_preserves_valid_comm
         Some(Role::SubSurface(sub)) if sub.parent == parent_id,
     ));
     assert_eq!(h.host_state.created_surfaces, created_before_parent + 2);
+}
+
+fn xdg_surface_state_with_geometry(geometry: Rectangle<i32>) -> XdgSurfaceState {
+    XdgSurfaceState {
+        window_geometry: Some(geometry),
+        min_size: (0, 0).into(),
+        max_size: (0, 0).into(),
+    }
+}
+
+fn assert_window_geometry_defers_and_dedups_on_mapped_commits(
+    h: &mut ClientTestHarness,
+    client_id: ClientId,
+    root_id: WlSurfaceId,
+    role: wayland::Role,
+    send_configure: impl FnOnce(&mut MiniHostState),
+) {
+    let geom1 = Rectangle {
+        loc: (0, 0).into(),
+        size: (200, 200).into(),
+    };
+    let geom2 = Rectangle {
+        loc: (10, 20).into(),
+        size: (250, 180).into(),
+    };
+    let expected_geom1 = SmithayRectangle::new((0, 0).into(), (200, 200).into());
+    let expected_geom2 = SmithayRectangle::new((10, 20).into(), (250, 180).into());
+    let make_state = |buffer: Option<BufferAssignment>,
+                      buffer_scale: i32,
+                      window_geometry: Option<Rectangle<i32>>| {
+        let mut state = SurfaceState::new(client_id, root_id, buffer);
+        state.role = Some(role.clone());
+        state.buffer_scale = buffer_scale;
+        state.z_ordered_children = vec![pos(root_id)];
+        state.xdg_surface_state = window_geometry.map(xdg_surface_state_with_geometry);
+        state
+    };
+
+    // 1. Pre-configure bufferless commit stages geometry without emitting it,
+    //    and delivering the initial configure still defers geometry until a
+    //    buffer attaches.
+    h.host_state.auto_send_initial_configure = false;
+    h.send_surface_state(make_state(None, 2, Some(geom1)));
+    h.roundtrip();
+    assert_eq!(h.take_window_geometry_commits(client_id, root_id), vec![]);
+
+    send_configure(&mut h.host_state);
+    h.host_display.flush_clients().unwrap();
+    h.roundtrip();
+    assert_eq!(h.take_window_geometry_commits(client_id, root_id), vec![]);
+
+    // 2. First mapped commit emits `set_window_geometry` atomically with the
+    //    buffer.
+    h.send_surface_state(make_state(Some(test_buffer(200, 200)), 2, Some(geom1)));
+    h.roundtrip();
+    assert_eq!(
+        h.take_window_geometry_commits(client_id, root_id),
+        vec![expected_geom1],
+    );
+
+    // 3. Steady-state mapped commits carrying the same `window_geometry`
+    //    (including `buffer_scale` changes and buffer updates) are deduplicated
+    //    so the host does not recalculate geometry without a remote change.
+    h.send_surface_state(make_state(None, 1, Some(geom1)));
+    h.roundtrip();
+    assert_eq!(h.take_window_geometry_commits(client_id, root_id), vec![]);
+
+    h.send_surface_state(make_state(Some(test_buffer(300, 300)), 1, Some(geom1)));
+    h.roundtrip();
+    assert_eq!(h.take_window_geometry_commits(client_id, root_id), vec![]);
+
+    // 4. While a frame callback is in flight, staging a new geometry and then
+    //    re-staging the already-applied geometry cancels `pending` so firing
+    //    the frame callback emits nothing.
+    h.host_state.auto_fire_frame_callbacks = false;
+    h.send_surface_state(make_state(Some(test_buffer(300, 300)), 1, Some(geom1)));
+    h.roundtrip();
+    assert_eq!(h.host_state.held_frame_callbacks.len(), 1);
+    assert_eq!(h.take_window_geometry_commits(client_id, root_id), vec![]);
+
+    h.send_surface_state(make_state(None, 1, Some(geom2)));
+    h.send_surface_state(make_state(None, 1, Some(geom1)));
+    for cb in h.host_state.held_frame_callbacks.drain(..) {
+        cb.done(1);
+    }
+    h.host_display.flush_clients().unwrap();
+    h.host_state.auto_fire_frame_callbacks = true;
+    h.roundtrip();
+    assert_eq!(h.take_window_geometry_commits(client_id, root_id), vec![]);
+
+    // 5. A mapped commit with a changed `window_geometry` emits it, and a
+    //    subsequent commit carrying `None` or the same geometry emits nothing.
+    h.send_surface_state(make_state(None, 1, Some(geom2)));
+    h.roundtrip();
+    assert_eq!(
+        h.take_window_geometry_commits(client_id, root_id),
+        vec![expected_geom2],
+    );
+
+    h.send_surface_state(make_state(None, 1, None));
+    h.send_surface_state(make_state(None, 1, Some(geom2)));
+    h.roundtrip();
+    assert_eq!(h.take_window_geometry_commits(client_id, root_id), vec![]);
+    h.host_state.auto_send_initial_configure = true;
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_window_geometry_defers_and_dedups_on_mapped_commits_toplevel_and_popup() {
+    let mut h = ClientTestHarness::new();
+    let client_id = ClientId(1);
+    let tl_id = WlSurfaceId(100);
+    let pop_id = WlSurfaceId(101);
+
+    assert_window_geometry_defers_and_dedups_on_mapped_commits(
+        &mut h,
+        client_id,
+        tl_id,
+        wayland::Role::XdgToplevel(XdgToplevelState::default()),
+        |host| {
+            host.toplevels[0].send_configure();
+        },
+    );
+
+    assert_window_geometry_defers_and_dedups_on_mapped_commits(
+        &mut h,
+        client_id,
+        pop_id,
+        wayland::Role::XdgPopup(XdgPopupState {
+            parent_surface_id: tl_id,
+            positioner: valid_positioner(),
+            grab_requested: false,
+        }),
+        |host| {
+            host.popups[0]
+                .send_configure()
+                .expect("Initial popup configure should succeed.");
+        },
+    );
+}
+
+// Only toplevels remap in place: Smithay's `PopupSurface::pre_commit_hook`
+// clears `role.parent` on unmap and raises fatal `NotConstructed` on any
+// subsequent commit to the unmapped `xdg_popup`.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_window_geometry_resets_and_redefers_on_unmap_remap_toplevel() {
+    let mut h = ClientTestHarness::new();
+    let client_id = ClientId(1);
+    let tl_id = WlSurfaceId(150);
+    let geom1 = Rectangle {
+        loc: (0, 0).into(),
+        size: (200, 150).into(),
+    };
+    let geom2 = Rectangle {
+        loc: (10, 10).into(),
+        size: (120, 80).into(),
+    };
+    let expected_geom1 = SmithayRectangle::new((0, 0).into(), (200, 150).into());
+    let make_state = |buffer: Option<BufferAssignment>, geom: Option<Rectangle<i32>>| {
+        let mut state = SurfaceState::new(client_id, tl_id, buffer);
+        state.role = Some(wayland::Role::XdgToplevel(XdgToplevelState::default()));
+        state.z_ordered_children = vec![pos(tl_id)];
+        state.xdg_surface_state = geom.map(xdg_surface_state_with_geometry);
+        state
+    };
+
+    h.host_state.auto_send_initial_configure = false;
+
+    // Initial map with `geom1`.
+    h.send_surface_state(make_state(None, Some(geom1)));
+    h.roundtrip();
+    h.host_state.toplevels[0].send_configure();
+    h.host_display.flush_clients().unwrap();
+    h.roundtrip();
+    h.send_surface_state(make_state(Some(test_buffer(200, 150)), Some(geom1)));
+    h.roundtrip();
+    assert!(h.host_record(client_id, tl_id).has_buffer);
+    assert_eq!(
+        h.take_window_geometry_commits(client_id, tl_id),
+        vec![expected_geom1],
+    );
+
+    // 1. Unmap carrying a distinct `geom2` must clear staged `pending` so a
+    //    subsequent remap without `window_geometry` does not leak `geom2`.
+    h.send_surface_state(make_state(Some(BufferAssignment::Removed), Some(geom2)));
+    h.roundtrip();
+    assert!(!h.host_record(client_id, tl_id).has_buffer);
+    assert_eq!(h.take_window_geometry_commits(client_id, tl_id), vec![]);
+
+    h.send_surface_state(make_state(None, None));
+    h.roundtrip();
+    h.host_state.toplevels[0].send_configure();
+    h.host_display.flush_clients().unwrap();
+    h.roundtrip();
+    h.send_surface_state(make_state(Some(test_buffer(200, 150)), None));
+    h.roundtrip();
+    assert!(h.host_record(client_id, tl_id).has_buffer);
+    assert_eq!(h.take_window_geometry_commits(client_id, tl_id), vec![]);
+
+    // 2. Apply `geom1` while mapped, unmap with `geom1`, then remap with
+    //    `geom1`: `clear_buffer` must clear `has_committed_buffer` so the
+    //    remap configure does not flush `geom1` before a buffer attaches, and
+    //    `reset_on_unmap` must clear `applied` so `geom1` flushes atomically
+    //    with the remap buffer.
+    h.send_surface_state(make_state(None, Some(geom1)));
+    h.roundtrip();
+    assert_eq!(
+        h.take_window_geometry_commits(client_id, tl_id),
+        vec![expected_geom1],
+    );
+
+    h.send_surface_state(make_state(Some(BufferAssignment::Removed), Some(geom1)));
+    h.roundtrip();
+    assert!(!h.host_record(client_id, tl_id).has_buffer);
+    assert_eq!(h.take_window_geometry_commits(client_id, tl_id), vec![]);
+
+    h.send_surface_state(make_state(None, Some(geom1)));
+    h.roundtrip();
+    assert_eq!(h.take_window_geometry_commits(client_id, tl_id), vec![]);
+
+    h.host_state.toplevels[0].send_configure();
+    h.host_display.flush_clients().unwrap();
+    h.roundtrip();
+    assert_eq!(h.take_window_geometry_commits(client_id, tl_id), vec![]);
+
+    h.send_surface_state(make_state(Some(test_buffer(200, 150)), None));
+    h.roundtrip();
+    assert!(h.host_record(client_id, tl_id).has_buffer);
+    assert_eq!(
+        h.take_window_geometry_commits(client_id, tl_id),
+        vec![expected_geom1],
+    );
+}
+
+fn assert_non_positive_window_geometry_ignored(
+    h: &mut ClientTestHarness,
+    client_id: ClientId,
+    root_id: WlSurfaceId,
+    role: wayland::Role,
+    send_configure: impl FnOnce(&mut MiniHostState),
+) {
+    let valid_initial = Rectangle {
+        loc: (4, 8).into(),
+        size: (120, 90).into(),
+    };
+    let valid_negative_loc = Rectangle {
+        loc: (-4, -8).into(),
+        size: (120, 90).into(),
+    };
+    let invalid_geoms = [
+        Rectangle {
+            loc: (0, 0).into(),
+            size: (0, 90).into(),
+        },
+        Rectangle {
+            loc: (0, 0).into(),
+            size: (120, 0).into(),
+        },
+        Rectangle {
+            loc: (0, 0).into(),
+            size: (-1, 90).into(),
+        },
+        Rectangle {
+            loc: (0, 0).into(),
+            size: (120, -1).into(),
+        },
+        Rectangle {
+            loc: (0, 0).into(),
+            size: (0, 0).into(),
+        },
+    ];
+    let make_state = |buffer: Option<BufferAssignment>, geom: Option<Rectangle<i32>>| {
+        let mut state = SurfaceState::new(client_id, root_id, buffer);
+        state.role = Some(role.clone());
+        state.z_ordered_children = vec![pos(root_id)];
+        state.xdg_surface_state = geom.map(xdg_surface_state_with_geometry);
+        state
+    };
+
+    // 1. Pre-configure: stage a valid geometry, then send non-positive
+    //    geometries; pending must remain `valid_initial` and flush cleanly
+    //    after configure + first buffer attach (without re-sending geometry).
+    h.host_state.auto_send_initial_configure = false;
+    h.send_surface_state(make_state(None, Some(valid_initial)));
+    for invalid in invalid_geoms {
+        h.send_surface_state(make_state(None, Some(invalid)));
+    }
+    h.roundtrip();
+    assert_eq!(h.take_window_geometry_commits(client_id, root_id), vec![]);
+
+    send_configure(&mut h.host_state);
+    h.host_display.flush_clients().unwrap();
+    h.roundtrip();
+
+    h.send_surface_state(make_state(Some(test_buffer(140, 110)), None));
+    h.roundtrip();
+    assert_eq!(
+        h.take_window_geometry_commits(client_id, root_id),
+        vec![SmithayRectangle::new((4, 8).into(), (120, 90).into())],
+    );
+
+    // 2. While mapped: non-positive geometries are ignored without raising
+    //    host `xdg_surface::Error::InvalidSize`.
+    for invalid in invalid_geoms {
+        h.send_surface_state(make_state(None, Some(invalid)));
+    }
+    h.roundtrip();
+    assert_eq!(h.take_window_geometry_commits(client_id, root_id), vec![]);
+
+    // 3. Negative origin with positive width and height remains valid.
+    h.send_surface_state(make_state(None, Some(valid_negative_loc)));
+    h.roundtrip();
+    assert_eq!(
+        h.take_window_geometry_commits(client_id, root_id),
+        vec![SmithayRectangle::new((-4, -8).into(), (120, 90).into())],
+    );
+    h.host_state.auto_send_initial_configure = true;
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_non_positive_window_geometry_ignored_for_toplevel_and_popup() {
+    let mut h = ClientTestHarness::new();
+    let client_id = ClientId(1);
+    let tl_id = WlSurfaceId(200);
+    let pop_id = WlSurfaceId(201);
+
+    assert_non_positive_window_geometry_ignored(
+        &mut h,
+        client_id,
+        tl_id,
+        wayland::Role::XdgToplevel(XdgToplevelState::default()),
+        |host| {
+            host.toplevels[0].send_configure();
+        },
+    );
+
+    assert_non_positive_window_geometry_ignored(
+        &mut h,
+        client_id,
+        pop_id,
+        wayland::Role::XdgPopup(XdgPopupState {
+            parent_surface_id: tl_id,
+            positioner: valid_positioner(),
+            grab_requested: false,
+        }),
+        |host| {
+            host.popups[0]
+                .send_configure()
+                .expect("Initial popup configure should succeed.");
+        },
+    );
 }

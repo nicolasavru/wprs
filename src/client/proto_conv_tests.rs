@@ -25,6 +25,7 @@ use smithay_client_toolkit::shell::xdg::popup::ConfigureKind;
 use smithay_client_toolkit::shell::xdg::window::DecorationMode as SctkDecorationMode;
 
 use super::*;
+use crate::serialization::geometry::Size;
 
 #[test]
 fn test_buffer_format_into_sctk() {
@@ -244,4 +245,41 @@ fn test_axis_scroll_from_sctk() {
         stop: false,
     });
     assert_eq!(both.v120, 60);
+}
+
+#[test]
+fn test_toplevel_configure_suggested_bounds_from_sctk() {
+    let surface_id = WlSurfaceId(7);
+    let max_valid = i32::MAX as u32;
+    let min_wrapped_neg = i32::MIN as u32;
+    let neg_one = -1i32 as u32;
+
+    for (raw_bounds, expected) in [
+        (None, None),
+        (Some((1920, 1040)), Some(Size { w: 1920, h: 1040 })),
+        (
+            Some((max_valid, max_valid)),
+            Some(Size {
+                w: max_valid,
+                h: max_valid,
+            }),
+        ),
+        (Some((1280, 0)), Some(Size { w: 1280, h: 0 })),
+        (Some((0, 720)), Some(Size { w: 0, h: 720 })),
+        (Some((min_wrapped_neg, 900)), None),
+        (Some((900, min_wrapped_neg)), None),
+        (Some((neg_one, 900)), None),
+        (Some((900, neg_one)), None),
+        (Some((neg_one, neg_one)), None),
+        (Some((0, neg_one)), None),
+        (Some((neg_one, 0)), None),
+    ] {
+        let mut cfg = WindowConfigure::default();
+        cfg.suggested_bounds = raw_bounds;
+        let wire = ToplevelConfigure::from_sctk_configure(&surface_id, cfg);
+        assert_eq!(
+            wire.suggested_bounds, expected,
+            "Unexpected suggested_bounds conversion for raw_bounds={raw_bounds:?}.",
+        );
+    }
 }
