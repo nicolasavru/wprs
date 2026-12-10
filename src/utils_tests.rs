@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::env;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+
 use super::*;
 
 #[test]
@@ -144,4 +149,49 @@ fn test_serial_map_prune_wraparound_post_zero_evicts_stale_pre_wrap() {
     for s in (second_last - (prune_age - 1))..=second_last {
         assert_eq!(map.get(Serial::from(s)), Some(s + 50_000));
     }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_bind_user_socket_mode_and_error_preserves_dir_exec() {
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            // Best-effort cleanup of temp dir on teardown.
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let base = env::temp_dir();
+    let pid = process::id();
+    let dir = loop {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = base.join(format!("wprs-u-{pid}-{id}"));
+        match fs::create_dir(&path) {
+            Ok(()) => break TempDir(path),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => panic!("Failed to create temp dir {}: {err}", path.display()),
+        }
+    };
+
+    let sock_path = dir.0.join("s.sock");
+    let _listener = bind_user_socket(&sock_path).expect("bind_user_socket should succeed.");
+    let sock_mode = fs::symlink_metadata(&sock_path)
+        .expect("Socket metadata should exist.")
+        .permissions()
+        .mode();
+    assert_eq!(sock_mode & 0o777, 0o600);
+
+    let missing_sock = dir.0.join("missing").join("s.sock");
+    assert!(bind_user_socket(&missing_sock).is_err());
+
+    let sibling = dir.0.join("sub");
+    fs::create_dir(&sibling).expect("Sibling create_dir should succeed.");
+    let sibling_mode = fs::symlink_metadata(&sibling)
+        .expect("Sibling metadata should exist.")
+        .permissions()
+        .mode();
+    assert_eq!(sibling_mode & 0o700, 0o700);
 }

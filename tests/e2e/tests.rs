@@ -1,0 +1,1273 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! End-to-end integration tests exercising `RemoteApp <-> wprsd <-> Unix socket <-> wprsc <-> MockHost`.
+
+#![cfg_attr(miri, allow(dead_code, unused_imports))]
+
+use smithay::backend::input::Axis;
+use smithay::input::dnd::DndAction as SmithayDndAction;
+use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as HostDecoMode;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel as host_xdg_toplevel;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::protocol::wl_shm as host_wl_shm;
+use smithay::utils::Rectangle;
+use smithay_client_toolkit::reexports::client::Proxy;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction as ClientDndAction;
+use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
+use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ClientDecoMode;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel as client_xdg_toplevel;
+use wprs::client::ClientOptions;
+
+use crate::harness::DEFAULT_TIMEOUT;
+use crate::harness::E2eHarness;
+use crate::remote_app::AppDndEvent;
+use crate::remote_app::AppKeyboardEvent;
+use crate::remote_app::AppPointerEvent;
+use crate::remote_app::AppShmBuffer;
+use crate::remote_app::AppToplevel;
+use crate::remote_app::PopupPlacement;
+
+/// Generates a deterministic BGRA8888 (`Argb8888`) test frame with a smooth
+/// gradient region on the left and sharp UI-like stripe/box geometry on the right.
+fn make_mixed_frame(width: usize, height: usize, ui_split_x: usize, seed: u8) -> Vec<u8> {
+    let mut buf = vec![0u8; width * height * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let idx = (y * width + x) * 4;
+            if x < ui_split_x {
+                let fx = (x as f64) / (ui_split_x.max(1) as f64);
+                let fy = (y as f64) / (height.max(1) as f64);
+                let r =
+                    (128.0 + 80.0 * (fx * 5.0 + f64::from(seed)).sin() + 35.0 * (fy * 3.0).cos())
+                        .clamp(8.0, 247.0) as u8;
+                let g = (128.0
+                    + 70.0 * (fy * 6.0 + f64::from(seed) * 0.5).sin()
+                    + 40.0 * ((fx + fy) * 4.0).cos())
+                .clamp(8.0, 247.0) as u8;
+                let b = (128.0
+                    + 75.0 * ((fx - fy) * 5.0 + f64::from(seed) * 0.3).cos()
+                    + 30.0 * (fx * 9.0).sin())
+                .clamp(8.0, 247.0) as u8;
+                let a = if (y / 32) % 3 == 1 && (x / 32) % 2 == 0 {
+                    180
+                } else {
+                    255
+                };
+                buf[idx] = b;
+                buf[idx + 1] = g;
+                buf[idx + 2] = r;
+                buf[idx + 3] = a;
+            } else {
+                let in_glyph = (x % 8 == 1 || x % 8 == 2 || y % 12 == 2)
+                    && ((x / 8 + y / 12 + usize::from(seed)) % 2 == 0);
+                let px = if in_glyph {
+                    [0x24, 0x22, 0x20, 0xFF]
+                } else {
+                    [0xFA, 0xF8, 0xF6, 0xFF]
+                };
+                buf[idx..idx + 4].copy_from_slice(&px);
+            }
+        }
+    }
+    buf
+}
+
+/// Generates a deterministic compact BGRA pattern for small surfaces, popups,
+/// and subsurfaces.
+fn make_pattern_frame(width: usize, height: usize, seed: u8) -> Vec<u8> {
+    let mut buf = vec![0u8; width * height * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let idx = (y * width + x) * 4;
+            buf[idx] = ((x * 5 + y * 3 + usize::from(seed) * 17) & 0xFF) as u8;
+            buf[idx + 1] = ((x * 2 + y * 7 + usize::from(seed) * 29) & 0xFF) as u8;
+            buf[idx + 2] = ((x * 11 + y + usize::from(seed) * 43) & 0xFF) as u8;
+            buf[idx + 3] = 0xFF;
+        }
+    }
+    buf
+}
+
+fn patch_ui_rect(
+    buf: &mut [u8],
+    width: usize,
+    rx: usize,
+    ry: usize,
+    rw: usize,
+    rh: usize,
+    bg: [u8; 4],
+    fg: [u8; 4],
+) {
+    for y in ry..ry + rh {
+        for x in rx..rx + rw {
+            let idx = (y * width + x) * 4;
+            let px = if (x - rx).is_multiple_of(4) || (y - ry).is_multiple_of(4) {
+                fg
+            } else {
+                bg
+            };
+            buf[idx..idx + 4].copy_from_slice(&px);
+        }
+    }
+}
+
+/// Creates a remote toplevel, waits for the host's initial configure, acks it,
+/// attaches and commits an initial buffer, and waits until the mock host
+/// receives commit #1.
+fn map_initial_toplevel(
+    h: &mut E2eHarness,
+    title: &str,
+    app_id: &str,
+    decoration_mode: Option<ClientDecoMode>,
+    width: i32,
+    height: i32,
+    pixels: &[u8],
+) -> (AppToplevel, AppShmBuffer) {
+    let toplevel = h.app.create_toplevel(title, app_id, decoration_mode);
+    let xdg_id = toplevel.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "initial toplevel configure", |h| {
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == xdg_id)
+    });
+    let init_cfg = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == xdg_id)
+        .expect("Initial toplevel configure must exist.")
+        .clone();
+
+    toplevel.xdg_surface.ack_configure(init_cfg.serial);
+    toplevel
+        .xdg_surface
+        .set_window_geometry(0, 0, width, height);
+    let buf = h
+        .app
+        .create_shm_buffer(width, height, wl_shm::Format::Argb8888, pixels);
+    toplevel.surface.attach(Some(&buf.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, width, height);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(DEFAULT_TIMEOUT, "initial toplevel buffer on host", |h| {
+        h.host.toplevel_count() >= 1
+            && h.host
+                .toplevel_buffer(0)
+                .is_some_and(|snap| snap.commit_count >= 1)
+    });
+    (toplevel, buf)
+}
+
+fn commit_toplevel_frame(
+    h: &mut E2eHarness,
+    toplevel: &AppToplevel,
+    width: i32,
+    height: i32,
+    damage: (i32, i32, i32, i32),
+    pixels: &[u8],
+    expected_commit_count: usize,
+) -> AppShmBuffer {
+    let buf = h
+        .app
+        .create_shm_buffer(width, height, wl_shm::Format::Argb8888, pixels);
+    toplevel.surface.attach(Some(&buf.wl_buffer), 0, 0);
+    toplevel
+        .surface
+        .damage_buffer(damage.0, damage.1, damage.2, damage.3);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        &format!("host toplevel commit #{expected_commit_count}"),
+        |h| {
+            h.host
+                .toplevel_buffer(0)
+                .is_some_and(|snap| snap.commit_count >= expected_commit_count)
+        },
+    );
+    buf
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_surface_commits_lossless_and_partial_damage() {
+    let mut h = E2eHarness::with_default_options("lossless-pixels");
+
+    let (w, h_px, ui_split_x) = (384usize, 384usize, 256usize);
+    let frame1 = make_mixed_frame(w, h_px, ui_split_x, 1);
+
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Lossless Test Window",
+        "org.wprs.e2e.lossless",
+        Some(ClientDecoMode::ServerSide),
+        w as i32,
+        h_px as i32,
+        &frame1,
+    );
+
+    assert_eq!(
+        h.host.toplevel_title(0).as_deref(),
+        Some("Lossless Test Window"),
+    );
+    assert_eq!(
+        h.host.toplevel_app_id(0).as_deref(),
+        Some("org.wprs.e2e.lossless"),
+    );
+    assert_eq!(
+        h.host.toplevel_requested_decoration_mode(0),
+        Some(HostDecoMode::ServerSide),
+    );
+    let host_snap1 = h.host.toplevel_buffer(0).expect("Host frame 1 missing.");
+    assert_eq!(
+        (host_snap1.width, host_snap1.height),
+        (w as i32, h_px as i32)
+    );
+    assert_eq!(host_snap1.format, host_wl_shm::Format::Argb8888);
+    assert_eq!(
+        host_snap1.pixels, frame1,
+        "Frame 1 lossless pixel mismatch."
+    );
+
+    // Frame 2: incremental partial damage update.
+    let mut frame2 = frame1.clone();
+    patch_ui_rect(
+        &mut frame2,
+        w,
+        48,
+        80,
+        112,
+        72,
+        [0x10, 0x90, 0xE0, 0xFF],
+        [0xF0, 0xE8, 0xD0, 0xFF],
+    );
+    let _buf2 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (48, 80, 112, 72),
+        &frame2,
+        2,
+    );
+    let host_snap2 = h.host.toplevel_buffer(0).expect("Host frame 2 missing.");
+    assert_eq!(
+        host_snap2.pixels, frame2,
+        "Frame 2 incremental pixel mismatch."
+    );
+
+    // Frame 3: full redraw back to Frame 1 content.
+    let _buf3 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (0, 0, w as i32, h_px as i32),
+        &frame1,
+        3,
+    );
+    let host_snap3 = h.host.toplevel_buffer(0).expect("Host frame 3 missing.");
+    assert_eq!(
+        host_snap3.pixels, frame1,
+        "Frame 3 switchback pixel mismatch.",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_configure_and_resize_roundtrip() {
+    let mut h = E2eHarness::with_default_options("configure-resize");
+
+    let (w1, h1) = (240i32, 180i32);
+    let pixels1 = make_pattern_frame(w1 as usize, h1 as usize, 11);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Resizable Window",
+        "org.wprs.e2e.resize",
+        None,
+        w1,
+        h1,
+        &pixels1,
+    );
+    assert_eq!(
+        h.host.toplevel_window_geometry(0),
+        Some(Rectangle::new((0, 0).into(), (w1, h1).into())),
+    );
+    assert_eq!(
+        h.host.toplevel_buffer(0).expect("Initial buffer.").pixels,
+        pixels1,
+    );
+
+    // Mock host sends a resize configure with Activated + Maximized + Resizing.
+    let (w2, h2) = (420i32, 300i32);
+    let prev_cfg_count = h.app.state.toplevel_configures.len();
+    h.host.send_toplevel_configure(
+        0,
+        Some((w2, h2)),
+        &[
+            host_xdg_toplevel::State::Activated,
+            host_xdg_toplevel::State::Maximized,
+            host_xdg_toplevel::State::Resizing,
+        ],
+    );
+
+    h.pump_until(DEFAULT_TIMEOUT, "remote app resize configure", |h| {
+        h.app.state.toplevel_configures.len() > prev_cfg_count
+    });
+    let resize_cfg = h
+        .app
+        .state
+        .toplevel_configures
+        .last()
+        .expect("Resize configure missing.")
+        .clone();
+    assert_eq!((resize_cfg.width, resize_cfg.height), (w2, h2));
+    assert!(
+        resize_cfg
+            .states
+            .contains(&client_xdg_toplevel::State::Activated)
+    );
+    assert!(
+        resize_cfg
+            .states
+            .contains(&client_xdg_toplevel::State::Maximized)
+    );
+    assert!(
+        resize_cfg
+            .states
+            .contains(&client_xdg_toplevel::State::Resizing)
+    );
+
+    // Remote app acks configure, updates window geometry, and commits resized buffer.
+    let pixels2 = make_pattern_frame(w2 as usize, h2 as usize, 22);
+    toplevel.xdg_surface.ack_configure(resize_cfg.serial);
+    toplevel.xdg_surface.set_window_geometry(0, 0, w2, h2);
+    let _buf2 = commit_toplevel_frame(&mut h, &toplevel, w2, h2, (0, 0, w2, h2), &pixels2, 2);
+
+    let host_snap = h.host.toplevel_buffer(0).expect("Resized host buffer.");
+    assert_eq!((host_snap.width, host_snap.height), (w2, h2));
+    assert_eq!(host_snap.pixels, pixels2, "Resized pixel parity mismatch.");
+    assert_eq!(
+        h.host.toplevel_window_geometry(0),
+        Some(Rectangle::new((0, 0).into(), (w2, h2).into())),
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_subsurfaces_sync_desync_and_position() {
+    let mut h = E2eHarness::with_default_options("subsurfaces");
+
+    let parent_pixels = make_pattern_frame(320, 240, 5);
+    let (parent, _parent_buf) = map_initial_toplevel(
+        &mut h,
+        "Subsurface Parent",
+        "org.wprs.e2e.subsurface",
+        None,
+        320,
+        240,
+        &parent_pixels,
+    );
+    let host_parent_id = h.host.toplevel_surface(0).id();
+
+    // Synchronized child placed ABOVE parent at (30, 40).
+    let child_sync = h.app.create_subsurface(&parent.surface, 30, 40, true);
+    child_sync.subsurface.place_above(&parent.surface);
+    let sync_pixels = make_pattern_frame(96, 64, 33);
+    let sync_buf = h
+        .app
+        .create_shm_buffer(96, 64, wl_shm::Format::Argb8888, &sync_pixels);
+    child_sync.surface.attach(Some(&sync_buf.wl_buffer), 0, 0);
+    child_sync.surface.damage_buffer(0, 0, 96, 64);
+    child_sync.surface.commit();
+    h.app.flush();
+
+    // Pump full roundtrips without committing parent: synchronized child's buffer
+    // must NOT be committed on the host before the parent commits.
+    for _ in 0..3 {
+        h.roundtrip_app();
+        h.pump_once();
+    }
+    let has_any_child_buffer = h
+        .host
+        .state
+        .surfaces
+        .iter()
+        .any(|(id, rec)| *id != host_parent_id && rec.buffer.is_some());
+    assert!(
+        !has_any_child_buffer,
+        "Synchronized subsurface buffer appeared on mock host before parent commit.",
+    );
+
+    // Commit parent to flush synchronized child and its position.
+    parent.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "synchronized subsurface committed on host",
+        |h| {
+            let z = h.host.toplevel_z_order(0);
+            z.len() == 2
+                && z.iter().all(|id| {
+                    h.host
+                        .surface_record(id)
+                        .is_some_and(|rec| rec.buffer.is_some())
+                })
+        },
+    );
+
+    let z_order = h.host.toplevel_z_order(0).to_vec();
+    let host_sync_id = z_order
+        .iter()
+        .find(|id| **id != host_parent_id)
+        .expect("Missing host record for child_sync.")
+        .clone();
+    let host_sync = h
+        .host
+        .surface_record(&host_sync_id)
+        .expect("Missing host record for child_sync.");
+    assert_eq!(host_sync.subsurface_location, Some((30, 40)));
+    assert_eq!(host_sync.subsurface_sync, Some(true));
+    assert_eq!(
+        host_sync
+            .buffer
+            .as_ref()
+            .expect("child_sync buffer.")
+            .pixels,
+        sync_pixels,
+    );
+
+    // Desynchronized child: attach + commit once with parent to establish
+    // initial role/position, then commit a second buffer WITHOUT committing parent.
+    let child_desync = h.app.create_subsurface(&parent.surface, 120, 80, false);
+    child_desync.subsurface.place_above(&child_sync.surface);
+    let desync_pixels1 = make_pattern_frame(80, 60, 55);
+    let desync_buf1 = h
+        .app
+        .create_shm_buffer(80, 60, wl_shm::Format::Argb8888, &desync_pixels1);
+    child_desync
+        .surface
+        .attach(Some(&desync_buf1.wl_buffer), 0, 0);
+    child_desync.surface.damage_buffer(0, 0, 80, 60);
+    child_desync.surface.commit();
+    parent.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "desynchronized subsurface mapped on host",
+        |h| {
+            let z = h.host.toplevel_z_order(0);
+            z.len() == 3
+                && z.iter().all(|id| {
+                    h.host
+                        .surface_record(id)
+                        .is_some_and(|rec| rec.buffer.is_some())
+                })
+        },
+    );
+    let host_desync_id = h
+        .host
+        .toplevel_z_order(0)
+        .iter()
+        .find(|id| **id != host_parent_id && **id != host_sync_id)
+        .expect("Missing host desync id.")
+        .clone();
+    let host_desync_rec = h
+        .host
+        .surface_record(&host_desync_id)
+        .expect("Missing host desync record.");
+    assert_eq!(host_desync_rec.subsurface_location, Some((120, 80)));
+    assert_eq!(host_desync_rec.subsurface_sync, Some(false));
+    assert_eq!(
+        host_desync_rec
+            .buffer
+            .as_ref()
+            .expect("desync buffer 1.")
+            .pixels,
+        desync_pixels1,
+    );
+
+    // Commit frame #2 on desynchronized child WITHOUT committing parent.
+    let desync_pixels2 = make_pattern_frame(80, 60, 66);
+    let desync_buf2 = h
+        .app
+        .create_shm_buffer(80, 60, wl_shm::Format::Argb8888, &desync_pixels2);
+    let prev_parent_commits = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Parent buffer.")
+        .commit_count;
+    let prev_desync_commits = host_desync_rec
+        .buffer
+        .as_ref()
+        .expect("Desync buffer 1.")
+        .commit_count;
+    child_desync
+        .surface
+        .attach(Some(&desync_buf2.wl_buffer), 0, 0);
+    child_desync.surface.damage_buffer(0, 0, 80, 60);
+    child_desync.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "desynchronized subsurface independent frame #2 on host",
+        |h| {
+            h.host
+                .surface_record(&host_desync_id)
+                .and_then(|rec| rec.buffer.as_ref())
+                .is_some_and(|snap| snap.commit_count > prev_desync_commits)
+        },
+    );
+    assert_eq!(
+        h.host
+            .surface_record(&host_desync_id)
+            .and_then(|rec| rec.buffer.as_ref())
+            .expect("Desync buffer 2.")
+            .pixels,
+        desync_pixels2,
+    );
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Parent buffer.")
+            .commit_count,
+        prev_parent_commits,
+        "Parent must not need a commit to flush a desynchronized subsurface.",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_popup_configure_pixels_and_reposition() {
+    let mut h = E2eHarness::with_default_options("popup");
+
+    let parent_pixels = make_pattern_frame(320, 240, 7);
+    let (parent, _parent_buf) = map_initial_toplevel(
+        &mut h,
+        "Popup Parent",
+        "org.wprs.e2e.popup",
+        None,
+        320,
+        240,
+        &parent_pixels,
+    );
+
+    let initial_placement = PopupPlacement {
+        width: 120,
+        height: 80,
+        anchor_x: 10,
+        anchor_y: 20,
+        anchor_w: 40,
+        anchor_h: 30,
+        offset_x: 5,
+        offset_y: 7,
+    };
+    // BottomLeft anchor of (10, 20, 40, 30) is (10, 50); BottomRight gravity + offset (5, 7) => (15, 57).
+    let expected_initial_geo = Rectangle::new((15, 57).into(), (120, 80).into());
+
+    let popup = h.app.create_popup(&parent.xdg_surface, initial_placement);
+    let popup_xdg_id = popup.xdg_surface.id();
+
+    h.pump_until(DEFAULT_TIMEOUT, "initial popup configure", |h| {
+        h.app
+            .state
+            .popup_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == popup_xdg_id)
+    });
+    let init_cfg = h.app.state.popup_configures[0].clone();
+    assert_eq!(
+        (init_cfg.x, init_cfg.y, init_cfg.width, init_cfg.height),
+        (15, 57, 120, 80),
+    );
+
+    let popup_pixels1 = make_pattern_frame(120, 80, 71);
+    popup.xdg_surface.ack_configure(init_cfg.serial);
+    popup.xdg_surface.set_window_geometry(0, 0, 120, 80);
+    let popup_buf1 = h
+        .app
+        .create_shm_buffer(120, 80, wl_shm::Format::Argb8888, &popup_pixels1);
+    popup.surface.attach(Some(&popup_buf1.wl_buffer), 0, 0);
+    popup.surface.damage_buffer(0, 0, 120, 80);
+    popup.surface.commit();
+    h.app.flush();
+
+    h.pump_until(DEFAULT_TIMEOUT, "popup buffer #1 on mock host", |h| {
+        h.host.popup_count() == 1
+            && h.host
+                .popup_buffer(0)
+                .is_some_and(|snap| snap.commit_count >= 1)
+    });
+    assert_eq!(h.host.popup_geometry(0), expected_initial_geo);
+    assert_eq!(
+        h.host.popup_buffer(0).expect("Popup buffer #1.").pixels,
+        popup_pixels1,
+    );
+
+    // Reposition popup and verify reposition configure + new buffer.
+    let reposition_placement = PopupPlacement {
+        width: 140,
+        height: 90,
+        anchor_x: 10,
+        anchor_y: 20,
+        anchor_w: 40,
+        anchor_h: 30,
+        offset_x: 20,
+        offset_y: 15,
+    };
+    let expected_reposition_geo = Rectangle::new((30, 65).into(), (140, 90).into());
+    h.app.reposition_popup(&popup, reposition_placement, 77);
+
+    h.pump_until(DEFAULT_TIMEOUT, "popup reposition reaches mock host", |h| {
+        !h.host.state.popup_reposition_requests.is_empty()
+            && h.app
+                .state
+                .popup_configures
+                .iter()
+                .any(|cfg| cfg.reposition_token == Some(77))
+    });
+    let repo_cfg = h
+        .app
+        .state
+        .popup_configures
+        .iter()
+        .rfind(|cfg| cfg.reposition_token == Some(77))
+        .expect("Popup reposition configure missing.")
+        .clone();
+    assert_eq!(
+        h.host.state.popup_reposition_requests[0].1,
+        expected_reposition_geo
+    );
+
+    let popup_pixels2 = make_pattern_frame(140, 90, 72);
+    popup.xdg_surface.ack_configure(repo_cfg.serial);
+    popup.xdg_surface.set_window_geometry(0, 0, 140, 90);
+    let popup_buf2 = h
+        .app
+        .create_shm_buffer(140, 90, wl_shm::Format::Argb8888, &popup_pixels2);
+    popup.surface.attach(Some(&popup_buf2.wl_buffer), 0, 0);
+    popup.surface.damage_buffer(0, 0, 140, 90);
+    popup.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "repositioned popup buffer #2 on host",
+        |h| {
+            h.host
+                .popup_buffer(0)
+                .is_some_and(|snap| snap.commit_count >= 2)
+        },
+    );
+    assert_eq!(h.host.popup_geometry(0), expected_reposition_geo);
+    assert_eq!(
+        h.host.popup_buffer(0).expect("Popup buffer #2.").pixels,
+        popup_pixels2,
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_input_pointer_keyboard_modifiers_and_focus() {
+    const BTN_LEFT: u32 = 0x110;
+    const KEY_A: u32 = 30;
+
+    let mut h = E2eHarness::with_default_options("input");
+
+    let pixels = make_pattern_frame(320, 240, 19);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "Input Window",
+        "org.wprs.e2e.input",
+        None,
+        320,
+        240,
+        &pixels,
+    );
+    let app_surface_id = toplevel.surface.id();
+    let host_surface = h.host.toplevel_surface(0);
+
+    // Pointer enter at (25.5, 40.25).
+    h.host.pointer_motion(&host_surface, 25.5, 40.25);
+    h.pump_until(DEFAULT_TIMEOUT, "pointer enter on remote app", |h| {
+        h.app.state.pointer_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppPointerEvent::Enter { surface_id, x, y, .. }
+                    if *surface_id == app_surface_id
+                        && (*x - 25.5).abs() < 1e-3
+                        && (*y - 40.25).abs() < 1e-3
+            )
+        })
+    });
+
+    // Pointer motion to (110.75, 88.5).
+    h.host.pointer_motion(&host_surface, 110.75, 88.5);
+    h.pump_until(DEFAULT_TIMEOUT, "pointer motion on remote app", |h| {
+        h.app.state.pointer_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppPointerEvent::Motion { x, y }
+                    if (*x - 110.75).abs() < 1e-3 && (*y - 88.5).abs() < 1e-3
+            )
+        })
+    });
+
+    // Pointer button press & release.
+    h.host.pointer_button(BTN_LEFT, true);
+    h.pump_until(DEFAULT_TIMEOUT, "pointer button press", |h| {
+        h.app.state.pointer_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppPointerEvent::Button {
+                    button: BTN_LEFT,
+                    pressed: true,
+                    ..
+                }
+            )
+        })
+    });
+
+    h.host.pointer_button(BTN_LEFT, false);
+    h.pump_until(DEFAULT_TIMEOUT, "pointer button release", |h| {
+        h.app.state.pointer_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppPointerEvent::Button {
+                    button: BTN_LEFT,
+                    pressed: false,
+                    ..
+                }
+            )
+        })
+    });
+
+    // Pointer vertical scroll axis.
+    h.host.pointer_axis_v120(Axis::Vertical, 15.0, 120);
+    h.pump_until(DEFAULT_TIMEOUT, "pointer axis scroll", |h| {
+        h.app.state.pointer_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppPointerEvent::Axis {
+                    axis: wl_pointer::Axis::VerticalScroll,
+                    value,
+                } if (*value - 15.0).abs() < 1e-2
+            )
+        })
+    });
+
+    // Keyboard focus enter.
+    h.host.keyboard_focus(Some(&host_surface));
+    h.pump_until(DEFAULT_TIMEOUT, "keyboard enter on remote app", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface_id
+            )
+        })
+    });
+
+    // Keyboard CapsLock modifier update (locked = 2).
+    h.host.keyboard_set_modifiers(0, 0, 2, 0);
+    h.pump_until(DEFAULT_TIMEOUT, "keyboard modifiers update", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Modifiers {
+                    locked: 2,
+                    group: 0,
+                    ..
+                }
+            )
+        })
+    });
+
+    // Keyboard key press & release.
+    h.host.keyboard_key(KEY_A, true);
+    h.pump_until(DEFAULT_TIMEOUT, "keyboard key press", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Key {
+                    key: KEY_A,
+                    pressed: true,
+                    ..
+                }
+            )
+        })
+    });
+
+    h.host.keyboard_key(KEY_A, false);
+    h.pump_until(DEFAULT_TIMEOUT, "keyboard key release", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Key {
+                    key: KEY_A,
+                    pressed: false,
+                    ..
+                }
+            )
+        })
+    });
+
+    // Keyboard focus leave.
+    h.host.keyboard_focus(None);
+    h.pump_until(DEFAULT_TIMEOUT, "keyboard leave on remote app", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Leave { surface_id, serial: _ } if *surface_id == app_surface_id
+            )
+        })
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_clipboard_bidirectional_and_dnd_roundtrip() {
+    const KEY_C: u32 = 46;
+    const MIME_UTF8: &str = "text/plain;charset=utf-8";
+    const MIME_PLAIN: &str = "text/plain";
+
+    let mut h = E2eHarness::with_default_options("clipboard-dnd");
+
+    let pixels = make_pattern_frame(256, 256, 31);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "Data Transfer Window",
+        "org.wprs.e2e.data",
+        None,
+        256,
+        256,
+        &pixels,
+    );
+    let app_surface_id = toplevel.surface.id();
+    let host_surface = h.host.toplevel_surface(0);
+
+    // Focus keyboard and send a key press so `wprsc` acquires a valid implicit
+    // grab serial and `wprsd` sets data-device focus on the remote app client.
+    h.host.keyboard_focus(Some(&host_surface));
+    h.pump_until(DEFAULT_TIMEOUT, "keyboard enter for clipboard", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface_id
+            )
+        })
+    });
+    h.host.keyboard_key(KEY_C, true);
+    h.pump_until(DEFAULT_TIMEOUT, "key press serial for clipboard", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Key {
+                    key: KEY_C,
+                    pressed: true,
+                    ..
+                }
+            )
+        })
+    });
+    let key_serial = h
+        .app
+        .state
+        .keyboard_events
+        .iter()
+        .find_map(|ev| match ev {
+            AppKeyboardEvent::Key {
+                serial,
+                key: KEY_C,
+                pressed: true,
+            } => Some(*serial),
+            _ => None,
+        })
+        .expect("Key press serial missing.");
+    h.host.keyboard_key(KEY_C, false);
+
+    // 1. Clipboard: Remote App -> Mock Host (150 KiB multi-chunk payload).
+    let app_clipboard_payload: Vec<u8> = (0..150 * 1024)
+        .map(|i| b'A' + ((i * 7 + (i >> 8)) % 26) as u8)
+        .collect();
+    let _app_source =
+        h.app
+            .set_clipboard_selection(MIME_UTF8, app_clipboard_payload.clone(), key_serial);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "mock host receives client clipboard selection",
+        |h| {
+            h.host
+                .client_clipboard_mime_types()
+                .is_some_and(|mimes| mimes.iter().any(|m| m == MIME_UTF8))
+        },
+    );
+    let mut host_reader = h.host.request_client_clipboard(MIME_UTF8);
+    let host_received = h.read_pipe_to_end(&mut host_reader, "host reads remote app clipboard");
+    assert_eq!(
+        host_received, app_clipboard_payload,
+        "Remote-to-host clipboard bytes mismatch.",
+    );
+
+    // 2. Clipboard: Mock Host -> Remote App (150 KiB distinct multi-chunk payload).
+    // Clear the self-offer delivered by `wprsd` during step 1 so `pump_until`
+    // waits specifically for the fresh host clipboard offer.
+    h.app.state.selection_offer = None;
+    let host_clipboard_payload: Vec<u8> = (0..150 * 1024)
+        .map(|i| b'a' + ((i * 11 + (i >> 7) + 3) % 26) as u8)
+        .collect();
+    h.host
+        .set_host_clipboard(vec![MIME_UTF8.to_string()], host_clipboard_payload.clone());
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives host clipboard offer",
+        |h| {
+            h.app
+                .state
+                .selection_offer
+                .as_ref()
+                .is_some_and(|offer| offer.mime_types.iter().any(|m| m == MIME_UTF8))
+        },
+    );
+    let mut app_reader = h.app.receive_selection_offer(MIME_UTF8);
+    let app_received = h.read_pipe_to_end(&mut app_reader, "remote app reads host clipboard");
+    assert_eq!(
+        app_received, host_clipboard_payload,
+        "Host-to-remote clipboard bytes mismatch.",
+    );
+
+    // 3. Drag-and-Drop: Mock Host -> Remote App (enter, accept/actions, motion, drop, receive, finish).
+    let dnd_payload: Vec<u8> = (0..80 * 1024)
+        .map(|i| b'0' + ((i * 5 + (i >> 6)) % 10) as u8)
+        .collect();
+    let dnd_handle = h.host.start_host_dnd(
+        vec![MIME_PLAIN.to_string()],
+        &[SmithayDndAction::Copy],
+        dnd_payload,
+    );
+    // Enter on host triggers `DnDEnter` (installing `wprsd`'s `DnDGrab`); a
+    // subsequent drag motion delivers `wl_data_device.enter` to the remote app.
+    h.host.pointer_motion(&host_surface, 32.0, 48.0);
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd installs DnD grab", |h| {
+        h.server
+            .state()
+            .seat
+            .get_pointer()
+            .is_some_and(|p| p.is_grabbed())
+    });
+    h.host.pointer_motion(&host_surface, 64.0, 96.0);
+
+    h.pump_until(DEFAULT_TIMEOUT, "remote app receives DnD enter", |h| {
+        h.app.state.dnd_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppDndEvent::Enter { surface_id, mime_types, .. }
+                    if *surface_id == app_surface_id
+                        && mime_types.iter().any(|m| m == MIME_PLAIN)
+            )
+        })
+    });
+    let enter_serial = h
+        .app
+        .state
+        .dnd_events
+        .iter()
+        .find_map(|ev| match ev {
+            AppDndEvent::Enter { serial, x, y, .. } => {
+                assert!((*x - 64.0).abs() < 1e-3 && (*y - 96.0).abs() < 1e-3);
+                Some(*serial)
+            },
+            _ => None,
+        })
+        .expect("DnD enter event missing.");
+
+    h.app
+        .accept_dnd_offer(enter_serial, MIME_PLAIN, ClientDndAction::Copy);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host DnD accept and Copy action negotiated",
+        |h| {
+            dnd_handle.accepted_mime().as_deref() == Some(MIME_PLAIN)
+                && dnd_handle.chosen_action() == SmithayDndAction::Copy
+                && h.app
+                    .state
+                    .dnd_events
+                    .iter()
+                    .any(|ev| matches!(ev, AppDndEvent::Action(ClientDndAction::Copy)))
+        },
+    );
+
+    // Motion during drag.
+    h.host.pointer_motion(&host_surface, 80.0, 112.0);
+    h.pump_until(DEFAULT_TIMEOUT, "remote app receives DnD motion", |h| {
+        h.app.state.dnd_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppDndEvent::Motion { x, y }
+                    if (*x - 80.0).abs() < 1e-3 && (*y - 112.0).abs() < 1e-3
+            )
+        })
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_disconnect_and_reconnect_resyncs_toplevel_subsurface_and_input() {
+    const KEY_B: u32 = 48;
+
+    let mut h = E2eHarness::with_default_options("reconnect");
+
+    let top_pixels1 = make_pattern_frame(256, 192, 101);
+    let (toplevel, _top_buf1) = map_initial_toplevel(
+        &mut h,
+        "Persistent Window",
+        "org.wprs.e2e.reconnect",
+        None,
+        256,
+        192,
+        &top_pixels1,
+    );
+    let app_surface_id = toplevel.surface.id();
+
+    // Attach a synchronized subsurface at (24, 36).
+    let sub = h.app.create_subsurface(&toplevel.surface, 24, 36, true);
+    let sub_pixels1 = make_pattern_frame(80, 64, 102);
+    let sub_buf1 = h
+        .app
+        .create_shm_buffer(80, 64, wl_shm::Format::Argb8888, &sub_pixels1);
+    sub.surface.attach(Some(&sub_buf1.wl_buffer), 0, 0);
+    sub.surface.damage_buffer(0, 0, 80, 64);
+    sub.surface.commit();
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "initial toplevel + subsurface synced to first host",
+        |h| {
+            let z = h.host.toplevel_z_order(0);
+            z.len() == 2
+                && z.iter().all(|id| {
+                    h.host
+                        .surface_record(id)
+                        .is_some_and(|rec| rec.buffer.is_some())
+                })
+        },
+    );
+
+    // Focus keyboard on first host.
+    let first_host_surface = h.host.toplevel_surface(0);
+    h.host.keyboard_focus(Some(&first_host_surface));
+    h.pump_until(DEFAULT_TIMEOUT, "keyboard enter on first session", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface_id
+            )
+        })
+    });
+
+    // Drop the first `wprsc` cleanly while the remote app keeps running.
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd observes disconnect and clears connected flag",
+        |h| !h.server.state().serializer.other_end_connected(),
+    );
+    // Confirm the remote app connection to `wprsd` remains healthy while detached.
+    h.roundtrip_app();
+
+    // Connect a brand-new `wprsc` instance to the SAME `wprsd` socket against a
+    // fresh `MockHost`.
+    h.reconnect_client_on_fresh_host(ClientOptions {
+        title_prefix: String::new(),
+    });
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "toplevel + subsurface resynced to fresh host after reconnect",
+        |h| {
+            h.host.toplevel_count() == 1
+                && h.host.toplevel_z_order(0).len() == 2
+                && h.host.toplevel_z_order(0).iter().all(|id| {
+                    h.host
+                        .surface_record(id)
+                        .is_some_and(|rec| rec.buffer.is_some())
+                })
+        },
+    );
+
+    assert_eq!(
+        h.host.toplevel_title(0).as_deref(),
+        Some("Persistent Window"),
+    );
+    assert_eq!(
+        h.host.toplevel_app_id(0).as_deref(),
+        Some("org.wprs.e2e.reconnect"),
+    );
+    let new_host_parent_id = h.host.toplevel_surface(0).id();
+    let new_z = h.host.toplevel_z_order(0).to_vec();
+    let new_host_sub_id = new_z
+        .iter()
+        .find(|id| **id != new_host_parent_id)
+        .expect("Resynced subsurface id missing.")
+        .clone();
+
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Resynced toplevel buffer.")
+            .pixels,
+        top_pixels1,
+        "Resynced toplevel pixel mismatch.",
+    );
+    let new_sub_rec = h
+        .host
+        .surface_record(&new_host_sub_id)
+        .expect("Resynced subsurface record missing.");
+    assert_eq!(new_sub_rec.subsurface_location, Some((24, 36)));
+    assert_eq!(
+        new_sub_rec
+            .buffer
+            .as_ref()
+            .expect("Resynced subsurface buffer.")
+            .pixels,
+        sub_pixels1,
+        "Resynced subsurface pixel mismatch.",
+    );
+
+    // Subsequent commits on both toplevel and subsurface continue working bit-exact.
+    let top_pixels2 = make_pattern_frame(256, 192, 201);
+    let sub_pixels2 = make_pattern_frame(80, 64, 202);
+    let sub_buf2 = h
+        .app
+        .create_shm_buffer(80, 64, wl_shm::Format::Argb8888, &sub_pixels2);
+    sub.surface.attach(Some(&sub_buf2.wl_buffer), 0, 0);
+    sub.surface.damage_buffer(0, 0, 80, 64);
+    sub.surface.commit();
+
+    let prev_top_commits = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Resynced toplevel buffer.")
+        .commit_count;
+    let prev_sub_commits = h
+        .host
+        .surface_record(&new_host_sub_id)
+        .and_then(|r| r.buffer.as_ref())
+        .expect("Resynced subsurface buffer.")
+        .commit_count;
+    let _top_buf2 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        256,
+        192,
+        (0, 0, 256, 192),
+        &top_pixels2,
+        prev_top_commits + 1,
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "post-reconnect subsurface commit #2 on new host",
+        |h| {
+            h.host
+                .surface_record(&new_host_sub_id)
+                .and_then(|r| r.buffer.as_ref())
+                .is_some_and(|snap| snap.commit_count > prev_sub_commits)
+        },
+    );
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Post-reconnect toplevel buffer.")
+            .pixels,
+        top_pixels2,
+    );
+    assert_eq!(
+        h.host
+            .surface_record(&new_host_sub_id)
+            .and_then(|r| r.buffer.as_ref())
+            .expect("Post-reconnect subsurface buffer.")
+            .pixels,
+        sub_pixels2,
+    );
+
+    // Subsequent input events on the new host continue reaching the remote app.
+    let new_host_surface = h.host.toplevel_surface(0);
+    h.host.pointer_motion(&new_host_surface, 77.5, 44.25);
+    h.pump_until(DEFAULT_TIMEOUT, "post-reconnect pointer enter", |h| {
+        h.app.state.pointer_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppPointerEvent::Enter { surface_id, x, y, .. }
+                    if *surface_id == app_surface_id
+                        && (*x - 77.5).abs() < 1e-3
+                        && (*y - 44.25).abs() < 1e-3
+            )
+        })
+    });
+
+    h.host.keyboard_focus(Some(&new_host_surface));
+    h.pump_until(DEFAULT_TIMEOUT, "post-reconnect keyboard key", |h| {
+        h.app
+            .state
+            .keyboard_events
+            .iter()
+            .filter(|ev| {
+                matches!(ev, AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface_id)
+            })
+            .count()
+            >= 1
+    });
+    h.host.keyboard_key(KEY_B, true);
+    h.host.keyboard_key(KEY_B, false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "post-reconnect key press and release",
+        |h| {
+            let saw_press = h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Key {
+                        key: KEY_B,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            let saw_release = h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Key {
+                        key: KEY_B,
+                        pressed: false,
+                        ..
+                    }
+                )
+            });
+            saw_press && saw_release
+        },
+    );
+}

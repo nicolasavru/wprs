@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::fs::File;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::panic;
 use std::path::Path;
@@ -135,13 +136,24 @@ impl Default for SerialMap {
 }
 
 pub fn bind_user_socket<P: AsRef<Path>>(sock_path: P) -> Result<UnixListener> {
-    if sock_path.as_ref().try_exists().location(loc!())? {
-        fs::remove_file(&sock_path).location(loc!())?;
+    let sock_path = sock_path.as_ref();
+    if sock_path.try_exists().location(loc!())? {
+        fs::remove_file(sock_path).location(loc!())?;
     }
 
-    let old_umask = stat::umask(Mode::S_IXUSR | Mode::S_IRWXG | Mode::S_IRWXO);
-    let listener = UnixListener::bind(sock_path).location(loc!())?;
-    stat::umask(old_umask);
+    static UMASK_LOCK: Mutex<()> = Mutex::new(());
+    let listener = {
+        let _guard = UMASK_LOCK.lock().expect("UMASK_LOCK mutex poisoned");
+        // Mask group and other bits (0o077) while keeping S_IXUSR intact so
+        // the socket is never group- or world-accessible before chmod and
+        // concurrent mkdir calls in other threads keep owner search
+        // permission.
+        let old_umask = stat::umask(Mode::S_IRWXG | Mode::S_IRWXO);
+        let listener = UnixListener::bind(sock_path);
+        stat::umask(old_umask);
+        listener.location(loc!())?
+    };
+    fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600)).location(loc!())?;
 
     Ok(listener)
 }

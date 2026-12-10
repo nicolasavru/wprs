@@ -1,0 +1,1242 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Minimal in-process Wayland client application used as the remote app side
+//! of `tests/e2e`.
+
+use std::collections::HashMap;
+use std::fs;
+use std::fs::File;
+use std::io::ErrorKind;
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+
+use smithay_client_toolkit::reexports::client::Connection;
+use smithay_client_toolkit::reexports::client::Dispatch;
+use smithay_client_toolkit::reexports::client::EventQueue;
+use smithay_client_toolkit::reexports::client::Proxy;
+use smithay_client_toolkit::reexports::client::QueueHandle;
+use smithay_client_toolkit::reexports::client::WEnum;
+use smithay_client_toolkit::reexports::client::backend::ObjectId;
+use smithay_client_toolkit::reexports::client::backend::WaylandError;
+use smithay_client_toolkit::reexports::client::event_created_child;
+use smithay_client_toolkit::reexports::client::protocol::wl_buffer::Event as WlBufferEvent;
+use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
+use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_device;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataDevice;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::WlDataDeviceManager;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_offer;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_offer::WlDataOffer;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_source;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource;
+use smithay_client_toolkit::reexports::client::protocol::wl_keyboard;
+use smithay_client_toolkit::reexports::client::protocol::wl_keyboard::WlKeyboard;
+use smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput;
+use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
+use smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer;
+use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+use smithay_client_toolkit::reexports::client::protocol::wl_seat;
+use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
+use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+use smithay_client_toolkit::reexports::client::protocol::wl_shm::WlShm;
+use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
+use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
+use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
+use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
+use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
+use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
+use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup::XdgPopup;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::XdgPositioner;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface::XdgSurface;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+use crate::pipe_io::AsyncPipeReader;
+use crate::pipe_io::AsyncPipeWriter;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppToplevelConfigure {
+    pub xdg_surface_id: ObjectId,
+    pub serial: u32,
+    pub width: i32,
+    pub height: i32,
+    pub states: Vec<xdg_toplevel::State>,
+    pub decoration_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppPopupConfigure {
+    pub xdg_surface_id: ObjectId,
+    pub serial: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub reposition_token: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AppPointerEvent {
+    Enter {
+        surface_id: ObjectId,
+        serial: u32,
+        x: f64,
+        y: f64,
+    },
+    Leave {
+        surface_id: ObjectId,
+        serial: u32,
+    },
+    Motion {
+        x: f64,
+        y: f64,
+    },
+    Button {
+        serial: u32,
+        button: u32,
+        pressed: bool,
+    },
+    Axis {
+        axis: wl_pointer::Axis,
+        value: f64,
+    },
+    AxisValue120 {
+        axis: wl_pointer::Axis,
+        value120: i32,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AppKeyboardEvent {
+    Enter {
+        surface_id: ObjectId,
+        serial: u32,
+        keys: Vec<u32>,
+    },
+    Leave {
+        surface_id: ObjectId,
+        serial: u32,
+    },
+    Key {
+        serial: u32,
+        key: u32,
+        pressed: bool,
+    },
+    Modifiers {
+        serial: u32,
+        depressed: u32,
+        latched: u32,
+        locked: u32,
+        group: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AppDndEvent {
+    Enter {
+        serial: u32,
+        surface_id: ObjectId,
+        x: f64,
+        y: f64,
+        mime_types: Vec<String>,
+        source_actions: DndAction,
+    },
+    Motion {
+        x: f64,
+        y: f64,
+    },
+    Drop,
+    Leave,
+    Action(DndAction),
+}
+
+#[derive(Default)]
+struct PendingToplevelConfigure {
+    width: i32,
+    height: i32,
+    states: Vec<xdg_toplevel::State>,
+    decoration_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
+}
+
+#[derive(Default)]
+struct PendingPopupConfigure {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    reposition_token: Option<u32>,
+}
+
+struct OfferRecord {
+    mime_types: Vec<String>,
+    source_actions: DndAction,
+    selected_action: DndAction,
+}
+
+impl Default for OfferRecord {
+    fn default() -> Self {
+        Self {
+            mime_types: Vec::new(),
+            source_actions: DndAction::None,
+            selected_action: DndAction::None,
+        }
+    }
+}
+
+pub struct AppOffer {
+    pub offer: WlDataOffer,
+    pub mime_types: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct AppClientState {
+    compositor: Option<WlCompositor>,
+    subcompositor: Option<WlSubcompositor>,
+    shm: Option<WlShm>,
+    seat: Option<WlSeat>,
+    pointer: Option<WlPointer>,
+    keyboard: Option<WlKeyboard>,
+    data_device_manager: Option<WlDataDeviceManager>,
+    data_device: Option<WlDataDevice>,
+    xdg_wm_base: Option<XdgWmBase>,
+    xdg_decoration_manager: Option<ZxdgDecorationManagerV1>,
+    outputs: Vec<WlOutput>,
+
+    pending_toplevel_configures: HashMap<ObjectId, PendingToplevelConfigure>,
+    pending_popup_configures: HashMap<ObjectId, PendingPopupConfigure>,
+    pub toplevel_configures: Vec<AppToplevelConfigure>,
+    pub popup_configures: Vec<AppPopupConfigure>,
+    pub popup_done_surfaces: Vec<ObjectId>,
+
+    pub pointer_events: Vec<AppPointerEvent>,
+    pub keyboard_events: Vec<AppKeyboardEvent>,
+
+    offers: HashMap<ObjectId, OfferRecord>,
+    pub selection_offer: Option<AppOffer>,
+    pub dnd_offer: Option<AppOffer>,
+    pub dnd_events: Vec<AppDndEvent>,
+    source_payloads: HashMap<ObjectId, Vec<u8>>,
+    active_writers: Vec<AsyncPipeWriter>,
+}
+
+impl AppClientState {
+    fn maybe_create_data_device(&mut self, qh: &QueueHandle<Self>) {
+        if self.data_device.is_none()
+            && let (Some(manager), Some(seat)) = (&self.data_device_manager, &self.seat)
+        {
+            self.data_device = Some(manager.get_data_device(seat, qh, ()));
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.compositor.is_some()
+            && self.subcompositor.is_some()
+            && self.shm.is_some()
+            && self.seat.is_some()
+            && self.pointer.is_some()
+            && self.keyboard.is_some()
+            && self.data_device.is_some()
+            && self.xdg_wm_base.is_some()
+            && self.xdg_decoration_manager.is_some()
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                },
+                "wl_subcompositor" => {
+                    state.subcompositor = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "wl_shm" => {
+                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "wl_seat" => {
+                    state.seat = Some(registry.bind(name, version.min(9), qh, ()));
+                    state.maybe_create_data_device(qh);
+                },
+                "wl_data_device_manager" => {
+                    state.data_device_manager = Some(registry.bind(name, version.min(3), qh, ()));
+                    state.maybe_create_data_device(qh);
+                },
+                "xdg_wm_base" => {
+                    state.xdg_wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                },
+                "zxdg_decoration_manager_v1" => {
+                    state.xdg_decoration_manager =
+                        Some(registry.bind(name, version.min(2), qh, ()));
+                },
+                "wl_output" => {
+                    state
+                        .outputs
+                        .push(registry.bind(name, version.min(4), qh, ()));
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        done: &Arc<AtomicBool>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            done.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Dispatch<WlCompositor, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlCompositor,
+        _event: <WlCompositor as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlSubcompositor, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlSubcompositor,
+        _event: <WlSubcompositor as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlSurface, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlSurface,
+        _event: <WlSurface as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlSubsurface, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlSubsurface,
+        _event: <WlSubsurface as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlShm, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlShm,
+        _event: <WlShm as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlShmPool, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlShmPool,
+        _event: <WlShmPool as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlBuffer, Arc<AtomicBool>> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlBuffer,
+        event: WlBufferEvent,
+        released: &Arc<AtomicBool>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, WlBufferEvent::Release) {
+            released.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Dispatch<WlOutput, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlOutput,
+        _event: <WlOutput as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlSeat, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                serial,
+                surface,
+                surface_x,
+                surface_y,
+            } => {
+                state.pointer_events.push(AppPointerEvent::Enter {
+                    surface_id: surface.id(),
+                    serial,
+                    x: surface_x,
+                    y: surface_y,
+                });
+            },
+            wl_pointer::Event::Leave { serial, surface } => {
+                state.pointer_events.push(AppPointerEvent::Leave {
+                    surface_id: surface.id(),
+                    serial,
+                });
+            },
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_events.push(AppPointerEvent::Motion {
+                    x: surface_x,
+                    y: surface_y,
+                });
+            },
+            wl_pointer::Event::Button {
+                serial,
+                button,
+                state: WEnum::Value(btn_state),
+                ..
+            } => {
+                state.pointer_events.push(AppPointerEvent::Button {
+                    serial,
+                    button,
+                    pressed: btn_state == wl_pointer::ButtonState::Pressed,
+                });
+            },
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(axis),
+                value,
+                ..
+            } => {
+                state
+                    .pointer_events
+                    .push(AppPointerEvent::Axis { axis, value });
+            },
+            wl_pointer::Event::AxisValue120 {
+                axis: WEnum::Value(axis),
+                value120,
+            } => {
+                state
+                    .pointer_events
+                    .push(AppPointerEvent::AxisValue120 { axis, value120 });
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<WlKeyboard, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlKeyboard,
+        event: wl_keyboard::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter {
+                serial,
+                surface,
+                keys,
+            } => {
+                let parsed_keys = keys
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&chunk| u32::from_ne_bytes(chunk))
+                    .collect();
+                state.keyboard_events.push(AppKeyboardEvent::Enter {
+                    surface_id: surface.id(),
+                    serial,
+                    keys: parsed_keys,
+                });
+            },
+            wl_keyboard::Event::Leave { serial, surface } => {
+                state.keyboard_events.push(AppKeyboardEvent::Leave {
+                    surface_id: surface.id(),
+                    serial,
+                });
+            },
+            wl_keyboard::Event::Key {
+                serial,
+                key,
+                state: WEnum::Value(key_state),
+                ..
+            } => {
+                state.keyboard_events.push(AppKeyboardEvent::Key {
+                    serial,
+                    key,
+                    pressed: key_state == wl_keyboard::KeyState::Pressed,
+                });
+            },
+            wl_keyboard::Event::Modifiers {
+                serial,
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+            } => {
+                state.keyboard_events.push(AppKeyboardEvent::Modifiers {
+                    serial,
+                    depressed: mods_depressed,
+                    latched: mods_latched,
+                    locked: mods_locked,
+                    group,
+                });
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<XdgWmBase, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        wm_base: &XdgWmBase,
+        event: xdg_wm_base::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &XdgSurface,
+        event: xdg_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            let id = xdg_surface.id();
+            if let Some(pending) = state.pending_toplevel_configures.remove(&id) {
+                state.toplevel_configures.push(AppToplevelConfigure {
+                    xdg_surface_id: id,
+                    serial,
+                    width: pending.width,
+                    height: pending.height,
+                    states: pending.states,
+                    decoration_mode: pending.decoration_mode,
+                });
+            } else if let Some(pending) = state.pending_popup_configures.remove(&id) {
+                state.popup_configures.push(AppPopupConfigure {
+                    xdg_surface_id: id,
+                    serial,
+                    x: pending.x,
+                    y: pending.y,
+                    width: pending.width,
+                    height: pending.height,
+                    reposition_token: pending.reposition_token,
+                });
+            }
+        }
+    }
+}
+
+impl Dispatch<XdgToplevel, ObjectId> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &XdgToplevel,
+        event: xdg_toplevel::Event,
+        xdg_surface_id: &ObjectId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Configure {
+            width,
+            height,
+            states,
+        } = event
+        {
+            let parsed_states = states
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter_map(|&chunk| xdg_toplevel::State::try_from(u32::from_ne_bytes(chunk)).ok())
+                .collect();
+            let entry = state
+                .pending_toplevel_configures
+                .entry(xdg_surface_id.clone())
+                .or_default();
+            entry.width = width;
+            entry.height = height;
+            entry.states = parsed_states;
+        }
+    }
+}
+
+impl Dispatch<ZxdgDecorationManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZxdgDecorationManagerV1,
+        _event: <ZxdgDecorationManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZxdgToplevelDecorationV1, ObjectId> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZxdgToplevelDecorationV1,
+        event: zxdg_toplevel_decoration_v1::Event,
+        xdg_surface_id: &ObjectId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zxdg_toplevel_decoration_v1::Event::Configure {
+            mode: WEnum::Value(mode),
+        } = event
+        {
+            state
+                .pending_toplevel_configures
+                .entry(xdg_surface_id.clone())
+                .or_default()
+                .decoration_mode = Some(mode);
+        }
+    }
+}
+
+impl Dispatch<XdgPositioner, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgPositioner,
+        _event: xdg_positioner::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgPopup, ObjectId> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &XdgPopup,
+        event: xdg_popup::Event,
+        xdg_surface_id: &ObjectId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let entry = state
+                    .pending_popup_configures
+                    .entry(xdg_surface_id.clone())
+                    .or_default();
+                entry.x = x;
+                entry.y = y;
+                entry.width = width;
+                entry.height = height;
+            },
+            xdg_popup::Event::Repositioned { token } => {
+                state
+                    .pending_popup_configures
+                    .entry(xdg_surface_id.clone())
+                    .or_default()
+                    .reposition_token = Some(token);
+            },
+            xdg_popup::Event::PopupDone => {
+                state.popup_done_surfaces.push(xdg_surface_id.clone());
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<WlDataDeviceManager, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlDataDeviceManager,
+        _event: <WlDataDeviceManager as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlDataSource, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        source: &WlDataSource,
+        event: wl_data_source::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { fd, .. } => {
+                let payload = state
+                    .source_payloads
+                    .get(&source.id())
+                    .expect("Received wl_data_source.send for unregistered source.")
+                    .clone();
+                state.active_writers.push(AsyncPipeWriter::new(fd, payload));
+            },
+            wl_data_source::Event::Cancelled => {
+                state.source_payloads.remove(&source.id());
+                source.destroy();
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<WlDataOffer, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        offer: &WlDataOffer,
+        event: wl_data_offer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let rec = state.offers.entry(offer.id()).or_default();
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => {
+                rec.mime_types.push(mime_type);
+            },
+            wl_data_offer::Event::SourceActions {
+                source_actions: WEnum::Value(actions),
+            } => {
+                rec.source_actions = actions;
+            },
+            wl_data_offer::Event::Action {
+                dnd_action: WEnum::Value(action),
+            } => {
+                rec.selected_action = action;
+                state.dnd_events.push(AppDndEvent::Action(action));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<WlDataDevice, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlDataDevice,
+        event: wl_data_device::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::DataOffer { id } => {
+                state.offers.insert(id.id(), OfferRecord::default());
+            },
+            wl_data_device::Event::Selection { id } => {
+                state.selection_offer = id.map(|offer| {
+                    let mime_types = state
+                        .offers
+                        .remove(&offer.id())
+                        .map_or_else(Vec::new, |rec| rec.mime_types);
+                    AppOffer { offer, mime_types }
+                });
+            },
+            wl_data_device::Event::Enter {
+                serial,
+                surface,
+                x,
+                y,
+                id,
+            } => {
+                let (mime_types, source_actions) = if let Some(offer) = id {
+                    let rec = state.offers.remove(&offer.id()).unwrap_or_default();
+                    let mimes = rec.mime_types.clone();
+                    let actions = rec.source_actions;
+                    state.dnd_offer = Some(AppOffer {
+                        offer,
+                        mime_types: rec.mime_types,
+                    });
+                    (mimes, actions)
+                } else {
+                    state.dnd_offer = None;
+                    (Vec::new(), DndAction::None)
+                };
+                state.dnd_events.push(AppDndEvent::Enter {
+                    serial,
+                    surface_id: surface.id(),
+                    x,
+                    y,
+                    mime_types,
+                    source_actions,
+                });
+            },
+            wl_data_device::Event::Motion { x, y, .. } => {
+                state.dnd_events.push(AppDndEvent::Motion { x, y });
+            },
+            wl_data_device::Event::Drop => {
+                state.dnd_events.push(AppDndEvent::Drop);
+            },
+            wl_data_device::Event::Leave => {
+                state.dnd_events.push(AppDndEvent::Leave);
+            },
+            _ => {},
+        }
+    }
+
+    event_created_child!(AppClientState, WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
+    ]);
+}
+
+/// Owned `wl_shm` buffer backed by an unlinked temporary file.
+pub struct AppShmBuffer {
+    pub wl_buffer: WlBuffer,
+    pool: WlShmPool,
+    _file: File,
+}
+
+impl Drop for AppShmBuffer {
+    fn drop(&mut self) {
+        self.wl_buffer.destroy();
+        self.pool.destroy();
+    }
+}
+
+/// Handle to a remote app toplevel window.
+pub struct AppToplevel {
+    pub surface: WlSurface,
+    pub xdg_surface: XdgSurface,
+    _xdg_toplevel: XdgToplevel,
+    _decoration: Option<ZxdgToplevelDecorationV1>,
+}
+
+/// Handle to a remote app subsurface.
+pub struct AppSubsurface {
+    pub surface: WlSurface,
+    pub subsurface: WlSubsurface,
+}
+
+/// Handle to a remote app popup.
+pub struct AppPopup {
+    pub surface: WlSurface,
+    pub xdg_surface: XdgSurface,
+    pub xdg_popup: XdgPopup,
+}
+
+/// Parameters for creating or repositioning an `xdg_positioner`.
+#[derive(Clone, Copy, Debug)]
+pub struct PopupPlacement {
+    pub width: i32,
+    pub height: i32,
+    pub anchor_x: i32,
+    pub anchor_y: i32,
+    pub anchor_w: i32,
+    pub anchor_h: i32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+}
+
+/// Minimal Wayland client connected to `wprsd`.
+pub struct RemoteApp {
+    conn: Connection,
+    event_queue: EventQueue<AppClientState>,
+    qh: QueueHandle<AppClientState>,
+    pub state: AppClientState,
+    shm_dir: PathBuf,
+}
+
+impl RemoteApp {
+    pub fn from_socket(stream: UnixStream, shm_dir: PathBuf) -> Self {
+        let conn = Connection::from_socket(stream)
+            .expect("Failed to wrap UnixStream in wayland-client Connection.");
+        let event_queue: EventQueue<AppClientState> = conn.new_event_queue();
+        let qh = event_queue.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+        conn.flush().expect("Failed to flush initial get_registry.");
+        Self {
+            conn,
+            event_queue,
+            qh,
+            state: AppClientState::default(),
+            shm_dir,
+        }
+    }
+
+    pub fn pump(&mut self) {
+        self.conn.flush().expect("Remote app Wayland flush failed.");
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .expect("Remote app dispatch_pending failed.");
+        if let Some(guard) = self.event_queue.prepare_read() {
+            match guard.read() {
+                Ok(_) => {},
+                Err(WaylandError::Io(err)) if err.kind() == ErrorKind::WouldBlock => {},
+                Err(err) => panic!("Remote app Wayland read failed: {err}"),
+            }
+        }
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .expect("Remote app dispatch_pending after read failed.");
+        self.state
+            .active_writers
+            .retain_mut(|writer| !writer.poll());
+        self.conn
+            .flush()
+            .expect("Remote app Wayland post-dispatch flush failed.");
+    }
+
+    pub fn start_sync(&self) -> Arc<AtomicBool> {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = self.conn.display().sync(&self.qh, Arc::clone(&done));
+        self.conn.flush().expect("Remote app sync flush failed.");
+        done
+    }
+
+    pub fn create_shm_buffer(
+        &self,
+        width: i32,
+        height: i32,
+        format: wl_shm::Format,
+        pixels: &[u8],
+    ) -> AppShmBuffer {
+        static NEXT_SHM_FILE: AtomicU64 = AtomicU64::new(1);
+
+        let stride = width * 4;
+        assert_eq!(
+            pixels.len(),
+            usize::try_from(stride * height).expect("Non-negative buffer size."),
+            "Pixel slice length must equal width * height * 4.",
+        );
+        let shm = self
+            .state
+            .shm
+            .as_ref()
+            .expect("Remote app has not bound wl_shm.");
+        let file_id = NEXT_SHM_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = self.shm_dir.join(format!("app-shm-{file_id}.bin"));
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("Failed to create temp wl_shm backing file.");
+        fs::remove_file(&path).expect("Failed to unlink temp wl_shm backing file.");
+        file.write_all(pixels)
+            .expect("Failed to write pixels to wl_shm backing file.");
+        file.flush().expect("Failed to flush wl_shm backing file.");
+
+        let pool = shm.create_pool(
+            file.as_fd(),
+            i32::try_from(pixels.len()).expect("Buffer size fits in i32."),
+            &self.qh,
+            (),
+        );
+        let released = Arc::new(AtomicBool::new(false));
+        let wl_buffer = pool.create_buffer(0, width, height, stride, format, &self.qh, released);
+        AppShmBuffer {
+            wl_buffer,
+            pool,
+            _file: file,
+        }
+    }
+
+    pub fn create_toplevel(
+        &self,
+        title: &str,
+        app_id: &str,
+        decoration_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
+    ) -> AppToplevel {
+        let compositor = self
+            .state
+            .compositor
+            .as_ref()
+            .expect("Remote app has not bound wl_compositor.");
+        let xdg_wm_base = self
+            .state
+            .xdg_wm_base
+            .as_ref()
+            .expect("Remote app has not bound xdg_wm_base.");
+        let surface = compositor.create_surface(&self.qh, ());
+        let xdg_surface = xdg_wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let xdg_id = xdg_surface.id();
+        let xdg_toplevel = xdg_surface.get_toplevel(&self.qh, xdg_id.clone());
+        xdg_toplevel.set_title(title.to_string());
+        xdg_toplevel.set_app_id(app_id.to_string());
+
+        let decoration = decoration_mode.map(|mode| {
+            let mgr = self
+                .state
+                .xdg_decoration_manager
+                .as_ref()
+                .expect("Remote app has not bound zxdg_decoration_manager_v1.");
+            let deco = mgr.get_toplevel_decoration(&xdg_toplevel, &self.qh, xdg_id);
+            deco.set_mode(mode);
+            deco
+        });
+
+        surface.commit();
+        self.conn
+            .flush()
+            .expect("Failed to flush toplevel creation.");
+
+        AppToplevel {
+            surface,
+            xdg_surface,
+            _xdg_toplevel: xdg_toplevel,
+            _decoration: decoration,
+        }
+    }
+
+    pub fn create_subsurface(
+        &self,
+        parent: &WlSurface,
+        x: i32,
+        y: i32,
+        sync: bool,
+    ) -> AppSubsurface {
+        let compositor = self
+            .state
+            .compositor
+            .as_ref()
+            .expect("Remote app has not bound wl_compositor.");
+        let subcompositor = self
+            .state
+            .subcompositor
+            .as_ref()
+            .expect("Remote app has not bound wl_subcompositor.");
+        let surface = compositor.create_surface(&self.qh, ());
+        let subsurface = subcompositor.get_subsurface(&surface, parent, &self.qh, ());
+        subsurface.set_position(x, y);
+        if sync {
+            subsurface.set_sync();
+        } else {
+            subsurface.set_desync();
+        }
+        AppSubsurface {
+            surface,
+            subsurface,
+        }
+    }
+
+    fn build_positioner(&self, placement: PopupPlacement) -> XdgPositioner {
+        let xdg_wm_base = self
+            .state
+            .xdg_wm_base
+            .as_ref()
+            .expect("Remote app has not bound xdg_wm_base.");
+        let pos = xdg_wm_base.create_positioner(&self.qh, ());
+        pos.set_size(placement.width, placement.height);
+        pos.set_anchor_rect(
+            placement.anchor_x,
+            placement.anchor_y,
+            placement.anchor_w,
+            placement.anchor_h,
+        );
+        pos.set_anchor(xdg_positioner::Anchor::BottomLeft);
+        pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+        pos.set_offset(placement.offset_x, placement.offset_y);
+        pos
+    }
+
+    pub fn create_popup(&self, parent: &XdgSurface, placement: PopupPlacement) -> AppPopup {
+        let compositor = self
+            .state
+            .compositor
+            .as_ref()
+            .expect("Remote app has not bound wl_compositor.");
+        let xdg_wm_base = self
+            .state
+            .xdg_wm_base
+            .as_ref()
+            .expect("Remote app has not bound xdg_wm_base.");
+        let positioner = self.build_positioner(placement);
+        let surface = compositor.create_surface(&self.qh, ());
+        let xdg_surface = xdg_wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let xdg_popup =
+            xdg_surface.get_popup(Some(parent), &positioner, &self.qh, xdg_surface.id());
+        positioner.destroy();
+        surface.commit();
+        self.conn.flush().expect("Failed to flush popup creation.");
+        AppPopup {
+            surface,
+            xdg_surface,
+            xdg_popup,
+        }
+    }
+
+    pub fn reposition_popup(&self, popup: &AppPopup, placement: PopupPlacement, token: u32) {
+        let positioner = self.build_positioner(placement);
+        popup.xdg_popup.reposition(&positioner, token);
+        positioner.destroy();
+        self.conn
+            .flush()
+            .expect("Failed to flush popup reposition.");
+    }
+
+    pub fn set_clipboard_selection(
+        &mut self,
+        mime_type: &str,
+        payload: Vec<u8>,
+        serial: u32,
+    ) -> WlDataSource {
+        let mgr = self
+            .state
+            .data_device_manager
+            .as_ref()
+            .expect("Remote app has not bound wl_data_device_manager.");
+        let device = self
+            .state
+            .data_device
+            .as_ref()
+            .expect("Remote app has not created wl_data_device.");
+        let source = mgr.create_data_source(&self.qh, ());
+        source.offer(mime_type.to_string());
+        self.state.source_payloads.insert(source.id(), payload);
+        device.set_selection(Some(&source), serial);
+        self.conn.flush().expect("Failed to flush set_selection.");
+        source
+    }
+
+    pub fn receive_selection_offer(&self, mime_type: &str) -> AsyncPipeReader {
+        let offer = self
+            .state
+            .selection_offer
+            .as_ref()
+            .expect("Remote app has no active clipboard selection offer.");
+        let (reader, write_fd) = AsyncPipeReader::pipe();
+        offer.offer.receive(mime_type.to_string(), write_fd.as_fd());
+        drop(write_fd);
+        self.conn
+            .flush()
+            .expect("Failed to flush selection offer receive.");
+        reader
+    }
+
+    pub fn accept_dnd_offer(&self, serial: u32, mime_type: &str, action: DndAction) {
+        let offer = self
+            .state
+            .dnd_offer
+            .as_ref()
+            .expect("Remote app has no active DnD offer.");
+        offer.offer.accept(serial, Some(mime_type.to_string()));
+        offer.offer.set_actions(action, action);
+        self.conn
+            .flush()
+            .expect("Failed to flush DnD accept and set_actions.");
+    }
+
+    pub fn flush(&self) {
+        self.conn.flush().expect("Remote app flush failed.");
+    }
+}
