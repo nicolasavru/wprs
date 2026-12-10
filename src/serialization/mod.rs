@@ -70,6 +70,8 @@ use crate::utils;
 
 pub mod framing;
 pub mod geometry;
+#[cfg(test)]
+mod tests;
 pub mod wayland;
 pub mod xdg_shell;
 
@@ -654,88 +656,5 @@ where
             },
             writer_rx,
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_client_id_next_monotonic_nonzero() {
-        let id1 = ClientId::next();
-        let id2 = ClientId::next();
-        let id3 = ClientId::next();
-        assert!(id1.0 > 0);
-        assert!(id2.0 > id1.0);
-        assert!(id3.0 > id2.0);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn test_server_accept_and_reconnect_teardown() {
-        let sock_path = std::env::temp_dir().join(format!(
-            "wprs_accept_test_{}_{}.sock",
-            process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut server: Serializer<Request, Event> = Serializer::new_server(&sock_path).unwrap();
-        let reader = server.reader().unwrap();
-
-        let mut stream = UnixStream::connect(&sock_path).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let msg = reader.recv().unwrap();
-        assert!(matches!(msg, RecvType::Connected));
-        assert!(server.other_end_connected());
-
-        // Drain the initial handshake version frame, then exercise server
-        // `write_loop` framing + per-message `flush()`.
-        assert_eq!(Version::framed_read(&mut stream).unwrap(), Version::new());
-        let expected_req = Request::ClientDisconnected(ClientId(7));
-        server.writer().send(SendType::Object(expected_req.clone()));
-        assert_eq!(
-            MessageType::framed_read(&mut stream).unwrap(),
-            MessageType::Object
-        );
-        let mut decompressor = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
-        let mut decoded_req = None;
-        CompressedShards::streaming_framed_decompress_with(&mut stream, &mut decompressor, |buf| {
-            decoded_req = Some(rkyv::from_bytes::<Request, RancorError>(buf).location(loc!())?);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(decoded_req, Some(expected_req));
-
-        // Dropping `stream` ends `read_loop` and tears down `write_loop`,
-        // allowing `accept_loop` to accept a reconnect.
-        drop(stream);
-
-        let mut stream2 = UnixStream::connect(&sock_path).unwrap();
-        let msg2 = reader.recv().unwrap();
-        assert!(matches!(msg2, RecvType::Connected));
-        assert!(server.other_end_connected());
-
-        Version::new().framed_write(&mut stream2).unwrap();
-        let expected_event = Event::Surface(wayland::SurfaceEvent {
-            surface_id: wayland::WlSurfaceId(11),
-            payload: wayland::SurfaceEventPayload::OutputsChanged(vec![wayland::Output { id: 3 }]),
-        });
-        let serialized_event =
-            ArcSlice::new(rkyv::to_bytes::<RancorError>(&expected_event).unwrap());
-        MessageType::Object.framed_write(&mut stream2).unwrap();
-        let mut compressor = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
-        let shards = compressor.compress(NonZeroUsize::new(1).unwrap(), serialized_event);
-        shards.framed_write(&mut stream2).unwrap();
-
-        let event_msg = reader.recv().unwrap();
-        assert!(matches!(event_msg, RecvType::Object(ev) if ev == expected_event));
-
-        drop(stream2);
-        _ = std::fs::remove_file(&sock_path);
     }
 }
