@@ -9542,3 +9542,206 @@ fn e2e_zwp_tablet_v2_missing_host_global_degrades_gracefully() {
     });
     h.roundtrip_app();
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wp_pointer_warp_v1_roundtrip_and_reconnect() {
+    let mut h = E2eHarness::with_mock_host(
+        "pointer-warp-v1-roundtrip",
+        ClientOptions::default(),
+        MockHost::with_pointer_warp(true),
+    );
+
+    // 1. Map a toplevel on `MockHost`, enter the pointer, and verify repeated
+    //    `warp_pointer` calls translate exact coordinates and host enter serial
+    //    non-destructively.
+    let frame_a = make_pattern_frame(160, 120, 241);
+    let (tl_a, _buf_a) = map_initial_toplevel(
+        &mut h,
+        "Pointer Warp A",
+        "org.wprs.e2e.pointer_warp.a",
+        None,
+        160,
+        120,
+        &frame_a,
+    );
+    let host_a = h.host.toplevel_surface(0);
+
+    h.host.pointer_motion(&host_a, 24.0, 32.0);
+    let host_enter_serial = h
+        .host
+        .state
+        .last_pointer_enter_serial
+        .expect("MockHost must record wl_pointer.enter serial.");
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives wl_pointer.enter serial",
+        |h| h.app.last_pointer_enter_serial().is_some(),
+    );
+    let enter_serial = h
+        .app
+        .last_pointer_enter_serial()
+        .expect("Missing remote app pointer enter serial.");
+
+    h.app.warp_pointer(&tl_a.surface, 42.5, 19.25, enter_serial);
+    h.app.warp_pointer(&tl_a.surface, 80.0, 12.75, enter_serial);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives both pointer warp requests",
+        |h| h.host.state.pw_warps.len() == 2,
+    );
+    assert_eq!(h.host.state.pw_warps[0].surface, host_a.id());
+    assert_eq!(h.host.state.pw_warps[0].x, 42.5);
+    assert_eq!(h.host.state.pw_warps[0].y, 19.25);
+    assert_eq!(h.host.state.pw_warps[0].serial, host_enter_serial);
+    assert_ne!(h.host.state.pw_warps[0].pointer.protocol_id(), 0);
+    assert_eq!(h.host.state.pw_warps[1].surface, host_a.id());
+    assert_eq!(
+        h.host.state.pw_warps[1].pointer,
+        h.host.state.pw_warps[0].pointer
+    );
+    assert_eq!(h.host.state.pw_warps[1].x, 80.0);
+    assert_eq!(h.host.state.pw_warps[1].y, 12.75);
+    assert_eq!(h.host.state.pw_warps[1].serial, host_enter_serial);
+
+    // 2. Disconnect `wprsc` (verifying RAII `destroy()` on old host), warp
+    //    while detached (must be suppressed and never replayed), reconnect
+    //    onto a fresh `MockHost`, verify stale serials are ignored, and verify
+    //    fresh post-reconnect pointer enter + warp succeeds.
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "old host observes wp_pointer_warp_v1.destroy and wprsd detaches",
+        |h| !h.server.state().serializer.other_end_connected() && h.host.state.pw_destroyed == 1,
+    );
+
+    h.app.warp_pointer(&tl_a.surface, 90.0, 91.0, enter_serial);
+    h.roundtrip_app();
+
+    h.reconnect_client_on_host(ClientOptions::default(), MockHost::with_pointer_warp(true));
+    h.pump_until(DEFAULT_TIMEOUT, "toplevel resyncs on fresh host", |h| {
+        h.host.toplevel_count() == 1 && h.host.toplevel_buffer(0).is_some()
+    });
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert!(
+        h.host.state.pw_warps.is_empty(),
+        "Reconnect must not replay warps issued while detached: {:?}",
+        h.host.state.pw_warps
+    );
+
+    // Stale pre-reconnect serial must be rejected on the fresh session.
+    h.app.warp_pointer(&tl_a.surface, 92.0, 93.0, enter_serial);
+    h.roundtrip_app();
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert!(
+        h.host.state.pw_warps.is_empty(),
+        "Stale pre-reconnect serial must not forward after reconnect: {:?}",
+        h.host.state.pw_warps
+    );
+
+    let new_host_a = h.host.toplevel_surface(0);
+    h.app.state.pointer_events.clear();
+    h.host.pointer_motion(&new_host_a, 16.0, 24.0);
+    let reconnect_host_serial = h
+        .host
+        .state
+        .last_pointer_enter_serial
+        .expect("Fresh MockHost must record enter serial.");
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives post-reconnect wl_pointer.enter",
+        |h| h.app.last_pointer_enter_serial().is_some(),
+    );
+    let reconnect_serial = h
+        .app
+        .last_pointer_enter_serial()
+        .expect("Missing post-reconnect enter serial.");
+
+    h.app
+        .warp_pointer(&tl_a.surface, 71.25, 82.5, reconnect_serial);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host receives post-reconnect pointer warp",
+        |h| h.host.state.pw_warps.len() == 1,
+    );
+    assert_eq!(h.host.state.pw_warps[0].surface, new_host_a.id());
+    assert_eq!(h.host.state.pw_warps[0].x, 71.25);
+    assert_eq!(h.host.state.pw_warps[0].y, 82.5);
+    assert_eq!(h.host.state.pw_warps[0].serial, reconnect_host_serial);
+
+    tl_a.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wp_pointer_warp_v1_missing_host_global_degrades_gracefully() {
+    let mut h = E2eHarness::with_mock_host(
+        "pointer-warp-v1-missing-host",
+        ClientOptions::default(),
+        MockHost::with_pointer_warp(false),
+    );
+    let frame1 = make_pattern_frame(160, 120, 251);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "No Pointer Warp Host",
+        "org.wprs.e2e.pointer_warp.missing",
+        None,
+        160,
+        120,
+        &frame1,
+    );
+    let host_surface = h.host.toplevel_surface(0);
+
+    // Remote app still binds `wp_pointer_warp_v1` on `wprsd`; entering the
+    // surface and warping must be clean no-ops when the host compositor omits
+    // the global.
+    h.host.pointer_motion(&host_surface, 20.0, 30.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives wl_pointer.enter without host pointer-warp",
+        |h| h.app.last_pointer_enter_serial().is_some(),
+    );
+    let enter_serial = h
+        .app
+        .last_pointer_enter_serial()
+        .expect("Missing remote app pointer enter serial.");
+
+    h.app
+        .warp_pointer(&toplevel.surface, 64.0, 48.0, enter_serial);
+    h.roundtrip_app();
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert!(h.host.state.pw_warps.is_empty());
+
+    // Rendering keeps working cleanly.
+    let frame2 = make_pattern_frame(160, 120, 13);
+    let buf2 = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame2);
+    toplevel.surface.attach(Some(&buf2.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 160, 120);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "second frame rendered cleanly", |h| {
+        h.host
+            .toplevel_buffer(0)
+            .is_some_and(|b| b.pixels == frame2)
+    });
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}

@@ -18,6 +18,7 @@ pub(crate) mod idle_inhibit;
 pub(crate) mod idle_notify;
 pub(crate) mod keyboard_shortcuts_inhibit;
 pub(crate) mod pointer_constraints;
+mod pointer_warp;
 mod seat;
 mod surface;
 mod system_bell;

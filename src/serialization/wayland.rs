@@ -1001,6 +1001,21 @@ impl PointerConstraintEvent {
     }
 }
 
+/// `wp_pointer_warp_v1.warp_pointer` request forwarded from `wprsd` to `wprsc`.
+#[derive(Debug, Copy, Clone, PartialEq, Archive, Deserialize, Serialize)]
+pub struct PointerWarpRequest {
+    pub surface: ClientSurface,
+    pub position: Point<f64>,
+    pub serial: u32,
+}
+
+impl PointerWarpRequest {
+    #[inline]
+    pub const fn has_finite_floats(&self) -> bool {
+        self.position.x.is_finite() && self.position.y.is_finite()
+    }
+}
+
 /// Maximum UTF-8 byte length accepted for `zwp_text_input_v3` strings
 /// (`surrounding_text`, `preedit_string`, and `commit_string`) per protocol
 /// specification to stay safely inside Wayland's 4096-byte wire message limit.
