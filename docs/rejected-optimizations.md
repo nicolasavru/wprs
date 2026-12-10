@@ -170,7 +170,7 @@ workers while inflating `brk` (`72 -> 165`), RSS (`+2`–`5 MiB`), 1T `tcache=0`
 ### Zero-allocation `O(N)` fast path in `validate_tile_rects`
 
 Evaluated a specialized sorted/grid-aligned `O(N)` disjointness fast path ahead
-of the sweep-line validator in `src/filtering/mod.rs`.
+of the sweep-line validator in `crates/speshka/src/format.rs`.
 
 Rejected because despite a `13.5x`–`18.3x` isolated microbenchmark speedup,
 per-frame savings were only `0.13 us/frame` (typing), `1.0`–`1.5 us/frame`
@@ -294,7 +294,8 @@ SIMD.
 
 ### Stateless unhinted 2D Stage 3 `CopyRect` detection
 
-Evaluated running 2D patch matching (`stage3_2d` in `src/filtering/scroll.rs`)
+Evaluated running 2D patch matching (`stage3_2d` in
+`crates/speshka/src/filtering/scroll.rs`)
 unconditionally without pointer/scroll translation hints, including an
 ultra-lean stateless variant (`28x20` patch, 1024-slot 4 KiB table,
 `+/-192 x +/-140` search), against gating `stage3_2d` on pointer/scroll
@@ -341,7 +342,8 @@ decode `-19.7%` to `-27.8%` MT while preserving `100%` hit rates.
 Evaluated two zero-copy socket framing changes alongside read-side exact
 bounded reads (`read_exact_vec`, kept to eliminate `> 64 KiB` realloc cliffs):
 (1) write-side `write_vectored` (`IoSlice`) tile batching (`+408` net prod
-lines across `src/serialization/framing.rs` and `src/serialization/mod.rs` with
+lines across `crates/wprs-proto/src/serialization/framing.rs` and
+`crates/wprs-proto/src/serialization/mod.rs` with
 a 4 KiB inline fast path and persistent scratch) to avoid `BufWriter` copies on
 `> 4 KiB` payloads, and (2) a read-side `BufReader` `>= 32 KiB` direct-read
 bypass (`+75` prod lines).
@@ -657,8 +659,11 @@ perceptual `jpegli-YC135` `Hybrid` JPEG tiles (`Q90 4:4:4`, `Q85 4:2:0`,
 `Q85 4:4:4`, `Q95 4:4:4`, `Q75 4:2:0`), plus omitting the 18-byte JFIF `APP0`
 marker (`write_JFIF_header = FALSE`).
 
-Rejected as an unconditional (or tile-size-gated) default; deferred for future
-WAN / bandwidth-pressure gating. Optimal Huffman is 100% bit-exact (`0` pixel
+Rejected as an unconditional (or tile-size-gated) default; WAN-gated
+`optimize_coding` (activated dynamically by `LinkEstimator` below `150 Mbps` on
+`>= 8` workers or `40 Mbps` on `< 8` workers) and omitting `JFIF APP0` (bundled
+with abbreviated `DQT`/`DHT` streams) were subsequently landed. Optimal Huffman
+is 100% bit-exact (`0` pixel
 diffs across `15,020` tiles, `0` tiles regressed in size), shrinks wire across
 every workload (`-6.9%` to `-9.6%` total / `-8.4%` to `-12.5%` JPEG on photos,
 `-6.1%` to `-6.8%` on `128x128` splits, `-2.1%` to `-2.5%` on cold 4K, `-18.6%`
@@ -673,10 +678,10 @@ slows isolated JPEG tile encode `2.0x`–`2.45x` (`+74%` to `+145%`), regressing
 arenas across `malloc_trim(0)`). Full-frame breakeven is `28`–`86 Mbps` 1T
 (`246`–`673 Mbps` 16C MT), while live WAN E2E wins unanimously at `50 Mbps`
 (`-0.7%` to `-7.6%`, `-1.5` to `-10.6 ms/frame`) and `10 Mbps` (`-0.8%` to
-`-7.3%`, `-8.1` to `-53.0 ms/frame`), making it a strong candidate solely under
-adaptive WAN link-pressure gating. Omitting the JFIF `APP0` header saves only
-`-18 B/tile` (`-0.05%` to `-0.12%` of real frame wire) and is not worth
-dropping standard JFIF headers.
+`-7.3%`, `-8.1` to `-53.0 ms/frame`), so unconditional or tile-size-only
+enabling remains rejected. Omitting `JFIF APP0` alone saved only `-18 B/tile`
+(`-0.05%` to `-0.12%` of real frame wire) and only earned its keep once bundled
+with abbreviated `DQT`+`DHT` omission (`-587 B/tile` total).
 
 ### Symmetric CCX / L3-slice worker thread affinity (`sched_setaffinity`)
 
@@ -853,7 +858,8 @@ cross-cutting `ShadowBuffer` invalidation and five-backend SIMD complexity.
 
 ### SIMD `palette.rs` run-skipping and 32-px dominant-color counting
 
-Evaluated two AVX2/AVX-512 optimizations in `src/filtering/palette.rs`:
+Evaluated two AVX2/AVX-512 optimizations in
+`crates/speshka/src/filtering/palette.rs`:
 (1) replacing the 8-px `diff |=` run checks plus `0..7` scalar drain loops in
 `try_encode_2d`, `scan_hybrid`, and `finish_translucent_rgb` with `vpcmpeqd` +
 `vmovmskps` + `trailing_ones` (with scalar drain, branchless 8 B / 16 B
@@ -907,7 +913,8 @@ below layout noise at 8C/16C.
 ### GP64 `u64`-packed LUT lookup in `decode_palette_8bpp_row_impl`
 
 Evaluated replacing `_mm256_setr_epi32` (`vmovd + 3x vpinsrd (mem)`) in AVX2 and
-AVX-512 `decode_palette_8bpp_row_impl` (`src/filtering/x86.rs`) with GP64
+AVX-512 `decode_palette_8bpp_row_impl` (`crates/speshka/src/filtering/arch/`)
+with GP64
 `u64`-packed LUT lookups (`2x u32` or `1x u64` index loads, `shlq $32 + orq`,
 writing via `4x movq` for `STREAM = false` or `_mm256_set_epi64x` /
 `2x _mm_stream_si128` / `4x movntiq` for `STREAM = true`), plus AVX2
@@ -934,6 +941,72 @@ retains GP64 packing because SSSE3 predates SSE4.1 `pinsrd`. 2x-unrolled 16-px
 regressed `128x128` NT (`+2.1%`) and saved `< 2%` on `256x256` NT (`< 0.08%`
 full-frame) for 2x loop code size.
 
+### Tightening `ImagePointer` bounds checks and `ClaimedL1Slot` `ManuallyDrop`
+
+Evaluated hoisting and eliminating surviving safe-wrapper bounds checks across
+`ImagePointer` in `crates/speshka/src/filtering/scroll.rs` and `view.rs` plus
+converting `ClaimedL1Slot`'s RAII disarm path to `ManuallyDrop` (`+222` net
+lines in `scroll.rs`, `-1` `unsafe` block, interleaved `release-lto` `Def` and
+`A6` across 21 full-frame workloads and 11 isolated
+`detect_copy_rects_with_hints` cases).
+
+Rejected because although it recovered `94%` of the safe-wrapper `wprsd`
+`.text` delta (`-15,952 B`), cut panic pads `150 -> 95`, and eliminated
+`55.7%` of in-loop panic branches (`585 -> 259`), full-frame interleaved A/B
+was flat noise (`Def 1T` Scroll/2D `+1.40%` / ALL `+0.68%`; `A6 1T` `-0.37%` /
+`-0.59%`; `Def MT` `+0.10%` / `-0.76%`; `A6 MT` `-2.50%` / `-0.52%`). Isolated
+`detect_copy_rects_with_hints` under `A6` improved only `-1.65%` warm /
+`-1.18%` cold (`-1` to `-6 us/frame`, `< 0.2%` of a 4K frame), and
+`ClaimedL1Slot` runs at most `135` times per frame (`~0.08 us` ceiling,
+`< 0.005%`) while requiring `unsafe { ManuallyDrop::take(...) }`.
+
+### Custom `jpegli-YC135` static Huffman tables and `4:2:0` non-fancy upsampling
+
+Evaluated two follow-on levers alongside abbreviated Hybrid JPEG tiles:
+(1) replacing the pre-seeded static Annex K Huffman tables with out-of-sample
+Laplace-smoothed tables trained on `jpegli-YC135` tiles (2-fold cross-validation
+across 5 quality/subsampling presets, comparing both raw-byte-weighted and
+equal-per-tile symbol PDFs), and (2) disabling `do_fancy_upsampling`
+(`do_fancy_upsampling = FALSE`) during `4:2:0` decoding.
+
+Rejected both. Tile symbol distributions are strongly bimodal between smooth UI
+and dense photographic content, leaving JPEG Annex K as the minimax saddle
+point: raw-weighted custom tables bloated smooth holdouts `+1.89%` to `+4.47%`
+(`283/283` tiles grew at `Q85 4:4:4`) and cropped tiles `+1.86%` to `+5.25%`,
+while equal-per-tile PDFs bloated dense photo and web holdouts `+1.93%` to
+`+6.69%` (`+7.20%` worst case). Disabling `do_fancy_upsampling` on `4:2:0`
+degraded PSNR by `-0.52` to `-0.78 dB`, increased EdgeMAE `+8%` to `+19%`,
+pushed `MaxE` to `81`–`92`, broke bit-exact parity with `tj3Decompress8`, and
+regressed `128x128` split `Q85` decode `+4.3%`.
+
+### Out-of-line cold fallback, `cold_path()`, and unpeeled `ColorTable` loops
+
+Evaluated three codegen variants while widening `ColorTable` in
+`crates/speshka/src/filtering/palette.rs` to 1,024 packed `u64` slots:
+(1) outlining collision probing and insertion into a `#[cold] #[inline(never)]`
+helper, (2) annotating the inline miss branch with `std::hint::cold_path()`,
+and (3) keeping the packed `u64` lookup loop unpeeled instead of peeling the
+primary-slot hit check.
+
+Rejected all three in favor of the inline peeled primary-slot check. Outlining
+the miss path regressed Hybrid encode `+0.9%` to `+2.1%` from call-clobber
+register saves and bloated `try_encode_2d`'s stack frame from `72 B` to `184 B`
+(violating the `128 B` `tests/asm_invariants.rs` ceiling). Adding
+`std::hint::cold_path()` inside the inline `else` branch introduced extra
+register spills, and unpeeled packed loops regressed up to `+11%` on `16C`
+default builds.
+
+### Splitting lossless and Hybrid tile encoders into separate modules/CGUs
+
+Observed during the `filtering/` file split that moving lossless and Hybrid
+tile encoders into separate modules (separate non-LTO codegen units) prevented
+LLVM's single-caller force-inlining under non-LTO `--release` builds and caused
+`row_sub1_forward_impl` to be outlined inside hot worker loops (caught by
+`crates/speshka/tests/asm_invariants.rs`). Keeping lossless and Hybrid tile
+encoding co-located in `crates/speshka/src/filtering/encode.rs` preserves
+identical zero-call hot worker codegen across both `--release` and
+`--profile release-lto`.
+
 ## Intentionally Not Tried (Low Expected Ceiling / Unfavorable Tradeoff)
 
 ### Fusing `decode_palette_tile` bounds validation into LUT expansion
@@ -942,7 +1015,8 @@ Idea: Remove the upfront `validate_palette_indices` pass on `< 256`-color
 palettes and check index bounds inline during LUT expansion.
 
 Not tried because `256`-color palettes already skip validation completely
-(`src/filtering/palette.rs`). For `< 256` colors, the upfront SIMD validator
+(`crates/speshka/src/filtering/palette.rs`). For `< 256` colors, the upfront
+SIMD validator
 scans `<= 64 KiB` of L2-hot bytes immediately after Zstd decompression (`< 1%`
 decode ceiling), while fusing bounds checks into LUT expansion either dirties
 live `wl_shm` or cache-slot memory before rejecting corrupt wire data or
@@ -979,11 +1053,13 @@ already reuses a persistent `AlignedVec` via `rkyv::api::high::to_bytes_in`.
 Idea: Apply four local hot-loop micro-optimizations surfaced during an
 `llvm-mca-19` (`znver3`/`znver4`/`skylake`) and Valgrind Cachegrind audit:
 (1) `3x32 B` packed stores (`4x vperm2i128` + `3x vpalignr`) in AVX2
-`bgra_to_subgreen_bgr3::<false>` (`src/filtering/x86.rs`), (2) 2x unrolling of
+`bgra_to_subgreen_bgr3::<false>` (`crates/speshka/src/filtering/arch/avx2.rs`),
+(2) 2x unrolling of
 AVX2 `select_and_filter_row` (`64 B/iter`), (3) branchless `still_solid`
-tracking in `copy_and_absorb_band_rows` (`src/filtering/tile_hash.rs`), and
+tracking in `copy_and_absorb_band_rows`
+(`crates/speshka/src/filtering/tile_hash.rs`), and
 (4) replacing the per-row indirect predictor jump table in
-`unfilter_aos_zstd_rows` (`src/filtering/mod.rs`).
+`unfilter_aos_zstd_rows` (`crates/speshka/src/filtering/decode.rs`).
 
 Not tried because static port-pressure and branch-cost ceilings fail the
 complexity bar. In `llvm-mca-19`, `3x32 B` stores in `bgra_to_subgreen_bgr3`
