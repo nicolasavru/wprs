@@ -218,7 +218,6 @@ pub struct ToplevelClose {
     pub surface_id: WlSurfaceId,
 }
 
-// TODO: do we need this? We're never reading it.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum PopupConfigureKind {
     Initial,
@@ -232,9 +231,7 @@ impl From<ConfigureKind> for PopupConfigureKind {
             ConfigureKind::Initial => Self::Initial,
             ConfigureKind::Reactive => Self::Reactive,
             ConfigureKind::Reposition { token } => Self::Reposition { token },
-            _ => {
-                unreachable!()
-            }, // TODO
+            other => unreachable!("unexpected smithay-client-toolkit ConfigureKind: {other:?}"),
         }
     }
 }

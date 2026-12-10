@@ -218,9 +218,6 @@ impl WprsClientState {
         let Some(client) = self.remote_display.clients.get_mut(&request.client) else {
             return Ok(());
         };
-        // TODO: these properties aren't in the double-buffered state in
-        // smithay, but still only take affect on commit. That seems wrong. In
-        // the meantime though, we can get these before the initial commit.
         let Ok(surface) = client.surface(&request.surface) else {
             warn!("received request for unknown surface");
             return Ok(());

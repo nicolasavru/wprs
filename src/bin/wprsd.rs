@@ -261,7 +261,8 @@ pub fn main() -> Result<()> {
         config.enable_xwayland,
         frame_interval,
         config.kde_server_side_decorations,
-    );
+    )
+    .location(loc!())?;
 
     init_wayland_listener(&config.wayland_display, display, &mut state, &event_loop)
         .location(loc!())?;
@@ -274,13 +275,6 @@ pub fn main() -> Result<()> {
             &config.xwayland_xdg_shell_args,
         );
     }
-
-    // TODO: do this in WprsServerState::new;
-    let _keyboard = state
-        .seat
-        .add_keyboard(Default::default(), 200, 200)
-        .location(loc!())?;
-    let _pointer = state.seat.add_pointer();
 
     event_loop
         .handle()

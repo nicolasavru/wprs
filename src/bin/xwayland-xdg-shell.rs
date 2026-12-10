@@ -220,13 +220,6 @@ pub fn main() -> Result<()> {
     )
     .location(loc!())?;
 
-    let seat = &mut state.compositor_state.seat;
-    // TODO: do this in WprsState::new;
-    let _keyboard = seat
-        .add_keyboard(Default::default(), 200, 200)
-        .location(loc!())?;
-    let _pointer = seat.add_pointer();
-
     WaylandSource::new(conn, event_queue)
         .insert(event_loop.handle())
         .location(loc!())?;

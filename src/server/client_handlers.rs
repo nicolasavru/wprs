@@ -484,39 +484,27 @@ impl WprsServerState {
 
     #[instrument(skip_all, level = "debug")]
     fn handle_toplevel_configure(&self, configure: &ToplevelConfigure) -> Result<()> {
-        let surfaces = self.xdg_shell_state.toplevel_surfaces();
-        // TODO: we can replace this with a hashmap lookup now
-        surfaces
-            .iter()
-            .find(|surface| {
-                let surface_id = WlSurfaceId::new(surface.wl_surface());
-                debug!(
-                    "inspecting surface {surface_id:?}, looking for surface {:?}",
-                    configure.surface_id
-                );
-                surface_id == configure.surface_id
-            })
-            .map(|surface| {
-                let surface_id = WlSurfaceId::new(surface.wl_surface());
-                debug!("matched surface {surface_id:?}");
-                let size = Some(
-                    (
-                        configure.new_size.w.map_or(0i32, |w| u32::from(w) as i32),
-                        configure.new_size.h.map_or(0i32, |h| u32::from(h) as i32),
-                    )
-                        .into(),
-                );
-                surface.with_pending_state(|ref mut state| {
-                    state.size = size;
-                    state.states = configure.state.into();
-                    // TODO: probably set this, see also other TODO related to
-                    // fullscreen output.
-                    state.fullscreen_output = None;
-                    state.decoration_mode = Some(configure.decoration_mode.into());
-                });
-                surface.send_configure();
-                debug!("sent configure to surface {surface:?}");
+        if let Some(surface) = self.find_toplevel_surface(configure.surface_id) {
+            let surface_id = configure.surface_id;
+            debug!("matched surface {surface_id:?}");
+            let size = Some(
+                (
+                    configure.new_size.w.map_or(0i32, |w| u32::from(w) as i32),
+                    configure.new_size.h.map_or(0i32, |h| u32::from(h) as i32),
+                )
+                    .into(),
+            );
+            surface.with_pending_state(|ref mut state| {
+                state.size = size;
+                state.states = configure.state.into();
+                // TODO: probably set this, see also other TODO related to
+                // fullscreen output.
+                state.fullscreen_output = None;
+                state.decoration_mode = Some(configure.decoration_mode.into());
             });
+            surface.send_configure();
+            debug!("sent configure to surface {surface:?}");
+        }
 
         Ok(())
     }
@@ -528,12 +516,7 @@ impl WprsServerState {
                 self.handle_toplevel_configure(configure).location(loc!())?;
             },
             ToplevelEvent::Close(close) => {
-                let surfaces = self.xdg_shell_state.toplevel_surfaces();
-                if let Some(surface) = surfaces.iter().find(|surface| {
-                    let surface_id = WlSurfaceId::new(surface.wl_surface());
-
-                    surface_id == close.surface_id
-                }) {
+                if let Some(surface) = self.find_toplevel_surface(close.surface_id) {
                     surface.send_close();
                 }
             },
@@ -543,29 +526,18 @@ impl WprsServerState {
 
     #[instrument(skip_all, level = "debug")]
     fn handle_popup_configure(&self, configure: &PopupConfigure) -> Result<()> {
-        let surfaces = self.xdg_shell_state.popup_surfaces();
-        surfaces
-            .iter()
-            .find(|surface| {
-                let surface_id = WlSurfaceId::new(surface.wl_surface());
-                debug!(
-                    "inspecting surface {surface_id:?}, looking for surface {:?}",
-                    configure.surface_id
-                );
-                surface_id == configure.surface_id
-            })
-            .map(|surface| {
-                let surface_id = WlSurfaceId::new(surface.wl_surface());
-                debug!("matched surface {surface_id:?}");
-                surface.with_pending_state(|ref mut state| {
-                    state.geometry = Rectangle::new(
-                        configure.position.into(),
-                        (configure.width, configure.height).into(),
-                    );
-                });
-                surface.send_configure().log_and_ignore(loc!());
-            })
+        let surface = self
+            .find_popup_surface(configure.surface_id)
             .location(loc!())?;
+        let surface_id = configure.surface_id;
+        debug!("matched surface {surface_id:?}");
+        surface.with_pending_state(|ref mut state| {
+            state.geometry = Rectangle::new(
+                configure.position.into(),
+                (configure.width, configure.height).into(),
+            );
+        });
+        surface.send_configure().log_and_ignore(loc!());
 
         Ok(())
     }

@@ -196,6 +196,9 @@ impl XdgShellHandler for WprsServerState {
     #[instrument(skip(self), level = "debug")]
     fn new_toplevel(&mut self, toplevel: ToplevelSurface) {
         log_and_return!(self.insert_surface(toplevel.wl_surface()));
+        self.toplevel_surfaces
+            .entry(toplevel.wl_surface().id())
+            .or_insert_with(|| toplevel.clone());
         compositor::with_states(toplevel.wl_surface(), |surface_data| {
             let surface_state = &mut surface_data
                 .data_map
@@ -215,6 +218,23 @@ impl XdgShellHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn toplevel_destroyed(&mut self, toplevel: ToplevelSurface) {
+        let surface_obj_id = toplevel.wl_surface().id();
+        if self
+            .toplevel_surfaces
+            .get(&surface_obj_id)
+            .is_some_and(|existing| existing.xdg_toplevel() == toplevel.xdg_toplevel())
+        {
+            self.toplevel_surfaces.remove(&surface_obj_id);
+            if let Some(remaining) = self
+                .xdg_shell_state
+                .toplevel_surfaces()
+                .iter()
+                .find(|t| t.wl_surface().id() == surface_obj_id)
+                .cloned()
+            {
+                self.toplevel_surfaces.insert(surface_obj_id, remaining);
+            }
+        }
         // If client() returns None, the surface was already destroyed and an
         // appropriate message would have been sent to the client, so we don't
         // need to worry about destroying the toplevel,
@@ -237,6 +257,9 @@ impl XdgShellHandler for WprsServerState {
     #[instrument(skip(self))]
     fn new_popup(&mut self, popup: PopupSurface, positioner: PositionerState) {
         log_and_return!(self.insert_surface(popup.wl_surface()));
+        self.popup_surfaces
+            .entry(popup.wl_surface().id())
+            .or_insert_with(|| popup.clone());
 
         // Uses with_states internally and with_states is not reentrant.
         let popup_state = log_and_return!(XdgPopupState::new(&popup, &positioner));
@@ -259,6 +282,23 @@ impl XdgShellHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn popup_destroyed(&mut self, popup: PopupSurface) {
+        let surface_obj_id = popup.wl_surface().id();
+        if self
+            .popup_surfaces
+            .get(&surface_obj_id)
+            .is_some_and(|existing| existing.xdg_popup() == popup.xdg_popup())
+        {
+            self.popup_surfaces.remove(&surface_obj_id);
+            if let Some(remaining) = self
+                .xdg_shell_state
+                .popup_surfaces()
+                .iter()
+                .find(|p| p.wl_surface().id() == surface_obj_id)
+                .cloned()
+            {
+                self.popup_surfaces.insert(surface_obj_id, remaining);
+            }
+        }
         // If client() returns None, the surface was already destroyed and an
         // appropriate message would have been sent to the client, so we don't
         // need to worry about destroying the popup,
@@ -1530,5 +1570,175 @@ mod tests {
             .insert_client(server_sock, Arc::new(NoClientState))
             .unwrap();
         let _ = WireClientId::new(&client);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_indexed_xdg_shell_lookups_track_create_destroy_and_reuse() {
+        use smithay::reexports::calloop::EventLoop;
+        use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup;
+        use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
+        use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+        use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+        use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base;
+
+        use crate::serialization::Serializer;
+
+        #[derive(Default)]
+        struct XdgClient {
+            compositor: Option<wl_compositor::WlCompositor>,
+            wm_base: Option<xdg_wm_base::XdgWmBase>,
+        }
+
+        impl Dispatch<wl_registry::WlRegistry, ()> for XdgClient {
+            fn event(
+                state: &mut Self,
+                registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = event
+                {
+                    if interface == "wl_compositor" {
+                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                    } else if interface == "xdg_wm_base" {
+                        state.wm_base = Some(registry.bind(name, version.min(5), qh, ()));
+                    }
+                }
+            }
+        }
+
+        impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for XdgClient {
+            fn event(
+                _: &mut Self,
+                _: &wl_callback::WlCallback,
+                event: wl_callback::Event,
+                done: &Arc<AtomicBool>,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if matches!(event, wl_callback::Event::Done { .. }) {
+                    done.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        delegate_noop!(XdgClient: ignore wl_compositor::WlCompositor);
+        delegate_noop!(XdgClient: ignore wl_surface::WlSurface);
+        delegate_noop!(XdgClient: ignore xdg_wm_base::XdgWmBase);
+        delegate_noop!(XdgClient: ignore xdg_positioner::XdgPositioner);
+        delegate_noop!(XdgClient: ignore xdg_surface::XdgSurface);
+        delegate_noop!(XdgClient: ignore xdg_toplevel::XdgToplevel);
+        delegate_noop!(XdgClient: ignore xdg_popup::XdgPopup);
+
+        let rt = |display: &mut Display<WprsServerState>,
+                  state: &mut WprsServerState,
+                  conn: &Connection,
+                  queue: &mut EventQueue<XdgClient>,
+                  client: &mut XdgClient| {
+            let done = Arc::new(AtomicBool::new(false));
+            let _cb = conn.display().sync(&queue.handle(), Arc::clone(&done));
+            conn.flush().unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+            while !done.load(Ordering::Acquire) {
+                if let Some(guard) = conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                queue.dispatch_pending(client).unwrap();
+                display.dispatch_clients(state).unwrap();
+                display.flush_clients().unwrap();
+            }
+        };
+
+        let mut display: Display<WprsServerState> = Display::new().unwrap();
+        let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+        let (serializer, _rx) = Serializer::new_test();
+        let mut state = WprsServerState::new(
+            display.handle(),
+            event_loop.handle(),
+            serializer,
+            false,
+            Duration::from_millis(16),
+            false,
+        )
+        .unwrap();
+        assert!(state.seat.get_keyboard().is_some());
+        assert!(state.seat.get_pointer().is_some());
+
+        let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
+        let writer = state.serializer.writer().into_inner();
+        display
+            .handle()
+            .insert_client(srv_sock, Arc::new(ClientState::new(writer)))
+            .unwrap();
+
+        let conn = Connection::from_socket(cli_sock).unwrap();
+        let mut queue: EventQueue<XdgClient> = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut client = XdgClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+        rt(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+        let comp = client.compositor.clone().unwrap();
+        let wm = client.wm_base.clone().unwrap();
+
+        // Unknown surface IDs return None in O(1).
+        assert!(state.find_toplevel_surface(WlSurfaceId(999_999)).is_none());
+        assert!(state.find_popup_surface(WlSurfaceId(999_999)).is_none());
+
+        // Creating an xdg_toplevel indexes it immediately (before commit).
+        let tl_surf = comp.create_surface(&qh, ());
+        let tl_xdg = wm.get_xdg_surface(&tl_surf, &qh, ());
+        let tl = tl_xdg.get_toplevel(&qh, ());
+        rt(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.toplevel_surfaces.len(), 1);
+        let tl_id = *state.object_map.keys().next().unwrap();
+        assert!(state.find_toplevel_surface(tl_id).is_some());
+        assert!(state.find_popup_surface(tl_id).is_none());
+
+        // Creating a popup indexes it cleanly too.
+        let pos = wm.create_positioner(&qh, ());
+        pos.set_size(100, 50);
+        pos.set_anchor_rect(0, 0, 10, 10);
+        let pop_surf = comp.create_surface(&qh, ());
+        let pop_xdg = wm.get_xdg_surface(&pop_surf, &qh, ());
+        let pop = pop_xdg.get_popup(Some(&tl_xdg), &pos, &qh, ());
+        rt(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.popup_surfaces.len(), 1);
+        let pop_id = *state.object_map.keys().find(|&&id| id != tl_id).unwrap();
+        assert!(state.find_popup_surface(pop_id).is_some());
+
+        // Destroying popup & toplevel removes them from the index.
+        pop.destroy();
+        pop_xdg.destroy();
+        pop_surf.destroy();
+        rt(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(state.popup_surfaces.is_empty());
+        assert!(state.find_popup_surface(pop_id).is_none());
+
+        tl.destroy();
+        tl_xdg.destroy();
+        tl_surf.destroy();
+        rt(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert!(state.toplevel_surfaces.is_empty());
+        assert!(state.find_toplevel_surface(tl_id).is_none());
+
+        // Reusing a fresh toplevel allocates a new WlSurfaceId and resolves cleanly.
+        let tl2_surf = comp.create_surface(&qh, ());
+        let tl2_xdg = wm.get_xdg_surface(&tl2_surf, &qh, ());
+        let _tl2 = tl2_xdg.get_toplevel(&qh, ());
+        rt(&mut display, &mut state, &conn, &mut queue, &mut client);
+        assert_eq!(state.toplevel_surfaces.len(), 1);
+        let tl2_id = *state.object_map.keys().next().unwrap();
+        assert_ne!(tl2_id, tl_id);
+        assert!(state.find_toplevel_surface(tl2_id).is_some());
+        assert!(state.find_toplevel_surface(tl_id).is_none());
     }
 }

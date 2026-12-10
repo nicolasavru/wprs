@@ -36,8 +36,6 @@ use crate::serialization::xdg_shell::XdgPositioner;
 #[derive(Debug)]
 pub struct RemoteXdgToplevel {
     pub local_window: Window,
-    // TODO: add configured field to Window, have it be set before dispatching
-    // first configure;
     pub configured: bool,
     pub title: Option<String>,
     pub title_prefix: String,
@@ -219,8 +217,6 @@ impl RemoteXdgToplevel {
 #[derive(Debug)]
 pub struct RemoteXdgPopup {
     pub local_popup: popup::Popup,
-    // TODO: add configured field to Popup, have it be set before dispatching
-    // first configure;
     pub configured: bool,
     pub positioner: XdgPositioner,
 }
