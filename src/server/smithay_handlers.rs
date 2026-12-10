@@ -53,7 +53,7 @@ use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_k
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::ClientData;
-use smithay::reexports::wayland_server::backend::ClientId;
+use smithay::reexports::wayland_server::backend::ClientId as BackendClientId;
 use smithay::reexports::wayland_server::backend::DisconnectReason;
 use smithay::reexports::wayland_server::protocol::wl_buffer;
 use smithay::reexports::wayland_server::protocol::wl_data_device_manager::DndAction;
@@ -152,7 +152,7 @@ impl WprsServerState {
             .writer()
             .send(SendType::Object(Request::Toplevel(ToplevelRequest {
                 client: serialization::ClientId::new(&surface.client().unwrap()),
-                surface: (&surface.id()).into(),
+                surface: WlSurfaceId::new(surface),
                 payload,
             })))
     }
@@ -182,9 +182,9 @@ impl WprsServerState {
             if let Some(Role::XdgToplevel(toplevel_state)) = &mut surface_state.role {
                 toplevel_state_mutator(toplevel_state);
             }
-
-            self.send_toplevel_request(surface, payload_to_send);
         });
+
+        self.send_toplevel_request(surface, payload_to_send);
     }
 }
 
@@ -281,7 +281,7 @@ impl XdgShellHandler for WprsServerState {
                 .writer()
                 .send(SendType::Object(Request::Popup(PopupRequest {
                     client: serialization::ClientId::new(&client),
-                    surface: (&popup.wl_surface().id()).into(),
+                    surface: WlSurfaceId::new(popup.wl_surface()),
                     payload: PopupRequestPayload::Destroyed,
                 })));
         };
@@ -301,7 +301,6 @@ impl XdgShellHandler for WprsServerState {
 
     fn ack_configure(&mut self, _surface: wl_surface::WlSurface, _configure: Configure) {}
 
-    // TODO: implement ClientId from WLSurface constructor
     fn maximize_request(&mut self, surface: ToplevelSurface) {
         self.update_state_and_send_toplevel_request(
             &surface,
@@ -510,7 +509,7 @@ impl WaylandDndGrabHandler for WprsServerState {
                         icon.map(|surface| {
                             Tuple2(
                                 serialization::ClientId::new(&surface.client().unwrap()),
-                                (&surface.id()).into(),
+                                WlSurfaceId::new(&surface),
                             )
                         }),
                     ),
@@ -625,16 +624,16 @@ where
 pub fn get_child_positions(surface: &WlSurface) -> Vec<SubsurfacePosition> {
     compositor::get_children(surface)
         .iter()
-        .map(|child| SubsurfacePosition {
-            id: WlSurfaceId::new(child),
-            position: compositor::with_states(child, |surface_data| {
-                surface_data
+        .map(|child| {
+            compositor::with_states(child, |surface_data| SubsurfacePosition {
+                id: WlSurfaceId::from_surface_data(surface_data),
+                position: surface_data
                     .cached_state
                     .get::<SubsurfaceCachedState>()
                     .pending()
                     .location
-                    .into()
-            }),
+                    .into(),
+            })
         })
         .collect()
 }
@@ -650,7 +649,9 @@ pub fn commit(
 
     // TODO: https://github.com/Smithay/smithay/issues/538 - move into commit.
     let sync = compositor::is_sync_subsurface(surface);
-    let parent = compositor::get_parent(surface);
+    let parent_id = compositor::get_parent(surface)
+        .as_ref()
+        .map(WlSurfaceId::new);
 
     state.insert_surface(surface).log_and_ignore(loc!());
 
@@ -660,7 +661,7 @@ pub fn commit(
             surface_data,
             state,
             sync,
-            parent,
+            parent_id,
             surface_order,
             children_dirty,
             skip_buffer,
@@ -749,7 +750,7 @@ pub fn commit_impl(
     surface_data: &SurfaceData,
     state: &mut WprsServerState,
     sync: bool,
-    parent: Option<WlSurface>,
+    parent_id: Option<WlSurfaceId>,
     surface_order: Vec<SubsurfacePosition>,
     children_dirty: bool,
     // TODO: This is a hack to stop sending the same buffer over twice. The
@@ -770,8 +771,8 @@ pub fn commit_impl(
         // TODO: figure out why some subsurfaces don't have parents. Probably a
         // race condition related to commits and other events.
         // let parent = parent.unwrap();  // every subsurface has a parent
-        if let Some(parent) = parent {
-            surface_state.role = Some(Role::SubSurface(SubSurfaceState::new(&parent)));
+        if let Some(parent_id) = parent_id {
+            surface_state.role = Some(Role::SubSurface(SubSurfaceState::new(parent_id)));
         } else {
             debug!("NO PARENT FOR SUBSURFACE {:?}", surface_state)
         }
@@ -781,7 +782,7 @@ pub fn commit_impl(
 
     // TODO: get actual surface position, for now put it at the end
     surface_state.z_ordered_children.push(SubsurfacePosition {
-        id: WlSurfaceId::new(surface),
+        id: WlSurfaceId::from_surface_data(surface_data),
         position: (0, 0).into(),
     });
 
@@ -1221,6 +1222,7 @@ impl PointerGrab<WprsServerState> for DndGrab {
 }
 
 pub struct ClientState {
+    id: serialization::ClientId,
     compositor_state: CompositorClientState,
     pub writer: DiscardingSender<Sender<SendType<Request>>>,
 }
@@ -1228,22 +1230,25 @@ pub struct ClientState {
 impl ClientState {
     pub fn new(writer: DiscardingSender<Sender<SendType<Request>>>) -> Self {
         Self {
+            id: serialization::ClientId::next(),
             compositor_state: CompositorClientState::default(),
             writer,
         }
     }
+
+    pub fn id(&self) -> serialization::ClientId {
+        self.id
+    }
 }
 
 impl ClientData for ClientState {
-    #[instrument(skip(self), level = "debug")]
-    fn initialized(&self, client_id: ClientId) {}
+    #[instrument(skip(self), fields(id = self.id.0), level = "debug")]
+    fn initialized(&self, client_id: BackendClientId) {}
 
-    #[instrument(skip(self), level = "debug")]
-    fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
+    #[instrument(skip(self), fields(id = self.id.0), level = "debug")]
+    fn disconnected(&self, client_id: BackendClientId, reason: DisconnectReason) {
         self.writer
-            .send(SendType::Object(Request::ClientDisconnected(
-                client_id.into(),
-            )))
+            .send(SendType::Object(Request::ClientDisconnected(self.id)))
             // This should be infallible, writer is an InfallibleWriter,
             // but we can't put an InfallibleWriter into ClientState
             // for ClientData trait API reasons.
@@ -1256,3 +1261,278 @@ impl PointerConstraintsHandler for WprsServerState {}
 impl OutputHandler for WprsServerState {}
 
 smithay::delegate_dispatch2!(WprsServerState);
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use smithay::reexports::wayland_server::Display;
+    use smithay::reexports::wayland_server::backend::ClientData;
+    use smithay::reexports::wayland_server::backend::ClientId as BackendClientId;
+    use smithay::reexports::wayland_server::backend::DisconnectReason;
+    use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerWlSurface;
+    use smithay::wayland::compositor;
+    use smithay::wayland::compositor::CompositorClientState;
+    use smithay::wayland::compositor::CompositorHandler;
+    use smithay::wayland::compositor::CompositorState;
+    use smithay_client_toolkit::reexports::client::Connection;
+    use smithay_client_toolkit::reexports::client::Dispatch;
+    use smithay_client_toolkit::reexports::client::EventQueue;
+    use smithay_client_toolkit::reexports::client::Proxy;
+    use smithay_client_toolkit::reexports::client::QueueHandle;
+    use smithay_client_toolkit::reexports::client::delegate_noop;
+    use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+    use smithay_client_toolkit::reexports::client::protocol::wl_compositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface;
+
+    use super::*;
+    use crate::serialization::ClientId as WireClientId;
+
+    struct MiniServer {
+        compositor_state: CompositorState,
+        committed: Vec<(WireClientId, WlSurfaceId, u32)>,
+    }
+
+    impl CompositorHandler for MiniServer {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor_state
+        }
+
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client.get_data::<ClientState>().unwrap().compositor_state
+        }
+
+        fn commit(&mut self, surface: &ServerWlSurface) {
+            let cs = ClientSurface::new(surface).unwrap();
+            let data_id = compositor::with_states(surface, WlSurfaceId::from_surface_data);
+            assert_eq!(data_id, cs.surface);
+            self.committed
+                .push((cs.client, cs.surface, surface.id().protocol_id()));
+        }
+    }
+
+    smithay::delegate_dispatch2!(MiniServer);
+
+    #[derive(Default)]
+    struct MiniClient {
+        compositor: Option<wl_compositor::WlCompositor>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for MiniClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+                && interface == "wl_compositor"
+            {
+                state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for MiniClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    delegate_noop!(MiniClient: ignore wl_compositor::WlCompositor);
+    delegate_noop!(MiniClient: ignore wl_surface::WlSurface);
+
+    fn roundtrip(
+        display: &mut Display<MiniServer>,
+        server: &mut MiniServer,
+        conn: &Connection,
+        queue: &mut EventQueue<MiniClient>,
+        client: &mut MiniClient,
+    ) {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&queue.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(server).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            queue.dispatch_pending(client).unwrap();
+            display.dispatch_clients(server).unwrap();
+            display.flush_clients().unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_monotonic_client_and_surface_ids_across_clients_and_protocol_reuse() {
+        let mut display: Display<MiniServer> = Display::new().unwrap();
+        let mut dh = display.handle();
+        let mut server = MiniServer {
+            compositor_state: CompositorState::new::<MiniServer>(&dh),
+            committed: Vec::new(),
+        };
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let writer = DiscardingSender {
+            sender: tx,
+            actually_send: Arc::new(AtomicBool::new(true)),
+        };
+
+        let (srv_a, cli_a) = UnixStream::pair().unwrap();
+        let (srv_b, cli_b) = UnixStream::pair().unwrap();
+        dh.insert_client(srv_a, Arc::new(ClientState::new(writer.clone())))
+            .unwrap();
+        dh.insert_client(srv_b, Arc::new(ClientState::new(writer)))
+            .unwrap();
+
+        let conn_a = Connection::from_socket(cli_a).unwrap();
+        let mut queue_a: EventQueue<MiniClient> = conn_a.new_event_queue();
+        let qh_a = queue_a.handle();
+        let mut data_a = MiniClient::default();
+        let _reg_a = conn_a.display().get_registry(&qh_a, ());
+        roundtrip(
+            &mut display,
+            &mut server,
+            &conn_a,
+            &mut queue_a,
+            &mut data_a,
+        );
+
+        let conn_b = Connection::from_socket(cli_b).unwrap();
+        let mut queue_b: EventQueue<MiniClient> = conn_b.new_event_queue();
+        let qh_b = queue_b.handle();
+        let mut data_b = MiniClient::default();
+        let reg_b = conn_b.display().get_registry(&qh_b, ());
+        roundtrip(
+            &mut display,
+            &mut server,
+            &conn_b,
+            &mut queue_b,
+            &mut data_b,
+        );
+
+        let comp_a = data_a.compositor.clone().unwrap();
+        let comp_b = data_b.compositor.clone().unwrap();
+
+        let surf_a1 = comp_a.create_surface(&qh_a, ());
+        surf_a1.commit();
+        roundtrip(
+            &mut display,
+            &mut server,
+            &conn_a,
+            &mut queue_a,
+            &mut data_a,
+        );
+
+        let surf_b1 = comp_b.create_surface(&qh_b, ());
+        surf_b1.commit();
+        roundtrip(
+            &mut display,
+            &mut server,
+            &conn_b,
+            &mut queue_b,
+            &mut data_b,
+        );
+
+        let (client_a_id, surf_a1_id, proto_a1) = server.committed[0];
+        let (client_b_id, surf_b1_id, proto_b1) = server.committed[1];
+        assert!(client_a_id.0 > 0 && client_b_id.0 > client_a_id.0);
+        assert!(surf_a1_id.0 > 0 && surf_b1_id.0 > surf_a1_id.0);
+        assert_eq!(proto_a1, proto_b1);
+
+        // Re-committing surf_a1 keeps the exact same monotonic WlSurfaceId.
+        surf_a1.commit();
+        roundtrip(
+            &mut display,
+            &mut server,
+            &conn_a,
+            &mut queue_a,
+            &mut data_a,
+        );
+        assert_eq!(server.committed[2], (client_a_id, surf_a1_id, proto_a1));
+
+        // Destroying surf_a1 and creating a new surface reuses protocol ID but allocates a fresh WlSurfaceId.
+        surf_a1.destroy();
+        roundtrip(
+            &mut display,
+            &mut server,
+            &conn_a,
+            &mut queue_a,
+            &mut data_a,
+        );
+        let surf_a2 = comp_a.create_surface(&qh_a, ());
+        assert_eq!(surf_a2.id().protocol_id(), proto_a1);
+        surf_a2.commit();
+        roundtrip(
+            &mut display,
+            &mut server,
+            &conn_a,
+            &mut queue_a,
+            &mut data_a,
+        );
+        let (client_a2_id, surf_a2_id, proto_a2) = server.committed[3];
+        assert_eq!(client_a2_id, client_a_id);
+        assert_eq!(proto_a2, proto_a1);
+        assert!(surf_a2_id.0 > surf_b1_id.0);
+
+        // Disconnecting client B emits ClientDisconnected with client B's monotonic ClientId.
+        drop(surf_b1);
+        drop(comp_b);
+        drop(reg_b);
+        drop(qh_b);
+        drop(queue_b);
+        drop(data_b);
+        drop(conn_b);
+        display.dispatch_clients(&mut server).unwrap();
+        display.flush_clients().unwrap();
+
+        let disconnected: Vec<WireClientId> = rx
+            .try_iter()
+            .filter_map(|msg| match msg {
+                SendType::Object(Request::ClientDisconnected(id)) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(disconnected, vec![client_b_id]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    #[should_panic(expected = "Wayland client missing ClientState")]
+    fn test_client_id_new_panics_without_client_state() {
+        struct NoClientState;
+        impl ClientData for NoClientState {
+            fn initialized(&self, _client_id: BackendClientId) {}
+            fn disconnected(&self, _client_id: BackendClientId, _reason: DisconnectReason) {}
+        }
+
+        let display: Display<()> = Display::new().unwrap();
+        let (server_sock, _client_sock) = UnixStream::pair().unwrap();
+        let client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(NoClientState))
+            .unwrap();
+        let _ = WireClientId::new(&client);
+    }
+}
