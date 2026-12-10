@@ -28,6 +28,8 @@ use smithay::input::keyboard::FilterResult;
 use smithay::input::keyboard::KeysymHandle;
 use smithay::input::keyboard::ModifiersState;
 use smithay::input::pointer::ButtonEvent;
+use smithay::input::pointer::CursorImageStatus as SmithayCursorImageStatus;
+use smithay::input::pointer::CursorImageSurfaceData;
 use smithay::input::pointer::MotionEvent;
 use smithay::output::Output;
 use smithay::output::PhysicalProperties;
@@ -61,6 +63,10 @@ use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::geometry::Point;
 use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::ClientSurface;
+use crate::serialization::wayland::CursorImage;
+use crate::serialization::wayland::CursorImageStatus;
+use crate::serialization::wayland::CursorShape;
 use crate::serialization::wayland::DataDestinationEvent;
 use crate::serialization::wayland::DataDestinationRequest;
 use crate::serialization::wayland::DataEvent;
@@ -96,6 +102,7 @@ use crate::server::ClientSession;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
 use crate::server::fallback_fractional_scale;
+use crate::server::proto_conv::ClientSurfaceExt;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::WlSurfaceIdExt;
@@ -183,7 +190,11 @@ impl WprsServerState {
             match event.kind {
                 PointerEventKind::Enter { serial } => {
                     debug!("pointer entered at {:?}", event.position);
-                    let serial = self.session_mut().serial_map.insert(serial);
+                    let serial = {
+                        let session = self.session_mut();
+                        session.last_pointer_enter_serial = Some(serial);
+                        session.serial_map.insert(serial)
+                    };
                     pointer.motion(
                         self,
                         Some((surface, (0 as f64, 0 as f64).into())),
@@ -202,7 +213,9 @@ impl WprsServerState {
                     // `wl_data_device` events instead, so keep pressed buttons
                     // until the drag grab ends.
                     let pressed_buttons = if !self.data_device_state.is_proxy_dnd_grab_active() {
-                        mem::take(&mut self.session_mut().pressed_buttons)
+                        let session = self.session_mut();
+                        session.last_pointer_enter_serial = None;
+                        mem::take(&mut session.pressed_buttons)
                     } else {
                         HashSet::new()
                     };
@@ -972,7 +985,63 @@ impl WprsServerState {
             self.sync_surface_tree(root);
         }
 
+        if let Some(cursor_status) = self.cursor_status.clone() {
+            self.send_cursor_status(&cursor_status);
+        }
+
         Ok(())
+    }
+
+    pub(crate) fn send_cursor_status(&mut self, image: &SmithayCursorImageStatus) {
+        let cursor_image_status = match image {
+            SmithayCursorImageStatus::Hidden => CursorImageStatus::Hidden,
+            SmithayCursorImageStatus::Surface(surface) => {
+                let client_surface = log_and_return!(ClientSurface::from_surface(surface));
+                log_and_return!(self.insert_surface(surface));
+
+                let hotspot = compositor::with_states(surface, |surface_data| {
+                    let hotspot = surface_data
+                        .data_map
+                        .get::<CursorImageSurfaceData>()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .hotspot;
+
+                    let mut tracked = surface_data
+                        .data_map
+                        .get::<LockedSurfaceState>()
+                        .unwrap()
+                        .0
+                        .lock()
+                        .unwrap();
+                    tracked.state.role = Some(Role::Cursor(Point::from_smithay(hotspot)));
+                    tracked.dirty = true;
+
+                    hotspot
+                });
+
+                self.sync_surface_if_unsynced(surface);
+
+                CursorImageStatus::Surface {
+                    client_surface,
+                    hotspot: Point::from_smithay(hotspot),
+                }
+            },
+            SmithayCursorImageStatus::Named(icon) => {
+                CursorImageStatus::Named(CursorShape::from_smithay(*icon))
+            },
+        };
+
+        let serial = self
+            .active_session()
+            .and_then(|session| session.last_pointer_enter_serial);
+        self.serializer
+            .writer()
+            .send(SendType::Object(Request::CursorImage(CursorImage {
+                serial,
+                status: cursor_image_status,
+            })));
     }
 
     pub(crate) fn sync_surface_if_unsynced(&mut self, surface: &WlSurface) {

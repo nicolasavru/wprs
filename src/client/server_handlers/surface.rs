@@ -233,6 +233,8 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     pub(super) fn handle_surface_destroy(&mut self, surface: ClientSurface) {
+        self.input
+            .clear_cursor_for_surface(surface.client, surface.surface);
         self.object_bimap.remove_by_left(&surface);
         if let Some(client) = self.remote_display.clients.get_mut(&surface.client) {
             subsurface::destroy_surface(surface.surface, &mut client.surfaces);

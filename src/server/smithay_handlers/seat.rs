@@ -18,22 +18,11 @@ use smithay::input::Seat;
 use smithay::input::SeatHandler;
 use smithay::input::SeatState;
 use smithay::input::pointer::CursorImageStatus as SmithayCursorImageStatus;
-use smithay::input::pointer::CursorImageSurfaceData;
+use smithay::input::tablet::TabletSeatHandler;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::wayland::compositor;
 
 use crate::prelude::*;
-use crate::serialization::Request;
-use crate::serialization::SendType;
-use crate::serialization::geometry::Point;
-use crate::serialization::wayland::ClientSurface;
-use crate::serialization::wayland::CursorImage;
-use crate::serialization::wayland::CursorImageStatus;
-use crate::serialization::wayland::Role;
-use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
-use crate::server::proto_conv::ClientSurfaceExt;
-use crate::server::proto_conv::FromSmithay;
 
 impl SeatHandler for WprsServerState {
     type KeyboardFocus = WlSurface;
@@ -44,55 +33,13 @@ impl SeatHandler for WprsServerState {
         &mut self.seat_state
     }
 
-    #[instrument(skip(self, _seat), level = "debug")]
+    #[instrument(skip_all, level = "debug")]
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: SmithayCursorImageStatus) {
-        // TODO: move to a fn on serialization::CursorImaveStatus
-        let cursor_image_status = {
-            match image {
-                SmithayCursorImageStatus::Hidden => CursorImageStatus::Hidden,
-                SmithayCursorImageStatus::Surface(surface) => {
-                    self.insert_surface(&surface).log_and_ignore(loc!());
-
-                    let hotspot = compositor::with_states(&surface, |surface_data| {
-                        let hotspot = surface_data
-                            .data_map
-                            .get::<CursorImageSurfaceData>()
-                            .unwrap()
-                            .lock()
-                            .unwrap()
-                            .hotspot;
-
-                        let mut tracked = surface_data
-                            .data_map
-                            .get::<LockedSurfaceState>()
-                            .unwrap()
-                            .0
-                            .lock()
-                            .unwrap();
-                        tracked.state.role = Some(Role::Cursor(Point::from_smithay(hotspot)));
-                        tracked.dirty = true;
-
-                        hotspot
-                    });
-
-                    CursorImageStatus::Surface {
-                        client_surface: log_and_return!(ClientSurface::from_surface(&surface)),
-                        hotspot: Point::from_smithay(hotspot),
-                    }
-                },
-                SmithayCursorImageStatus::Named(name) => {
-                    CursorImageStatus::Named(name.name().to_string())
-                },
-            }
-        };
-
-        // TODO: expose serial to this function, then remove last_enter_serial
-        // on client.
-        self.serializer
-            .writer()
-            .send(SendType::Object(Request::CursorImage(CursorImage {
-                serial: 0,
-                status: cursor_image_status,
-            })));
+        self.cursor_status = Some(image.clone());
+        self.send_cursor_status(&image);
     }
+}
+
+impl TabletSeatHandler for WprsServerState {
+    type ToolFocus = WlSurface;
 }

@@ -23,6 +23,7 @@ use std::time::Instant;
 
 use smithay::input::Seat;
 use smithay::input::SeatState;
+use smithay::input::pointer::CursorImageStatus as SmithayCursorImageStatus;
 use smithay::output::Output;
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeDecorationMode;
@@ -36,6 +37,7 @@ use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::content_type::ContentTypeState;
+use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
@@ -117,6 +119,9 @@ impl SessionSurfaceState {
 pub(crate) struct ClientSession {
     pub(crate) surfaces: HashMap<WlSurfaceId, SessionSurfaceState>,
     pub(crate) sync_tree: SyncTreeTracker,
+    /// Host `wl_pointer.enter` serial for the currently focused pointer
+    /// surface in this session, forwarded on `CursorImage` updates.
+    pub(crate) last_pointer_enter_serial: Option<u32>,
     pub(crate) serial_map: SerialMap,
     pub(crate) pressed_keys: HashSet<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,
@@ -127,6 +132,7 @@ impl ClientSession {
         Self {
             surfaces: HashMap::new(),
             sync_tree: SyncTreeTracker::default(),
+            last_pointer_enter_serial: None,
             serial_map: SerialMap::new(),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
@@ -248,10 +254,12 @@ pub struct WprsServerState {
     pub data_device_state: WprsDataDeviceState,
     pub viewporter_state: ViewporterState,
     pub content_type_state: ContentTypeState,
+    pub cursor_shape_manager_state: CursorShapeManagerState,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub(crate) pipe_pump: PipePump<Self>,
 
     pub seat: Seat<Self>,
+    pub(crate) cursor_status: Option<SmithayCursorImageStatus>,
 
     pub serializer: Serializer<Request, Event>,
     pub compressor: ShardingCompressor,
@@ -318,9 +326,11 @@ impl WprsServerState {
             data_device_state: WprsDataDeviceState::new(&dh),
             viewporter_state: ViewporterState::new::<Self>(&dh),
             content_type_state: ContentTypeState::new::<Self>(&dh),
+            cursor_shape_manager_state: CursorShapeManagerState::new::<Self>(&dh),
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             pipe_pump,
             seat,
+            cursor_status: None,
             serializer,
             // TODO: try tuning this based on the number of cpus the machine has.
             compressor: ShardingCompressor::new(NonZeroUsize::new(16).unwrap(), 1).unwrap(),

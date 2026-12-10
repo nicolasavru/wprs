@@ -425,3 +425,133 @@ fn test_surface_event_preferred_fractional_scale_wire_roundtrip_and_conversion()
         assert_eq!(decoded, event);
     }
 }
+
+#[test]
+fn test_cursor_shape_v1_fallback_and_wire_roundtrip() {
+    assert_eq!(CursorShape::default(), CursorShape::Default);
+
+    let all_shapes = [
+        CursorShape::Default,
+        CursorShape::ContextMenu,
+        CursorShape::Help,
+        CursorShape::Pointer,
+        CursorShape::Progress,
+        CursorShape::Wait,
+        CursorShape::Cell,
+        CursorShape::Crosshair,
+        CursorShape::Text,
+        CursorShape::VerticalText,
+        CursorShape::Alias,
+        CursorShape::Copy,
+        CursorShape::Move,
+        CursorShape::NoDrop,
+        CursorShape::NotAllowed,
+        CursorShape::Grab,
+        CursorShape::Grabbing,
+        CursorShape::EResize,
+        CursorShape::NResize,
+        CursorShape::NeResize,
+        CursorShape::NwResize,
+        CursorShape::SResize,
+        CursorShape::SeResize,
+        CursorShape::SwResize,
+        CursorShape::WResize,
+        CursorShape::EwResize,
+        CursorShape::NsResize,
+        CursorShape::NeswResize,
+        CursorShape::NwseResize,
+        CursorShape::ColResize,
+        CursorShape::RowResize,
+        CursorShape::AllScroll,
+        CursorShape::ZoomIn,
+        CursorShape::ZoomOut,
+        CursorShape::DndAsk,
+        CursorShape::AllResize,
+    ];
+
+    for wire in all_shapes {
+        let is_v2_only = match wire {
+            CursorShape::Default
+            | CursorShape::ContextMenu
+            | CursorShape::Help
+            | CursorShape::Pointer
+            | CursorShape::Progress
+            | CursorShape::Wait
+            | CursorShape::Cell
+            | CursorShape::Crosshair
+            | CursorShape::Text
+            | CursorShape::VerticalText
+            | CursorShape::Alias
+            | CursorShape::Copy
+            | CursorShape::Move
+            | CursorShape::NoDrop
+            | CursorShape::NotAllowed
+            | CursorShape::Grab
+            | CursorShape::Grabbing
+            | CursorShape::EResize
+            | CursorShape::NResize
+            | CursorShape::NeResize
+            | CursorShape::NwResize
+            | CursorShape::SResize
+            | CursorShape::SeResize
+            | CursorShape::SwResize
+            | CursorShape::WResize
+            | CursorShape::EwResize
+            | CursorShape::NsResize
+            | CursorShape::NeswResize
+            | CursorShape::NwseResize
+            | CursorShape::ColResize
+            | CursorShape::RowResize
+            | CursorShape::AllScroll
+            | CursorShape::ZoomIn
+            | CursorShape::ZoomOut => false,
+            CursorShape::DndAsk | CursorShape::AllResize => true,
+        };
+        assert_eq!(wire.for_protocol_version(2), wire);
+        if !is_v2_only {
+            assert_eq!(wire.for_protocol_version(1), wire);
+        }
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&wire).unwrap();
+        let decoded = rkyv::from_bytes::<CursorShape, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, wire);
+    }
+
+    assert_eq!(
+        CursorShape::DndAsk.for_protocol_version(1),
+        CursorShape::Copy
+    );
+    assert_eq!(
+        CursorShape::AllResize.for_protocol_version(1),
+        CursorShape::Move
+    );
+
+    let cursor_images = [
+        CursorImage {
+            serial: None,
+            status: CursorImageStatus::Hidden,
+        },
+        CursorImage {
+            serial: Some(42),
+            status: CursorImageStatus::Named(CursorShape::Text),
+        },
+        CursorImage {
+            serial: Some(43),
+            status: CursorImageStatus::Named(CursorShape::DndAsk),
+        },
+        CursorImage {
+            serial: Some(44),
+            status: CursorImageStatus::Surface {
+                client_surface: ClientSurface {
+                    client: ClientId(7),
+                    surface: WlSurfaceId(9),
+                },
+                hotspot: Point::from((4, 5)),
+            },
+        },
+    ];
+    for img in cursor_images {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&img).unwrap();
+        let decoded = rkyv::from_bytes::<CursorImage, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, img);
+    }
+}

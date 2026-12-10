@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use smithay::input::pointer::CursorIcon as SmithayCursorIcon;
 use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as SmithayContentType;
+use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::Shape as SmithayCursorShape;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgToplevelState;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::Mode as KdeDecorationMode;
@@ -187,5 +189,239 @@ fn test_content_type_smithay_conversions() {
     ] {
         assert_eq!(ContentType::from_smithay(smithay), wire);
         assert_eq!(wire.into_smithay(), smithay);
+    }
+}
+
+#[test]
+fn test_cursor_shape_smithay_exhaustive_conversions() {
+    let cases = [
+        (
+            CursorShape::Default,
+            SmithayCursorIcon::Default,
+            SmithayCursorShape::Default,
+            1u32,
+        ),
+        (
+            CursorShape::ContextMenu,
+            SmithayCursorIcon::ContextMenu,
+            SmithayCursorShape::ContextMenu,
+            2,
+        ),
+        (
+            CursorShape::Help,
+            SmithayCursorIcon::Help,
+            SmithayCursorShape::Help,
+            3,
+        ),
+        (
+            CursorShape::Pointer,
+            SmithayCursorIcon::Pointer,
+            SmithayCursorShape::Pointer,
+            4,
+        ),
+        (
+            CursorShape::Progress,
+            SmithayCursorIcon::Progress,
+            SmithayCursorShape::Progress,
+            5,
+        ),
+        (
+            CursorShape::Wait,
+            SmithayCursorIcon::Wait,
+            SmithayCursorShape::Wait,
+            6,
+        ),
+        (
+            CursorShape::Cell,
+            SmithayCursorIcon::Cell,
+            SmithayCursorShape::Cell,
+            7,
+        ),
+        (
+            CursorShape::Crosshair,
+            SmithayCursorIcon::Crosshair,
+            SmithayCursorShape::Crosshair,
+            8,
+        ),
+        (
+            CursorShape::Text,
+            SmithayCursorIcon::Text,
+            SmithayCursorShape::Text,
+            9,
+        ),
+        (
+            CursorShape::VerticalText,
+            SmithayCursorIcon::VerticalText,
+            SmithayCursorShape::VerticalText,
+            10,
+        ),
+        (
+            CursorShape::Alias,
+            SmithayCursorIcon::Alias,
+            SmithayCursorShape::Alias,
+            11,
+        ),
+        (
+            CursorShape::Copy,
+            SmithayCursorIcon::Copy,
+            SmithayCursorShape::Copy,
+            12,
+        ),
+        (
+            CursorShape::Move,
+            SmithayCursorIcon::Move,
+            SmithayCursorShape::Move,
+            13,
+        ),
+        (
+            CursorShape::NoDrop,
+            SmithayCursorIcon::NoDrop,
+            SmithayCursorShape::NoDrop,
+            14,
+        ),
+        (
+            CursorShape::NotAllowed,
+            SmithayCursorIcon::NotAllowed,
+            SmithayCursorShape::NotAllowed,
+            15,
+        ),
+        (
+            CursorShape::Grab,
+            SmithayCursorIcon::Grab,
+            SmithayCursorShape::Grab,
+            16,
+        ),
+        (
+            CursorShape::Grabbing,
+            SmithayCursorIcon::Grabbing,
+            SmithayCursorShape::Grabbing,
+            17,
+        ),
+        (
+            CursorShape::EResize,
+            SmithayCursorIcon::EResize,
+            SmithayCursorShape::EResize,
+            18,
+        ),
+        (
+            CursorShape::NResize,
+            SmithayCursorIcon::NResize,
+            SmithayCursorShape::NResize,
+            19,
+        ),
+        (
+            CursorShape::NeResize,
+            SmithayCursorIcon::NeResize,
+            SmithayCursorShape::NeResize,
+            20,
+        ),
+        (
+            CursorShape::NwResize,
+            SmithayCursorIcon::NwResize,
+            SmithayCursorShape::NwResize,
+            21,
+        ),
+        (
+            CursorShape::SResize,
+            SmithayCursorIcon::SResize,
+            SmithayCursorShape::SResize,
+            22,
+        ),
+        (
+            CursorShape::SeResize,
+            SmithayCursorIcon::SeResize,
+            SmithayCursorShape::SeResize,
+            23,
+        ),
+        (
+            CursorShape::SwResize,
+            SmithayCursorIcon::SwResize,
+            SmithayCursorShape::SwResize,
+            24,
+        ),
+        (
+            CursorShape::WResize,
+            SmithayCursorIcon::WResize,
+            SmithayCursorShape::WResize,
+            25,
+        ),
+        (
+            CursorShape::EwResize,
+            SmithayCursorIcon::EwResize,
+            SmithayCursorShape::EwResize,
+            26,
+        ),
+        (
+            CursorShape::NsResize,
+            SmithayCursorIcon::NsResize,
+            SmithayCursorShape::NsResize,
+            27,
+        ),
+        (
+            CursorShape::NeswResize,
+            SmithayCursorIcon::NeswResize,
+            SmithayCursorShape::NeswResize,
+            28,
+        ),
+        (
+            CursorShape::NwseResize,
+            SmithayCursorIcon::NwseResize,
+            SmithayCursorShape::NwseResize,
+            29,
+        ),
+        (
+            CursorShape::ColResize,
+            SmithayCursorIcon::ColResize,
+            SmithayCursorShape::ColResize,
+            30,
+        ),
+        (
+            CursorShape::RowResize,
+            SmithayCursorIcon::RowResize,
+            SmithayCursorShape::RowResize,
+            31,
+        ),
+        (
+            CursorShape::AllScroll,
+            SmithayCursorIcon::AllScroll,
+            SmithayCursorShape::AllScroll,
+            32,
+        ),
+        (
+            CursorShape::ZoomIn,
+            SmithayCursorIcon::ZoomIn,
+            SmithayCursorShape::ZoomIn,
+            33,
+        ),
+        (
+            CursorShape::ZoomOut,
+            SmithayCursorIcon::ZoomOut,
+            SmithayCursorShape::ZoomOut,
+            34,
+        ),
+        (
+            CursorShape::DndAsk,
+            SmithayCursorIcon::DndAsk,
+            SmithayCursorShape::DndAsk,
+            35,
+        ),
+        (
+            CursorShape::AllResize,
+            SmithayCursorIcon::AllResize,
+            SmithayCursorShape::AllResize,
+            36,
+        ),
+    ];
+
+    assert_eq!(cases.len(), 36);
+    for (wire, icon, server_shape, proto_val) in cases {
+        assert_eq!(u32::from(server_shape), proto_val);
+        assert_eq!(CursorShape::from_smithay(icon), wire);
+        assert_eq!(IntoSmithay::<SmithayCursorIcon>::into_smithay(wire), icon);
+        assert_eq!(CursorShape::from_smithay(server_shape), wire);
+        assert_eq!(
+            IntoSmithay::<SmithayCursorShape>::into_smithay(wire),
+            server_shape
+        );
     }
 }

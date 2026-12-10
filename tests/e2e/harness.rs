@@ -409,10 +409,14 @@ impl E2eHarness {
             "wprsc <-> wprsd handshake and host seat/output sync",
             |h| {
                 let client = h.client.as_ref().expect("wprsc must be connected.");
+                let host_client = h
+                    .host_client
+                    .as_ref()
+                    .expect("host_client must be connected.");
                 h.server.state().serializer.other_end_connected()
                     && !h.server.state().outputs.is_empty()
                     && client.state.capabilities.get(Duration::ZERO).is_some()
-                    && h.host.client_has_bound_seat_devices()
+                    && h.host.client_has_bound_seat_devices(host_client)
             },
         );
         if focus_host_data_device {
