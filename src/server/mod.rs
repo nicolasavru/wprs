@@ -179,6 +179,12 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
         }
     });
     state.on_dnd_surface_destroyed(surface);
+    if state.seat.get_keyboard().is_some_and(|kbd| {
+        kbd.current_focus()
+            .is_none_or(|f| &f == surface || !f.is_alive())
+    }) {
+        state.data_device_state.set_selection_focus(&state.dh, None);
+    }
 }
 
 pub struct WprsServerState {

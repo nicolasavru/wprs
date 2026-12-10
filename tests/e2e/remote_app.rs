@@ -179,6 +179,14 @@ pub enum AppKeyboardEvent {
     },
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AppSelectionFocusEvent {
+    Selection { has_offer: bool },
+    PrimarySelection { has_offer: bool },
+    KeyboardEnter { surface_id: ObjectId },
+    KeyboardLeave { surface_id: ObjectId },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AppDndEvent {
     Enter {
@@ -280,6 +288,7 @@ pub struct AppClientState {
 
     pub pointer_events: Vec<AppPointerEvent>,
     pub keyboard_events: Vec<AppKeyboardEvent>,
+    pub selection_focus_events: Vec<AppSelectionFocusEvent>,
 
     offers: HashMap<ObjectId, OfferRecord>,
     primary_offers: HashMap<ObjectId, Vec<String>>,
@@ -641,12 +650,22 @@ impl Dispatch<WlKeyboard, ()> for AppClientState {
                     serial,
                     keys: parsed_keys,
                 });
+                state
+                    .selection_focus_events
+                    .push(AppSelectionFocusEvent::KeyboardEnter {
+                        surface_id: surface.id(),
+                    });
             },
             wl_keyboard::Event::Leave { serial, surface } => {
                 state.keyboard_events.push(AppKeyboardEvent::Leave {
                     surface_id: surface.id(),
                     serial,
                 });
+                state
+                    .selection_focus_events
+                    .push(AppSelectionFocusEvent::KeyboardLeave {
+                        surface_id: surface.id(),
+                    });
             },
             wl_keyboard::Event::Key {
                 serial,
@@ -943,6 +962,7 @@ impl Dispatch<WlDataDevice, ()> for AppClientState {
                 state.offers.insert(id.id(), OfferRecord::default());
             },
             wl_data_device::Event::Selection { id } => {
+                let has_offer = id.is_some();
                 state.selection_offer = id.map(|offer| {
                     let mime_types = state
                         .offers
@@ -950,6 +970,9 @@ impl Dispatch<WlDataDevice, ()> for AppClientState {
                         .map_or_else(Vec::new, |rec| rec.mime_types);
                     AppOffer { offer, mime_types }
                 });
+                state
+                    .selection_focus_events
+                    .push(AppSelectionFocusEvent::Selection { has_offer });
             },
             wl_data_device::Event::Enter {
                 serial,
@@ -1072,10 +1095,14 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, ()> for AppClientState {
                 state.primary_offers.insert(offer.id(), Vec::new());
             },
             zwp_primary_selection_device_v1::Event::Selection { id } => {
+                let has_offer = id.is_some();
                 state.primary_selection_offer = id.map(|offer| {
                     let mime_types = state.primary_offers.remove(&offer.id()).unwrap_or_default();
                     AppPrimaryOffer { offer, mime_types }
                 });
+                state
+                    .selection_focus_events
+                    .push(AppSelectionFocusEvent::PrimarySelection { has_offer });
             },
             _ => {},
         }

@@ -17,7 +17,6 @@ use std::os::fd::OwnedFd;
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::Logical;
 use smithay::utils::Rectangle;
-use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::selection::SelectionTarget;
 use smithay::xwayland::X11Surface;
 use smithay::xwayland::X11Wm;
@@ -30,6 +29,7 @@ use smithay::xwayland::xwm::XwmId;
 use crate::prelude::*;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::client::Role;
+use crate::xwayland_xdg_shell::compositor::clear_seat_focus_and_selection;
 use crate::xwayland_xdg_shell::xsurface_from_x11_surface;
 
 impl XwmHandler for WprsState {
@@ -64,8 +64,9 @@ impl XwmHandler for WprsState {
                 && let Some(focus) = keyboard.current_focus()
                 && focus == window
             {
-                let serial = SERIAL_COUNTER.next_serial();
-                keyboard.set_focus(self, None, serial);
+                let dh = self.compositor_state.dh.clone();
+                let seat = self.compositor_state.seat.clone();
+                clear_seat_focus_and_selection(&dh, &seat, self);
             }
         }
 

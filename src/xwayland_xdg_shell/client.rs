@@ -32,9 +32,7 @@ use smithay::utils::Rectangle;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::SurfaceAttributes;
-use smithay::wayland::selection::data_device;
 use smithay::wayland::selection::SelectionTarget;
-use smithay::wayland::selection::primary_selection;
 use smithay::wayland::shm::BufferData;
 use smithay::xwayland::X11Surface;
 use smithay_client_toolkit::compositor::CompositorHandler;
@@ -138,6 +136,8 @@ use crate::xwayland_xdg_shell::compositor::DecorationBehavior;
 use crate::xwayland_xdg_shell::compositor::X11Parent;
 use crate::xwayland_xdg_shell::compositor::X11ParentForPopup;
 use crate::xwayland_xdg_shell::compositor::X11ParentForSubsurface;
+use crate::xwayland_xdg_shell::compositor::clear_seat_focus_and_selection;
+use crate::xwayland_xdg_shell::compositor::focus_seat_with_selection;
 use crate::xwayland_xdg_shell::decoration::handle_window_frame_pointer_event;
 use crate::xwayland_xdg_shell::xsurface_from_client_surface;
 use crate::xwayland_xdg_shell::WprsState;
@@ -201,10 +201,14 @@ impl XwaylandClientState {
                 .context(loc!(), "xdg shell is not available")?,
             data_device_manager_state: DataDeviceManagerState::bind(globals, &qh)
                 .context(loc!(), "data device manager is not available")?,
-            primary_selection_manager_state: PrimarySelectionManagerState::bind(globals, &qh)
-                .context(loc!(), "primary selection manager is not available")
-                .warn(loc!())
-                .ok(),
+            primary_selection_manager_state: match PrimarySelectionManagerState::bind(globals, &qh)
+            {
+                Ok(state) => Some(state),
+                Err(err) => {
+                    info!("Primary selection manager is not available: {err}.");
+                    None
+                },
+            },
 
             exit: false,
             pool,
@@ -573,6 +577,17 @@ impl KeyboardHandler for WprsState {
         raw: &[u32],
         _keysyms: &[Keysym],
     ) {
+        let Some(xwayland_surface) =
+            xsurface_from_client_surface(&self.surface_bimap, &mut self.surfaces, surface)
+        else {
+            // surface was already destroyed
+            return;
+        };
+        let x11_surface = log_and_return!(xwayland_surface.get_x11_surface()).clone();
+        let Some(client) = x11_surface.wl_surface().and_then(|s| s.client()) else {
+            return;
+        };
+
         // see linux/input-event-codes.h for keycodes
         let modifier_keycodes = HashSet::from([
             /* KEY_LEFTCTRL */ 29, /* KEY_RIGHTCTRL */ 97, /* KEY_LEFTALT */ 56,
@@ -587,48 +602,44 @@ impl KeyboardHandler for WprsState {
                 .ok_or("seat has no keyboard")
         );
 
-        // We simulate keycodes before focusing since that is what a normal wayland application would see.
-        // Process modifier keys first so that they apply to other held keys.
-        let mut delayed_keycodes = Vec::new();
-        for keycode in raw {
-            if modifier_keycodes.contains(keycode) {
-                log_and_return!(self.set_key_state(
-                    *keycode,
-                    KeyState::Pressed,
-                    SERIAL_COUNTER.next_serial(),
-                ));
-            } else {
-                delayed_keycodes.push(keycode);
-            }
-        }
-        for keycode in delayed_keycodes {
-            log_and_return!(self.set_key_state(
-                *keycode,
-                KeyState::Pressed,
-                SERIAL_COUNTER.next_serial()
-            ));
-        }
-        let Some(xwayland_surface) =
-            xsurface_from_client_surface(&self.surface_bimap, &mut self.surfaces, surface)
-        else {
-            // surface was already destroyed
-            return;
-        };
-        let x11_surface = log_and_return!(xwayland_surface.get_x11_surface()).clone();
-        let client = x11_surface.wl_surface().unwrap().client();
-        x11_surface.set_activated(true).unwrap();
-        let serial = SERIAL_COUNTER.next_serial();
-        keyboard.set_focus(self, Some(x11_surface), serial);
-        data_device::set_data_device_focus(
-            &self.compositor_state.dh,
-            &self.compositor_state.seat,
-            client.clone(),
-        );
-        primary_selection::set_primary_focus(
-            &self.compositor_state.dh,
-            &self.compositor_state.seat,
+        // Clear any stale focus, simulate held keys while unfocused (modifiers
+        // first), and deliver selection offers immediately before
+        // `wl_keyboard.enter` per wayland.xml.
+        let dh = self.compositor_state.dh.clone();
+        let seat = self.compositor_state.seat.clone();
+        let x11_for_activate = x11_surface.clone();
+        log_and_return!(focus_seat_with_selection(
+            &dh,
+            &seat,
+            self,
+            &keyboard,
+            x11_surface,
             client,
-        );
+            |state| {
+                let mut delayed_keycodes = Vec::new();
+                for keycode in raw {
+                    if modifier_keycodes.contains(keycode) {
+                        state.set_key_state(
+                            *keycode,
+                            KeyState::Pressed,
+                            SERIAL_COUNTER.next_serial(),
+                        )?;
+                    } else {
+                        delayed_keycodes.push(*keycode);
+                    }
+                }
+                for keycode in delayed_keycodes {
+                    state.set_key_state(
+                        keycode,
+                        KeyState::Pressed,
+                        SERIAL_COUNTER.next_serial(),
+                    )?;
+                }
+
+                x11_for_activate.set_activated(true).unwrap();
+                Ok(())
+            },
+        ));
     }
 
     fn leave(
@@ -639,34 +650,24 @@ impl KeyboardHandler for WprsState {
         surface: &WlSurface,
         _serial: u32,
     ) {
-        let Some(xwayland_surface) =
+        if let Some(xwayland_surface) =
             xsurface_from_client_surface(&self.surface_bimap, &mut self.surfaces, surface)
-        else {
-            // surface was already destroyed
-            return;
-        };
-        let x11_surface = log_and_return!(xwayland_surface.get_x11_surface()).clone();
-        x11_surface.set_activated(false).unwrap();
-        let keyboard = log_and_return!(
+            && let Ok(x11_surface) = xwayland_surface.get_x11_surface()
+        {
+            x11_surface.set_activated(false).log_and_ignore(loc!());
+        }
+        let _ = log_and_return!(
             self.compositor_state
                 .seat
                 .get_keyboard()
                 .ok_or("seat has no keyboard")
         );
 
-        let serial = SERIAL_COUNTER.next_serial();
-        keyboard.set_focus(self, None, serial);
-        data_device::set_data_device_focus(
-            &self.compositor_state.dh,
-            &self.compositor_state.seat,
-            None,
-        );
-        primary_selection::set_primary_focus(
-            &self.compositor_state.dh,
-            &self.compositor_state.seat,
-            None,
-        );
+        let dh = self.compositor_state.dh.clone();
+        let seat = self.compositor_state.seat.clone();
+        clear_seat_focus_and_selection(&dh, &seat, self);
 
+        let serial = SERIAL_COUNTER.next_serial();
         for keycode in self.compositor_state.pressed_keys.clone() {
             log_and_return!(self.set_key_state(keycode, KeyState::Released, serial));
         }
@@ -1885,3 +1886,7 @@ impl Dispatch<WlSubsurface, SubSurfaceData> for WprsState {
         dbg!("SUBSURFACE DISPATCH");
     }
 }
+
+#[cfg(test)]
+#[path = "client_tests.rs"]
+mod tests;

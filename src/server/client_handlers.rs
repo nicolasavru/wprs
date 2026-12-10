@@ -346,6 +346,11 @@ impl WprsServerState {
                 keycodes,
                 keysyms: _,
             } => {
+                if keyboard.is_focused() {
+                    keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+                }
+                self.data_device_state.set_selection_focus(&self.dh, None);
+
                 // see linux/input-event-codes.h for keycodes
                 let modifier_keycodes = HashSet::from([
                     /* KEY_LEFTCTRL */ 29, /* KEY_RIGHTCTRL */ 97,
@@ -392,9 +397,12 @@ impl WprsServerState {
                     .warn(loc!())?;
 
                 debug!("setting keyboard focus to surface {surface:?}");
-                keyboard.set_focus(self, Some(surface), serial);
+                // Send selection offers immediately before `wl_keyboard.enter`
+                // per wayland.xml so clients inspecting selection state on
+                // focus-in always observe the current offer.
                 self.data_device_state
                     .set_selection_focus(&self.dh, Some(client));
+                keyboard.set_focus(self, Some(surface), serial);
             },
             KeyboardEvent::Leave { serial } => {
                 let serial = self.session_mut().serial_map.insert(serial);
