@@ -111,6 +111,22 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev
       - run: cargo test --all-features
 
+  clippy-aarch64:
+    name: cargo +nightly clippy --all-targets -- -D warnings (aarch64)
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master (2026-11-15)
+        with:
+          toolchain: nightly
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev
+      - run: cargo +nightly clippy --all-targets -- -D warnings
+
   deny:
     name: cargo deny --all-features check licenses
     runs-on: ubuntu-26.04
