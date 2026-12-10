@@ -32,6 +32,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev
       - run: cargo test --all-features
+      - name: Test non-AVX2 x86 SIMD backends
+        run: |
+          for flags in \
+            "-C target-cpu=x86-64" \
+            "-C target-cpu=x86-64 -C target-feature=+ssse3" \
+            "-C target-cpu=x86-64-v2" \
+            "-C target-cpu=x86-64-v2 -C target-feature=+avx"; do
+            echo "=== Testing RUSTFLAGS=$flags ==="
+            PROPTEST_CASES=16 RUSTFLAGS="$flags" cargo test --lib filtering
+          done
 
   miri:
     name: cargo +nightly miri test
@@ -78,6 +88,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev
       - run: cargo +nightly clippy --all-targets -- -D warnings
+      - name: Lint non-AVX2 x86 SIMD backends
+        run: |
+          for flags in \
+            "-C target-cpu=x86-64" \
+            "-C target-cpu=x86-64 -C target-feature=+ssse3" \
+            "-C target-cpu=x86-64-v2" \
+            "-C target-cpu=x86-64-v2 -C target-feature=+avx"; do
+            echo "=== Linting RUSTFLAGS=$flags ==="
+            RUSTFLAGS="$flags" cargo +nightly clippy --all-targets -- -D warnings
+          done
 
   test-aarch64:
     name: cargo test --all-features (aarch64)
