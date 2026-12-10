@@ -24,7 +24,6 @@ bimap = "0.6.3"
 bpaf = "0.9.29"
 bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
 calloop = { version = "0.14.5", features = ["signals"] }
-cfg-if = "1.0.5"
 crossbeam-channel = "0.5.17"
 divbuf = "0.4.1"
 enum-as-inner = "0.7.0"
@@ -96,3 +95,42 @@ harness = false
 [[bench]]
 name = "serialize"
 harness = false
+
+[lints.clippy]
+# TODO(https://github.com/rust-lang/rust-clippy/issues/11440): replace with
+# the new rule from that bug.
+enum_glob_use = "deny"
+
+derive_partial_eq_without_eq = "warn"
+implicit_clone = "warn"
+inconsistent_struct_constructor = "warn"
+inefficient_to_string = "warn"
+iter_with_drain = "warn"
+manual_instant_elapsed = "warn"
+needless_collect = "warn"
+ptr_as_ptr = "warn"
+ptr_cast_constness = "warn"
+redundant_clone = "warn"
+redundant_closure_for_method_calls = "warn"
+ref_patterns = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+tests_outside_test_module = "warn"
+trait_duplication_in_bounds = "warn"
+type_repetition_in_bounds = "warn"
+unnested_or_patterns = "warn"
+unused_async = "warn"
+unused_peekable = "warn"
+unused_rounding = "warn"
+use_self = "warn"
+used_underscore_binding = "warn"
+verbose_file_reads = "warn"
+wildcard_imports = "warn"
+
+blocks_in_conditions = "allow"
+large_enum_variant = "allow"
+# Comes up in compile-time assertions using e.g., utils::AssertN.
+let_unit_value = "allow"
+option_map_unit_fn = "allow"
+println_empty_string = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
