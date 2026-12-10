@@ -1,0 +1,69 @@
+// Copyright 2024 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Handlers for events from the wprs server.
+
+mod cursor;
+mod data;
+mod surface;
+mod xdg_shell;
+
+use crate::client::WprsClientState;
+use crate::prelude::*;
+use crate::serialization::Capabilities;
+use crate::serialization::ClientId;
+use crate::serialization::RecvType;
+use crate::serialization::Request;
+use crate::serialization::wayland::UncompressedBufferData;
+
+impl WprsClientState {
+    #[instrument(skip(self), level = "debug")]
+    fn handle_client_disconnected(&mut self, client: ClientId) -> Result<()> {
+        self.remote_display.clients.remove(&client);
+        self.object_bimap.retain(|cs, _| cs.client != client);
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn handle_capabilities(&mut self, caps: Capabilities) -> Result<()> {
+        self.capabilities.set(caps).location(loc!())
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn handle_buffer(&mut self, buffer: Vec<u8>) -> Result<()> {
+        self.buffer_cache = Some(UncompressedBufferData(buffer.into()));
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub fn handle_request(&mut self, request: RecvType<Request>) {
+        match request {
+            RecvType::Connected => unreachable!("client never receives RecvType::Connected"),
+            RecvType::Object(Request::Surface(surface)) => self.handle_surface(surface),
+            RecvType::Object(Request::Toplevel(toplevel)) => self.handle_toplevel(toplevel),
+            RecvType::Object(Request::Popup(popup)) => self.handle_popup(popup),
+            RecvType::Object(Request::CursorImage(cursor_image)) => {
+                self.handle_cursor_image(cursor_image)
+            },
+            RecvType::Object(Request::Data(data)) => self.handle_data(data),
+            RecvType::Object(Request::ClientDisconnected(client)) => {
+                self.handle_client_disconnected(client)
+            },
+            RecvType::Object(Request::Capabilities(caps)) => self.handle_capabilities(caps),
+            RecvType::RawBuffer(buffer) => self.handle_buffer(buffer),
+        }
+        .log_and_ignore(loc!())
+        // TODO: maybe send errors back to the server.
+    }
+}

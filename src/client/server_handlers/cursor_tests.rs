@@ -65,12 +65,18 @@ use smithay_client_toolkit::reexports::client::protocol::wl_callback::WlCallback
 
 use super::*;
 use crate::client::ClientOptions;
+use crate::serialization::ClientId;
 use crate::serialization::Event;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
+use crate::serialization::wayland;
 use crate::serialization::wayland::SubSurfaceState;
+use crate::serialization::wayland::SurfaceRequest;
+use crate::serialization::wayland::SurfaceRequestPayload;
+use crate::serialization::wayland::SurfaceState;
+use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell::XdgPopupState;
 use crate::serialization::xdg_shell::XdgPositioner;
 use crate::serialization::xdg_shell::XdgToplevelState;
@@ -356,34 +362,40 @@ fn test_cursor_image_surface_rejects_non_cursor_roles_without_panicking() {
 
     harness
         .client_state
-        .handle_commit(
-            client_id,
-            toplevel_id,
-            empty_surface_state(
+        .handle_surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: toplevel_id,
+            },
+            payload: SurfaceRequestPayload::Commit(empty_surface_state(
                 client_id,
                 toplevel_id,
                 Some(wayland::Role::XdgToplevel(XdgToplevelState::default())),
-            ),
-        )
+            )),
+        })
         .expect("Toplevel commit should succeed.");
     harness
         .client_state
-        .handle_commit(
-            client_id,
-            subsurface_id,
-            empty_surface_state(
+        .handle_surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: subsurface_id,
+            },
+            payload: SurfaceRequestPayload::Commit(empty_surface_state(
                 client_id,
                 subsurface_id,
                 Some(wayland::Role::SubSurface(SubSurfaceState::new(toplevel_id))),
-            ),
-        )
+            )),
+        })
         .expect("Subsurface commit should succeed.");
     harness
         .client_state
-        .handle_commit(
-            client_id,
-            popup_id,
-            empty_surface_state(
+        .handle_surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: popup_id,
+            },
+            payload: SurfaceRequestPayload::Commit(empty_surface_state(
                 client_id,
                 popup_id,
                 Some(wayland::Role::XdgPopup(XdgPopupState {
@@ -405,8 +417,8 @@ fn test_cursor_image_surface_rejects_non_cursor_roles_without_panicking() {
                     },
                     grab_requested: false,
                 })),
-            ),
-        )
+            )),
+        })
         .expect("Popup commit should succeed.");
 
     let cursor_msg = |surface| CursorImage {
