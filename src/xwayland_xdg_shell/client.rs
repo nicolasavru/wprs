@@ -143,7 +143,7 @@ use crate::xwayland_xdg_shell::XWaylandSurface;
 const DEFAULT_WINDOW_SIZE: (i32, i32) = (512, 256);
 
 #[derive(Debug)]
-pub struct WprsClientState {
+pub struct XwaylandClientState {
     pub qh: QueueHandle<WprsState>,
     pub(crate) conn: Connection,
 
@@ -173,7 +173,7 @@ pub struct WprsClientState {
     pub(crate) primary_selection_source: Option<PrimarySelectionSource>,
 }
 
-impl WprsClientState {
+impl XwaylandClientState {
     pub fn new(globals: &GlobalList, qh: QueueHandle<WprsState>, conn: Connection) -> Result<Self> {
         let shm_state = Shm::bind(globals, &qh).context(loc!(), "wl_shm is not available")?;
         let pool =

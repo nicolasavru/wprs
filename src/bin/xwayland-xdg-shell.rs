@@ -13,15 +13,11 @@
 // limitations under the License.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
 
 use bpaf::Parser;
 use calloop::RegistrationToken;
 use calloop::signals::Signal;
 use calloop::signals::Signals;
-use optional_struct::optional_struct;
-use serde_derive::Deserialize;
-use serde_derive::Serialize;
 use smithay::reexports::calloop;
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::calloop::Interest;
@@ -33,60 +29,13 @@ use smithay::wayland::socket::ListeningSocketSource;
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
-use tracing::Level;
 use wprs::args;
 use wprs::args::Config;
-use wprs::args::OptionalConfig;
-use wprs::args::SerializableLevel;
 use wprs::prelude::*;
 use wprs::utils;
 use wprs::xwayland_xdg_shell::WprsState;
 use wprs::xwayland_xdg_shell::compositor::DecorationBehavior;
 use wprs::xwayland_xdg_shell::compositor::XwaylandOptions;
-
-#[optional_struct]
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-pub struct XwaylandXdgShellConfig {
-    // Skip serializing fields which aren't ever useful to put into a config
-    // file.
-    #[serde(skip_serializing)]
-    print_default_config_and_exit: bool,
-    #[serde(skip_serializing)]
-    config_file: PathBuf,
-    wayland_display: String,
-    display: u32,
-    // Optional fields don't get wrapped unless we specify it ourselves
-    #[optional_wrap]
-    log_file: Option<PathBuf>,
-    stderr_log_level: SerializableLevel,
-    file_log_level: SerializableLevel,
-    log_priv_data: bool,
-    xwayland_wayland_debug: bool,
-    decoration_behavior: DecorationBehavior,
-}
-
-impl Default for XwaylandXdgShellConfig {
-    fn default() -> Self {
-        Self {
-            print_default_config_and_exit: false,
-            config_file: args::default_config_file("xwayland-xdg-shell"),
-            wayland_display: "xwayland-xdg-shell-0".to_string(),
-            display: 100,
-            log_file: None,
-            stderr_log_level: SerializableLevel(Level::INFO),
-            file_log_level: SerializableLevel(Level::TRACE),
-            log_priv_data: false,
-            xwayland_wayland_debug: false,
-            decoration_behavior: DecorationBehavior::Auto,
-        }
-    }
-}
-
-impl Config for XwaylandXdgShellConfig {
-    fn config_file(&self) -> PathBuf {
-        self.config_file.clone()
-    }
-}
 
 fn display() -> impl Parser<Option<u32>> {
     bpaf::long("display").argument::<u32>("NUM").optional()
@@ -105,40 +54,16 @@ fn decoration_behavior() -> impl Parser<Option<DecorationBehavior>> {
         .optional()
 }
 
-impl OptionalConfig<XwaylandXdgShellConfig> for OptionalXwaylandXdgShellConfig {
-    fn parse_args() -> Self {
-        let print_default_config_and_exit = args::print_default_config_and_exit();
-        let config_file = args::config_file();
-        let wayland_display = args::wayland_display();
-        let display = display();
-        let log_file = args::log_file();
-        let stderr_log_level = args::stderr_log_level();
-        let file_log_level = args::file_log_level();
-        let log_priv_data = args::log_priv_data();
-        let xwayland_wayland_debug = xwayland_wayland_debug();
-        let decoration_behavior = decoration_behavior();
-        bpaf::construct!(Self {
-            print_default_config_and_exit,
-            config_file,
-            wayland_display,
-            display,
-            log_file,
-            stderr_log_level,
-            file_log_level,
-            log_priv_data,
-            xwayland_wayland_debug,
-            decoration_behavior,
-        })
-        .to_options()
-        .run()
-    }
-
-    fn print_default_config_and_exit(&self) -> Option<bool> {
-        self.print_default_config_and_exit
-    }
-
-    fn config_file(&self) -> Option<PathBuf> {
-        self.config_file.clone()
+wprs::define_bin_config! {
+    bin_name = "xwayland-xdg-shell",
+    config = pub struct XwaylandXdgShellConfig,
+    optional = pub struct OptionalXwaylandXdgShellConfig,
+    common_vis = ,
+    fields = {
+        wayland_display: String = "xwayland-xdg-shell-0".to_string() => args::wayland_display(),
+        display: u32 = 100 => display(),
+        xwayland_wayland_debug: bool = false => xwayland_wayland_debug(),
+        decoration_behavior: DecorationBehavior = DecorationBehavior::Auto => decoration_behavior(),
     }
 }
 
@@ -173,14 +98,9 @@ fn init_wayland_listener(
 
 #[allow(clippy::missing_panics_doc)]
 pub fn main() -> Result<()> {
-    let config = args::init_config::<XwaylandXdgShellConfig, OptionalXwaylandXdgShellConfig>();
-    args::set_log_priv_data(config.log_priv_data);
-    utils::configure_tracing(
-        config.stderr_log_level.0,
-        config.log_file,
-        config.file_log_level.0,
-    )
-    .location(loc!())?;
+    let config = args::init_config::<XwaylandXdgShellConfig, OptionalXwaylandXdgShellConfig>()
+        .location(loc!())?;
+    config.init_logging().location(loc!())?;
     utils::exit_on_thread_panic();
 
     let mut event_loop = EventLoop::try_new().location(loc!())?;

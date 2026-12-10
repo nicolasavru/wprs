@@ -185,10 +185,10 @@ impl WprsClientState {
     }
 
     #[instrument(skip(self), level = "debug")]
-    fn handle_surface_destroy(&mut self, client_id: ClientId, surface_id: WlSurfaceId) {
-        self.object_bimap.remove_by_left(&(client_id, surface_id));
-        if let Some(client) = self.remote_display.clients.get_mut(&client_id)
-            && let Some(surface) = client.surfaces.remove(&surface_id)
+    fn handle_surface_destroy(&mut self, surface: ClientSurface) {
+        self.object_bimap.remove_by_left(&surface);
+        if let Some(client) = self.remote_display.clients.get_mut(&surface.client)
+            && let Some(surface) = client.surfaces.remove(&surface.surface)
             && let Ok(Role::SubSurface(subsurface)) = surface.get_role()
             // The parent surface may have already been destroyed.
             && let Some(parent) = client.surfaces.get_mut(&subsurface.parent)
@@ -203,11 +203,15 @@ impl WprsClientState {
     fn handle_surface(&mut self, request: SurfaceRequest) -> Result<()> {
         match request.payload {
             SurfaceRequestPayload::Commit(surface_state) => {
-                self.handle_commit(request.client, request.surface, surface_state)
-                    .location(loc!())?;
+                self.handle_commit(
+                    request.surface.client,
+                    request.surface.surface,
+                    surface_state,
+                )
+                .location(loc!())?;
             },
             SurfaceRequestPayload::Destroyed => {
-                self.handle_surface_destroy(request.client, request.surface);
+                self.handle_surface_destroy(request.surface);
             },
         }
         Ok(())
@@ -215,10 +219,10 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     fn handle_toplevel(&mut self, request: ToplevelRequest) -> Result<()> {
-        let Some(client) = self.remote_display.clients.get_mut(&request.client) else {
+        let Some(client) = self.remote_display.clients.get_mut(&request.surface.client) else {
             return Ok(());
         };
-        let Ok(surface) = client.surface(&request.surface) else {
+        let Ok(surface) = client.surface(&request.surface.surface) else {
             warn!("received request for unknown surface");
             return Ok(());
         };
@@ -229,7 +233,7 @@ impl WprsClientState {
                     surface.role = None;
                     // TODO(https://github.com/wayland-transpositor/wprs/pull/114):
                     // remove this workaround.
-                    self.handle_surface_destroy(request.client, request.surface);
+                    self.handle_surface_destroy(request.surface);
                 },
                 ToplevelRequestPayload::SetMaximized => {
                     toplevel.local_window.set_maximized();
@@ -269,16 +273,16 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     fn handle_popup(&mut self, request: PopupRequest) -> Result<()> {
-        let Some(client) = self.remote_display.clients.get_mut(&request.client) else {
+        let Some(client) = self.remote_display.clients.get_mut(&request.surface.client) else {
             return Ok(());
         };
-        let surface = client.surface(&request.surface).location(loc!())?;
+        let surface = client.surface(&request.surface.surface).location(loc!())?;
         match request.payload {
             PopupRequestPayload::Destroyed => {
                 surface.role = None;
                 // TODO(https://github.com/wayland-transpositor/wprs/pull/114):
                 // remove this workaround.
-                self.handle_surface_destroy(request.client, request.surface);
+                self.handle_surface_destroy(request.surface);
             },
         }
         Ok(())
@@ -535,7 +539,7 @@ impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
     fn handle_client_disconnected(&mut self, client: ClientId) -> Result<()> {
         self.remote_display.clients.remove(&client);
-        self.object_bimap.retain(|(cid, _), _| *cid != client);
+        self.object_bimap.retain(|cs, _| cs.client != client);
         Ok(())
     }
 
