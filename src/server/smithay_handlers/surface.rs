@@ -360,6 +360,9 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
             .sync_tree
             .record_commit_outcome(surface_id, sync, outcome.sent);
     }
+    if outcome.unmapped_xdg_surface {
+        state.on_xdg_foreign_child_unmapped(surface_id);
+    }
     state.commit_pointer_constraints(surface_id);
     // When no `wprsc` is connected to supply a host configure, answer the
     // initial (or post-unmap remap) xdg-shell commit directly so applications

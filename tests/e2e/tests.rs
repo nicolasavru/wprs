@@ -10564,3 +10564,415 @@ fn e2e_ext_background_effect_v1_degrades_gracefully_without_host_global_or_blur_
         assert!(h.app.protocol_error().is_none());
     }
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_xdg_foreign_v2_cross_client_parenting_live_clear_and_reconnect() {
+    let mut h = E2eHarness::with_default_options("xdg-foreign-v2-cross-client");
+    let importer_idx = h.add_extra_remote_app();
+
+    assert_eq!(h.app.xdg_exporter_global_version(), Some(1));
+    assert_eq!(h.app.xdg_importer_global_version(), Some(1));
+    assert_eq!(
+        h.extra_apps[importer_idx].xdg_exporter_global_version(),
+        Some(1)
+    );
+    assert_eq!(
+        h.extra_apps[importer_idx].xdg_importer_global_version(),
+        Some(1)
+    );
+
+    // Helper to find a host toplevel index by app_id (independent of arrival order).
+    let find_host_idx = |h: &E2eHarness, app_id: &str| -> Option<usize> {
+        (0..h.host.toplevel_count())
+            .find(|&idx| h.host.toplevel_app_id(idx).as_deref() == Some(app_id))
+    };
+
+    // 1. Create and map Client B's child toplevel `C_live` FIRST (deliberately
+    //    before Client A creates parent `P`, so creation order is reversed).
+    let c_live = h.extra_apps[importer_idx].create_toplevel(
+        "Foreign Live Child",
+        "org.wprs.e2e.foreign.child_live",
+        None,
+    );
+    let c_live_xdg_id = c_live.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "C_live initial configure arrives", |h| {
+        h.extra_apps[importer_idx]
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == c_live_xdg_id)
+    });
+    let c_live_serial = h.extra_apps[importer_idx]
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == c_live_xdg_id)
+        .unwrap()
+        .serial;
+    let c_live_frame = make_pattern_frame(120, 80, 51);
+    let c_live_buf = h.extra_apps[importer_idx].create_shm_buffer(
+        120,
+        80,
+        wl_shm::Format::Argb8888,
+        &c_live_frame,
+    );
+    c_live.xdg_surface.ack_configure(c_live_serial);
+    c_live.xdg_surface.set_window_geometry(0, 0, 120, 80);
+    c_live.surface.attach(Some(&c_live_buf.wl_buffer), 0, 0);
+    c_live.surface.damage_buffer(0, 0, 120, 80);
+    c_live.surface.commit();
+    h.extra_apps[importer_idx].flush();
+    h.pump_until(DEFAULT_TIMEOUT, "C_live rendered on host", |h| {
+        find_host_idx(h, "org.wprs.e2e.foreign.child_live")
+            .and_then(|idx| h.host.toplevel_buffer(idx))
+            .is_some_and(|b| b.pixels == c_live_frame)
+    });
+
+    // 2. Create and map Client A's parent toplevel `P` SECOND, then export it.
+    let parent_frame = make_pattern_frame(160, 120, 53);
+    let (parent, _parent_buf) = map_initial_toplevel(
+        &mut h,
+        "Foreign Parent",
+        "org.wprs.e2e.foreign.parent",
+        None,
+        160,
+        120,
+        &parent_frame,
+    );
+
+    let exported = h.app.export_toplevel(&parent.surface);
+    let exported_id = exported.id();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "exported handle delivered to Client A",
+        |h| {
+            h.app
+                .state
+                .exported_handles
+                .iter()
+                .any(|(id, _)| *id == exported_id)
+        },
+    );
+    let handle = h
+        .app
+        .state
+        .exported_handles
+        .iter()
+        .find_map(|(id, handle)| (*id == exported_id).then(|| handle.clone()))
+        .expect("Exported handle must be present.");
+    assert!(!handle.is_empty());
+
+    // 3. Client B imports `handle`, sets parent on already-mapped `C_live`
+    //    WITHOUT committing `C_live`, AND creates pre-commit child `C_pre`
+    //    parented to the same imported handle.
+    let imported = h.extra_apps[importer_idx].import_toplevel(handle.clone());
+    let imported_id = imported.id();
+    imported.set_parent_of(&c_live.surface);
+    h.extra_apps[importer_idx].flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost observes live cross-client set_parent on C_live",
+        |h| {
+            let Some(p_idx) = find_host_idx(h, "org.wprs.e2e.foreign.parent") else {
+                return false;
+            };
+            let Some(c_idx) = find_host_idx(h, "org.wprs.e2e.foreign.child_live") else {
+                return false;
+            };
+            h.host.toplevel_parent_surface_id(c_idx) == Some(h.host.toplevel_surface_id(p_idx))
+        },
+    );
+
+    let c_pre = h.extra_apps[importer_idx].create_toplevel_with_foreign_parent(
+        "Foreign Pre-Commit Child",
+        "org.wprs.e2e.foreign.child_pre",
+        &imported,
+    );
+    let c_pre_xdg_id = c_pre.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "C_pre initial configure arrives", |h| {
+        h.extra_apps[importer_idx]
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == c_pre_xdg_id)
+    });
+    let c_pre_serial = h.extra_apps[importer_idx]
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == c_pre_xdg_id)
+        .unwrap()
+        .serial;
+    let c_pre_frame = make_pattern_frame(100, 64, 59);
+    let c_pre_buf = h.extra_apps[importer_idx].create_shm_buffer(
+        100,
+        64,
+        wl_shm::Format::Argb8888,
+        &c_pre_frame,
+    );
+    c_pre.xdg_surface.ack_configure(c_pre_serial);
+    c_pre.xdg_surface.set_window_geometry(0, 0, 100, 64);
+    c_pre.surface.attach(Some(&c_pre_buf.wl_buffer), 0, 0);
+    c_pre.surface.damage_buffer(0, 0, 100, 64);
+    c_pre.surface.commit();
+    h.extra_apps[importer_idx].flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost observes C_pre mapped with cross-client parent P",
+        |h| {
+            let Some(p_idx) = find_host_idx(h, "org.wprs.e2e.foreign.parent") else {
+                return false;
+            };
+            let Some(c_idx) = find_host_idx(h, "org.wprs.e2e.foreign.child_pre") else {
+                return false;
+            };
+            h.host
+                .toplevel_buffer(c_idx)
+                .is_some_and(|b| b.pixels == c_pre_frame)
+                && h.host.toplevel_parent_surface_id(c_idx)
+                    == Some(h.host.toplevel_surface_id(p_idx))
+        },
+    );
+
+    // 4. Detach and reconnect `wprsc` on a fresh MockHost: both `C_live`
+    //    (created before `P`) and `C_pre` must deterministically restore
+    //    `set_parent(Some(P_host))`.
+    h.disconnect_client();
+    h.reconnect_client_on_fresh_host(ClientOptions::default());
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "Reconnect restores cross-client parent for both C_live and C_pre",
+        |h| {
+            let Some(p_idx) = find_host_idx(h, "org.wprs.e2e.foreign.parent") else {
+                return false;
+            };
+            let Some(cl_idx) = find_host_idx(h, "org.wprs.e2e.foreign.child_live") else {
+                return false;
+            };
+            let Some(cp_idx) = find_host_idx(h, "org.wprs.e2e.foreign.child_pre") else {
+                return false;
+            };
+            let parent_sid = h.host.toplevel_surface_id(p_idx);
+            h.host.toplevel_parent_surface_id(cl_idx).as_ref() == Some(&parent_sid)
+                && h.host.toplevel_parent_surface_id(cp_idx).as_ref() == Some(&parent_sid)
+        },
+    );
+
+    // 5. Revoking export on Client A sends `zxdg_imported_v2.destroyed` to
+    //    Client B and clears `parent` on BOTH `C_live` and `C_pre` on MockHost.
+    exported.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "Export revocation delivers destroyed and clears both children on host",
+        |h| {
+            let Some(cl_idx) = find_host_idx(h, "org.wprs.e2e.foreign.child_live") else {
+                return false;
+            };
+            let Some(cp_idx) = find_host_idx(h, "org.wprs.e2e.foreign.child_pre") else {
+                return false;
+            };
+            h.extra_apps[importer_idx]
+                .state
+                .imported_destroyed
+                .contains(&imported_id)
+                && h.host.toplevel_parent_surface_id(cl_idx).is_none()
+                && h.host.toplevel_parent_surface_id(cp_idx).is_none()
+        },
+    );
+
+    // 6. Importing the revoked handle immediately delivers `destroyed`.
+    let late_import = h.extra_apps[importer_idx].import_toplevel(handle);
+    let late_id = late_import.id();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "Importing revoked handle receives destroyed",
+        |h| {
+            h.extra_apps[importer_idx]
+                .state
+                .imported_destroyed
+                .contains(&late_id)
+        },
+    );
+
+    late_import.destroy();
+    imported.destroy();
+    c_pre.destroy();
+    c_live.destroy();
+    parent.destroy();
+    h.extra_apps[importer_idx].flush();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "all foreign test windows torn down", |h| {
+        h.host.toplevel_count() == 0
+    });
+    assert!(h.app.protocol_error().is_none());
+    assert!(h.extra_apps[importer_idx].protocol_error().is_none());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_xdg_foreign_v2_importer_destroy_and_abrupt_exporter_disconnect_clear_host_parent() {
+    let mut h = E2eHarness::with_default_options("xdg-foreign-v2-teardown");
+    let exporter_idx = h.add_extra_remote_app();
+
+    let find_host_idx = |h: &E2eHarness, app_id: &str| -> Option<usize> {
+        (0..h.host.toplevel_count())
+            .find(|&idx| h.host.toplevel_app_id(idx).as_deref() == Some(app_id))
+    };
+
+    // Exporter (extra_apps[0]) creates and maps parent P.
+    let p = h.extra_apps[exporter_idx].create_toplevel(
+        "Disconnecting Parent",
+        "org.wprs.e2e.foreign.dc_parent",
+        None,
+    );
+    let p_xdg_id = p.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "P initial configure arrives", |h| {
+        h.extra_apps[exporter_idx]
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == p_xdg_id)
+    });
+    let p_serial = h.extra_apps[exporter_idx]
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == p_xdg_id)
+        .unwrap()
+        .serial;
+    let p_frame = make_pattern_frame(140, 100, 61);
+    let p_buf =
+        h.extra_apps[exporter_idx].create_shm_buffer(140, 100, wl_shm::Format::Argb8888, &p_frame);
+    p.xdg_surface.ack_configure(p_serial);
+    p.xdg_surface.set_window_geometry(0, 0, 140, 100);
+    p.surface.attach(Some(&p_buf.wl_buffer), 0, 0);
+    p.surface.damage_buffer(0, 0, 140, 100);
+    p.surface.commit();
+    h.extra_apps[exporter_idx].flush();
+    h.pump_until(DEFAULT_TIMEOUT, "P rendered on host", |h| {
+        find_host_idx(h, "org.wprs.e2e.foreign.dc_parent")
+            .and_then(|idx| h.host.toplevel_buffer(idx))
+            .is_some_and(|b| b.pixels == p_frame)
+    });
+
+    let exported = h.extra_apps[exporter_idx].export_toplevel(&p.surface);
+    let exported_id = exported.id();
+    h.pump_until(DEFAULT_TIMEOUT, "handle arrives on exporter", |h| {
+        h.extra_apps[exporter_idx]
+            .state
+            .exported_handles
+            .iter()
+            .any(|(id, _)| *id == exported_id)
+    });
+    let handle = h.extra_apps[exporter_idx]
+        .state
+        .exported_handles
+        .iter()
+        .find_map(|(id, handle)| (*id == exported_id).then(|| handle.clone()))
+        .unwrap();
+
+    // Importer (`h.app`) creates two children C1 and C2 and imports the handle
+    // twice (`imp1` -> `C1`, `imp2` -> `C2`).
+    let c1_frame = make_pattern_frame(100, 80, 67);
+    let (c1, _c1_buf) = map_initial_toplevel(
+        &mut h,
+        "Child 1",
+        "org.wprs.e2e.foreign.dc_c1",
+        None,
+        100,
+        80,
+        &c1_frame,
+    );
+    let c2_frame = make_pattern_frame(100, 80, 71);
+    let (c2, _c2_buf) = map_initial_toplevel(
+        &mut h,
+        "Child 2",
+        "org.wprs.e2e.foreign.dc_c2",
+        None,
+        100,
+        80,
+        &c2_frame,
+    );
+
+    let imp1 = h.app.import_toplevel(handle.clone());
+    let imp2 = h.app.import_toplevel(handle);
+    let imp2_id = imp2.id();
+    imp1.set_parent_of(&c1.surface);
+    imp2.set_parent_of(&c2.surface);
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost observes both C1 and C2 parented to P",
+        |h| {
+            let Some(p_idx) = find_host_idx(h, "org.wprs.e2e.foreign.dc_parent") else {
+                return false;
+            };
+            let Some(c1_idx) = find_host_idx(h, "org.wprs.e2e.foreign.dc_c1") else {
+                return false;
+            };
+            let Some(c2_idx) = find_host_idx(h, "org.wprs.e2e.foreign.dc_c2") else {
+                return false;
+            };
+            let p_sid = h.host.toplevel_surface_id(p_idx);
+            h.host.toplevel_parent_surface_id(c1_idx).as_ref() == Some(&p_sid)
+                && h.host.toplevel_parent_surface_id(c2_idx).as_ref() == Some(&p_sid)
+        },
+    );
+
+    // 1. Destroying `imp1` clears ONLY `C1`'s parent on MockHost while `C2`
+    //    stays parented to `P`.
+    imp1.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "Destroying imp1 clears C1 parent while leaving C2 parented",
+        |h| {
+            let Some(p_idx) = find_host_idx(h, "org.wprs.e2e.foreign.dc_parent") else {
+                return false;
+            };
+            let Some(c1_idx) = find_host_idx(h, "org.wprs.e2e.foreign.dc_c1") else {
+                return false;
+            };
+            let Some(c2_idx) = find_host_idx(h, "org.wprs.e2e.foreign.dc_c2") else {
+                return false;
+            };
+            h.host.toplevel_parent_surface_id(c1_idx).is_none()
+                && h.host.toplevel_parent_surface_id(c2_idx)
+                    == Some(h.host.toplevel_surface_id(p_idx))
+        },
+    );
+
+    // 2. Abruptly disconnect exporter client: `imp2` receives `destroyed`,
+    //    `P` is removed on MockHost, and `C2`'s parent clears to `None`.
+    drop(exported);
+    drop(p);
+    drop(p_buf);
+    h.extra_apps.remove(exporter_idx);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "Abrupt exporter disconnect notifies imp2, removes P, and clears C2 parent",
+        |h| {
+            let Some(c2_idx) = find_host_idx(h, "org.wprs.e2e.foreign.dc_c2") else {
+                return false;
+            };
+            find_host_idx(h, "org.wprs.e2e.foreign.dc_parent").is_none()
+                && h.app.state.imported_destroyed.contains(&imp2_id)
+                && h.host.toplevel_parent_surface_id(c2_idx).is_none()
+        },
+    );
+
+    imp2.destroy();
+    c2.destroy();
+    c1.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "remaining windows torn down", |h| {
+        h.host.toplevel_count() == 0
+    });
+    assert!(h.app.protocol_error().is_none());
+}

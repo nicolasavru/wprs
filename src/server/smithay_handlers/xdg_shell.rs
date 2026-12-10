@@ -71,6 +71,7 @@ use crate::serialization::xdg_shell::XdgToplevelState;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
 use crate::server::proto_conv::ClientIdExt;
+use crate::server::proto_conv::ClientSurfaceExt;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::TryFromSmithay;
@@ -108,7 +109,8 @@ pub fn set_xdg_toplevel_attributes(
     toplevel_state.parent = toplevel_attributes
         .parent
         .as_ref()
-        .map(WlSurfaceId::from_surface);
+        .filter(|parent| parent.is_alive())
+        .and_then(|parent| ClientSurface::from_surface(parent).ok());
     toplevel_state.title.clone_from(&toplevel_attributes.title);
     toplevel_state
         .app_id
@@ -128,6 +130,54 @@ pub fn set_xdg_toplevel_attributes(
 }
 
 impl WprsServerState {
+    pub(crate) fn sync_toplevel_parent(&mut self, toplevel: &ToplevelSurface) {
+        let surface = toplevel.wl_surface();
+        if !surface.is_alive() {
+            return;
+        }
+        let Some(client) = surface.client() else {
+            return;
+        };
+        let desired_parent = toplevel
+            .parent()
+            .filter(Resource::is_alive)
+            .and_then(|parent| ClientSurface::from_surface(&parent).ok());
+        let surface_id = WlSurfaceId::from_surface(surface);
+        let is_committed = self
+            .active_session()
+            .is_some_and(|session| session.is_surface_committed(surface_id));
+
+        let changed = compositor::with_states(surface, |surface_data| {
+            let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
+                return false;
+            };
+            let mut tracked = locked_state.0.lock().unwrap();
+            let Some(Role::XdgToplevel(toplevel_state)) = &mut tracked.state.role else {
+                return false;
+            };
+            if toplevel_state.parent == desired_parent {
+                return false;
+            }
+            toplevel_state.parent = desired_parent;
+            if !is_committed {
+                tracked.dirty = true;
+            }
+            true
+        });
+
+        if changed && is_committed {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::Toplevel(ToplevelRequest {
+                    surface: ClientSurface {
+                        client: serialization::ClientId::from_client(&client),
+                        surface: surface_id,
+                    },
+                    payload: ToplevelRequestPayload::SetParent(desired_parent),
+                })));
+        }
+    }
+
     fn send_toplevel_request(&self, toplevel: &ToplevelSurface, payload: ToplevelRequestPayload) {
         let surface = toplevel.wl_surface();
         let Some(client) = surface.client() else {
@@ -355,6 +405,7 @@ impl XdgShellHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn toplevel_destroyed(&mut self, toplevel: ToplevelSurface) {
+        self.on_xdg_foreign_surface_destroyed(WlSurfaceId::from_surface(toplevel.wl_surface()));
         self.on_xdg_dialog_toplevel_destroyed(toplevel.xdg_toplevel());
         let surface_obj_id = toplevel.wl_surface().id();
         if self
@@ -517,6 +568,13 @@ impl XdgShellHandler for WprsServerState {
     }
 
     fn ack_configure(&mut self, _surface: wl_surface::WlSurface, _configure: Configure) {}
+
+    #[instrument(skip(self), level = "debug")]
+    fn parent_changed(&mut self, surface: ToplevelSurface) {
+        let surface_id = WlSurfaceId::from_surface(surface.wl_surface());
+        self.xdg_foreign_state.detach_child(surface_id);
+        self.sync_toplevel_parent(&surface);
+    }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
         self.update_state_and_send_toplevel_request(

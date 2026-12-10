@@ -158,6 +158,12 @@ use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
 use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
 use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1;
+use smithay_client_toolkit::reexports::protocols::xdg::foreign::zv2::client::zxdg_exported_v2;
+use smithay_client_toolkit::reexports::protocols::xdg::foreign::zv2::client::zxdg_exported_v2::ZxdgExportedV2;
+use smithay_client_toolkit::reexports::protocols::xdg::foreign::zv2::client::zxdg_exporter_v2::ZxdgExporterV2;
+use smithay_client_toolkit::reexports::protocols::xdg::foreign::zv2::client::zxdg_imported_v2;
+use smithay_client_toolkit::reexports::protocols::xdg::foreign::zv2::client::zxdg_imported_v2::ZxdgImportedV2;
+use smithay_client_toolkit::reexports::protocols::xdg::foreign::zv2::client::zxdg_importer_v2::ZxdgImporterV2;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup::XdgPopup;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
@@ -633,6 +639,12 @@ pub struct AppClientState {
     toplevel_tag_manager: Option<XdgToplevelTagManagerV1>,
     xdg_dialog_global: Option<(u32, u32)>,
     xdg_wm_dialog: Option<XdgWmDialogV1>,
+    xdg_exporter_global: Option<(u32, u32)>,
+    xdg_exporter: Option<ZxdgExporterV2>,
+    xdg_importer_global: Option<(u32, u32)>,
+    xdg_importer: Option<ZxdgImporterV2>,
+    pub exported_handles: Vec<(ObjectId, String)>,
+    pub imported_destroyed: Vec<ObjectId>,
     xdg_activation: Option<XdgActivationV1>,
     content_type_manager: Option<WpContentTypeManagerV1>,
     alpha_modifier: Option<WpAlphaModifierV1>,
@@ -778,6 +790,8 @@ impl AppClientState {
             && self.toplevel_icon_global.is_some()
             && self.toplevel_tag_manager.is_some()
             && self.xdg_wm_dialog.is_some()
+            && self.xdg_exporter.is_some()
+            && self.xdg_importer.is_some()
             && self.xdg_activation.is_some()
             && self.content_type_manager.is_some()
             && self.alpha_modifier.is_some()
@@ -934,6 +948,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 "xdg_wm_dialog_v1" => {
                     state.xdg_dialog_global = Some((name, version));
                     state.xdg_wm_dialog = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "zxdg_exporter_v2" => {
+                    state.xdg_exporter_global = Some((name, version));
+                    state.xdg_exporter = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "zxdg_importer_v2" => {
+                    state.xdg_importer_global = Some((name, version));
+                    state.xdg_importer = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "wp_single_pixel_buffer_manager_v1" => {
                     state.single_pixel_buffer_manager =
@@ -1151,6 +1173,60 @@ impl Dispatch<XdgDialogV1, ()> for AppClientState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<ZxdgExporterV2, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZxdgExporterV2,
+        _event: <ZxdgExporterV2 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZxdgExportedV2, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZxdgExportedV2,
+        event: <ZxdgExportedV2 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zxdg_exported_v2::Event::Handle { handle } = event {
+            state.exported_handles.push((proxy.id(), handle));
+        }
+    }
+}
+
+impl Dispatch<ZxdgImporterV2, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZxdgImporterV2,
+        _event: <ZxdgImporterV2 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZxdgImportedV2, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZxdgImportedV2,
+        event: <ZxdgImportedV2 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zxdg_imported_v2::Event::Destroyed = event {
+            state.imported_destroyed.push(proxy.id());
+        }
     }
 }
 
@@ -3822,6 +3898,76 @@ impl RemoteApp {
 
     pub fn xdg_dialog_global_version(&self) -> Option<u32> {
         self.state.xdg_dialog_global.map(|(_, version)| version)
+    }
+
+    pub fn xdg_exporter_global_version(&self) -> Option<u32> {
+        self.state.xdg_exporter_global.map(|(_, version)| version)
+    }
+
+    pub fn xdg_importer_global_version(&self) -> Option<u32> {
+        self.state.xdg_importer_global.map(|(_, version)| version)
+    }
+
+    pub fn export_toplevel(&self, surface: &WlSurface) -> ZxdgExportedV2 {
+        let exporter = self
+            .state
+            .xdg_exporter
+            .as_ref()
+            .expect("Remote app does not have a bound zxdg_exporter_v2.");
+        let exported = exporter.export_toplevel(surface, &self.qh, ());
+        self.conn
+            .flush()
+            .expect("Failed to flush zxdg_exporter_v2.export_toplevel.");
+        exported
+    }
+
+    pub fn import_toplevel(&self, handle: String) -> ZxdgImportedV2 {
+        let importer = self
+            .state
+            .xdg_importer
+            .as_ref()
+            .expect("Remote app does not have a bound zxdg_importer_v2.");
+        let imported = importer.import_toplevel(handle, &self.qh, ());
+        self.conn
+            .flush()
+            .expect("Failed to flush zxdg_importer_v2.import_toplevel.");
+        imported
+    }
+
+    pub fn create_toplevel_with_foreign_parent(
+        &self,
+        title: &str,
+        app_id: &str,
+        imported_parent: &ZxdgImportedV2,
+    ) -> AppToplevel {
+        let compositor = self
+            .state
+            .compositor
+            .as_ref()
+            .expect("Remote app has not bound wl_compositor.");
+        let xdg_wm_base = self
+            .state
+            .xdg_wm_base
+            .as_ref()
+            .expect("Remote app has not bound xdg_wm_base.");
+        let surface = compositor.create_surface(&self.qh, ());
+        let xdg_surface = xdg_wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let xdg_id = xdg_surface.id();
+        let xdg_toplevel = xdg_surface.get_toplevel(&self.qh, xdg_id);
+        xdg_toplevel.set_title(title.to_string());
+        xdg_toplevel.set_app_id(app_id.to_string());
+        imported_parent.set_parent_of(&surface);
+        surface.commit();
+        self.conn
+            .flush()
+            .expect("Failed to flush foreign-parented toplevel creation.");
+
+        AppToplevel {
+            surface,
+            xdg_surface,
+            xdg_toplevel,
+            decoration: None,
+        }
     }
 
     pub fn get_xdg_dialog(&self, toplevel: &AppToplevel) -> XdgDialogV1 {

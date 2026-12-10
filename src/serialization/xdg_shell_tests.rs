@@ -89,8 +89,46 @@ fn test_dialog_hint_default_and_wire_roundtrip() {
     }
 
     let state = XdgToplevelState {
-        parent: Some(WlSurfaceId(10)),
+        parent: Some(ClientSurface {
+            client: ClientId(5),
+            surface: WlSurfaceId(10),
+        }),
         dialog_hint: DialogHint::Modal,
+        ..Default::default()
+    };
+    let state_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&state).unwrap();
+    let decoded_state =
+        rkyv::from_bytes::<XdgToplevelState, rkyv::rancor::Error>(&state_bytes).unwrap();
+    assert_eq!(decoded_state, state);
+}
+
+#[test]
+fn test_toplevel_set_parent_cross_client_wire_roundtrip() {
+    let foreign_parent = ClientSurface {
+        client: ClientId(2),
+        surface: WlSurfaceId(77),
+    };
+    let child_surface = ClientSurface {
+        client: ClientId(9),
+        surface: WlSurfaceId(101),
+    };
+    let set_parent = Request::Toplevel(ToplevelRequest {
+        surface: child_surface,
+        payload: ToplevelRequestPayload::SetParent(Some(foreign_parent)),
+    });
+    let clear_parent = Request::Toplevel(ToplevelRequest {
+        surface: child_surface,
+        payload: ToplevelRequestPayload::SetParent(None),
+    });
+
+    for req in [set_parent, clear_parent] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, req);
+    }
+
+    let state = XdgToplevelState {
+        parent: Some(foreign_parent),
         ..Default::default()
     };
     let state_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&state).unwrap();

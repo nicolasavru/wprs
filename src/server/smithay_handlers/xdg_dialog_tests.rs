@@ -357,7 +357,13 @@ fn test_xdg_dialog_v1_lifecycle_pre_commit_live_dedup_destroy_recreate_inert_and
                 let Some(Role::XdgToplevel(tl)) = &st.role else {
                     panic!("Expected XdgToplevel role on surf_modal, got {:?}", st.role);
                 };
-                assert_eq!(tl.parent, Some(sid_parent));
+                assert_eq!(
+                    tl.parent,
+                    Some(ClientSurface {
+                        client: surface.client,
+                        surface: sid_parent,
+                    })
+                );
                 assert_eq!(tl.dialog_hint, DialogHint::Modal);
                 Some(surface.client)
             },

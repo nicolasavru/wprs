@@ -39,7 +39,9 @@ use crate::sharding_compression::CompressedShards;
 use crate::sharding_compression::ShardingCompressor;
 use crate::vec4u8::Vec4u8s;
 
-#[derive(Archive, Deserialize, Serialize, Debug, Copy, Clone, Hash, Eq, PartialEq)]
+#[derive(
+    Archive, Deserialize, Serialize, Debug, Copy, Clone, Hash, Eq, PartialEq, Ord, PartialOrd,
+)]
 pub struct WlSurfaceId(pub u64);
 
 impl WlSurfaceId {

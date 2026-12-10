@@ -51,6 +51,7 @@ impl WprsClientState {
         self.remove_idle_inhibitors_for_client(client);
         self.remove_keyboard_shortcuts_inhibit_for_client(client);
         self.input.clear_cursor_for_client(client);
+        self.clear_toplevel_children_of_client(client);
         if let Some(mut remote_client) = self.remote_display.clients.remove(&client) {
             let mut surface_ids: Vec<WlSurfaceId> =
                 remote_client.surfaces.keys().copied().collect();
@@ -60,9 +61,7 @@ impl WprsClientState {
                     surface.clear_host_alpha_modifier();
                     surface.clear_host_background_effect();
                     if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
-                        if toplevel.parent.take().is_some() {
-                            toplevel.local_window.set_parent(None);
-                        }
+                        toplevel.apply_parent_update(None, None);
                         toplevel.clear_host_dialog();
                     }
                 }
