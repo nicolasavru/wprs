@@ -106,6 +106,8 @@ use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_t
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1 as ServerToplevelIconManager;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_v1 as server_icon;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_v1::XdgToplevelIconV1 as ServerToplevelIcon;
+use smithay::reexports::wayland_protocols::xdg::toplevel_tag::v1::server::xdg_toplevel_tag_manager_v1 as server_tag_mgr;
+use smithay::reexports::wayland_protocols::xdg::toplevel_tag::v1::server::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1 as ServerToplevelTagManager;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1 as server_wlr_dc_device;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1 as ServerWlrDcDevice;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1 as server_wlr_dc_mgr;
@@ -194,6 +196,8 @@ use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::TransferId;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell;
+use crate::serialization::xdg_shell::ToplevelRequest;
+use crate::serialization::xdg_shell::ToplevelRequestPayload;
 
 struct DummyClientData;
 impl ClientData for DummyClientData {
@@ -451,6 +455,20 @@ enum HostAlphaModifierLifecycleReq {
     WlSurfaceDestroy(u32),
 }
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum HostToplevelTagReq {
+    SetTag {
+        surface_id: u32,
+        tag: String,
+    },
+    SetDescription {
+        surface_id: u32,
+        description: String,
+    },
+    ManagerDestroy,
+    WlSurfaceCommit(u32),
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum HostKeyboardShortcutsInhibitLifecycleReq {
     Create { surface_id: u32, seat_id: u32 },
@@ -505,6 +523,9 @@ struct MockHostState {
     am_global: Option<ServerGlobalId>,
     am_proxies: Vec<(u32, ServerAlphaModifierSurface)>,
     am_lifecycle: Vec<HostAlphaModifierLifecycleReq>,
+    toplevel_tag_global: Option<ServerGlobalId>,
+    toplevel_tag_reqs: Vec<HostToplevelTagReq>,
+    toplevel_titles: Vec<(u32, String)>,
     regions_created: usize,
     regions_destroyed: usize,
     cursor_set_has_surface: Vec<bool>,
@@ -994,6 +1015,9 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                 state
                     .am_lifecycle
                     .push(HostAlphaModifierLifecycleReq::WlSurfaceCommit(surface_id));
+                state
+                    .toplevel_tag_reqs
+                    .push(HostToplevelTagReq::WlSurfaceCommit(surface_id));
                 if let Some(buf) = state.pending_buffers.remove(&surface_id) {
                     state.committed_buffers.push((
                         surface_id,
@@ -1310,6 +1334,9 @@ impl ServerDispatch<ServerXdgToplevel, u32> for MockHostState {
         _data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
+            server_xdg_toplevel::Request::SetTitle { title } => {
+                state.toplevel_titles.push((surface_id, title));
+            },
             server_xdg_toplevel::Request::ShowWindowMenu { serial, x, y, .. } => {
                 state.xdg_reqs.push(HostXdgReq::ToplevelShowWindowMenu {
                     surface_id,
@@ -2113,6 +2140,58 @@ impl GlobalDispatch<ServerAlphaModifierManager, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ServerToplevelTagManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerToplevelTagManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerToplevelTagManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerToplevelTagManager,
+        request: server_tag_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_tag_mgr::Request::SetToplevelTag { toplevel, tag } => {
+                let surface_id = *toplevel.data::<u32>().unwrap();
+                state
+                    .toplevel_tag_reqs
+                    .push(HostToplevelTagReq::SetTag { surface_id, tag });
+            },
+            server_tag_mgr::Request::SetToplevelDescription {
+                toplevel,
+                description,
+            } => {
+                let surface_id = *toplevel.data::<u32>().unwrap();
+                state
+                    .toplevel_tag_reqs
+                    .push(HostToplevelTagReq::SetDescription {
+                        surface_id,
+                        description,
+                    });
+            },
+            server_tag_mgr::Request::Destroy => {
+                state
+                    .toplevel_tag_reqs
+                    .push(HostToplevelTagReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
 impl ServerDispatch<ServerAlphaModifierManager, ()> for MockHostState {
     fn request(
         state: &mut Self,
@@ -2680,6 +2759,7 @@ impl ClientDndHarness {
             false,
             advertise_system_bell,
             false,
+            false,
             7,
             false,
         );
@@ -2702,6 +2782,7 @@ impl ClientDndHarness {
         advertise_keyboard_shortcuts_inhibit: bool,
         advertise_system_bell: bool,
         advertise_alpha_modifier: bool,
+        advertise_toplevel_tag: bool,
         seat_version: u32,
         advertise_touch: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>, Vec<bool>) {
@@ -2759,6 +2840,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerSystemBell, _>(1, ()));
         let am_global = advertise_alpha_modifier
             .then(|| dh.create_global::<MockHostState, ServerAlphaModifierManager, _>(1, ()));
+        let toplevel_tag_global = advertise_toplevel_tag
+            .then(|| dh.create_global::<MockHostState, ServerToplevelTagManager, _>(1, ()));
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 1);
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 2);
 
@@ -2778,6 +2861,7 @@ impl ClientDndHarness {
             ksi_global,
             sb_global,
             am_global,
+            toplevel_tag_global,
             ..Default::default()
         };
 
@@ -2870,6 +2954,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             seat_version,
             advertise_touch,
         );
@@ -2890,6 +2975,7 @@ impl ClientDndHarness {
             false,
             false,
             advertise_keyboard_shortcuts_inhibit,
+            false,
             false,
             false,
             7,
@@ -2914,6 +3000,30 @@ impl ClientDndHarness {
             false,
             false,
             advertise_alpha_modifier,
+            false,
+            7,
+            false,
+        )
+        .0
+    }
+
+    fn new_with_toplevel_tag(advertise_toplevel_tag: bool) -> Self {
+        Self::new_with_options_and_seat(
+            HostDataControlMode::None,
+            5,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            advertise_toplevel_tag,
             7,
             false,
         )
@@ -3244,6 +3354,24 @@ impl ClientDndHarness {
 
     fn remove_alpha_modifier_global(&mut self) {
         if let Some(global) = self.host.am_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
+    fn publish_toplevel_tag_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerToplevelTagManager, _>(1, ());
+        self.host.toplevel_tag_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_toplevel_tag_global(&mut self) {
+        if let Some(global) = self.host.toplevel_tag_global.take() {
             self.display.handle().remove_global::<MockHostState>(global);
             self.sync();
             self.sync();
@@ -9037,5 +9165,407 @@ fn test_wprsc_alpha_modifier_missing_global_and_dynamic_global_lifecycle() {
             },
             HostAlphaModifierLifecycleReq::WlSurfaceCommit(proto_b),
         ]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_toplevel_tag_v1_create_live_clear_dedup_title_prefix_and_drop_wire() {
+    let mut h = ClientDndHarness::new_with_toplevel_tag(true);
+    h.client.title_prefix = "[remote] ".to_string();
+    assert!(h.client.globals.toplevel_tag_manager.is_some());
+    let client_id = ClientId(1);
+    let sid_a = WlSurfaceId(2200);
+    let sid_b = WlSurfaceId(2201);
+    let cs_a = ClientSurface {
+        client: client_id,
+        surface: sid_a,
+    };
+    let cs_b = ClientSurface {
+        client: client_id,
+        surface: sid_b,
+    };
+
+    // 1. Initial toplevel A carries pre-commit tag/description and title:
+    //    `set_toplevel_tag` and `set_toplevel_description` must arrive strictly
+    //    before the initial `wl_surface.commit()`, untouched by `title_prefix`.
+    h.host.toplevel_tag_reqs.clear();
+    h.host.toplevel_titles.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_a,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                sid_a,
+                Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+                    title: Some("Preferences".to_string()),
+                    tag: Some("settings".to_string()),
+                    description: Some("Application Settings".to_string()),
+                    ..Default::default()
+                })),
+            )),
+        })));
+    h.sync();
+
+    let proto_a = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&sid_a)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h.host.toplevel_titles,
+        vec![(proto_a, "[remote] Preferences".to_string())]
+    );
+    assert_eq!(
+        h.host.toplevel_tag_reqs,
+        vec![
+            HostToplevelTagReq::SetTag {
+                surface_id: proto_a,
+                tag: "settings".to_string(),
+            },
+            HostToplevelTagReq::SetDescription {
+                surface_id: proto_a,
+                description: "Application Settings".to_string(),
+            },
+            HostToplevelTagReq::WlSurfaceCommit(proto_a),
+        ]
+    );
+
+    // 2. Initial toplevel B has no tag/description: emits zero tag requests on
+    //    creation, and clearing a never-set tag/description emits zero requests
+    //    and zero `wl_surface.commit()`.
+    h.host.toplevel_tag_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_b,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                sid_b,
+                Some(wayland::Role::XdgToplevel(Default::default())),
+            )),
+        })));
+    h.sync();
+    let proto_b = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&sid_b)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h.host.toplevel_tag_reqs,
+        vec![HostToplevelTagReq::WlSurfaceCommit(proto_b)]
+    );
+
+    h.host.toplevel_tag_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            surface: cs_b,
+            payload: ToplevelRequestPayload::SetTag(None),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            surface: cs_b,
+            payload: ToplevelRequestPayload::SetDescription(Some(String::new())),
+        })));
+    h.sync();
+    assert!(
+        h.host.toplevel_tag_reqs.is_empty(),
+        "Clearing never-set tag/description must emit zero Wayland requests or commits: {:?}",
+        h.host.toplevel_tag_reqs
+    );
+
+    // 3. Live `SetTag`/`SetDescription` updates apply immediately with zero
+    //    unsolicited `wl_surface.commit()`, deduplicate repeats (including a
+    //    subsequent `SurfaceRequestPayload::Commit` carrying the same values),
+    //    and clear via `""` only when previously applied.
+    h.host.toplevel_tag_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            surface: cs_a,
+            payload: ToplevelRequestPayload::SetTag(Some("settings".to_string())),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            surface: cs_a,
+            payload: ToplevelRequestPayload::SetDescription(Some(
+                "Application Settings".to_string(),
+            )),
+        })));
+    h.sync();
+    assert!(
+        h.host.toplevel_tag_reqs.is_empty(),
+        "Identical live tag/description updates must be deduplicated."
+    );
+
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            surface: cs_a,
+            payload: ToplevelRequestPayload::SetTag(Some("e-mail composer".to_string())),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            surface: cs_a,
+            payload: ToplevelRequestPayload::SetDescription(Some("Compose E-Mail".to_string())),
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.toplevel_tag_reqs,
+        vec![
+            HostToplevelTagReq::SetTag {
+                surface_id: proto_a,
+                tag: "e-mail composer".to_string(),
+            },
+            HostToplevelTagReq::SetDescription {
+                surface_id: proto_a,
+                description: "Compose E-Mail".to_string(),
+            },
+        ]
+    );
+
+    // Subsequent `SurfaceRequestPayload::Commit` with matching tag/description
+    // skips redundant tag requests.
+    h.host.toplevel_tag_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_a,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                sid_a,
+                Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+                    title: Some("Preferences".to_string()),
+                    tag: Some("e-mail composer".to_string()),
+                    description: Some("Compose E-Mail".to_string()),
+                    ..Default::default()
+                })),
+            )),
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.toplevel_tag_reqs,
+        vec![HostToplevelTagReq::WlSurfaceCommit(proto_a)]
+    );
+
+    // Clear emits `""` once without unsolicited commit; repeating `None` is a
+    // no-op.
+    h.host.toplevel_tag_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            surface: cs_a,
+            payload: ToplevelRequestPayload::SetTag(None),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            surface: cs_a,
+            payload: ToplevelRequestPayload::SetTag(None),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            surface: cs_a,
+            payload: ToplevelRequestPayload::SetDescription(None),
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.toplevel_tag_reqs,
+        vec![
+            HostToplevelTagReq::SetTag {
+                surface_id: proto_a,
+                tag: String::new(),
+            },
+            HostToplevelTagReq::SetDescription {
+                surface_id: proto_a,
+                description: String::new(),
+            },
+        ]
+    );
+
+    // 4. Dropping `WprsClientState` destroys `HostToplevelTagManager` cleanly.
+    h.host.toplevel_tag_reqs.clear();
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+    drop(client);
+    let _ = conn.flush();
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    assert_eq!(
+        host.toplevel_tag_reqs,
+        vec![HostToplevelTagReq::ManagerDestroy]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_toplevel_tag_v1_missing_global_and_dynamic_remove_readd_wire() {
+    let mut h = ClientDndHarness::new_with_toplevel_tag(false);
+    assert!(h.client.globals.toplevel_tag_manager.is_none());
+    let client_a = ClientId(1);
+    let client_b = ClientId(2);
+    let sid_a = WlSurfaceId(2300);
+    let sid_b = WlSurfaceId(2301);
+    let cs_a = ClientSurface {
+        client: client_a,
+        surface: sid_a,
+    };
+    let cs_b = ClientSurface {
+        client: client_b,
+        surface: sid_b,
+    };
+
+    // 1. Missing global: creating toplevels with tags and sending live updates
+    //    is a clean no-op while preserving desired state.
+    h.host.toplevel_tag_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_a,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_a,
+                sid_a,
+                Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+                    tag: Some("settings".to_string()),
+                    description: Some("Settings".to_string()),
+                    ..Default::default()
+                })),
+            )),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cs_b,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_b,
+                sid_b,
+                Some(wayland::Role::XdgToplevel(Default::default())),
+            )),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            surface: cs_a,
+            payload: ToplevelRequestPayload::SetTag(Some("main window".to_string())),
+        })));
+    h.sync();
+    let proto_a = h
+        .client
+        .remote_display
+        .client(&client_a)
+        .surfaces
+        .get(&sid_a)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    let proto_b = h
+        .client
+        .remote_display
+        .client(&client_b)
+        .surfaces
+        .get(&sid_b)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h.host.toplevel_tag_reqs,
+        vec![
+            HostToplevelTagReq::WlSurfaceCommit(proto_a),
+            HostToplevelTagReq::WlSurfaceCommit(proto_b),
+        ]
+    );
+
+    // 2. Dynamic global advertisement binds the manager and pushes stored
+    //    non-empty tag/description for A (and nothing for unset B), with ZERO
+    //    unsolicited `wl_surface.commit()`.
+    h.host.toplevel_tag_reqs.clear();
+    h.publish_toplevel_tag_global();
+    assert!(h.client.globals.toplevel_tag_manager.is_some());
+    assert_eq!(
+        h.host.toplevel_tag_reqs,
+        vec![
+            HostToplevelTagReq::SetTag {
+                surface_id: proto_a,
+                tag: "main window".to_string(),
+            },
+            HostToplevelTagReq::SetDescription {
+                surface_id: proto_a,
+                description: "Settings".to_string(),
+            },
+        ]
+    );
+
+    // 3. Dynamic global removal destroys the manager cleanly while preserving
+    //    desired state and resetting applied state. Live updates while absent
+    //    emit zero host tag requests.
+    h.host.toplevel_tag_reqs.clear();
+    h.remove_toplevel_tag_global();
+    assert!(h.client.globals.toplevel_tag_manager.is_none());
+    assert_eq!(
+        h.host.toplevel_tag_reqs,
+        vec![HostToplevelTagReq::ManagerDestroy]
+    );
+
+    h.host.toplevel_tag_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            surface: cs_a,
+            payload: ToplevelRequestPayload::SetTag(Some("composer".to_string())),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            surface: cs_a,
+            payload: ToplevelRequestPayload::SetDescription(None),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            surface: cs_b,
+            payload: ToplevelRequestPayload::SetDescription(Some("Secondary".to_string())),
+        })));
+    h.sync();
+    assert!(
+        h.host.toplevel_tag_reqs.is_empty(),
+        "Updates while global is removed must be clean no-ops: {:?}",
+        h.host.toplevel_tag_reqs
+    );
+
+    // 4. Dynamic re-advertisement pushes ONLY non-empty desired properties
+    //    (A's updated tag `"composer"` and B's `"Secondary"` description; NOT
+    //    A's cleared description or B's unset tag), with ZERO commits.
+    h.host.toplevel_tag_reqs.clear();
+    h.publish_toplevel_tag_global();
+    assert!(h.client.globals.toplevel_tag_manager.is_some());
+    assert!(
+        !h.host
+            .toplevel_tag_reqs
+            .iter()
+            .any(|req| matches!(req, HostToplevelTagReq::WlSurfaceCommit(_))),
+        "Re-advertisement must not emit unsolicited wl_surface.commit(): {:?}",
+        h.host.toplevel_tag_reqs
+    );
+    assert_eq!(h.host.toplevel_tag_reqs.len(), 2);
+    assert!(
+        h.host
+            .toplevel_tag_reqs
+            .contains(&HostToplevelTagReq::SetTag {
+                surface_id: proto_a,
+                tag: "composer".to_string(),
+            })
+    );
+    assert!(
+        h.host
+            .toplevel_tag_reqs
+            .contains(&HostToplevelTagReq::SetDescription {
+                surface_id: proto_b,
+                description: "Secondary".to_string(),
+            })
     );
 }

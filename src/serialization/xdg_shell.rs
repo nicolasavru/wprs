@@ -60,11 +60,26 @@ pub enum FullscreenState {
     Set(Option<u32>),
 }
 
+/// Normalizes an `xdg_toplevel_tag_v1` tag or description string to canonical
+/// wire form.
+///
+/// `xdg-toplevel-tag-v1` uses non-nullable Wayland strings, so passing `""`
+/// clears a previously set value; collapsing `""` (and any string containing an
+/// interior NUL byte, which Wayland C-strings cannot represent) to `None` keeps
+/// unset and cleared states identical across initial commits, live updates,
+/// deduplication, and reconnect sync.
+#[inline]
+pub fn normalize_toplevel_tag_string(value: String) -> Option<String> {
+    (!value.is_empty() && !value.contains('\0')).then_some(value)
+}
+
 #[derive(Debug, Default, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct XdgToplevelState {
     pub parent: Option<WlSurfaceId>,
     pub title: Option<String>,
     pub app_id: Option<String>,
+    pub tag: Option<String>,
+    pub description: Option<String>,
     pub decoration_mode: Option<DecorationMode>,
     pub maximized: Option<bool>,
     pub fullscreen: Option<FullscreenState>,
@@ -185,7 +200,7 @@ pub struct Resize {
     pub edge: u32,
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum ToplevelRequestPayload {
     Destroyed,
 
@@ -205,10 +220,19 @@ pub enum ToplevelRequestPayload {
 
     Move(Move),
     Resize(Resize),
-    ShowWindowMenu { serial: u32, location: Point<i32> },
+    ShowWindowMenu {
+        serial: u32,
+        location: Point<i32>,
+    },
+    /// Immediate `xdg_toplevel_tag_manager_v1.set_toplevel_tag` update
+    /// (`None` clears a previously set tag by sending `""` on the host).
+    SetTag(Option<String>),
+    /// Immediate `xdg_toplevel_tag_manager_v1.set_toplevel_description` update
+    /// (`None` clears a previously set description by sending `""` on the host).
+    SetDescription(Option<String>),
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct ToplevelRequest {
     pub surface: ClientSurface,
     pub payload: ToplevelRequestPayload,
@@ -236,3 +260,7 @@ pub enum PopupEvent {
     Configure(PopupConfigure),
     Done(WlSurfaceId),
 }
+
+#[cfg(test)]
+#[path = "xdg_shell_tests.rs"]
+mod tests;

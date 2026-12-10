@@ -106,6 +106,8 @@ use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_t
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_v1;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_v1::XdgToplevelIconV1;
+use smithay::reexports::wayland_protocols::xdg::toplevel_tag::v1::server::xdg_toplevel_tag_manager_v1;
+use smithay::reexports::wayland_protocols::xdg::toplevel_tag::v1::server::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1;
@@ -276,6 +278,10 @@ pub struct HostSurfaceRecord {
     pub has_alpha_modifier_state: bool,
     pub has_fractional_scale: bool,
     pub toplevel_icon: Option<ToplevelIcon>,
+    pub toplevel_tag: Option<String>,
+    pub toplevel_description: Option<String>,
+    pub tag_set_before_initial_commit: bool,
+    pub description_set_before_initial_commit: bool,
 }
 
 #[derive(Default)]
@@ -616,6 +622,7 @@ pub struct MockHostState {
     _fractional_scale_manager_state: Option<FractionalScaleManagerState>,
     _single_pixel_buffer_state: Option<SinglePixelBufferState>,
     toplevel_icon_global: Option<GlobalId>,
+    toplevel_tag_global: Option<GlobalId>,
     _activation_global: Option<GlobalId>,
     pointer_gestures_global: Option<GlobalId>,
     pointer_gestures_version: Option<u32>,
@@ -691,6 +698,10 @@ pub struct MockHostState {
     sb_proxies: Vec<XdgSystemBellV1>,
     pub sb_rings: Vec<Option<ObjectId>>,
     pub sb_destroyed: usize,
+    toplevel_tag_proxies: Vec<XdgToplevelTagManagerV1>,
+    pub toplevel_tag_sets: Vec<(ObjectId, String)>,
+    pub toplevel_description_sets: Vec<(ObjectId, String)>,
+    pub toplevel_tag_manager_destroyed: usize,
     pub last_pointer_button_serial: Option<u32>,
     pub cursor_events: Vec<HostCursorEvent>,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
@@ -2476,6 +2487,74 @@ impl Dispatch<XdgSystemBellV1, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<XdgToplevelTagManagerV1, ()> for MockHostState {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<XdgToplevelTagManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        state.toplevel_tag_proxies.push(mgr);
+    }
+}
+
+impl Dispatch<XdgToplevelTagManagerV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &XdgToplevelTagManagerV1,
+        request: xdg_toplevel_tag_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_toplevel_tag_manager_v1::Request::SetToplevelTag { toplevel, tag } => {
+                let surface_id = state
+                    .xdg_shell_state
+                    .get_toplevel(&toplevel)
+                    .expect("MockHost set_toplevel_tag received unknown xdg_toplevel.")
+                    .wl_surface()
+                    .id();
+                let record = state.surfaces.entry(surface_id.clone()).or_default();
+                if record.commit_count == 0 {
+                    record.tag_set_before_initial_commit = true;
+                }
+                record.toplevel_tag = (!tag.is_empty()).then(|| tag.clone());
+                state.toplevel_tag_sets.push((surface_id, tag));
+            },
+            xdg_toplevel_tag_manager_v1::Request::SetToplevelDescription {
+                toplevel,
+                description,
+            } => {
+                let surface_id = state
+                    .xdg_shell_state
+                    .get_toplevel(&toplevel)
+                    .expect("MockHost set_toplevel_description received unknown xdg_toplevel.")
+                    .wl_surface()
+                    .id();
+                let record = state.surfaces.entry(surface_id.clone()).or_default();
+                if record.commit_count == 0 {
+                    record.description_set_before_initial_commit = true;
+                }
+                record.toplevel_description =
+                    (!description.is_empty()).then(|| description.clone());
+                state
+                    .toplevel_description_sets
+                    .push((surface_id, description));
+            },
+            xdg_toplevel_tag_manager_v1::Request::Destroy => {
+                state.toplevel_tag_manager_destroyed += 1;
+                state.toplevel_tag_proxies.retain(|mgr| mgr != resource);
+            },
+            _ => {},
+        }
+    }
+}
+
 smithay::delegate_dispatch2!(MockHostState);
 
 /// Minimal Smithay mock host compositor driving the host end of `wprsc`.
@@ -2757,6 +2836,14 @@ impl MockHost {
         host
     }
 
+    pub fn with_toplevel_tag(advertise_toplevel_tag: bool) -> Self {
+        let mut host = Self::new();
+        if !advertise_toplevel_tag && let Some(global) = host.state.toplevel_tag_global.take() {
+            host.display.handle().remove_global::<MockHostState>(global);
+        }
+        host
+    }
+
     pub fn with_data_control(data_control: MockHostDataControl) -> Self {
         Self::with_options(
             data_control,
@@ -2874,6 +2961,9 @@ impl MockHost {
             toplevel_icon_global: toplevel_icon_sizes.map(|sizes| {
                 dh.create_global::<MockHostState, XdgToplevelIconManagerV1, _>(1, sizes)
             }),
+            toplevel_tag_global: Some(
+                dh.create_global::<MockHostState, XdgToplevelTagManagerV1, _>(1, ()),
+            ),
             _activation_global: advertise_xdg_activation
                 .then(|| dh.create_global::<MockHostState, XdgActivationV1, _>(1, ())),
             pointer_gestures_global: pointer_gestures_version.map(|version| {
@@ -2960,6 +3050,10 @@ impl MockHost {
             sb_proxies: Vec::new(),
             sb_rings: Vec::new(),
             sb_destroyed: 0,
+            toplevel_tag_proxies: Vec::new(),
+            toplevel_tag_sets: Vec::new(),
+            toplevel_description_sets: Vec::new(),
+            toplevel_tag_manager_destroyed: 0,
             last_pointer_button_serial: None,
             cursor_events: Vec::new(),
             surfaces: HashMap::new(),
@@ -3657,6 +3751,20 @@ impl MockHost {
             .any(|bell| bell.is_alive() && bell.client().as_ref() == Some(client))
     }
 
+    pub fn advertises_toplevel_tag(&self) -> bool {
+        self.state.toplevel_tag_global.is_some()
+    }
+
+    pub fn client_has_bound_toplevel_tag(&self, client: &Client) -> bool {
+        if self.state.toplevel_tag_global.is_none() {
+            return true;
+        }
+        self.state
+            .toplevel_tag_proxies
+            .iter()
+            .any(|mgr| mgr.is_alive() && mgr.client().as_ref() == Some(client))
+    }
+
     pub fn send_text_input_enter(&mut self, surface: &WlSurface) {
         let target_client = surface.client();
         for ti in &self.state.ti_proxies {
@@ -3836,6 +3944,38 @@ impl MockHost {
             .surfaces
             .get(&id)
             .is_some_and(|record| record.has_alpha_modifier_state)
+    }
+
+    pub fn toplevel_tag(&self, idx: usize) -> Option<String> {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .and_then(|record| record.toplevel_tag.clone())
+    }
+
+    pub fn toplevel_description(&self, idx: usize) -> Option<String> {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .and_then(|record| record.toplevel_description.clone())
+    }
+
+    pub fn toplevel_tag_set_before_initial_commit(&self, idx: usize) -> bool {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .is_some_and(|record| record.tag_set_before_initial_commit)
+    }
+
+    pub fn toplevel_description_set_before_initial_commit(&self, idx: usize) -> bool {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .is_some_and(|record| record.description_set_before_initial_commit)
     }
 
     pub fn toplevel_has_fractional_scale(&self, idx: usize) -> bool {

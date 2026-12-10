@@ -154,6 +154,7 @@ mod system_bell;
 #[cfg(test)]
 mod tests;
 mod text_input;
+mod toplevel_tag;
 mod touch;
 mod xdg_shell;
 
@@ -190,6 +191,7 @@ use subsurface::RemoteSubSurface;
 use system_bell::HostSystemBell;
 use text_input::HostTextInput;
 use text_input::HostTextInputManager;
+use toplevel_tag::HostToplevelTagManager;
 use touch::HostTouch;
 use touch::TouchTracker;
 use xdg_shell::RemoteXdgPopup;
@@ -401,6 +403,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) wp_single_pixel_buffer_manager:
         Option<SimpleGlobal<WpSinglePixelBufferManagerV1, 1>>,
     pub(crate) toplevel_icon_manager: Option<HostToplevelIconManager>,
+    pub(crate) toplevel_tag_manager: Option<HostToplevelTagManager>,
     pub(crate) xdg_activation: Option<HostXdgActivation>,
     pub(crate) cursor_shape_manager: Option<CursorShapeManager>,
     pub(crate) pointer_gestures_manager: Option<HostPointerGesturesManager>,
@@ -451,6 +454,7 @@ impl WaylandGlobals {
             .warn(loc!())
             .ok(),
             toplevel_icon_manager: HostToplevelIconManager::bind(globals, qh),
+            toplevel_tag_manager: HostToplevelTagManager::bind(globals, qh),
             xdg_activation: HostXdgActivation::bind(globals, qh),
             cursor_shape_manager: CursorShapeManager::bind(globals, qh)
                 .context(loc!(), "wp_cursor_shape_manager_v1 is not available")
@@ -494,6 +498,10 @@ impl WaylandGlobals {
         self.toplevel_icon_manager
             .as_ref()
             .map(HostToplevelIconManager::manager)
+    }
+
+    pub(crate) fn toplevel_tag_manager(&self) -> Option<&HostToplevelTagManager> {
+        self.toplevel_tag_manager.as_ref()
     }
 }
 
@@ -2249,6 +2257,52 @@ impl WprsClientState {
         // surface's desired alpha multiplier for future re-advertisement.
         self.clear_all_host_alpha_modifiers();
         self.globals.alpha_modifier_manager = None;
+    }
+
+    fn materialize_all_toplevel_tags(&mut self) {
+        let Some(manager) = self.globals.toplevel_tag_manager.as_ref() else {
+            return;
+        };
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
+                    toplevel.sync_tag(Some(manager));
+                    toplevel.sync_description(Some(manager));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn on_toplevel_tag_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.toplevel_tag_manager.is_some() {
+            return;
+        }
+        let Some(manager) =
+            HostToplevelTagManager::bind_runtime(&self.globals.registry_state, qh, name)
+        else {
+            return;
+        };
+        self.globals.toplevel_tag_manager = Some(manager);
+        self.materialize_all_toplevel_tags();
+    }
+
+    pub(crate) fn on_toplevel_tag_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .toplevel_tag_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        self.globals.toplevel_tag_manager = None;
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
+                    toplevel.clear_applied_tags();
+                }
+            }
+        }
     }
 }
 

@@ -33,12 +33,15 @@ use smithay_client_toolkit::shell::xdg::window::WindowDecorations;
 use smithay_client_toolkit::shm::Shm;
 use smithay_client_toolkit::shm::raw::RawPool;
 
+use crate::client::HostToplevelTagManager;
 use crate::client::IconShmBufferData;
 use crate::client::RemoteSurface;
 use crate::client::Role;
 use crate::client::WprsClientState;
 use crate::client::find_output;
 use crate::client::proto_conv::IntoSctk;
+use crate::client::toplevel_tag::ToplevelTagAction;
+use crate::client::toplevel_tag::plan_toplevel_tag_update;
 use crate::prelude::*;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::geometry::Size;
@@ -51,6 +54,7 @@ use crate::serialization::xdg_shell::DecorationMode;
 use crate::serialization::xdg_shell::FullscreenState;
 use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::XdgPositioner;
+use crate::serialization::xdg_shell::normalize_toplevel_tag_string;
 
 /// Maximum duration a drag-resize configure remains in flight before a newer
 /// resizing configure is dispatched anyway (safeguards against clamped or
@@ -259,6 +263,10 @@ pub struct RemoteXdgToplevel {
     pub title: Option<String>,
     pub title_prefix: String,
     pub app_id: Option<String>,
+    desired_tag: Option<String>,
+    applied_tag: Option<String>,
+    desired_description: Option<String>,
+    applied_description: Option<String>,
     pub decoration_mode: Option<DecorationMode>,
     window_geometry: WindowGeometryTracker,
     pub max_size: Size<i32>,
@@ -337,6 +345,10 @@ impl RemoteXdgToplevel {
             title: None,
             title_prefix: title_prefix.to_owned(),
             app_id: None,
+            desired_tag: None,
+            applied_tag: None,
+            desired_description: None,
+            applied_description: None,
             decoration_mode: None,
             window_geometry: WindowGeometryTracker::default(),
             max_size: (0, 0).into(),
@@ -367,6 +379,55 @@ impl RemoteXdgToplevel {
                 self.local_window.set_app_id(app_id);
             }
         }
+    }
+
+    pub(crate) fn sync_tag(&mut self, tag_manager: Option<&HostToplevelTagManager>) {
+        let Some(tag_manager) = tag_manager else {
+            return;
+        };
+        if let ToplevelTagAction::Send(value) =
+            plan_toplevel_tag_update(self.applied_tag.as_deref(), self.desired_tag.as_deref())
+        {
+            tag_manager.set_toplevel_tag(self.local_window.xdg_toplevel(), value);
+            self.applied_tag.clone_from(&self.desired_tag);
+        }
+    }
+
+    pub(crate) fn sync_description(&mut self, tag_manager: Option<&HostToplevelTagManager>) {
+        let Some(tag_manager) = tag_manager else {
+            return;
+        };
+        if let ToplevelTagAction::Send(value) = plan_toplevel_tag_update(
+            self.applied_description.as_deref(),
+            self.desired_description.as_deref(),
+        ) {
+            tag_manager.set_toplevel_description(self.local_window.xdg_toplevel(), value);
+            self.applied_description
+                .clone_from(&self.desired_description);
+        }
+    }
+
+    pub(crate) fn set_tag(
+        &mut self,
+        tag: Option<String>,
+        tag_manager: Option<&HostToplevelTagManager>,
+    ) {
+        self.desired_tag = tag.and_then(normalize_toplevel_tag_string);
+        self.sync_tag(tag_manager);
+    }
+
+    pub(crate) fn set_description(
+        &mut self,
+        description: Option<String>,
+        tag_manager: Option<&HostToplevelTagManager>,
+    ) {
+        self.desired_description = description.and_then(normalize_toplevel_tag_string);
+        self.sync_description(tag_manager);
+    }
+
+    pub(crate) fn clear_applied_tags(&mut self) {
+        self.applied_tag = None;
+        self.applied_description = None;
     }
 
     fn set_decoration_mode(&mut self, mode: Option<DecorationMode>) {
@@ -439,11 +500,12 @@ impl RemoteXdgToplevel {
         Ok(true)
     }
 
-    pub fn update(
+    pub(crate) fn update(
         surface_state: SurfaceState,
         surface_id: WlSurfaceId,
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
         icon_manager: Option<&XdgToplevelIconManagerV1>,
+        tag_manager: Option<&HostToplevelTagManager>,
         shm_state: &Shm,
         qh: &QueueHandle<WprsClientState>,
     ) -> Result<bool> {
@@ -501,6 +563,8 @@ impl RemoteXdgToplevel {
 
         remote_toplevel.set_title(toplevel_state.title);
         remote_toplevel.set_app_id(toplevel_state.app_id);
+        remote_toplevel.set_tag(toplevel_state.tag, tag_manager);
+        remote_toplevel.set_description(toplevel_state.description, tag_manager);
         remote_toplevel.set_decoration_mode(toplevel_state.decoration_mode);
         let icon_updated = remote_toplevel
             .set_icon(toplevel_state.icon, icon_manager, shm_state, qh)
@@ -510,13 +574,14 @@ impl RemoteXdgToplevel {
         Ok(icon_updated)
     }
 
-    pub fn apply(
+    pub(crate) fn apply(
         surface_state: SurfaceState,
         surface_id: WlSurfaceId,
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
         xdg_shell_state: &XdgShell,
         output_state: &OutputState,
         icon_manager: Option<&XdgToplevelIconManagerV1>,
+        tag_manager: Option<&HostToplevelTagManager>,
         shm_state: &Shm,
         qh: &QueueHandle<WprsClientState>,
         title_prefix: &str,
@@ -536,6 +601,7 @@ impl RemoteXdgToplevel {
             surface_id,
             surfaces,
             icon_manager,
+            tag_manager,
             shm_state,
             qh,
         )
