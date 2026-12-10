@@ -65,6 +65,7 @@ use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::clie
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1::ZwlrDataControlSourceV1;
 use smithay_client_toolkit::registry::RegistryState;
 use smithay_client_toolkit::registry::SimpleGlobal;
@@ -110,6 +111,7 @@ use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
 use crate::serialization::wayland::CursorShape;
+use crate::serialization::wayland::MAX_TOPLEVEL_ICON_SIZES;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::SelectionKind;
 use crate::serialization::wayland::SelectionMessage;
@@ -176,6 +178,80 @@ impl CapabilitiesLatch {
     }
 }
 
+/// Collects and sanitizes host `xdg_toplevel_icon_manager_v1.icon_size` events
+/// until `done`.
+#[derive(Debug, Default)]
+pub(crate) struct ToplevelIconSizeCollector {
+    pending: Vec<u32>,
+}
+
+impl ToplevelIconSizeCollector {
+    pub(crate) fn on_icon_size(&mut self, size: i32) {
+        let Some(size) = u32::try_from(size).ok().filter(|&s| s > 0) else {
+            warn!(size, "Ignoring non-positive host toplevel icon size.");
+            return;
+        };
+        if self.pending.len() >= MAX_TOPLEVEL_ICON_SIZES {
+            warn!(
+                size,
+                limit = MAX_TOPLEVEL_ICON_SIZES,
+                "Host toplevel icon size list exceeded limit; ignoring extra size.",
+            );
+            return;
+        }
+        if !self.pending.contains(&size) {
+            self.pending.push(size);
+        }
+    }
+
+    pub(crate) fn on_done(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// Bound host `xdg_toplevel_icon_manager_v1` global with RAII destroy on drop.
+pub(crate) struct HostToplevelIconManager {
+    manager: XdgToplevelIconManagerV1,
+    sizes: ToplevelIconSizeCollector,
+}
+
+impl HostToplevelIconManager {
+    fn bind(globals: &GlobalList, qh: &QueueHandle<WprsClientState>) -> Option<Self> {
+        match globals.bind::<XdgToplevelIconManagerV1, _, _>(qh, 1..=1, ()) {
+            Ok(manager) => Some(Self {
+                manager,
+                sizes: ToplevelIconSizeCollector::default(),
+            }),
+            Err(err) => {
+                warn!("xdg_toplevel_icon_manager_v1 is not available: {err}");
+                None
+            },
+        }
+    }
+
+    pub(crate) fn manager(&self) -> &XdgToplevelIconManagerV1 {
+        &self.manager
+    }
+
+    pub(crate) fn on_icon_size(&mut self, size: i32) {
+        self.sizes.on_icon_size(size);
+    }
+
+    pub(crate) fn on_done(&mut self) -> Vec<u32> {
+        self.sizes.on_done()
+    }
+}
+
+impl Drop for HostToplevelIconManager {
+    fn drop(&mut self) {
+        self.manager.destroy();
+    }
+}
+
+/// User data tag for immutable `wl_shm` buffers attached to a host
+/// `xdg_toplevel_icon_v1` (`wl_buffer.release` is unused per protocol spec).
+pub(crate) struct IconShmBufferData;
+
 /// Host Wayland compositor globals bound by `wprsc`.
 pub(crate) struct WaylandGlobals {
     pub(crate) registry_state: RegistryState,
@@ -190,6 +266,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) wp_fractional_scale_manager: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
     pub(crate) wp_single_pixel_buffer_manager:
         Option<SimpleGlobal<WpSinglePixelBufferManagerV1, 1>>,
+    pub(crate) toplevel_icon_manager: Option<HostToplevelIconManager>,
     pub(crate) cursor_shape_manager: Option<CursorShapeManager>,
     pub(crate) data_device_manager_state: DataDeviceManagerState,
     pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
@@ -230,6 +307,7 @@ impl WaylandGlobals {
             .context(loc!(), "wp_single_pixel_buffer_manager_v1 is not available")
             .warn(loc!())
             .ok(),
+            toplevel_icon_manager: HostToplevelIconManager::bind(globals, qh),
             cursor_shape_manager: CursorShapeManager::bind(globals, qh)
                 .context(loc!(), "wp_cursor_shape_manager_v1 is not available")
                 .warn(loc!())
@@ -257,6 +335,12 @@ impl WaylandGlobals {
         self.wp_single_pixel_buffer_manager
             .as_ref()
             .and_then(|global| global.get().ok())
+    }
+
+    pub(crate) fn toplevel_icon_manager(&self) -> Option<&XdgToplevelIconManagerV1> {
+        self.toplevel_icon_manager
+            .as_ref()
+            .map(HostToplevelIconManager::manager)
     }
 }
 
@@ -1369,6 +1453,14 @@ impl RemoteSurface {
 
     fn reorder_children(&mut self, new_order: &[SubsurfacePosition]) -> Vec<ZOrderMove> {
         reorder_children_list(self.id, &mut self.z_ordered_children, new_order)
+    }
+
+    pub(crate) fn has_dirty_buffer(&self) -> bool {
+        self.buffer.as_ref().is_some_and(|buffer| buffer.dirty)
+            || self
+                .single_pixel_buffer
+                .as_ref()
+                .is_some_and(|spb| spb.dirty)
     }
 
     pub fn write_data(&mut self, pool: &mut SlotPool) -> Result<()> {
