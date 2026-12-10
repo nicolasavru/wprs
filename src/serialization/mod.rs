@@ -12,11 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::fmt::Debug;
-use std::hash::Hash;
-use std::hash::Hasher;
 use std::io::BufWriter;
 use std::io::Read;
 use std::io::Write;
@@ -98,14 +95,6 @@ impl ClientId {
     }
 }
 
-#[derive(Archive, Deserialize, Serialize, Debug, Copy, Clone, Hash, Eq, PartialEq)]
-pub enum ObjectId {
-    WlSurface(wayland::WlSurfaceId),
-    XdgSurface(xdg_shell::XdgSurfaceId),
-    XdgToplevel(xdg_shell::XdgToplevelId),
-    XdgPopup(xdg_shell::XdgPopupId),
-}
-
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize, serde_derive::Serialize)]
 pub struct Capabilities {
     pub xwayland: bool,
@@ -134,14 +123,6 @@ pub enum Event {
     Popup(xdg_shell::PopupEvent),
     Data(wayland::DataEvent),
     Surface(wayland::SurfaceEvent),
-}
-
-// TODO: test that object ids with same value from different clients hash
-// differently.
-pub fn hash<T: Hash>(t: &T) -> u64 {
-    let mut s = DefaultHasher::new();
-    t.hash(&mut s);
-    s.finish()
 }
 
 const CHANNEL_SIZE: usize = 1024;
