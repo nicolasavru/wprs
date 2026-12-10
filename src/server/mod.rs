@@ -96,6 +96,7 @@ use smithay_handlers::TextInputManagerState;
 use smithay_handlers::XdgActivationManagerState;
 use smithay_handlers::XdgDialogManagerState;
 use smithay_handlers::XdgForeignManagerState;
+use smithay_handlers::XdgToplevelDragManagerState;
 use smithay_handlers::XdgToplevelIconManagerState;
 pub(crate) use sync_tree::DrainedDirtySync;
 pub(crate) use sync_tree::SyncTreeTracker;
@@ -336,6 +337,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
     state.on_touch_surface_destroyed(surface_id);
     state.on_tablet_surface_destroyed(surface, surface_id);
     state.on_dnd_surface_destroyed(surface);
+    state.on_xdg_toplevel_drag_surface_destroyed(surface_id);
     if state.seat.get_keyboard().is_some_and(|kbd| {
         kbd.current_focus()
             .is_none_or(|f| &f == surface || !f.is_alive())
@@ -382,6 +384,7 @@ pub struct WprsServerState {
     pub xdg_toplevel_tag_manager: XdgToplevelTagManager,
     pub xdg_dialog_manager_state: XdgDialogManagerState,
     pub xdg_foreign_state: XdgForeignManagerState,
+    pub xdg_toplevel_drag_state: XdgToplevelDragManagerState,
     pub activation_manager_state: XdgActivationManagerState,
     pub fixes_state: FixesState,
     pub(crate) pipe_pump: PipePump<Self>,
@@ -473,6 +476,7 @@ impl WprsServerState {
             xdg_toplevel_tag_manager: XdgToplevelTagManager::new::<Self>(&dh),
             xdg_dialog_manager_state: XdgDialogManagerState::new(&dh),
             xdg_foreign_state: XdgForeignManagerState::new(&dh),
+            xdg_toplevel_drag_state: XdgToplevelDragManagerState::new(&dh),
             activation_manager_state: XdgActivationManagerState::new(&dh),
             fixes_state: FixesState::new::<Self>(&dh),
             pipe_pump,

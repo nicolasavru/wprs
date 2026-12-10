@@ -80,6 +80,8 @@ use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::x
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
 use smithay_client_toolkit::reexports::protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_v1::XdgToplevelDragV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
@@ -130,6 +132,7 @@ use crate::client::HostTabletManager;
 use crate::client::HostTextInputManager;
 use crate::client::HostToplevelTagManager;
 use crate::client::HostTouch;
+use crate::client::HostXdgToplevelDragManager;
 use crate::client::HostXdgWmDialog;
 use crate::client::IconShmBufferData;
 use crate::client::RemoteClient;
@@ -847,7 +850,7 @@ impl PointerHandler for WprsClientState {
                 },
                 PointerEventKind::Leave { .. } => {
                     self.cancel_pointer_gestures_for_surface_id(surface_id);
-                    if self.selection.dnd_source.is_none() && !has_enter {
+                    if !self.selection.has_dnd_source() && !has_enter {
                         self.input.pressed_buttons.clear();
                     }
                 },
@@ -865,8 +868,7 @@ impl PointerHandler for WprsClientState {
                     // `start_drag` (e.g., button released in flight).
                     if self.input.pressed_buttons.is_empty()
                         && !self.input.touch.has_active_slots()
-                        && !self.selection.dnd_source_dropped
-                        && let Some((source_id, _)) = self.selection.dnd_source.take()
+                        && let Some(source_id) = self.selection.take_undropped_dnd_source()
                     {
                         self.serializer.writer().send(SendType::Object(Event::Data(
                             DataEvent::SourceEvent(DataSourceEvent::DnDCancelled { source_id }),
@@ -1102,14 +1104,12 @@ impl DataSourceHandler for WprsClientState {
         source: &WlDataSource,
         mime: Option<String>,
     ) {
-        if let Some((source_id, dnd_source)) = &self.selection.dnd_source
-            && source == dnd_source.inner()
-        {
+        if let Some(source_id) = self.selection.dnd_source_id_for(source) {
             self.serializer
                 .writer()
                 .send(SendType::Object(Event::Data(DataEvent::SourceEvent(
                     DataSourceEvent::DnDMimeTypeAcceptedByDestination {
-                        source_id: *source_id,
+                        source_id,
                         mime_type: mime,
                     },
                 ))));
@@ -1173,11 +1173,7 @@ impl DataSourceHandler for WprsClientState {
 
     #[instrument(skip_all, level = "debug")]
     fn dnd_dropped(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, source: &WlDataSource) {
-        if let Some((source_id, dnd_source)) = &self.selection.dnd_source
-            && source == dnd_source.inner()
-        {
-            let source_id = *source_id;
-            self.selection.dnd_source_dropped = true;
+        if let Some(source_id) = self.selection.mark_dnd_source_dropped(source) {
             self.input.pressed_buttons.clear();
             self.serializer
                 .writer()
@@ -1189,14 +1185,7 @@ impl DataSourceHandler for WprsClientState {
 
     #[instrument(skip_all, level = "debug")]
     fn dnd_finished(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, source: &WlDataSource) {
-        if self
-            .selection
-            .dnd_source
-            .as_ref()
-            .is_some_and(|(_, s)| s.inner() == source)
-        {
-            let (source_id, _) = self.selection.dnd_source.take().unwrap();
-            self.selection.dnd_source_dropped = false;
+        if let Some(source_id) = self.selection.take_dnd_source_matching(source) {
             self.input.pressed_buttons.clear();
             self.serializer
                 .writer()
@@ -1214,14 +1203,12 @@ impl DataSourceHandler for WprsClientState {
         source: &WlDataSource,
         action: DndAction,
     ) {
-        if let Some((source_id, dnd_source)) = &self.selection.dnd_source
-            && source == dnd_source.inner()
-        {
+        if let Some(source_id) = self.selection.dnd_source_id_for(source) {
             self.serializer
                 .writer()
                 .send(SendType::Object(Event::Data(DataEvent::SourceEvent(
                     DataSourceEvent::DnDActionSelected {
-                        source_id: *source_id,
+                        source_id,
                         action: action.into(),
                     },
                 ))));
@@ -1326,6 +1313,8 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpKe
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpTabletManagerV2);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelIconV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelTagManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelDragManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelDragV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgDialogV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgActivationV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgSystemBellV1);
@@ -1352,6 +1341,7 @@ impl ProvidesRegistryState for WprsClientState {
         HostSystemBell,
         HostTabletManager,
         HostToplevelTagManager,
+        HostXdgToplevelDragManager,
         HostXdgWmDialog,
     ];
 }

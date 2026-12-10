@@ -227,6 +227,15 @@ impl WprsClientState {
             },
         }
 
+        if buffer_removed {
+            self.selection
+                .clear_pending_toplevel_drag_attach_for(target);
+        } else if let Some(Role::XdgToplevel(toplevel)) =
+            surfaces.get(&surface_id).and_then(|s| s.role.as_ref())
+        {
+            self.selection
+                .apply_pending_toplevel_drag_attach(target, toplevel.local_window.xdg_toplevel());
+        }
         if buffer_removed && let Some(remote_surface) = surfaces.get_mut(&surface_id) {
             match &mut remote_surface.role {
                 Some(Role::XdgToplevel(toplevel)) => toplevel.reset_on_unmap(),
@@ -317,6 +326,8 @@ impl WprsClientState {
         self.remove_keyboard_shortcuts_inhibit_for_surface(surface.client, surface.surface);
         self.input
             .clear_cursor_for_surface(surface.client, surface.surface);
+        self.selection
+            .clear_pending_toplevel_drag_attach_for(surface);
         self.clear_toplevel_children_of_surface(surface);
         self.object_bimap.remove_by_left(&surface);
         if let Some(client) = self.remote_display.clients.get_mut(&surface.client) {

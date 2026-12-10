@@ -152,6 +152,7 @@ fn test_dnd_and_selection_wire_roundtrip() {
                 surface: WlSurfaceId(3),
             }),
             serial: 42,
+            toplevel_drag: None,
         })),
         DataRequest::SourceRequest(DataSourceRequest::CancelDrag(7)),
         DataRequest::DestinationRequest(DataDestinationRequest::DnDAcceptMimeType {
@@ -1822,6 +1823,117 @@ fn test_pointer_warp_wire_finite_and_roundtrip() {
     let req_a = Request::PointerWarp(warp_a);
     let req_b = Request::PointerWarp(warp_b);
     for req in [req_a, req_b] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, req);
+    }
+}
+
+#[test]
+fn test_xdg_toplevel_drag_wire_miri_roundtrip() {
+    use crate::serialization::Request;
+
+    let toplevel_a = ClientSurface {
+        client: ClientId(4),
+        surface: WlSurfaceId(11),
+    };
+    let toplevel_b = ClientSurface {
+        client: ClientId(4),
+        surface: WlSurfaceId(12),
+    };
+    let attach_a = ToplevelDragAttach {
+        toplevel: toplevel_a,
+        offset: Point { x: -48, y: -12 },
+    };
+    let attach_b = ToplevelDragAttach {
+        toplevel: toplevel_b,
+        offset: Point { x: 24, y: 8 },
+    };
+
+    let req_attach_a = Request::Data(DataRequest::SourceRequest(
+        DataSourceRequest::ToplevelDragAttach {
+            source_id: 1,
+            attach: attach_a,
+        },
+    ));
+    let req_attach_b = Request::Data(DataRequest::SourceRequest(
+        DataSourceRequest::ToplevelDragAttach {
+            source_id: 1,
+            attach: attach_b,
+        },
+    ));
+
+    for start in [
+        ToplevelDragStart {
+            initial_attach: None,
+        },
+        ToplevelDragStart {
+            initial_attach: Some(attach_a),
+        },
+    ] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&start).unwrap();
+        let decoded = rkyv::from_bytes::<ToplevelDragStart, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, start);
+    }
+
+    for req in [req_attach_a, req_attach_b] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, req);
+    }
+}
+
+// `rkyv` 0.8 `String`/`Vec` deserialization uses raw-pointer reborrows that
+// violate Miri's default Stacked Borrows model (passes under Tree Borrows).
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_xdg_toplevel_drag_start_drag_rkyv_roundtrip() {
+    use crate::serialization::Request;
+
+    let origin = ClientSurface {
+        client: ClientId(4),
+        surface: WlSurfaceId(10),
+    };
+    let attach = ToplevelDragAttach {
+        toplevel: ClientSurface {
+            client: ClientId(4),
+            surface: WlSurfaceId(11),
+        },
+        offset: Point { x: -48, y: -12 },
+    };
+    let reqs = [
+        Request::Data(DataRequest::SourceRequest(DataSourceRequest::StartDrag(
+            StartDrag {
+                source_id: 1,
+                source: SourceMetadata {
+                    mime_types: vec!["application/x-tab".to_string()],
+                    dnd_actions: 0b10,
+                },
+                origin,
+                icon: None,
+                serial: 55,
+                toplevel_drag: Some(ToplevelDragStart {
+                    initial_attach: None,
+                }),
+            },
+        ))),
+        Request::Data(DataRequest::SourceRequest(DataSourceRequest::StartDrag(
+            StartDrag {
+                source_id: 2,
+                source: SourceMetadata {
+                    mime_types: vec!["application/x-window".to_string()],
+                    dnd_actions: 0b10,
+                },
+                origin,
+                icon: None,
+                serial: 56,
+                toplevel_drag: Some(ToplevelDragStart {
+                    initial_attach: Some(attach),
+                }),
+            },
+        ))),
+    ];
+    for req in reqs {
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
         let decoded = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&bytes).unwrap();
         assert_eq!(decoded, req);

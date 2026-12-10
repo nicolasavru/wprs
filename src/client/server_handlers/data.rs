@@ -296,27 +296,68 @@ impl WprsClientState {
                         start_drag.source.mime_types.iter().map(String::as_str),
                         dnd_actions,
                     );
+                let (toplevel_drag, pending_attach) = match (
+                    start_drag.toplevel_drag,
+                    self.globals.xdg_toplevel_drag_manager.as_ref(),
+                ) {
+                    (Some(td), Some(manager)) => {
+                        let host_drag = manager.get_xdg_toplevel_drag(source.inner(), &self.qh);
+                        let pending = match td.initial_attach {
+                            Some(attach) => {
+                                if let Some(window) =
+                                    self.remote_display.toplevel_window(attach.toplevel)
+                                {
+                                    host_drag.attach(
+                                        window.xdg_toplevel(),
+                                        attach.offset.x,
+                                        attach.offset.y,
+                                    );
+                                    None
+                                } else {
+                                    Some(attach)
+                                }
+                            },
+                            None => None,
+                        };
+                        (Some(host_drag), pending)
+                    },
+                    _ => (None, None),
+                };
                 source.start_drag(
                     &seat_obj.data_device,
                     &origin_surface,
                     icon_surface.as_ref(),
                     start_drag.serial,
                 );
-                self.selection.dnd_source = Some((start_drag.source_id, source));
-                self.selection.dnd_source_dropped = false;
+                self.selection.set_dnd_source(
+                    start_drag.source_id,
+                    source,
+                    toplevel_drag,
+                    pending_attach,
+                );
             },
             DataRequest::SourceRequest(DataSourceRequest::CancelDrag(source_id)) => {
-                if self
-                    .selection
-                    .dnd_source
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == source_id)
-                {
-                    // Dropping `DragSource` destroys the host `WlDataSource`.
-                    self.selection.dnd_source = None;
-                    self.selection.dnd_source_dropped = false;
+                // Dropping `DragSource` destroys the host `WlDataSource`.
+                if self.selection.cancel_dnd_source_by_id(source_id) {
                     self.input.pressed_buttons.clear();
                 }
+            },
+            DataRequest::SourceRequest(DataSourceRequest::ToplevelDragAttach {
+                source_id,
+                attach,
+            }) => {
+                let remote_display = &self.remote_display;
+                self.selection.attach_or_defer_toplevel_drag(
+                    source_id,
+                    attach,
+                    |host_drag, attach| {
+                        let Some(window) = remote_display.toplevel_window(attach.toplevel) else {
+                            return false;
+                        };
+                        host_drag.attach(window.xdg_toplevel(), attach.offset.x, attach.offset.y);
+                        true
+                    },
+                );
             },
             DataRequest::DestinationRequest(DataDestinationRequest::DnDAcceptMimeType {
                 offer_id,
