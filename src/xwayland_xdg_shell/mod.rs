@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use bimap::BiMap;
 use calloop::RegistrationToken;
+use smithay::backend::input::InputTime;
 use smithay::backend::input::KeyState as SmithayKeyState;
 use smithay::input::keyboard::FilterResult;
 use smithay::input::keyboard::KeysymHandle;
@@ -246,11 +247,15 @@ impl XWaylandSurface {
                 WmWindowType::Utility if x11_surface.is_override_redirect() => {
                     WaylandWindowType::Popup
                 },
-                WmWindowType::Dialog
+                WmWindowType::Desktop
+                | WmWindowType::Dialog
+                | WmWindowType::Dock
                 | WmWindowType::Normal
                 | WmWindowType::Splash
                 | WmWindowType::Utility => WaylandWindowType::Toplevel,
-                WmWindowType::DropdownMenu
+                WmWindowType::Combo
+                | WmWindowType::Dnd
+                | WmWindowType::DropdownMenu
                 | WmWindowType::Menu
                 | WmWindowType::Notification
                 | WmWindowType::PopupMenu
@@ -457,7 +462,8 @@ impl WprsState {
         // our keycode is getting offset by 8 for reasons
         // see https://github.com/Smithay/smithay/pull/1536
         let x11_keycode = (keycode + 8).into();
-        let time = self.compositor_state.start_time.elapsed().as_millis() as u32;
+        let time =
+            InputTime::from_millis(self.compositor_state.start_time.elapsed().as_millis() as u32);
         match state {
             KeyState::Pressed => {
                 keyboard.input::<(), _>(
@@ -482,8 +488,8 @@ impl WprsState {
                 self.compositor_state.pressed_keys.remove(&keycode);
             },
             KeyState::Repeated => {
-                // Map repeated to released + pressed
-                // Smithay 0.7 keystates don't support repetition
+                // Map repeated to released + pressed since Smithay keystates
+                // don't support repetition.
                 keyboard.input::<(), _>(
                     self,
                     x11_keycode,

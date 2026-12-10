@@ -23,6 +23,8 @@ use rkyv::Archive;
 use rkyv::Deserialize;
 use rkyv::Serialize;
 use smithay::backend::input::AxisSource as SmithayAxisSource;
+use smithay::input::dnd::DndAction as SmithayDndAction;
+use smithay::input::dnd::SourceMetadata as SmithaySourceMetadata;
 use smithay::output::Subpixel as SmithaySubpixel;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend;
@@ -32,7 +34,6 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Transform as SmithayTransform;
 use smithay::wayland::compositor::RectangleKind as SmithayRectangleKind;
 use smithay::wayland::compositor::RegionAttributes;
-use smithay::wayland::selection::data_device::SourceMetadata as SmithaySourceMetadata;
 use smithay::wayland::shm::BufferData as SmithayBufferData;
 use smithay::wayland::viewporter::ViewportCachedState;
 use smithay_client_toolkit::compositor::CompositorState;
@@ -937,9 +938,18 @@ impl SourceMetadata {
 
 impl From<SmithaySourceMetadata> for SourceMetadata {
     fn from(source_metadata: SmithaySourceMetadata) -> Self {
+        let mut dnd_actions = 0u32;
+        for action in source_metadata.dnd_actions {
+            dnd_actions |= match action {
+                SmithayDndAction::None => 0,
+                SmithayDndAction::Copy => 1,
+                SmithayDndAction::Move => 2,
+                SmithayDndAction::Ask => 4,
+            };
+        }
         Self {
             mime_types: source_metadata.mime_types,
-            dnd_actions: source_metadata.dnd_action.into(),
+            dnd_actions,
         }
     }
 }

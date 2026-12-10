@@ -29,6 +29,7 @@ use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::input::Seat;
 use smithay::input::SeatHandler;
 use smithay::input::SeatState;
+use smithay::input::dnd::DndGrabHandler;
 use smithay::input::pointer::CursorImageStatus;
 use smithay::input::pointer::CursorImageSurfaceData;
 use smithay::output::Output;
@@ -51,13 +52,13 @@ use smithay::wayland::compositor::Damage;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::output::OutputHandler;
+use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
 use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::selection::SelectionSource;
 use smithay::wayland::selection::SelectionTarget;
-use smithay::wayland::selection::data_device::ClientDndGrabHandler;
 use smithay::wayland::selection::data_device::DataDeviceHandler;
 use smithay::wayland::selection::data_device::DataDeviceState;
-use smithay::wayland::selection::data_device::ServerDndGrabHandler;
+use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
 use smithay::wayland::selection::primary_selection::PrimarySelectionHandler;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::shm::ShmHandler;
@@ -153,6 +154,7 @@ impl WprsCompositorState {
             &dh,
             xwayland_options.display,
             xwayland_options.env,
+            [] as [&OsStr; 0],
             false,
             Stdio::inherit(),
             Stdio::inherit(),
@@ -165,9 +167,13 @@ impl WprsCompositorState {
                 x11_socket,
                 display_number,
             } => {
-                let wm =
-                    X11Wm::start_wm(data.event_loop_handle.clone(), x11_socket, client.clone())
-                        .expect("Failed to attach X11 Window Manager.");
+                let wm = X11Wm::start_wm(
+                    data.event_loop_handle.clone(),
+                    &data.compositor_state.dh,
+                    x11_socket,
+                    client.clone(),
+                )
+                .expect("Failed to attach X11 Window Manager.");
 
                 // Oh Java...
                 wmname::set_wmname(Some(&format!(":{display_number}")), "LG3D")
@@ -226,6 +232,7 @@ impl WprsCompositorState {
                     subpixel: output.subpixel.into(),
                     make: output.make.clone(),
                     model: output.model.clone(),
+                    serial_number: String::new(),
                 },
             );
             let global_id = new_output.create_global::<WprsState>(&self.dh);
@@ -315,21 +322,19 @@ impl SelectionHandler for WprsState {
 }
 
 impl DataDeviceHandler for WprsState {
-    fn data_device_state(&self) -> &DataDeviceState {
-        &self.compositor_state.data_device_state
+    fn data_device_state(&mut self) -> &mut DataDeviceState {
+        &mut self.compositor_state.data_device_state
     }
 }
 
 impl PrimarySelectionHandler for WprsState {
-    fn primary_selection_state(
-        &self,
-    ) -> &smithay::wayland::selection::primary_selection::PrimarySelectionState {
-        &self.compositor_state.primary_selection_state
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        &mut self.compositor_state.primary_selection_state
     }
 }
 
-impl ClientDndGrabHandler for WprsState {}
-impl ServerDndGrabHandler for WprsState {}
+impl DndGrabHandler for WprsState {}
+impl WaylandDndGrabHandler for WprsState {}
 
 impl XWaylandShellHandler for WprsState {
     fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
@@ -725,12 +730,8 @@ impl SeatHandler for WprsState {
     }
 }
 
+impl PointerConstraintsHandler for WprsState {}
+
 impl OutputHandler for WprsState {}
 
-smithay::delegate_compositor!(WprsState);
-smithay::delegate_shm!(WprsState);
-smithay::delegate_seat!(WprsState);
-smithay::delegate_data_device!(WprsState);
-smithay::delegate_output!(WprsState);
-smithay::delegate_primary_selection!(WprsState);
-smithay::delegate_xwayland_shell!(WprsState);
+smithay::delegate_dispatch2!(WprsState);

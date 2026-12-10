@@ -16,17 +16,18 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
 use smithay::input::Seat;
 use smithay::input::SeatState;
+use smithay::input::dnd::Source as SmithayDndSource;
 use smithay::output::Output;
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
-use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
@@ -120,8 +121,8 @@ pub struct WprsServerState {
     pressed_buttons: HashSet<u32>,
 
     selection_pipe: Option<OwnedFd>,
-    dnd_source: Option<WlDataSource>,
-    dnd_pipe: Option<OwnedFd>,
+    dnd_source: Option<Arc<dyn SmithayDndSource>>,
+    dnd_pipe: Arc<Mutex<Option<OwnedFd>>>,
     primary_selection_pipe: Option<OwnedFd>,
 }
 
@@ -168,7 +169,7 @@ impl WprsServerState {
             pressed_buttons: HashSet::new(),
             selection_pipe: None,
             dnd_source: None,
-            dnd_pipe: None,
+            dnd_pipe: Arc::new(Mutex::new(None)),
             primary_selection_pipe: None,
         }
     }
