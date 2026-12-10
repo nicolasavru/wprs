@@ -36,6 +36,13 @@ impl WprsClientState {
             return Ok(());
         }
 
+        let primary_seat = matches!(
+            request.payload,
+            ToplevelRequestPayload::ShowWindowMenu { .. }
+        )
+        .then(|| self.primary_seat())
+        .flatten();
+
         let Some(client) = self.remote_display.clients.get_mut(&request.surface.client) else {
             return Ok(());
         };
@@ -77,6 +84,12 @@ impl WprsClientState {
                             .map_err(|_| anyhow!("invalid edge"))
                             .location(loc!())?,
                     );
+                },
+                ToplevelRequestPayload::ShowWindowMenu { serial, location } => {
+                    let seat = primary_seat.location(loc!())?;
+                    toplevel
+                        .local_window
+                        .show_window_menu(&seat, serial, (location.x, location.y));
                 },
             }
         }
