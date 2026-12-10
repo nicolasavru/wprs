@@ -763,19 +763,29 @@ fn e2e_input_pointer_keyboard_modifiers_and_focus() {
         })
     });
 
-    // Pointer vertical scroll axis.
+    // Pointer vertical scroll axis with v120.
     h.host.pointer_axis_v120(Axis::Vertical, 15.0, 120);
-    h.pump_until(DEFAULT_TIMEOUT, "pointer axis scroll", |h| {
+    h.pump_until(DEFAULT_TIMEOUT, "pointer axis_value120", |h| {
         h.app.state.pointer_events.iter().any(|ev| {
             matches!(
                 ev,
-                AppPointerEvent::Axis {
+                AppPointerEvent::AxisValue120 {
                     axis: wl_pointer::Axis::VerticalScroll,
-                    value,
-                } if (*value - 15.0).abs() < 1e-2
+                    value120: 120,
+                }
             )
         })
     });
+    assert!(
+        h.app.state.pointer_events.iter().any(|ev| matches!(
+            ev,
+            AppPointerEvent::Axis {
+                axis: wl_pointer::Axis::VerticalScroll,
+                value,
+            } if (*value - 15.0).abs() < 1e-2
+        )),
+        "Expected matching wl_pointer.axis event alongside axis_value120.",
+    );
 
     // Keyboard focus enter.
     h.host.keyboard_focus(Some(&host_surface));

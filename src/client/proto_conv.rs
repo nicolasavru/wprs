@@ -21,6 +21,7 @@ use smithay_client_toolkit::output::Mode as SctkMode;
 use smithay_client_toolkit::output::OutputInfo as SctkOutputInfo;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::Subpixel as SctkSubpixel;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as SctkTransform;
+use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisRelativeDirection as SctkAxisRelativeDirection;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisSource as SctkAxisSource;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm::Format as SctkBufferFormat;
 use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
@@ -35,6 +36,7 @@ use smithay_client_toolkit::shell::xdg::window::DecorationMode as SctkDecoration
 use smithay_client_toolkit::shell::xdg::window::WindowConfigure;
 
 use crate::prelude::*;
+use crate::serialization::wayland::AxisRelativeDirection;
 use crate::serialization::wayland::AxisScroll;
 use crate::serialization::wayland::AxisSource;
 use crate::serialization::wayland::BufferFormat;
@@ -114,11 +116,33 @@ impl FromSctk<SctkModifiers> for ModifierState {
     }
 }
 
+impl FromSctk<SctkAxisRelativeDirection> for AxisRelativeDirection {
+    fn from_sctk(direction: SctkAxisRelativeDirection) -> Self {
+        match direction {
+            SctkAxisRelativeDirection::Identical => Self::Identical,
+            SctkAxisRelativeDirection::Inverted => Self::Inverted,
+            _ => {
+                warn!("Unknown axis relative direction {direction:?}, using Identical instead.");
+                Self::Identical
+            },
+        }
+    }
+}
+
 impl FromSctk<SctkAxisScroll> for AxisScroll {
     fn from_sctk(axis_scroll: SctkAxisScroll) -> Self {
+        let v120 = if axis_scroll.value120 != 0 {
+            axis_scroll.value120
+        } else {
+            axis_scroll.discrete.saturating_mul(120)
+        };
         Self {
             absolute: axis_scroll.absolute,
-            discrete: axis_scroll.discrete,
+            v120,
+            relative_direction: axis_scroll
+                .relative_direction
+                .map(AxisRelativeDirection::from_sctk)
+                .unwrap_or_default(),
             stop: axis_scroll.stop,
         }
     }
@@ -131,7 +155,7 @@ impl FromSctk<SctkAxisSource> for AxisSource {
             SctkAxisSource::Finger => Self::Finger,
             SctkAxisSource::Continuous => Self::Continuous,
             SctkAxisSource::WheelTilt => Self::WheelTilt,
-            other => unreachable!("unexpected smithay-client-toolkit AxisSource: {other:?}"),
+            _ => unreachable!("got unknown AxisSource {axis_source:?}"),
         }
     }
 }

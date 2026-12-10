@@ -299,10 +299,21 @@ pub enum KeyboardEvent {
     },
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Archive, Deserialize, Serialize)]
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum AxisRelativeDirection {
+    #[default]
+    Identical,
+    Inverted,
+}
+
+#[derive(Debug, Default, Copy, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub struct AxisScroll {
     pub absolute: f64,
-    pub discrete: i32,
+    /// High-resolution wheel scroll steps in units of 1/120th of a detent
+    /// (from `wl_pointer::axis_value120` on v8+ or `axis_discrete * 120` on
+    /// v5-v7; zero for continuous scrolling).
+    pub v120: i32,
+    pub relative_direction: AxisRelativeDirection,
     pub stop: bool,
 }
 
