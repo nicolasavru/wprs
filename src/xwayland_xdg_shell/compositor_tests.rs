@@ -651,3 +651,35 @@ fn test_select_x11_parent_id_priority_and_edge_cases() {
         Some(3)
     );
 }
+
+#[test]
+fn test_would_create_parent_cycle() {
+    // Chain: 4 -> 3 -> 2 -> 1 -> None; sibling: 5 -> 1 -> None.
+    let parents: HashMap<u32, u32> = HashMap::from([(2, 1), (3, 2), (4, 3), (5, 1)]);
+    let parent_of = |id: &u32| parents.get(id);
+
+    // Self-parenting is always a cycle.
+    assert!(would_create_parent_cycle(&1, &1, parent_of));
+    assert!(would_create_parent_cycle(&4, &4, parent_of));
+
+    // Ancestor -> descendant links create cycles at any depth.
+    assert!(would_create_parent_cycle(&1, &2, parent_of));
+    assert!(would_create_parent_cycle(&1, &4, parent_of));
+    assert!(would_create_parent_cycle(&2, &4, parent_of));
+    assert!(would_create_parent_cycle(&1, &5, parent_of));
+
+    // Acyclic attachments (sibling, deeper child, new leaf) are allowed.
+    assert!(!would_create_parent_cycle(&5, &4, parent_of));
+    assert!(!would_create_parent_cycle(&4, &5, parent_of));
+    assert!(!would_create_parent_cycle(&99, &4, parent_of));
+    assert!(!would_create_parent_cycle(&99, &1, parent_of));
+
+    // Pre-existing cycle in candidate's chain hits the depth bound and is
+    // rejected safely rather than looping forever.
+    let cyclic: HashMap<u32, u32> = HashMap::from([(10, 11), (11, 10)]);
+    assert!(would_create_parent_cycle(&99, &10, |id| cyclic.get(id)));
+
+    // Chain deeper than the 64-hop bound is also treated as unsafe.
+    let deep: HashMap<u32, u32> = (1..=70).map(|i| (i + 1, i)).collect();
+    assert!(would_create_parent_cycle(&999, &71, |id| deep.get(id)));
+}
