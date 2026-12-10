@@ -123,6 +123,10 @@ use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_acti
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_v1;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_v1::XdgActivationV1;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
+use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_dialog_v1;
+use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_dialog_v1::XdgDialogV1;
+use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_wm_dialog_v1;
+use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_wm_dialog_v1::XdgWmDialogV1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_protocols::xdg::system_bell::v1::server::xdg_system_bell_v1;
 use smithay::reexports::wayland_protocols::xdg::system_bell::v1::server::xdg_system_bell_v1::XdgSystemBellV1;
@@ -308,6 +312,8 @@ pub struct HostSurfaceRecord {
     pub toplevel_description: Option<String>,
     pub tag_set_before_initial_commit: bool,
     pub description_set_before_initial_commit: bool,
+    pub dialog_hint: wprs::serialization::xdg_shell::DialogHint,
+    pub dialog_set_before_initial_commit: bool,
 }
 
 #[derive(Default)]
@@ -682,6 +688,7 @@ pub struct MockHostState {
     _single_pixel_buffer_state: Option<SinglePixelBufferState>,
     toplevel_icon_global: Option<GlobalId>,
     toplevel_tag_global: Option<GlobalId>,
+    xdg_dialog_global: Option<GlobalId>,
     _activation_global: Option<GlobalId>,
     pointer_gestures_global: Option<GlobalId>,
     pointer_gestures_version: Option<u32>,
@@ -775,6 +782,15 @@ pub struct MockHostState {
     pub toplevel_tag_sets: Vec<(ObjectId, String)>,
     pub toplevel_description_sets: Vec<(ObjectId, String)>,
     pub toplevel_tag_manager_destroyed: usize,
+    xdg_dialog_proxies: Vec<XdgWmDialogV1>,
+    xdg_dialogs: HashMap<ObjectId, XdgDialogV1>,
+    pub xdg_dialog_bind_count: usize,
+    pub xdg_dialog_created: usize,
+    pub xdg_dialog_destroyed: usize,
+    pub xdg_dialog_manager_destroyed: usize,
+    pub xdg_dialog_destroyed_after_toplevel: usize,
+    pub xdg_dialog_already_used_errors: usize,
+    pub xdg_dialog_events: Vec<(ObjectId, wprs::serialization::xdg_shell::DialogHint)>,
     tablet_managers: Vec<ZwpTabletManagerV2>,
     tablet_seats: Vec<ZwpTabletSeatV2>,
     pub tablet_cursor_requests: Vec<(u32, Option<ObjectId>, i32, i32)>,
@@ -1247,6 +1263,10 @@ impl XdgShellHandler for MockHostState {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        let surface_id = surface.wl_surface().id();
+        if self.xdg_dialogs.contains_key(&surface_id) {
+            self.xdg_dialog_destroyed_after_toplevel += 1;
+        }
         self.toplevels.retain(|tl| tl != &surface);
     }
 
@@ -2790,6 +2810,129 @@ impl Dispatch<XdgToplevelTagManagerV1, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<XdgWmDialogV1, ()> for MockHostState {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<XdgWmDialogV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        state.xdg_dialog_bind_count += 1;
+        state.xdg_dialog_proxies.push(mgr);
+    }
+}
+
+impl Dispatch<XdgWmDialogV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &XdgWmDialogV1,
+        request: xdg_wm_dialog_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        use wprs::serialization::xdg_shell::DialogHint;
+
+        match request {
+            xdg_wm_dialog_v1::Request::GetXdgDialog { id, toplevel } => {
+                let surface_id = state
+                    .xdg_shell_state
+                    .get_toplevel(&toplevel)
+                    .expect("MockHost get_xdg_dialog received unknown xdg_toplevel.")
+                    .wl_surface()
+                    .id();
+                if state.xdg_dialogs.contains_key(&surface_id) {
+                    state.xdg_dialog_already_used_errors += 1;
+                    resource.post_error(
+                        xdg_wm_dialog_v1::Error::AlreadyUsed,
+                        "xdg_toplevel already has an xdg_dialog_v1",
+                    );
+                    data_init.init(id, surface_id);
+                    return;
+                }
+                let dialog = data_init.init(id, surface_id.clone());
+                state.xdg_dialog_created += 1;
+                state.xdg_dialogs.insert(surface_id.clone(), dialog);
+                let record = state.surfaces.entry(surface_id.clone()).or_default();
+                if record.commit_count == 0 {
+                    record.dialog_set_before_initial_commit = true;
+                }
+                record.dialog_hint = DialogHint::Dialog;
+                state
+                    .xdg_dialog_events
+                    .push((surface_id, DialogHint::Dialog));
+            },
+            xdg_wm_dialog_v1::Request::Destroy => {
+                state.xdg_dialog_manager_destroyed += 1;
+                state.xdg_dialog_proxies.retain(|mgr| mgr != resource);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<XdgDialogV1, ObjectId> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &XdgDialogV1,
+        request: xdg_dialog_v1::Request,
+        surface_id: &ObjectId,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        use wprs::serialization::xdg_shell::DialogHint;
+
+        match request {
+            xdg_dialog_v1::Request::SetModal => {
+                let record = state.surfaces.entry(surface_id.clone()).or_default();
+                if record.commit_count == 0 {
+                    record.dialog_set_before_initial_commit = true;
+                }
+                record.dialog_hint = DialogHint::Modal;
+                state
+                    .xdg_dialog_events
+                    .push((surface_id.clone(), DialogHint::Modal));
+            },
+            xdg_dialog_v1::Request::UnsetModal => {
+                let record = state.surfaces.entry(surface_id.clone()).or_default();
+                record.dialog_hint = DialogHint::Dialog;
+                state
+                    .xdg_dialog_events
+                    .push((surface_id.clone(), DialogHint::Dialog));
+            },
+            xdg_dialog_v1::Request::Destroy => {
+                if state.xdg_dialogs.get(surface_id) == Some(resource) {
+                    state.xdg_dialogs.remove(surface_id);
+                }
+                state.xdg_dialog_destroyed += 1;
+                if let Some(record) = state.surfaces.get_mut(surface_id) {
+                    record.dialog_hint = DialogHint::None;
+                }
+                state
+                    .xdg_dialog_events
+                    .push((surface_id.clone(), DialogHint::None));
+            },
+            _ => {},
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &XdgDialogV1,
+        surface_id: &ObjectId,
+    ) {
+        if state.xdg_dialogs.get(surface_id) == Some(resource) {
+            state.xdg_dialogs.remove(surface_id);
+        }
+    }
+}
+
 impl GlobalDispatch<ZwpTabletManagerV2, ()> for MockHostState {
     fn bind(
         state: &mut Self,
@@ -3320,6 +3463,14 @@ impl MockHost {
         host
     }
 
+    pub fn with_xdg_dialog(advertise_xdg_dialog: bool) -> Self {
+        let mut host = Self::new();
+        if !advertise_xdg_dialog && let Some(global) = host.state.xdg_dialog_global.take() {
+            host.display.handle().remove_global::<MockHostState>(global);
+        }
+        host
+    }
+
     pub fn with_pointer_warp(advertise_pointer_warp: bool) -> Self {
         let mut host = Self::new();
         if !advertise_pointer_warp && let Some(global) = host.state.pointer_warp_global.take() {
@@ -3488,6 +3639,7 @@ impl MockHost {
             toplevel_tag_global: Some(
                 dh.create_global::<MockHostState, XdgToplevelTagManagerV1, _>(1, ()),
             ),
+            xdg_dialog_global: Some(dh.create_global::<MockHostState, XdgWmDialogV1, _>(1, ())),
             _activation_global: advertise_xdg_activation
                 .then(|| dh.create_global::<MockHostState, XdgActivationV1, _>(1, ())),
             pointer_gestures_global: pointer_gestures_version.map(|version| {
@@ -3596,6 +3748,15 @@ impl MockHost {
             toplevel_tag_sets: Vec::new(),
             toplevel_description_sets: Vec::new(),
             toplevel_tag_manager_destroyed: 0,
+            xdg_dialog_proxies: Vec::new(),
+            xdg_dialogs: HashMap::new(),
+            xdg_dialog_bind_count: 0,
+            xdg_dialog_created: 0,
+            xdg_dialog_destroyed: 0,
+            xdg_dialog_manager_destroyed: 0,
+            xdg_dialog_destroyed_after_toplevel: 0,
+            xdg_dialog_already_used_errors: 0,
+            xdg_dialog_events: Vec::new(),
             tablet_managers: Vec::new(),
             tablet_seats: Vec::new(),
             tablet_cursor_requests: Vec::new(),
@@ -3881,6 +4042,24 @@ impl MockHost {
                 .app_id
                 .clone()
         })
+    }
+
+    pub fn toplevel_parent_surface_id(&self, idx: usize) -> Option<ObjectId> {
+        let surface = self.state.toplevels[idx].wl_surface();
+        compositor::with_states(surface, |data| {
+            data.data_map
+                .get::<XdgToplevelSurfaceData>()
+                .expect("Toplevel missing XdgToplevelSurfaceData.")
+                .lock()
+                .unwrap()
+                .parent
+                .as_ref()
+                .map(Resource::id)
+        })
+    }
+
+    pub fn toplevel_surface_id(&self, idx: usize) -> ObjectId {
+        self.state.toplevels[idx].wl_surface().id()
     }
 
     pub fn toplevel_requested_decoration_mode(&self, idx: usize) -> Option<XdgDecorationMode> {
@@ -4638,6 +4817,20 @@ impl MockHost {
             .any(|mgr| mgr.is_alive() && mgr.client().as_ref() == Some(client))
     }
 
+    pub fn advertises_xdg_dialog(&self) -> bool {
+        self.state.xdg_dialog_global.is_some()
+    }
+
+    pub fn client_has_bound_xdg_dialog(&self, client: &Client) -> bool {
+        if self.state.xdg_dialog_global.is_none() {
+            return true;
+        }
+        self.state
+            .xdg_dialog_proxies
+            .iter()
+            .any(|mgr| mgr.is_alive() && mgr.client().as_ref() == Some(client))
+    }
+
     pub fn send_text_input_enter(&mut self, surface: &WlSurface) {
         let target_client = surface.client();
         for ti in &self.state.ti_proxies {
@@ -4852,6 +5045,24 @@ impl MockHost {
             .surfaces
             .get(&id)
             .is_some_and(|record| record.description_set_before_initial_commit)
+    }
+
+    pub fn toplevel_dialog_hint(&self, idx: usize) -> wprs::serialization::xdg_shell::DialogHint {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .map_or(wprs::serialization::xdg_shell::DialogHint::None, |record| {
+                record.dialog_hint
+            })
+    }
+
+    pub fn toplevel_dialog_set_before_initial_commit(&self, idx: usize) -> bool {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .is_some_and(|record| record.dialog_set_before_initial_commit)
     }
 
     pub fn toplevel_has_fractional_scale(&self, idx: usize) -> bool {

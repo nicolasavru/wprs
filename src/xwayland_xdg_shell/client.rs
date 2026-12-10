@@ -74,12 +74,15 @@ use smithay_client_toolkit::reexports::csd_frame::CursorIcon;
 use smithay_client_toolkit::reexports::csd_frame::DecorationsFrame;
 use smithay_client_toolkit::reexports::csd_frame::WindowManagerCapabilities;
 use smithay_client_toolkit::reexports::csd_frame::WindowState;
+use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
+use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::Anchor;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::ConstraintAdjustment;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::Gravity;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface::XdgSurface as SctkXdgSurface;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use smithay_client_toolkit::registry::ProvidesRegistryState;
+use smithay_client_toolkit::registry::RegistryHandler;
 use smithay_client_toolkit::registry::RegistryState;
 use smithay_client_toolkit::registry_handlers;
 use smithay_client_toolkit::seat::keyboard::KeyEvent;
@@ -121,6 +124,10 @@ use crate::args;
 use crate::buffer_pointer::BufferPointer;
 use crate::client::proto_conv::FromSctk;
 use crate::client::proto_conv::IntoSctk;
+use crate::client::xdg_dialog::HostXdgDialog;
+use crate::client::xdg_dialog::HostXdgWmDialog;
+use crate::client::xdg_dialog::XdgDialogAction;
+use crate::client::xdg_dialog::plan_xdg_dialog_update;
 use crate::client_utils::FrameDamage;
 use crate::client_utils::SeatObject;
 use crate::compositor_utils;
@@ -133,6 +140,7 @@ use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::KeyState;
 use crate::serialization::wayland::OutputInfo;
 use crate::serialization::wayland::RawModifiers as SerRawModifiers;
+use crate::serialization::xdg_shell::DialogHint;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::TryFromSmithay;
@@ -145,6 +153,7 @@ use crate::xwayland_xdg_shell::decoration::handle_window_frame_pointer_event;
 use crate::xwayland_xdg_shell::keyboard_grab::OuterKeyboardShortcutsInhibitManager;
 use crate::xwayland_xdg_shell::keyboard_grab::OuterKeyboardShortcutsInhibitor;
 use crate::xwayland_xdg_shell::keyboard_grab::XWaylandKeyboardGrabBridge;
+use crate::xwayland_xdg_shell::x11_surface_dialog_hint;
 use crate::xwayland_xdg_shell::xsurface_from_client_surface;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::XWaylandSurface;
@@ -321,6 +330,7 @@ pub struct XwaylandClientState {
     pub(crate) keyboard_shortcuts_inhibit_bridge:
         XWaylandKeyboardGrabBridge<ObjectId, ClientObjectId, OuterKeyboardShortcutsInhibitor>,
     pub(crate) keyboard_shortcuts_inhibit_manager: Option<OuterKeyboardShortcutsInhibitManager>,
+    pub(crate) xdg_dialog_manager: Option<HostXdgWmDialog>,
     pub registry_state: RegistryState,
     pub seat_state: SeatState,
     pub output_state: OutputState,
@@ -364,6 +374,9 @@ impl XwaylandClientState {
             SubcompositorState::bind(compositor_state.wl_compositor().clone(), globals, &qh)
                 .context(loc!(), "wl_subcompositor is not available")?,
         );
+        let xdg_shell_state =
+            XdgShell::bind(globals, &qh).context(loc!(), "xdg shell is not available")?;
+        let xdg_dialog_manager = HostXdgWmDialog::bind(globals, &xdg_shell_state, &qh);
         // Resolve the Adwaita color scheme once per outer Wayland session so
         // creating windows never re-queries the desktop portal over D-Bus.
         // Unit tests use a deterministic theme without spawning `dbus-send`.
@@ -379,14 +392,14 @@ impl XwaylandClientState {
             keyboard_shortcuts_inhibit_manager: OuterKeyboardShortcutsInhibitManager::bind(
                 globals, &qh,
             ),
+            xdg_dialog_manager,
             registry_state: RegistryState::new(globals),
             seat_state: SeatState::new(globals, &qh),
             output_state: OutputState::new(globals, &qh),
             compositor_state,
             subcompositor_state,
             shm_state,
-            xdg_shell_state: XdgShell::bind(globals, &qh)
-                .context(loc!(), "xdg shell is not available")?,
+            xdg_shell_state,
             frame_theme,
             data_device_manager_state: DataDeviceManagerState::bind(globals, &qh)
                 .context(loc!(), "data device manager is not available")?,
@@ -1493,6 +1506,10 @@ fn create_adwaita_frame(
 
 #[derive(Debug)]
 pub struct XWaylandXdgToplevel {
+    // Declared ahead of `local_window` so `xdg_dialog_v1.destroy` is always
+    // sent strictly before `xdg_toplevel.destroy` / `wl_surface.destroy`.
+    pub(crate) dialog: Option<HostXdgDialog>,
+    pub(crate) applied_dialog_hint: DialogHint,
     pub local_window: Window,
     pub window_frame: Option<AdwaitaFrame<WprsState>>,
     pub(crate) frame_size: Option<(NonZeroU32, NonZeroU32)>,
@@ -1761,6 +1778,67 @@ impl XWaylandXdgToplevel {
         self.local_window.set_max_size(max_size);
     }
 
+    pub(crate) fn sync_dialog_hint(
+        &mut self,
+        desired: DialogHint,
+        dialog_manager: Option<&HostXdgWmDialog>,
+        qh: &QueueHandle<WprsState>,
+    ) -> bool {
+        let Some(dialog_manager) = dialog_manager else {
+            return false;
+        };
+        match plan_xdg_dialog_update(self.applied_dialog_hint, desired) {
+            XdgDialogAction::Noop => false,
+            XdgDialogAction::CreateDialog => {
+                assert!(
+                    self.dialog.is_none(),
+                    "DialogHint::None must not have an active HostXdgDialog",
+                );
+                self.dialog =
+                    Some(dialog_manager.get_xdg_dialog(self.local_window.xdg_toplevel(), qh));
+                self.applied_dialog_hint = DialogHint::Dialog;
+                true
+            },
+            XdgDialogAction::CreateModalDialog => {
+                assert!(
+                    self.dialog.is_none(),
+                    "DialogHint::None must not have an active HostXdgDialog",
+                );
+                let dialog = dialog_manager.get_xdg_dialog(self.local_window.xdg_toplevel(), qh);
+                dialog.set_modal();
+                self.dialog = Some(dialog);
+                self.applied_dialog_hint = DialogHint::Modal;
+                true
+            },
+            XdgDialogAction::SetModal => {
+                self.dialog
+                    .as_ref()
+                    .expect("applied DialogHint::Dialog must have an active HostXdgDialog")
+                    .set_modal();
+                self.applied_dialog_hint = DialogHint::Modal;
+                true
+            },
+            XdgDialogAction::UnsetModal => {
+                self.dialog
+                    .as_ref()
+                    .expect("applied DialogHint::Modal must have an active HostXdgDialog")
+                    .unset_modal();
+                self.applied_dialog_hint = DialogHint::Dialog;
+                true
+            },
+            XdgDialogAction::DestroyDialog => {
+                self.dialog = None;
+                self.applied_dialog_hint = DialogHint::None;
+                true
+            },
+        }
+    }
+
+    pub(crate) fn clear_host_dialog(&mut self) {
+        self.dialog = None;
+        self.applied_dialog_hint = DialogHint::None;
+    }
+
     pub fn set_role(
         surface: &mut XWaylandSurface,
         parent: Option<&XdgToplevel>,
@@ -1798,9 +1876,10 @@ impl XWaylandXdgToplevel {
             local_window.set_max_size(max_size);
         }
 
-        local_window.commit();
-
-        let new_toplevel = Self {
+        let desired_dialog_hint = x11_surface_dialog_hint(x11_surface);
+        let mut new_toplevel = Self {
+            dialog: None,
+            applied_dialog_hint: DialogHint::None,
             local_window,
             window_frame: None,
             frame_size: None,
@@ -1812,6 +1891,12 @@ impl XWaylandXdgToplevel {
             requested_decoration_mode,
             last_configure: None,
         };
+        new_toplevel.sync_dialog_hint(
+            desired_dialog_hint,
+            client_state.xdg_dialog_manager.as_ref(),
+            &client_state.qh,
+        );
+        new_toplevel.local_window.commit();
         surface.role = Some(Role::XdgToplevel(new_toplevel));
         Ok(())
     }
@@ -2169,6 +2254,83 @@ impl PrimarySelectionSourceHandler for WprsState {
     }
 }
 
+impl WprsState {
+    pub(crate) fn on_xdg_dialog_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.client_state.xdg_dialog_manager.is_some() {
+            return;
+        }
+        let Some(manager) =
+            HostXdgWmDialog::bind_runtime(&self.client_state.registry_state, qh, name)
+        else {
+            return;
+        };
+        self.client_state.xdg_dialog_manager = Some(manager);
+        let manager = self.client_state.xdg_dialog_manager.as_ref();
+        let qh = &self.client_state.qh;
+        let mut changed = false;
+        for surface in self.surfaces.values_mut() {
+            if let Some(x11_surface) = surface.x11_surface.as_ref()
+                && let Some(Role::XdgToplevel(toplevel)) = &mut surface.role
+            {
+                let desired = x11_surface_dialog_hint(x11_surface);
+                changed |= toplevel.sync_dialog_hint(desired, manager, qh);
+            }
+        }
+        if changed {
+            let _ = self.client_state.conn.flush();
+        }
+    }
+
+    pub(crate) fn on_xdg_dialog_global_removed(&mut self, name: u32) {
+        let matches = self
+            .client_state
+            .xdg_dialog_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name);
+        if !matches {
+            return;
+        }
+        // Destroy every per-toplevel `xdg_dialog_v1` proxy strictly BEFORE
+        // dropping the outer manager global so a future global re-advertisement
+        // can cleanly re-materialize them.
+        for surface in self.surfaces.values_mut() {
+            if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
+                toplevel.clear_host_dialog();
+            }
+        }
+        self.client_state.xdg_dialog_manager = None;
+        let _ = self.client_state.conn.flush();
+    }
+}
+
+impl RegistryHandler<WprsState> for HostXdgWmDialog {
+    fn new_global(
+        data: &mut WprsState,
+        _conn: &Connection,
+        qh: &QueueHandle<WprsState>,
+        name: u32,
+        interface: &str,
+        _version: u32,
+    ) {
+        if interface == XdgWmDialogV1::interface().name {
+            data.on_xdg_dialog_global_added(qh, name);
+        }
+    }
+
+    fn remove_global(
+        data: &mut WprsState,
+        _conn: &Connection,
+        _qh: &QueueHandle<WprsState>,
+        name: u32,
+        interface: &str,
+    ) {
+        if interface == XdgWmDialogV1::interface().name {
+            data.on_xdg_dialog_global_removed(name);
+        }
+    }
+}
+
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsState: XdgDialogV1);
 smithay_client_toolkit::delegate_dispatch2!(WprsState);
 smithay_client_toolkit::delegate_registry!(WprsState);
 
@@ -2176,7 +2338,12 @@ impl ProvidesRegistryState for WprsState {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.client_state.registry_state
     }
-    registry_handlers![OutputState, SeatState, OuterKeyboardShortcutsInhibitManager,];
+    registry_handlers![
+        OutputState,
+        SeatState,
+        OuterKeyboardShortcutsInhibitManager,
+        HostXdgWmDialog,
+    ];
 }
 
 #[cfg(test)]

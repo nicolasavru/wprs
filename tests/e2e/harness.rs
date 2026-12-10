@@ -448,6 +448,8 @@ impl E2eHarness {
                         || h.host.client_has_bound_system_bell(host_client))
                     && (!h.host.advertises_toplevel_tag()
                         || h.host.client_has_bound_toplevel_tag(host_client))
+                    && (!h.host.advertises_xdg_dialog()
+                        || h.host.client_has_bound_xdg_dialog(host_client))
                     && (!h.host.advertises_touch()
                         || (h.host.client_has_bound_touch(host_client)
                             && h.server.state().has_touch_capability()))

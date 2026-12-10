@@ -99,6 +99,9 @@ impl WprsClientState {
                 ToplevelRequestPayload::SetDescription(description) => {
                     toplevel.set_description(description, self.globals.toplevel_tag_manager());
                 },
+                ToplevelRequestPayload::SetDialogHint(hint) => {
+                    toplevel.set_dialog_hint(hint, self.globals.xdg_dialog_manager(), &self.qh);
+                },
             }
         }
         Ok(())

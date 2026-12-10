@@ -56,6 +56,7 @@ use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
 use crate::serialization::wayland::KeyState;
+use crate::serialization::xdg_shell::DialogHint;
 use crate::server::proto_conv::IntoSmithay;
 
 pub mod client;
@@ -90,7 +91,7 @@ pub(crate) enum WaylandWindowType {
 /// context menus, dropdowns, and tooltips receive `xdg_positioner` constraint
 /// adjustments. All managed window types (including `WM_TRANSIENT_FOR` dialogs)
 /// map to `Toplevel`, where transient relationships are forwarded via
-/// `xdg_toplevel.set_parent`.
+/// `xdg_toplevel.set_parent` and `xdg_dialog_v1`.
 pub(crate) fn classify_wayland_window_type(
     window_type: Option<WmWindowType>,
     is_override_redirect: bool,
@@ -120,6 +121,39 @@ pub(crate) fn classify_wayland_window_type(
             | WmWindowType::Utility,
         ) => WaylandWindowType::Toplevel,
     }
+}
+
+/// Classifies the `xdg_dialog_v1` hint for a managed X11 toplevel window.
+///
+/// `_NET_WM_STATE_MODAL` maps to [`DialogHint::Modal`]. `_NET_WM_WINDOW_TYPE_DIALOG`
+/// and untyped windows with `WM_TRANSIENT_FOR` (treated as dialogs per EWMH)
+/// map to [`DialogHint::Dialog`]. All other toplevels map to
+/// [`DialogHint::None`].
+pub(crate) fn classify_dialog_hint(
+    window_type: Option<WmWindowType>,
+    has_transient_for: bool,
+    is_modal: bool,
+) -> DialogHint {
+    if is_modal {
+        DialogHint::Modal
+    } else if window_type == Some(WmWindowType::Dialog)
+        || (window_type.is_none() && has_transient_for)
+    {
+        DialogHint::Dialog
+    } else {
+        DialogHint::None
+    }
+}
+
+pub(crate) fn x11_surface_dialog_hint(x11_surface: &X11Surface) -> DialogHint {
+    let has_transient_for = x11_surface
+        .is_transient_for()
+        .is_some_and(|parent| parent != x11_surface.window_id());
+    classify_dialog_hint(
+        x11_surface.window_type(),
+        has_transient_for,
+        x11_surface.is_modal(),
+    )
 }
 
 #[derive(Debug)]
@@ -691,6 +725,17 @@ impl Drop for WprsState {
         // strictly BEFORE outer manager `destroy()`, outer `wl_seat.release()`,
         // and outer `wl_surface.destroy()`.
         self.clear_all_outer_keyboard_shortcuts_inhibitors();
+        // Destroy child `xdg_popup`s strictly before their parent `xdg_surface`s,
+        // and drop all surfaces (including every toplevel's `HostXdgDialog` and
+        // `local_window`) strictly before `client_state` destroys outer manager
+        // globals such as `HostXdgWmDialog`.
+        for surface in self.surfaces.values_mut() {
+            if matches!(surface.role, Some(Role::XdgPopup(_))) {
+                surface.role = None;
+            }
+        }
+        self.surfaces.clear();
+        self.surface_bimap.clear();
         for token in self.registration_tokens.drain(..) {
             self.event_loop_handle.remove(token);
         }

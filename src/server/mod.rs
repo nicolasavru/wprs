@@ -92,6 +92,7 @@ use smithay_handlers::PointerConstraintsManagerState;
 use smithay_handlers::TabletManagerState;
 use smithay_handlers::TextInputManagerState;
 use smithay_handlers::XdgActivationManagerState;
+use smithay_handlers::XdgDialogManagerState;
 use smithay_handlers::XdgToplevelIconManagerState;
 pub(crate) use sync_tree::DrainedDirtySync;
 pub(crate) use sync_tree::SyncTreeTracker;
@@ -371,6 +372,7 @@ pub struct WprsServerState {
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub toplevel_icon_manager_state: XdgToplevelIconManagerState,
     pub xdg_toplevel_tag_manager: XdgToplevelTagManager,
+    pub xdg_dialog_manager_state: XdgDialogManagerState,
     pub activation_manager_state: XdgActivationManagerState,
     pub fixes_state: FixesState,
     pub(crate) pipe_pump: PipePump<Self>,
@@ -459,6 +461,7 @@ impl WprsServerState {
             single_pixel_buffer_state: SinglePixelBufferState::new::<Self>(&dh),
             toplevel_icon_manager_state: XdgToplevelIconManagerState::new(&dh),
             xdg_toplevel_tag_manager: XdgToplevelTagManager::new::<Self>(&dh),
+            xdg_dialog_manager_state: XdgDialogManagerState::new(&dh),
             activation_manager_state: XdgActivationManagerState::new(&dh),
             fixes_state: FixesState::new::<Self>(&dh),
             pipe_pump,

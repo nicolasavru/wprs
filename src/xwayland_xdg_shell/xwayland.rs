@@ -40,6 +40,7 @@ use crate::xwayland_xdg_shell::client::Role;
 use crate::xwayland_xdg_shell::compositor::clear_seat_focus_and_selection;
 use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
 use crate::xwayland_xdg_shell::compositor::resolve_toplevel_parent;
+use crate::xwayland_xdg_shell::x11_surface_dialog_hint;
 use crate::xwayland_xdg_shell::xsurface_from_x11_surface;
 
 pub(crate) fn x11_resize_edge_to_xdg(edge: X11ResizeEdge) -> SctkResizeEdge {
@@ -55,7 +56,28 @@ pub(crate) fn x11_resize_edge_to_xdg(edge: X11ResizeEdge) -> SctkResizeEdge {
     }
 }
 
-fn sync_x11_transient_parent(state: &mut WprsState, window: &X11Surface) {
+fn sync_x11_dialog_hint(state: &mut WprsState, window: &X11Surface) {
+    let Some(xwayland_surface) = xsurface_from_x11_surface(&mut state.surfaces, window) else {
+        return;
+    };
+    if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
+        let desired = x11_surface_dialog_hint(window);
+        if toplevel.sync_dialog_hint(
+            desired,
+            state.client_state.xdg_dialog_manager.as_ref(),
+            &state.client_state.qh,
+        ) {
+            let _ = state.client_state.conn.flush();
+        }
+    }
+}
+
+fn handle_modal_request(state: &mut WprsState, window: &X11Surface, modal: bool) {
+    window.set_modal(modal).log_and_ignore(loc!());
+    sync_x11_dialog_hint(state, window);
+}
+
+fn sync_x11_transient_parent_and_dialog(state: &mut WprsState, window: &X11Surface) {
     let Some(surface_id) = state.surfaces.iter().find_map(|(id, xws)| {
         xws.x11_surface
             .as_ref()
@@ -79,31 +101,43 @@ fn sync_x11_transient_parent(state: &mut WprsState, window: &X11Surface) {
         .get(&surface_id)
         .and_then(|xws| xws.parent_id.clone());
 
-    if old_parent_id == new_parent_id {
-        return;
-    }
-
-    if let Some(old_pid) = &old_parent_id
-        && let Some(old_parent) = state.surfaces.get_mut(old_pid)
-    {
-        old_parent.children.remove(&surface_id);
-    }
-    if let Some(new_pid) = &new_parent_id
-        && let Some(parent_surface) = state.surfaces.get_mut(new_pid)
-    {
-        parent_surface.children.insert(surface_id.clone());
-    }
-
-    if let Some(xwayland_surface) = state.surfaces.get_mut(&surface_id) {
-        xwayland_surface.parent_id = new_parent_id;
-        if let Some(Role::XdgToplevel(toplevel)) = &xwayland_surface.role {
-            toplevel
-                .local_window
-                .xdg_toplevel()
-                .set_parent(new_parent.as_ref().map(|p| &p.xdg_toplevel));
+    let parent_changed = old_parent_id != new_parent_id;
+    if parent_changed {
+        if let Some(old_pid) = &old_parent_id
+            && let Some(old_parent) = state.surfaces.get_mut(old_pid)
+        {
+            old_parent.children.remove(&surface_id);
+        }
+        if let Some(new_pid) = &new_parent_id
+            && let Some(parent_surface) = state.surfaces.get_mut(new_pid)
+        {
+            parent_surface.children.insert(surface_id.clone());
         }
     }
-    let _ = state.client_state.conn.flush();
+
+    let mut dialog_changed = false;
+    if let Some(xwayland_surface) = state.surfaces.get_mut(&surface_id) {
+        if parent_changed {
+            xwayland_surface.parent_id = new_parent_id;
+        }
+        if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
+            if parent_changed {
+                toplevel
+                    .local_window
+                    .xdg_toplevel()
+                    .set_parent(new_parent.as_ref().map(|p| &p.xdg_toplevel));
+            }
+            let desired = x11_surface_dialog_hint(window);
+            dialog_changed = toplevel.sync_dialog_hint(
+                desired,
+                state.client_state.xdg_dialog_manager.as_ref(),
+                &state.client_state.qh,
+            );
+        }
+    }
+    if parent_changed || dialog_changed {
+        let _ = state.client_state.conn.flush();
+    }
 }
 
 impl XwmHandler for WprsState {
@@ -343,6 +377,14 @@ impl XwmHandler for WprsState {
         }
     }
 
+    fn modal_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        handle_modal_request(self, &window, true);
+    }
+
+    fn unmodal_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        handle_modal_request(self, &window, false);
+    }
+
     fn minimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
         if let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
             if let Some(Role::XdgToplevel(toplevel)) = &xwayland_surface.role {
@@ -512,9 +554,16 @@ impl XwmHandler for WprsState {
     }
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
-        if matches!(property, WmWindowProperty::TransientFor) {
-            sync_x11_transient_parent(self, &window);
-            return;
+        match property {
+            WmWindowProperty::TransientFor => {
+                sync_x11_transient_parent_and_dialog(self, &window);
+                return;
+            },
+            WmWindowProperty::WindowType => {
+                sync_x11_dialog_hint(self, &window);
+                return;
+            },
+            _ => {},
         }
 
         let client_state = &self.client_state;

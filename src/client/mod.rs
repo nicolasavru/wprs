@@ -162,6 +162,7 @@ mod tests;
 mod text_input;
 mod toplevel_tag;
 mod touch;
+pub(crate) mod xdg_dialog;
 mod xdg_shell;
 
 use alpha_modifier::AlphaModifierAction;
@@ -206,6 +207,8 @@ use text_input::HostTextInputManager;
 use toplevel_tag::HostToplevelTagManager;
 use touch::HostTouch;
 use touch::TouchTracker;
+use xdg_dialog::HostXdgDialog;
+use xdg_dialog::HostXdgWmDialog;
 use xdg_shell::RemoteXdgPopup;
 use xdg_shell::RemoteXdgToplevel;
 
@@ -416,6 +419,7 @@ pub(crate) struct WaylandGlobals {
         Option<SimpleGlobal<WpSinglePixelBufferManagerV1, 1>>,
     pub(crate) toplevel_icon_manager: Option<HostToplevelIconManager>,
     pub(crate) toplevel_tag_manager: Option<HostToplevelTagManager>,
+    pub(crate) xdg_dialog_manager: Option<HostXdgWmDialog>,
     pub(crate) xdg_activation: Option<HostXdgActivation>,
     pub(crate) cursor_shape_manager: Option<CursorShapeManager>,
     pub(crate) pointer_gestures_manager: Option<HostPointerGesturesManager>,
@@ -435,6 +439,9 @@ pub(crate) struct WaylandGlobals {
 
 impl WaylandGlobals {
     fn bind(globals: &GlobalList, qh: &QueueHandle<WprsClientState>) -> Result<Self> {
+        let xdg_shell_state =
+            XdgShell::bind(globals, qh).context(loc!(), "xdg shell is not available")?;
+        let xdg_dialog_manager = HostXdgWmDialog::bind(globals, &xdg_shell_state, qh);
         Ok(Self {
             registry_state: RegistryState::new(globals),
             seat_state: SeatState::new(globals, qh),
@@ -445,8 +452,7 @@ impl WaylandGlobals {
                 .bind(qh, 1..=1, SubCompositorData)
                 .context(loc!(), "wl_subcompositor is not available")?,
             shm_state: Shm::bind(globals, qh).context(loc!(), "wl_shm is not available")?,
-            xdg_shell_state: XdgShell::bind(globals, qh)
-                .context(loc!(), "xdg shell is not available")?,
+            xdg_shell_state,
             wp_viewporter: SimpleGlobal::<WpViewporter, 1>::bind(globals, qh)
                 .context(loc!(), "wp_viewporter is not available")
                 .warn(loc!())
@@ -470,6 +476,7 @@ impl WaylandGlobals {
             .ok(),
             toplevel_icon_manager: HostToplevelIconManager::bind(globals, qh),
             toplevel_tag_manager: HostToplevelTagManager::bind(globals, qh),
+            xdg_dialog_manager,
             xdg_activation: HostXdgActivation::bind(globals, qh),
             cursor_shape_manager: CursorShapeManager::bind(globals, qh)
                 .context(loc!(), "wp_cursor_shape_manager_v1 is not available")
@@ -520,6 +527,10 @@ impl WaylandGlobals {
 
     pub(crate) fn toplevel_tag_manager(&self) -> Option<&HostToplevelTagManager> {
         self.toplevel_tag_manager.as_ref()
+    }
+
+    pub(crate) fn xdg_dialog_manager(&self) -> Option<&HostXdgWmDialog> {
+        self.xdg_dialog_manager.as_ref()
     }
 }
 
@@ -2480,6 +2491,58 @@ impl WprsClientState {
             }
         }
     }
+
+    fn clear_all_host_xdg_dialogs(&mut self) {
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
+                    toplevel.clear_host_dialog();
+                }
+            }
+        }
+    }
+
+    fn materialize_all_xdg_dialogs(&mut self) {
+        let Some(manager) = self.globals.xdg_dialog_manager.as_ref() else {
+            return;
+        };
+        let qh = &self.qh;
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
+                    toplevel.sync_dialog_hint(Some(manager), qh);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn on_xdg_dialog_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.xdg_dialog_manager.is_some() {
+            return;
+        }
+        let Some(manager) = HostXdgWmDialog::bind_runtime(&self.globals.registry_state, qh, name)
+        else {
+            return;
+        };
+        self.globals.xdg_dialog_manager = Some(manager);
+        self.materialize_all_xdg_dialogs();
+    }
+
+    pub(crate) fn on_xdg_dialog_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .xdg_dialog_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        // Destroy every per-toplevel `xdg_dialog_v1` proxy strictly BEFORE
+        // dropping the manager global while remembering each toplevel's
+        // desired dialog hint for future re-advertisement.
+        self.clear_all_host_xdg_dialogs();
+        self.globals.xdg_dialog_manager = None;
+    }
 }
 
 impl Drop for WprsClientState {
@@ -2500,10 +2563,11 @@ impl Drop for WprsClientState {
         self.clear_all_host_idle_notifications();
         self.clear_all_host_keyboard_shortcuts_inhibitors();
         self.clear_all_host_tablet_seats();
-        // Destroy host `wp_alpha_modifier_surface_v1` proxies strictly before
-        // `globals` destroys `wp_alpha_modifier_v1` and before `remote_display`
-        // destroys host `wl_surface`s.
+        // Destroy host `wp_alpha_modifier_surface_v1` and `xdg_dialog_v1`
+        // proxies strictly before `globals` destroys manager globals and before
+        // `remote_display` destroys host `xdg_toplevel`s and `wl_surface`s.
         self.clear_all_host_alpha_modifiers();
+        self.clear_all_host_xdg_dialogs();
         let seats: Vec<WlSeat> = self
             .input
             .seat_objects
