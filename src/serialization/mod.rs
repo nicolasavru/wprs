@@ -648,12 +648,31 @@ where
         InfallibleSender::new(self.write_handle.clone(), self)
     }
 
-    pub fn other_end_connected(&mut self) -> bool {
+    pub fn other_end_connected(&self) -> bool {
         self.other_end_connected.load(Ordering::Acquire)
     }
 
     pub fn set_other_end_connected(&mut self, state: bool) {
         self.other_end_connected.store(state, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_test() -> (Self, Receiver<SendType<ST>>) {
+        let (_reader_tx, reader_rx) = channel::sync_channel(CHANNEL_SIZE);
+        let (writer_tx, writer_rx) = crossbeam_channel::unbounded();
+        let other_end_connected = Arc::new(AtomicBool::new(false));
+        let writer_tx = DiscardingSender {
+            sender: writer_tx,
+            actually_send: other_end_connected.clone(),
+        };
+        (
+            Self {
+                read_handle: Some(reader_rx),
+                write_handle: writer_tx,
+                other_end_connected,
+            },
+            writer_rx,
+        )
     }
 }
 

@@ -81,6 +81,7 @@ use crate::serialization::xdg_shell::PopupConfigure;
 use crate::serialization::xdg_shell::PopupEvent;
 use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::ToplevelEvent;
+use crate::server::ClientSession;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
 use crate::server::smithay_handlers::DndGrab;
@@ -147,7 +148,7 @@ impl WprsServerState {
             match event.kind {
                 PointerEventKind::Enter { serial } => {
                     debug!("pointer entered at {:?}", event.position);
-                    let serial = self.serial_map.insert(serial);
+                    let serial = self.session_mut().serial_map.insert(serial);
                     pointer.motion(
                         self,
                         Some((surface, (0 as f64, 0 as f64).into())),
@@ -164,23 +165,28 @@ impl WprsServerState {
                     // During drag/drop, we will stop receiving pointer events (i.e. we will get a pointer leave)
                     // and get data_device events instead. To prevent dropping early, we shouldn't release
                     // these keys yet.
-                    if self.dnd_source.is_none() {
-                        let pressed_buttons: HashSet<u32> = mem::take(&mut self.pressed_buttons);
-                        for button in pressed_buttons {
-                            debug!("releasing button {}", button);
-                            pointer.button(
-                                self,
-                                &ButtonEvent {
-                                    time,
-                                    button,
-                                    serial: SERIAL_COUNTER.next_serial(),
-                                    state: ButtonState::Released,
-                                },
-                            );
+                    let pressed_buttons = {
+                        let session = self.session_mut();
+                        if session.dnd_source.is_none() {
+                            mem::take(&mut session.pressed_buttons)
+                        } else {
+                            HashSet::new()
                         }
+                    };
+                    for button in pressed_buttons {
+                        debug!("releasing button {}", button);
+                        pointer.button(
+                            self,
+                            &ButtonEvent {
+                                time,
+                                button,
+                                serial: SERIAL_COUNTER.next_serial(),
+                                state: ButtonState::Released,
+                            },
+                        );
                     }
 
-                    let serial = self.serial_map.insert(serial);
+                    let serial = self.session_mut().serial_map.insert(serial);
                     pointer.motion(
                         self,
                         None,
@@ -205,7 +211,7 @@ impl WprsServerState {
                 },
                 PointerEventKind::Press { serial, button } => {
                     debug!("button {:x} pressed at {:?}", button, event.position);
-                    let serial = self.serial_map.insert(serial);
+                    let serial = self.session_mut().serial_map.insert(serial);
                     pointer.button(
                         self,
                         &ButtonEvent {
@@ -215,11 +221,11 @@ impl WprsServerState {
                             state: ButtonState::Pressed,
                         },
                     );
-                    self.pressed_buttons.insert(button);
+                    self.session_mut().pressed_buttons.insert(button);
                 },
                 PointerEventKind::Release { serial, button } => {
                     debug!("button {:x} released at {:?}", button, event.position);
-                    let serial = self.serial_map.insert(serial);
+                    let serial = self.session_mut().serial_map.insert(serial);
                     pointer.button(
                         self,
                         &ButtonEvent {
@@ -229,7 +235,7 @@ impl WprsServerState {
                             state: ButtonState::Released,
                         },
                     );
-                    self.pressed_buttons.remove(&button);
+                    self.session_mut().pressed_buttons.remove(&button);
                 },
                 PointerEventKind::Axis {
                     horizontal,
@@ -300,7 +306,7 @@ impl WprsServerState {
                     time,
                     filter,
                 );
-                self.pressed_keys.insert(keycode);
+                self.session_mut().pressed_keys.insert(keycode);
             },
             KeyState::Released => {
                 keyboard.input::<(), _>(
@@ -311,7 +317,7 @@ impl WprsServerState {
                     time,
                     filter,
                 );
-                self.pressed_keys.remove(&keycode);
+                self.session_mut().pressed_keys.remove(&keycode);
             },
             KeyState::Repeated => {
                 // Map repeated to released + pressed since Smithay keystates
@@ -376,7 +382,7 @@ impl WprsServerState {
                         .location(loc!())?;
                 }
 
-                let serial = self.serial_map.insert(serial);
+                let serial = self.session_mut().serial_map.insert(serial);
 
                 let (_, client, surface) = self
                     .object_client_surface_from_id(&surface_id)
@@ -399,12 +405,14 @@ impl WprsServerState {
                 primary_selection::set_primary_focus(&self.dh, &self.seat, Some(client));
             },
             KeyboardEvent::Leave { serial } => {
-                let serial = self.serial_map.insert(serial);
+                let serial = self.session_mut().serial_map.insert(serial);
                 keyboard.set_focus(self, None, serial);
                 data_device::set_data_device_focus(&self.dh, &self.seat, None);
                 primary_selection::set_primary_focus(&self.dh, &self.seat, None);
 
-                for keycode in self.pressed_keys.clone() {
+                let pressed_keys: Vec<u32> =
+                    self.session_mut().pressed_keys.iter().copied().collect();
+                for keycode in pressed_keys {
                     self.set_key_state(keycode, KeyState::Released, SERIAL_COUNTER.next_serial())
                         .location(loc!())?;
                 }
@@ -414,7 +422,7 @@ impl WprsServerState {
                 raw_code,
                 state: istate,
             }) => {
-                let serial = self.serial_map.insert(serial);
+                let serial = self.session_mut().serial_map.insert(serial);
 
                 self.set_key_state(raw_code, istate, serial)
                     .location(loc!())?;
@@ -618,9 +626,50 @@ impl WprsServerState {
         Ok(())
     }
 
+    pub(crate) fn end_session(&mut self) {
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+        if let Some(source) = session.dnd_source.take() {
+            source.cancel();
+        }
+        let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            for keycode in mem::take(&mut session.pressed_keys) {
+                let x11_keycode = (keycode + 8).into();
+                keyboard.input::<(), _>(
+                    self,
+                    x11_keycode,
+                    SmithayKeyState::Released,
+                    SERIAL_COUNTER.next_serial(),
+                    time,
+                    |_, _, _| FilterResult::Forward,
+                );
+            }
+        }
+        if let Some(pointer) = self.seat.get_pointer() {
+            for button in mem::take(&mut session.pressed_buttons) {
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        time,
+                        button,
+                        serial: SERIAL_COUNTER.next_serial(),
+                        state: ButtonState::Released,
+                    },
+                );
+            }
+            pointer.frame(self);
+        }
+        // Dropping `session` closes any pending transfer pipes and discards all
+        // remaining per-session state (`surfaces`, `serial_map`).
+    }
+
     #[instrument(skip_all, level = "debug")]
     fn handle_connect(&mut self) -> Result<()> {
         // TODO: sync client outputs
+        self.end_session();
+        self.session = Some(ClientSession::new());
         self.serializer.set_other_end_connected(true);
 
         self.serializer
@@ -672,7 +721,7 @@ impl WprsServerState {
             DataEvent::SourceEvent(DataSourceEvent::DnDMimeTypeAcceptedByDestination(
                 mime_type,
             )) => {
-                if let Some(source) = &self.dnd_source {
+                if let Some(source) = &self.session_mut().dnd_source {
                     source.accepted(mime_type);
                 }
             },
@@ -721,7 +770,8 @@ impl WprsServerState {
                         .location(loc!())?;
                     },
                     DataSource::DnD => {
-                        self.dnd_source
+                        self.session_mut()
+                            .dnd_source
                             .as_ref()
                             .location(loc!())?
                             .send(&mime, send_fd);
@@ -729,7 +779,7 @@ impl WprsServerState {
                 }
             },
             DataEvent::SourceEvent(DataSourceEvent::DnDActionSelected(action)) => {
-                if let Some(source) = &self.dnd_source {
+                if let Some(source) = &self.session_mut().dnd_source {
                     let action = match action {
                         0 => SmithayDndAction::None,
                         1 => SmithayDndAction::Copy,
@@ -744,14 +794,14 @@ impl WprsServerState {
                 }
             },
             DataEvent::SourceEvent(DataSourceEvent::DnDDropPerformed) => {
-                if let Some(source) = &self.dnd_source {
+                if let Some(source) = &self.session_mut().dnd_source {
                     source.drop_performed();
                 }
             },
             DataEvent::SourceEvent(
                 DataSourceEvent::DnDFinished | DataSourceEvent::DnDCancelled,
             ) => {
-                if let Some(source) = self.dnd_source.take() {
+                if let Some(source) = self.session_mut().dnd_source.take() {
                     if data_event == DataEvent::SourceEvent(DataSourceEvent::DnDFinished) {
                         source.finished();
                     } else {
@@ -771,7 +821,8 @@ impl WprsServerState {
                             time,
                         },
                     );
-                    let pressed_buttons: HashSet<u32> = mem::take(&mut self.pressed_buttons);
+                    let pressed_buttons: HashSet<u32> =
+                        mem::take(&mut self.session_mut().pressed_buttons);
                     for button in pressed_buttons {
                         debug!("releasing button {}", button);
                         pointer.button(
@@ -809,7 +860,7 @@ impl WprsServerState {
                     })
                     .warn(loc!())?;
 
-                let serial = self.serial_map.insert(drag_enter.serial);
+                let serial = self.session_mut().serial_map.insert(drag_enter.serial);
                 let pointer = self.seat.get_pointer().location(loc!())?;
                 let grab = DndGrab::new(
                     Some((surface, (0 as f64, 0 as f64).into())),
@@ -836,7 +887,7 @@ impl WprsServerState {
                 let source = RemoteDndSource {
                     metadata,
                     writer: self.serializer.writer().into_inner(),
-                    dnd_pipe: self.dnd_pipe.clone(),
+                    dnd_pipe: self.session_mut().dnd_pipe.clone(),
                 };
                 let dnd_grab =
                     DnDGrab::new_pointer(&self.dh, drag_start_data, source, self.seat.clone());
@@ -913,10 +964,13 @@ impl WprsServerState {
                 };
             },
             DataEvent::TransferData(source, data) => {
+                let session = self.session_mut();
                 let fd = match source {
-                    DataSource::Selection => self.selection_pipe.take().location(loc!())?,
-                    DataSource::Primary => self.primary_selection_pipe.take().location(loc!())?,
-                    DataSource::DnD => self.dnd_pipe.lock().unwrap().take().location(loc!())?,
+                    DataSource::Selection => session.selection_pipe.take().location(loc!())?,
+                    DataSource::Primary => {
+                        session.primary_selection_pipe.take().location(loc!())?
+                    },
+                    DataSource::DnD => session.dnd_pipe.lock().unwrap().take().location(loc!())?,
                 };
                 let mut f = File::from(fd);
                 // If data is large, the write may block if the reader (the
@@ -981,6 +1035,16 @@ impl WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     pub fn handle_event(&mut self, event: RecvType<Event>) {
+        if !matches!(event, RecvType::Object(Event::WprsClientConnect))
+            && self.active_session().is_none()
+        {
+            if self.session.is_some() {
+                self.end_session();
+            }
+            debug!("ignoring event with no active wprsc session: {event:?}");
+            return;
+        }
+
         match event {
             RecvType::Object(Event::WprsClientConnect) => self.handle_connect(),
             RecvType::Object(Event::Toplevel(toplevel)) => self.handle_toplevel(toplevel),
