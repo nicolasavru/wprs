@@ -398,8 +398,8 @@ impl XdgShellHandler for WprsServerState {
     fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, serial: Serial) {
         let Some(client_serial) = self
             .session
-            .as_mut()
-            .and_then(|session| session.serial_map.remove(serial))
+            .as_ref()
+            .and_then(|session| session.serial_map.get(serial))
         else {
             warn!("Received move request with unknown serial {serial:?}.");
             return;
@@ -422,8 +422,8 @@ impl XdgShellHandler for WprsServerState {
     ) {
         let Some(client_serial) = self
             .session
-            .as_mut()
-            .and_then(|session| session.serial_map.remove(serial))
+            .as_ref()
+            .and_then(|session| session.serial_map.get(serial))
         else {
             warn!("Received resize request with unknown serial {serial:?}.");
             return;
@@ -1360,6 +1360,7 @@ mod tests {
     use smithay_client_toolkit::reexports::client::protocol::wl_callback;
     use smithay_client_toolkit::reexports::client::protocol::wl_compositor;
     use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+    use smithay_client_toolkit::reexports::client::protocol::wl_seat;
     use smithay_client_toolkit::reexports::client::protocol::wl_shm;
     use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool;
     use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor;
@@ -1995,6 +1996,7 @@ mod tests {
         compositor: Option<wl_compositor::WlCompositor>,
         shm: Option<wl_shm::WlShm>,
         subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+        seat: Option<wl_seat::WlSeat>,
         xdg_wm_base: Option<xdg_wm_base::XdgWmBase>,
         kde_deco_mgr:
             Option<org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager>,
@@ -2037,6 +2039,9 @@ mod tests {
                 },
                 "wl_subcompositor" => {
                     state.subcompositor = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "wl_seat" => {
+                    state.seat = Some(registry.bind(name, version.min(7), qh, ()));
                 },
                 "xdg_wm_base" => {
                     state.xdg_wm_base = Some(registry.bind(name, version.min(6), qh, ()));
@@ -2127,6 +2132,7 @@ mod tests {
 
     delegate_noop!(FullClient: ignore wl_buffer::WlBuffer);
     delegate_noop!(FullClient: ignore wl_compositor::WlCompositor);
+    delegate_noop!(FullClient: ignore wl_seat::WlSeat);
     delegate_noop!(FullClient: ignore wl_shm::WlShm);
     delegate_noop!(FullClient: ignore wl_shm_pool::WlShmPool);
     delegate_noop!(FullClient: ignore wl_subcompositor::WlSubcompositor);
@@ -2152,6 +2158,10 @@ mod tests {
 
         fn subcompositor(&self) -> &wl_subcompositor::WlSubcompositor {
             self.data.subcompositor.as_ref().unwrap()
+        }
+
+        fn seat(&self) -> &wl_seat::WlSeat {
+            self.data.seat.as_ref().unwrap()
         }
 
         fn xdg_wm_base(&self) -> &xdg_wm_base::XdgWmBase {
@@ -2843,5 +2853,58 @@ mod tests {
         assert_ne!(tl2_id, tl_id);
         assert!(harness.state.find_toplevel_surface(tl2_id).is_some());
         assert!(harness.state.find_toplevel_surface(tl_id).is_none());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_move_and_resize_serial_lookup_is_nondestructive() {
+        let mut harness = ServerHarness::new();
+        let mut cli = harness.connect_client();
+
+        let surf = cli.compositor().create_surface(&cli.qh, ());
+        let xdg = cli.xdg_wm_base().get_xdg_surface(&surf, &cli.qh, ());
+        let tl = xdg.get_toplevel(&cli.qh, ());
+        harness.roundtrip(&mut cli);
+
+        let server_serial = harness.state.session_mut().serial_map.insert(777);
+        let known_serial = u32::from(server_serial);
+        let unknown_serial = known_serial.wrapping_add(1);
+        let _ = harness.drain_requests();
+
+        tl._move(cli.seat(), known_serial);
+        tl.resize(
+            cli.seat(),
+            known_serial,
+            xdg_toplevel::ResizeEdge::BottomRight,
+        );
+        // Reusing the serial after resize verifies resize_request is also non-destructive.
+        tl._move(cli.seat(), known_serial);
+        tl._move(cli.seat(), unknown_serial);
+        tl.resize(
+            cli.seat(),
+            unknown_serial,
+            xdg_toplevel::ResizeEdge::BottomRight,
+        );
+        harness.roundtrip(&mut cli);
+
+        let payloads: Vec<ToplevelRequestPayload> = harness
+            .drain_requests()
+            .into_iter()
+            .filter_map(|req| match req {
+                Request::Toplevel(req) => Some(req.payload),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            payloads,
+            vec![
+                ToplevelRequestPayload::Move(Move { serial: 777 }),
+                ToplevelRequestPayload::Resize(Resize {
+                    serial: 777,
+                    edge: xdg_toplevel::ResizeEdge::BottomRight.into(),
+                }),
+                ToplevelRequestPayload::Move(Move { serial: 777 }),
+            ]
+        );
     }
 }

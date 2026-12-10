@@ -89,38 +89,43 @@ pub fn join_unwrap<T>(handle: ScopedJoinHandle<T>) -> T {
 
 #[derive(Debug)]
 pub struct SerialMap {
-    map: HashMap<u32, u32>,
-    last_serial: u32,
+    map: HashMap<u32, (u64, u32)>,
+    next_seq: u64,
 }
 
 impl SerialMap {
-    pub fn new() -> Self {
-        Self {
-            map: HashMap::with_capacity(2000),
-            last_serial: 0,
-        }
-    }
-
     const PRUNE_THRESHOLD: usize = 2000;
     const PRUNE_AGE: u32 = 1000;
+
+    pub fn new() -> Self {
+        Self {
+            map: HashMap::with_capacity(Self::PRUNE_THRESHOLD),
+            next_seq: 0,
+        }
+    }
 
     #[instrument(skip(self), level = "debug")]
     fn prune(&mut self) {
         if self.map.len() > Self::PRUNE_THRESHOLD {
-            self.map
-                .retain(|&k, _| k > self.last_serial.saturating_sub(Self::PRUNE_AGE));
+            let cutoff = self.next_seq.saturating_sub(u64::from(Self::PRUNE_AGE));
+            self.map.retain(|_, (seq, _)| *seq >= cutoff);
         }
     }
 
-    pub fn insert(&mut self, client_serial: u32) -> Serial {
-        self.last_serial = SERIAL_COUNTER.next_serial().into();
-        _ = self.map.insert(self.last_serial, client_serial).is_none();
+    fn insert_with_server_serial(&mut self, server_serial: u32, client_serial: u32) -> Serial {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.map.insert(server_serial, (seq, client_serial));
         self.prune();
-        self.last_serial.into()
+        server_serial.into()
     }
 
-    pub fn remove(&mut self, server_serial: Serial) -> Option<u32> {
-        self.map.remove(&server_serial.into())
+    pub fn insert(&mut self, client_serial: u32) -> Serial {
+        self.insert_with_server_serial(SERIAL_COUNTER.next_serial().into(), client_serial)
+    }
+
+    pub fn get(&self, server_serial: Serial) -> Option<u32> {
+        self.map.get(&server_serial.into()).map(|&(_, v)| v)
     }
 }
 
@@ -155,3 +160,7 @@ pub struct AssertN3<const N1: usize, const N2: usize, const N3: usize>;
 impl<const N1: usize, const N2: usize, const N3: usize> AssertN3<N1, N2, N3> {
     pub const N1_X_N2_EQ_N3: () = assert!(N1.checked_mul(N2).unwrap() == N3);
 }
+
+#[cfg(test)]
+#[path = "utils_tests.rs"]
+mod tests;
