@@ -1179,6 +1179,7 @@ impl WprsServerState {
         self.deactivate_all_pointer_constraints();
         self.deactivate_all_keyboard_shortcuts_inhibitors();
         self.on_idle_notify_disconnected();
+        self.on_tablet_disconnected();
         self.clear_text_input_focus();
         if self.session.is_none() {
             return;
@@ -1817,6 +1818,7 @@ impl WprsServerState {
                 self.handle_pointer_constraint(event)
             },
             RecvType::Object(Event::Touch(event)) => self.handle_touch_event(event),
+            RecvType::Object(Event::Tablet(event)) => self.handle_tablet_event(event),
             RecvType::Object(Event::TextInput(event)) => self.handle_text_input(event),
             RecvType::Object(Event::IdleNotify(event)) => self.handle_idle_notify(event),
             RecvType::Object(Event::KeyboardShortcutsInhibit(event)) => {

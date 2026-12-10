@@ -27,7 +27,7 @@ use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
 
 impl WprsClientState {
-    fn ensure_cursor_surface(&mut self, client_surface: ClientSurface) -> Result<()> {
+    pub(super) fn ensure_cursor_surface(&mut self, client_surface: ClientSurface) -> Result<()> {
         let client = self.remote_display.client(&client_surface.client);
         let remote_surface = client
             .surfaces

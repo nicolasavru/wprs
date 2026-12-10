@@ -23,6 +23,7 @@ mod keyboard_shortcuts_inhibit;
 mod pointer_constraints;
 mod surface;
 mod system_bell;
+mod tablet;
 mod text_input;
 mod xdg_shell;
 
@@ -40,6 +41,7 @@ impl WprsClientState {
     fn handle_client_disconnected(&mut self, client: ClientId) -> Result<()> {
         self.cancel_pointer_gestures_for_client(client);
         self.on_touch_client_disconnected(client);
+        self.on_tablet_client_disconnected(client);
         self.clear_relative_pointer_focus_for_client(client);
         self.remove_pointer_constraints_for_client(client);
         self.on_text_input_client_disconnected(client);
@@ -94,6 +96,7 @@ impl WprsClientState {
             RecvType::Object(Request::SystemBell(system_bell)) => {
                 self.handle_system_bell(system_bell)
             },
+            RecvType::Object(Request::Tablet(tablet)) => self.handle_tablet(tablet),
             RecvType::Object(Request::ClientDisconnected(client)) => {
                 self.handle_client_disconnected(client)
             },

@@ -154,6 +154,7 @@ pub mod server_handlers;
 pub mod smithay_handlers;
 mod subsurface;
 mod system_bell;
+mod tablet;
 #[cfg(test)]
 mod tests;
 mod text_input;
@@ -195,6 +196,8 @@ use smithay_handlers::FractionalScaleData;
 use smithay_handlers::SubCompositorData;
 use subsurface::RemoteSubSurface;
 use system_bell::HostSystemBell;
+use tablet::ClientTabletState;
+use tablet::HostTabletManager;
 use text_input::HostTextInput;
 use text_input::HostTextInputManager;
 use toplevel_tag::HostToplevelTagManager;
@@ -420,6 +423,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) idle_notifier: Option<HostIdleNotifier>,
     pub(crate) keyboard_shortcuts_inhibit_manager: Option<HostKeyboardShortcutsInhibitManager>,
     pub(crate) system_bell: Option<HostSystemBell>,
+    pub(crate) tablet_manager: Option<HostTabletManager>,
     pub(crate) data_device_manager_state: DataDeviceManagerState,
     pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
     pub(crate) data_control_manager: Option<HostDataControlManager>,
@@ -477,6 +481,7 @@ impl WaylandGlobals {
                 globals, qh,
             ),
             system_bell: HostSystemBell::bind(globals, qh),
+            tablet_manager: HostTabletManager::bind(globals, qh),
             data_device_manager_state: DataDeviceManagerState::bind(globals, qh)
                 .context(loc!(), "data device manager is not available")?,
             primary_selection_manager_state: match PrimarySelectionManagerState::bind(globals, qh) {
@@ -1027,13 +1032,14 @@ pub struct WprsClientState {
 
     // Declared ahead of `globals`, `input`, and `remote_display` (and also
     // cleared explicitly in `Drop`) so every host `zwp_idle_inhibitor_v1`,
-    // `ext_idle_notification_v1`, and `zwp_keyboard_shortcuts_inhibitor_v1`
-    // `destroy` strictly precedes manager `destroy`, `wl_seat.release`, and
-    // `wl_surface.destroy`.
+    // `ext_idle_notification_v1`, `zwp_keyboard_shortcuts_inhibitor_v1`, and
+    // `zwp_tablet_*_v2` `destroy` strictly precedes manager `destroy`,
+    // `wl_seat.release`, and `wl_surface.destroy`.
     idle_inhibit: ClientIdleInhibitState<HostIdleInhibitor>,
     idle_notify: ClientIdleNotifyState<SctkObjectId, HostIdleNotification>,
     keyboard_shortcuts_inhibit:
         ClientKeyboardShortcutsInhibitState<SctkObjectId, HostKeyboardShortcutsInhibitor>,
+    tablet: ClientTabletState,
     globals: WaylandGlobals,
     pool: SlotPool,
     input: InputState,
@@ -1078,6 +1084,7 @@ impl WprsClientState {
             idle_inhibit: ClientIdleInhibitState::new(),
             idle_notify: ClientIdleNotifyState::new(),
             keyboard_shortcuts_inhibit: ClientKeyboardShortcutsInhibitState::new(),
+            tablet: ClientTabletState::new(),
             globals,
             pool,
             input: InputState::new(),
@@ -1141,6 +1148,10 @@ impl WprsClientState {
             seat,
         });
         let idx = self.input.seat_objects.len() - 1;
+        if let Some(manager) = self.globals.tablet_manager.as_ref() {
+            self.tablet
+                .ensure_seat(manager, &self.input.seat_objects[idx].seat, &self.qh);
+        }
         self.materialize_all_idle_notifications();
         self.materialize_all_keyboard_shortcuts_inhibitors();
         idx
@@ -2424,6 +2435,7 @@ impl Drop for WprsClientState {
         self.clear_all_host_idle_inhibitors();
         self.clear_all_host_idle_notifications();
         self.clear_all_host_keyboard_shortcuts_inhibitors();
+        self.clear_all_host_tablet_seats();
         // Destroy host `wp_alpha_modifier_surface_v1` proxies strictly before
         // `globals` destroys `wp_alpha_modifier_v1` and before `remote_display`
         // destroys host `wl_surface`s.

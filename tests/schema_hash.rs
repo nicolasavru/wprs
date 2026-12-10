@@ -174,6 +174,7 @@ version = ""
                 "src/serialization/framing.rs",
                 "src/serialization/geometry.rs",
                 "src/serialization/mod.rs",
+                "src/serialization/tablet.rs",
                 "src/serialization/wayland.rs",
                 "src/serialization/xdg_shell.rs",
             ]
@@ -199,6 +200,8 @@ version = ""
             "wayland.rs::ClientSurface",
             "wayland.rs::RegionRect",
             "wayland.rs::SurfaceState",
+            "tablet.rs::TabletEvent",
+            "tablet.rs::TabletRequest",
             "xdg_shell.rs::XdgToplevelState",
         ] {
             assert!(
@@ -221,6 +224,10 @@ version = ""
             .iter()
             .map(String::as_str)
             .collect();
+        assert!(
+            hashed_consts.contains("tablet.rs::MAX_TABLET_PAD_GROUPS"),
+            "wire constant tablet.rs::MAX_TABLET_PAD_GROUPS missing from hashed set"
+        );
         assert!(
             !hashed_consts.contains("mod.rs::CHANNEL_SIZE"),
             "non-wire constant mod.rs::CHANNEL_SIZE must NOT be hashed"
