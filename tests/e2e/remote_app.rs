@@ -130,6 +130,10 @@ pub enum AppPointerEvent {
         axis: wl_pointer::Axis,
         value120: i32,
     },
+    AxisRelativeDirection {
+        axis: wl_pointer::Axis,
+        direction: wl_pointer::AxisRelativeDirection,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -520,6 +524,14 @@ impl Dispatch<WlPointer, ()> for AppClientState {
                 state
                     .pointer_events
                     .push(AppPointerEvent::AxisValue120 { axis, value120 });
+            },
+            wl_pointer::Event::AxisRelativeDirection {
+                axis: WEnum::Value(axis),
+                direction: WEnum::Value(direction),
+            } => {
+                state
+                    .pointer_events
+                    .push(AppPointerEvent::AxisRelativeDirection { axis, direction });
             },
             _ => {},
         }

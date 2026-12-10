@@ -25,6 +25,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use smithay::backend::input::Axis;
+use smithay::backend::input::AxisRelativeDirection;
 use smithay::backend::input::AxisSource;
 use smithay::backend::input::ButtonState;
 use smithay::backend::input::InputTime;
@@ -854,7 +855,13 @@ impl MockHost {
             .expect("Mock host flush_clients failed.");
     }
 
-    pub fn pointer_axis_v120(&mut self, axis: Axis, value: f64, v120: i32) {
+    pub fn pointer_axis_v120_with_direction(
+        &mut self,
+        axis: Axis,
+        value: f64,
+        v120: i32,
+        direction: AxisRelativeDirection,
+    ) {
         let pointer = self
             .state
             .seat
@@ -863,6 +870,7 @@ impl MockHost {
         let time = self.state.now_input_time();
         let frame = AxisFrame::new(time)
             .source(AxisSource::Wheel)
+            .relative_direction(axis, direction)
             .value(axis, value)
             .v120(axis, v120);
         pointer.axis(&mut self.state, frame);
@@ -870,6 +878,10 @@ impl MockHost {
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn pointer_axis_v120(&mut self, axis: Axis, value: f64, v120: i32) {
+        self.pointer_axis_v120_with_direction(axis, value, v120, AxisRelativeDirection::Identical);
     }
 
     pub fn keyboard_focus(&mut self, surface: Option<&WlSurface>) {

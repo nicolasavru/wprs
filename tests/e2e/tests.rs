@@ -17,6 +17,7 @@
 #![cfg_attr(miri, allow(dead_code, unused_imports))]
 
 use smithay::backend::input::Axis;
+use smithay::backend::input::AxisRelativeDirection;
 use smithay::input::dnd::DndAction as SmithayDndAction;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as HostDecoMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel as host_xdg_toplevel;
@@ -785,19 +786,80 @@ fn e2e_input_pointer_keyboard_modifiers_and_focus() {
         })
     });
 
-    // Pointer vertical scroll axis.
+    // Pointer vertical scroll axis with v120 (default Identical direction).
     h.host.pointer_axis_v120(Axis::Vertical, 15.0, 120);
-    h.pump_until(DEFAULT_TIMEOUT, "pointer axis scroll", |h| {
+    h.pump_until(DEFAULT_TIMEOUT, "pointer axis_value120", |h| {
         h.app.state.pointer_events.iter().any(|ev| {
             matches!(
                 ev,
-                AppPointerEvent::Axis {
+                AppPointerEvent::AxisValue120 {
                     axis: wl_pointer::Axis::VerticalScroll,
-                    value,
-                } if (*value - 15.0).abs() < 1e-2
+                    value120: 120,
+                }
             )
         })
     });
+    h.roundtrip_app();
+    assert!(
+        h.app.state.pointer_events.iter().any(|ev| matches!(
+            ev,
+            AppPointerEvent::Axis {
+                axis: wl_pointer::Axis::VerticalScroll,
+                value,
+            } if (*value - 15.0).abs() < 1e-2
+        )),
+        "Expected matching wl_pointer.axis event alongside axis_value120.",
+    );
+    assert!(
+        h.app.state.pointer_events.iter().any(|ev| matches!(
+            ev,
+            AppPointerEvent::AxisRelativeDirection {
+                axis: wl_pointer::Axis::VerticalScroll,
+                direction: wl_pointer::AxisRelativeDirection::Identical,
+            }
+        )),
+        "Expected wl_pointer.axis_relative_direction (Identical) alongside vertical scroll.",
+    );
+
+    // Pointer horizontal scroll axis with inverted relative direction (wl_pointer v9).
+    h.host.pointer_axis_v120_with_direction(
+        Axis::Horizontal,
+        -15.0,
+        -120,
+        AxisRelativeDirection::Inverted,
+    );
+    h.pump_until(DEFAULT_TIMEOUT, "pointer horizontal axis_value120", |h| {
+        h.app.state.pointer_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppPointerEvent::AxisValue120 {
+                    axis: wl_pointer::Axis::HorizontalScroll,
+                    value120: -120,
+                }
+            )
+        })
+    });
+    h.roundtrip_app();
+    assert!(
+        h.app.state.pointer_events.iter().any(|ev| matches!(
+            ev,
+            AppPointerEvent::Axis {
+                axis: wl_pointer::Axis::HorizontalScroll,
+                value,
+            } if (*value + 15.0).abs() < 1e-2
+        )),
+        "Expected matching horizontal wl_pointer.axis event alongside axis_value120.",
+    );
+    assert!(
+        h.app.state.pointer_events.iter().any(|ev| matches!(
+            ev,
+            AppPointerEvent::AxisRelativeDirection {
+                axis: wl_pointer::Axis::HorizontalScroll,
+                direction: wl_pointer::AxisRelativeDirection::Inverted,
+            }
+        )),
+        "Expected wl_pointer.axis_relative_direction (Inverted) end-to-end.",
+    );
 
     // Keyboard focus enter.
     h.host.keyboard_focus(Some(&host_surface));
