@@ -34,13 +34,19 @@ use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::Type as ClientContentType;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape as ClientCursorShape;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ClientDecoMode;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel as client_xdg_toplevel;
 use wprs::client::ClientOptions;
 use wprs::selection::DataControlProtocol;
+use wprs::serialization::geometry::Rectangle as WireRectangle;
 use wprs::serialization::wayland::BufferFormat;
 use wprs::serialization::wayland::ContentType;
 use wprs::serialization::wayland::DEFAULT_TOPLEVEL_ICON_SIZES;
+use wprs::serialization::wayland::PointerConstraintKind;
+use wprs::serialization::wayland::PointerConstraintLifetime;
+use wprs::serialization::wayland::RectangleKind;
+use wprs::serialization::wayland::Region;
 use wprs::serialization::wayland::SinglePixelBuffer;
 use wprs::serialization::wayland::ToplevelIcon;
 use wprs::serialization::wayland::ToplevelIconBuffer;
@@ -52,6 +58,7 @@ use crate::mock_host::MockHost;
 use crate::mock_host::MockHostDataControl;
 use crate::remote_app::AppDndEvent;
 use crate::remote_app::AppKeyboardEvent;
+use crate::remote_app::AppPointerConstraintEventKind;
 use crate::remote_app::AppPointerEvent;
 use crate::remote_app::AppPointerGestureEvent;
 use crate::remote_app::AppRelativePointerEvent;
@@ -5615,6 +5622,480 @@ fn e2e_zwp_relative_pointer_v1_missing_global_graceful_noop() {
     );
     assert!(h.app.state.relative_pointer_events.is_empty());
     assert_eq!(h.host.state.rp_created, 0);
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_pointer_constraints_v1_locked_persistent_relative_motion_and_reconnect() {
+    let mut h = E2eHarness::with_mock_host(
+        "pointer-constraints-locked",
+        ClientOptions::default(),
+        MockHost::with_pointer_constraints(true),
+    );
+
+    let frame = make_pattern_frame(160, 120, 181);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "Pointer Constraints Locked Window",
+        "org.wprs.e2e.pointer_constraints.locked",
+        None,
+        160,
+        120,
+        &frame,
+    );
+    let host_surface = h.host.toplevel_surface(0);
+
+    // 1. Create a Persistent `lock_pointer` with an initial `wl_region`.
+    let init_region = h.app.create_region();
+    init_region.add(10, 12, 80, 60);
+    let locked = h.app.lock_pointer(
+        &toplevel.surface,
+        Some(&init_region),
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        1,
+    );
+    init_region.destroy();
+    h.app.flush();
+
+    let expected_init_region = Region::from_rects(vec![(
+        RectangleKind::Add,
+        WireRectangle {
+            loc: (10, 12).into(),
+            size: (80, 60).into(),
+        },
+    )]);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives initial Persistent lock_pointer with region",
+        |h| {
+            h.host.pointer_constraint(&host_surface).is_some_and(|rec| {
+                rec.kind == PointerConstraintKind::Locked
+                    && rec.lifetime == PointerConstraintLifetime::Persistent
+                    && rec.committed_region == Some(expected_init_region.clone())
+            })
+        },
+    );
+
+    // 2. Host enters + activates `locked` in one atomic frame, then delivers
+    //    `relative_motion` while locked.
+    h.host
+        .pointer_enter_and_activate_constraint(&host_surface, 40.0, 50.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives Enter followed by Locked",
+        |h| {
+            h.app.state.pointer_constraint_events.len() == 1
+                && h.app.state.pointer_constraint_events[0].kind
+                    == AppPointerConstraintEventKind::Locked
+        },
+    );
+    assert_eq!(h.app.state.pointer_constraint_events[0].tag, 1);
+    assert!(
+        h.app.state.pointer_constraint_events[0].pointer_events_seen >= 1,
+        "wl_pointer.enter must precede same-frame locked event"
+    );
+
+    let utime1: u64 = (0x0000_000Au64 << 32) | 0x0000_2000u64;
+    h.host
+        .send_relative_motion(&host_surface, utime1, 8.5, -4.25, 9.0, -4.5);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives relative_motion while pointer is locked",
+        |h| h.app.state.relative_pointer_events.len() == 1,
+    );
+    assert_eq!(h.app.state.relative_pointer_events[0].dx, 8.5);
+    assert_eq!(h.app.state.relative_pointer_events[0].dy, -4.25);
+
+    // 3. Double-buffered `set_region` + `set_cursor_position_hint`: must NOT
+    //    apply on host before `wl_surface.commit()`, MUST apply after commit.
+    let updated_region = h.app.create_region();
+    updated_region.add(4, 6, 90, 70);
+    updated_region.subtract(20, 20, 10, 10);
+    locked.set_region(Some(&updated_region));
+    updated_region.destroy();
+    locked.set_cursor_position_hint(22.5, 44.25);
+    h.app.flush();
+    h.roundtrip_app();
+    let rec_before_commit = h
+        .host
+        .pointer_constraint(&host_surface)
+        .expect("Host constraint must still exist before commit.");
+    assert_eq!(
+        rec_before_commit.committed_region,
+        Some(expected_init_region)
+    );
+    assert_eq!(rec_before_commit.committed_cursor_position_hint, None);
+
+    toplevel.surface.commit();
+    h.app.flush();
+    let expected_updated_region = Region::from_rects(vec![
+        (
+            RectangleKind::Add,
+            WireRectangle {
+                loc: (4, 6).into(),
+                size: (90, 70).into(),
+            },
+        ),
+        (
+            RectangleKind::Subtract,
+            WireRectangle {
+                loc: (20, 20).into(),
+                size: (10, 10).into(),
+            },
+        ),
+    ]);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host applies committed set_region and set_cursor_position_hint",
+        |h| {
+            h.host.pointer_constraint(&host_surface).is_some_and(|rec| {
+                rec.committed_region == Some(expected_updated_region.clone())
+                    && rec.committed_cursor_position_hint == Some((22.5, 44.25))
+            })
+        },
+    );
+
+    // 4. `wprsc` disconnect tears down host lock + delivers `Unlocked`;
+    //    reconnect on a fresh host resyncs the Persistent lock with its latest
+    //    committed region + hint and resumes locking and relative motion.
+    h.disconnect_client();
+    h.host.dispatch();
+    assert_eq!(h.host.state.pc_already_constrained_errors, 0);
+    assert_eq!(h.host.state.pc_destroyed_after_surface, 0);
+    assert_eq!(h.host.state.pc_manager_destroyed, 1);
+    assert!(h.host.state.pc_destroyed >= 1);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives Unlocked when wprsc disconnects",
+        |h| {
+            h.app.state.pointer_constraint_events.len() == 2
+                && h.app.state.pointer_constraint_events[1].kind
+                    == AppPointerConstraintEventKind::Unlocked
+        },
+    );
+
+    h.reconnect_client_on_host(
+        ClientOptions::default(),
+        MockHost::with_pointer_constraints(true),
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host receives resynced toplevel and Persistent lock after reconnect",
+        |h| {
+            h.host.toplevel_count() == 1
+                && h.host.toplevel_buffer(0).is_some()
+                && h.host
+                    .pointer_constraint(&h.host.toplevel_surface(0))
+                    .is_some_and(|rec| {
+                        rec.kind == PointerConstraintKind::Locked
+                            && rec.lifetime == PointerConstraintLifetime::Persistent
+                            && rec.committed_region == Some(expected_updated_region.clone())
+                            && rec.committed_cursor_position_hint == Some((22.5, 44.25))
+                    })
+        },
+    );
+    let host_surface2 = h.host.toplevel_surface(0);
+    h.host
+        .pointer_enter_and_activate_constraint(&host_surface2, 30.0, 35.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives Locked after reconnect",
+        |h| {
+            h.app.state.pointer_constraint_events.len() == 3
+                && h.app.state.pointer_constraint_events[2].kind
+                    == AppPointerConstraintEventKind::Locked
+        },
+    );
+    let utime2: u64 = (0x0000_000Bu64 << 32) | 0x0000_3000u64;
+    h.host
+        .send_relative_motion(&host_surface2, utime2, -6.25, 3.5, -6.5, 3.75);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives relative_motion after reconnect",
+        |h| h.app.state.relative_pointer_events.len() == 2,
+    );
+
+    locked.destroy();
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+    assert_eq!(h.host.state.pc_already_constrained_errors, 0);
+    assert_eq!(h.host.state.pc_destroyed_after_surface, 0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_pointer_constraints_v1_confined_oneshot_defunct_recreate_and_already_constrained() {
+    let mut h = E2eHarness::with_mock_host(
+        "pointer-constraints-oneshot",
+        ClientOptions::default(),
+        MockHost::with_pointer_constraints(true),
+    );
+
+    let frame = make_pattern_frame(160, 120, 183);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "Pointer Constraints Oneshot Window",
+        "org.wprs.e2e.pointer_constraints.oneshot",
+        None,
+        160,
+        120,
+        &frame,
+    );
+    let host_surface = h.host.toplevel_surface(0);
+
+    // 1. Oneshot `confine_pointer`: activates -> deactivates -> becomes defunct
+    //    and destroys its host proxy immediately.
+    let confine_region = h.app.create_region();
+    confine_region.add(0, 0, 120, 90);
+    let confine_1 = h.app.confine_pointer(
+        &toplevel.surface,
+        Some(&confine_region),
+        zwp_pointer_constraints_v1::Lifetime::Oneshot,
+        1,
+    );
+    confine_region.destroy();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives Oneshot confine_pointer",
+        |h| {
+            h.host.pointer_constraint(&host_surface).is_some_and(|rec| {
+                rec.kind == PointerConstraintKind::Confined
+                    && rec.lifetime == PointerConstraintLifetime::Oneshot
+            })
+        },
+    );
+
+    h.host
+        .pointer_enter_and_activate_constraint(&host_surface, 20.0, 20.0);
+    h.pump_until(DEFAULT_TIMEOUT, "remote app receives Confined", |h| {
+        h.app.state.pointer_constraint_events.len() == 1
+            && h.app.state.pointer_constraint_events[0].kind
+                == AppPointerConstraintEventKind::Confined
+    });
+
+    h.host.deactivate_pointer_constraint(&host_surface);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives Unconfined and host destroys defunct Oneshot proxy",
+        |h| {
+            h.app.state.pointer_constraint_events.len() == 2
+                && h.app.state.pointer_constraint_events[1].kind
+                    == AppPointerConstraintEventKind::Unconfined
+                && h.host.pointer_constraint(&host_surface).is_none()
+        },
+    );
+
+    // 2. Creating a second constraint on the same surface while the defunct
+    //    Oneshot resource still exists succeeds cleanly, and destroy+recreate
+    //    never triggers `AlreadyConstrained` on the host.
+    let confine_2 = h.app.confine_pointer(
+        &toplevel.surface,
+        None,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        2,
+    );
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives Persistent confine_pointer after Oneshot defunct",
+        |h| {
+            h.host.pointer_constraint(&host_surface).is_some_and(|rec| {
+                rec.kind == PointerConstraintKind::Confined
+                    && rec.lifetime == PointerConstraintLifetime::Persistent
+            })
+        },
+    );
+    confine_1.destroy();
+
+    // Immediate destroy + recreate cycle in one flush must stay strictly
+    // ordered so host destroys `confine_2` before creating `lock_3`.
+    confine_2.destroy();
+    let lock_3 = h.app.lock_pointer(
+        &toplevel.surface,
+        None,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        3,
+    );
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host replaces destroyed confine_2 with lock_3 without AlreadyConstrained",
+        |h| {
+            h.host.pointer_constraint(&host_surface).is_some_and(|rec| {
+                rec.kind == PointerConstraintKind::Locked
+                    && rec.lifetime == PointerConstraintLifetime::Persistent
+            })
+        },
+    );
+    h.host.activate_pointer_constraint(&host_surface);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives Locked for lock_3",
+        |h| {
+            h.app
+                .state
+                .pointer_constraint_events
+                .last()
+                .is_some_and(|ev| ev.tag == 3 && ev.kind == AppPointerConstraintEventKind::Locked)
+        },
+    );
+
+    // 3. Extra remote app attempting duplicate lock+confine on its own surface
+    //    receives `zwp_pointer_constraints_v1::Error::AlreadyConstrained` while
+    //    the main app's live constraint remains unaffected.
+    let extra_idx = h.add_extra_remote_app();
+    h.extra_apps[extra_idx].allow_protocol_error = true;
+    let extra_surf = h.extra_apps[extra_idx].create_surface();
+    extra_surf.commit();
+    let _extra_lock = h.extra_apps[extra_idx].lock_pointer(
+        &extra_surf,
+        None,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        10,
+    );
+    let _extra_dup = h.extra_apps[extra_idx].confine_pointer(
+        &extra_surf,
+        None,
+        zwp_pointer_constraints_v1::Lifetime::Oneshot,
+        11,
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "extra remote app receives AlreadyConstrained protocol error",
+        |h| h.extra_apps[extra_idx].protocol_error.is_some(),
+    );
+    assert_eq!(
+        h.extra_apps[extra_idx]
+            .protocol_error
+            .as_ref()
+            .unwrap()
+            .code,
+        zwp_pointer_constraints_v1::Error::AlreadyConstrained as u32
+    );
+
+    // Main app's constraint is still live and active on host.
+    assert!(
+        h.host
+            .pointer_constraint(&host_surface)
+            .is_some_and(|rec| rec.kind == PointerConstraintKind::Locked && rec.active)
+    );
+    assert_eq!(h.host.state.pc_already_constrained_errors, 0);
+    assert_eq!(h.host.state.pc_destroyed_after_surface, 0);
+
+    lock_3.destroy();
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+    assert_eq!(h.host.state.pc_already_constrained_errors, 0);
+    assert_eq!(h.host.state.pc_destroyed_after_surface, 0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_pointer_constraints_v1_missing_global_graceful_noop() {
+    let mut h = E2eHarness::with_mock_host(
+        "pointer-constraints-absent",
+        ClientOptions::default(),
+        MockHost::with_pointer_constraints(false),
+    );
+    assert_eq!(h.host.state.pc_created, 0);
+
+    let frame = make_pattern_frame(160, 120, 187);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "No Pointer Constraints Window",
+        "org.wprs.e2e.pointer_constraints.absent",
+        None,
+        160,
+        120,
+        &frame,
+    );
+    let host_surface = h.host.toplevel_surface(0);
+    let app_surface_id = toplevel.surface.id();
+
+    let region = h.app.create_region();
+    region.add(0, 0, 100, 100);
+    let locked = h.app.lock_pointer(
+        &toplevel.surface,
+        Some(&region),
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+        1,
+    );
+    locked.set_region(None);
+    locked.set_cursor_position_hint(50.0, 50.0);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.roundtrip_app();
+
+    locked.destroy();
+    let confined = h.app.confine_pointer(
+        &toplevel.surface,
+        Some(&region),
+        zwp_pointer_constraints_v1::Lifetime::Oneshot,
+        2,
+    );
+    region.destroy();
+    confined.set_region(None);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.roundtrip_app();
+    confined.destroy();
+    h.app.flush();
+    h.roundtrip_app();
+
+    // Normal pointer input keeps working cleanly when host omits the global.
+    h.host.pointer_motion(&host_surface, 30.0, 40.0);
+    h.host.pointer_button(0x110, true);
+    h.host.pointer_button(0x110, false);
+    h.host.pointer_axis_v120(Axis::Vertical, 15.0, 120);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "normal pointer events work when host omits zwp_pointer_constraints_v1",
+        |h| {
+            h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Enter { surface_id, .. } if *surface_id == app_surface_id
+                )
+            }) && h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Button {
+                        button: 0x110,
+                        pressed: false,
+                        ..
+                    }
+                )
+            }) && h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::AxisValue120 {
+                        axis: wl_pointer::Axis::VerticalScroll,
+                        value120: 120,
+                    }
+                )
+            })
+        },
+    );
+    assert!(h.app.state.pointer_constraint_events.is_empty());
+    assert_eq!(h.host.state.pc_created, 0);
 
     toplevel.destroy();
     h.app.flush();

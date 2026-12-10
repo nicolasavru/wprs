@@ -58,6 +58,7 @@ use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
@@ -98,6 +99,7 @@ use crate::args;
 use crate::client::ActivationTokenData;
 use crate::client::HostDataControlDevice;
 use crate::client::HostPointer;
+use crate::client::HostPointerConstraintsManager;
 use crate::client::HostPointerGesturesManager;
 use crate::client::HostRelativePointerManager;
 use crate::client::HostSelectionOffer;
@@ -493,6 +495,7 @@ impl SeatHandler for WprsClientState {
                     HostPointer::with_themed(themed_pointer, gestures, relative_pointer)
                 };
             seat_obj.pointer.replace(host_pointer);
+            self.materialize_all_pointer_constraints();
         }
     }
 
@@ -522,6 +525,7 @@ impl SeatHandler for WprsClientState {
         }
         if let Some(pointer_id) = removed_pointer_id {
             self.cancel_pointer_gestures_for_pointer(&pointer_id);
+            self.on_host_pointer_removed_constraints(&pointer_id);
         }
     }
 
@@ -536,6 +540,7 @@ impl SeatHandler for WprsClientState {
         self.input.seat_objects.retain(|s| s.seat != seat);
         for pointer_id in removed_pointer_ids {
             self.cancel_pointer_gestures_for_pointer(&pointer_id);
+            self.on_host_pointer_removed_constraints(&pointer_id);
         }
         if self.input.seat_objects.iter().all(|s| s.pointer.is_none()) {
             self.input.last_enter_serial = None;
@@ -811,11 +816,16 @@ impl PointerHandler for WprsClientState {
         }
 
         let pointer_id = pointer.id();
-        if let Some(pending_relative) = self
-            .input
-            .host_pointer_for_mut(&pointer_id)
-            .map(|hp| hp.on_pointer_frame(focus_update, false))
+        if let Some((pending_constraints, pending_relative)) =
+            self.input.host_pointer_for_mut(&pointer_id).map(|hp| {
+                let constraints = hp.take_pending_constraint_events();
+                let relative = hp.on_pointer_frame(focus_update, false);
+                (constraints, relative)
+            })
         {
+            for constraint_event in pending_constraints {
+                self.send_pointer_constraint_event(constraint_event);
+            }
             for rel_event in pending_relative {
                 self.send_pointer_relative_motion(rel_event);
             }
@@ -1234,6 +1244,7 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpFra
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpSinglePixelBufferManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpPointerGesturesV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpRelativePointerManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpPointerConstraintsV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelIconV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgActivationV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtDataControlManagerV1);
@@ -1248,6 +1259,7 @@ impl ProvidesRegistryState for WprsClientState {
         SeatState,
         HostPointerGesturesManager,
         HostRelativePointerManager,
+        HostPointerConstraintsManager,
     ];
 }
 

@@ -460,3 +460,15 @@ fn test_cursor_shape_sctk_exhaustive_conversions_and_v1_fallback() {
     assert_eq!(CursorShape::DndAsk.to_wp_shape(1), SctkCursorShape::Copy);
     assert_eq!(CursorShape::AllResize.to_wp_shape(1), SctkCursorShape::Move);
 }
+
+#[test]
+fn test_pointer_constraint_lifetime_into_sctk() {
+    assert_eq!(
+        PointerConstraintLifetime::Oneshot.into_sctk(),
+        SctkPointerConstraintLifetime::Oneshot
+    );
+    assert_eq!(
+        PointerConstraintLifetime::Persistent.into_sctk(),
+        SctkPointerConstraintLifetime::Persistent
+    );
+}

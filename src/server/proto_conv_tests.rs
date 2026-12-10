@@ -442,3 +442,17 @@ fn test_cursor_shape_smithay_exhaustive_conversions() {
         );
     }
 }
+
+#[test]
+fn test_pointer_constraint_lifetime_from_smithay() {
+    assert_eq!(
+        PointerConstraintLifetime::try_from_smithay(SmithayPointerConstraintLifetime::Oneshot)
+            .unwrap(),
+        PointerConstraintLifetime::Oneshot
+    );
+    assert_eq!(
+        PointerConstraintLifetime::try_from_smithay(SmithayPointerConstraintLifetime::Persistent)
+            .unwrap(),
+        PointerConstraintLifetime::Persistent
+    );
+}
