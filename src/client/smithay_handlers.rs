@@ -202,19 +202,25 @@ impl CompositorHandler for WprsClientState {
             return;
         };
 
-        subsurface::commit_sync_children(surface_id, &mut client.surfaces).log_and_ignore(loc!());
-
         let Ok(surface) = client.surface(&surface_id) else {
             return;
         };
 
         surface.frame_callback_completed = true;
+        // Skip committing sync subsurfaces and unconfigured XDG surfaces: a
+        // late pre-unmap frame callback arriving after unmap resets
+        // `configured = false` in `handle_commit` must not emit a stray commit
+        // or attach a staged buffer before the host's remap configure.
         match &surface.role {
-            Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
-            _ => {
-                surface.draw_buffer_send_frame(qh).log_and_ignore(loc!());
-            },
+            Some(Role::SubSurface(subsurface)) if subsurface.sync => return,
+            Some(Role::XdgToplevel(toplevel)) if !toplevel.configured => return,
+            Some(Role::XdgPopup(popup)) if !popup.configured => return,
+            None
+            | Some(Role::Cursor | Role::SubSurface(_) | Role::XdgToplevel(_) | Role::XdgPopup(_)) =>
+                {},
         }
+
+        commit_children_and_draw(client, surface_id, qh);
     }
 
     fn surface_enter(

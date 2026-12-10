@@ -74,14 +74,15 @@ impl SeatHandler for WprsServerState {
                             .unwrap()
                             .hotspot;
 
-                        let surface_state = &mut surface_data
+                        let mut tracked = surface_data
                             .data_map
                             .get::<LockedSurfaceState>()
                             .unwrap()
                             .0
                             .lock()
                             .unwrap();
-                        surface_state.role = Some(Role::Cursor(Point::from_smithay(hotspot)));
+                        tracked.state.role = Some(Role::Cursor(Point::from_smithay(hotspot)));
+                        tracked.dirty = true;
 
                         hotspot
                     });

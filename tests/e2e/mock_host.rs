@@ -144,6 +144,8 @@ pub struct HostSurfaceRecord {
     pub subsurface_sync: Option<bool>,
     pub z_order: Vec<ObjectId>,
     pub window_geometry: Option<Rectangle<i32, Logical>>,
+    pub min_size: Option<(i32, i32)>,
+    pub max_size: Option<(i32, i32)>,
 }
 
 #[derive(Default)]
@@ -318,8 +320,9 @@ impl MockHostState {
         InputTime::from_millis(self.start_time.elapsed().as_millis() as u32)
     }
 
-    fn snapshot_committed_tree(&mut self, root: &WlSurface) {
+    fn snapshot_committed_tree(&mut self, root: &WlSurface) -> bool {
         let now_ms = self.start_time.elapsed().as_millis() as u32;
+        let mut unmapped_root = false;
         let mut subtree = Vec::new();
         compositor::with_surface_tree_downward(
             root,
@@ -348,11 +351,11 @@ impl MockHostState {
                 }
 
                 if surface_data.cached_state.has::<SurfaceCachedState>() {
-                    record.window_geometry = surface_data
-                        .cached_state
-                        .get::<SurfaceCachedState>()
-                        .current()
-                        .geometry;
+                    let mut xdg_guard = surface_data.cached_state.get::<SurfaceCachedState>();
+                    let xdg_state = xdg_guard.current();
+                    record.window_geometry = xdg_state.geometry;
+                    record.min_size = Some((xdg_state.min_size.w, xdg_state.min_size.h));
+                    record.max_size = Some((xdg_state.max_size.w, xdg_state.max_size.h));
                 }
 
                 let mut attrs_guard = surface_data.cached_state.get::<SurfaceAttributes>();
@@ -373,7 +376,10 @@ impl MockHostState {
                         if let Some(prev) = record.active_buffer.take() {
                             prev.release();
                         }
-                        record.buffer = None;
+                        let had_buffer = record.buffer.take().is_some();
+                        if surface == root && had_buffer {
+                            unmapped_root = true;
+                        }
                     },
                     None => {},
                 }
@@ -388,6 +394,7 @@ impl MockHostState {
                 }
             });
         }
+        unmapped_root
     }
 
     fn send_initial_configure_if_needed(&mut self, surface: &WlSurface) {
@@ -451,8 +458,12 @@ impl CompositorHandler for MockHostState {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
-        self.snapshot_committed_tree(surface);
-        self.send_initial_configure_if_needed(surface);
+        let unmapped_root = self.snapshot_committed_tree(surface);
+        // Per xdg-shell, wait for the subsequent bufferless remap commit before
+        // sending the post-unmap initial configure.
+        if !unmapped_root {
+            self.send_initial_configure_if_needed(surface);
+        }
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
@@ -771,6 +782,16 @@ impl MockHost {
     pub fn toplevel_window_geometry(&self, idx: usize) -> Option<Rectangle<i32, Logical>> {
         let id = self.state.toplevels[idx].wl_surface().id();
         self.state.surfaces.get(&id)?.window_geometry
+    }
+
+    pub fn toplevel_min_size(&self, idx: usize) -> Option<(i32, i32)> {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state.surfaces.get(&id)?.min_size
+    }
+
+    pub fn toplevel_max_size(&self, idx: usize) -> Option<(i32, i32)> {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state.surfaces.get(&id)?.max_size
     }
 
     pub fn toplevel_z_order(&self, idx: usize) -> &[ObjectId] {

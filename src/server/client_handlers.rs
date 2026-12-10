@@ -556,14 +556,14 @@ impl WprsServerState {
                 continue;
             };
             compositor::with_states(&surface, |surface_data| {
-                let mut surface_state = surface_data
+                let mut tracked = surface_data
                     .data_map
                     .get::<LockedSurfaceState>()
                     .expect("surfaces in object_map have LockedSurfaceState")
                     .0
                     .lock()
                     .unwrap();
-                f(&surface, &mut surface_state);
+                f(&surface, &mut tracked.state);
             });
         }
     }
@@ -709,10 +709,13 @@ impl WprsServerState {
             // `get_surface_z_order` so we do not mint `WlSurfaceId`s on
             // unexposed descendants (which `CompositorHandler::destroyed`
             // treats as wire-exposed placeholders).
-            let has_locked_state = compositor::with_states(surface, |surface_data| {
-                surface_data.data_map.get::<LockedSurfaceState>().is_some()
+            let has_committed = compositor::with_states(surface, |surface_data| {
+                surface_data
+                    .data_map
+                    .get::<LockedSurfaceState>()
+                    .is_some_and(|locked| locked.0.lock().unwrap().has_committed)
             });
-            if !has_locked_state {
+            if !has_committed {
                 continue;
             }
             let parent_id = compositor::get_parent(surface)
@@ -725,9 +728,10 @@ impl WprsServerState {
                     .data_map
                     .get::<LockedSurfaceState>()
                     .expect("LockedSurfaceState checked above");
-                let mut surface_state = locked_state.0.lock().unwrap();
+                let mut tracked = locked_state.0.lock().unwrap();
+                let surface_state = &mut tracked.state;
                 sync_subsurface_role(
-                    &mut surface_state,
+                    surface_state,
                     matches!(surface_data.role, Some("subsurface")),
                     parent_id,
                 );
@@ -751,7 +755,11 @@ impl WprsServerState {
                             .unwrap()
                     });
                 let client_surface = surface_state.client_surface();
-                drop(surface_state);
+                let surface_id = surface_state.id;
+                if surface_state.buffer.is_some() {
+                    tracked.dirty = false;
+                }
+                drop(tracked);
 
                 if let Some(raw_buffer_to_send) = raw_buffer_to_send {
                     self.serializer
@@ -765,6 +773,7 @@ impl WprsServerState {
                         surface: client_surface,
                         payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                     })));
+                self.session_mut().mark_surface_committed(surface_id);
             });
         }
     }
@@ -1113,7 +1122,7 @@ impl WprsServerState {
                         .data_map
                         .get::<LockedSurfaceState>()
                         .expect("surfaces in object_map have LockedSurfaceState");
-                    let surface_state = &mut locked_state.0.lock().unwrap();
+                    let surface_state = &mut locked_state.0.lock().unwrap().state;
 
                     let new_ids: HashSet<u32> =
                         HashSet::from_iter(outputs.iter().map(|output| output.id));

@@ -170,7 +170,14 @@ impl WprsClientState {
         // Read `frame_callback_completed` after role updates so detaching or
         // reparenting a subsurface with an in-flight frame callback unblocks
         // this commit too.
-        let surface = surfaces.get(&surface_id).location(loc!())?;
+        let surface = surfaces.get_mut(&surface_id).location(loc!())?;
+        if buffer_removed {
+            match &mut surface.role {
+                Some(Role::XdgToplevel(toplevel)) => toplevel.configured = false,
+                Some(Role::XdgPopup(popup)) => popup.configured = false,
+                Some(Role::Cursor | Role::SubSurface(_)) | None => {},
+            }
+        }
         if surface.frame_callback_completed {
             // Keep synchronized child subsurfaces buffered across an unconfigured
             // toplevel/popup initial commit so `commit_children_and_draw` commits

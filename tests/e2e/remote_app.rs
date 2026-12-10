@@ -938,7 +938,7 @@ impl Drop for AppShmBuffer {
 pub struct AppToplevel {
     pub surface: WlSurface,
     pub xdg_surface: XdgSurface,
-    xdg_toplevel: XdgToplevel,
+    pub xdg_toplevel: XdgToplevel,
     decoration: Option<ZxdgToplevelDecorationV1>,
 }
 

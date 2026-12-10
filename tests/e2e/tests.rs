@@ -207,9 +207,10 @@ fn commit_toplevel_frame(
         DEFAULT_TIMEOUT,
         &format!("host toplevel commit #{expected_commit_count}"),
         |h| {
-            h.host
-                .toplevel_buffer(0)
-                .is_some_and(|snap| snap.commit_count >= expected_commit_count)
+            h.host.toplevel_count() >= 1
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|snap| snap.commit_count >= expected_commit_count)
         },
     );
     buf
@@ -2003,4 +2004,197 @@ fn e2e_disconnect_and_reconnect_resyncs_toplevel_subsurface_and_input() {
             saw_press && saw_release
         },
     );
+}
+
+/// Flushes both the forward (`RemoteApp -> wprsd -> wprsc -> MockHost`) and
+/// reverse (`MockHost -> wprsc -> wprsd -> RemoteApp`) pipes by creating a
+/// temporary fence toplevel, delivering a sentinel host configure back to
+/// `RemoteApp`, and destroying the fence.
+fn bidirectional_toplevel_fence(h: &mut E2eHarness) {
+    let base_count = h.host.toplevel_count();
+    let fence = h
+        .app
+        .create_toplevel("Bidirectional Fence", "org.wprs.e2e.bidir-fence", None);
+    let fence_xdg_id = fence.xdg_surface.id();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "bidirectional fence toplevel reaches host",
+        |h| h.host.toplevel_count() == base_count + 1,
+    );
+    h.host
+        .send_toplevel_configure(base_count, Some((123, 456)), &[]);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "bidirectional fence sentinel configure reaches remote app",
+        |h| {
+            h.app.state.toplevel_configures.iter().any(|cfg| {
+                cfg.xdg_surface_id == fence_xdg_id && cfg.width == 123 && cfg.height == 456
+            })
+        },
+    );
+    fence.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "bidirectional fence destroyed", |h| {
+        h.host.toplevel_count() == base_count
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_unmap_remap_unblocks_withheld_frame_callbacks() {
+    let mut h = E2eHarness::with_default_options("unmap-remap-held-frame");
+    h.host.state.hold_frame_callbacks = true;
+
+    let frame1 = make_pattern_frame(160, 120, 41);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Unmap Remap Held Frame",
+        "org.wprs.e2e.unmap-held-frame",
+        None,
+        160,
+        120,
+        &frame1,
+    );
+    let host_surface_id = h.host.toplevel_surface(0).id();
+    let app_xdg_id = toplevel.xdg_surface.id();
+    assert_eq!(
+        h.host
+            .surface_record(&host_surface_id)
+            .expect("Host surface record missing.")
+            .frame_callback_requests,
+        1,
+        "Initial mapped frame should leave one host frame callback withheld.",
+    );
+
+    // Flush both pipes before snapshotting `prev_cfg_count` so the host's
+    // initial configure from `map_initial_toplevel` cannot arrive after the
+    // snapshot.
+    bidirectional_toplevel_fence(&mut h);
+    let prev_cfg_count = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .filter(|cfg| cfg.xdg_surface_id == app_xdg_id)
+        .count();
+
+    // Unmap while the prior host frame callback is still withheld; `clear_buffer`
+    // must unblock `frame_callback_completed` and `handle_commit` must reset
+    // `configured = false` so the host receives `attach(None) + commit()`
+    // immediately.
+    toplevel.surface.attach(None, 0, 0);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host buffer cleared on unmap despite withheld frame callback",
+        |h| h.host.toplevel_buffer(0).is_none(),
+    );
+
+    // Bidirectional fence confirming no spurious configure was forwarded back
+    // to `RemoteApp` while the toplevel is unmapped.
+    bidirectional_toplevel_fence(&mut h);
+    assert_eq!(
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .filter(|cfg| cfg.xdg_surface_id == app_xdg_id)
+            .count(),
+        prev_cfg_count,
+        "Hidden toplevel must not receive a configure before its remap commit.",
+    );
+
+    // Bufferless remap commit while host frame callbacks remain withheld must
+    // deliver a fresh remap configure and allow presenting frame 2.
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh remap configure on remote app",
+        |h| {
+            h.app
+                .state
+                .toplevel_configures
+                .iter()
+                .filter(|cfg| cfg.xdg_surface_id == app_xdg_id)
+                .count()
+                > prev_cfg_count
+        },
+    );
+    let remap_cfg = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .rfind(|cfg| cfg.xdg_surface_id == app_xdg_id)
+        .expect("Remap configure missing.")
+        .clone();
+    toplevel.xdg_surface.ack_configure(remap_cfg.serial);
+    let frame2 = make_pattern_frame(160, 120, 82);
+    let _buf2 = commit_toplevel_frame(&mut h, &toplevel, 160, 120, (0, 0, 160, 120), &frame2, 2);
+
+    assert_eq!(
+        h.host.toplevel_buffer(0).expect("Remapped buffer.").pixels,
+        frame2,
+    );
+    assert_eq!(
+        h.host
+            .surface_record(&host_surface_id)
+            .expect("Host surface record missing.")
+            .frame_callback_requests,
+        2,
+        "Remapped frame should request a fresh withheld host frame callback.",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_toplevel_min_max_size_without_window_geometry() {
+    let mut h = E2eHarness::with_default_options("min-max-no-geom");
+
+    let toplevel = h
+        .app
+        .create_toplevel("Size Bounds Window", "org.wprs.e2e.size-bounds", None);
+    let xdg_id = toplevel.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "initial configure for size bounds", |h| {
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == xdg_id)
+    });
+    let init_cfg = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == xdg_id)
+        .expect("Initial configure missing.")
+        .clone();
+
+    // Intentionally omit `set_window_geometry` so `window_geometry` stays `None`
+    // while `set_min_size`/`set_max_size` are applied.
+    toplevel.xdg_surface.ack_configure(init_cfg.serial);
+    toplevel.xdg_toplevel.set_min_size(200, 120);
+    toplevel.xdg_toplevel.set_max_size(640, 480);
+    let frame1 = make_pattern_frame(240, 160, 51);
+    let _buf1 = commit_toplevel_frame(&mut h, &toplevel, 240, 160, (0, 0, 240, 160), &frame1, 1);
+
+    assert_eq!(h.host.toplevel_window_geometry(0), None);
+    assert_eq!(h.host.toplevel_min_size(0), Some((200, 120)));
+    assert_eq!(h.host.toplevel_max_size(0), Some((640, 480)));
+
+    // Inverted max width (`max_w = 400 < min_w = 500`) must be sanitized up to
+    // `min_w` while keeping unbounded height (`max_h = 0`) intact.
+    toplevel.xdg_toplevel.set_min_size(500, 300);
+    toplevel.xdg_toplevel.set_max_size(400, 0);
+    let frame2 = make_pattern_frame(240, 160, 52);
+    let _buf2 = commit_toplevel_frame(&mut h, &toplevel, 240, 160, (0, 0, 240, 160), &frame2, 2);
+
+    assert_eq!(h.host.toplevel_window_geometry(0), None);
+    assert_eq!(h.host.toplevel_min_size(0), Some((500, 300)));
+    assert_eq!(h.host.toplevel_max_size(0), Some((500, 0)));
 }

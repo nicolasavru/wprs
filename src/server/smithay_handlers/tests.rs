@@ -70,17 +70,24 @@ use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_subsurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface;
+use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1;
+use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 
 use super::*;
 use crate::serialization::ClientId as WireClientId;
 use crate::serialization::Event;
 use crate::serialization::RecvType;
 use crate::serialization::Serializer;
+use crate::serialization::geometry::Point;
+use crate::serialization::geometry::Rectangle;
+use crate::serialization::geometry::Size;
+use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::Mode;
 use crate::serialization::wayland::Output;
 use crate::serialization::wayland::OutputEvent;
 use crate::serialization::wayland::OutputInfo;
+use crate::serialization::wayland::Role;
 use crate::serialization::wayland::Subpixel;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
@@ -93,6 +100,8 @@ use crate::serialization::xdg_shell::Move;
 use crate::serialization::xdg_shell::PopupConfigure;
 use crate::serialization::xdg_shell::PopupConfigureKind;
 use crate::serialization::xdg_shell::PopupEvent;
+use crate::serialization::xdg_shell::PopupRequest;
+use crate::serialization::xdg_shell::PopupRequestPayload;
 use crate::serialization::xdg_shell::Resize;
 use crate::serialization::xdg_shell::ToplevelClose;
 use crate::serialization::xdg_shell::ToplevelConfigure;
@@ -719,6 +728,7 @@ struct FullClient {
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     seat: Option<wl_seat::WlSeat>,
     xdg_wm_base: Option<xdg_wm_base::XdgWmBase>,
+    xdg_deco_mgr: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     kde_deco_mgr: Option<org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager>,
     output_names: HashMap<u32, String>,
     removed_globals: Vec<u32>,
@@ -787,6 +797,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for FullClient {
                 },
                 "xdg_wm_base" => {
                     state.xdg_wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                },
+                "zxdg_decoration_manager_v1" => {
+                    state.xdg_deco_mgr = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "org_kde_kwin_server_decoration_manager" => {
                     state.kde_deco_mgr = Some(registry.bind(name, version.min(1), qh, ()));
@@ -932,6 +945,8 @@ delegate_noop!(FullClient: ignore wl_subcompositor::WlSubcompositor);
 delegate_noop!(FullClient: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(FullClient: ignore xdg_wm_base::XdgWmBase);
 delegate_noop!(FullClient: ignore xdg_positioner::XdgPositioner);
+delegate_noop!(FullClient: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+delegate_noop!(FullClient: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
 delegate_noop!(FullClient: ignore org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager);
 delegate_noop!(FullClient: ignore org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration);
 
@@ -958,6 +973,10 @@ impl ConnectedClient {
 
     fn xdg_wm_base(&self) -> &xdg_wm_base::XdgWmBase {
         self.data.xdg_wm_base.as_ref().unwrap()
+    }
+
+    fn xdg_deco_mgr(&self) -> &zxdg_decoration_manager_v1::ZxdgDecorationManagerV1 {
+        self.data.xdg_deco_mgr.as_ref().unwrap()
     }
 
     fn kde_deco_mgr(
@@ -1051,6 +1070,26 @@ impl ServerHarness {
         );
     }
 
+    fn ensure_initial_toplevel_configure(&mut self, cli: &mut ConnectedClient, idx: usize) {
+        let toplevel = self.state.xdg_shell_state.toplevel_surfaces()[idx].clone();
+        if !toplevel.is_initial_configure_sent() {
+            toplevel.send_configure();
+            self.roundtrip(cli);
+        }
+    }
+
+    fn ensure_initial_popup_configure(&mut self, cli: &mut ConnectedClient, idx: usize) {
+        let popup = self.state.xdg_shell_state.popup_surfaces()[idx].clone();
+        if !popup.is_initial_configure_sent() {
+            popup.send_configure().unwrap();
+            self.roundtrip(cli);
+        }
+    }
+
+    fn drain_send_types(&self) -> Vec<SendType<Request>> {
+        self.rx.try_iter().collect()
+    }
+
     fn drain_requests(&self) -> Vec<Request> {
         self.rx
             .try_iter()
@@ -1117,7 +1156,7 @@ fn test_handle_connect_skips_uncommitted_child_subsurface() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn test_kde_decoration_on_uncommitted_surface_does_not_panic() {
+fn test_kde_decoration_skips_uncommitted_non_toplevel_and_unchanged_surfaces() {
     let mut harness = ServerHarness::new();
     let mut cli = harness.connect_client();
 
@@ -1128,6 +1167,49 @@ fn test_kde_decoration_on_uncommitted_surface_does_not_panic() {
     harness.roundtrip(&mut cli);
 
     assert!(harness.state.object_map.is_empty());
+
+    bare_surface.destroy();
+    harness.roundtrip(&mut cli);
+    assert!(harness.drain_requests().is_empty());
+
+    // Calling KDE decoration requests on a committed non-toplevel must not run
+    // `get_surface_z_order` and mint `WlSurfaceId`s on uncommitted child
+    // subsurfaces.
+    let committed_bare = cli.compositor().create_surface(&cli.qh, ());
+    committed_bare.commit();
+    let uncommitted_bare_child = cli.compositor().create_surface(&cli.qh, ());
+    let _bare_sub =
+        cli.subcompositor()
+            .get_subsurface(&uncommitted_bare_child, &committed_bare, &cli.qh, ());
+    let committed_bare_deco = cli.kde_deco_mgr().create(&committed_bare, &cli.qh, ());
+    harness.roundtrip(&mut cli);
+    let _ = harness.drain_requests();
+
+    committed_bare_deco.request_mode(org_kde_kwin_server_decoration::Mode::Server);
+    uncommitted_bare_child.destroy();
+    harness.roundtrip(&mut cli);
+    assert!(harness.drain_requests().is_empty());
+
+    // Calling KDE decoration requests with an unchanged mode on a committed
+    // toplevel must also avoid running `get_surface_z_order` and minting
+    // `WlSurfaceId`s on uncommitted child subsurfaces.
+    let parent = cli.compositor().create_surface(&cli.qh, ());
+    let parent_xdg = cli.xdg_wm_base().get_xdg_surface(&parent, &cli.qh, ());
+    let _parent_tl = parent_xdg.get_toplevel(&cli.qh, ());
+    parent.commit();
+    let uncommitted_child = cli.compositor().create_surface(&cli.qh, ());
+    let _sub = cli
+        .subcompositor()
+        .get_subsurface(&uncommitted_child, &parent, &cli.qh, ());
+    let parent_deco = cli.kde_deco_mgr().create(&parent, &cli.qh, ());
+    harness.roundtrip(&mut cli);
+    let _ = harness.drain_requests();
+
+    // `release()` sets mode to `None`, which is unchanged from initial `None`.
+    parent_deco.release();
+    uncommitted_child.destroy();
+    harness.roundtrip(&mut cli);
+    assert!(harness.drain_requests().is_empty());
 }
 
 #[test]
@@ -1648,6 +1730,7 @@ fn test_move_and_resize_serial_lookup_is_nondestructive() {
     let surf = cli.compositor().create_surface(&cli.qh, ());
     let xdg = cli.xdg_wm_base().get_xdg_surface(&surf, &cli.qh, ());
     let tl = xdg.get_toplevel(&cli.qh, ());
+    surf.commit();
     harness.roundtrip(&mut cli);
 
     let server_serial = harness.state.session_mut().serial_map.insert(777);
@@ -1690,6 +1773,454 @@ fn test_move_and_resize_serial_lookup_is_nondestructive() {
             ToplevelRequestPayload::Move(Move { serial: 777 }),
         ]
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_xdg_decoration_destroyed_emits_single_atomic_commit() {
+    let mut harness = ServerHarness::new();
+    let mut cli = harness.connect_client();
+
+    let surf = cli.compositor().create_surface(&cli.qh, ());
+    let xdg = cli.xdg_wm_base().get_xdg_surface(&surf, &cli.qh, ());
+    let tl = xdg.get_toplevel(&cli.qh, ());
+    let dec = cli.xdg_deco_mgr().get_toplevel_decoration(&tl, &cli.qh, ());
+    dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    surf.commit();
+    harness.roundtrip(&mut cli);
+    let _ = harness.drain_requests();
+
+    // `zxdg_toplevel_decoration_v1.destroy` is double-buffered and runs in
+    // Smithay's `post_commit_hook` right before `commit_impl`: it must fold
+    // into the single atomic commit alongside co-committed geometry instead of
+    // emitting an early synthetic commit.
+    dec.destroy();
+    xdg.set_window_geometry(1, 2, 30, 40);
+    surf.commit();
+    harness.roundtrip(&mut cli);
+
+    let commits: Vec<_> = harness
+        .drain_requests()
+        .into_iter()
+        .filter_map(|req| match req {
+            Request::Surface(SurfaceRequest {
+                payload: SurfaceRequestPayload::Commit(st),
+                ..
+            }) => Some(st),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(commits.len(), 1);
+    assert!(matches!(
+        &commits[0].role,
+        Some(Role::XdgToplevel(tl_state)) if tl_state.decoration_mode == Some(DecorationMode::Client)
+    ));
+    assert_eq!(
+        commits[0]
+            .xdg_surface_state
+            .as_ref()
+            .and_then(|s| s.window_geometry),
+        Some(Rectangle {
+            loc: Point { x: 1, y: 2 },
+            size: Size { w: 30, h: 40 },
+        })
+    );
+
+    // Pin `tracked.dirty = true` in `decoration_destroyed`: a standalone
+    // bufferless `dec.destroy(); surf.commit();` with no other state change
+    // must still bypass deduplication and emit a single `DecorationMode::Client`
+    // commit.
+    let dec2 = cli.xdg_deco_mgr().get_toplevel_decoration(&tl, &cli.qh, ());
+    dec2.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    surf.commit();
+    harness.roundtrip(&mut cli);
+    let _ = harness.drain_requests();
+
+    dec2.destroy();
+    surf.commit();
+    harness.roundtrip(&mut cli);
+    let standalone_commits: Vec<_> = harness
+        .drain_requests()
+        .into_iter()
+        .filter_map(|req| match req {
+            Request::Surface(SurfaceRequest {
+                payload: SurfaceRequestPayload::Commit(st),
+                ..
+            }) => Some(st),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(standalone_commits.len(), 1);
+    assert!(matches!(
+        &standalone_commits[0].role,
+        Some(Role::XdgToplevel(tl_state)) if tl_state.decoration_mode == Some(DecorationMode::Client)
+    ));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_popup_committed_state_gating_and_reuse() {
+    let mut harness = ServerHarness::new();
+    let mut cli = harness.connect_client();
+
+    let parent_surf = cli.compositor().create_surface(&cli.qh, ());
+    let parent_xdg = cli.xdg_wm_base().get_xdg_surface(&parent_surf, &cli.qh, ());
+    let _parent_tl = parent_xdg.get_toplevel(&cli.qh, ());
+    parent_surf.commit();
+    harness.roundtrip(&mut cli);
+    let _ = harness.drain_requests();
+    let parent_id = WlSurfaceId::from_surface(
+        harness.state.xdg_shell_state.toplevel_surfaces()[0].wl_surface(),
+    );
+
+    // 1. Pre-commit `popup.reposition()` must not emit a wire commit, and the
+    // uncommitted popup must be skipped by reconnect sync; its initial commit
+    // must deliver the updated positioner.
+    let popup_surf = cli.compositor().create_surface(&cli.qh, ());
+    let popup_xdg = cli.xdg_wm_base().get_xdg_surface(&popup_surf, &cli.qh, ());
+    let pos1 = cli.make_positioner();
+    let popup = popup_xdg.get_popup(Some(&parent_xdg), &pos1, &cli.qh, ());
+    pos1.destroy();
+
+    let pos2 = cli.xdg_wm_base().create_positioner(&cli.qh, ());
+    pos2.set_size(42, 24);
+    pos2.set_anchor_rect(0, 0, 10, 10);
+    popup.reposition(&pos2, 7);
+    pos2.destroy();
+    harness.roundtrip(&mut cli);
+    assert!(harness.drain_requests().is_empty());
+
+    harness.state.handle_event(RecvType::Connected);
+    assert_eq!(harness.drain_committed_surface_ids(), vec![parent_id]);
+
+    popup_surf.commit();
+    harness.roundtrip(&mut cli);
+    let popup_id =
+        WlSurfaceId::from_surface(harness.state.xdg_shell_state.popup_surfaces()[0].wl_surface());
+    let init_commits: Vec<_> = harness
+        .drain_requests()
+        .into_iter()
+        .filter_map(|req| match req {
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            }) => Some((surface.surface, st)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(init_commits.len(), 1);
+    assert_eq!(init_commits[0].0, popup_id);
+    assert!(matches!(
+        &init_commits[0].1.role,
+        Some(Role::XdgPopup(ps)) if ps.positioner.width == 42 && ps.positioner.height == 24
+    ));
+
+    // 2. Destroying an uncommitted popup must not emit `PopupRequestPayload::Destroyed`.
+    let uncomm_surf = cli.compositor().create_surface(&cli.qh, ());
+    let uncomm_xdg = cli.xdg_wm_base().get_xdg_surface(&uncomm_surf, &cli.qh, ());
+    let pos3 = cli.make_positioner();
+    let uncomm_popup = uncomm_xdg.get_popup(Some(&parent_xdg), &pos3, &cli.qh, ());
+    pos3.destroy();
+    harness.roundtrip(&mut cli);
+    let _ = harness.drain_requests();
+
+    uncomm_popup.destroy();
+    uncomm_xdg.destroy();
+    harness.roundtrip(&mut cli);
+    assert!(harness.drain_requests().is_empty());
+
+    // 3. Destroying a committed popup emits `PopupRequestPayload::Destroyed`,
+    // and reusing its `wl_surface` for a new popup forwards the new initial
+    // bufferless commit.
+    popup.destroy();
+    popup_xdg.destroy();
+    harness.roundtrip(&mut cli);
+    let destroy_reqs = harness.drain_requests();
+    assert_eq!(destroy_reqs.len(), 1);
+    assert!(matches!(
+        &destroy_reqs[0],
+        Request::Popup(PopupRequest {
+            surface,
+            payload: PopupRequestPayload::Destroyed,
+        }) if surface.surface == popup_id
+    ));
+
+    let reused_xdg = cli.xdg_wm_base().get_xdg_surface(&popup_surf, &cli.qh, ());
+    let pos4 = cli.make_positioner();
+    let reused_popup = reused_xdg.get_popup(Some(&parent_xdg), &pos4, &cli.qh, ());
+    pos4.destroy();
+    let pos5 = cli.xdg_wm_base().create_positioner(&cli.qh, ());
+    pos5.set_size(64, 32);
+    pos5.set_anchor_rect(0, 0, 10, 10);
+    reused_popup.reposition(&pos5, 8);
+    pos5.destroy();
+    harness.roundtrip(&mut cli);
+    assert!(harness.drain_requests().is_empty());
+
+    popup_surf.commit();
+    harness.roundtrip(&mut cli);
+
+    let reused_commits: Vec<_> = harness
+        .drain_requests()
+        .into_iter()
+        .filter_map(|req| match req {
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            }) => Some((surface.surface, st)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reused_commits.len(), 1);
+    assert_eq!(reused_commits[0].0, popup_id);
+    assert!(matches!(
+        &reused_commits[0].1.role,
+        Some(Role::XdgPopup(ps)) if ps.positioner.width == 64 && ps.positioner.height == 32
+    ));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_reconnect_marks_synced_toplevel_committed() {
+    let mut harness = ServerHarness::new();
+    let mut cli = harness.connect_client();
+
+    let surf = cli.compositor().create_surface(&cli.qh, ());
+    let xdg = cli.xdg_wm_base().get_xdg_surface(&surf, &cli.qh, ());
+    let tl = xdg.get_toplevel(&cli.qh, ());
+    surf.commit();
+    harness.roundtrip(&mut cli);
+    let _ = harness.drain_requests();
+    let surface_id = WlSurfaceId::from_surface(
+        harness.state.xdg_shell_state.toplevel_surfaces()[0].wl_surface(),
+    );
+
+    harness.state.handle_event(RecvType::Connected);
+    assert_eq!(harness.drain_committed_surface_ids(), vec![surface_id]);
+
+    tl.set_maximized();
+    harness.roundtrip(&mut cli);
+    let reqs = harness.drain_requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(matches!(
+        &reqs[0],
+        Request::Toplevel(req)
+            if req.surface.surface == surface_id
+                && matches!(req.payload, ToplevelRequestPayload::SetMaximized)
+    ));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_attach_null_without_prior_buffer_not_treated_as_unmap() {
+    let mut harness = ServerHarness::new();
+    let mut cli = harness.connect_client();
+
+    // 1. Initial `attach(NULL) + commit()` on toplevel and popup must emit
+    // `Commit(buffer: None)` (never `BufferAssignment::Removed`) and stay
+    // syncable on reconnect.
+    let tl_surf = cli.compositor().create_surface(&cli.qh, ());
+    let tl_xdg = cli.xdg_wm_base().get_xdg_surface(&tl_surf, &cli.qh, ());
+    let _tl = tl_xdg.get_toplevel(&cli.qh, ());
+    tl_surf.attach(None, 0, 0);
+    tl_surf.commit();
+    harness.roundtrip(&mut cli);
+
+    let tl_id = WlSurfaceId::from_surface(
+        harness.state.xdg_shell_state.toplevel_surfaces()[0].wl_surface(),
+    );
+    let init_tl = harness.drain_requests();
+    assert_eq!(init_tl.len(), 1);
+    assert!(matches!(
+        &init_tl[0],
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == tl_id && st.buffer.is_none()
+    ));
+
+    let pop_surf = cli.compositor().create_surface(&cli.qh, ());
+    let pop_xdg = cli.xdg_wm_base().get_xdg_surface(&pop_surf, &cli.qh, ());
+    let pos = cli.make_positioner();
+    let _pop = pop_xdg.get_popup(Some(&tl_xdg), &pos, &cli.qh, ());
+    pos.destroy();
+    pop_surf.attach(None, 0, 0);
+    pop_surf.commit();
+    harness.roundtrip(&mut cli);
+
+    let pop_id =
+        WlSurfaceId::from_surface(harness.state.xdg_shell_state.popup_surfaces()[0].wl_surface());
+    let init_pop = harness.drain_requests();
+    assert_eq!(init_pop.len(), 1);
+    assert!(matches!(
+        &init_pop[0],
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == pop_id && st.buffer.is_none()
+    ));
+
+    // Reconnect syncs both committed surfaces.
+    harness.state.handle_event(RecvType::Connected);
+    assert_eq!(harness.drain_committed_surface_ids(), vec![tl_id, pop_id]);
+
+    // 2. Post-configure pre-draw `attach(NULL) + commit()` with updated
+    // geometry still emits `Commit(buffer: None)` (never `Removed`) on both
+    // toplevel and popup.
+    harness.ensure_initial_toplevel_configure(&mut cli, 0);
+    harness.ensure_initial_popup_configure(&mut cli, 0);
+    tl_xdg.set_window_geometry(0, 0, 100, 80);
+    tl_surf.attach(None, 0, 0);
+    tl_surf.commit();
+    pop_xdg.set_window_geometry(0, 0, 10, 10);
+    pop_surf.attach(None, 0, 0);
+    pop_surf.commit();
+    harness.roundtrip(&mut cli);
+    let pre_draw = harness.drain_requests();
+    assert_eq!(pre_draw.len(), 2);
+    assert!(matches!(
+        &pre_draw[0],
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == tl_id && st.buffer.is_none()
+    ));
+    assert!(matches!(
+        &pre_draw[1],
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == pop_id && st.buffer.is_none()
+    ));
+
+    // 3. After mapping and genuinely unmapping via `attach(NULL)`, a subsequent
+    // toplevel remap `attach(NULL) + commit()` must emit `Commit(buffer: None)`
+    // (not `Removed`).
+    let tl_buf = cli.make_1x1_buffer();
+    let pop_buf = cli.make_1x1_buffer();
+    tl_surf.attach(Some(&tl_buf), 0, 0);
+    tl_surf.commit();
+    pop_surf.attach(Some(&pop_buf), 0, 0);
+    pop_surf.commit();
+    harness.roundtrip(&mut cli);
+    let _ = harness.drain_requests();
+
+    tl_surf.attach(None, 0, 0);
+    tl_surf.commit();
+    pop_surf.attach(None, 0, 0);
+    pop_surf.commit();
+    harness.roundtrip(&mut cli);
+    let real_unmaps = harness.drain_requests();
+    assert_eq!(real_unmaps.len(), 2);
+    assert!(matches!(
+        &real_unmaps[0],
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == tl_id && st.buffer == Some(BufferAssignment::Removed)
+    ));
+    assert!(matches!(
+        &real_unmaps[1],
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == pop_id && st.buffer == Some(BufferAssignment::Removed)
+    ));
+
+    tl_surf.attach(None, 0, 0);
+    tl_surf.commit();
+    harness.roundtrip(&mut cli);
+    let remap_null = harness.drain_requests();
+    assert_eq!(remap_null.len(), 1);
+    assert!(matches!(
+        &remap_null[0],
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == tl_id && st.buffer.is_none()
+    ));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_xdg_destroy_clears_buffer_on_reused_wl_surface() {
+    let mut harness = ServerHarness::new();
+    let mut cli = harness.connect_client();
+
+    let tl_surf = cli.compositor().create_surface(&cli.qh, ());
+    let tl_xdg = cli.xdg_wm_base().get_xdg_surface(&tl_surf, &cli.qh, ());
+    let tl = tl_xdg.get_toplevel(&cli.qh, ());
+    tl_surf.commit();
+    harness.roundtrip(&mut cli);
+    harness.ensure_initial_toplevel_configure(&mut cli, 0);
+    let tl_buf = cli.make_1x1_buffer();
+    tl_surf.attach(Some(&tl_buf), 0, 0);
+    tl_surf.commit();
+    harness.roundtrip(&mut cli);
+
+    let pop_surf = cli.compositor().create_surface(&cli.qh, ());
+    let pop_xdg = cli.xdg_wm_base().get_xdg_surface(&pop_surf, &cli.qh, ());
+    let pos1 = cli.make_positioner();
+    let pop = pop_xdg.get_popup(Some(&tl_xdg), &pos1, &cli.qh, ());
+    pos1.destroy();
+    pop_surf.commit();
+    harness.roundtrip(&mut cli);
+    harness.ensure_initial_popup_configure(&mut cli, 0);
+    let pop_buf = cli.make_1x1_buffer();
+    pop_surf.attach(Some(&pop_buf), 0, 0);
+    pop_surf.commit();
+    harness.roundtrip(&mut cli);
+    let _ = harness.drain_send_types();
+
+    let tl_id = WlSurfaceId::from_surface(
+        harness.state.xdg_shell_state.toplevel_surfaces()[0].wl_surface(),
+    );
+    let pop_id =
+        WlSurfaceId::from_surface(harness.state.xdg_shell_state.popup_surfaces()[0].wl_surface());
+
+    // Destroy both shell roles WITHOUT `attach(NULL)` (valid Hide() -> Show()
+    // pattern), then reuse both `wl_surface`s with bufferless initial commits.
+    pop.destroy();
+    pop_xdg.destroy();
+    tl.destroy();
+    tl_xdg.destroy();
+    harness.roundtrip(&mut cli);
+    let _ = harness.drain_send_types();
+
+    let tl_xdg2 = cli.xdg_wm_base().get_xdg_surface(&tl_surf, &cli.qh, ());
+    let _tl2 = tl_xdg2.get_toplevel(&cli.qh, ());
+    tl_surf.commit();
+    harness.roundtrip(&mut cli);
+
+    let pop_xdg2 = cli.xdg_wm_base().get_xdg_surface(&pop_surf, &cli.qh, ());
+    let pos2 = cli.make_positioner();
+    let _pop2 = pop_xdg2.get_popup(Some(&tl_xdg2), &pos2, &cli.qh, ());
+    pos2.destroy();
+    pop_surf.commit();
+    harness.roundtrip(&mut cli);
+    let _ = harness.drain_send_types();
+
+    // Reconnect `sync_surface_tree` must NOT replay any stale pre-destroy
+    // `RawBuffer` for either reused surface.
+    harness.state.handle_event(RecvType::Connected);
+    let synced = harness.drain_send_types();
+    assert!(
+        !synced
+            .iter()
+            .any(|msg| matches!(msg, SendType::RawBuffer(_))),
+        "Reconnect must not replay stale pre-destroy RawBuffer: {synced:?}"
+    );
+    let commits: Vec<_> = synced
+        .into_iter()
+        .filter_map(|msg| match msg {
+            SendType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            })) => Some((surface.surface, st.buffer)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(commits, vec![(tl_id, None), (pop_id, None)]);
 }
 
 fn test_output_info(id: u32, name: &str) -> OutputInfo {
@@ -2666,5 +3197,456 @@ fn test_uncommitted_exposed_surface_emits_destroyed_once() {
         count_destroyed(&reqs, committed_child_id),
         1,
         "destroying committed subsurface must emit Destroyed strictly once: {reqs:?}"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
+    use smithay::reexports::calloop::EventLoop;
+    use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+    use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
+    use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+    use crate::serialization::RecvType;
+    use crate::serialization::Serializer;
+    use crate::serialization::wayland::BufferAssignment;
+    use crate::serialization::wayland::Role;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+    use crate::serialization::xdg_shell::DecorationMode;
+    use crate::serialization::xdg_shell::ToplevelRequest;
+
+    #[derive(Default)]
+    struct WireClientData {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        xdg_wm_base: Option<XdgWmBase>,
+        xdg_decoration_manager: Option<ZxdgDecorationManagerV1>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                                name,
+                                version.min(6),
+                                qh,
+                                (),
+                            ));
+                    },
+                    "wl_shm" => {
+                        state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                    },
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base =
+                            Some(registry.bind::<XdgWmBase, _, _>(name, version.min(6), qh, ()));
+                    },
+                    "zxdg_decoration_manager_v1" => {
+                        state.xdg_decoration_manager =
+                            Some(registry.bind::<ZxdgDecorationManagerV1, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ));
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for WireClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    delegate_noop!(WireClientData: ignore wl_compositor::WlCompositor);
+    delegate_noop!(WireClientData: ignore ClientWlSurface);
+    delegate_noop!(WireClientData: ignore wl_shm::WlShm);
+    delegate_noop!(WireClientData: ignore WlShmPool);
+    delegate_noop!(WireClientData: ignore WlBuffer);
+    delegate_noop!(WireClientData: ignore xdg_toplevel::XdgToplevel);
+    delegate_noop!(WireClientData: ignore ZxdgDecorationManagerV1);
+    delegate_noop!(WireClientData: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
+
+    impl Dispatch<XdgWmBase, ()> for WireClientData {
+        fn event(
+            _state: &mut Self,
+            wm_base: &XdgWmBase,
+            event: <XdgWmBase as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for WireClientData {
+        fn event(
+            _state: &mut Self,
+            xdg_surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                xdg_surface.ack_configure(serial);
+            }
+        }
+    }
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let (serializer, rx) = Serializer::new_test();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    state.handle_event(RecvType::Connected);
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+        )
+        .unwrap();
+
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut event_queue: EventQueue<WireClientData> = conn.new_event_queue();
+    let qh = event_queue.handle();
+    let mut client_data = WireClientData::default();
+    let _registry = conn.display().get_registry(&qh, ());
+
+    let roundtrip = |display: &mut Display<WprsServerState>,
+                     state: &mut WprsServerState,
+                     conn: &Connection,
+                     event_queue: &mut EventQueue<WireClientData>,
+                     client_data: &mut WireClientData| {
+        roundtrip(display, state, conn, event_queue, client_data);
+    };
+    let drain_requests = || -> Vec<Request> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let SendType::Object(req) = msg {
+                out.push(req);
+            }
+        }
+        out
+    };
+    let server_surface_id = |state: &WprsServerState, surface: &ClientWlSurface| -> WlSurfaceId {
+        let protocol_id = surface.id().protocol_id();
+        *state
+            .object_map
+            .iter()
+            .find_map(|(sid, oid)| (oid.protocol_id() == protocol_id).then_some(sid))
+            .expect("surface not registered in object_map")
+    };
+
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    drain_requests();
+
+    let compositor = client_data.compositor.clone().unwrap();
+    let shm = client_data.shm.clone().unwrap();
+    let xdg_wm_base = client_data.xdg_wm_base.clone().unwrap();
+    let dec_mgr = client_data.xdg_decoration_manager.clone().unwrap();
+
+    // 1. Startup sequence: `get_toplevel` + `get_toplevel_decoration`
+    // + `set_mode(ServerSide)` + `unset_maximized()` BEFORE initial commit.
+    // No `Request::Toplevel` may be sent before the initial commit.
+    let surface = compositor.create_surface(&qh, ());
+    let xdg_surf = xdg_wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surf.get_toplevel(&qh, ());
+    let dec = dec_mgr.get_toplevel_decoration(&toplevel, &qh, ());
+    dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    toplevel.unset_maximized();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+
+    let pre_commit_reqs = drain_requests();
+    assert!(
+        pre_commit_reqs.is_empty(),
+        "expected no requests before initial commit, got {pre_commit_reqs:?}"
+    );
+
+    // Initial bufferless commit carries the buffered `maximized` and
+    // `decoration_mode` state.
+    surface.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    let surface_id = server_surface_id(&state, &surface);
+    let init_reqs = drain_requests();
+    assert!(init_reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == surface_id
+            && matches!(
+                &st.role,
+                Some(Role::XdgToplevel(tl))
+                    if tl.maximized == Some(false)
+                        && tl.decoration_mode == Some(DecorationMode::Server)
+            )
+    )));
+
+    // 2. Post-commit `set_maximized` forwards `ToplevelRequest` and
+    // post-commit `set_mode(ClientSide)` forwards an immediate bufferless
+    // `Commit` without waiting for `wl_surface.commit()`.
+    toplevel.set_maximized();
+    dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    let post_reqs = drain_requests();
+    assert!(post_reqs.iter().any(|r| matches!(
+        r,
+        Request::Toplevel(ToplevelRequest {
+            surface,
+            payload: ToplevelRequestPayload::SetMaximized,
+        }) if surface.surface == surface_id
+    )));
+    assert!(post_reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == surface_id
+            && matches!(
+                &st.role,
+                Some(Role::XdgToplevel(tl))
+                    if tl.decoration_mode == Some(DecorationMode::Client)
+            )
+    )));
+
+    // 3. `attach(buffer)` -> `attach(NULL)` unmap -> bufferless remap commit
+    // must NOT be deduplicated away.
+    let shm_file = memfd::memfd_create(c"wprs-test-shm", MFdFlags::MFD_CLOEXEC).unwrap();
+    unistd::ftruncate(&shm_file, 4).unwrap();
+    let pool = shm.create_pool(shm_file.as_fd(), 4, &qh, ());
+    let buffer = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &qh, ());
+
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    drain_requests();
+
+    surface.attach(None, 0, 0);
+    surface.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    let unmap_reqs = drain_requests();
+    assert!(unmap_reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == surface_id && st.buffer == Some(BufferAssignment::Removed)
+    )));
+
+    // Remap commit (bufferless, identical metadata) must still be sent.
+    surface.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    let remap_reqs = drain_requests();
+    assert!(
+        remap_reqs.iter().any(|r| matches!(
+            r,
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            }) if surface.surface == surface_id && st.buffer.is_none()
+        )),
+        "expected bufferless remap Commit after attach(NULL), got {remap_reqs:?}"
+    );
+
+    // 4. `Hide()` -> `Show()` reusing the same `wl_surface`:
+    // destroying `xdg_toplevel` sends `Destroyed`, recreating it suppresses
+    // pre-commit `unset_maximized()`, and the bufferless initial commit is
+    // forwarded instead of deduplicated against the mutated `SurfaceState`.
+    dec.destroy();
+    toplevel.destroy();
+    xdg_surf.destroy();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    let hide_reqs = drain_requests();
+    assert!(hide_reqs.iter().any(|r| matches!(
+        r,
+        Request::Toplevel(ToplevelRequest {
+            surface,
+            payload: ToplevelRequestPayload::Destroyed,
+        }) if surface.surface == surface_id
+    )));
+
+    let xdg_surf2 = xdg_wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel2 = xdg_surf2.get_toplevel(&qh, ());
+    toplevel2.unset_maximized();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    assert!(
+        drain_requests().is_empty(),
+        "recreated toplevel must not send pre-commit requests"
+    );
+
+    surface.commit();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    let show_reqs = drain_requests();
+    assert!(
+        show_reqs.iter().any(|r| matches!(
+            r,
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            }) if surface.surface == surface_id
+                && matches!(&st.role, Some(Role::XdgToplevel(tl)) if tl.maximized == Some(false))
+        )),
+        "reused wl_surface initial bufferless commit was dropped: {show_reqs:?}"
+    );
+
+    // 5. Uncommitted toplevel is skipped by reconnect `sync_surface_tree`
+    // and does not emit `ToplevelRequestPayload::Destroyed` if destroyed
+    // before committing.
+    let uncommitted_surf = compositor.create_surface(&qh, ());
+    let uncommitted_xdg = xdg_wm_base.get_xdg_surface(&uncommitted_surf, &qh, ());
+    let uncommitted_tl = uncommitted_xdg.get_toplevel(&qh, ());
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    let uncommitted_id = server_surface_id(&state, &uncommitted_surf);
+
+    state.handle_event(RecvType::Connected);
+    let sync_reqs = drain_requests();
+    assert!(sync_reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(_),
+        }) if surface.surface == surface_id
+    )));
+    assert!(!sync_reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest { surface, .. }) if surface.surface == uncommitted_id
+    )));
+
+    uncommitted_tl.destroy();
+    uncommitted_xdg.destroy();
+    roundtrip(
+        &mut display,
+        &mut state,
+        &conn,
+        &mut event_queue,
+        &mut client_data,
+    );
+    let destroy_uncommitted_reqs = drain_requests();
+    assert!(
+        !destroy_uncommitted_reqs.iter().any(|r| matches!(
+            r,
+            Request::Toplevel(ToplevelRequest { surface, .. }) if surface.surface == uncommitted_id
+        )),
+        "destroying uncommitted toplevel sent premature Destroyed: {destroy_uncommitted_reqs:?}"
     );
 }
