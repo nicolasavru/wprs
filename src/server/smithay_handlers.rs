@@ -618,35 +618,8 @@ impl CompositorHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn commit(&mut self, surface: &WlSurface) {
-        // Send over the updated buffers from the children first so that the
-        // client already has them when the parent is comitted.
-        let children_dirty = commit_sync_children(self, surface, &commit).unwrap();
-        commit(surface, self, children_dirty, false).log_and_ignore(loc!());
+        commit(surface, self).log_and_ignore(loc!());
     }
-}
-
-#[instrument(skip(state, commit_fn), level = "debug")]
-pub(crate) fn commit_sync_children<T, F>(
-    state: &mut T,
-    surface: &WlSurface,
-    commit_fn: &F,
-) -> Result<bool>
-where
-    F: Fn(&WlSurface, &mut T, bool, bool) -> Result<bool>,
-{
-    compositor::get_children(surface)
-        .iter()
-        .filter(|child| compositor::is_sync_subsurface(child))
-        .map(|child| {
-            let children_dirty = commit_sync_children(state, child, commit_fn).location(loc!())?;
-            commit_fn(child, state, children_dirty, true).location(loc!())
-        })
-        .collect::<Result<Vec<bool>>>()
-        .location(loc!())?
-        .into_iter()
-        .reduce(|acc, elem| acc || elem)
-        .map(Ok)
-        .unwrap_or(Ok(false))
 }
 
 #[instrument(ret, level = "debug")]
@@ -668,23 +641,31 @@ pub fn get_child_positions(surface: &WlSurface) -> Vec<SubsurfacePosition> {
 }
 
 #[instrument(skip_all, level = "debug")]
-pub fn commit(
-    surface: &WlSurface,
-    state: &mut WprsServerState,
-    children_dirty: bool,
-    skip_buffer: bool,
-) -> Result<bool> {
+pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     let surface_order = get_child_positions(surface);
 
     // TODO: https://github.com/Smithay/smithay/issues/538 - move into commit.
-    let sync = compositor::is_sync_subsurface(surface);
-    let parent_id = compositor::get_parent(surface)
-        .as_ref()
-        .map(WlSurfaceId::new);
+    let parent = compositor::get_parent(surface);
+    let sync = parent.is_some() && compositor::is_sync_subsurface(surface);
+    let parent_id = parent.as_ref().map(WlSurfaceId::new);
+    let surface_id = WlSurfaceId::new(surface);
+
+    // In the normal case Smithay's `Transaction::apply` commits synchronized
+    // descendants before their desynchronized parent: each sync descendant
+    // sends its buffer/Commit and marks `sync_tree`, and the desync parent
+    // checks for dirty descendants here to force `Commit(parent)` so `wprsc`'s
+    // `commit_sync_children` flushes them, clearing those marks only once
+    // `commit_impl` actually sends. (Smithay 385347e8 can still apply a parent
+    // first if it held a cached sync commit before `set_desync`, leaving the
+    // child marked in `sync_tree` until the next parent commit.)
+    let children_dirty = !sync
+        && state
+            .session
+            .as_ref()
+            .is_some_and(|session| session.sync_tree.has_dirty_descendants(surface));
 
     state.insert_surface(surface).location(loc!())?;
-
-    let dirty = compositor::with_states(surface, |surface_data| {
+    let sent = compositor::with_states(surface, |surface_data| {
         commit_impl(
             surface,
             surface_data,
@@ -693,12 +674,19 @@ pub fn commit(
             parent_id,
             surface_order,
             children_dirty,
-            skip_buffer,
         )
     })
     .location(loc!())?;
+    if let Some(session) = state.session.as_mut() {
+        if children_dirty && sent {
+            session.sync_tree.clear_dirty_descendants(surface);
+        }
+        session
+            .sync_tree
+            .record_commit_outcome(surface_id, sync, sent);
+    }
     on_commit_buffer_handler::<WprsServerState>(surface);
-    Ok(dirty)
+    Ok(())
 }
 
 // TODO: maybe make these methods on the relevant states
@@ -782,10 +770,6 @@ pub fn commit_impl(
     parent_id: Option<WlSurfaceId>,
     surface_order: Vec<SubsurfacePosition>,
     children_dirty: bool,
-    // TODO: This is a hack to stop sending the same buffer over twice. The
-    // subsurface logic needs another pass overall, we shouldn be able to avoid
-    // two back-to-back commits in a better way.
-    skip_buffer: bool,
 ) -> Result<bool> {
     let surface_state = &mut surface_data
         .data_map
@@ -891,7 +875,7 @@ pub fn commit_impl(
     // TODO: make a function and dedupe with compositor.rs.
     debug!("buffer assignment: {:?}", &surface_attributes.buffer);
     match &surface_attributes.buffer {
-        Some(SmithayBufferAssignment::NewBuffer(buffer)) if !skip_buffer => {
+        Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
             match compositor_utils::with_buffer_contents(buffer, |data, spec| {
                 surface_state.set_buffer(&spec, data, &mut state.compressor)
             }) {
@@ -921,11 +905,8 @@ pub fn commit_impl(
             surface_state.buffer = None;
             surface_state_to_send.buffer = Some(BufferAssignment::Removed);
         },
-        Some(SmithayBufferAssignment::NewBuffer(_)) | None => {
+        None => {
             if (surface_state_to_send == prev_without_buffer) && !children_dirty {
-                return Ok(false);
-            }
-            if children_dirty && sync {
                 return Ok(false);
             }
         },
@@ -1645,7 +1626,7 @@ mod tests {
             guard.current().buffer = pending_buf;
         });
 
-        let err = commit(&server_surface, &mut harness.state, false, false)
+        let err = commit(&server_surface, &mut harness.state)
             .expect_err("unaligned stride must return Err");
         assert!(
             err.root_cause().to_string().contains("not a multiple of 4"),
@@ -1790,7 +1771,6 @@ mod tests {
                 false,
                 None,
                 Vec::new(),
-                false,
                 false,
             )
         })
@@ -2181,6 +2161,20 @@ mod tests {
                 })
                 .collect()
         }
+
+        fn drain_committed_surface_ids(&self) -> Vec<WlSurfaceId> {
+            self.drain_requests()
+                .into_iter()
+                .filter_map(|req| match req {
+                    Request::Surface(SurfaceRequest {
+                        surface,
+                        payload: SurfaceRequestPayload::Commit(_),
+                        ..
+                    }) => Some(surface),
+                    _ => None,
+                })
+                .collect()
+        }
     }
 
     #[test]
@@ -2209,19 +2203,7 @@ mod tests {
             .state
             .handle_event(RecvType::Object(Event::WprsClientConnect));
 
-        let committed_ids: Vec<WlSurfaceId> = harness
-            .drain_requests()
-            .into_iter()
-            .filter_map(|req| match req {
-                Request::Surface(SurfaceRequest {
-                    surface,
-                    payload: SurfaceRequestPayload::Commit(_),
-                    ..
-                }) => Some(surface),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(committed_ids, vec![parent_id]);
+        assert_eq!(harness.drain_committed_surface_ids(), vec![parent_id]);
     }
 
     #[test]
@@ -2335,6 +2317,120 @@ mod tests {
         assert!(
             emitted.is_empty(),
             "unexpected zombie requests: {emitted:?}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_dirty_sync_subsurfaces_flush_bufferless_parent_commit() {
+        let mut harness = ServerHarness::new();
+        let mut cli = harness.connect_client();
+
+        let parent = cli.compositor().create_surface(&cli.qh, ());
+        let xdg_surface = cli.xdg_wm_base().get_xdg_surface(&parent, &cli.qh, ());
+        let _toplevel = xdg_surface.get_toplevel(&cli.qh, ());
+
+        let child = cli.compositor().create_surface(&cli.qh, ());
+        let _child_sub = cli
+            .subcompositor()
+            .get_subsurface(&child, &parent, &cli.qh, ());
+
+        let grandchild = cli.compositor().create_surface(&cli.qh, ());
+        let grandchild_sub = cli
+            .subcompositor()
+            .get_subsurface(&grandchild, &child, &cli.qh, ());
+
+        // Frame 1: map the full 3-level tree and drain initial commits.
+        grandchild.commit();
+        child.commit();
+        parent.commit();
+        harness.roundtrip(&mut cli);
+        let _ = harness.drain_requests();
+
+        let parent_wl = harness.state.xdg_shell_state.toplevel_surfaces()[0]
+            .wl_surface()
+            .clone();
+        let child_wl = compositor::get_children(&parent_wl).pop().unwrap();
+        let grandchild_wl = compositor::get_children(&child_wl).pop().unwrap();
+        let parent_id = WlSurfaceId::new(&parent_wl);
+        let child_id = WlSurfaceId::new(&child_wl);
+        let grandchild_id = WlSurfaceId::new(&grandchild_wl);
+
+        assert!(
+            !harness
+                .state
+                .session_mut()
+                .sync_tree
+                .is_dirty_sync(child_id)
+        );
+        assert!(
+            !harness
+                .state
+                .session_mut()
+                .sync_tree
+                .is_dirty_sync(grandchild_id)
+        );
+
+        // Frame 2: dirty sync child forces unchanged bufferless parent commit.
+        child.set_buffer_scale(2);
+        child.commit();
+        parent.commit();
+        harness.roundtrip(&mut cli);
+        assert_eq!(
+            harness.drain_committed_surface_ids(),
+            vec![child_id, parent_id]
+        );
+        assert!(
+            !harness
+                .state
+                .session_mut()
+                .sync_tree
+                .is_dirty_sync(child_id)
+        );
+
+        // Frame 3: clean unchanged bufferless parent commit is deduplicated.
+        parent.commit();
+        harness.roundtrip(&mut cli);
+        assert!(harness.drain_committed_surface_ids().is_empty());
+
+        // Frame 4: dirty sync grandchild forces bufferless parent commit without
+        // re-sending the unchanged intermediate sync child.
+        grandchild.set_buffer_scale(2);
+        grandchild.commit();
+        parent.commit();
+        harness.roundtrip(&mut cli);
+        assert_eq!(
+            harness.drain_committed_surface_ids(),
+            vec![grandchild_id, parent_id]
+        );
+        assert!(
+            !harness
+                .state
+                .session_mut()
+                .sync_tree
+                .is_dirty_sync(grandchild_id)
+        );
+
+        // Frame 5: destroying grandchild's wl_subsurface after its commit was
+        // already merged into child's pending transaction resets Smithay's sync
+        // flag to true while clearing parent; committing parent applies
+        // grandchild without leaking a dirty_sync mark for the detached surface.
+        grandchild.set_buffer_scale(3);
+        grandchild.commit();
+        child.commit();
+        grandchild_sub.destroy();
+        parent.commit();
+        harness.roundtrip(&mut cli);
+        assert_eq!(
+            harness.drain_committed_surface_ids(),
+            vec![grandchild_id, child_id, parent_id]
+        );
+        assert!(
+            !harness
+                .state
+                .session_mut()
+                .sync_tree
+                .is_dirty_sync(grandchild_id)
         );
     }
 }
