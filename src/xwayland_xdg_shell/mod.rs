@@ -15,7 +15,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::sync::Arc;
 
 use bimap::BiMap;
 use calloop::RegistrationToken;
@@ -46,9 +45,6 @@ use smithay_client_toolkit::reexports::client::globals::GlobalList;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as SctkTransform;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
 use smithay_client_toolkit::shell::WaylandSurface;
-use smithay_client_toolkit::shell::xdg::XdgShell;
-use smithay_client_toolkit::shm::Shm;
-use smithay_client_toolkit::subcompositor::SubcompositorState;
 use tracing::Span;
 
 use crate::args;
@@ -268,15 +264,12 @@ impl XWaylandSurface {
         }
     }
 
-    #[instrument(skip(xdg_shell_state, qh), level = "debug")]
+    #[instrument(skip(client_state), level = "debug")]
     fn update_x11_surface(
         &mut self,
         x11_surface: X11Surface,
         role_target: X11RoleTarget,
-        xdg_shell_state: &XdgShell,
-        shm_state: &Shm,
-        subcompositor_state: Arc<SubcompositorState>,
-        qh: &QueueHandle<WprsState>,
+        client_state: &XwaylandClientState,
         decoration_behavior: DecorationBehavior,
     ) -> Result<()> {
         self.x11_surface = Some(x11_surface);
@@ -290,10 +283,7 @@ impl XWaylandSurface {
                 XWaylandXdgToplevel::set_role(
                     self,
                     parent.as_ref().map(|p| &p.xdg_toplevel),
-                    xdg_shell_state,
-                    shm_state,
-                    subcompositor_state,
-                    qh,
+                    client_state,
                     decoration_behavior,
                 )
                 .location(loc!())?;
@@ -301,8 +291,13 @@ impl XWaylandSurface {
             },
             X11RoleTarget::Popup(popup_parent) => {
                 debug!("creating xdg_popup for {self:?}");
-                XWaylandXdgPopup::set_role(self, &popup_parent, xdg_shell_state, qh)
-                    .location(loc!())?;
+                XWaylandXdgPopup::set_role(
+                    self,
+                    &popup_parent,
+                    &client_state.xdg_shell_state,
+                    &client_state.qh,
+                )
+                .location(loc!())?;
                 self.parent_id = Some(popup_parent.surface_id);
             },
         }

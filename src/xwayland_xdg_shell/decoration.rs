@@ -136,8 +136,10 @@ impl XWaylandXdgToplevel {
         pointer: &WlPointer,
         event: &PointerEvent,
     ) -> Result<Option<CursorIcon>> {
+        let Some(frame) = self.window_frame.as_mut() else {
+            return Ok(None);
+        };
         let (x, y) = event.position;
-        let frame = &mut self.window_frame;
         let mut new_cursor = None;
         match event.kind {
             PointerEventKind::Enter { serial } => {
@@ -149,13 +151,29 @@ impl XWaylandXdgToplevel {
                 client_state.last_enter_serial = serial;
             },
             PointerEventKind::Leave { serial: _ } => {
+                // TODO: Remove once upstream `sctk-adwaita` marks the frame
+                // dirty in `click_point_left` when leaving a hovered button.
+                let _ = frame.click_point_moved(Duration::ZERO, &event.surface.id(), -1.0, -1.0);
                 frame.click_point_left();
             },
-            PointerEventKind::Motion { time: _ } => {
-                new_cursor = frame.click_point_moved(Duration::ZERO, &event.surface.id(), x, y);
+            PointerEventKind::Motion { time } => {
+                new_cursor = frame.click_point_moved(
+                    Duration::from_millis(u64::from(time)),
+                    &event.surface.id(),
+                    x,
+                    y,
+                );
             },
-            PointerEventKind::Press { button, serial, .. }
-            | PointerEventKind::Release { button, serial, .. } => {
+            PointerEventKind::Press {
+                time,
+                button,
+                serial,
+            }
+            | PointerEventKind::Release {
+                time,
+                button,
+                serial,
+            } => {
                 let kind = &event.kind;
                 let pressed = matches!(event.kind, PointerEventKind::Press { .. });
                 let click = match button {
@@ -164,7 +182,9 @@ impl XWaylandXdgToplevel {
                     _ => return Ok(None),
                 };
 
-                if let Some(action) = frame.on_click(Duration::ZERO, click, pressed) {
+                if let Some(action) =
+                    frame.on_click(Duration::from_millis(u64::from(time)), click, pressed)
+                {
                     debug!("button: {click:?}, kind: {kind:?}, action {action:?}");
 
                     self.handle_frame_action(x11_surface, pointer, serial.into(), action)
@@ -205,10 +225,17 @@ impl XWaylandXdgToplevel {
             }
         }
 
-        if self.window_frame.is_dirty() {
-            self.window_frame.draw();
+        if let Some(frame) = self.window_frame.as_mut()
+            && !frame.is_hidden()
+            && frame.is_dirty()
+        {
+            frame.draw();
         }
 
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "decoration_tests.rs"]
+mod tests;
