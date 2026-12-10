@@ -102,6 +102,7 @@ pub enum Request {
     Popup(xdg_shell::PopupRequest),
     Selection(wayland::SelectionMessage),
     Data(wayland::DataRequest),
+    Activation(wayland::ActivationRequest),
     ClientDisconnected(ClientId),
     Capabilities(Capabilities),
 }
@@ -117,6 +118,10 @@ pub enum Event {
     Data(wayland::DataEvent),
     Surface(wayland::SurfaceEvent),
     ToplevelIconSizes(Vec<u32>),
+    ActivationTokenDone {
+        request_id: u64,
+        token: Option<String>,
+    },
 }
 
 const CHANNEL_SIZE: usize = 1024;
@@ -229,6 +234,7 @@ where
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
     Connected,
+    Disconnected,
     Object(RT),
     RawBuffer(Vec<u8>),
 }
@@ -242,6 +248,7 @@ where
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Connected => write!(f, "Connected"),
+            Self::Disconnected => write!(f, "Disconnected"),
             Self::Object(obj) => write!(f, "Object({obj:?})"),
             Self::RawBuffer(vec) => write!(f, "RawBuffer([{:?}])", vec.len()),
         }
@@ -499,6 +506,9 @@ fn accept_loop<ST, RT>(
             _ = stream.shutdown(Shutdown::Both);
             let write_thread_result = utils::join_unwrap(write_thread);
             debug!("write thread joined: {write_thread_result:?}");
+            if read_channel_tx.send(RecvType::Disconnected).is_err() {
+                break;
+            }
         }
     });
 }

@@ -65,8 +65,10 @@ fn test_server_accept_and_reconnect_teardown() {
     assert_eq!(decoded_req, Some(expected_req));
 
     // Dropping `stream` ends `read_loop` and tears down `write_loop`,
-    // allowing `accept_loop` to accept a reconnect.
+    // emitting `Disconnected` before `accept_loop` accepts a reconnect.
     drop(stream);
+    let disc = reader.recv().unwrap();
+    assert!(matches!(disc, RecvType::Disconnected));
 
     let mut stream2 = UnixStream::connect(&sock_path).unwrap();
     let msg2 = reader.recv().unwrap();
