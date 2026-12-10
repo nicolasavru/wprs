@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use smithay::input::dnd::DndAction as SmithayDndAction;
-use smithay::input::dnd::SourceMetadata as SmithaySourceMetadata;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgToplevelState;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::Mode as KdeDecorationMode;
@@ -176,11 +174,4 @@ fn test_decoration_transform_and_source_metadata_conversions() {
         assert_eq!(Transform::from_smithay(wl_t), wire_t);
         assert_eq!(wire_t.into_smithay(), smithay_t);
     }
-
-    let meta = SourceMetadata::from_smithay(SmithaySourceMetadata {
-        mime_types: vec!["text/plain".to_owned()],
-        dnd_actions: vec![SmithayDndAction::Copy, SmithayDndAction::Ask].into(),
-    });
-    assert_eq!(meta.mime_types, vec!["text/plain"]);
-    assert_eq!(meta.dnd_actions, 1 | 4);
 }

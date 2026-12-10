@@ -1261,6 +1261,31 @@ impl RemoteApp {
             .expect("Failed to flush DnD accept and set_actions.");
     }
 
+    pub fn receive_dnd_offer(&self, mime_type: &str) -> AsyncPipeReader {
+        let offer = self
+            .state
+            .dnd_offer
+            .as_ref()
+            .expect("Remote app has no active DnD offer.");
+        let (reader, write_fd) = AsyncPipeReader::pipe();
+        offer.offer.receive(mime_type.to_string(), write_fd.as_fd());
+        drop(write_fd);
+        self.conn
+            .flush()
+            .expect("Failed to flush DnD offer receive.");
+        reader
+    }
+
+    pub fn finish_dnd_offer(&mut self) {
+        if let Some(offer) = self.state.dnd_offer.take() {
+            offer.offer.finish();
+            offer.offer.destroy();
+            self.conn
+                .flush()
+                .expect("Failed to flush DnD offer finish.");
+        }
+    }
+
     pub fn flush(&self) {
         self.conn.flush().expect("Remote app flush failed.");
     }

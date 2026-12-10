@@ -12,44 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
-
-use smithay::input::dnd::DndAction;
-use smithay::input::dnd::SourceMetadata;
+use nix::fcntl::OFlag;
+use nix::unistd;
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::wayland_server::Display;
-use smithay::utils::IsAlive;
 
 use super::*;
 use crate::serialization::RecvType;
-
-struct DummyDndSource {
-    cancelled: Arc<AtomicBool>,
-}
-
-impl IsAlive for DummyDndSource {
-    fn alive(&self) -> bool {
-        true
-    }
-}
-
-impl SmithayDndSource for DummyDndSource {
-    fn metadata(&self) -> Option<SourceMetadata> {
-        None
-    }
-
-    fn accepted(&self, _mime_type: Option<String>) {}
-    fn choose_action(&self, _action: DndAction) {}
-    fn send(&self, _mime_type: &str, _fd: OwnedFd) {}
-    fn drop_performed(&self) {}
-
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-    }
-
-    fn finished(&self) {}
-}
 
 #[test]
 fn test_client_session_remove_surface_and_state_isolation() {
@@ -74,9 +43,7 @@ fn test_client_session_remove_surface_and_state_isolation() {
     assert!(fresh.surfaces.is_empty());
     assert!(fresh.pressed_keys.is_empty());
     assert!(fresh.pressed_buttons.is_empty());
-    assert!(fresh.dnd_source.is_none());
-    assert!(fresh.selection_pipe.is_none());
-    assert!(fresh.primary_selection_pipe.is_none());
+    assert!(fresh.pending_receive_pipes.is_empty());
 }
 
 #[test]
@@ -106,7 +73,7 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
         SendType::Object(Request::Capabilities(_))
     ));
 
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let (_recv_fd, send_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
     let serial = {
         let session = state.session_mut();
         session
@@ -114,21 +81,18 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
             .insert(WlSurfaceId(7), SessionSurfaceState::default());
         session.pressed_keys.insert(30);
         session.pressed_buttons.insert(272);
-        session.dnd_source = Some(Arc::new(DummyDndSource {
-            cancelled: Arc::clone(&cancelled),
-        }));
+        session.pending_receive_pipes.insert(1, send_fd);
         session.serial_map.insert(99)
     };
 
     // Reconnect tears down the previous session atomically before creating a new one.
     state.handle_event(RecvType::Connected);
-    assert!(cancelled.load(Ordering::Acquire));
     assert!(state.is_connected());
     let session = state.session_mut();
     assert!(session.surfaces.is_empty());
     assert!(session.pressed_keys.is_empty());
     assert!(session.pressed_buttons.is_empty());
-    assert!(session.dnd_source.is_none());
+    assert!(session.pending_receive_pipes.is_empty());
     assert_eq!(session.serial_map.get(serial), None);
 
     // If serializer drops connection, active_session/is_connected immediately report false.
