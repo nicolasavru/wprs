@@ -374,6 +374,217 @@ fn e2e_configure_and_resize_roundtrip() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn e2e_drag_resize_pacing_coalesces_burst_and_flushes_on_commit_and_release() {
+    let mut h = E2eHarness::with_default_options("drag-resize-pacing");
+
+    // 1. Map toplevel and commit initial `320x240` buffer.
+    let (w0, h0) = (320i32, 240i32);
+    let pixels0 = make_pattern_frame(w0 as usize, h0 as usize, 15);
+    let (toplevel, _buf0) = map_initial_toplevel(
+        &mut h,
+        "Drag Resize Window",
+        "org.wprs.e2e.drag-resize",
+        None,
+        w0,
+        h0,
+        &pixels0,
+    );
+    let host_surface = h.host.toplevel_surface(0);
+    let app_surface_id = toplevel.surface.id();
+    let base_cfg_count = h.app.state.toplevel_configures.len();
+
+    // 2. Host sends a burst of 6 `Resizing` configures while the remote app
+    //    withholds commits. Follow with a FIFO pointer sentinel on the same
+    //    `MockHost -> wprsc -> wprsd -> RemoteApp` channel to prove deterministically
+    //    that all 6 host configures were processed by `wprsc` before asserting.
+    let resizing_states = [
+        host_xdg_toplevel::State::Activated,
+        host_xdg_toplevel::State::Resizing,
+    ];
+    for &(w, h_px) in &[
+        (360, 260),
+        (400, 280),
+        (440, 300),
+        (480, 320),
+        (520, 340),
+        (560, 360),
+    ] {
+        h.host
+            .send_toplevel_configure(0, Some((w, h_px)), &resizing_states);
+    }
+    h.host.pointer_motion(&host_surface, 17.0, 23.0);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "first resizing configure and burst sentinel on remote app",
+        |h| {
+            h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Enter { surface_id, x, y, .. }
+                        if *surface_id == app_surface_id
+                            && (*x - 17.0).abs() < 1e-3
+                            && (*y - 23.0).abs() < 1e-3
+                )
+            })
+        },
+    );
+
+    // 3. Remote app must have received ONLY the first resizing configure (`360x260`).
+    let burst_cfgs = &h.app.state.toplevel_configures[base_cfg_count..];
+    assert_eq!(
+        burst_cfgs.len(),
+        1,
+        "Expected only 1 in-flight resizing configure from 6-configure burst, got: {burst_cfgs:?}",
+    );
+    let cfg_360 = burst_cfgs[0].clone();
+    assert_eq!((cfg_360.width, cfg_360.height), (360, 260));
+    assert!(
+        cfg_360
+            .states
+            .contains(&client_xdg_toplevel::State::Resizing),
+    );
+
+    // 4. Remote app acks & commits `360x260` -> host receives exact `360x260`
+    //    pixels and `wprsc` immediately flushes ONLY the coalesced latest
+    //    resizing configure (`560x360`), skipping `400`, `440`, `480`, `520`.
+    let pixels_360 = make_pattern_frame(360, 260, 25);
+    toplevel.xdg_surface.ack_configure(cfg_360.serial);
+    toplevel.xdg_surface.set_window_geometry(0, 0, 360, 260);
+    let _buf_360 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        360,
+        260,
+        (0, 0, 360, 260),
+        &pixels_360,
+        2,
+    );
+    let host_snap2 = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Host 360x260 buffer missing.");
+    assert_eq!((host_snap2.width, host_snap2.height), (360, 260));
+    assert_eq!(host_snap2.pixels, pixels_360, "360x260 pixel mismatch.");
+
+    // Send a FIFO sentinel after host observed commit #2 (`wprsc` already enqueued
+    // the flushed `560x360` configure before flushing the commit to `MockHost`).
+    h.host.pointer_motion(&host_surface, 41.0, 53.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "coalesced 560x360 configure and commit sentinel on remote app",
+        |h| {
+            h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Motion { x, y }
+                        if (*x - 41.0).abs() < 1e-3 && (*y - 53.0).abs() < 1e-3
+                )
+            })
+        },
+    );
+
+    let after_commit_cfgs = &h.app.state.toplevel_configures[base_cfg_count..];
+    assert_eq!(
+        after_commit_cfgs.len(),
+        2,
+        "Expected exactly [360x260, 560x360] after commit, got: {after_commit_cfgs:?}",
+    );
+    let cfg_560 = after_commit_cfgs[1].clone();
+    assert_eq!((cfg_560.width, cfg_560.height), (560, 360));
+    assert!(
+        cfg_560
+            .states
+            .contains(&client_xdg_toplevel::State::Resizing),
+    );
+
+    // 5. While `560x360` is still in flight (no commit yet), host sends another
+    //    `Resizing` configure (`600x380`) followed immediately by release
+    //    (`!Resizing`, `620x400`). `wprsc` must immediately flush `620x400`
+    //    without waiting for `560x360` to commit and drop `600x380`.
+    h.host
+        .send_toplevel_configure(0, Some((600, 380)), &resizing_states);
+    h.host
+        .send_toplevel_configure(0, Some((620, 400)), &[host_xdg_toplevel::State::Activated]);
+    h.host.pointer_motion(&host_surface, 79.0, 83.0);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "release 620x400 configure and sentinel on remote app",
+        |h| {
+            h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Motion { x, y }
+                        if (*x - 79.0).abs() < 1e-3 && (*y - 83.0).abs() < 1e-3
+                )
+            })
+        },
+    );
+
+    let after_release_cfgs = &h.app.state.toplevel_configures[base_cfg_count..];
+    assert_eq!(
+        after_release_cfgs.len(),
+        3,
+        "Expected exactly [360x260, 560x360, 620x400] after release, got: {after_release_cfgs:?}",
+    );
+    let cfg_620 = after_release_cfgs[2].clone();
+    assert_eq!((cfg_620.width, cfg_620.height), (620, 400));
+    assert!(
+        cfg_620
+            .states
+            .contains(&client_xdg_toplevel::State::Activated),
+    );
+    assert!(
+        !cfg_620
+            .states
+            .contains(&client_xdg_toplevel::State::Resizing),
+    );
+
+    // App commits `620x400` and host verifies bit-exact pixels and geometry;
+    // committing must also NOT resurrect the dropped `600x380` configure.
+    let pixels_620 = make_pattern_frame(620, 400, 35);
+    toplevel.xdg_surface.ack_configure(cfg_620.serial);
+    toplevel.xdg_surface.set_window_geometry(0, 0, 620, 400);
+    let _buf_620 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        620,
+        400,
+        (0, 0, 620, 400),
+        &pixels_620,
+        3,
+    );
+    let host_snap3 = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Host 620x400 buffer missing.");
+    assert_eq!((host_snap3.width, host_snap3.height), (620, 400));
+    assert_eq!(host_snap3.pixels, pixels_620, "620x400 pixel mismatch.");
+    assert_eq!(
+        h.host.toplevel_window_geometry(0),
+        Some(Rectangle::new((0, 0).into(), (620, 400).into())),
+    );
+
+    h.host.pointer_motion(&host_surface, 91.0, 97.0);
+    h.pump_until(DEFAULT_TIMEOUT, "post-release commit sentinel", |h| {
+        h.app.state.pointer_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppPointerEvent::Motion { x, y }
+                    if (*x - 91.0).abs() < 1e-3 && (*y - 97.0).abs() < 1e-3
+            )
+        })
+    });
+    assert_eq!(
+        h.app.state.toplevel_configures.len(),
+        base_cfg_count + 3,
+        "Post-release commit must not emit a stale queued configure.",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn e2e_subsurfaces_sync_desync_and_position() {
     let mut h = E2eHarness::with_default_options("subsurfaces");
 

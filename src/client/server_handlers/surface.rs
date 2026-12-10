@@ -14,6 +14,8 @@
 
 //! Surface commit and lifecycle request handlers.
 
+use std::time::Instant;
+
 use smithay_client_toolkit::shell::WaylandSurface;
 
 use crate::client::RemoteSurface;
@@ -27,6 +29,8 @@ use crate::client::subsurface::RemoteSubSurface;
 use crate::fallible_entry::FallibleEntryExt;
 use crate::prelude::*;
 use crate::serialization::ClientId;
+use crate::serialization::Event;
+use crate::serialization::SendType;
 use crate::serialization::wayland;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
@@ -34,6 +38,7 @@ use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::serialization::xdg_shell::ToplevelEvent;
 
 impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
@@ -43,11 +48,11 @@ impl WprsClientState {
         surface_id: WlSurfaceId,
         mut surface_state: SurfaceState,
     ) -> Result<()> {
-        let had_new_buffer = surface_state
-            .buffer
+        let buffer_assignment = surface_state.buffer.take();
+        let had_new_buffer = buffer_assignment
             .as_ref()
             .is_some_and(BufferAssignment::is_new);
-        let buffer_removed = matches!(surface_state.buffer, Some(BufferAssignment::Removed));
+        let buffer_removed = matches!(buffer_assignment, Some(BufferAssignment::Removed));
 
         let surface_exists = self
             .remote_display
@@ -56,7 +61,7 @@ impl WprsClientState {
             .is_some_and(|client| client.surfaces.contains_key(&surface_id));
         if !surface_exists
             && surface_state.role.is_none()
-            && matches!(surface_state.buffer, None | Some(BufferAssignment::Removed))
+            && matches!(buffer_assignment, None | Some(BufferAssignment::Removed))
             && !surface_state
                 .z_ordered_children
                 .iter()
@@ -83,7 +88,7 @@ impl WprsClientState {
 
             remote_surface
                 .apply_buffer(
-                    surface_state.buffer.take(),
+                    buffer_assignment.clone(),
                     &mut self.buffer_cache,
                     &mut self.pool,
                 )
@@ -191,6 +196,23 @@ impl WprsClientState {
                     .draw_buffer_send_frame(&self.qh)
                     .location(loc!())?,
             }
+        }
+
+        let next_configure = surfaces
+            .get_mut(&surface_id)
+            .and_then(|remote_surface| remote_surface.role.as_mut())
+            .and_then(Role::as_xdg_toplevel_mut)
+            .and_then(|toplevel| {
+                toplevel
+                    .resize_pacer
+                    .on_commit(buffer_assignment.as_ref(), Instant::now())
+            });
+        if let Some(configure) = next_configure {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Event::Toplevel(ToplevelEvent::Configure(
+                    configure,
+                ))));
         }
         Ok(())
     }

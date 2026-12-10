@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::time::Duration;
+use std::time::Instant;
 
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
@@ -31,10 +33,81 @@ use crate::client::proto_conv::IntoSctk;
 use crate::prelude::*;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::geometry::Size;
+use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell::DecorationMode;
+use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::XdgPositioner;
+
+/// Maximum duration a drag-resize configure remains in flight before a newer
+/// resizing configure is dispatched anyway (safeguards against clamped or
+/// fixed-size apps whose identical-pixel commit is elided by `wprsd`).
+pub(crate) const RESIZE_IN_FLIGHT_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Paces host drag-resize `xdg_toplevel.configure` events to at most one
+/// resize round-trip in flight per toplevel.
+///
+/// While `WindowState::RESIZING` is active and a resize configure is already in
+/// flight, newer resizing configures coalesce to the latest configure and flush
+/// once the remote surface commits a new buffer (or once
+/// [`RESIZE_IN_FLIGHT_TIMEOUT`] elapses). Initial configures and non-resizing
+/// configures (e.g., drag release, activation, maximize/fullscreen, decoration
+/// change) bypass pacing and drop any queued resize immediately.
+#[derive(Debug, Default)]
+pub(crate) struct DragResizePacer {
+    in_flight_since: Option<Instant>,
+    pending: Option<ToplevelConfigure>,
+}
+
+impl DragResizePacer {
+    pub(crate) fn on_configure(
+        &mut self,
+        configure: ToplevelConfigure,
+        is_resizing: bool,
+        is_initial: bool,
+        now: Instant,
+    ) -> Option<ToplevelConfigure> {
+        let send_now = is_initial
+            || !is_resizing
+            || self.in_flight_since.is_none_or(|sent_at| {
+                now.saturating_duration_since(sent_at) >= RESIZE_IN_FLIGHT_TIMEOUT
+            });
+        if send_now {
+            self.in_flight_since = is_resizing.then_some(now);
+            self.pending = None;
+            Some(configure)
+        } else {
+            self.pending = Some(configure);
+            None
+        }
+    }
+
+    pub(crate) fn on_commit(
+        &mut self,
+        buffer: Option<&BufferAssignment>,
+        now: Instant,
+    ) -> Option<ToplevelConfigure> {
+        match buffer {
+            Some(BufferAssignment::New(_)) => match self.pending.take() {
+                Some(next) => {
+                    self.in_flight_since = Some(now);
+                    Some(next)
+                },
+                None => {
+                    self.in_flight_since = None;
+                    None
+                },
+            },
+            Some(BufferAssignment::Removed) => {
+                self.in_flight_since = None;
+                self.pending = None;
+                None
+            },
+            None => None,
+        }
+    }
+}
 
 /// Tracks desired vs. host-applied `xdg_surface.set_window_geometry` state.
 ///
@@ -83,6 +156,7 @@ impl WindowGeometryTracker {
 pub struct RemoteXdgToplevel {
     pub local_window: Window,
     pub configured: bool,
+    pub(crate) resize_pacer: DragResizePacer,
     pub parent: Option<WlSurfaceId>,
     pub title: Option<String>,
     pub title_prefix: String,
@@ -154,6 +228,7 @@ impl RemoteXdgToplevel {
         let new_toplevel = Self {
             local_window,
             configured: false,
+            resize_pacer: DragResizePacer::default(),
             parent: applied_parent,
             title: None,
             title_prefix: title_prefix.to_owned(),
