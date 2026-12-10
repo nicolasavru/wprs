@@ -39,6 +39,8 @@ use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
+use smithay::wayland::shell::xdg::PopupSurface;
+use smithay::wayland::shell::xdg::ToplevelSurface;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
@@ -126,6 +128,9 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
         })));
 
         state.object_map.remove(&surface_state.id);
+        let surface_obj_id = surface.id();
+        state.toplevel_surfaces.remove(&surface_obj_id);
+        state.popup_surfaces.remove(&surface_obj_id);
         if let Some(session) = state.session.as_mut() {
             session.remove_surface(surface_state.id);
         }
@@ -159,6 +164,17 @@ pub struct WprsServerState {
     /// `ObjectId`, used to look up the local surface for incoming remote
     /// pointer, keyboard, and drag-and-drop events.
     pub object_map: HashMap<WlSurfaceId, ObjectId>,
+    /// Index of live `ToplevelSurface` handles keyed by `wl_surface.id()`,
+    /// maintained by `XdgShellHandler` and `surface_destruction_callback`.
+    /// Because Smithay permits multiple `xdg_surface` objects with the same
+    /// role on one `wl_surface`, entries keep the oldest surviving handle
+    /// (matching `xdg_shell_state` scan order) and backfill from
+    /// `xdg_shell_state` on destroy after Smithay removes the destroyed handle.
+    pub(crate) toplevel_surfaces: HashMap<ObjectId, ToplevelSurface>,
+    /// Index of live `PopupSurface` handles keyed by `wl_surface.id()`,
+    /// maintained by `XdgShellHandler` and `surface_destruction_callback` with
+    /// the same oldest-surviving-handle invariant as `toplevel_surfaces`.
+    pub(crate) popup_surfaces: HashMap<ObjectId, PopupSurface>,
     pub outputs: HashMap<u32, (Output, GlobalId)>,
     pub(crate) session: Option<ClientSession>,
 }
@@ -171,16 +187,20 @@ impl WprsServerState {
         xwayland_enabled: bool,
         frame_interval: Duration,
         kde_server_side_decorations: bool,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut seat_state = SeatState::new();
-        let seat = seat_state.new_wl_seat(&dh, "wprs");
+        let mut seat = seat_state.new_wl_seat(&dh, "wprs");
+        let _keyboard = seat
+            .add_keyboard(Default::default(), 200, 200)
+            .location(loc!())?;
+        let _pointer = seat.add_pointer();
         let kde_default_decoration_mode = if kde_server_side_decorations {
             KdeDecorationMode::Server
         } else {
             KdeDecorationMode::Client
         };
 
-        Self {
+        Ok(Self {
             dh: dh.clone(),
             lh,
             compositor_state: CompositorState::new::<Self>(&dh),
@@ -200,9 +220,23 @@ impl WprsServerState {
             // TODO: try tuning this based on the number of cpus the machine has.
             compressor: ShardingCompressor::new(NonZeroUsize::new(16).unwrap(), 1).unwrap(),
             object_map: HashMap::new(),
+            toplevel_surfaces: HashMap::new(),
+            popup_surfaces: HashMap::new(),
             outputs: HashMap::new(),
             session: None,
-        }
+        })
+    }
+
+    /// Returns the live `ToplevelSurface` for `surface_id`, if any.
+    pub(crate) fn find_toplevel_surface(&self, surface_id: WlSurfaceId) -> Option<ToplevelSurface> {
+        let object_id = self.object_map.get(&surface_id)?;
+        self.toplevel_surfaces.get(object_id).cloned()
+    }
+
+    /// Returns the live `PopupSurface` for `surface_id`, if any.
+    pub(crate) fn find_popup_surface(&self, surface_id: WlSurfaceId) -> Option<PopupSurface> {
+        let object_id = self.object_map.get(&surface_id)?;
+        self.popup_surfaces.get(object_id).cloned()
     }
 
     #[inline]
@@ -365,12 +399,8 @@ mod tests {
             true,
             Duration::from_millis(16),
             false,
-        );
-        state
-            .seat
-            .add_keyboard(Default::default(), 200, 200)
-            .unwrap();
-        state.seat.add_pointer();
+        )
+        .unwrap();
 
         assert!(state.session.is_none());
         assert!(!state.is_connected());

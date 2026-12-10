@@ -377,7 +377,8 @@ impl WprsState {
                 decoration_behavior,
                 xwayland_options,
                 &mut registration_tokens,
-            ),
+            )
+            .location(loc!())?,
             surface_bimap: BiMap::new(),
             surfaces: HashMap::new(),
             outputs: HashMap::new(),

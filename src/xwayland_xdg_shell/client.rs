@@ -1033,7 +1033,7 @@ impl XWaylandSurface {
         pool: &mut SlotPool,
     ) -> Result<()> {
         let metadata =
-            serialization::wayland::BufferMetadata::from_buffer_data(metadata).location(loc!())?;
+            serialization::wayland::BufferMetadata::try_from(metadata).location(loc!())?;
         let buffer = match &mut self.buffer {
             // Surface was previously committed.
             Some(buffer) => {

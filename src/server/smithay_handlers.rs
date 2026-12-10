@@ -205,6 +205,9 @@ impl XdgShellHandler for WprsServerState {
     #[instrument(skip(self), level = "debug")]
     fn new_toplevel(&mut self, toplevel: ToplevelSurface) {
         log_and_return!(self.insert_surface(toplevel.wl_surface()));
+        self.toplevel_surfaces
+            .entry(toplevel.wl_surface().id())
+            .or_insert_with(|| toplevel.clone());
         compositor::with_states(toplevel.wl_surface(), |surface_data| {
             let surface_state = &mut surface_data
                 .data_map
@@ -224,6 +227,23 @@ impl XdgShellHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn toplevel_destroyed(&mut self, toplevel: ToplevelSurface) {
+        let surface_obj_id = toplevel.wl_surface().id();
+        if self
+            .toplevel_surfaces
+            .get(&surface_obj_id)
+            .is_some_and(|existing| existing.xdg_toplevel() == toplevel.xdg_toplevel())
+        {
+            self.toplevel_surfaces.remove(&surface_obj_id);
+            if let Some(remaining) = self
+                .xdg_shell_state
+                .toplevel_surfaces()
+                .iter()
+                .find(|t| t.wl_surface().id() == surface_obj_id)
+                .cloned()
+            {
+                self.toplevel_surfaces.insert(surface_obj_id, remaining);
+            }
+        }
         // If `is_alive()` returns false, the surface was already destroyed and an
         // appropriate message was already sent (or `new_toplevel` returned early
         // without inserting `LockedSurfaceState`), so we don't need to worry
@@ -247,6 +267,9 @@ impl XdgShellHandler for WprsServerState {
     #[instrument(skip(self))]
     fn new_popup(&mut self, popup: PopupSurface, positioner: PositionerState) {
         log_and_return!(self.insert_surface(popup.wl_surface()));
+        self.popup_surfaces
+            .entry(popup.wl_surface().id())
+            .or_insert_with(|| popup.clone());
 
         // Uses with_states internally and with_states is not reentrant.
         let popup_state = log_and_return!(XdgPopupState::new(&popup, &positioner));
@@ -269,6 +292,23 @@ impl XdgShellHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn popup_destroyed(&mut self, popup: PopupSurface) {
+        let surface_obj_id = popup.wl_surface().id();
+        if self
+            .popup_surfaces
+            .get(&surface_obj_id)
+            .is_some_and(|existing| existing.xdg_popup() == popup.xdg_popup())
+        {
+            self.popup_surfaces.remove(&surface_obj_id);
+            if let Some(remaining) = self
+                .xdg_shell_state
+                .popup_surfaces()
+                .iter()
+                .find(|p| p.wl_surface().id() == surface_obj_id)
+                .cloned()
+            {
+                self.popup_surfaces.insert(surface_obj_id, remaining);
+            }
+        }
         // If `is_alive()` returns false, the surface was already destroyed and an
         // appropriate message was already sent (or `new_popup` returned early
         // without inserting `LockedSurfaceState`), so we don't need to worry
@@ -1277,6 +1317,7 @@ smithay::delegate_dispatch2!(WprsServerState);
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::num::NonZeroU32;
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
@@ -1315,26 +1356,33 @@ mod tests {
     use smithay_client_toolkit::reexports::client::QueueHandle;
     use smithay_client_toolkit::reexports::client::backend::WaylandError;
     use smithay_client_toolkit::reexports::client::delegate_noop;
-    use smithay_client_toolkit::reexports::client::protocol::wl_buffer as client_wl_buffer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
     use smithay_client_toolkit::reexports::client::protocol::wl_callback;
     use smithay_client_toolkit::reexports::client::protocol::wl_compositor;
     use smithay_client_toolkit::reexports::client::protocol::wl_registry;
-    use smithay_client_toolkit::reexports::client::protocol::wl_shm as client_wl_shm;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
     use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool;
     use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor;
     use smithay_client_toolkit::reexports::client::protocol::wl_subsurface;
     use smithay_client_toolkit::reexports::client::protocol::wl_surface;
+    use smithay_client_toolkit::shell::xdg::window::WindowConfigure;
 
     use super::*;
     use crate::serialization::ClientId as WireClientId;
     use crate::serialization::Event;
     use crate::serialization::RecvType;
     use crate::serialization::Serializer;
+    use crate::serialization::xdg_shell::PopupConfigure;
+    use crate::serialization::xdg_shell::PopupConfigureKind;
+    use crate::serialization::xdg_shell::PopupEvent;
+    use crate::serialization::xdg_shell::ToplevelClose;
+    use crate::serialization::xdg_shell::ToplevelConfigure;
+    use crate::serialization::xdg_shell::ToplevelEvent;
 
     #[derive(Default)]
     struct ShmTestClient {
         compositor: Option<wl_compositor::WlCompositor>,
-        shm: Option<client_wl_shm::WlShm>,
+        shm: Option<wl_shm::WlShm>,
     }
 
     impl Dispatch<wl_registry::WlRegistry, ()> for ShmTestClient {
@@ -1383,9 +1431,9 @@ mod tests {
 
     delegate_noop!(ShmTestClient: ignore wl_compositor::WlCompositor);
     delegate_noop!(ShmTestClient: ignore wl_surface::WlSurface);
-    delegate_noop!(ShmTestClient: ignore client_wl_shm::WlShm);
+    delegate_noop!(ShmTestClient: ignore wl_shm::WlShm);
     delegate_noop!(ShmTestClient: ignore wl_shm_pool::WlShmPool);
-    delegate_noop!(ShmTestClient: ignore client_wl_buffer::WlBuffer);
+    delegate_noop!(ShmTestClient: ignore wl_buffer::WlBuffer);
 
     struct ConnectedShmClient {
         conn: Connection,
@@ -1400,7 +1448,7 @@ mod tests {
             self.data.compositor.as_ref().unwrap()
         }
 
-        fn shm(&self) -> &client_wl_shm::WlShm {
+        fn shm(&self) -> &wl_shm::WlShm {
             self.data.shm.as_ref().unwrap()
         }
     }
@@ -1425,7 +1473,8 @@ mod tests {
                 true,
                 Duration::from_millis(16),
                 false,
-            );
+            )
+            .unwrap();
             Self {
                 display,
                 _event_loop: event_loop,
@@ -1608,7 +1657,7 @@ mod tests {
 
         let fd = create_memfd(4096, false);
         let pool = cli.shm().create_pool(fd.as_fd(), 4096, &cli.qh, ());
-        let bad_buf = pool.create_buffer(0, 1, 1, 5, client_wl_shm::Format::Xrgb8888, &cli.qh, ());
+        let bad_buf = pool.create_buffer(0, 1, 1, 5, wl_shm::Format::Xrgb8888, &cli.qh, ());
         surface.attach(Some(&bad_buf), 0, 0);
         harness.roundtrip(&mut cli);
         compositor::with_states(&server_surface, |data| {
@@ -1660,7 +1709,7 @@ mod tests {
             .conn
             .protocol_error()
             .expect("client must receive wl_shm::Error::InvalidStride protocol error");
-        assert_eq!(proto_err.code, client_wl_shm::Error::InvalidStride as u32);
+        assert_eq!(proto_err.code, wl_shm::Error::InvalidStride as u32);
         assert_eq!(proto_err.object_interface, "wl_buffer");
         assert!(
             proto_err.message.contains("not a multiple of 4"),
@@ -1676,15 +1725,8 @@ mod tests {
         let wire_pool = wire_cli
             .shm()
             .create_pool(wire_fd.as_fd(), 4096, &wire_cli.qh, ());
-        let wire_bad_buf = wire_pool.create_buffer(
-            0,
-            1,
-            1,
-            5,
-            client_wl_shm::Format::Xrgb8888,
-            &wire_cli.qh,
-            (),
-        );
+        let wire_bad_buf =
+            wire_pool.create_buffer(0, 1, 1, 5, wl_shm::Format::Xrgb8888, &wire_cli.qh, ());
         let wire_surface = wire_cli.compositor().create_surface(&wire_cli.qh, ());
         wire_surface.attach(Some(&wire_bad_buf), 0, 0);
         wire_surface.commit();
@@ -1711,7 +1753,7 @@ mod tests {
             .conn
             .protocol_error()
             .expect("wire client must receive wl_shm::Error::InvalidStride protocol error");
-        assert_eq!(wire_err.code, client_wl_shm::Error::InvalidStride as u32);
+        assert_eq!(wire_err.code, wl_shm::Error::InvalidStride as u32);
         assert_eq!(wire_err.object_interface, "wl_buffer");
     }
 
@@ -1729,7 +1771,7 @@ mod tests {
 
         let fd = create_memfd(4096, true);
         let pool = cli.shm().create_pool(fd.as_fd(), 4096, &cli.qh, ());
-        let buf = pool.create_buffer(0, 1, 1, 4, client_wl_shm::Format::Xrgb8888, &cli.qh, ());
+        let buf = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Xrgb8888, &cli.qh, ());
         surface.attach(Some(&buf), 0, 0);
         harness.roundtrip(&mut cli);
         let pending_buf = compositor::with_states(&server_surface, |data| {
@@ -1951,10 +1993,22 @@ mod tests {
     #[derive(Default)]
     struct FullClient {
         compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
         subcompositor: Option<wl_subcompositor::WlSubcompositor>,
         xdg_wm_base: Option<xdg_wm_base::XdgWmBase>,
         kde_deco_mgr:
             Option<org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager>,
+        toplevel_configures: Vec<(u32, i32, i32)>,
+        toplevel_closes: Vec<u32>,
+        popup_configures: Vec<(u32, i32, i32, i32, i32)>,
+    }
+
+    impl FullClient {
+        fn clear_xdg_events(&mut self) {
+            self.toplevel_configures.clear();
+            self.toplevel_closes.clear();
+            self.popup_configures.clear();
+        }
     }
 
     impl Dispatch<wl_registry::WlRegistry, ()> for FullClient {
@@ -1977,6 +2031,9 @@ mod tests {
             match interface.as_str() {
                 "wl_compositor" => {
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                },
+                "wl_shm" => {
+                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "wl_subcompositor" => {
                     state.subcompositor = Some(registry.bind(name, version.min(1), qh, ()));
@@ -2007,14 +2064,75 @@ mod tests {
         }
     }
 
+    impl Dispatch<xdg_surface::XdgSurface, ()> for FullClient {
+        fn event(
+            _: &mut Self,
+            xdg_surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                xdg_surface.ack_configure(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for FullClient {
+        fn event(
+            state: &mut Self,
+            toplevel: &xdg_toplevel::XdgToplevel,
+            event: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                xdg_toplevel::Event::Configure { width, height, .. } => {
+                    state
+                        .toplevel_configures
+                        .push((toplevel.id().protocol_id(), width, height));
+                },
+                xdg_toplevel::Event::Close => {
+                    state.toplevel_closes.push(toplevel.id().protocol_id());
+                },
+                _ => {},
+            }
+        }
+    }
+
+    impl Dispatch<xdg_popup::XdgPopup, ()> for FullClient {
+        fn event(
+            state: &mut Self,
+            popup: &xdg_popup::XdgPopup,
+            event: xdg_popup::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } = event
+            {
+                state
+                    .popup_configures
+                    .push((popup.id().protocol_id(), x, y, width, height));
+            }
+        }
+    }
+
+    delegate_noop!(FullClient: ignore wl_buffer::WlBuffer);
     delegate_noop!(FullClient: ignore wl_compositor::WlCompositor);
+    delegate_noop!(FullClient: ignore wl_shm::WlShm);
+    delegate_noop!(FullClient: ignore wl_shm_pool::WlShmPool);
     delegate_noop!(FullClient: ignore wl_subcompositor::WlSubcompositor);
     delegate_noop!(FullClient: ignore wl_subsurface::WlSubsurface);
     delegate_noop!(FullClient: ignore wl_surface::WlSurface);
     delegate_noop!(FullClient: ignore xdg_wm_base::XdgWmBase);
-    delegate_noop!(FullClient: ignore xdg_surface::XdgSurface);
-    delegate_noop!(FullClient: ignore xdg_toplevel::XdgToplevel);
-    delegate_noop!(FullClient: ignore xdg_popup::XdgPopup);
     delegate_noop!(FullClient: ignore xdg_positioner::XdgPositioner);
     delegate_noop!(FullClient: ignore org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager);
     delegate_noop!(FullClient: ignore org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration);
@@ -2052,6 +2170,20 @@ mod tests {
             pos.set_anchor_rect(0, 0, 10, 10);
             pos
         }
+
+        fn make_1x1_buffer(&self) -> wl_buffer::WlBuffer {
+            let fd = memfd::memfd_create(c"wprs-test-shm", MFdFlags::MFD_CLOEXEC).unwrap();
+            unistd::ftruncate(&fd, 4).unwrap();
+            let pool = self
+                .data
+                .shm
+                .as_ref()
+                .unwrap()
+                .create_pool(fd.as_fd(), 4, &self.qh, ());
+            let buf = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &self.qh, ());
+            pool.destroy();
+            buf
+        }
     }
 
     struct ServerHarness {
@@ -2073,12 +2205,8 @@ mod tests {
                 true,
                 Duration::from_millis(16),
                 false,
-            );
-            state
-                .seat
-                .add_keyboard(Default::default(), 200, 200)
-                .unwrap();
-            state.seat.add_pointer();
+            )
+            .unwrap();
             state.handle_event(RecvType::Object(Event::WprsClientConnect));
             let _ = rx.try_iter().count();
             Self {
@@ -2235,11 +2363,16 @@ mod tests {
         let dead_tl = dead_tl_xdg.get_toplevel(&cli.qh, ());
         dead_tl.set_maximized();
         dead_tl.set_minimized();
+        harness.roundtrip(&mut cli);
+        assert!(harness.state.object_map.is_empty());
+        assert!(harness.state.toplevel_surfaces.is_empty());
+
         dead_tl.destroy();
         dead_tl_xdg.destroy();
         harness.roundtrip(&mut cli);
 
         assert!(harness.state.object_map.is_empty());
+        assert!(harness.state.toplevel_surfaces.is_empty());
         let emitted = harness.drain_surface_role_requests();
         assert!(
             emitted.is_empty(),
@@ -2254,6 +2387,7 @@ mod tests {
         harness.roundtrip(&mut cli);
         let base_map_len = harness.state.object_map.len();
         assert_eq!(base_map_len, 1);
+        let parent_id = *harness.state.object_map.keys().next().unwrap();
 
         let dead_pop_surf = cli.compositor().create_surface(&cli.qh, ());
         let dead_pop_xdg = cli
@@ -2267,11 +2401,16 @@ mod tests {
         let pos = cli.make_positioner();
         let dead_pop = dead_pop_xdg.get_popup(Some(&parent_xdg), &pos, &cli.qh, ());
         dead_pop.reposition(&pos, 1);
+        harness.roundtrip(&mut cli);
+        assert_eq!(harness.state.object_map.len(), base_map_len);
+        assert!(harness.state.popup_surfaces.is_empty());
+
         dead_pop.destroy();
         dead_pop_xdg.destroy();
         harness.roundtrip(&mut cli);
 
         assert_eq!(harness.state.object_map.len(), base_map_len);
+        assert!(harness.state.popup_surfaces.is_empty());
         let emitted = harness.drain_surface_role_requests();
         assert!(
             emitted.is_empty(),
@@ -2293,10 +2432,40 @@ mod tests {
         let live_pop = live_pop_xdg.get_popup(Some(&parent_xdg), &pos, &cli.qh, ());
         live_pop_surf.commit();
         harness.roundtrip(&mut cli);
+        assert_eq!(harness.state.toplevel_surfaces.len(), 2);
+        assert_eq!(harness.state.popup_surfaces.len(), 1);
+        let live_tl_id = *harness
+            .state
+            .object_map
+            .iter()
+            .find_map(|(id, obj_id)| {
+                (*id != parent_id && harness.state.toplevel_surfaces.contains_key(obj_id))
+                    .then_some(id)
+            })
+            .unwrap();
+        let live_pop_id = *harness
+            .state
+            .object_map
+            .iter()
+            .find_map(|(id, obj_id)| {
+                harness
+                    .state
+                    .popup_surfaces
+                    .contains_key(obj_id)
+                    .then_some(id)
+            })
+            .unwrap();
 
         live_tl_surf.destroy();
         live_pop_surf.destroy();
         harness.roundtrip(&mut cli);
+        // `surface_destruction_callback` must drop both index entries immediately,
+        // before the orphaned role objects are destroyed.
+        assert_eq!(harness.state.toplevel_surfaces.len(), 1);
+        assert!(harness.state.popup_surfaces.is_empty());
+        assert!(harness.state.find_toplevel_surface(parent_id).is_some());
+        assert!(harness.state.find_toplevel_surface(live_tl_id).is_none());
+        assert!(harness.state.find_popup_surface(live_pop_id).is_none());
         let _ = harness.drain_requests();
 
         live_tl.set_maximized();
@@ -2308,6 +2477,8 @@ mod tests {
         live_pop_xdg.destroy();
         harness.roundtrip(&mut cli);
 
+        assert_eq!(harness.state.toplevel_surfaces.len(), 1);
+        assert!(harness.state.popup_surfaces.is_empty());
         let emitted = harness.drain_surface_role_requests();
         assert!(
             emitted.is_empty(),
@@ -2427,5 +2598,250 @@ mod tests {
                 .sync_tree
                 .is_dirty_sync(grandchild_id)
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_indexed_xdg_shell_lookups_track_create_destroy_and_reuse() {
+        let mut harness = ServerHarness::new();
+        assert!(harness.state.seat.get_keyboard().is_some());
+        assert!(harness.state.seat.get_pointer().is_some());
+        let mut cli = harness.connect_client();
+
+        // Unknown surface IDs return None.
+        let unknown_id = WlSurfaceId(999_999);
+        assert!(harness.state.find_toplevel_surface(unknown_id).is_none());
+        assert!(harness.state.find_popup_surface(unknown_id).is_none());
+
+        // Creating an xdg_toplevel indexes it immediately (before commit).
+        let tl_surf = cli.compositor().create_surface(&cli.qh, ());
+        let tl_xdg = cli.xdg_wm_base().get_xdg_surface(&tl_surf, &cli.qh, ());
+        let tl = tl_xdg.get_toplevel(&cli.qh, ());
+        harness.roundtrip(&mut cli);
+        assert_eq!(harness.state.toplevel_surfaces.len(), 1);
+        let tl_id = *harness.state.object_map.keys().next().unwrap();
+        let tl_handle = harness.state.find_toplevel_surface(tl_id).unwrap();
+        assert!(harness.state.find_popup_surface(tl_id).is_none());
+
+        // Creating a reactive popup indexes it cleanly; ack + mapped buffer commit
+        // enables reactive configures in Smithay (`PopupSurface::send_configure`).
+        let pos = cli.make_positioner();
+        pos.set_reactive();
+        let pop_surf = cli.compositor().create_surface(&cli.qh, ());
+        let pop_xdg = cli.xdg_wm_base().get_xdg_surface(&pop_surf, &cli.qh, ());
+        let pop = pop_xdg.get_popup(Some(&tl_xdg), &pos, &cli.qh, ());
+        harness.roundtrip(&mut cli);
+        let pop_buf = cli.make_1x1_buffer();
+        pop_surf.attach(Some(&pop_buf), 0, 0);
+        pop_surf.commit();
+        harness.roundtrip(&mut cli);
+        assert_eq!(harness.state.popup_surfaces.len(), 1);
+        let pop_id = *harness
+            .state
+            .object_map
+            .keys()
+            .find(|&&id| id != tl_id)
+            .unwrap();
+        let pop_handle = harness.state.find_popup_surface(pop_id).unwrap();
+
+        // Dispatch client_handlers.rs xdg events for live surfaces and verify delivery.
+        cli.data.clear_xdg_events();
+        let make_toplevel_configure = |surface_id| {
+            let mut configure = WindowConfigure::default();
+            configure.new_size = (NonZeroU32::new(640), NonZeroU32::new(480));
+            RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+                ToplevelConfigure::from_smithay(&surface_id, configure),
+            )))
+        };
+        let make_toplevel_close = |surface_id| {
+            RecvType::Object(Event::Toplevel(ToplevelEvent::Close(ToplevelClose {
+                surface_id,
+            })))
+        };
+        let make_popup_configure = |surface_id| {
+            RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
+                surface_id,
+                position: (12, 34).into(),
+                width: 120,
+                height: 60,
+                kind: PopupConfigureKind::Reactive,
+            })))
+        };
+
+        harness.state.handle_event(make_toplevel_configure(tl_id));
+        harness.state.handle_event(make_toplevel_close(tl_id));
+        harness.state.handle_event(make_popup_configure(pop_id));
+        harness.roundtrip(&mut cli);
+        assert_eq!(
+            cli.data.toplevel_configures,
+            vec![(tl.id().protocol_id(), 640, 480)]
+        );
+        assert_eq!(cli.data.toplevel_closes, vec![tl.id().protocol_id()]);
+        assert_eq!(
+            cli.data.popup_configures,
+            vec![(pop.id().protocol_id(), 12, 34, 120, 60)]
+        );
+
+        // Unknown surface IDs produce no wire events.
+        cli.data.clear_xdg_events();
+        harness
+            .state
+            .handle_event(make_toplevel_configure(unknown_id));
+        harness.state.handle_event(make_toplevel_close(unknown_id));
+        harness.state.handle_event(make_popup_configure(unknown_id));
+        harness.roundtrip(&mut cli);
+        assert!(cli.data.toplevel_configures.is_empty());
+        assert!(cli.data.toplevel_closes.is_empty());
+        assert!(cli.data.popup_configures.is_empty());
+
+        // Role-only destroy (keeping wl_surface alive) removes index entries via *_destroyed.
+        pop.destroy();
+        pop_xdg.destroy();
+        harness.roundtrip(&mut cli);
+        assert!(harness.state.object_map.contains_key(&pop_id));
+        assert!(harness.state.popup_surfaces.is_empty());
+        assert!(harness.state.find_popup_surface(pop_id).is_none());
+
+        cli.data.clear_xdg_events();
+        harness.state.handle_event(make_popup_configure(pop_id));
+        harness.roundtrip(&mut cli);
+        assert!(cli.data.popup_configures.is_empty());
+
+        tl.destroy();
+        tl_xdg.destroy();
+        harness.roundtrip(&mut cli);
+        assert!(harness.state.object_map.contains_key(&tl_id));
+        assert!(harness.state.toplevel_surfaces.is_empty());
+        assert!(harness.state.find_toplevel_surface(tl_id).is_none());
+
+        cli.data.clear_xdg_events();
+        harness.state.handle_event(make_toplevel_configure(tl_id));
+        harness.state.handle_event(make_toplevel_close(tl_id));
+        harness.roundtrip(&mut cli);
+        assert!(cli.data.toplevel_configures.is_empty());
+        assert!(cli.data.toplevel_closes.is_empty());
+
+        // Re-roling the surviving wl_surfaces installs distinct live handles under the same IDs.
+        let tl_reused_xdg = cli.xdg_wm_base().get_xdg_surface(&tl_surf, &cli.qh, ());
+        let tl_reused = tl_reused_xdg.get_toplevel(&cli.qh, ());
+        let pop_reused_xdg = cli.xdg_wm_base().get_xdg_surface(&pop_surf, &cli.qh, ());
+        let pop_reused = pop_reused_xdg.get_popup(Some(&tl_reused_xdg), &pos, &cli.qh, ());
+        harness.roundtrip(&mut cli);
+        assert_eq!(harness.state.toplevel_surfaces.len(), 1);
+        assert_eq!(harness.state.popup_surfaces.len(), 1);
+        let tl_reused_handle = harness.state.find_toplevel_surface(tl_id).unwrap();
+        let pop_reused_handle = harness.state.find_popup_surface(pop_id).unwrap();
+        assert_ne!(tl_reused_handle.xdg_toplevel(), tl_handle.xdg_toplevel());
+        assert_eq!(
+            tl_reused_handle.xdg_toplevel().id().protocol_id(),
+            tl_reused.id().protocol_id()
+        );
+        assert_ne!(pop_reused_handle.xdg_popup(), pop_handle.xdg_popup());
+        assert_eq!(
+            pop_reused_handle.xdg_popup().id().protocol_id(),
+            pop_reused.id().protocol_id()
+        );
+
+        // Duplicate same-role xdg_surfaces on one wl_surface keep the oldest handle,
+        // ignore non-indexed destroys, and backfill on indexed destroy (popups).
+        let pop_dup_b_xdg = cli.xdg_wm_base().get_xdg_surface(&pop_surf, &cli.qh, ());
+        let pop_dup_b = pop_dup_b_xdg.get_popup(Some(&tl_reused_xdg), &pos, &cli.qh, ());
+        harness.roundtrip(&mut cli);
+        assert_eq!(
+            harness
+                .state
+                .find_popup_surface(pop_id)
+                .unwrap()
+                .xdg_popup(),
+            pop_reused_handle.xdg_popup()
+        );
+        pop_dup_b.destroy();
+        pop_dup_b_xdg.destroy();
+        harness.roundtrip(&mut cli);
+        assert_eq!(
+            harness
+                .state
+                .find_popup_surface(pop_id)
+                .unwrap()
+                .xdg_popup(),
+            pop_reused_handle.xdg_popup()
+        );
+        let pop_dup_c_xdg = cli.xdg_wm_base().get_xdg_surface(&pop_surf, &cli.qh, ());
+        let pop_dup_c = pop_dup_c_xdg.get_popup(Some(&tl_reused_xdg), &pos, &cli.qh, ());
+        harness.roundtrip(&mut cli);
+        pop_reused.destroy();
+        pop_reused_xdg.destroy();
+        harness.roundtrip(&mut cli);
+        let pop_promoted_handle = harness.state.find_popup_surface(pop_id).unwrap();
+        assert_ne!(
+            pop_promoted_handle.xdg_popup(),
+            pop_reused_handle.xdg_popup()
+        );
+        assert_eq!(
+            pop_promoted_handle.xdg_popup().id().protocol_id(),
+            pop_dup_c.id().protocol_id()
+        );
+        pop_dup_c.destroy();
+        pop_dup_c_xdg.destroy();
+        pop_surf.destroy();
+        harness.roundtrip(&mut cli);
+        assert!(harness.state.popup_surfaces.is_empty());
+        assert!(harness.state.find_popup_surface(pop_id).is_none());
+
+        // Same duplicate-role oldest-wins, identity-guard, and backfill checks for toplevels.
+        let tl_dup_b_xdg = cli.xdg_wm_base().get_xdg_surface(&tl_surf, &cli.qh, ());
+        let tl_dup_b = tl_dup_b_xdg.get_toplevel(&cli.qh, ());
+        harness.roundtrip(&mut cli);
+        assert_eq!(
+            harness
+                .state
+                .find_toplevel_surface(tl_id)
+                .unwrap()
+                .xdg_toplevel(),
+            tl_reused_handle.xdg_toplevel()
+        );
+        tl_dup_b.destroy();
+        tl_dup_b_xdg.destroy();
+        harness.roundtrip(&mut cli);
+        assert_eq!(
+            harness
+                .state
+                .find_toplevel_surface(tl_id)
+                .unwrap()
+                .xdg_toplevel(),
+            tl_reused_handle.xdg_toplevel()
+        );
+        let tl_dup_c_xdg = cli.xdg_wm_base().get_xdg_surface(&tl_surf, &cli.qh, ());
+        let tl_dup_c = tl_dup_c_xdg.get_toplevel(&cli.qh, ());
+        harness.roundtrip(&mut cli);
+        tl_reused.destroy();
+        tl_reused_xdg.destroy();
+        harness.roundtrip(&mut cli);
+        let tl_promoted_handle = harness.state.find_toplevel_surface(tl_id).unwrap();
+        assert_ne!(
+            tl_promoted_handle.xdg_toplevel(),
+            tl_reused_handle.xdg_toplevel()
+        );
+        assert_eq!(
+            tl_promoted_handle.xdg_toplevel().id().protocol_id(),
+            tl_dup_c.id().protocol_id()
+        );
+        tl_dup_c.destroy();
+        tl_dup_c_xdg.destroy();
+        tl_surf.destroy();
+        harness.roundtrip(&mut cli);
+        assert!(harness.state.toplevel_surfaces.is_empty());
+        assert!(harness.state.find_toplevel_surface(tl_id).is_none());
+
+        // Creating a fresh wl_surface allocates a new WlSurfaceId and resolves cleanly.
+        let tl2_surf = cli.compositor().create_surface(&cli.qh, ());
+        let tl2_xdg = cli.xdg_wm_base().get_xdg_surface(&tl2_surf, &cli.qh, ());
+        let _tl2 = tl2_xdg.get_toplevel(&cli.qh, ());
+        harness.roundtrip(&mut cli);
+        assert_eq!(harness.state.toplevel_surfaces.len(), 1);
+        let tl2_id = *harness.state.object_map.keys().next().unwrap();
+        assert_ne!(tl2_id, tl_id);
+        assert!(harness.state.find_toplevel_surface(tl2_id).is_some());
+        assert!(harness.state.find_toplevel_surface(tl_id).is_none());
     }
 }

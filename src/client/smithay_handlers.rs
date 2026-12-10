@@ -431,9 +431,8 @@ impl KeyboardHandler for WprsClientState {
     ) {
         self.current_focus = Some(surface.clone());
         let Some(&(_, surface_id)) = self.object_bimap.get_by_right(&surface.id()) else {
-            // TODO: unwrap is wrong, we can enter before surface exists.
-            // Currently we're just returning in that case, but should we create
-            // a surface instead?
+            // Ignore host enter events for surfaces already removed from
+            // `object_bimap` (e.g., racing with destruction or reconnect).
             return;
         };
 
