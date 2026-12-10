@@ -208,11 +208,14 @@ impl Version {
 
 impl Framed for Version {
     fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
-        self.0.framed_write(stream)
+        let bytes = self.0.as_bytes();
+        bytes.len().framed_write(stream).location(loc!())?;
+        stream.write_all(bytes).location(loc!())
     }
 
     fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
-        Ok(Self(String::framed_read(stream).location(loc!())?))
+        let bytes = Vec::<u8>::framed_read(stream).location(loc!())?;
+        Ok(Self(String::from_utf8(bytes).location(loc!())?))
     }
 }
 
@@ -272,18 +275,17 @@ where
 #[derive(Debug, Copy, Clone, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
 #[repr(u8)]
 pub enum MessageType {
-    Object,
-    RawBuffer,
+    Object = 0,
+    RawBuffer = 1,
 }
 
 impl Framed for MessageType {
     fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
-        let val: u8 = (*self).into();
-        val.framed_write(stream)
+        u8::from(*self).framed_write(stream)
     }
 
     fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
-        Self::try_from(u8::framed_read(stream).location(loc!())?).location(loc!())
+        framing::read_tag(stream, "MessageType").location(loc!())
     }
 }
 
