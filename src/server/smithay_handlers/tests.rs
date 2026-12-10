@@ -3660,3 +3660,448 @@ fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire()
     run(true);
     run(false);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use smithay::reexports::calloop::EventLoop;
+    use smithay_client_toolkit::reexports::client::WEnum;
+    use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+    use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+    use smithay_client_toolkit::reexports::client::protocol::wl_seat as client_seat;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::Serializer;
+    use crate::serialization::wayland::PointerEvent;
+    use crate::serialization::wayland::PointerEventKind;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+    use crate::serialization::xdg_shell::PopupEvent;
+
+    #[derive(Default)]
+    struct GrabClientData {
+        compositor: Option<WlCompositor>,
+        seat: Option<client_seat::WlSeat>,
+        pointer: Option<wl_pointer::WlPointer>,
+        last_button_serial: Option<u32>,
+        xdg_wm_base: Option<XdgWmBase>,
+        popup_done_count: usize,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for GrabClientData {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor =
+                            Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
+                    },
+                    "wl_seat" => {
+                        state.seat = Some(registry.bind::<client_seat::WlSeat, _, _>(
+                            name,
+                            version.min(7),
+                            qh,
+                            (),
+                        ));
+                    },
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base =
+                            Some(registry.bind::<XdgWmBase, _, _>(name, version.min(6), qh, ()));
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for GrabClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Dispatch<WlCompositor, ()> for GrabClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &WlCompositor,
+            _event: <WlCompositor as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ClientWlSurface, ()> for GrabClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &ClientWlSurface,
+            _event: <ClientWlSurface as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<client_seat::WlSeat, ()> for GrabClientData {
+        fn event(
+            state: &mut Self,
+            seat: &client_seat::WlSeat,
+            event: client_seat::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let client_seat::Event::Capabilities {
+                capabilities: WEnum::Value(caps),
+            } = event
+                && caps.contains(client_seat::Capability::Pointer)
+                && state.pointer.is_none()
+            {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+        }
+    }
+
+    impl Dispatch<wl_pointer::WlPointer, ()> for GrabClientData {
+        fn event(
+            state: &mut Self,
+            _proxy: &wl_pointer::WlPointer,
+            event: wl_pointer::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let wl_pointer::Event::Button { serial, .. } = event {
+                state.last_button_serial = Some(serial);
+            }
+        }
+    }
+
+    impl Dispatch<XdgWmBase, ()> for GrabClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &XdgWmBase,
+            _event: <XdgWmBase as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<xdg_positioner::XdgPositioner, ()> for GrabClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &xdg_positioner::XdgPositioner,
+            _event: <xdg_positioner::XdgPositioner as Proxy>::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for GrabClientData {
+        fn event(
+            _state: &mut Self,
+            proxy: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                proxy.ack_configure(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for GrabClientData {
+        fn event(
+            _state: &mut Self,
+            _proxy: &xdg_toplevel::XdgToplevel,
+            _event: xdg_toplevel::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<xdg_popup::XdgPopup, ()> for GrabClientData {
+        fn event(
+            state: &mut Self,
+            _proxy: &xdg_popup::XdgPopup,
+            event: xdg_popup::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, xdg_popup::Event::PopupDone) {
+                state.popup_done_count += 1;
+            }
+        }
+    }
+
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let (serializer, rx) = Serializer::new_test();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    state.handle_event(RecvType::Connected);
+    while rx.try_recv().is_ok() {}
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+        )
+        .unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut eq = conn.new_event_queue::<GrabClientData>();
+    let qh = eq.handle();
+    let mut cd = GrabClientData::default();
+    let _reg = conn.display().get_registry(&qh, ());
+
+    let roundtrip = |display: &mut Display<WprsServerState>,
+                     state: &mut WprsServerState,
+                     conn: &Connection,
+                     eq: &mut EventQueue<GrabClientData>,
+                     cd: &mut GrabClientData| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&eq.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(state).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            if let Some(guard) = conn.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(cd).unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+        }
+    };
+    let drain_requests = || {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let SendType::Object(req) = msg {
+                out.push(req);
+            }
+        }
+        out
+    };
+    let server_sid = |state: &WprsServerState, surface: &ClientWlSurface| {
+        let pid = surface.id().protocol_id();
+        state
+            .object_map
+            .iter()
+            .find_map(|(&sid, oid)| (oid.protocol_id() == pid).then_some(sid))
+            .expect("surface registered")
+    };
+
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let compositor = cd.compositor.clone().unwrap();
+    let wm_base = cd.xdg_wm_base.clone().unwrap();
+    let seat = cd.seat.clone().unwrap();
+
+    let parent_surface = compositor.create_surface(&qh, ());
+    let parent_xdg = wm_base.get_xdg_surface(&parent_surface, &qh, ());
+    let _parent_toplevel = parent_xdg.get_toplevel(&qh, ());
+    parent_surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let parent_sid = server_sid(&state, &parent_surface);
+    drain_requests();
+
+    // Deliver a pointer button press carrying host serial 4242 so `wprsd`
+    // records a `server_serial -> 4242` mapping in `serial_map`.
+    state.handle_event(RecvType::Object(Event::PointerFrame(vec![
+        PointerEvent {
+            surface_id: parent_sid,
+            position: (20.0, 20.0).into(),
+            kind: PointerEventKind::Enter { serial: 4241 },
+        },
+        PointerEvent {
+            surface_id: parent_sid,
+            position: (20.0, 20.0).into(),
+            kind: PointerEventKind::Press {
+                button: 0x110,
+                serial: 4242,
+            },
+        },
+    ])));
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    let server_button_serial = cd
+        .last_button_serial
+        .expect("client must receive wl_pointer.button serial");
+
+    let make_positioner = |wm_base: &XdgWmBase, qh: &QueueHandle<GrabClientData>| {
+        let pos = wm_base.create_positioner(qh, ());
+        pos.set_size(120, 80);
+        pos.set_anchor_rect(10, 10, 1, 1);
+        pos.set_anchor(xdg_positioner::Anchor::TopLeft);
+        pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+        pos
+    };
+
+    // 1. Grabbing popup before initial commit forwards mapped host serial 4242.
+    let popup1_surface = compositor.create_surface(&qh, ());
+    let popup1_xdg = wm_base.get_xdg_surface(&popup1_surface, &qh, ());
+    let pos1 = make_positioner(&wm_base, &qh);
+    let popup1 = popup1_xdg.get_popup(Some(&parent_xdg), &pos1, &qh, ());
+    popup1.grab(&seat, server_button_serial);
+    popup1_surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+
+    let popup1_sid = server_sid(&state, &popup1_surface);
+    let reqs = drain_requests();
+    let popup1_state = reqs
+        .iter()
+        .find_map(|req| match req {
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            }) if surface.surface == popup1_sid => st.xdg_popup().ok().copied(),
+            _ => None,
+        })
+        .expect("popup1 commit must be forwarded");
+    assert_eq!(popup1_state.grab_serial, Some(4242));
+
+    // 2. Nested grabbing popup reusing the SAME serial still resolves to
+    //    4242 (non-destructive `SerialMap::get`).
+    let popup2_surface = compositor.create_surface(&qh, ());
+    let popup2_xdg = wm_base.get_xdg_surface(&popup2_surface, &qh, ());
+    let pos2 = make_positioner(&wm_base, &qh);
+    let popup2 = popup2_xdg.get_popup(Some(&popup1_xdg), &pos2, &qh, ());
+    popup2.grab(&seat, server_button_serial);
+    popup2_surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+
+    let popup2_sid = server_sid(&state, &popup2_surface);
+    let reqs = drain_requests();
+    let popup2_state = reqs
+        .iter()
+        .find_map(|req| match req {
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            }) if surface.surface == popup2_sid => st.xdg_popup().ok().copied(),
+            _ => None,
+        })
+        .expect("popup2 commit must be forwarded");
+    assert_eq!(popup2_state.grab_serial, Some(4242));
+
+    // 3. Popup with an unmapped serial skips the grab (`grab_serial: None`).
+    let popup3_surface = compositor.create_surface(&qh, ());
+    let popup3_xdg = wm_base.get_xdg_surface(&popup3_surface, &qh, ());
+    let pos3 = make_positioner(&wm_base, &qh);
+    let popup3 = popup3_xdg.get_popup(Some(&parent_xdg), &pos3, &qh, ());
+    popup3.grab(&seat, 999_999);
+    popup3_surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+
+    let popup3_sid = server_sid(&state, &popup3_surface);
+    let reqs = drain_requests();
+    let popup3_state = reqs
+        .iter()
+        .find_map(|req| match req {
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            }) if surface.surface == popup3_sid => st.xdg_popup().ok().copied(),
+            _ => None,
+        })
+        .expect("popup3 commit must be forwarded");
+    assert_eq!(popup3_state.grab_serial, None);
+
+    // 4. Reconnect clears `serial_map` and never replays stale `grab_serial`
+    //    on synced popups OR new popups using a pre-reconnect serial.
+    state.handle_event(RecvType::Connected);
+    let sync_reqs = drain_requests();
+    for sid in [popup1_sid, popup2_sid] {
+        let synced = sync_reqs
+            .iter()
+            .find_map(|req| match req {
+                Request::Surface(SurfaceRequest {
+                    surface,
+                    payload: SurfaceRequestPayload::Commit(st),
+                }) if surface.surface == sid => st.xdg_popup().ok().copied(),
+                _ => None,
+            })
+            .expect("existing popup must be synced on reconnect");
+        assert_eq!(synced.grab_serial, None);
+    }
+
+    let popup4_surface = compositor.create_surface(&qh, ());
+    let popup4_xdg = wm_base.get_xdg_surface(&popup4_surface, &qh, ());
+    let pos4 = make_positioner(&wm_base, &qh);
+    let popup4 = popup4_xdg.get_popup(Some(&parent_xdg), &pos4, &qh, ());
+    popup4.grab(&seat, server_button_serial);
+    popup4_surface.commit();
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+
+    let popup4_sid = server_sid(&state, &popup4_surface);
+    let reqs = drain_requests();
+    let popup4_state = reqs
+        .iter()
+        .find_map(|req| match req {
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            }) if surface.surface == popup4_sid => st.xdg_popup().ok().copied(),
+            _ => None,
+        })
+        .expect("popup4 commit must be forwarded");
+    assert_eq!(popup4_state.grab_serial, None);
+
+    // 5. Host grab dismissal delivers `xdg_popup.popup_done`.
+    state.handle_event(RecvType::Object(Event::Popup(PopupEvent::Done(popup1_sid))));
+    roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
+    assert_eq!(cd.popup_done_count, 1);
+}

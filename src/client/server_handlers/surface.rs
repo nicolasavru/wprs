@@ -70,6 +70,9 @@ impl WprsClientState {
         {
             return Ok(());
         }
+        let primary_seat = matches!(surface_state.role, Some(wayland::Role::XdgPopup(_)))
+            .then(|| self.primary_seat())
+            .flatten();
         let client = self.remote_display.client(&client_id);
         let surfaces = &mut client.surfaces;
 
@@ -166,6 +169,7 @@ impl WprsClientState {
                 surface_id,
                 surfaces,
                 &self.globals.xdg_shell_state,
+                primary_seat.as_ref(),
                 &self.qh,
             )
             .location(loc!())?,
