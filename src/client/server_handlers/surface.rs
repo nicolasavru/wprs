@@ -1,0 +1,195 @@
+// Copyright 2024 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Surface commit and lifecycle request handlers.
+
+use smithay_client_toolkit::shell::WaylandSurface;
+
+use crate::client::RemoteSurface;
+use crate::client::RemoteXdgPopup;
+use crate::client::RemoteXdgToplevel;
+use crate::client::Role;
+use crate::client::WprsClientState;
+use crate::client::subsurface;
+use crate::client::subsurface::RemoteSubSurface;
+use crate::fallible_entry::FallibleEntryExt;
+use crate::prelude::*;
+use crate::serialization::ClientId;
+use crate::serialization::wayland;
+use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::ClientSurface;
+use crate::serialization::wayland::SurfaceRequest;
+use crate::serialization::wayland::SurfaceRequestPayload;
+use crate::serialization::wayland::SurfaceState;
+use crate::serialization::wayland::WlSurfaceId;
+
+impl WprsClientState {
+    #[instrument(skip(self), level = "debug")]
+    fn handle_commit(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+        mut surface_state: SurfaceState,
+    ) -> Result<()> {
+        let had_new_buffer = surface_state
+            .buffer
+            .as_ref()
+            .is_some_and(BufferAssignment::is_new);
+        let client = self.remote_display.client(&client_id);
+        let surfaces = &mut client.surfaces;
+
+        let frame_callback_completed = {
+            let remote_surface = surfaces
+                .entry(surface_id)
+                .or_insert_with_result(|| {
+                    RemoteSurface::new(
+                        client.id,
+                        surface_id,
+                        &self.compositor_state,
+                        &self.qh,
+                        &mut self.object_bimap,
+                    )
+                })
+                .location(loc!())?;
+
+            remote_surface
+                .apply_buffer(
+                    surface_state.buffer.take(),
+                    &mut self.buffer_cache,
+                    &mut self.pool,
+                )
+                .location(loc!())?;
+
+            remote_surface.set_transformation(
+                surface_state.buffer_scale,
+                surface_state.buffer_transform.map(Into::into),
+            );
+
+            remote_surface.set_viewport_state(
+                surface_state.viewport_state,
+                &self.wp_viewporter,
+                &self.qh,
+            );
+
+            remote_surface
+                .set_input_region(surface_state.input_region.take(), &self.compositor_state)
+                .location(loc!())?;
+            remote_surface
+                .set_opaque_region(surface_state.opaque_region.take(), &self.compositor_state)
+                .location(loc!())?;
+
+            remote_surface
+                .frame_damage
+                .merge_commit(surface_state.damage.take(), had_new_buffer);
+
+            remote_surface.frame_callback_completed
+        };
+
+        subsurface::populate_subsurfaces(
+            client.id,
+            surface_id,
+            surfaces,
+            &self.compositor_state,
+            &self.subcompositor,
+            &self.qh,
+            &mut self.object_bimap,
+        )
+        .location(loc!())?;
+        subsurface::reorder_subsurfaces(surface_id, &surface_state, surfaces).location(loc!())?;
+
+        match &surface_state.role {
+            Some(wayland::Role::Cursor(_)) => {},
+            Some(wayland::Role::SubSurface(_)) => RemoteSubSurface::apply(
+                client.id,
+                surface_state,
+                surface_id,
+                surfaces,
+                &self.compositor_state,
+                &self.subcompositor,
+                &self.qh,
+                &mut self.object_bimap,
+            )
+            .location(loc!())?,
+            Some(wayland::Role::XdgToplevel(_)) => RemoteXdgToplevel::apply(
+                surface_state,
+                surface_id,
+                surfaces,
+                &self.xdg_shell_state,
+                &self.qh,
+                &self.title_prefix,
+            )
+            .location(loc!())?,
+            Some(wayland::Role::XdgPopup(_)) => RemoteXdgPopup::apply(
+                surface_state,
+                surface_id,
+                surfaces,
+                &self.xdg_shell_state,
+                &self.qh,
+            )
+            .location(loc!())?,
+            None => {},
+        }
+
+        if frame_callback_completed {
+            subsurface::commit_sync_children(surface_id, surfaces).location(loc!())?;
+            let remote_surface = surfaces.get_mut(&surface_id).location(loc!())?;
+            match &remote_surface.role {
+                Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
+                Some(Role::XdgToplevel(toplevel)) if !toplevel.configured => {
+                    toplevel.commit();
+                },
+                Some(Role::XdgPopup(popup)) if !popup.configured => {
+                    popup.commit();
+                },
+                _ => remote_surface
+                    .draw_buffer_send_frame(&self.qh)
+                    .location(loc!())?,
+            }
+        }
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(super) fn handle_surface_destroy(&mut self, surface: ClientSurface) {
+        self.object_bimap.remove_by_left(&surface);
+        if let Some(client) = self.remote_display.clients.get_mut(&surface.client)
+            && let Some(surface) = client.surfaces.remove(&surface.surface)
+            && let Ok(Role::SubSurface(subsurface)) = surface.get_role()
+            // The parent surface may have already been destroyed.
+            && let Some(parent) = client.surfaces.get_mut(&subsurface.parent)
+        {
+            parent
+                .z_ordered_children
+                .retain(|child| child.id != surface.id);
+        }
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(super) fn handle_surface(&mut self, request: SurfaceRequest) -> Result<()> {
+        match request.payload {
+            SurfaceRequestPayload::Commit(surface_state) => {
+                self.handle_commit(
+                    request.surface.client,
+                    request.surface.surface,
+                    surface_state,
+                )
+                .location(loc!())?;
+            },
+            SurfaceRequestPayload::Destroyed => {
+                self.handle_surface_destroy(request.surface);
+            },
+        }
+        Ok(())
+    }
+}
