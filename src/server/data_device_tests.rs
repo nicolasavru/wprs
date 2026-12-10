@@ -27,6 +27,13 @@ use crossbeam_channel::Receiver;
 use nix::fcntl::OFlag;
 use nix::unistd;
 use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1 as client_ext_dc_device;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1::ExtDataControlDeviceV1 as ClientExtDcDevice;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1 as ClientExtDcManager;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1 as client_ext_dc_offer;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1::ExtDataControlOfferV1 as ClientExtDcOffer;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1 as client_ext_dc_source;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::ExtDataControlSourceV1 as ClientExtDcSource;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 as ClientPrimaryManager;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1 as client_primary_device;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1 as ClientPrimaryDevice;
@@ -34,6 +41,13 @@ use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::z
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1 as ClientPrimaryOffer;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1 as client_primary_source;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1 as ClientPrimarySource;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_device_v1 as client_wlr_dc_device;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1 as ClientWlrDcDevice;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1 as ClientWlrDcManager;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_offer_v1 as client_wlr_dc_offer;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_offer_v1::ZwlrDataControlOfferV1 as ClientWlrDcOffer;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1 as client_wlr_dc_source;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1::ZwlrDataControlSourceV1 as ClientWlrDcSource;
 use smithay::reexports::wayland_server::Display;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Dispatch as ClientDispatch;
@@ -111,6 +125,18 @@ enum RecordedEvent {
     PrimaryOfferMime(String),
     PrimarySourceSend(String),
     PrimarySourceCancelled,
+    ExtDcSelection(bool),
+    ExtDcPrimarySelection(bool),
+    ExtDcOfferMime(String),
+    ExtDcSourceSend(String),
+    ExtDcSourceCancelled,
+    ExtDcFinished,
+    WlrDcSelection(bool),
+    WlrDcPrimarySelection(bool),
+    WlrDcOfferMime(String),
+    WlrDcSourceSend(String),
+    WlrDcSourceCancelled,
+    WlrDcFinished,
 }
 
 #[derive(Default)]
@@ -119,11 +145,20 @@ struct WireClientData {
     seat: Option<ClientWlSeat>,
     data_device_manager: Option<ClientWlDataDeviceManager>,
     primary_manager: Option<ClientPrimaryManager>,
+    ext_dc_manager: Option<ClientExtDcManager>,
+    wlr_dc_manager: Option<ClientWlrDcManager>,
+    wlr_dc_max_version: u32,
     events: Vec<RecordedEvent>,
     last_offer: Option<ClientWlDataOffer>,
     last_primary_offer: Option<ClientPrimaryOffer>,
+    last_ext_clip_offer: Option<ClientExtDcOffer>,
+    last_ext_primary_offer: Option<ClientExtDcOffer>,
+    last_wlr_clip_offer: Option<ClientWlrDcOffer>,
+    last_wlr_primary_offer: Option<ClientWlrDcOffer>,
     send_fds: Vec<(String, OwnedFd)>,
     primary_send_fds: Vec<(String, OwnedFd)>,
+    ext_dc_send_fds: Vec<(String, OwnedFd)>,
+    wlr_dc_send_fds: Vec<(String, OwnedFd)>,
 }
 
 impl ClientDispatch<WlRegistry, ()> for WireClientData {
@@ -153,6 +188,17 @@ impl ClientDispatch<WlRegistry, ()> for WireClientData {
                 },
                 "zwp_primary_selection_device_manager_v1" => {
                     state.primary_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "ext_data_control_manager_v1" => {
+                    state.ext_dc_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "zwlr_data_control_manager_v1" => {
+                    let cap = if state.wlr_dc_max_version == 0 {
+                        2
+                    } else {
+                        state.wlr_dc_max_version
+                    };
+                    state.wlr_dc_manager = Some(registry.bind(name, version.min(cap), qh, ()));
                 },
                 _ => {},
             }
@@ -479,6 +525,187 @@ impl ClientDispatch<ClientPrimaryDevice, ()> for WireClientData {
     }
 }
 
+impl ClientDispatch<ClientExtDcManager, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientExtDcManager,
+        _event: <ClientExtDcManager as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ClientExtDcSource, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &ClientExtDcSource,
+        event: client_ext_dc_source::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            client_ext_dc_source::Event::Send { mime_type, fd } => {
+                state
+                    .events
+                    .push(RecordedEvent::ExtDcSourceSend(mime_type.clone()));
+                state.ext_dc_send_fds.push((mime_type, fd));
+            },
+            client_ext_dc_source::Event::Cancelled => {
+                state.events.push(RecordedEvent::ExtDcSourceCancelled);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ClientDispatch<ClientExtDcOffer, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &ClientExtDcOffer,
+        event: client_ext_dc_offer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let client_ext_dc_offer::Event::Offer { mime_type } = event {
+            state.events.push(RecordedEvent::ExtDcOfferMime(mime_type));
+        }
+    }
+}
+
+impl ClientDispatch<ClientExtDcDevice, ()> for WireClientData {
+    event_created_child!(WireClientData, ClientExtDcDevice, [
+        client_ext_dc_device::EVT_DATA_OFFER_OPCODE => (ClientExtDcOffer, ()),
+    ]);
+
+    fn event(
+        state: &mut Self,
+        _proxy: &ClientExtDcDevice,
+        event: client_ext_dc_device::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            client_ext_dc_device::Event::DataOffer { .. } => {},
+            client_ext_dc_device::Event::Selection { id } => {
+                let has_offer = id.is_some();
+                state.last_ext_clip_offer = id;
+                state.events.push(RecordedEvent::ExtDcSelection(has_offer));
+            },
+            client_ext_dc_device::Event::PrimarySelection { id } => {
+                let has_offer = id.is_some();
+                state.last_ext_primary_offer = id;
+                state
+                    .events
+                    .push(RecordedEvent::ExtDcPrimarySelection(has_offer));
+            },
+            client_ext_dc_device::Event::Finished => {
+                state.events.push(RecordedEvent::ExtDcFinished);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ClientDispatch<ClientWlrDcManager, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientWlrDcManager,
+        _event: <ClientWlrDcManager as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ClientWlrDcSource, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &ClientWlrDcSource,
+        event: client_wlr_dc_source::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            client_wlr_dc_source::Event::Send { mime_type, fd } => {
+                state
+                    .events
+                    .push(RecordedEvent::WlrDcSourceSend(mime_type.clone()));
+                state.wlr_dc_send_fds.push((mime_type, fd));
+            },
+            client_wlr_dc_source::Event::Cancelled => {
+                state.events.push(RecordedEvent::WlrDcSourceCancelled);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ClientDispatch<ClientWlrDcOffer, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &ClientWlrDcOffer,
+        event: client_wlr_dc_offer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let client_wlr_dc_offer::Event::Offer { mime_type } = event {
+            state.events.push(RecordedEvent::WlrDcOfferMime(mime_type));
+        }
+    }
+}
+
+impl ClientDispatch<ClientWlrDcDevice, ()> for WireClientData {
+    event_created_child!(WireClientData, ClientWlrDcDevice, [
+        client_wlr_dc_device::EVT_DATA_OFFER_OPCODE => (ClientWlrDcOffer, ()),
+    ]);
+
+    fn event(
+        state: &mut Self,
+        _proxy: &ClientWlrDcDevice,
+        event: client_wlr_dc_device::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            client_wlr_dc_device::Event::DataOffer { .. } => {},
+            client_wlr_dc_device::Event::Selection { id } => {
+                let has_offer = id.is_some();
+                state.last_wlr_clip_offer = id;
+                state.events.push(RecordedEvent::WlrDcSelection(has_offer));
+            },
+            client_wlr_dc_device::Event::PrimarySelection { id } => {
+                let has_offer = id.is_some();
+                state.last_wlr_primary_offer = id;
+                state
+                    .events
+                    .push(RecordedEvent::WlrDcPrimarySelection(has_offer));
+            },
+            client_wlr_dc_device::Event::Finished => {
+                state.events.push(RecordedEvent::WlrDcFinished);
+            },
+            _ => {},
+        }
+    }
+}
+
+struct HeadlessDataControlClient {
+    conn: Connection,
+    event_queue: EventQueue<WireClientData>,
+    qh: QueueHandle<WireClientData>,
+    data: WireClientData,
+    ext_device: Option<ClientExtDcDevice>,
+    wlr_device: Option<ClientWlrDcDevice>,
+}
+
 struct WireClient {
     conn: Connection,
     event_queue: EventQueue<WireClientData>,
@@ -622,6 +849,90 @@ impl DndHarness {
         while !done.load(Ordering::Acquire) {
             event_queue.blocking_dispatch(data).unwrap();
         }
+    }
+
+    fn add_headless_data_control_client(
+        &mut self,
+        bind_ext: bool,
+        bind_wlr_version: Option<u32>,
+    ) -> HeadlessDataControlClient {
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        self.display
+            .handle()
+            .insert_client(
+                server_sock,
+                Arc::new(ClientState::new(
+                    self.state.serializer.writer().into_inner(),
+                )),
+            )
+            .unwrap();
+
+        let conn = Connection::from_socket(client_sock).unwrap();
+        let mut event_queue: EventQueue<WireClientData> = conn.new_event_queue();
+        let qh = event_queue.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+        let mut data = WireClientData {
+            wlr_dc_max_version: bind_wlr_version.unwrap_or(2),
+            ..Default::default()
+        };
+        Self::roundtrip_parts(
+            &mut self.display,
+            &mut self.state,
+            &conn,
+            &mut event_queue,
+            &qh,
+            &mut data,
+        );
+
+        let seat = data.seat.clone().unwrap();
+        let ext_device = bind_ext.then(|| {
+            data.ext_dc_manager
+                .as_ref()
+                .expect("wprsd must advertise ext_data_control_manager_v1")
+                .get_data_device(&seat, &qh, ())
+        });
+        let wlr_device = bind_wlr_version.map(|expected_ver| {
+            let mgr = data
+                .wlr_dc_manager
+                .as_ref()
+                .expect("wprsd must advertise zwlr_data_control_manager_v1");
+            assert_eq!(mgr.version(), expected_ver);
+            mgr.get_data_device(&seat, &qh, ())
+        });
+        Self::roundtrip_parts(
+            &mut self.display,
+            &mut self.state,
+            &conn,
+            &mut event_queue,
+            &qh,
+            &mut data,
+        );
+
+        HeadlessDataControlClient {
+            conn,
+            event_queue,
+            qh,
+            data,
+            ext_device,
+            wlr_device,
+        }
+    }
+
+    fn roundtrip_dc(&mut self, client: &mut HeadlessDataControlClient) {
+        self.event_loop
+            .dispatch(Some(Duration::ZERO), &mut self.state)
+            .unwrap();
+        Self::roundtrip_parts(
+            &mut self.display,
+            &mut self.state,
+            &client.conn,
+            &mut client.event_queue,
+            &client.qh,
+            &mut client.data,
+        );
+        self.event_loop
+            .dispatch(Some(Duration::ZERO), &mut self.state)
+            .unwrap();
     }
 
     fn roundtrip(&mut self, client: &mut WireClient) {
@@ -2154,4 +2465,581 @@ fn test_wprsd_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
         )),
         "old-session clipboard chunks must not leak into new connection"
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+#[allow(clippy::verbose_file_reads)]
+fn test_wprsd_ext_data_control_headless_clipboard_primary_relay_cancel_and_disconnect() {
+    let mut h = DndHarness::new(true);
+    let mut regular = h.add_client();
+    h.send_event(Event::KeyboardEvent(KeyboardEvent::Enter {
+        serial: 1,
+        surface_id: regular.surface_id,
+        keycodes: Vec::new(),
+        keysyms: Vec::new(),
+    }));
+    h.roundtrip(&mut regular);
+    regular.data.events.clear();
+    h.drain_requests();
+
+    // 1. Headless `ext_data_control_v1` client (no surface, no focus) receives
+    //    initial empty selection + primary_selection events on bind.
+    let mut ext_client = h.add_headless_data_control_client(true, None);
+    assert_eq!(
+        ext_client.data.events,
+        vec![
+            RecordedEvent::ExtDcSelection(false),
+            RecordedEvent::ExtDcPrimarySelection(false),
+        ]
+    );
+    ext_client.data.events.clear();
+
+    let mut wlr_watcher = h.add_headless_data_control_client(false, Some(2));
+    assert_eq!(
+        wlr_watcher.data.events,
+        vec![
+            RecordedEvent::WlrDcSelection(false),
+            RecordedEvent::WlrDcPrimarySelection(false),
+        ]
+    );
+    wlr_watcher.data.events.clear();
+
+    // 2. Host offers clipboard & primary -> headless data-control clients
+    //    receive both immediately without focus and can read bytes.
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Clipboard,
+        selection_id: SelectionId(100),
+        serial: None,
+        mime_types: vec!["text/plain".to_string()],
+    }));
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Primary,
+        selection_id: SelectionId(101),
+        serial: None,
+        mime_types: vec!["text/plain;charset=utf-8".to_string()],
+    }));
+    h.roundtrip_dc(&mut ext_client);
+    h.roundtrip_dc(&mut wlr_watcher);
+    assert!(
+        ext_client
+            .data
+            .events
+            .contains(&RecordedEvent::ExtDcSelection(true))
+    );
+    assert!(
+        ext_client
+            .data
+            .events
+            .contains(&RecordedEvent::ExtDcPrimarySelection(true))
+    );
+    assert!(
+        wlr_watcher
+            .data
+            .events
+            .contains(&RecordedEvent::WlrDcSelection(true))
+    );
+    assert!(
+        wlr_watcher
+            .data
+            .events
+            .contains(&RecordedEvent::WlrDcPrimarySelection(true))
+    );
+
+    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    ext_client
+        .data
+        .last_ext_clip_offer
+        .as_ref()
+        .unwrap()
+        .receive("text/plain".to_string(), w_fd.as_fd());
+    drop(w_fd);
+    h.roundtrip_dc(&mut ext_client);
+    let host_read_tid = match h.drain_requests().as_slice() {
+        [
+            Request::Selection(SelectionMessage::Read {
+                kind: SelectionKind::Clipboard,
+                selection_id: SelectionId(100),
+                transfer_id,
+                mime_type,
+            }),
+        ] => {
+            assert_eq!(mime_type, "text/plain");
+            *transfer_id
+        },
+        other => panic!("expected Clipboard Read, got {other:?}"),
+    };
+    h.send_event(Event::Selection(SelectionMessage::Data {
+        transfer_id: host_read_tid,
+        chunk: DataToTransfer::final_chunk(b"host-to-ext-dc".to_vec()),
+    }));
+    let mut got = Vec::new();
+    File::from(r_fd).read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"host-to-ext-dc");
+
+    // 3. Headless `ext_data_control_v1` client sets BOTH clipboard and primary
+    //    with zero focus and zero serials -> emits wire Offers with serial=None,
+    //    updates focused regular client and wlr watcher, and serves all readers.
+    ext_client.data.events.clear();
+    wlr_watcher.data.events.clear();
+    regular.data.events.clear();
+
+    let ext_clip_src = ext_client
+        .data
+        .ext_dc_manager
+        .as_ref()
+        .unwrap()
+        .create_data_source(&ext_client.qh, ());
+    ext_clip_src.offer("text/plain".to_string());
+    ext_client
+        .ext_device
+        .as_ref()
+        .unwrap()
+        .set_selection(Some(&ext_clip_src));
+
+    let ext_prim_src = ext_client
+        .data
+        .ext_dc_manager
+        .as_ref()
+        .unwrap()
+        .create_data_source(&ext_client.qh, ());
+    ext_prim_src.offer("text/plain".to_string());
+    ext_client
+        .ext_device
+        .as_ref()
+        .unwrap()
+        .set_primary_selection(Some(&ext_prim_src));
+
+    h.roundtrip_dc(&mut ext_client);
+    h.roundtrip(&mut regular);
+    h.roundtrip_dc(&mut wlr_watcher);
+
+    let reqs = h.drain_requests();
+    let (clip_sel_id, prim_sel_id) = match reqs.as_slice() {
+        [
+            Request::Selection(SelectionMessage::Offer {
+                kind: SelectionKind::Clipboard,
+                selection_id: clip_id,
+                serial: None,
+                mime_types: clip_mimes,
+            }),
+            Request::Selection(SelectionMessage::Offer {
+                kind: SelectionKind::Primary,
+                selection_id: prim_id,
+                serial: None,
+                mime_types: prim_mimes,
+            }),
+        ] => {
+            assert_eq!(clip_mimes, &vec!["text/plain".to_string()]);
+            assert_eq!(prim_mimes, &vec!["text/plain".to_string()]);
+            (*clip_id, *prim_id)
+        },
+        other => panic!("expected Clipboard + Primary Offers, got {other:?}"),
+    };
+    assert!(
+        regular
+            .data
+            .events
+            .contains(&RecordedEvent::DeviceSelection(true))
+    );
+    assert!(
+        regular
+            .data
+            .events
+            .contains(&RecordedEvent::PrimarySelection(true))
+    );
+    assert!(
+        wlr_watcher
+            .data
+            .events
+            .contains(&RecordedEvent::WlrDcSelection(true))
+    );
+    assert!(
+        wlr_watcher
+            .data
+            .events
+            .contains(&RecordedEvent::WlrDcPrimarySelection(true))
+    );
+
+    // Local remote-to-remote paste: wlr watcher reads ext_client's clipboard!
+    let (r_local, w_local) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    wlr_watcher
+        .data
+        .last_wlr_clip_offer
+        .as_ref()
+        .unwrap()
+        .receive("text/plain".to_string(), w_local.as_fd());
+    drop(w_local);
+    h.roundtrip_dc(&mut wlr_watcher);
+    h.roundtrip_dc(&mut ext_client);
+    let (mime, send_fd) = ext_client.data.ext_dc_send_fds.pop().unwrap();
+    assert_eq!(mime, "text/plain");
+    File::from(send_fd)
+        .write_all(b"ext-dc-to-wlr-local")
+        .unwrap();
+    let mut local_got = Vec::new();
+    File::from(r_local).read_to_end(&mut local_got).unwrap();
+    assert_eq!(local_got, b"ext-dc-to-wlr-local");
+
+    // Host reads ext_client's clipboard and primary over wire Read -> Data.
+    for (kind, sel_id, tid, payload) in [
+        (
+            SelectionKind::Clipboard,
+            clip_sel_id,
+            TransferId(301),
+            &b"ext-dc-clip-wire"[..],
+        ),
+        (
+            SelectionKind::Primary,
+            prim_sel_id,
+            TransferId(302),
+            &b"ext-dc-prim-wire"[..],
+        ),
+    ] {
+        h.send_event(Event::Selection(SelectionMessage::Read {
+            kind,
+            selection_id: sel_id,
+            transfer_id: tid,
+            mime_type: "text/plain".to_string(),
+        }));
+        h.roundtrip_dc(&mut ext_client);
+        let (_, fd) = ext_client.data.ext_dc_send_fds.pop().unwrap();
+        File::from(fd).write_all(payload).unwrap();
+        assert_eq!(
+            h.recv_request_timeout(Duration::from_secs(2)),
+            Request::Selection(SelectionMessage::Data {
+                transfer_id: tid,
+                chunk: DataToTransfer::final_chunk(payload.to_vec()),
+            })
+        );
+    }
+
+    // 4. Focused regular client taking clipboard cancels ext_client's source.
+    ext_client.data.events.clear();
+    let reg_src = regular
+        .data
+        .data_device_manager
+        .as_ref()
+        .unwrap()
+        .create_data_source(&regular.qh, ());
+    reg_src.offer("text/plain".to_string());
+    regular.data_device.set_selection(Some(&reg_src), 1);
+    h.roundtrip(&mut regular);
+    h.roundtrip_dc(&mut ext_client);
+    assert!(
+        ext_client
+            .data
+            .events
+            .contains(&RecordedEvent::ExtDcSourceCancelled),
+        "replacing ext_data_control source must send cancelled"
+    );
+    h.drain_requests();
+
+    // 5. Replacing regular source from ext_client cancels regular source, and
+    //    disconnecting ext_client clears clipboard + emits wire clear + broadcasts NULL.
+    regular.data.events.clear();
+    let ext_clip_src2 = ext_client
+        .data
+        .ext_dc_manager
+        .as_ref()
+        .unwrap()
+        .create_data_source(&ext_client.qh, ());
+    ext_clip_src2.offer("text/plain".to_string());
+    ext_client
+        .ext_device
+        .as_ref()
+        .unwrap()
+        .set_selection(Some(&ext_clip_src2));
+    h.roundtrip_dc(&mut ext_client);
+    h.roundtrip(&mut regular);
+    assert!(
+        regular
+            .data
+            .events
+            .contains(&RecordedEvent::SourceCancelled),
+        "ext_data_control set_selection must cancel replaced wl_data_source"
+    );
+    regular.data.events.clear();
+    wlr_watcher.data.events.clear();
+    h.drain_requests();
+
+    // Disconnect ext_client cleanly without explicit destroy -> clears both
+    // owned Clipboard (`ext_clip_src2`) and Primary (`ext_prim_src`).
+    drop(ext_clip_src);
+    drop(ext_clip_src2);
+    drop(ext_prim_src);
+    drop(ext_client);
+    h.roundtrip(&mut regular);
+    h.roundtrip_dc(&mut wlr_watcher);
+    let clear_reqs = h.drain_requests();
+    assert!(
+        clear_reqs.iter().any(|r| matches!(
+            r,
+            Request::Selection(SelectionMessage::Offer {
+                kind: SelectionKind::Clipboard,
+                mime_types,
+                ..
+            }) if mime_types.is_empty()
+        )),
+        "disconnecting ext_data_control owner must clear Clipboard on wire: {clear_reqs:?}"
+    );
+    assert!(
+        clear_reqs.iter().any(|r| matches!(
+            r,
+            Request::Selection(SelectionMessage::Offer {
+                kind: SelectionKind::Primary,
+                mime_types,
+                ..
+            }) if mime_types.is_empty()
+        )),
+        "disconnecting ext_data_control owner must clear Primary on wire: {clear_reqs:?}"
+    );
+    assert!(
+        regular
+            .data
+            .events
+            .contains(&RecordedEvent::DeviceSelection(false))
+    );
+    assert!(
+        regular
+            .data
+            .events
+            .contains(&RecordedEvent::PrimarySelection(false))
+    );
+    assert!(
+        wlr_watcher
+            .data
+            .events
+            .contains(&RecordedEvent::WlrDcSelection(false))
+    );
+    assert!(
+        wlr_watcher
+            .data
+            .events
+            .contains(&RecordedEvent::WlrDcPrimarySelection(false))
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+#[allow(clippy::verbose_file_reads)]
+fn test_wprsd_wlr_data_control_v2_and_v1_primary_gating() {
+    let mut h = DndHarness::new(true);
+
+    let mut wlr_v2 = h.add_headless_data_control_client(false, Some(2));
+    let mut wlr_v1 = h.add_headless_data_control_client(false, Some(1));
+
+    // v2 receives both selection and primary_selection on bind; v1 receives
+    // ONLY selection and MUST NOT receive primary_selection.
+    assert_eq!(
+        wlr_v2.data.events,
+        vec![
+            RecordedEvent::WlrDcSelection(false),
+            RecordedEvent::WlrDcPrimarySelection(false),
+        ]
+    );
+    assert_eq!(
+        wlr_v1.data.events,
+        vec![RecordedEvent::WlrDcSelection(false)]
+    );
+    wlr_v2.data.events.clear();
+    wlr_v1.data.events.clear();
+
+    // v2 sets both Clipboard and Primary; v1 receives ONLY Clipboard update.
+    let clip_src = wlr_v2
+        .data
+        .wlr_dc_manager
+        .as_ref()
+        .unwrap()
+        .create_data_source(&wlr_v2.qh, ());
+    clip_src.offer("text/plain".to_string());
+    wlr_v2
+        .wlr_device
+        .as_ref()
+        .unwrap()
+        .set_selection(Some(&clip_src));
+
+    let prim_src = wlr_v2
+        .data
+        .wlr_dc_manager
+        .as_ref()
+        .unwrap()
+        .create_data_source(&wlr_v2.qh, ());
+    prim_src.offer("text/plain".to_string());
+    wlr_v2
+        .wlr_device
+        .as_ref()
+        .unwrap()
+        .set_primary_selection(Some(&prim_src));
+
+    h.roundtrip_dc(&mut wlr_v2);
+    h.roundtrip_dc(&mut wlr_v1);
+    assert!(
+        wlr_v1
+            .data
+            .events
+            .contains(&RecordedEvent::WlrDcSelection(true))
+    );
+    assert!(
+        !wlr_v1
+            .data
+            .events
+            .iter()
+            .any(|e| matches!(e, RecordedEvent::WlrDcPrimarySelection(_))),
+        "zwlr_data_control_v1 v1 client must never receive primary_selection events"
+    );
+
+    // v1 client can read Clipboard from v2 owner cleanly.
+    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    wlr_v1
+        .data
+        .last_wlr_clip_offer
+        .as_ref()
+        .unwrap()
+        .receive("text/plain".to_string(), w_fd.as_fd());
+    drop(w_fd);
+    h.roundtrip_dc(&mut wlr_v1);
+    h.roundtrip_dc(&mut wlr_v2);
+    let (_, fd) = wlr_v2.data.wlr_dc_send_fds.pop().unwrap();
+    File::from(fd).write_all(b"wlr-v2-to-v1").unwrap();
+    let mut got = Vec::new();
+    File::from(r_fd).read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"wlr-v2-to-v1");
+
+    // Explicit clear via v2 `set_selection(None)` + `set_primary_selection(None)`
+    // cancels both sources and emits wire clears.
+    wlr_v2.data.events.clear();
+    h.drain_requests();
+    wlr_v2.wlr_device.as_ref().unwrap().set_selection(None);
+    wlr_v2
+        .wlr_device
+        .as_ref()
+        .unwrap()
+        .set_primary_selection(None);
+    h.roundtrip_dc(&mut wlr_v2);
+    assert_eq!(
+        wlr_v2
+            .data
+            .events
+            .iter()
+            .filter(|e| matches!(e, RecordedEvent::WlrDcSourceCancelled))
+            .count(),
+        2
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_data_control_protocol_errors() {
+    let mut h = DndHarness::new(true);
+
+    // 1. `ext_data_control_v1`: `offer()` after `set_selection` -> InvalidOffer (1).
+    {
+        let mut bad = h.add_headless_data_control_client(true, None);
+        let src = bad
+            .data
+            .ext_dc_manager
+            .as_ref()
+            .unwrap()
+            .create_data_source(&bad.qh, ());
+        src.offer("text/plain".to_string());
+        bad.ext_device.as_ref().unwrap().set_selection(Some(&src));
+        src.offer("text/html".to_string());
+        bad.conn.flush().unwrap();
+        h.display.dispatch_clients(&mut h.state).unwrap();
+        h.display.flush_clients().unwrap();
+        let err = format!(
+            "{:?}",
+            bad.event_queue
+                .blocking_dispatch(&mut bad.data)
+                .unwrap_err()
+        );
+        assert!(
+            err.contains("InvalidOffer") || err.contains("code: 1"),
+            "expected ext InvalidOffer protocol error, got {err}"
+        );
+    }
+
+    // 2. `ext_data_control_v1`: reusing a source -> UsedSource (1).
+    {
+        let mut bad = h.add_headless_data_control_client(true, None);
+        let src = bad
+            .data
+            .ext_dc_manager
+            .as_ref()
+            .unwrap()
+            .create_data_source(&bad.qh, ());
+        src.offer("text/plain".to_string());
+        bad.ext_device.as_ref().unwrap().set_selection(Some(&src));
+        bad.ext_device
+            .as_ref()
+            .unwrap()
+            .set_primary_selection(Some(&src));
+        bad.conn.flush().unwrap();
+        h.display.dispatch_clients(&mut h.state).unwrap();
+        h.display.flush_clients().unwrap();
+        let err = format!(
+            "{:?}",
+            bad.event_queue
+                .blocking_dispatch(&mut bad.data)
+                .unwrap_err()
+        );
+        assert!(
+            err.contains("UsedSource") || err.contains("code: 1"),
+            "expected ext UsedSource protocol error, got {err}"
+        );
+    }
+
+    // 3. `zwlr_data_control_v1`: `offer()` after `set_selection` -> InvalidOffer (1)
+    //    and reusing a source -> UsedSource (1).
+    {
+        let mut bad = h.add_headless_data_control_client(false, Some(2));
+        let src = bad
+            .data
+            .wlr_dc_manager
+            .as_ref()
+            .unwrap()
+            .create_data_source(&bad.qh, ());
+        src.offer("text/plain".to_string());
+        bad.wlr_device.as_ref().unwrap().set_selection(Some(&src));
+        src.offer("text/html".to_string());
+        bad.conn.flush().unwrap();
+        h.display.dispatch_clients(&mut h.state).unwrap();
+        h.display.flush_clients().unwrap();
+        let err = format!(
+            "{:?}",
+            bad.event_queue
+                .blocking_dispatch(&mut bad.data)
+                .unwrap_err()
+        );
+        assert!(
+            err.contains("InvalidOffer") || err.contains("code: 1"),
+            "expected wlr InvalidOffer protocol error, got {err}"
+        );
+    }
+    {
+        let mut bad = h.add_headless_data_control_client(false, Some(2));
+        let src = bad
+            .data
+            .wlr_dc_manager
+            .as_ref()
+            .unwrap()
+            .create_data_source(&bad.qh, ());
+        src.offer("text/plain".to_string());
+        bad.wlr_device.as_ref().unwrap().set_selection(Some(&src));
+        bad.wlr_device.as_ref().unwrap().set_selection(Some(&src));
+        bad.conn.flush().unwrap();
+        h.display.dispatch_clients(&mut h.state).unwrap();
+        h.display.flush_clients().unwrap();
+        let err = format!(
+            "{:?}",
+            bad.event_queue
+                .blocking_dispatch(&mut bad.data)
+                .unwrap_err()
+        );
+        assert!(
+            err.contains("UsedSource") || err.contains("code: 1"),
+            "expected wlr UsedSource protocol error, got {err}"
+        );
+    }
 }

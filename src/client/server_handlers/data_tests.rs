@@ -28,6 +28,14 @@ use crossbeam_channel::Receiver;
 use nix::fcntl::OFlag;
 use nix::unistd;
 use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_device_v1 as server_ext_dc_device;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_device_v1::ExtDataControlDeviceV1 as ServerExtDcDevice;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_manager_v1 as server_ext_dc_mgr;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_manager_v1::ExtDataControlManagerV1 as ServerExtDcManager;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1 as server_ext_dc_offer;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::ExtDataControlOfferV1 as ServerExtDcOffer;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1 as server_ext_dc_source;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1 as ServerExtDcSource;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1 as server_primary_mgr;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 as ServerPrimaryManager;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1 as server_primary_device;
@@ -39,6 +47,14 @@ use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::z
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_surface::XdgSurface as ServerXdgSurface;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase as ServerXdgWmBase;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1 as server_wlr_dc_device;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1 as ServerWlrDcDevice;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1 as server_wlr_dc_mgr;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1 as ServerWlrDcManager;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_offer_v1 as server_wlr_dc_offer;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_offer_v1::ZwlrDataControlOfferV1 as ServerWlrDcOffer;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_source_v1 as server_wlr_dc_source;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_source_v1::ZwlrDataControlSourceV1 as ServerWlrDcSource;
 use smithay::reexports::wayland_server::Client as ServerClient;
 use smithay::reexports::wayland_server::DataInit;
 use smithay::reexports::wayland_server::Dispatch as ServerDispatch;
@@ -83,6 +99,8 @@ use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 
 use super::*;
 use crate::client::ClientOptions;
+use crate::selection::DataControlProtocol;
+use crate::selection::SELECTION_ECHO_MARKER_MIME;
 use crate::serialization::ClientId;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
@@ -137,6 +155,35 @@ enum HostRecordedReq {
     OfferReceive(String),
     OfferFinish,
     OfferDestroy,
+    ExtDcSetSelection {
+        has_source: bool,
+    },
+    ExtDcSetPrimarySelection {
+        has_source: bool,
+    },
+    ExtDcSourceOffer(String),
+    ExtDcSourceDestroy,
+    ExtDcOfferDestroy,
+    ExtDcDeviceDestroy,
+    WlrDcSetSelection {
+        has_source: bool,
+    },
+    WlrDcSetPrimarySelection {
+        has_source: bool,
+    },
+    WlrDcSourceOffer(String),
+    WlrDcSourceDestroy,
+    WlrDcOfferDestroy,
+    WlrDcDeviceDestroy,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostDataControlMode {
+    None,
+    ExtV1,
+    WlrV2,
+    WlrV1,
+    BothExtAndWlr,
 }
 
 #[derive(Default)]
@@ -145,11 +192,17 @@ struct MockHostState {
     pointer: Option<ServerWlPointer>,
     data_device: Option<ServerWlDataDevice>,
     primary_device: Option<ServerPrimaryDevice>,
+    ext_dc_device: Option<ServerExtDcDevice>,
+    wlr_dc_device: Option<ServerWlrDcDevice>,
     surfaces: Vec<ServerWlSurface>,
     last_source: Option<ServerWlDataSource>,
     last_primary_source: Option<ServerPrimarySource>,
+    last_ext_dc_source: Option<ServerExtDcSource>,
+    last_wlr_dc_source: Option<ServerWlrDcSource>,
     receive_fds: Vec<(String, OwnedFd)>,
     primary_receive_fds: Vec<(String, OwnedFd)>,
+    ext_dc_receive_fds: Vec<(String, OwnedFd)>,
+    wlr_dc_receive_fds: Vec<(String, OwnedFd)>,
     reqs: Vec<HostRecordedReq>,
 }
 
@@ -624,6 +677,226 @@ impl ServerDispatch<ServerWlDataOffer, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ServerExtDcManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerExtDcManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerExtDcManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerExtDcManager,
+        request: server_ext_dc_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_ext_dc_mgr::Request::CreateDataSource { id } => {
+                state.last_ext_dc_source = Some(data_init.init(id, ()));
+            },
+            server_ext_dc_mgr::Request::GetDataDevice { id, .. } => {
+                state.ext_dc_device = Some(data_init.init(id, ()));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerExtDcSource, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerExtDcSource,
+        request: server_ext_dc_source::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_ext_dc_source::Request::Offer { mime_type } => {
+                state
+                    .reqs
+                    .push(HostRecordedReq::ExtDcSourceOffer(mime_type));
+            },
+            server_ext_dc_source::Request::Destroy => {
+                state.reqs.push(HostRecordedReq::ExtDcSourceDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerExtDcDevice, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerExtDcDevice,
+        request: server_ext_dc_device::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_ext_dc_device::Request::SetSelection { source } => {
+                state.reqs.push(HostRecordedReq::ExtDcSetSelection {
+                    has_source: source.is_some(),
+                });
+            },
+            server_ext_dc_device::Request::SetPrimarySelection { source } => {
+                state.reqs.push(HostRecordedReq::ExtDcSetPrimarySelection {
+                    has_source: source.is_some(),
+                });
+            },
+            server_ext_dc_device::Request::Destroy => {
+                state.reqs.push(HostRecordedReq::ExtDcDeviceDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerExtDcOffer, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerExtDcOffer,
+        request: server_ext_dc_offer::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_ext_dc_offer::Request::Receive { mime_type, fd } => {
+                state.ext_dc_receive_fds.push((mime_type, fd));
+            },
+            server_ext_dc_offer::Request::Destroy => {
+                state.reqs.push(HostRecordedReq::ExtDcOfferDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl GlobalDispatch<ServerWlrDcManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerWlrDcManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerWlrDcManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerWlrDcManager,
+        request: server_wlr_dc_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_wlr_dc_mgr::Request::CreateDataSource { id } => {
+                state.last_wlr_dc_source = Some(data_init.init(id, ()));
+            },
+            server_wlr_dc_mgr::Request::GetDataDevice { id, .. } => {
+                state.wlr_dc_device = Some(data_init.init(id, ()));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerWlrDcSource, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerWlrDcSource,
+        request: server_wlr_dc_source::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_wlr_dc_source::Request::Offer { mime_type } => {
+                state
+                    .reqs
+                    .push(HostRecordedReq::WlrDcSourceOffer(mime_type));
+            },
+            server_wlr_dc_source::Request::Destroy => {
+                state.reqs.push(HostRecordedReq::WlrDcSourceDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerWlrDcDevice, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerWlrDcDevice,
+        request: server_wlr_dc_device::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_wlr_dc_device::Request::SetSelection { source } => {
+                state.reqs.push(HostRecordedReq::WlrDcSetSelection {
+                    has_source: source.is_some(),
+                });
+            },
+            server_wlr_dc_device::Request::SetPrimarySelection { source } => {
+                state.reqs.push(HostRecordedReq::WlrDcSetPrimarySelection {
+                    has_source: source.is_some(),
+                });
+            },
+            server_wlr_dc_device::Request::Destroy => {
+                state.reqs.push(HostRecordedReq::WlrDcDeviceDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerWlrDcOffer, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerWlrDcOffer,
+        request: server_wlr_dc_offer::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_wlr_dc_offer::Request::Receive { mime_type, fd } => {
+                state.wlr_dc_receive_fds.push((mime_type, fd));
+            },
+            server_wlr_dc_offer::Request::Destroy => {
+                state.reqs.push(HostRecordedReq::WlrDcOfferDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
 struct ClientDndHarness {
     display: Display<MockHostState>,
     host: MockHostState,
@@ -635,7 +908,7 @@ struct ClientDndHarness {
 }
 
 impl ClientDndHarness {
-    fn new() -> Self {
+    fn new_with_data_control(data_control_mode: HostDataControlMode) -> Self {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
         dh.create_global::<MockHostState, ServerWlShm, _>(1, ());
@@ -644,6 +917,22 @@ impl ClientDndHarness {
         dh.create_global::<MockHostState, ServerXdgWmBase, _>(2, ());
         dh.create_global::<MockHostState, ServerWlDataDeviceManager, _>(3, ());
         dh.create_global::<MockHostState, ServerPrimaryManager, _>(1, ());
+        match data_control_mode {
+            HostDataControlMode::None => {},
+            HostDataControlMode::ExtV1 => {
+                dh.create_global::<MockHostState, ServerExtDcManager, _>(1, ());
+            },
+            HostDataControlMode::WlrV2 => {
+                dh.create_global::<MockHostState, ServerWlrDcManager, _>(2, ());
+            },
+            HostDataControlMode::WlrV1 => {
+                dh.create_global::<MockHostState, ServerWlrDcManager, _>(1, ());
+            },
+            HostDataControlMode::BothExtAndWlr => {
+                dh.create_global::<MockHostState, ServerWlrDcManager, _>(2, ());
+                dh.create_global::<MockHostState, ServerExtDcManager, _>(1, ());
+            },
+        }
         dh.create_global::<MockHostState, ServerWlSeat, _>(7, ());
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -702,6 +991,10 @@ impl ClientDndHarness {
         harness.drain_events();
         harness.host.reqs.clear();
         harness
+    }
+
+    fn new() -> Self {
+        Self::new_with_data_control(HostDataControlMode::None)
     }
 
     fn sync(&mut self) {
@@ -771,6 +1064,37 @@ impl ClientDndHarness {
             .create_resource::<ServerWlDataOffer, _, MockHostState>(&self.display.handle(), 3, ())
             .unwrap();
         self.host.data_device.as_ref().unwrap().data_offer(&offer);
+        offer
+    }
+
+    fn create_host_primary_offer(&self) -> ServerPrimaryOffer {
+        let client = self.host.client.as_ref().unwrap();
+        let offer = client
+            .create_resource::<ServerPrimaryOffer, _, MockHostState>(&self.display.handle(), 1, ())
+            .unwrap();
+        self.host
+            .primary_device
+            .as_ref()
+            .unwrap()
+            .data_offer(&offer);
+        offer
+    }
+
+    fn create_host_ext_dc_offer(&self) -> ServerExtDcOffer {
+        let client = self.host.client.as_ref().unwrap();
+        let offer = client
+            .create_resource::<ServerExtDcOffer, _, MockHostState>(&self.display.handle(), 1, ())
+            .unwrap();
+        self.host.ext_dc_device.as_ref().unwrap().data_offer(&offer);
+        offer
+    }
+
+    fn create_host_wlr_dc_offer(&self) -> ServerWlrDcOffer {
+        let client = self.host.client.as_ref().unwrap();
+        let offer = client
+            .create_resource::<ServerWlrDcOffer, _, MockHostState>(&self.display.handle(), 1, ())
+            .unwrap();
+        self.host.wlr_dc_device.as_ref().unwrap().data_offer(&offer);
         offer
     }
 
@@ -1517,4 +1841,402 @@ fn test_wprsc_selection_serial_forwarding_and_repeated_offers() {
     assert_eq!(primary_serials, vec![888, 200]);
     assert_eq!(h.client.input.last_implicit_grab_serial, Some(100));
     assert_eq!(h.client.input.last_mouse_down_serial, Some(200));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+#[allow(clippy::verbose_file_reads)]
+fn test_wprsc_ext_data_control_background_sync_echo_dedup_and_finished_fallback() {
+    // Ext-only host also binds `ExtV1`.
+    {
+        let ext_only = ClientDndHarness::new_with_data_control(HostDataControlMode::ExtV1);
+        assert_eq!(
+            ext_only.client.active_data_control_protocol(),
+            Some(DataControlProtocol::ExtV1)
+        );
+        assert!(ext_only.host.ext_dc_device.is_some());
+    }
+
+    // Host advertises BOTH `zwlr_data_control_v1` v2 and `ext_data_control_v1`
+    // v1 -> `wprsc` must select `ExtV1` exclusively.
+    let mut h = ClientDndHarness::new_with_data_control(HostDataControlMode::BothExtAndWlr);
+    assert_eq!(
+        h.client.active_data_control_protocol(),
+        Some(DataControlProtocol::ExtV1)
+    );
+    assert!(h.host.ext_dc_device.is_some());
+    assert!(
+        h.host.wlr_dc_device.is_none(),
+        "wprsc must not bind zwlr_data_control_v1 when ext_data_control_v1 is present"
+    );
+    // Verify zero input serials exist!
+    assert_eq!(h.client.input.last_implicit_grab_serial, None);
+    assert_eq!(h.client.input.last_mouse_down_serial, None);
+
+    // 1. Remote Clipboard & Primary Offers with `serial: None` install on host
+    //    `ext_data_control_device_v1` with zero focus/serials and zero calls to
+    //    `wl_data_device.set_selection` / `zwp_primary_selection_device_v1`.
+    h.client.handle_request(RecvType::Object(Request::Selection(
+        SelectionMessage::Offer {
+            kind: SelectionKind::Clipboard,
+            selection_id: SelectionId(10),
+            serial: None,
+            mime_types: vec!["text/plain".to_string()],
+        },
+    )));
+    h.client.handle_request(RecvType::Object(Request::Selection(
+        SelectionMessage::Offer {
+            kind: SelectionKind::Primary,
+            selection_id: SelectionId(11),
+            serial: None,
+            mime_types: vec!["text/plain;charset=utf-8".to_string()],
+        },
+    )));
+    h.sync();
+
+    assert!(
+        h.host
+            .reqs
+            .contains(&HostRecordedReq::ExtDcSetSelection { has_source: true })
+    );
+    assert!(
+        h.host
+            .reqs
+            .contains(&HostRecordedReq::ExtDcSetPrimarySelection { has_source: true })
+    );
+    assert!(h.host.reqs.contains(&HostRecordedReq::ExtDcSourceOffer(
+        SELECTION_ECHO_MARKER_MIME.to_string()
+    )));
+    assert!(
+        !h.host.reqs.iter().any(|r| matches!(
+            r,
+            HostRecordedReq::SetSelection { .. } | HostRecordedReq::PrimarySetSelection { .. }
+        )),
+        "active ext_data_control must not use wl_data_device / primary_selection set_selection"
+    );
+
+    // Host reads Primary from the active `ext_data_control_source_v1`.
+    let primary_src = h.host.last_ext_dc_source.clone().unwrap();
+    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    primary_src.send("text/plain;charset=utf-8".to_string(), w_fd.as_fd());
+    drop(w_fd);
+    h.sync();
+    let read_tid = match h.drain_events().as_slice() {
+        [
+            Event::Selection(SelectionMessage::Read {
+                kind: SelectionKind::Primary,
+                selection_id: SelectionId(11),
+                transfer_id,
+                mime_type,
+            }),
+        ] => {
+            assert_eq!(mime_type, "text/plain;charset=utf-8");
+            *transfer_id
+        },
+        other => panic!("expected Primary Read, got {other:?}"),
+    };
+    h.client.handle_request(RecvType::Object(Request::Selection(
+        SelectionMessage::Data {
+            transfer_id: read_tid,
+            chunk: DataToTransfer::final_chunk(b"remote-prim-bg".to_vec()),
+        },
+    )));
+    let mut got = Vec::new();
+    File::from(r_fd).read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"remote-prim-bg");
+
+    // Clearing peer Primary sends `set_primary_selection(None)` without serial.
+    h.host.reqs.clear();
+    h.client.handle_request(RecvType::Object(Request::Selection(
+        SelectionMessage::Offer {
+            kind: SelectionKind::Primary,
+            selection_id: SelectionId(12),
+            serial: None,
+            mime_types: Vec::new(),
+        },
+    )));
+    h.sync();
+    assert!(
+        h.host
+            .reqs
+            .contains(&HostRecordedReq::ExtDcSetPrimarySelection { has_source: false })
+    );
+    assert!(h.host.reqs.contains(&HostRecordedReq::ExtDcSourceDestroy));
+
+    // 2. Echo suppression on `ext_data_control_device_v1`: offer carrying
+    //    `_wprs_marker` is ignored and immediately destroyed.
+    h.host.reqs.clear();
+    let ext_dev = h.host.ext_dc_device.clone().unwrap();
+    let echo_offer = h.create_host_ext_dc_offer();
+    echo_offer.offer("text/plain".to_string());
+    echo_offer.offer(SELECTION_ECHO_MARKER_MIME.to_string());
+    ext_dev.selection(Some(&echo_offer));
+    h.sync();
+    assert!(h.drain_events().is_empty());
+    assert!(h.host.reqs.contains(&HostRecordedReq::ExtDcOfferDestroy));
+
+    // 3. Duplicate suppression: `wl_data_device.selection` and
+    //    `zwp_primary_selection_device_v1.selection` are suppressed while
+    //    `ext_data_control_v1` owns Clipboard and Primary.
+    let dd = h.host.data_device.clone().unwrap();
+    let pd = h.host.primary_device.clone().unwrap();
+    let dup_clip = h.create_host_offer();
+    dup_clip.offer("text/plain".to_string());
+    dd.selection(Some(&dup_clip));
+    let dup_prim = h.create_host_primary_offer();
+    dup_prim.offer("text/plain".to_string());
+    pd.selection(Some(&dup_prim));
+    h.sync();
+    assert!(
+        h.drain_events().is_empty(),
+        "wl_data_device / primary_selection offers must be suppressed while ext_data_control is active"
+    );
+
+    // 4. Host sets real Clipboard + Primary via `ext_data_control_device_v1` ->
+    //    forwarded once and readable via `ext_data_control_offer_v1.receive`.
+    let host_clip = h.create_host_ext_dc_offer();
+    host_clip.offer("text/plain".to_string());
+    ext_dev.selection(Some(&host_clip));
+    let host_prim = h.create_host_ext_dc_offer();
+    host_prim.offer("text/html".to_string());
+    ext_dev.primary_selection(Some(&host_prim));
+    h.sync();
+    let host_events = h.drain_events();
+    assert_eq!(host_events.len(), 2);
+    let clip_id = match &host_events[0] {
+        Event::Selection(SelectionMessage::Offer {
+            kind: SelectionKind::Clipboard,
+            selection_id,
+            mime_types,
+            ..
+        }) => {
+            assert_eq!(mime_types, &vec!["text/plain".to_string()]);
+            *selection_id
+        },
+        other => panic!("expected Clipboard Offer, got {other:?}"),
+    };
+    assert!(matches!(
+        &host_events[1],
+        Event::Selection(SelectionMessage::Offer {
+            kind: SelectionKind::Primary,
+            mime_types,
+            ..
+        }) if mime_types == &vec!["text/html".to_string()]
+    ));
+
+    h.client.handle_request(RecvType::Object(Request::Selection(
+        SelectionMessage::Read {
+            kind: SelectionKind::Clipboard,
+            selection_id: clip_id,
+            transfer_id: TransferId(51),
+            mime_type: "text/plain".to_string(),
+        },
+    )));
+    h.sync();
+    let (mime, fd) = h.host.ext_dc_receive_fds.pop().unwrap();
+    assert_eq!(mime, "text/plain");
+    File::from(fd).write_all(b"host-ext-dc-bytes").unwrap();
+    assert_eq!(
+        h.recv_event_timeout(Duration::from_secs(2)),
+        Event::Selection(SelectionMessage::Data {
+            transfer_id: TransferId(51),
+            chunk: DataToTransfer::final_chunk(b"host-ext-dc-bytes".to_vec()),
+        })
+    );
+
+    // 5. Revocation via `finished`: destroys device, clears/re-imports from
+    //    fallback devices, and falls back to `wl_data_device` + primary!
+    h.host.reqs.clear();
+    ext_dev.finished();
+    h.sync();
+    assert_eq!(h.client.active_data_control_protocol(), None);
+    assert!(h.host.reqs.contains(&HostRecordedReq::ExtDcDeviceDestroy));
+    h.drain_events();
+
+    // Now `wl_data_device.selection` is active again!
+    let fallback_clip = h.create_host_offer();
+    fallback_clip.offer("text/x-fallback".to_string());
+    dd.selection(Some(&fallback_clip));
+    h.sync();
+    assert!(matches!(
+        h.drain_events().as_slice(),
+        [Event::Selection(SelectionMessage::Offer {
+            kind: SelectionKind::Clipboard,
+            mime_types,
+            ..
+        })] if mime_types == &vec!["text/x-fallback".to_string()]
+    ));
+
+    // And outbound remote Offer now uses `wl_data_device.set_selection` with serial.
+    h.host.reqs.clear();
+    h.client.input.last_implicit_grab_serial = Some(77);
+    h.client.handle_request(RecvType::Object(Request::Selection(
+        SelectionMessage::Offer {
+            kind: SelectionKind::Clipboard,
+            selection_id: SelectionId(99),
+            serial: None,
+            mime_types: vec!["text/plain".to_string()],
+        },
+    )));
+    h.sync();
+    assert!(h.host.reqs.contains(&HostRecordedReq::SetSelection {
+        has_source: true,
+        serial: 77,
+    }));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+#[allow(clippy::verbose_file_reads)]
+fn test_wprsc_wlr_data_control_v2_and_v1_primary_fallback() {
+    // Subcase A: `zwlr_data_control_v1` v2 handles both Clipboard and Primary
+    // with zero input serials.
+    {
+        let mut h = ClientDndHarness::new_with_data_control(HostDataControlMode::WlrV2);
+        assert_eq!(
+            h.client.active_data_control_protocol(),
+            Some(DataControlProtocol::WlrV2)
+        );
+        assert!(h.host.wlr_dc_device.is_some());
+        assert_eq!(h.client.input.last_implicit_grab_serial, None);
+
+        h.client.handle_request(RecvType::Object(Request::Selection(
+            SelectionMessage::Offer {
+                kind: SelectionKind::Clipboard,
+                selection_id: SelectionId(1),
+                serial: None,
+                mime_types: vec!["text/plain".to_string()],
+            },
+        )));
+        h.client.handle_request(RecvType::Object(Request::Selection(
+            SelectionMessage::Offer {
+                kind: SelectionKind::Primary,
+                selection_id: SelectionId(2),
+                serial: None,
+                mime_types: vec!["text/plain".to_string()],
+            },
+        )));
+        h.sync();
+        assert!(
+            h.host
+                .reqs
+                .contains(&HostRecordedReq::WlrDcSetSelection { has_source: true })
+        );
+        assert!(
+            h.host
+                .reqs
+                .contains(&HostRecordedReq::WlrDcSetPrimarySelection { has_source: true })
+        );
+
+        // Host offers via wlr v2 and serves reads.
+        let wlr_dev = h.host.wlr_dc_device.clone().unwrap();
+        let offer = h.create_host_wlr_dc_offer();
+        offer.offer("text/plain".to_string());
+        wlr_dev.primary_selection(Some(&offer));
+        h.sync();
+        let prim_id = match h.drain_events().as_slice() {
+            [
+                Event::Selection(SelectionMessage::Offer {
+                    kind: SelectionKind::Primary,
+                    selection_id,
+                    ..
+                }),
+            ] => *selection_id,
+            other => panic!("expected Primary Offer, got {other:?}"),
+        };
+        h.client.handle_request(RecvType::Object(Request::Selection(
+            SelectionMessage::Read {
+                kind: SelectionKind::Primary,
+                selection_id: prim_id,
+                transfer_id: TransferId(15),
+                mime_type: "text/plain".to_string(),
+            },
+        )));
+        h.sync();
+        let (_, fd) = h.host.wlr_dc_receive_fds.pop().unwrap();
+        File::from(fd).write_all(b"wlr-v2-prim").unwrap();
+        assert_eq!(
+            h.recv_event_timeout(Duration::from_secs(2)),
+            Event::Selection(SelectionMessage::Data {
+                transfer_id: TransferId(15),
+                chunk: DataToTransfer::final_chunk(b"wlr-v2-prim".to_vec()),
+            })
+        );
+    }
+
+    // Subcase B: `zwlr_data_control_v1` v1 handles Clipboard without serials
+    // while keeping `zwp_primary_selection_device_v1` active for Primary!
+    {
+        let mut h = ClientDndHarness::new_with_data_control(HostDataControlMode::WlrV1);
+        assert_eq!(
+            h.client.active_data_control_protocol(),
+            Some(DataControlProtocol::WlrV1)
+        );
+        assert_eq!(h.client.input.last_implicit_grab_serial, None);
+
+        // Clipboard uses wlr v1 without serial; duplicate wl_data_device
+        // clipboard offers are suppressed.
+        h.client.handle_request(RecvType::Object(Request::Selection(
+            SelectionMessage::Offer {
+                kind: SelectionKind::Clipboard,
+                selection_id: SelectionId(1),
+                serial: None,
+                mime_types: vec!["text/plain".to_string()],
+            },
+        )));
+        h.sync();
+        assert!(
+            h.host
+                .reqs
+                .contains(&HostRecordedReq::WlrDcSetSelection { has_source: true })
+        );
+
+        let dd = h.host.data_device.clone().unwrap();
+        let dup_clip = h.create_host_offer();
+        dup_clip.offer("text/plain".to_string());
+        dd.selection(Some(&dup_clip));
+        h.sync();
+        assert!(
+            h.drain_events().is_empty(),
+            "wl_data_device clipboard must be suppressed on wlr v1"
+        );
+
+        // Primary STILL flows via `zwp_primary_selection_device_v1` (inbound AND outbound)!
+        let pd = h.host.primary_device.clone().unwrap();
+        let prim_offer = h.create_host_primary_offer();
+        prim_offer.offer("text/x-primary-v1-fallback".to_string());
+        pd.selection(Some(&prim_offer));
+        h.sync();
+        assert!(matches!(
+            h.drain_events().as_slice(),
+            [Event::Selection(SelectionMessage::Offer {
+                kind: SelectionKind::Primary,
+                mime_types,
+                ..
+            })] if mime_types == &vec!["text/x-primary-v1-fallback".to_string()]
+        ));
+
+        h.host.reqs.clear();
+        h.client.input.last_mouse_down_serial = Some(55);
+        h.client.handle_request(RecvType::Object(Request::Selection(
+            SelectionMessage::Offer {
+                kind: SelectionKind::Primary,
+                selection_id: SelectionId(2),
+                serial: None,
+                mime_types: vec!["text/plain".to_string()],
+            },
+        )));
+        h.sync();
+        assert!(h.host.reqs.contains(&HostRecordedReq::PrimarySetSelection {
+            has_source: true,
+            serial: 55,
+        }));
+        assert!(
+            !h.host
+                .reqs
+                .iter()
+                .any(|r| matches!(r, HostRecordedReq::WlrDcSetPrimarySelection { .. })),
+            "wlr v1 must never send set_primary_selection"
+        );
+    }
 }

@@ -287,12 +287,13 @@ pub struct E2eHarness {
     // Drop order matters:
     // 1. `client` drops FIRST while `server` is still alive so `wprsc`'s
     //    `Serializer::drop` shuts down its client socket cleanly.
-    // 2. `app` closes its Wayland socket to `wprsd`.
+    // 2. `app` and `extra_apps` close their Wayland sockets to `wprsd`.
     // 3. `server` tears down `wprsd` and wakes `accept_loop`.
     // 4. `host_client` and `host` tear down the mock host display.
     // 5. `temp_dir` removes the socket directory last.
     pub client: Option<WprscNode>,
     pub app: RemoteApp,
+    pub extra_apps: Vec<RemoteApp>,
     pub server: WprsdNode,
     pub host_client: Option<Client>,
     pub host: MockHost,
@@ -300,7 +301,12 @@ pub struct E2eHarness {
 }
 
 impl E2eHarness {
-    pub fn new(tag: &str, options: ClientOptions) -> Self {
+    fn with_mock_host_focus(
+        tag: &str,
+        options: ClientOptions,
+        mut host: MockHost,
+        focus_host_data_device: bool,
+    ) -> Self {
         let temp_dir = TempSocketDir::new(tag);
         let socket_path = temp_dir.path().join("wprs.sock");
         let server = WprsdNode::new(socket_path.clone());
@@ -310,18 +316,18 @@ impl E2eHarness {
         server.insert_app_client(server_app_sock);
         let app = RemoteApp::from_socket(client_app_sock, temp_dir.path().to_path_buf());
 
-        let mut host = MockHost::new();
         let (client, host_client) = WprscNode::connect(&socket_path, &mut host, options);
 
         let mut harness = Self {
             client: Some(client),
             app,
+            extra_apps: Vec::new(),
             server,
             host,
             host_client: Some(host_client),
             temp_dir,
         };
-        harness.wait_for_session_ready();
+        harness.wait_for_session_ready(focus_host_data_device);
         harness.pump_until(DEFAULT_TIMEOUT, "remote app initial globals", |h| {
             h.app.state.is_ready()
         });
@@ -329,16 +335,46 @@ impl E2eHarness {
         harness
     }
 
-    pub fn with_default_options(tag: &str) -> Self {
-        Self::new(
-            tag,
-            ClientOptions {
-                title_prefix: String::new(),
-            },
-        )
+    pub fn with_mock_host(tag: &str, options: ClientOptions, host: MockHost) -> Self {
+        Self::with_mock_host_focus(tag, options, host, true)
     }
 
-    fn wait_for_session_ready(&mut self) {
+    pub fn with_unfocused_mock_host(tag: &str, options: ClientOptions, host: MockHost) -> Self {
+        Self::with_mock_host_focus(tag, options, host, false)
+    }
+
+    pub fn focus_host_data_device(&mut self) {
+        let host_client = self.host_client.clone();
+        self.host.set_data_device_focus(host_client);
+        self.pump_once();
+    }
+
+    pub fn add_extra_remote_app(&mut self) -> usize {
+        let (server_app_sock, client_app_sock) =
+            UnixStream::pair().expect("Failed to create UnixStream pair for extra app <-> wprsd.");
+        self.server.insert_app_client(server_app_sock);
+        let extra = RemoteApp::from_socket(client_app_sock, self.temp_dir.path().to_path_buf());
+        let idx = self.extra_apps.len();
+        self.extra_apps.push(extra);
+        self.pump_until(DEFAULT_TIMEOUT, "extra remote app initial globals", |h| {
+            h.extra_apps[idx].state.is_ready()
+        });
+        let done = self.extra_apps[idx].start_sync();
+        self.pump_until(DEFAULT_TIMEOUT, "extra remote app wl_display.sync", |_| {
+            done.load(Ordering::Acquire)
+        });
+        idx
+    }
+
+    pub fn new(tag: &str, options: ClientOptions) -> Self {
+        Self::with_mock_host(tag, options, MockHost::new())
+    }
+
+    pub fn with_default_options(tag: &str) -> Self {
+        Self::new(tag, ClientOptions::default())
+    }
+
+    fn wait_for_session_ready(&mut self, focus_host_data_device: bool) {
         self.pump_until(
             DEFAULT_TIMEOUT,
             "wprsc <-> wprsd handshake and host seat/output sync",
@@ -350,13 +386,18 @@ impl E2eHarness {
                     && h.host.client_has_bound_seat_devices()
             },
         );
-        let host_client = self.host_client.clone();
-        self.host.set_data_device_focus(host_client);
-        self.pump_once();
+        if focus_host_data_device {
+            let host_client = self.host_client.clone();
+            self.host.set_data_device_focus(host_client);
+            self.pump_once();
+        }
     }
 
     pub fn pump_once(&mut self) {
         self.app.pump();
+        for extra in &mut self.extra_apps {
+            extra.pump();
+        }
         self.server.pump();
         if let Some(client) = &mut self.client {
             client.pump();
@@ -367,6 +408,9 @@ impl E2eHarness {
         }
         self.server.pump();
         self.app.pump();
+        for extra in &mut self.extra_apps {
+            extra.pump();
+        }
     }
 
     pub fn pump_until(
@@ -429,6 +473,6 @@ impl E2eHarness {
         let (client, host_client) = WprscNode::connect(&socket_path, &mut self.host, options);
         self.client = Some(client);
         self.host_client = Some(host_client);
-        self.wait_for_session_ready();
+        self.wait_for_session_ready(true);
     }
 }

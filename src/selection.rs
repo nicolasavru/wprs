@@ -70,6 +70,68 @@ pub fn resolve_selection_serial(
     })
 }
 
+/// Host compositor data-control protocol selected for background selection
+/// synchronization without focus or input serials.
+#[derive(Debug, Copy, Clone, Hash, Eq, PartialEq)]
+pub enum DataControlProtocol {
+    /// `ext_data_control_v1` (supports clipboard and primary selection).
+    ExtV1,
+    /// `zwlr_data_control_v1` v2 (supports clipboard and primary selection).
+    WlrV2,
+    /// `zwlr_data_control_v1` v1 (supports clipboard only; primary selection
+    /// falls back to `zwp_primary_selection_device_v1`).
+    WlrV1,
+}
+
+impl DataControlProtocol {
+    /// Selects the highest-priority host data-control protocol from the
+    /// advertised global versions of `ext_data_control_manager_v1` and
+    /// `zwlr_data_control_manager_v1`.
+    ///
+    /// Priority: `ext_data_control_v1` > `zwlr_data_control_v1` v2 >
+    /// `zwlr_data_control_v1` v1 > `None` (`wl_data_device` fallback).
+    pub const fn select(ext_version: Option<u32>, wlr_version: Option<u32>) -> Option<Self> {
+        if let Some(version) = ext_version
+            && version >= 1
+        {
+            return Some(Self::ExtV1);
+        }
+        match wlr_version {
+            Some(version) if version >= 2 => Some(Self::WlrV2),
+            Some(1) => Some(Self::WlrV1),
+            _ => None,
+        }
+    }
+
+    /// Returns whether this data-control protocol manages `kind`.
+    pub const fn handles(self, kind: SelectionKind) -> bool {
+        match (self, kind) {
+            (Self::ExtV1 | Self::WlrV2, SelectionKind::Clipboard | SelectionKind::Primary) => true,
+            (Self::WlrV1, SelectionKind::Clipboard) => true,
+            (Self::WlrV1, SelectionKind::Primary) => false,
+        }
+    }
+}
+
+/// Active host selection transport backend for a single [`SelectionKind`].
+#[derive(Debug, Copy, Clone, Hash, Eq, PartialEq)]
+pub enum HostSelectionBackend {
+    DataControl(DataControlProtocol),
+    DataDevice,
+}
+
+/// Resolves which host backend owns `kind` given the seat's active
+/// (non-revoked) data-control protocol.
+pub const fn active_selection_backend(
+    active_data_control: Option<DataControlProtocol>,
+    kind: SelectionKind,
+) -> HostSelectionBackend {
+    match active_data_control {
+        Some(protocol) if protocol.handles(kind) => HostSelectionBackend::DataControl(protocol),
+        _ => HostSelectionBackend::DataDevice,
+    }
+}
+
 /// Active ownership of a single [`SelectionKind`] slot.
 #[derive(Debug, Default)]
 pub enum SelectionOwner<L, P> {

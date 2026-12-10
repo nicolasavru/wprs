@@ -30,7 +30,6 @@ use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::compositor::FrameCallbackData;
 use smithay_client_toolkit::compositor::Surface;
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
-use smithay_client_toolkit::data_device_manager::WritePipe;
 use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
 use smithay_client_toolkit::data_device_manager::data_offer::DragOffer;
 use smithay_client_toolkit::data_device_manager::data_offer::SelectionOffer;
@@ -48,9 +47,12 @@ use smithay_client_toolkit::reexports::client::globals::GlobalList;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataDevice;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform;
+use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
+use smithay_client_toolkit::reexports::protocols::ext::data_control::v1::client::ext_data_control_source_v1::ExtDataControlSourceV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+use smithay_client_toolkit::reexports::protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1::ZwlrDataControlSourceV1;
 use smithay_client_toolkit::registry::RegistryState;
 use smithay_client_toolkit::registry::SimpleGlobal;
 use smithay_client_toolkit::seat::SeatState;
@@ -70,7 +72,9 @@ use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
 use crate::selection;
 use crate::selection::ClearOutcome;
+use crate::selection::DataControlProtocol;
 use crate::selection::SelectionCoordinator;
+use crate::selection::SelectionOwner;
 use crate::selection::SetLocalOutcome;
 use crate::serialization::Capabilities;
 use crate::serialization::ClientId;
@@ -92,6 +96,7 @@ use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::vec4u8::Vec4u8s;
 
+mod data_control;
 pub mod proto_conv;
 pub mod server_handlers;
 pub mod smithay_handlers;
@@ -100,6 +105,10 @@ mod subsurface;
 mod tests;
 mod xdg_shell;
 
+use data_control::HostDataControlDevice;
+use data_control::HostDataControlManager;
+use data_control::HostDataControlOffer;
+use data_control::HostDataControlSource;
 use proto_conv::IntoSctk;
 use proto_conv::RegionExt;
 use smithay_handlers::SubCompositorData;
@@ -109,6 +118,7 @@ use xdg_shell::RemoteXdgToplevel;
 
 type ObjectBimap = BiMap<ClientSurface, SctkObjectId>;
 
+#[derive(Default)]
 pub struct ClientOptions {
     pub title_prefix: String,
 }
@@ -152,6 +162,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) wp_viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
     pub(crate) data_device_manager_state: DataDeviceManagerState,
     pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
+    pub(crate) data_control_manager: Option<HostDataControlManager>,
 }
 
 impl WaylandGlobals {
@@ -178,6 +189,7 @@ impl WaylandGlobals {
                 .context(loc!(), "primary selection manager is not available")
                 .warn(loc!())
                 .ok(),
+            data_control_manager: HostDataControlManager::bind(globals, qh),
         })
     }
 }
@@ -185,7 +197,7 @@ impl WaylandGlobals {
 /// Host seat objects, input serials, and pressed pointer button state.
 #[derive(Default)]
 pub(crate) struct InputState {
-    pub(crate) seat_objects: Vec<SeatObject<ThemedPointer>>,
+    pub(crate) seat_objects: Vec<SeatObject<ThemedPointer, HostDataControlDevice>>,
     pub(crate) last_enter_serial: u32,
     pub(crate) last_implicit_grab_serial: Option<u32>,
     pub(crate) last_mouse_down_serial: Option<u32>,
@@ -222,13 +234,19 @@ impl InputState {
 pub(crate) enum HostSelectionOffer {
     Clipboard(SelectionOffer),
     Primary(PrimarySelectionOffer),
+    DataControl(HostDataControlOffer),
 }
 
 impl HostSelectionOffer {
+    pub(crate) fn is_data_control(&self) -> bool {
+        matches!(self, Self::DataControl(_))
+    }
+
     pub(crate) fn receive(&self, mime_type: String) -> Option<OwnedFd> {
         match self {
             Self::Clipboard(offer) => offer.receive(mime_type).ok().map(OwnedFd::from),
             Self::Primary(offer) => offer.receive(mime_type).ok().map(OwnedFd::from),
+            Self::DataControl(offer) => offer.receive(mime_type),
         }
     }
 }
@@ -238,15 +256,28 @@ impl HostSelectionOffer {
 pub(crate) enum HostSelectionSource {
     Clipboard(CopyPasteSource),
     Primary(PrimarySelectionSource),
+    DataControl(HostDataControlSource),
 }
 
 impl HostSelectionSource {
+    pub(crate) fn is_data_control(&self) -> bool {
+        matches!(self, Self::DataControl(_))
+    }
+
     pub(crate) fn matches_data_source(&self, source: &WlDataSource) -> bool {
         matches!(self, Self::Clipboard(s) if s.inner() == source)
     }
 
     pub(crate) fn matches_primary_source(&self, source: &ZwpPrimarySelectionSourceV1) -> bool {
         matches!(self, Self::Primary(s) if s.inner() == source)
+    }
+
+    pub(crate) fn matches_ext_data_control(&self, source: &ExtDataControlSourceV1) -> bool {
+        matches!(self, Self::DataControl(s) if s.matches_ext(source))
+    }
+
+    pub(crate) fn matches_wlr_data_control(&self, source: &ZwlrDataControlSourceV1) -> bool {
+        matches!(self, Self::DataControl(s) if s.matches_wlr(source))
     }
 }
 
@@ -358,7 +389,7 @@ impl WprsClientState {
         let pool = SlotPool::new(3840 * 2160, &globals.shm_state)
             .context(loc!(), "failed to create pool")?;
 
-        Ok(Self {
+        let mut state = Self {
             qh,
             conn,
             capabilities: Arc::default(),
@@ -372,7 +403,54 @@ impl WprsClientState {
             object_bimap: BiMap::new(),
             title_prefix: options.title_prefix,
             buffer_cache: None,
-        })
+        };
+        let initial_seats: Vec<WlSeat> = state.globals.seat_state.seats().collect();
+        for seat in initial_seats {
+            state.ensure_seat_object(seat);
+        }
+        Ok(state)
+    }
+
+    /// Ensures `seat` has an entry in `self.input.seat_objects` with its
+    /// `wl_data_device`, optional `zwp_primary_selection_device_v1`, and
+    /// optional host data-control device, returning its index.
+    pub(crate) fn ensure_seat_object(&mut self, seat: WlSeat) -> usize {
+        if let Some(idx) = self.input.seat_objects.iter().position(|s| s.seat == seat) {
+            return idx;
+        }
+        let data_device = self
+            .globals
+            .data_device_manager_state
+            .get_data_device(&self.qh, &seat);
+        let primary_selection_device = self
+            .globals
+            .primary_selection_manager_state
+            .as_ref()
+            .map(|mgr| mgr.get_selection_device(&self.qh, &seat));
+        let data_control_device = self
+            .globals
+            .data_control_manager
+            .as_ref()
+            .map(|mgr| mgr.get_data_device(&self.qh, &seat));
+        self.input.seat_objects.push(SeatObject {
+            seat,
+            keyboard: None,
+            pointer: None,
+            data_device,
+            primary_selection_device,
+            data_control_device,
+        });
+        self.input.seat_objects.len() - 1
+    }
+
+    /// Returns the active host data-control protocol on the primary seat, if
+    /// bound and not revoked by `finished`.
+    pub fn active_data_control_protocol(&self) -> Option<DataControlProtocol> {
+        self.input
+            .seat_objects
+            .last()
+            .and_then(|seat| seat.data_control_device.as_ref())
+            .map(HostDataControlDevice::protocol)
     }
 
     pub(crate) fn send_selection_message(&self, msg: SelectionMessage) {
@@ -426,12 +504,12 @@ impl WprsClientState {
         &mut self,
         kind: SelectionKind,
         mime_type: String,
-        write_pipe: WritePipe,
+        fd: OwnedFd,
         matches_source: impl Fn(&HostSelectionSource) -> bool,
     ) -> bool {
         let is_active_peer = matches!(
             self.selection.coordinator.slot(kind),
-            crate::selection::SelectionOwner::Peer { handle, .. } if matches_source(handle)
+            SelectionOwner::Peer { handle, .. } if matches_source(handle)
         );
         if !is_active_peer {
             return false;
@@ -443,8 +521,7 @@ impl WprsClientState {
             matches_source,
         ) {
             let transfer_id = self.selection.coordinator.allocate_transfer_id();
-            self.pipe_pump
-                .start_write(transfer_id, OwnedFd::from(write_pipe));
+            self.pipe_pump.start_write(transfer_id, fd);
             self.send_selection_message(SelectionMessage::Read {
                 kind,
                 selection_id,
@@ -466,6 +543,122 @@ impl WprsClientState {
             .coordinator
             .take_peer_if(kind, matches_source)
             .is_some()
+    }
+
+    pub(crate) fn is_active_data_control_device(
+        &self,
+        predicate: impl Fn(&HostDataControlDevice) -> bool,
+    ) -> bool {
+        self.input
+            .seat_objects
+            .iter()
+            .any(|seat| seat.data_control_device.as_ref().is_some_and(&predicate))
+    }
+
+    pub(crate) fn on_host_data_control_source_send(
+        &mut self,
+        mime_type: String,
+        fd: OwnedFd,
+        matches_source: impl Fn(&HostSelectionSource) -> bool,
+    ) {
+        for kind in SelectionKind::ALL {
+            let is_active = matches!(
+                self.selection.coordinator.slot(kind),
+                SelectionOwner::Peer { handle, .. } if matches_source(handle)
+            );
+            if is_active {
+                self.on_host_source_send_request(kind, mime_type, fd, matches_source);
+                return;
+            }
+        }
+        debug!("Ignoring data-control send request for inactive selection source.");
+    }
+
+    pub(crate) fn on_host_data_control_source_cancelled(
+        &mut self,
+        matches_source: impl Fn(&HostSelectionSource) -> bool,
+    ) -> bool {
+        for kind in SelectionKind::ALL {
+            if self.on_host_source_cancelled(kind, &matches_source) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Revokes a host data-control device upon receiving its `finished` event,
+    /// falling back to `wl_data_device` / `zwp_primary_selection_device_v1` for
+    /// that seat.
+    pub(crate) fn on_host_data_control_finished(
+        &mut self,
+        matches_device: impl Fn(&HostDataControlDevice) -> bool,
+    ) -> bool {
+        let Some(seat_idx) = self.input.seat_objects.iter().position(|seat| {
+            seat.data_control_device
+                .as_ref()
+                .is_some_and(&matches_device)
+        }) else {
+            return false;
+        };
+        let Some(revoked) = self.input.seat_objects[seat_idx].data_control_device.take() else {
+            return false;
+        };
+        let protocol = revoked.protocol();
+        warn!(
+            ?protocol,
+            "Host data-control device finished; falling back to wl_data_device / primary selection.",
+        );
+
+        for kind in SelectionKind::ALL {
+            if !protocol.handles(kind) {
+                continue;
+            }
+            _ = self
+                .selection
+                .coordinator
+                .take_peer_if(kind, HostSelectionSource::is_data_control);
+
+            let was_dc_local = matches!(
+                self.selection.coordinator.slot(kind),
+                SelectionOwner::Local { handle, .. } if handle.is_data_control()
+            );
+            if was_dc_local {
+                let fallback = match kind {
+                    SelectionKind::Clipboard => self.input.seat_objects[seat_idx]
+                        .data_device
+                        .data()
+                        .selection_offer()
+                        .map(|offer| {
+                            let mimes = offer.with_mime_types(<[String]>::to_vec);
+                            (HostSelectionOffer::Clipboard(offer), mimes)
+                        }),
+                    SelectionKind::Primary => self.input.seat_objects[seat_idx]
+                        .primary_selection_device
+                        .as_ref()
+                        .and_then(|dev| dev.data().selection_offer())
+                        .map(|offer| {
+                            let mimes = offer.with_mime_types(<[String]>::to_vec);
+                            (HostSelectionOffer::Primary(offer), mimes)
+                        }),
+                }
+                .filter(|(_, mimes)| !selection::is_echo_offer(mimes));
+
+                if let Some(offer) = fallback {
+                    self.on_host_selection_offer(kind, Some(offer));
+                } else if let ClearOutcome::Cleared {
+                    previous: _,
+                    outbound_offer: Some(msg),
+                } = self.selection.coordinator.clear_local_if(
+                    kind,
+                    false,
+                    HostSelectionOffer::is_data_control,
+                ) {
+                    self.send_selection_message(msg);
+                }
+            }
+        }
+        drop(revoked);
+        true
     }
 }
 
