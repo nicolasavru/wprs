@@ -1257,6 +1257,15 @@ pub enum TextInputEvent {
     Done(TextInputDone),
 }
 
+/// `zwp_idle_inhibit_v1` surface inhibition toggle forwarded from `wprsd` to
+/// `wprsc` on `0 -> 1` (`inhibit = true`) and `1 -> 0` (`inhibit = false`)
+/// inhibitor transitions (and reconnect resync).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct IdleInhibitRequest {
+    pub surface: ClientSurface,
+    pub inhibit: bool,
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum Transform {
     Normal,

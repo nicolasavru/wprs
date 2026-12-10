@@ -64,6 +64,10 @@ use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_da
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::ExtDataControlOfferV1;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1;
+use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibit_manager_v1;
+use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
+use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1;
+use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_locked_pointer_v1;
@@ -607,6 +611,7 @@ pub struct MockHostState {
     relative_pointer_global: Option<GlobalId>,
     pointer_constraints_global: Option<GlobalId>,
     text_input_global: Option<GlobalId>,
+    idle_inhibit_global: Option<GlobalId>,
     initial_fractional_scale: Option<f64>,
     initial_toplevel_bounds: Option<(i32, i32)>,
     ignore_unmapped_window_geometry: bool,
@@ -657,6 +662,12 @@ pub struct MockHostState {
     pub ti_enable_calls: usize,
     pub ti_disable_calls: usize,
     pub ti_commits: Vec<HostTextInputCommitRecord>,
+    ii_managers: Vec<ZwpIdleInhibitManagerV1>,
+    pub ii_active: HashMap<ObjectId, usize>,
+    pub ii_created: usize,
+    pub ii_destroyed: usize,
+    pub ii_manager_destroyed: usize,
+    pub ii_destroyed_after_surface: usize,
     pub last_pointer_button_serial: Option<u32>,
     pub cursor_events: Vec<HostCursorEvent>,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
@@ -1005,6 +1016,9 @@ impl CompositorHandler for MockHostState {
     fn destroyed(&mut self, surface: &WlSurface) {
         if self.pc_constraints.remove(&surface.id()).is_some() {
             self.pc_destroyed_after_surface += 1;
+        }
+        if self.ii_active.remove(&surface.id()).is_some_and(|n| n > 0) {
+            self.ii_destroyed_after_surface += 1;
         }
         self.surfaces.remove(&surface.id());
         self.requested_decoration_modes.remove(&surface.id());
@@ -2239,6 +2253,68 @@ impl Dispatch<ZwpTextInputV3, Mutex<MockHostTextInputData>> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ZwpIdleInhibitManagerV1, ()> for MockHostState {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwpIdleInhibitManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        state.ii_managers.push(mgr);
+    }
+}
+
+impl Dispatch<ZwpIdleInhibitManagerV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwpIdleInhibitManagerV1,
+        request: zwp_idle_inhibit_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_idle_inhibit_manager_v1::Request::CreateInhibitor { id, surface } => {
+                let surface_id = surface.id();
+                state.ii_created += 1;
+                *state.ii_active.entry(surface_id.clone()).or_default() += 1;
+                data_init.init(id, surface_id);
+            },
+            zwp_idle_inhibit_manager_v1::Request::Destroy => {
+                state.ii_manager_destroyed += 1;
+                state.ii_managers.retain(|mgr| mgr != resource);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpIdleInhibitorV1, ObjectId> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZwpIdleInhibitorV1,
+        request: zwp_idle_inhibitor_v1::Request,
+        surface_id: &ObjectId,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let zwp_idle_inhibitor_v1::Request::Destroy = request {
+            state.ii_destroyed += 1;
+            if let Some(count) = state.ii_active.get_mut(surface_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.ii_active.remove(surface_id);
+                }
+            }
+        }
+    }
+}
+
 smithay::delegate_dispatch2!(MockHostState);
 
 /// Minimal Smithay mock host compositor driving the host end of `wprsc`.
@@ -2265,6 +2341,7 @@ impl MockHost {
             true,
             true,
             true,
+            true,
             None,
         )
     }
@@ -2279,6 +2356,7 @@ impl MockHost {
             Some(vec![24, 48]),
             true,
             Some(3),
+            true,
             true,
             true,
             true,
@@ -2302,6 +2380,7 @@ impl MockHost {
             true,
             true,
             true,
+            true,
             initial_scale120,
         )
     }
@@ -2316,6 +2395,7 @@ impl MockHost {
             Some(vec![24, 48]),
             true,
             Some(3),
+            true,
             true,
             true,
             true,
@@ -2336,6 +2416,7 @@ impl MockHost {
             true,
             true,
             true,
+            true,
             None,
         )
     }
@@ -2350,6 +2431,7 @@ impl MockHost {
             Some(vec![24, 48]),
             advertise_xdg_activation,
             Some(3),
+            true,
             true,
             true,
             true,
@@ -2370,6 +2452,7 @@ impl MockHost {
             true,
             true,
             true,
+            true,
             None,
         )
     }
@@ -2385,6 +2468,7 @@ impl MockHost {
             true,
             Some(3),
             advertise_relative_pointer,
+            true,
             true,
             true,
             None,
@@ -2404,6 +2488,7 @@ impl MockHost {
             true,
             advertise_pointer_constraints,
             true,
+            true,
             None,
         )
     }
@@ -2421,6 +2506,25 @@ impl MockHost {
             true,
             true,
             advertise_text_input,
+            true,
+            None,
+        )
+    }
+
+    pub fn with_idle_inhibit(advertise_idle_inhibit: bool) -> Self {
+        Self::with_options(
+            MockHostDataControl::None,
+            true,
+            true,
+            true,
+            true,
+            Some(vec![24, 48]),
+            true,
+            Some(3),
+            true,
+            true,
+            true,
+            advertise_idle_inhibit,
             None,
         )
     }
@@ -2445,6 +2549,7 @@ impl MockHost {
             true,
             true,
             true,
+            true,
             None,
         )
     }
@@ -2462,6 +2567,7 @@ impl MockHost {
         advertise_relative_pointer: bool,
         advertise_pointer_constraints: bool,
         advertise_text_input: bool,
+        advertise_idle_inhibit: bool,
         initial_fractional_scale120: Option<u32>,
     ) -> Self {
         let display: Display<MockHostState> =
@@ -2556,6 +2662,8 @@ impl MockHost {
                 .then(|| dh.create_global::<MockHostState, ZwpPointerConstraintsV1, _>(1, ())),
             text_input_global: advertise_text_input
                 .then(|| dh.create_global::<MockHostState, ZwpTextInputManagerV3, _>(1, ())),
+            idle_inhibit_global: advertise_idle_inhibit
+                .then(|| dh.create_global::<MockHostState, ZwpIdleInhibitManagerV1, _>(1, ())),
             initial_fractional_scale: initial_fractional_scale120.map(|scale120| {
                 fractional_scale_to_f64(scale120).expect("Non-zero initial fractional scale.")
             }),
@@ -2607,6 +2715,12 @@ impl MockHost {
             ti_enable_calls: 0,
             ti_disable_calls: 0,
             ti_commits: Vec::new(),
+            ii_managers: Vec::new(),
+            ii_active: HashMap::new(),
+            ii_created: 0,
+            ii_destroyed: 0,
+            ii_manager_destroyed: 0,
+            ii_destroyed_after_surface: 0,
             last_pointer_button_serial: None,
             cursor_events: Vec::new(),
             surfaces: HashMap::new(),
@@ -3031,6 +3145,36 @@ impl MockHost {
             .ti_proxies
             .iter()
             .any(|ti| ti.is_alive() && ti.client().as_ref() == Some(client))
+    }
+
+    pub fn advertises_idle_inhibit(&self) -> bool {
+        self.state.idle_inhibit_global.is_some()
+    }
+
+    pub fn client_has_bound_idle_inhibit(&self, client: &Client) -> bool {
+        if self.state.idle_inhibit_global.is_none() {
+            return true;
+        }
+        self.state
+            .ii_managers
+            .iter()
+            .any(|mgr| mgr.is_alive() && mgr.client().as_ref() == Some(client))
+    }
+
+    pub fn is_surface_idle_inhibited(&self, surface: &WlSurface) -> bool {
+        self.surface_idle_inhibitor_count(surface) > 0
+    }
+
+    pub fn surface_idle_inhibitor_count(&self, surface: &WlSurface) -> usize {
+        self.state
+            .ii_active
+            .get(&surface.id())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn active_idle_inhibitor_count(&self) -> usize {
+        self.state.ii_active.values().copied().sum()
     }
 
     pub fn send_text_input_enter(&mut self, surface: &WlSurface) {

@@ -1395,3 +1395,27 @@ fn test_text_input_string_payload_rkyv_roundtrip() {
     let decoded = rkyv::from_bytes::<Vec<Event>, rkyv::rancor::Error>(&bytes).unwrap();
     assert_eq!(decoded, events);
 }
+
+#[test]
+fn test_idle_inhibit_wire_roundtrip() {
+    use crate::serialization::Request;
+
+    let surface = ClientSurface {
+        client: ClientId(7),
+        surface: WlSurfaceId(42),
+    };
+    let inhibit_on = Request::IdleInhibit(IdleInhibitRequest {
+        surface,
+        inhibit: true,
+    });
+    let inhibit_off = Request::IdleInhibit(IdleInhibitRequest {
+        surface,
+        inhibit: false,
+    });
+
+    for req in [inhibit_on, inhibit_off] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, req);
+    }
+}

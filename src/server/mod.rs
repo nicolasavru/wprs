@@ -79,6 +79,7 @@ mod sync_tree;
 mod tests;
 
 use data_device::WprsDataDeviceState;
+use smithay_handlers::IdleInhibitManagerState;
 use smithay_handlers::PointerConstraintsManagerState;
 use smithay_handlers::TextInputManagerState;
 use smithay_handlers::XdgActivationManagerState;
@@ -292,6 +293,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
 
         state.on_pointer_constraint_surface_destroyed(surface_state.id);
         state.on_text_input_surface_destroyed(surface, surface_state.id);
+        state.on_idle_inhibit_surface_destroyed(surface_state.id);
 
         let writer = state.serializer.writer();
 
@@ -343,6 +345,7 @@ pub struct WprsServerState {
     pub relative_pointer_manager_state: RelativePointerManagerState,
     pub pointer_constraints_state: PointerConstraintsManagerState,
     pub text_input_manager_state: TextInputManagerState,
+    pub idle_inhibit_manager_state: IdleInhibitManagerState,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub toplevel_icon_manager_state: XdgToplevelIconManagerState,
@@ -422,6 +425,7 @@ impl WprsServerState {
             relative_pointer_manager_state: RelativePointerManagerState::new::<Self>(&dh),
             pointer_constraints_state: PointerConstraintsManagerState::new(&dh),
             text_input_manager_state: TextInputManagerState::new(&dh),
+            idle_inhibit_manager_state: IdleInhibitManagerState::new(&dh),
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             single_pixel_buffer_state: SinglePixelBufferState::new::<Self>(&dh),
             toplevel_icon_manager_state: XdgToplevelIconManagerState::new(&dh),
@@ -521,6 +525,18 @@ impl WprsServerState {
     /// Returns the number of live `zwp_text_input_v3` objects tracked by `wprsd`.
     pub fn live_text_input_count(&self) -> usize {
         self.text_input_manager_state.live_count()
+    }
+
+    /// Returns the number of surfaces with at least one active
+    /// `zwp_idle_inhibitor_v1` tracked by `wprsd`.
+    pub fn inhibited_surface_count(&self) -> usize {
+        self.idle_inhibit_manager_state.inhibited_surface_count()
+    }
+
+    /// Returns the total number of live `zwp_idle_inhibitor_v1` objects
+    /// tracked by `wprsd`.
+    pub fn live_idle_inhibitor_count(&self) -> usize {
+        self.idle_inhibit_manager_state.live_inhibitor_count()
     }
 
     /// Inserts `surface` into `object_map` and initializes its

@@ -136,6 +136,7 @@ use crate::serialization::wayland::WlSurfaceId;
 use crate::vec4u8::Vec4u8s;
 
 mod data_control;
+mod idle_inhibit;
 mod pointer_constraints;
 mod pointer_gestures;
 pub mod proto_conv;
@@ -152,6 +153,9 @@ use data_control::HostDataControlDevice;
 use data_control::HostDataControlManager;
 use data_control::HostDataControlOffer;
 use data_control::HostDataControlSource;
+use idle_inhibit::ClientIdleInhibitState;
+use idle_inhibit::HostIdleInhibitManager;
+use idle_inhibit::HostIdleInhibitor;
 use pointer_constraints::ClientPointerConstraintState;
 use pointer_constraints::HostPointerConstraint;
 use pointer_constraints::HostPointerConstraintsManager;
@@ -383,6 +387,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) relative_pointer_manager: Option<HostRelativePointerManager>,
     pub(crate) pointer_constraints_manager: Option<HostPointerConstraintsManager>,
     pub(crate) text_input_manager: Option<HostTextInputManager>,
+    pub(crate) idle_inhibit_manager: Option<HostIdleInhibitManager>,
     pub(crate) data_device_manager_state: DataDeviceManagerState,
     pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
     pub(crate) data_control_manager: Option<HostDataControlManager>,
@@ -432,6 +437,7 @@ impl WaylandGlobals {
             relative_pointer_manager: HostRelativePointerManager::bind(globals, qh),
             pointer_constraints_manager: HostPointerConstraintsManager::bind(globals, qh),
             text_input_manager: HostTextInputManager::bind(globals, qh),
+            idle_inhibit_manager: HostIdleInhibitManager::bind(globals, qh),
             data_device_manager_state: DataDeviceManagerState::bind(globals, qh)
                 .context(loc!(), "data device manager is not available")?,
             primary_selection_manager_state: match PrimarySelectionManagerState::bind(globals, qh) {
@@ -973,6 +979,11 @@ pub struct WprsClientState {
     conn: Connection,
     pub capabilities: Arc<CapabilitiesLatch>,
 
+    // Declared ahead of `globals` and `remote_display` (and also cleared
+    // explicitly in `Drop`) so every host `zwp_idle_inhibitor_v1.destroy`
+    // strictly precedes both `zwp_idle_inhibit_manager_v1.destroy` and
+    // `wl_surface.destroy`.
+    idle_inhibit: ClientIdleInhibitState<HostIdleInhibitor>,
     globals: WaylandGlobals,
     pool: SlotPool,
     input: InputState,
@@ -1014,6 +1025,7 @@ impl WprsClientState {
             qh,
             conn,
             capabilities: Arc::default(),
+            idle_inhibit: ClientIdleInhibitState::new(),
             globals,
             pool,
             input: InputState::new(),
@@ -1831,6 +1843,89 @@ impl WprsClientState {
             }
         }
     }
+
+    /// Returns the number of materialized host `zwp_idle_inhibitor_v1` proxies
+    /// currently held by `wprsc`.
+    pub fn active_idle_inhibitor_count(&self) -> usize {
+        self.idle_inhibit.materialized_count()
+    }
+
+    pub(crate) fn materialize_idle_inhibitor_for_surface(&mut self, surface: ClientSurface) {
+        if !self.idle_inhibit.is_desired(surface) || self.idle_inhibit.is_materialized(surface) {
+            return;
+        }
+        let Some(manager) = self.globals.idle_inhibit_manager.as_ref() else {
+            return;
+        };
+        let Some(wl_surface) = self
+            .remote_display
+            .clients
+            .get(&surface.client)
+            .and_then(|client| client.surfaces.get(&surface.surface))
+            .map(|s| s.wl_surface().clone())
+            .filter(Proxy::is_alive)
+        else {
+            return;
+        };
+        let inhibitor = manager.create_inhibitor(&wl_surface, &self.qh);
+        self.idle_inhibit.set_proxy(surface, inhibitor);
+    }
+
+    pub(crate) fn materialize_all_idle_inhibitors(&mut self) {
+        if self.globals.idle_inhibit_manager.is_none() || self.idle_inhibit.is_empty() {
+            return;
+        }
+        for surface in self.idle_inhibit.unmaterialized_surfaces_sorted() {
+            self.materialize_idle_inhibitor_for_surface(surface);
+        }
+    }
+
+    pub(crate) fn clear_all_host_idle_inhibitors(&mut self) {
+        self.idle_inhibit.clear_all_proxies();
+    }
+
+    pub(crate) fn remove_idle_inhibitor_for_surface(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    ) {
+        let _ = self.idle_inhibit.remove_surface(ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        });
+    }
+
+    pub(crate) fn remove_idle_inhibitors_for_client(&mut self, client_id: ClientId) {
+        let _ = self.idle_inhibit.remove_client(client_id);
+    }
+
+    pub(crate) fn on_idle_inhibit_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.idle_inhibit_manager.is_some() {
+            return;
+        }
+        let Some(manager) =
+            HostIdleInhibitManager::bind_runtime(&self.globals.registry_state, qh, name)
+        else {
+            return;
+        };
+        self.globals.idle_inhibit_manager = Some(manager);
+        self.materialize_all_idle_inhibitors();
+    }
+
+    pub(crate) fn on_idle_inhibit_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .idle_inhibit_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        // Destroy every host inhibitor strictly BEFORE dropping the manager
+        // global while preserving desired surface keys for re-advertisement.
+        self.clear_all_host_idle_inhibitors();
+        self.globals.idle_inhibit_manager = None;
+    }
 }
 
 impl Drop for WprsClientState {
@@ -1843,6 +1938,10 @@ impl Drop for WprsClientState {
         // `wl_seat.release()` and before `globals` destroys
         // `zwp_text_input_manager_v3`.
         self.clear_all_host_text_inputs();
+        // Destroy host `zwp_idle_inhibitor_v1` proxies strictly before
+        // `globals` destroys `zwp_idle_inhibit_manager_v1` and before
+        // `remote_display` destroys host `wl_surface`s.
+        self.clear_all_host_idle_inhibitors();
         let seats: Vec<WlSeat> = self
             .input
             .seat_objects

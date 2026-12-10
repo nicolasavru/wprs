@@ -240,10 +240,33 @@ impl WprsClientState {
                     configure,
                 ))));
         }
-        self.materialize_pointer_constraint_for_surface(ClientSurface {
+        let target = ClientSurface {
             client: client_id,
             surface: surface_id,
-        });
+        };
+        self.materialize_pointer_constraint_for_surface(target);
+        self.materialize_idle_inhibitor_for_surface(target);
+        if !self.idle_inhibit.is_empty()
+            && let Some(children) = self
+                .remote_display
+                .clients
+                .get(&client_id)
+                .and_then(|c| c.surfaces.get(&surface_id))
+                .map(|s| {
+                    s.z_ordered_children
+                        .iter()
+                        .filter(|child| child.id != surface_id)
+                        .map(|child| child.id)
+                        .collect::<Vec<_>>()
+                })
+        {
+            for child_id in children {
+                self.materialize_idle_inhibitor_for_surface(ClientSurface {
+                    client: client_id,
+                    surface: child_id,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -253,6 +276,7 @@ impl WprsClientState {
         self.clear_relative_pointer_focus_for_surface(surface.client, surface.surface);
         self.remove_pointer_constraints_for_surface(surface.client, surface.surface);
         self.on_text_input_surface_destroyed(surface.client, surface.surface);
+        self.remove_idle_inhibitor_for_surface(surface.client, surface.surface);
         self.input
             .clear_cursor_for_surface(surface.client, surface.surface);
         self.object_bimap.remove_by_left(&surface);
