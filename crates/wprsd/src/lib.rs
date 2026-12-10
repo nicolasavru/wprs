@@ -32,6 +32,7 @@ pub fn build_info() -> BuildInfo {
     let features: Vec<&str> = [
         (cfg!(feature = "av1"), "av1"),
         (cfg!(feature = "dmabuf"), "dmabuf"),
+        (cfg!(feature = "vulkan"), "vulkan"),
         (cfg!(feature = "quic"), "quic"),
         (cfg!(feature = "tracy"), "tracy"),
     ]

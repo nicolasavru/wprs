@@ -1,0 +1,338 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// Compile with:
+//   glslc --target-env=vulkan1.2 -O -fshader-stage=compute \
+//     diff_and_scan.comp -o diff_and_scan.spv
+
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+const uint QUAD_W = 128u;
+const uint QUAD_H = 128u;
+const uint FLAG_HAS_ALPHA = 1u << 0u;
+const uint FLAG_FORCE_FULL = 1u << 1u;
+const uint FLAG_Y_INVERT = 1u << 2u;
+const uint META_FLAG_IS_SOLID = 1u << 0u;
+const uint META_FLAG_ALL_OPAQUE = 1u << 1u;
+
+struct DirtyQuadMeta {
+    uint quad_x;
+    uint quad_y;
+    uint min_x;
+    uint min_y;
+    uint max_x;
+    uint max_y;
+    uint staging_byte_offset;
+    uint staging_byte_len;
+    uint solid_px;
+    uint flags;
+    uint quad_w;
+    uint quad_h;
+    uint hash0;
+    uint hash1;
+    uint hash2;
+    uint hash3;
+};
+
+struct DamageRectGpu {
+    uint x0;
+    uint y0;
+    uint x1;
+    uint y1;
+};
+
+layout(push_constant) uniform DiffScanPushConstants {
+    uint width;
+    uint height;
+    uint quad_cols;
+    uint quad_rows;
+    uint flags;
+    uint damage_rect_count;
+    uint max_dirty_quads;
+    uint staging_capacity_bytes;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D src_tex;
+layout(set = 0, binding = 1, r32ui) uniform uimage2D shadow_img;
+
+layout(set = 0, binding = 2, std430) buffer IndirectHeaderBuffer {
+    uint group_count_x;
+    uint group_count_y;
+    uint group_count_z;
+    uint total_staging_bytes;
+} indirect;
+
+layout(set = 0, binding = 3, std430) writeonly buffer DirtyQuadsBuffer {
+    DirtyQuadMeta dirty_quads[];
+};
+
+layout(set = 0, binding = 4, std430) readonly buffer DamageRectsBuffer {
+    DamageRectGpu damage_rects[];
+};
+
+shared uint s_dirty[256];
+shared uint s_min_x[256];
+shared uint s_min_y[256];
+shared uint s_max_x[256];
+shared uint s_max_y[256];
+shared uint s_all_opaque[256];
+shared uint s_has_px[256];
+shared uint s_is_solid[256];
+shared uint s_first_px[256];
+shared uvec4 s_hash[256];
+
+uint rotl32(uint v, uint s) {
+    return (v << s) | (v >> (32u - s));
+}
+
+uvec4 hash_mix_word(uvec4 h, uint w0, uint w1) {
+    h.x ^= w0;
+    h.y ^= w1;
+    h.x = (h.x + h.y) * 0x85EBCA6Bu;
+    h.x = rotl32(h.x, 13u);
+    h.z ^= h.x;
+    h.z = (h.z + h.w) * 0xC2B2AE35u;
+    h.z = rotl32(h.z, 15u);
+    h.y ^= h.z;
+    h.w = (h.w + h.x) ^ rotl32(h.y, 7u);
+    h.w *= 0x27D4EB2Fu;
+    return h;
+}
+
+uvec4 hash_combine(uvec4 a, uvec4 b) {
+    a = hash_mix_word(a, b.x ^ 0x9E3779B9u, b.y ^ 0x7F4A7C15u);
+    a = hash_mix_word(a, b.z ^ 0xF39CC060u, b.w ^ 0x5CEDC834u);
+    return a;
+}
+
+uint pack_bgra8(vec4 c) {
+    uint b = uint(clamp(c.b, 0.0, 1.0) * 255.0 + 0.5);
+    uint g = uint(clamp(c.g, 0.0, 1.0) * 255.0 + 0.5);
+    uint r = uint(clamp(c.r, 0.0, 1.0) * 255.0 + 0.5);
+    uint a = uint(clamp(c.a, 0.0, 1.0) * 255.0 + 0.5);
+    return b | (g << 8u) | (r << 16u) | (a << 24u);
+}
+
+bool quad_intersects_damage(uint qx0, uint qy0, uint qx1, uint qy1) {
+    for (uint i = 0u; i < pc.damage_rect_count; i++) {
+        DamageRectGpu r = damage_rects[i];
+        if (qx0 < r.x1 && r.x0 < qx1 && qy0 < r.y1 && r.y0 < qy1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool pixel_in_damage(uint gx, uint gy) {
+    for (uint i = 0u; i < pc.damage_rect_count; i++) {
+        DamageRectGpu r = damage_rects[i];
+        if (gx >= r.x0 && gx < r.x1 && gy >= r.y0 && gy < r.y1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void main() {
+    uint qx = gl_WorkGroupID.x;
+    uint qy = gl_WorkGroupID.y;
+    if (qx >= pc.quad_cols || qy >= pc.quad_rows) {
+        return;
+    }
+
+    uint qx0 = qx * QUAD_W;
+    uint qy0 = qy * QUAD_H;
+    if (qx0 >= pc.width || qy0 >= pc.height) {
+        return;
+    }
+    uint qw = min(QUAD_W, pc.width - qx0);
+    uint qh = min(QUAD_H, pc.height - qy0);
+
+    bool has_alpha = (pc.flags & FLAG_HAS_ALPHA) != 0u;
+    bool force_full = (pc.flags & FLAG_FORCE_FULL) != 0u;
+    bool y_invert = (pc.flags & FLAG_Y_INVERT) != 0u;
+
+    if (!force_full && pc.damage_rect_count > 0u) {
+        if (!quad_intersects_damage(qx0, qy0, qx0 + qw, qy0 + qh)) {
+            return;
+        }
+    }
+
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+    uint cmp_mask = has_alpha ? 0xFFFFFFFFu : 0x00FFFFFFu;
+
+    uint local_dirty = 0u;
+    uint local_min_x = QUAD_W;
+    uint local_min_y = QUAD_H;
+    uint local_max_x = 0u;
+    uint local_max_y = 0u;
+    uint local_all_opaque = 1u;
+    uint local_has_px = 0u;
+    uint local_is_solid = 1u;
+    uint local_first_px = 0u;
+
+    uvec4 h = uvec4(
+        0x243F6A88u ^ qw,
+        0x85A308D3u ^ qh,
+        0x13198A2Eu ^ tid,
+        0x03707344u ^ (has_alpha ? 1u : 0u)
+    );
+
+    for (uint dy = ly; dy < qh; dy += 16u) {
+        uint gy = qy0 + dy;
+        uint src_y = y_invert ? (pc.height - 1u - gy) : gy;
+        for (uint dx = lx; dx < qw; dx += 16u) {
+            uint gx = qx0 + dx;
+            ivec2 shadow_coord = ivec2(int(gx), int(gy));
+            uint cur_raw_px;
+
+            if (force_full) {
+                vec4 sampled = texelFetch(src_tex, ivec2(int(gx), int(src_y)), 0);
+                uint src_px = pack_bgra8(sampled);
+                imageStore(shadow_img, shadow_coord, uvec4(src_px, 0u, 0u, 0u));
+                cur_raw_px = src_px;
+                local_dirty = 1u;
+                local_min_x = min(local_min_x, dx);
+                local_min_y = min(local_min_y, dy);
+                local_max_x = max(local_max_x, dx);
+                local_max_y = max(local_max_y, dy);
+            } else {
+                uint old_px = imageLoad(shadow_img, shadow_coord).x;
+                bool check_pixel = (pc.damage_rect_count == 0u) || pixel_in_damage(gx, gy);
+                if (check_pixel) {
+                    vec4 sampled = texelFetch(src_tex, ivec2(int(gx), int(src_y)), 0);
+                    uint src_px = pack_bgra8(sampled);
+                    if ((src_px & cmp_mask) != (old_px & cmp_mask)) {
+                        imageStore(shadow_img, shadow_coord, uvec4(src_px, 0u, 0u, 0u));
+                        cur_raw_px = src_px;
+                        local_dirty = 1u;
+                        local_min_x = min(local_min_x, dx);
+                        local_min_y = min(local_min_y, dy);
+                        local_max_x = max(local_max_x, dx);
+                        local_max_y = max(local_max_y, dy);
+                    } else {
+                        cur_raw_px = old_px;
+                    }
+                } else {
+                    cur_raw_px = old_px;
+                }
+            }
+
+            uint canon_px = has_alpha ? cur_raw_px : (cur_raw_px | 0xFF000000u);
+            if ((canon_px >> 24u) != 0xFFu) {
+                local_all_opaque = 0u;
+            }
+            if (local_has_px == 0u) {
+                local_has_px = 1u;
+                local_first_px = canon_px;
+            } else if (canon_px != local_first_px) {
+                local_is_solid = 0u;
+            }
+            h = hash_mix_word(h, canon_px, (dy << 16u) | dx);
+        }
+    }
+
+    s_dirty[tid] = local_dirty;
+    s_min_x[tid] = local_min_x;
+    s_min_y[tid] = local_min_y;
+    s_max_x[tid] = local_max_x;
+    s_max_y[tid] = local_max_y;
+    s_all_opaque[tid] = local_all_opaque;
+    s_has_px[tid] = local_has_px;
+    s_is_solid[tid] = local_is_solid;
+    s_first_px[tid] = local_first_px;
+    s_hash[tid] = h;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            uint other = tid + stride;
+            s_dirty[tid] = s_dirty[tid] | s_dirty[other];
+            s_min_x[tid] = min(s_min_x[tid], s_min_x[other]);
+            s_min_y[tid] = min(s_min_y[tid], s_min_y[other]);
+            s_max_x[tid] = max(s_max_x[tid], s_max_x[other]);
+            s_max_y[tid] = max(s_max_y[tid], s_max_y[other]);
+            s_all_opaque[tid] = s_all_opaque[tid] & s_all_opaque[other];
+
+            uint a_has = s_has_px[tid];
+            uint b_has = s_has_px[other];
+            if (b_has != 0u) {
+                if (a_has == 0u) {
+                    s_has_px[tid] = 1u;
+                    s_is_solid[tid] = s_is_solid[other];
+                    s_first_px[tid] = s_first_px[other];
+                } else {
+                    bool both_solid = (s_is_solid[tid] != 0u)
+                        && (s_is_solid[other] != 0u)
+                        && (s_first_px[tid] == s_first_px[other]);
+                    s_is_solid[tid] = both_solid ? 1u : 0u;
+                }
+            }
+
+            s_hash[tid] = hash_combine(s_hash[tid], s_hash[other]);
+        }
+        barrier();
+    }
+
+    if (tid == 0u && s_dirty[0] != 0u) {
+        uint min_x = s_min_x[0];
+        uint min_y = s_min_y[0];
+        uint max_x = s_max_x[0];
+        uint max_y = s_max_y[0];
+        uint crop_w = max_x - min_x + 1u;
+        uint crop_h = max_y - min_y + 1u;
+        uint byte_len = crop_w * crop_h * 4u;
+        // Align each packed entry to 32 bytes for AVX2 vmovntdqa WC loads.
+        uint aligned_bytes = (byte_len + 31u) & ~31u;
+
+        uint slot = atomicAdd(indirect.group_count_x, 1u);
+        uint staging_offset = atomicAdd(indirect.total_staging_bytes, aligned_bytes);
+        if (slot < pc.max_dirty_quads
+            && staging_offset <= pc.staging_capacity_bytes
+            && byte_len <= pc.staging_capacity_bytes - staging_offset) {
+            uint meta_flags = 0u;
+            uint solid_px = 0u;
+            if (s_is_solid[0] != 0u) {
+                meta_flags |= META_FLAG_IS_SOLID;
+                solid_px = s_first_px[0];
+            }
+            if (s_all_opaque[0] != 0u) {
+                meta_flags |= META_FLAG_ALL_OPAQUE;
+            }
+            uvec4 final_hash = s_hash[0];
+            dirty_quads[slot] = DirtyQuadMeta(
+                qx,
+                qy,
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+                staging_offset,
+                byte_len,
+                solid_px,
+                meta_flags,
+                qw,
+                qh,
+                final_hash.x,
+                final_hash.y,
+                final_hash.z,
+                final_hash.w
+            );
+        }
+    }
+}
