@@ -360,6 +360,25 @@ pub fn commit_impl(
         return Ok(false);
     };
 
+    // Skip forwarding an uncommitted roleless surface with no attached buffer
+    // and no child subsurfaces (such as an initial empty commit or a trailing
+    // `attach(NULL)` + `commit()` after destroying `xdg_toplevel`/`xdg_popup`
+    // and before `wl_surface.destroy()`). Local double-buffered state above has
+    // already been updated so later reuse of the `wl_surface` with a role or
+    // buffer still forwards its complete state.
+    if !was_committed
+        && tracked.state.role.is_none()
+        && !tracked
+            .state
+            .z_ordered_children
+            .iter()
+            .any(|child| child.id != surface_id)
+        && !has_new_buffer
+    {
+        tracked.dirty = true;
+        return Ok(false);
+    }
+
     // This needs to be a clone_without_buffer, the extra copy of the buffer
     // data arc will cause a deadlock otherwise.
     let mut surface_state_to_send = tracked.state.clone_without_buffer();

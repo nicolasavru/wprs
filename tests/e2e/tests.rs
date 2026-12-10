@@ -1281,3 +1281,133 @@ fn e2e_disconnect_and_reconnect_resyncs_toplevel_subsurface_and_input() {
         },
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_skip_zombie_roleless_commit_and_nonreactive_popup_configure() {
+    let mut h = E2eHarness::with_default_options("zombie-roleless-popup");
+    let baseline_surfaces = h.host.state.surfaces.len();
+
+    let parent_pixels = make_pattern_frame(320, 240, 11);
+    let (parent, _parent_buf) = map_initial_toplevel(
+        &mut h,
+        "Main Window",
+        "org.wprs.e2e.zombie.main",
+        Some(ClientDecoMode::ClientSide),
+        320,
+        240,
+        &parent_pixels,
+    );
+
+    let popup_placement = PopupPlacement {
+        width: 120,
+        height: 80,
+        anchor_x: 16,
+        anchor_y: 20,
+        anchor_w: 24,
+        anchor_h: 16,
+        offset_x: 4,
+        offset_y: 4,
+    };
+    let popup = h.app.create_popup(&parent.xdg_surface, popup_placement);
+    let popup_xdg_id = popup.xdg_surface.id();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "initial non-reactive popup configure",
+        |h| {
+            h.app
+                .state
+                .popup_configures
+                .iter()
+                .any(|cfg| cfg.xdg_surface_id == popup_xdg_id)
+        },
+    );
+    let init_popup_cfg = h
+        .app
+        .state
+        .popup_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == popup_xdg_id)
+        .expect("Initial popup configure must exist.")
+        .clone();
+    popup.xdg_surface.ack_configure(init_popup_cfg.serial);
+    popup.xdg_surface.set_window_geometry(0, 0, 120, 80);
+    let popup_pixels = make_pattern_frame(120, 80, 44);
+    let popup_buf = h
+        .app
+        .create_shm_buffer(120, 80, wl_shm::Format::Argb8888, &popup_pixels);
+    popup.surface.attach(Some(&popup_buf.wl_buffer), 0, 0);
+    popup.surface.damage_buffer(0, 0, 120, 80);
+    popup.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "popup mapped on host", |h| {
+        h.host.popup_count() == 1
+            && h.host
+                .popup_buffer(0)
+                .is_some_and(|snap| snap.commit_count >= 1)
+    });
+
+    // Extra host configure on an already-mapped non-reactive popup is ignored.
+    let configures_before_spurious = h.app.state.popup_configures.len();
+    h.host.send_spurious_popup_configure(0, 99, 77, 150, 95);
+    for _ in 0..8 {
+        h.roundtrip_app();
+        h.pump_once();
+    }
+    assert_eq!(
+        h.app.state.popup_configures.len(),
+        configures_before_spurious,
+        "Extra host xdg_popup.configure on non-reactive popup must be ignored cleanly.",
+    );
+    assert_eq!(h.host.popup_count(), 1);
+
+    // Teardown via role destroy + trailing attach(NULL) + commit creates zero
+    // zombie host `wl_surface` objects.
+    let created_before_teardown = h.host.state.created_surfaces;
+
+    popup.xdg_popup.destroy();
+    popup.xdg_surface.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host popup destroyed", |h| {
+        h.host.popup_count() == 0
+    });
+    popup.surface.attach(None, 0, 0);
+    popup.surface.commit();
+    h.app.flush();
+    for _ in 0..6 {
+        h.roundtrip_app();
+        h.pump_once();
+    }
+    assert_eq!(
+        h.host.state.created_surfaces, created_before_teardown,
+        "Trailing roleless unmap commit on torn-down popup created a zombie host surface.",
+    );
+    popup.surface.destroy();
+    h.app.flush();
+
+    let parent_surface = parent.destroy_role();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host toplevel destroyed", |h| {
+        h.host.toplevel_count() == 0
+    });
+    parent_surface.attach(None, 0, 0);
+    parent_surface.commit();
+    h.app.flush();
+    for _ in 0..6 {
+        h.roundtrip_app();
+        h.pump_once();
+    }
+    assert_eq!(
+        h.host.state.created_surfaces, created_before_teardown,
+        "Trailing roleless unmap commit on torn-down toplevel created a zombie host surface.",
+    );
+    parent_surface.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "all host surfaces cleaned up", |h| {
+        h.host.state.surfaces.len() == baseline_surfaces
+    });
+    assert_eq!(
+        h.host.state.created_surfaces, created_before_teardown,
+        "No zombie host wl_surface may be created during teardown.",
+    );
+}

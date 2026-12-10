@@ -917,8 +917,19 @@ impl Drop for AppShmBuffer {
 pub struct AppToplevel {
     pub surface: WlSurface,
     pub xdg_surface: XdgSurface,
-    _xdg_toplevel: XdgToplevel,
-    _decoration: Option<ZxdgToplevelDecorationV1>,
+    pub xdg_toplevel: XdgToplevel,
+    pub decoration: Option<ZxdgToplevelDecorationV1>,
+}
+
+impl AppToplevel {
+    pub fn destroy_role(self) -> WlSurface {
+        if let Some(decoration) = self.decoration {
+            decoration.destroy();
+        }
+        self.xdg_toplevel.destroy();
+        self.xdg_surface.destroy();
+        self.surface
+    }
 }
 
 /// Handle to a remote app subsurface.
@@ -1093,8 +1104,8 @@ impl RemoteApp {
         AppToplevel {
             surface,
             xdg_surface,
-            _xdg_toplevel: xdg_toplevel,
-            _decoration: decoration,
+            xdg_toplevel,
+            decoration,
         }
     }
 
