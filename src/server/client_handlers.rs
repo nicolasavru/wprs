@@ -836,6 +836,8 @@ impl WprsServerState {
 
     pub(crate) fn end_session(&mut self) {
         self.toplevel_icon_manager_state.clear_host_icon_sizes();
+        self.activation_manager_state
+            .complete_all_pending_with_fallback();
         if self.session.is_none() {
             return;
         }
@@ -1405,8 +1407,23 @@ impl WprsServerState {
         Ok(())
     }
 
+    #[instrument(skip_all, level = "debug")]
+    fn handle_activation_token_done(
+        &mut self,
+        request_id: u64,
+        token: Option<String>,
+    ) -> Result<()> {
+        self.activation_manager_state
+            .complete_pending_token(request_id, token);
+        Ok(())
+    }
+
     #[instrument(skip(self), level = "debug")]
     pub fn handle_event(&mut self, event: RecvType<Event>) {
+        if matches!(event, RecvType::Disconnected) {
+            self.end_session();
+            return;
+        }
         if !matches!(event, RecvType::Connected) && self.active_session().is_none() {
             if self.session.is_some() {
                 self.end_session();
@@ -1417,6 +1434,7 @@ impl WprsServerState {
 
         match event {
             RecvType::Connected => self.handle_connect(),
+            RecvType::Disconnected => unreachable!("handled above"),
             RecvType::Object(Event::Toplevel(toplevel)) => self.handle_toplevel(toplevel),
             RecvType::Object(Event::Popup(popup)) => self.handle_popup(popup),
             RecvType::Object(Event::KeyboardEvent(event)) => self.handle_keyboard_event(event),
@@ -1431,6 +1449,9 @@ impl WprsServerState {
             },
             RecvType::Object(Event::ToplevelIconSizes(sizes)) => {
                 self.handle_toplevel_icon_sizes(sizes)
+            },
+            RecvType::Object(Event::ActivationTokenDone { request_id, token }) => {
+                self.handle_activation_token_done(request_id, token)
             },
             RecvType::RawBuffer(_) => unreachable!(),
         }

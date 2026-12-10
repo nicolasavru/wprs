@@ -1132,6 +1132,54 @@ pub struct ViewportState {
     pub dst: Option<Size<i32>>,
 }
 
+/// Maximum byte length of an `xdg_activation_v1` token forwarded over the wire.
+///
+/// Wayland's single-message wire buffer is 4096 bytes; capping tokens at 2048
+/// bytes keeps both `xdg_activation_token_v1.done` and
+/// `xdg_activation_v1.activate` well within protocol limits.
+pub const MAX_ACTIVATION_TOKEN_LEN: usize = 2048;
+
+/// Maximum byte length of an `xdg_activation_token_v1.set_app_id` string
+/// forwarded over the wire.
+pub const MAX_ACTIVATION_APP_ID_LEN: usize = 512;
+
+/// Maximum number of concurrent pending `xdg_activation_token_v1` requests
+/// tracked in flight across `wprsd` and `wprsc`.
+pub const MAX_PENDING_ACTIVATION_TOKENS: usize = 64;
+
+/// Validates an `xdg_activation_v1` token string, rejecting empty, oversized,
+/// or interior-NUL strings (Wayland strings are NUL-terminated on the wire).
+pub fn sanitize_activation_token(token: String) -> Option<String> {
+    if token.is_empty() || token.len() > MAX_ACTIVATION_TOKEN_LEN || token.contains('\0') {
+        return None;
+    }
+    Some(token)
+}
+
+/// Validates an `xdg_activation_token_v1` `app_id` string, rejecting empty,
+/// oversized, or interior-NUL strings.
+pub fn sanitize_activation_app_id(app_id: String) -> Option<String> {
+    if app_id.is_empty() || app_id.len() > MAX_ACTIVATION_APP_ID_LEN || app_id.contains('\0') {
+        return None;
+    }
+    Some(app_id)
+}
+
+/// Requests forwarded from `wprsd` to `wprsc` for `xdg_activation_v1`.
+#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum ActivationRequest {
+    CreateToken {
+        request_id: u64,
+        serial: Option<u32>,
+        surface: Option<ClientSurface>,
+        app_id: Option<String>,
+    },
+    Activate {
+        token: String,
+        surface: ClientSurface,
+    },
+}
+
 #[cfg(test)]
 #[path = "wayland_tests.rs"]
 mod tests;

@@ -64,6 +64,10 @@ use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_da
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::ExtDataControlOfferV1;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1;
+use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1;
+use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1::XdgActivationTokenV1;
+use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_v1;
+use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_v1::XdgActivationV1;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1;
@@ -491,6 +495,22 @@ struct MockHostToplevelIconData {
     immutable: bool,
 }
 
+#[derive(Default)]
+struct MockHostActivationTokenData {
+    serial: Option<u32>,
+    surface_id: Option<ObjectId>,
+    app_id: Option<String>,
+    committed: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MockHostActivationTokenCommit {
+    pub token: String,
+    pub serial: Option<u32>,
+    pub surface_id: Option<ObjectId>,
+    pub app_id: Option<String>,
+}
+
 /// Inner state driven by Smithay's `Display<MockHostState>`.
 pub struct MockHostState {
     dh: DisplayHandle,
@@ -512,6 +532,7 @@ pub struct MockHostState {
     _fractional_scale_manager_state: Option<FractionalScaleManagerState>,
     _single_pixel_buffer_state: Option<SinglePixelBufferState>,
     toplevel_icon_global: Option<GlobalId>,
+    _activation_global: Option<GlobalId>,
     initial_fractional_scale: Option<f64>,
     initial_toplevel_bounds: Option<(i32, i32)>,
     ignore_unmapped_window_geometry: bool,
@@ -527,6 +548,15 @@ pub struct MockHostState {
     pub toplevel_icon_buffer_destroyed_before_icon: usize,
     pending_toplevel_icons: HashMap<ObjectId, Option<ToplevelIcon>>,
     active_icon_buffers: HashMap<ObjectId, usize>,
+    pub hold_activation_tokens: bool,
+    next_activation_token_seq: u64,
+    pub activation_tokens_created: usize,
+    pub activation_tokens_destroyed: usize,
+    pub activation_manager_destroyed: usize,
+    pub activation_token_commits: Vec<MockHostActivationTokenCommit>,
+    pub pending_activation_tokens: Vec<(XdgActivationTokenV1, String)>,
+    pub activation_requests: Vec<(String, ObjectId)>,
+    pub last_pointer_button_serial: Option<u32>,
     pub cursor_events: Vec<HostCursorEvent>,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
     pub toplevels: Vec<ToplevelSurface>,
@@ -1499,6 +1529,117 @@ impl Dispatch<XdgToplevelIconV1, Mutex<MockHostToplevelIconData>> for MockHostSt
     }
 }
 
+impl GlobalDispatch<XdgActivationV1, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<XdgActivationV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<XdgActivationV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &XdgActivationV1,
+        request: xdg_activation_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_activation_v1::Request::GetActivationToken { id } => {
+                state.activation_tokens_created += 1;
+                data_init.init(id, Mutex::new(MockHostActivationTokenData::default()));
+            },
+            xdg_activation_v1::Request::Activate { token, surface } => {
+                state.activation_requests.push((token, surface.id()));
+            },
+            xdg_activation_v1::Request::Destroy => {
+                state.activation_manager_destroyed += 1;
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<XdgActivationTokenV1, Mutex<MockHostActivationTokenData>> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &XdgActivationTokenV1,
+        request: xdg_activation_token_v1::Request,
+        data: &Mutex<MockHostActivationTokenData>,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_activation_token_v1::Request::SetSerial { serial, seat } => {
+                assert!(
+                    Seat::<Self>::from_resource(&seat).is_some_and(|s| s == state.seat),
+                    "MockHost xdg_activation_token_v1.set_serial received unknown seat.",
+                );
+                let mut guard = data.lock().unwrap();
+                assert!(
+                    !guard.committed,
+                    "MockHost received set_serial after commit.",
+                );
+                guard.serial = Some(serial);
+            },
+            xdg_activation_token_v1::Request::SetSurface { surface } => {
+                let mut guard = data.lock().unwrap();
+                assert!(
+                    !guard.committed,
+                    "MockHost received set_surface after commit.",
+                );
+                guard.surface_id = Some(surface.id());
+            },
+            xdg_activation_token_v1::Request::SetAppId { app_id } => {
+                let mut guard = data.lock().unwrap();
+                assert!(
+                    !guard.committed,
+                    "MockHost received set_app_id after commit.",
+                );
+                guard.app_id = Some(app_id);
+            },
+            xdg_activation_token_v1::Request::Commit => {
+                let (serial, surface_id, app_id) = {
+                    let mut guard = data.lock().unwrap();
+                    assert!(!guard.committed, "MockHost received commit after commit.");
+                    guard.committed = true;
+                    (guard.serial, guard.surface_id.clone(), guard.app_id.clone())
+                };
+                state.next_activation_token_seq += 1;
+                let token = format!("host-tok-{}", state.next_activation_token_seq);
+                state
+                    .activation_token_commits
+                    .push(MockHostActivationTokenCommit {
+                        token: token.clone(),
+                        serial,
+                        surface_id,
+                        app_id,
+                    });
+                if state.hold_activation_tokens {
+                    state
+                        .pending_activation_tokens
+                        .push((resource.clone(), token));
+                } else {
+                    resource.done(token);
+                }
+            },
+            xdg_activation_token_v1::Request::Destroy => {
+                state.activation_tokens_destroyed += 1;
+            },
+            _ => {},
+        }
+    }
+}
+
 smithay::delegate_dispatch2!(MockHostState);
 
 /// Minimal Smithay mock host compositor driving the host end of `wprsc`.
@@ -1520,6 +1661,7 @@ impl MockHost {
             true,
             true,
             Some(vec![24, 48]),
+            true,
             None,
         )
     }
@@ -1532,6 +1674,7 @@ impl MockHost {
             true,
             true,
             Some(vec![24, 48]),
+            true,
             None,
         )
     }
@@ -1547,6 +1690,7 @@ impl MockHost {
             advertise_fractional_scale,
             true,
             Some(vec![24, 48]),
+            true,
             initial_scale120,
         )
     }
@@ -1559,6 +1703,7 @@ impl MockHost {
             true,
             advertise_single_pixel_buffer,
             Some(vec![24, 48]),
+            true,
             None,
         )
     }
@@ -1571,6 +1716,20 @@ impl MockHost {
             true,
             true,
             toplevel_icon_sizes,
+            true,
+            None,
+        )
+    }
+
+    pub fn with_xdg_activation(advertise_xdg_activation: bool) -> Self {
+        Self::with_options(
+            MockHostDataControl::None,
+            true,
+            true,
+            true,
+            true,
+            Some(vec![24, 48]),
+            advertise_xdg_activation,
             None,
         )
     }
@@ -1590,10 +1749,12 @@ impl MockHost {
             true,
             true,
             Some(vec![24, 48]),
+            true,
             None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_options(
         data_control: MockHostDataControl,
         advertise_content_type: bool,
@@ -1601,6 +1762,7 @@ impl MockHost {
         advertise_fractional_scale: bool,
         advertise_single_pixel_buffer: bool,
         toplevel_icon_sizes: Option<Vec<i32>>,
+        advertise_xdg_activation: bool,
         initial_fractional_scale120: Option<u32>,
     ) -> Self {
         let display: Display<MockHostState> =
@@ -1683,6 +1845,8 @@ impl MockHost {
             toplevel_icon_global: toplevel_icon_sizes.map(|sizes| {
                 dh.create_global::<MockHostState, XdgToplevelIconManagerV1, _>(1, sizes)
             }),
+            _activation_global: advertise_xdg_activation
+                .then(|| dh.create_global::<MockHostState, XdgActivationV1, _>(1, ())),
             initial_fractional_scale: initial_fractional_scale120.map(|scale120| {
                 fractional_scale_to_f64(scale120).expect("Non-zero initial fractional scale.")
             }),
@@ -1699,6 +1863,15 @@ impl MockHost {
             toplevel_icon_buffer_destroyed_before_icon: 0,
             pending_toplevel_icons: HashMap::new(),
             active_icon_buffers: HashMap::new(),
+            hold_activation_tokens: false,
+            next_activation_token_seq: 0,
+            activation_tokens_created: 0,
+            activation_tokens_destroyed: 0,
+            activation_manager_destroyed: 0,
+            activation_token_commits: Vec::new(),
+            pending_activation_tokens: Vec::new(),
+            activation_requests: Vec::new(),
+            last_pointer_button_serial: None,
             cursor_events: Vec::new(),
             surfaces: HashMap::new(),
             toplevels: Vec::new(),
@@ -2055,6 +2228,7 @@ impl MockHost {
             .get_pointer()
             .expect("Mock host seat missing pointer.");
         let serial = SERIAL_COUNTER.next_serial();
+        self.state.last_pointer_button_serial = Some(serial.into());
         let time = self.state.now_input_time();
         pointer.button(
             &mut self.state,

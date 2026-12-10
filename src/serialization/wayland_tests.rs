@@ -854,3 +854,77 @@ fn test_toplevel_icon_wire_roundtrip() {
         rkyv::from_bytes::<crate::serialization::Event, rkyv::rancor::Error>(&event_bytes).unwrap();
     assert_eq!(decoded_event, event);
 }
+
+#[test]
+fn test_activation_sanitization() {
+    assert_eq!(sanitize_activation_token(String::new()), None);
+    assert_eq!(sanitize_activation_token("bad\0token".to_string()), None);
+    assert_eq!(
+        sanitize_activation_token("a".repeat(MAX_ACTIVATION_TOKEN_LEN + 1)),
+        None
+    );
+    let max_tok = "a".repeat(MAX_ACTIVATION_TOKEN_LEN);
+    assert_eq!(sanitize_activation_token(max_tok.clone()), Some(max_tok));
+
+    assert_eq!(sanitize_activation_app_id(String::new()), None);
+    assert_eq!(sanitize_activation_app_id("bad\0app".to_string()), None);
+    assert_eq!(
+        sanitize_activation_app_id("b".repeat(MAX_ACTIVATION_APP_ID_LEN + 1)),
+        None
+    );
+    let max_app = "b".repeat(MAX_ACTIVATION_APP_ID_LEN);
+    assert_eq!(sanitize_activation_app_id(max_app.clone()), Some(max_app));
+}
+
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`/`ArchivedVec`
+// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag (passes under
+// `-Zmiri-tree-borrows`).
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_activation_wire_roundtrip() {
+    let cs = ClientSurface {
+        client: ClientId(7),
+        surface: WlSurfaceId(42),
+    };
+    let reqs = [
+        crate::serialization::Request::Activation(ActivationRequest::CreateToken {
+            request_id: 11,
+            serial: Some(99),
+            surface: Some(cs),
+            app_id: Some("org.example.app".to_string()),
+        }),
+        crate::serialization::Request::Activation(ActivationRequest::CreateToken {
+            request_id: 12,
+            serial: None,
+            surface: None,
+            app_id: None,
+        }),
+        crate::serialization::Request::Activation(ActivationRequest::Activate {
+            token: "host-token-123".to_string(),
+            surface: cs,
+        }),
+    ];
+    for req in reqs {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+        let decoded =
+            rkyv::from_bytes::<crate::serialization::Request, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, req);
+    }
+
+    let events = [
+        crate::serialization::Event::ActivationTokenDone {
+            request_id: 11,
+            token: Some("host-token-123".to_string()),
+        },
+        crate::serialization::Event::ActivationTokenDone {
+            request_id: 12,
+            token: None,
+        },
+    ];
+    for ev in events {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&ev).unwrap();
+        let decoded =
+            rkyv::from_bytes::<crate::serialization::Event, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, ev);
+    }
+}

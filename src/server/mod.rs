@@ -76,6 +76,7 @@ mod sync_tree;
 mod tests;
 
 use data_device::WprsDataDeviceState;
+use smithay_handlers::XdgActivationManagerState;
 use smithay_handlers::XdgToplevelIconManagerState;
 pub(crate) use sync_tree::DrainedDirtySync;
 pub(crate) use sync_tree::SyncTreeTracker;
@@ -317,6 +318,7 @@ pub struct WprsServerState {
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub toplevel_icon_manager_state: XdgToplevelIconManagerState,
+    pub activation_manager_state: XdgActivationManagerState,
     pub(crate) pipe_pump: PipePump<Self>,
 
     pub seat: Seat<Self>,
@@ -391,6 +393,7 @@ impl WprsServerState {
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             single_pixel_buffer_state: SinglePixelBufferState::new::<Self>(&dh),
             toplevel_icon_manager_state: XdgToplevelIconManagerState::new(&dh),
+            activation_manager_state: XdgActivationManagerState::new(&dh),
             pipe_pump,
             seat,
             cursor_status: None,
@@ -462,6 +465,12 @@ impl WprsServerState {
         self.is_connected()
             .then(|| self.toplevel_icon_manager_state.host_icon_sizes())
             .flatten()
+    }
+
+    /// Returns the number of `xdg_activation_token_v1` requests currently
+    /// awaiting a host compositor `done` reply from `wprsc`.
+    pub fn pending_activation_token_count(&self) -> usize {
+        self.activation_manager_state.pending_count()
     }
 
     /// Inserts `surface` into `object_map` and initializes its

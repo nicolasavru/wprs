@@ -791,6 +791,9 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
 
     // Sudden disconnect (no Leave / Release) + reconnect.
     drop(wprsc1);
+    let disc = reader.recv().unwrap();
+    assert!(matches!(disc, RecvType::Disconnected));
+    state.handle_event(disc);
     let wprsc2 = UnixStream::connect(&sock_path).unwrap();
     let msg2 = reader.recv().unwrap();
     assert!(matches!(msg2, RecvType::Connected));

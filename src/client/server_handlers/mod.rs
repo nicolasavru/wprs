@@ -14,6 +14,7 @@
 
 //! Handlers for events from the wprs server.
 
+mod activation;
 mod cursor;
 mod data;
 mod surface;
@@ -54,6 +55,7 @@ impl WprsClientState {
     pub fn handle_request(&mut self, request: RecvType<Request>) {
         match request {
             RecvType::Connected => unreachable!("client never receives RecvType::Connected"),
+            RecvType::Disconnected => unreachable!("client never receives RecvType::Disconnected"),
             RecvType::Object(Request::Surface(surface)) => self.handle_surface(surface),
             RecvType::Object(Request::Toplevel(toplevel)) => self.handle_toplevel(toplevel),
             RecvType::Object(Request::Popup(popup)) => self.handle_popup(popup),
@@ -62,6 +64,7 @@ impl WprsClientState {
             },
             RecvType::Object(Request::Selection(selection)) => self.handle_selection(selection),
             RecvType::Object(Request::Data(data)) => self.handle_data(data),
+            RecvType::Object(Request::Activation(activation)) => self.handle_activation(activation),
             RecvType::Object(Request::ClientDisconnected(client)) => {
                 self.handle_client_disconnected(client)
             },
