@@ -19,14 +19,17 @@ use std::fs::File;
 use std::io::Read;
 use std::io::Write;
 use std::mem;
-use std::os::fd::AsFd;
 use std::thread;
 
 use nix::fcntl::OFlag;
 use nix::unistd;
 use smithay::backend::input::Axis;
 use smithay::backend::input::ButtonState;
+use smithay::backend::input::InputTime;
 use smithay::backend::input::KeyState as SmithayKeyState;
+use smithay::input::dnd::DnDGrab;
+use smithay::input::dnd::DndAction as SmithayDndAction;
+use smithay::input::dnd::SourceMetadata;
 use smithay::input::keyboard::FilterResult;
 use smithay::input::keyboard::KeysymHandle;
 use smithay::input::keyboard::Layout;
@@ -46,7 +49,6 @@ use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::Serial;
 use smithay::wayland::compositor;
 use smithay::wayland::selection::data_device;
-use smithay::wayland::selection::data_device::SourceMetadata;
 use smithay::wayland::selection::primary_selection;
 
 use crate::args;
@@ -82,6 +84,7 @@ use crate::serialization::xdg_shell::ToplevelEvent;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
 use crate::server::smithay_handlers::DndGrab;
+use crate::server::smithay_handlers::RemoteDndSource;
 
 enum UnknownSurfaceErr {
     ObjectId(WlSurfaceId),
@@ -139,7 +142,7 @@ impl WprsServerState {
                 },
             };
 
-            let time = self.start_time.elapsed().as_millis() as u32;
+            let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
 
             match event.kind {
                 PointerEventKind::Enter { serial } => {
@@ -286,7 +289,7 @@ impl WprsServerState {
         // our keycode is getting offset by 8 for reasons
         // see https://github.com/Smithay/smithay/pull/1536
         let x11_keycode = (keycode + 8).into();
-        let time = self.start_time.elapsed().as_millis() as u32;
+        let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
         match state {
             KeyState::Pressed => {
                 keyboard.input::<(), _>(
@@ -311,8 +314,8 @@ impl WprsServerState {
                 self.pressed_keys.remove(&keycode);
             },
             KeyState::Repeated => {
-                // Map repeated to released + pressed
-                // Smithay 0.7 keystates don't support repetition
+                // Map repeated to released + pressed since Smithay keystates
+                // don't support repetition.
                 keyboard.input::<(), _>(
                     self,
                     x11_keycode,
@@ -585,6 +588,7 @@ impl WprsServerState {
                             subpixel: output.subpixel.into(),
                             make: output.make.clone(),
                             model: output.model.clone(),
+                            serial_number: String::new(),
                         },
                     );
                     let global_id = new_output.create_global::<Self>(&self.dh);
@@ -669,7 +673,7 @@ impl WprsServerState {
                 mime_type,
             )) => {
                 if let Some(source) = &self.dnd_source {
-                    source.target(mime_type);
+                    source.accepted(mime_type);
                 }
             },
             DataEvent::SourceEvent(DataSourceEvent::MimeTypeSendRequestedByDestination(
@@ -717,28 +721,31 @@ impl WprsServerState {
                         .location(loc!())?;
                     },
                     DataSource::DnD => {
-                        // TODO: unwrap is wrong, need to check for none at the top
                         self.dnd_source
                             .as_ref()
                             .location(loc!())?
-                            .send(mime, send_fd.as_fd());
+                            .send(&mime, send_fd);
                     },
                 }
             },
             DataEvent::SourceEvent(DataSourceEvent::DnDActionSelected(action)) => {
                 if let Some(source) = &self.dnd_source {
-                    source.action(
-                        action
-                            .try_into()
-                            // The error type is (). :(
-                            .map_err(|_| anyhow!("invalid dnd source action"))
-                            .location(loc!())?,
-                    );
+                    let action = match action {
+                        0 => SmithayDndAction::None,
+                        1 => SmithayDndAction::Copy,
+                        2 => SmithayDndAction::Move,
+                        4 => SmithayDndAction::Ask,
+                        _ => {
+                            return Err(anyhow!("invalid dnd source action {action}"))
+                                .location(loc!());
+                        },
+                    };
+                    source.choose_action(action);
                 }
             },
             DataEvent::SourceEvent(DataSourceEvent::DnDDropPerformed) => {
                 if let Some(source) = &self.dnd_source {
-                    source.dnd_drop_performed();
+                    source.drop_performed();
                 }
             },
             DataEvent::SourceEvent(
@@ -746,10 +753,12 @@ impl WprsServerState {
             ) => {
                 if let Some(source) = self.dnd_source.take() {
                     if data_event == DataEvent::SourceEvent(DataSourceEvent::DnDFinished) {
-                        source.dnd_finished();
+                        source.finished();
+                    } else {
+                        source.cancel();
                     }
 
-                    let time = self.start_time.elapsed().as_millis() as u32;
+                    let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
                     let pointer = self.seat.get_pointer().location(loc!())?;
 
                     // unfocus window so we don't re-enter it while releasing buttons
@@ -808,26 +817,30 @@ impl WprsServerState {
                     drag_enter.loc.into(),
                 );
                 pointer.set_grab(self, grab, serial, Focus::Keep);
-                let drag_start_data = pointer.grab_start_data();
+                let drag_start_data = pointer.grab_start_data().location(loc!())?;
                 debug!("DRAG GRAB: pointer.grab_start_data {:?}", drag_start_data);
 
-                data_device::start_dnd(
-                    &self.dh.clone(),
-                    &self.seat.clone(),
-                    self,
-                    serial,
-                    drag_start_data,
-                    None,
-                    SourceMetadata {
-                        mime_types: drag_enter.mime_types,
-                        dnd_action: drag_enter
-                            .source_actions
-                            .try_into()
-                            // The error type is (). :(
-                            .map_err(|_| anyhow!("invalid dnd source actions"))
-                            .location(loc!())?,
-                    },
-                );
+                let mut metadata = SourceMetadata {
+                    mime_types: drag_enter.mime_types,
+                    ..Default::default()
+                };
+                if drag_enter.source_actions & 1 != 0 {
+                    metadata.dnd_actions.push(SmithayDndAction::Copy);
+                }
+                if drag_enter.source_actions & 2 != 0 {
+                    metadata.dnd_actions.push(SmithayDndAction::Move);
+                }
+                if drag_enter.source_actions & 4 != 0 {
+                    metadata.dnd_actions.push(SmithayDndAction::Ask);
+                }
+                let source = RemoteDndSource {
+                    metadata,
+                    writer: self.serializer.writer().into_inner(),
+                    dnd_pipe: self.dnd_pipe.clone(),
+                };
+                let dnd_grab =
+                    DnDGrab::new_pointer(&self.dh, drag_start_data, source, self.seat.clone());
+                pointer.set_grab(self, dnd_grab, serial, Focus::Keep);
             },
             DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave) => {
                 let pointer = self.seat.get_pointer().location(loc!())?;
@@ -839,7 +852,9 @@ impl WprsServerState {
                         &MotionEvent {
                             location: (0.0, 0.0).into(),
                             serial: 0.into(), // unused
-                            time: self.start_time.elapsed().as_millis() as u32,
+                            time: InputTime::from_millis(
+                                self.start_time.elapsed().as_millis() as u32
+                            ),
                         },
                     );
                 }
@@ -857,7 +872,9 @@ impl WprsServerState {
                         &MotionEvent {
                             location: drag_motion.into(),
                             serial: 0.into(), // unused
-                            time: self.start_time.elapsed().as_millis() as u32,
+                            time: InputTime::from_millis(
+                                self.start_time.elapsed().as_millis() as u32
+                            ),
                         },
                     );
                 }
@@ -866,7 +883,7 @@ impl WprsServerState {
                 let pointer = self.seat.get_pointer().location(loc!())?;
                 debug!("drag dropped");
                 let serial = SERIAL_COUNTER.next_serial();
-                let time = self.start_time.elapsed().as_millis() as u32;
+                let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
                 pointer.unset_grab(self, serial, time);
                 pointer.button(
                     self,
@@ -899,7 +916,7 @@ impl WprsServerState {
                 let fd = match source {
                     DataSource::Selection => self.selection_pipe.take().location(loc!())?,
                     DataSource::Primary => self.primary_selection_pipe.take().location(loc!())?,
-                    DataSource::DnD => self.dnd_pipe.take().location(loc!())?,
+                    DataSource::DnD => self.dnd_pipe.lock().unwrap().take().location(loc!())?,
                 };
                 let mut f = File::from(fd);
                 // If data is large, the write may block if the reader (the

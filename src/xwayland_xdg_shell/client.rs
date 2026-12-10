@@ -20,6 +20,7 @@ use enum_as_inner::EnumAsInner;
 use smithay::backend::input::Axis;
 use smithay::backend::input::AxisSource;
 use smithay::backend::input::ButtonState;
+use smithay::backend::input::InputTime;
 use smithay::input::keyboard::Layout;
 use smithay::input::keyboard::XkbContext;
 use smithay::input::pointer::AxisFrame;
@@ -879,7 +880,7 @@ impl PointerHandler for WprsState {
                         &MotionEvent {
                             location: event.position.into(),
                             serial,
-                            time: 0, // unused
+                            time: InputTime::from_millis(0), // unused
                         },
                     );
                 },
@@ -891,7 +892,7 @@ impl PointerHandler for WprsState {
                         &MotionEvent {
                             location: event.position.into(),
                             serial,
-                            time: 0, // unused
+                            time: InputTime::from_millis(0), // unused
                         },
                     );
                 },
@@ -902,7 +903,7 @@ impl PointerHandler for WprsState {
                         &MotionEvent {
                             location: event.position.into(),
                             serial: 0.into(), // unused
-                            time,
+                            time: InputTime::from_millis(time),
                         },
                     );
                 },
@@ -915,7 +916,7 @@ impl PointerHandler for WprsState {
                     compositor_pointer.button(
                         self,
                         &ButtonEvent {
-                            time,
+                            time: InputTime::from_millis(time),
                             button,
                             serial,
                             state: ButtonState::Pressed,
@@ -931,7 +932,7 @@ impl PointerHandler for WprsState {
                     compositor_pointer.button(
                         self,
                         &ButtonEvent {
-                            time,
+                            time: InputTime::from_millis(time),
                             button,
                             serial,
                             state: ButtonState::Released,
@@ -946,7 +947,7 @@ impl PointerHandler for WprsState {
                 } => x11_surface.axis(
                     &compositor_seat,
                     self,
-                    AxisFrame::new(time)
+                    AxisFrame::new(InputTime::from_millis(time))
                         .source(match source.unwrap() {
                             WlPointerAxisSource::Wheel => AxisSource::Wheel,
                             WlPointerAxisSource::Finger => AxisSource::Finger,
@@ -1751,13 +1752,8 @@ impl DataSourceHandler for WprsState {
     ) {
         // TODO: handle multiple sources
         if let Some(xwm) = &mut self.compositor_state.xwm {
-            xwm.send_selection(
-                SelectionTarget::Clipboard,
-                mime,
-                write_pipe.into(),
-                self.event_loop_handle.clone(),
-            )
-            .log_and_ignore(loc!());
+            xwm.send_selection(SelectionTarget::Clipboard, mime, write_pipe.into())
+                .log_and_ignore(loc!());
         }
     }
 
@@ -1838,13 +1834,8 @@ impl PrimarySelectionSourceHandler for WprsState {
         write_pipe: WritePipe,
     ) {
         if let Some(xwm) = &mut self.compositor_state.xwm {
-            xwm.send_selection(
-                SelectionTarget::Primary,
-                mime,
-                write_pipe.into(),
-                self.event_loop_handle.clone(),
-            )
-            .log_and_ignore(loc!());
+            xwm.send_selection(SelectionTarget::Primary, mime, write_pipe.into())
+                .log_and_ignore(loc!());
         }
     }
 
