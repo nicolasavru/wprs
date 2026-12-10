@@ -13943,7 +13943,7 @@ class DesktopCommandTest(_WprsTestCase):
                 '--no-lockscreen',
                 '--exit-with-session=plasma_session',
             ),
-            {},
+            {'KWIN_WAYLAND_MIRROR_HOST_OUTPUTS': '1'},
         ),
         (
             'gnome',
@@ -14534,7 +14534,12 @@ class DesktopCommandTest(_WprsTestCase):
         with open(env_path, 'r', encoding='utf-8') as f:
           self.assertEqual(
               f.read(),
-              'WAYLAND_DISPLAY=wprs-0\nWPRS_DESKTOP_DE=sway\nWPRS_DESKTOP_OUTPUTS=2\n',
+              (
+                  'WAYLAND_DISPLAY=wprs-0\n'
+                  'WPRS_DESKTOP_DE=sway\n'
+                  'WPRS_DESKTOP_OUTPUTS=2\n'
+                  'WPRS_DESKTOP_MIRROR_OUTPUTS=1\n'
+              ),
           )
 
         # 2. Reconnect with defaults reuses running session untouched.
@@ -14549,7 +14554,12 @@ class DesktopCommandTest(_WprsTestCase):
         with open(active_path, 'r', encoding='utf-8') as f:
           self.assertEqual(
               f.read(),
-              'WAYLAND_DISPLAY=wprs-0\nWPRS_DESKTOP_DE=labwc\nWPRS_DESKTOP_OUTPUTS=2\n',
+              (
+                  'WAYLAND_DISPLAY=wprs-0\n'
+                  'WPRS_DESKTOP_DE=labwc\n'
+                  'WPRS_DESKTOP_OUTPUTS=2\n'
+                  'WPRS_DESKTOP_MIRROR_OUTPUTS=1\n'
+              ),
           )
 
         # 4. --stop stops wprs-desktop.service and clears active file.
@@ -15332,6 +15342,188 @@ class DesktopCommandTest(_WprsTestCase):
     desktop_start_argv = mock_subproc_run.mock_calls[0].args[0]
     self.assertEqual(desktop_start_argv[6], '2')
     self.assertEqual(desktop_start_argv[7], '0')
+    self.assertEqual(desktop_start_argv[10], '1')
+
+  def test_kwin_dynamic_mirror_env_in_spec_desktop_session_and_inline_script(
+      self,
+  ) -> None:
+    which_plasma = (
+        lambda name: f'/usr/bin/{name}'
+        if name in {'dbus-run-session', 'kwin_wayland', 'plasma_session'}
+        else None
+    )
+
+    # Default plasma spec enables dynamic host output mirroring while keeping
+    # `--output-count` as a graceful fallback for unpatched upstream KWin.
+    mirrored = wprs.build_desktop_launch_spec(
+        'plasma', outputs=2, which_fn=which_plasma
+    )
+    self.assertEqual(
+        mirrored.env_set.get('KWIN_WAYLAND_MIRROR_HOST_OUTPUTS'), '1'
+    )
+    self.assertIn('--output-count', mirrored.argv)
+    self.assertIn('2', mirrored.argv)
+
+    # Explicit fixed output count disables mirroring and unsets inherited env.
+    fixed = wprs.build_desktop_launch_spec(
+        'plasma',
+        outputs=2,
+        which_fn=which_plasma,
+        mirror_host_outputs=False,
+    )
+    self.assertNotIn('KWIN_WAYLAND_MIRROR_HOST_OUTPUTS', fixed.env_set)
+    self.assertIn('KWIN_WAYLAND_MIRROR_HOST_OUTPUTS', fixed.env_unset)
+    self.assertIn('--output-count', fixed.argv)
+
+    # `run_desktop_session` honors `WPRS_DESKTOP_MIRROR_OUTPUTS` and fails
+    # loudly on invalid values, while explicit `--outputs N` disables mirroring.
+    self.assertTrue(wprs._parse_desktop_mirror_outputs_env(''))
+    self.assertTrue(wprs._parse_desktop_mirror_outputs_env('1'))
+    self.assertFalse(wprs._parse_desktop_mirror_outputs_env('0'))
+    self.assertFalse(wprs._parse_desktop_mirror_outputs_env('false'))
+    with self.assertRaisesRegex(
+        ValueError, re.escape('Invalid WPRS_DESKTOP_MIRROR_OUTPUTS')
+    ):
+      wprs._parse_desktop_mirror_outputs_env('maybe')
+
+    captured_envs: list[dict[str, str]] = []
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'detect_remote_dmabuf_support', autospec=True, return_value=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            shutil, 'which', autospec=True, side_effect=which_plasma
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            os,
+            'execvpe',
+            autospec=True,
+            side_effect=lambda _f, _a, env: captured_envs.append(dict(env)),
+        )
+    )
+    with mock.patch.dict(
+        os.environ,
+        {
+            'WPRS_DESKTOP_DE': 'plasma',
+            'WPRS_DESKTOP_OUTPUTS': '2',
+            'WPRS_DESKTOP_MIRROR_OUTPUTS': '1',
+        },
+        clear=False,
+    ):
+      wprs.run_desktop_session(
+          argparse.Namespace(
+              de=None, outputs=None, wayland_display=None, wprsd_wayland_display='wprs-0'
+          )
+      )
+      wprs.run_desktop_session(
+          argparse.Namespace(
+              de='plasma', outputs=2, wayland_display=None, wprsd_wayland_display='wprs-0'
+          )
+      )
+
+    self.assertEqual(
+        captured_envs[0].get('KWIN_WAYLAND_MIRROR_HOST_OUTPUTS'), '1'
+    )
+    self.assertNotIn('KWIN_WAYLAND_MIRROR_HOST_OUTPUTS', captured_envs[1])
+
+    # Inline POSIX launch script sets or unsets `KWIN_WAYLAND_MIRROR_HOST_OUTPUTS`.
+    sim_dir = self.enter_context(tempfile.TemporaryDirectory())
+    out_file = os.path.join(sim_dir, 'kwin_env.txt')
+    fake_bin = self._make_fake_bin({
+        'dbus-run-session': (
+            '#!/bin/sh\n'
+            'shift\n'
+            f'printf "MIRROR=%s\\nARGS=%s\\n" "${{KWIN_WAYLAND_MIRROR_HOST_OUTPUTS-<unset>}}" "$*" > "{out_file}"\n'
+        ),
+        'kwin_wayland': '#!/bin/sh\nexit 0\n',
+        'plasma_session': '#!/bin/sh\nexit 0\n',
+    })
+    for mirror_val, expected in (('1', 'MIRROR=1'), ('0', 'MIRROR=<unset>')):
+      subprocess.run(
+          ['sh', '-c', wprs._REMOTE_DESKTOP_INLINE_LAUNCH_SCRIPT],
+          env={
+              'PATH': f'{fake_bin}:/usr/bin:/bin',
+              'XDG_RUNTIME_DIR': sim_dir,
+              'WPRS_DESKTOP_DE': 'plasma',
+              'WPRS_DESKTOP_OUTPUTS': '2',
+              'WPRS_DESKTOP_MIRROR_OUTPUTS': mirror_val,
+              'KWIN_WAYLAND_MIRROR_HOST_OUTPUTS': 'stale',
+          },
+          check=True,
+      )
+      with open(out_file, 'r', encoding='utf-8') as f:
+        text = f.read()
+
+      self.assertIn(expected, text)
+      self.assertIn('--output-count 2', text)
+
+  def test_posix_bootstrap_plasma_auto_outputs_reuses_without_restart_and_fixed_restarts(
+      self,
+  ) -> None:
+    sim_dir = self.enter_context(tempfile.TemporaryDirectory())
+    state_file = os.path.join(sim_dir, 'unit.active')
+    log_file = os.path.join(sim_dir, 'systemctl.log')
+    fake_bin = self._make_fake_bin({
+        'kwin_wayland': '#!/bin/sh\nexit 0\n',
+        'systemctl': (
+            '#!/bin/sh\n'
+            f'echo "$*" >> "{log_file}"\n'
+            'case "$*" in\n'
+            '  "--user is-system-running") echo running ;;\n'
+            '  "--user show -p LoadState --value wprs-desktop.service") echo loaded ;;\n'
+            '  "--user show -p Transient --value wprs-desktop.service") echo no ;;\n'
+            '  "--user show -p SubState --value wprs-desktop.service") echo running ;;\n'
+            f'  "--user is-active --quiet wprs-desktop.service") [ -f "{state_file}" ] ; exit $? ;;\n'
+            f'  "--user start wprs-desktop.service") : > "{state_file}" ;;\n'
+            f'  "--user restart wprs-desktop.service") : > "{state_file}" ;;\n'
+            f'  "--user stop wprs-desktop.service") rm -f "{state_file}" ;;\n'
+            'esac\n'
+            'exit 0\n'
+        ),
+    })
+    env = {'PATH': f'{fake_bin}:/usr/bin:/bin', 'XDG_RUNTIME_DIR': sim_dir}
+
+    def run_start(
+        de: str, outputs: int, outputs_explicit: bool, mirror_outputs: bool
+    ) -> subprocess.CompletedProcess[str]:
+      cmd = wprs._build_remote_desktop_start_cmd(
+          de,
+          de_explicit=True,
+          outputs=outputs,
+          outputs_explicit=outputs_explicit,
+          wayland_display='wprs-0',
+          mirror_outputs=mirror_outputs,
+      )
+      return subprocess.run(
+          cmd, env=env, check=True, capture_output=True, text=True
+      )
+
+    # 1. Start plasma with 2 workstation monitors (`--outputs=auto`).
+    p1 = run_start('plasma', 2, True, True)
+    self.assertIn('Started wprs-desktop.service', p1.stdout)
+
+    # 2. Reattach from 1-monitor laptop (`--outputs=auto`): KWin dynamically
+    #    hotplugs host outputs, so the session MUST be reused with ZERO restart.
+    p2 = run_start('plasma', 1, True, True)
+    self.assertIn('Reusing active wprs-desktop.service', p2.stdout)
+
+    # 3. Explicit fixed integer `--outputs=2` (`mirror_outputs=False`) restarts
+    #    into fixed-count mode.
+    p3 = run_start('plasma', 2, True, False)
+    self.assertIn('Restarted wprs-desktop.service', p3.stdout)
+    with open(os.path.join(sim_dir, 'wprs-desktop.env'), 'r', encoding='utf-8') as f:
+      self.assertIn('WPRS_DESKTOP_MIRROR_OUTPUTS=0\n', f.read())
+
+    # 4. Switching back to `--outputs=auto` (`mirror_outputs=True`) restarts
+    #    back into dynamic mirroring even when output count matches (2 == 2).
+    p4 = run_start('plasma', 2, True, True)
+    self.assertIn('Restarted wprs-desktop.service', p4.stdout)
+    with open(os.path.join(sim_dir, 'wprs-desktop.env'), 'r', encoding='utf-8') as f:
+      self.assertIn('WPRS_DESKTOP_MIRROR_OUTPUTS=1\n', f.read())
 
 
 if __name__ == '__main__':

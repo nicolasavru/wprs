@@ -463,6 +463,8 @@ impl Default for ClientOptions {
     }
 }
 
+pub(crate) struct InitialOutputSyncData;
+
 #[derive(Debug, Default)]
 pub struct CapabilitiesLatch {
     state: Mutex<Option<Capabilities>>,
@@ -2240,6 +2242,7 @@ pub struct WprsClientState {
     pub(crate) preserved_surfaces: HashSet<ClientSurface>,
     pub(crate) preserved_live_children: HashSet<ClientSurface>,
     initial_sync_completed_sessions: u64,
+    pub(crate) initial_output_sync_sent: bool,
     border_color: HostColor,
     border_width: BorderWidth,
     resolved_border_color: Option<Rgba8>,
@@ -2393,6 +2396,7 @@ impl WprsClientState {
             preserved_surfaces: HashSet::new(),
             preserved_live_children: HashSet::new(),
             initial_sync_completed_sessions: 0,
+            initial_output_sync_sent: false,
             border_color: options.border_color,
             border_width: options.border_width,
             resolved_border_color,
@@ -2447,6 +2451,7 @@ impl WprsClientState {
                     .writer()
                     .send(SendType::Object(Event::SetFileDndEnabled(true)));
             }
+            let _ = state.conn.display().sync(&state.qh, InitialOutputSyncData);
         }
         Ok(state)
     }
@@ -6280,6 +6285,8 @@ impl WprsClientState {
                 OutputInfo::from_sctk(info),
             ))));
         }
+        writer.send(SendType::Object(Event::Output(OutputEvent::SyncComplete)));
+        self.initial_output_sync_sent = true;
 
         if let Some(sizes) = self
             .globals

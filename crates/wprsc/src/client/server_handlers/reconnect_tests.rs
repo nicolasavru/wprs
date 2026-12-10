@@ -807,12 +807,21 @@ fn test_wprsc_on_transport_reconnected_replays_host_state_and_respects_session_l
             64 * 1024 * 1024
         )))
     );
-    assert_eq!(
-        replayed
+    let new_output_positions: Vec<usize> = replayed
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, ev)| matches!(ev, Event::Output(OutputEvent::New(_))).then_some(idx))
+        .collect();
+    assert_eq!(new_output_positions.len(), 2);
+    let sync_complete_pos = replayed
+        .iter()
+        .position(|ev| matches!(ev, Event::Output(OutputEvent::SyncComplete)))
+        .expect("reconnect replay must emit OutputEvent::SyncComplete");
+    assert!(
+        new_output_positions
             .iter()
-            .filter(|ev| matches!(ev, Event::Output(OutputEvent::New(_))))
-            .count(),
-        2
+            .all(|&pos| pos < sync_complete_pos),
+        "OutputEvent::SyncComplete must arrive strictly after every OutputEvent::New"
     );
     assert!(replayed.contains(&Event::ToplevelIconSizes(vec![32, 64])));
     assert!(

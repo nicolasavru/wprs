@@ -385,6 +385,7 @@ fn test_output_info_wire_roundtrip() {
         OutputEvent::New(with_xdg),
         OutputEvent::Update(without_xdg.clone()),
         OutputEvent::Destroy(without_xdg),
+        OutputEvent::SyncComplete,
     ];
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&events).unwrap();
     let decoded = rkyv::from_bytes::<Vec<OutputEvent>, rkyv::rancor::Error>(&bytes).unwrap();

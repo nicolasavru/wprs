@@ -1977,6 +1977,10 @@ pub enum OutputEvent {
     New(OutputInfo),
     Update(OutputInfo),
     Destroy(OutputInfo),
+    /// Sent by a client once its initial batch of [`OutputEvent::New`] events
+    /// for the current connection has been emitted, allowing `wprsd` to prune
+    /// any stale outputs carried over from a previous session atomically.
+    SyncComplete,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Deserialize, Serialize)]

@@ -228,7 +228,11 @@ impl WprsServerState {
             let tracked = &mut locked_state.0.lock().unwrap();
 
             if let Some(Role::XdgToplevel(toplevel_state)) = &mut tracked.state.role {
+                let prev_fullscreen = toplevel_state.fullscreen;
                 toplevel_state_mutator(toplevel_state);
+                if toplevel_state.fullscreen != prev_fullscreen {
+                    tracked.preserved_fullscreen_output_id = None;
+                }
                 if !is_committed {
                     tracked.dirty = true;
                 }

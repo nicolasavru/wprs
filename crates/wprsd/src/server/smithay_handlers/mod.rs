@@ -19,6 +19,8 @@ mod fixes_tests;
 pub(crate) mod idle_inhibit;
 pub(crate) mod idle_notify;
 pub(crate) mod keyboard_shortcuts_inhibit;
+#[cfg(test)]
+mod output_hotplug_tests;
 pub(crate) mod pointer_constraints;
 mod pointer_warp;
 #[cfg(test)]
