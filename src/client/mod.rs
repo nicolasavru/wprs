@@ -525,6 +525,10 @@ impl RemoteSurface {
         self.buffer = None;
         self.frame_damage = FrameDamage::Empty;
         wl_surface.attach(None, 0, 0);
+        // Unmapping a surface (`attach(NULL)`) can prevent a pending frame
+        // callback on the prior frame from ever firing; unblock future commits
+        // (including remap commits).
+        self.frame_callback_completed = true;
     }
 
     #[instrument(skip(self, pool), level = "debug")]

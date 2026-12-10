@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::mem;
 use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -69,11 +70,37 @@ mod tests;
 pub(crate) use sync_tree::DrainedDirtySync;
 pub(crate) use sync_tree::SyncTreeTracker;
 
-struct LockedSurfaceState(Mutex<SurfaceState>);
+pub(crate) struct TrackedSurfaceState {
+    pub(crate) state: SurfaceState,
+    /// Whether this surface has received at least one `wl_surface.commit` for
+    /// its current role lifecycle (reset when `xdg_toplevel`/`xdg_popup` is
+    /// created or destroyed so uncommitted shell roles are not synced early).
+    pub(crate) has_committed: bool,
+    /// Whether `state` has pending out-of-commit mutations (role assignment,
+    /// pre-commit toplevel/decoration requests, or an `xdg_shell` unmap
+    /// awaiting a bufferless remap commit) that must not be deduplicated away
+    /// on the next bufferless commit.
+    pub(crate) dirty: bool,
+}
+
+struct LockedSurfaceState(Mutex<TrackedSurfaceState>);
 
 /// Per-surface state scoped to the active `wprsc` connection.
 #[derive(Default)]
-pub(crate) struct SessionSurfaceState {}
+pub(crate) struct SessionSurfaceState {
+    /// Whether the active `wprsc` has received at least one `Commit` under
+    /// this surface's active shell role, so pre-commit toplevel, decoration,
+    /// and reposition requests are buffered into `SurfaceState` instead of
+    /// targeting an unknown surface on `wprsc`.
+    pub(crate) committed: bool,
+}
+
+impl SessionSurfaceState {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.committed
+    }
+}
 
 /// Per-connection state for the currently active `wprsc` client session.
 ///
@@ -107,6 +134,26 @@ impl ClientSession {
         }
     }
 
+    #[inline]
+    pub(crate) fn is_surface_committed(&self, surface_id: WlSurfaceId) -> bool {
+        self.surfaces.get(&surface_id).is_some_and(|s| s.committed)
+    }
+
+    pub(crate) fn mark_surface_committed(&mut self, surface_id: WlSurfaceId) {
+        self.surfaces.entry(surface_id).or_default().committed = true;
+    }
+
+    pub(crate) fn clear_surface_committed(&mut self, surface_id: WlSurfaceId) -> bool {
+        let Some(slot) = self.surfaces.get_mut(&surface_id) else {
+            return false;
+        };
+        let was_committed = mem::replace(&mut slot.committed, false);
+        if slot.is_empty() {
+            self.surfaces.remove(&surface_id);
+        }
+        was_committed
+    }
+
     /// Removes all session-scoped state for `surface_id`.
     pub(crate) fn remove_surface(&mut self, surface_id: WlSurfaceId) {
         self.sync_tree.remove_surface(surface_id);
@@ -116,13 +163,14 @@ impl ClientSession {
 
 fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface) {
     compositor::with_states(surface, |surface_data| {
-        let surface_state = surface_data
+        let surface_state = &surface_data
             .data_map
             .get::<LockedSurfaceState>()
             .unwrap()
             .0
             .lock()
-            .unwrap();
+            .unwrap()
+            .state;
 
         let writer = state.serializer.writer();
 
@@ -277,9 +325,13 @@ impl WprsServerState {
         self.object_map.insert(initial_state.id, surface.id());
 
         let newly_inserted = compositor::with_states(surface, |surface_data| {
-            surface_data
-                .data_map
-                .insert_if_missing_threadsafe(|| LockedSurfaceState(Mutex::new(initial_state)))
+            surface_data.data_map.insert_if_missing_threadsafe(|| {
+                LockedSurfaceState(Mutex::new(TrackedSurfaceState {
+                    state: initial_state,
+                    has_committed: false,
+                    dirty: true,
+                }))
+            })
         });
         // TODO: https://github.com/Smithay/smithay/issues/538 - move into block
         // above.

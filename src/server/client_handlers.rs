@@ -555,14 +555,14 @@ impl WprsServerState {
                 continue;
             };
             compositor::with_states(&surface, |surface_data| {
-                let mut surface_state = surface_data
+                let mut tracked = surface_data
                     .data_map
                     .get::<LockedSurfaceState>()
                     .expect("surfaces in object_map have LockedSurfaceState")
                     .0
                     .lock()
                     .unwrap();
-                f(&surface, &mut surface_state);
+                f(&surface, &mut tracked.state);
             });
         }
     }
@@ -703,7 +703,11 @@ impl WprsServerState {
                 let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
                     return;
                 };
-                let mut surface_state = locked_state.0.lock().unwrap().clone();
+                let mut tracked = locked_state.0.lock().unwrap();
+                if !tracked.has_committed {
+                    return;
+                }
+                let mut surface_state = tracked.state.clone();
                 sync_subsurface_role(
                     &mut surface_state,
                     matches!(surface_data.role, Some("subsurface")),
@@ -733,12 +737,17 @@ impl WprsServerState {
                         .send(SendType::RawBuffer(raw_buffer_to_send));
                 }
 
+                let surface_id = surface_state.id;
                 self.serializer
                     .writer()
                     .send(SendType::Object(Request::Surface(SurfaceRequest {
                         surface: surface_state.client_surface(),
                         payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                     })));
+                self.session_mut().mark_surface_committed(surface_id);
+                if tracked.state.buffer.is_some() {
+                    tracked.dirty = false;
+                }
             });
         }
     }
@@ -1085,7 +1094,7 @@ impl WprsServerState {
                         .data_map
                         .get::<LockedSurfaceState>()
                         .expect("surfaces in object_map have LockedSurfaceState");
-                    let surface_state = &mut locked_state.0.lock().unwrap();
+                    let surface_state = &mut locked_state.0.lock().unwrap().state;
 
                     let new_ids: HashSet<u32> =
                         HashSet::from_iter(outputs.iter().map(|output| output.id));
