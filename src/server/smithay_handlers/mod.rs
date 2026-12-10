@@ -14,6 +14,8 @@
 
 //! Handlers for events from Smithay.
 
+#[cfg(test)]
+mod fixes_tests;
 pub(crate) mod idle_inhibit;
 pub(crate) mod idle_notify;
 pub(crate) mod keyboard_shortcuts_inhibit;

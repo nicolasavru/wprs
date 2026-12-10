@@ -627,12 +627,40 @@ mod wire {
         _registry: wl_registry::WlRegistry,
     }
 
+    fn init_outer_globals(
+        mut outer_display: Display<OuterMockHost>,
+        mut outer_host: OuterMockHost,
+        outer_conn: &Connection,
+    ) -> (
+        Display<OuterMockHost>,
+        OuterMockHost,
+        GlobalList,
+        EventQueue<WprsState>,
+    ) {
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let bg = thread::spawn(move || {
+            while !done_bg.load(Ordering::Acquire) {
+                outer_display.dispatch_clients(&mut outer_host).unwrap();
+                outer_display.flush_clients().unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            outer_display.dispatch_clients(&mut outer_host).unwrap();
+            outer_display.flush_clients().unwrap();
+            (outer_display, outer_host)
+        });
+
+        let (globals, outer_queue) = registry_queue_init::<WprsState>(outer_conn).unwrap();
+        done.store(true, Ordering::Release);
+        let (outer_display, outer_host) = bg.join().unwrap();
+        (outer_display, outer_host, globals, outer_queue)
+    }
+
     struct BridgeHarness {
         outer_display: Display<OuterMockHost>,
         outer_host: OuterMockHost,
         outer_conn: Connection,
         outer_queue: EventQueue<WprsState>,
-        outer_globals: GlobalList,
         inner_display: Display<WprsState>,
         event_loop: EventLoop<'static, WprsState>,
         state: WprsState,
@@ -640,7 +668,7 @@ mod wire {
 
     impl BridgeHarness {
         fn new(advertise_outer_ksi: bool) -> Self {
-            let mut outer_display: Display<OuterMockHost> = Display::new().unwrap();
+            let outer_display: Display<OuterMockHost> = Display::new().unwrap();
             let mut odh = outer_display.handle();
             odh.create_global::<OuterMockHost, OuterWlShm, _>(1, ());
             odh.create_global::<OuterMockHost, OuterWlCompositor, _>(6, ());
@@ -654,35 +682,21 @@ mod wire {
             let (outer_srv_sock, outer_cli_sock) = UnixStream::pair().unwrap();
             odh.insert_client(outer_srv_sock, Arc::new(DummyClientData))
                 .unwrap();
-            let mut outer_host = OuterMockHost {
+            let outer_host = OuterMockHost {
                 seat_global,
                 ksi_global,
                 events: Vec::new(),
             };
 
             let outer_conn = Connection::from_socket(outer_cli_sock).unwrap();
-            let done = Arc::new(AtomicBool::new(false));
-            let done_bg = Arc::clone(&done);
-            let bg = thread::spawn(move || {
-                while !done_bg.load(Ordering::Acquire) {
-                    outer_display.dispatch_clients(&mut outer_host).unwrap();
-                    outer_display.flush_clients().unwrap();
-                    thread::sleep(Duration::from_millis(1));
-                }
-                outer_display.dispatch_clients(&mut outer_host).unwrap();
-                outer_display.flush_clients().unwrap();
-                (outer_display, outer_host)
-            });
-
-            let (globals, outer_queue) = registry_queue_init::<WprsState>(&outer_conn).unwrap();
-            done.store(true, Ordering::Release);
-            let (outer_display, outer_host) = bg.join().unwrap();
+            let (outer_display, outer_host, globals, outer_queue) =
+                init_outer_globals(outer_display, outer_host, &outer_conn);
 
             let inner_display: Display<WprsState> = Display::new().unwrap();
             let event_loop: EventLoop<WprsState> = EventLoop::try_new().unwrap();
             let state = WprsState::new_for_test(
                 inner_display.handle(),
-                &globals,
+                globals,
                 outer_queue.handle(),
                 outer_conn.clone(),
                 event_loop.handle(),
@@ -695,7 +709,6 @@ mod wire {
                 outer_host,
                 outer_conn,
                 outer_queue,
-                outer_globals: globals,
                 inner_display,
                 event_loop,
                 state,
@@ -1093,8 +1106,7 @@ mod wire {
             mut outer_display,
             mut outer_host,
             outer_conn,
-            outer_queue,
-            outer_globals,
+            outer_queue: _outer_queue,
             mut inner_display,
             event_loop,
             state,
@@ -1140,10 +1152,12 @@ mod wire {
         // Tear down remaining inner Wayland clients and dispatch EOF so Smithay
         // releases `s2`'s `PrivateSurfaceData` self-cycle before `inner_display` drops.
         drop((non_xwayland, g4, s2, xw2));
+        let (_outer_display, _outer_host, cleanup_globals, cleanup_queue) =
+            init_outer_globals(outer_display, outer_host, &outer_conn);
         let mut cleanup_state = WprsState::new_for_test(
             inner_display.handle(),
-            &outer_globals,
-            outer_queue.handle(),
+            cleanup_globals,
+            cleanup_queue.handle(),
             outer_conn,
             event_loop.handle(),
             DecorationBehavior::Auto,
