@@ -15,6 +15,8 @@
 /// Handlers for events from Smithay.
 use std::mem;
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use crossbeam_channel::Sender;
@@ -39,6 +41,11 @@ use smithay::input::pointer::RelativeMotionEvent;
 use smithay::input::Seat;
 use smithay::input::SeatHandler;
 use smithay::input::SeatState;
+use smithay::input::dnd::DndAction as SmithayDndAction;
+use smithay::input::dnd::DndGrabHandler;
+use smithay::input::dnd::GrabType;
+use smithay::input::dnd::Source as SmithayDndSource;
+use smithay::input::dnd::SourceMetadata as SmithaySourceMetadata;
 use smithay::reexports::calloop::timer::TimeoutAction;
 use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
@@ -50,7 +57,6 @@ use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::backend::DisconnectReason;
 use smithay::reexports::wayland_server::protocol::wl_buffer;
 use smithay::reexports::wayland_server::protocol::wl_data_device_manager::DndAction;
-use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_output;
 use smithay::reexports::wayland_server::protocol::wl_seat;
 use smithay::reexports::wayland_server::protocol::wl_surface;
@@ -58,6 +64,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Client;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::WEnum;
+use smithay::utils::IsAlive;
 use smithay::utils::Logical;
 use smithay::utils::Point;
 use smithay::utils::Serial;
@@ -72,11 +79,10 @@ use smithay::wayland::compositor::SubsurfaceCachedState;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::output::OutputHandler;
-use smithay::wayland::selection::data_device::with_source_metadata;
-use smithay::wayland::selection::data_device::ClientDndGrabHandler;
+use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
 use smithay::wayland::selection::data_device::DataDeviceHandler;
 use smithay::wayland::selection::data_device::DataDeviceState;
-use smithay::wayland::selection::data_device::ServerDndGrabHandler;
+use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
 use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::selection::SelectionSource;
 use smithay::wayland::selection::SelectionTarget;
@@ -470,100 +476,106 @@ impl SelectionHandler for WprsServerState {
 }
 
 impl DataDeviceHandler for WprsServerState {
-    fn data_device_state(&self) -> &DataDeviceState {
-        &self.data_device_state
+    fn data_device_state(&mut self) -> &mut DataDeviceState {
+        &mut self.data_device_state
     }
 }
 
 impl PrimarySelectionHandler for WprsServerState {
-    fn primary_selection_state(&self) -> &PrimarySelectionState {
-        &self.primary_selection_state
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        &mut self.primary_selection_state
     }
 }
 
-impl ClientDndGrabHandler for WprsServerState {
-    #[instrument(skip(self, _seat), level = "debug")]
-    fn started(
+impl DndGrabHandler for WprsServerState {}
+
+impl WaylandDndGrabHandler for WprsServerState {
+    #[instrument(skip(self, source, _seat, _serial, _type), level = "debug")]
+    fn dnd_requested<S: SmithayDndSource>(
         &mut self,
-        source: Option<WlDataSource>,
+        source: S,
         icon: Option<WlSurface>,
         _seat: Seat<Self>,
+        _serial: Serial,
+        _type: GrabType,
     ) {
-        self.dnd_source = source;
-        if let Some(source) = &self.dnd_source {
-            with_source_metadata(source, |source_metadata| {
-                debug!("START DRAG: {source:?}, {source_metadata:?}");
-                self.serializer
-                    .writer()
-                    .send(SendType::Object(Request::Data(DataRequest::SourceRequest(
-                        DataSourceRequest::StartDrag(
-                            source_metadata.clone().into(),
-                            icon.map(|surface| {
-                                Tuple2(
-                                    serialization::ClientId::new(&surface.client().unwrap()),
-                                    (&surface.id()).into(),
-                                )
-                            }),
-                        ),
-                    ))));
-            })
-            .log_and_ignore(loc!());
+        if let Some(source_metadata) = source.metadata() {
+            debug!("START DRAG: {source_metadata:?}");
+            self.dnd_source = Some(Arc::new(source));
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::Data(DataRequest::SourceRequest(
+                    DataSourceRequest::StartDrag(
+                        source_metadata.into(),
+                        icon.map(|surface| {
+                            Tuple2(
+                                serialization::ClientId::new(&surface.client().unwrap()),
+                                (&surface.id()).into(),
+                            )
+                        }),
+                    ),
+                ))));
+        } else {
+            source.cancel();
         }
     }
-
-    #[instrument(skip(self, _target, _validated, _seat), level = "debug")]
-    fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {}
 }
 
-impl ServerDndGrabHandler for WprsServerState {
-    #[instrument(skip(self, _seat), level = "debug")]
-    fn accept(&mut self, mime_type: Option<String>, _seat: Seat<Self>) {
-        self.serializer
-            .writer()
-            .send(SendType::Object(Request::Data(
-                DataRequest::DestinationRequest(DataDestinationRequest::DnDAcceptMimeType(
-                    mime_type,
-                )),
-            )));
+pub(crate) struct RemoteDndSource {
+    pub(crate) metadata: SmithaySourceMetadata,
+    pub(crate) writer: DiscardingSender<Sender<SendType<Request>>>,
+    pub(crate) dnd_pipe: Arc<Mutex<Option<OwnedFd>>>,
+}
+
+impl IsAlive for RemoteDndSource {
+    fn alive(&self) -> bool {
+        true
+    }
+}
+
+impl SmithayDndSource for RemoteDndSource {
+    fn metadata(&self) -> Option<SmithaySourceMetadata> {
+        Some(self.metadata.clone())
     }
 
-    #[instrument(skip(self, _seat), level = "debug")]
-    fn action(&mut self, action: DndAction, _seat: Seat<Self>) {
-        self.serializer
-            .writer()
-            .send(SendType::Object(Request::Data(
-                DataRequest::DestinationRequest(DataDestinationRequest::DnDSetDestinationActions(
-                    action.into(),
-                )),
-            )));
+    fn accepted(&self, mime_type: Option<String>) {
+        let _ = self.writer.send(SendType::Object(Request::Data(
+            DataRequest::DestinationRequest(DataDestinationRequest::DnDAcceptMimeType(mime_type)),
+        )));
     }
 
-    #[instrument(skip(self, _seat), level = "debug")]
-    fn dropped(&mut self, _seat: Seat<Self>) {}
-
-    #[instrument(skip(self, _seat), level = "debug")]
-    fn cancelled(&mut self, _seat: Seat<Self>) {}
-
-    #[instrument(skip(self, _seat), level = "debug")]
-    fn send(&mut self, mime_type: String, fd: OwnedFd, _seat: Seat<Self>) {
-        self.dnd_pipe = Some(fd);
-        self.serializer
-            .writer()
-            .send(SendType::Object(Request::Data(
-                DataRequest::DestinationRequest(DataDestinationRequest::RequestDataTransfer(
-                    DataSource::DnD,
-                    mime_type,
-                )),
-            )));
+    fn choose_action(&self, action: SmithayDndAction) {
+        let wl_action = match action {
+            SmithayDndAction::None => DndAction::None,
+            SmithayDndAction::Copy => DndAction::Copy,
+            SmithayDndAction::Move => DndAction::Move,
+            SmithayDndAction::Ask => DndAction::Ask,
+        };
+        let _ = self.writer.send(SendType::Object(Request::Data(
+            DataRequest::DestinationRequest(DataDestinationRequest::DnDSetDestinationActions(
+                wl_action.into(),
+            )),
+        )));
     }
 
-    #[instrument(skip(self, _seat), level = "debug")]
-    fn finished(&mut self, _seat: Seat<Self>) {
-        self.serializer
-            .writer()
-            .send(SendType::Object(Request::Data(
-                DataRequest::DestinationRequest(DataDestinationRequest::DnDFinish),
-            )));
+    fn send(&self, mime_type: &str, fd: OwnedFd) {
+        *self.dnd_pipe.lock().unwrap() = Some(fd);
+        let _ = self.writer.send(SendType::Object(Request::Data(
+            DataRequest::DestinationRequest(DataDestinationRequest::RequestDataTransfer(
+                DataSource::DnD,
+                mime_type.to_owned(),
+            )),
+        )));
+    }
+
+    fn drop_performed(&self) {}
+
+    fn cancel(&self) {}
+
+    fn finished(&self) {
+        let _ = self.writer.send(SendType::Object(Request::Data(
+            DataRequest::DestinationRequest(DataDestinationRequest::DnDFinish),
+        )));
     }
 }
 
@@ -1019,6 +1031,11 @@ impl XdgDecorationHandler for WprsServerState {
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
         self.set_decoration_mode(toplevel.wl_surface(), None);
     }
+
+    #[instrument(skip(self), level = "debug")]
+    fn decoration_destroyed(&mut self, toplevel: ToplevelSurface) {
+        self.set_decoration_mode(toplevel.wl_surface(), Some(DecorationMode::Client));
+    }
 }
 
 impl KdeDecorationHandler for WprsServerState {
@@ -1240,15 +1257,8 @@ impl ClientData for ClientState {
     }
 }
 
+impl PointerConstraintsHandler for WprsServerState {}
+
 impl OutputHandler for WprsServerState {}
 
-smithay::delegate_compositor!(WprsServerState);
-smithay::delegate_xdg_shell!(WprsServerState);
-smithay::delegate_xdg_decoration!(WprsServerState);
-smithay::delegate_kde_decoration!(WprsServerState);
-smithay::delegate_shm!(WprsServerState);
-smithay::delegate_seat!(WprsServerState);
-smithay::delegate_data_device!(WprsServerState);
-smithay::delegate_output!(WprsServerState);
-smithay::delegate_primary_selection!(WprsServerState);
-smithay::delegate_viewporter!(WprsServerState);
+smithay::delegate_dispatch2!(WprsServerState);
