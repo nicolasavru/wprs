@@ -111,6 +111,7 @@ pub enum Request {
 pub enum Event {
     Output(wayland::OutputEvent),
     PointerFrame(Vec<wayland::PointerEvent>),
+    PointerRelativeMotion(wayland::PointerRelativeMotionEvent),
     PointerGesture(wayland::PointerGestureEvent),
     KeyboardEvent(wayland::KeyboardEvent),
     Toplevel(xdg_shell::ToplevelEvent),

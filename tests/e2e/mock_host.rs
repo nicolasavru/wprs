@@ -72,6 +72,10 @@ use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zw
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1;
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gestures_v1;
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
+use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_manager_v1;
+use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
+use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1;
+use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1::XdgActivationTokenV1;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_v1;
@@ -543,6 +547,7 @@ pub struct MockHostState {
     _activation_global: Option<GlobalId>,
     pointer_gestures_global: Option<GlobalId>,
     pointer_gestures_version: Option<u32>,
+    relative_pointer_global: Option<GlobalId>,
     initial_fractional_scale: Option<f64>,
     initial_toplevel_bounds: Option<(i32, i32)>,
     ignore_unmapped_window_geometry: bool,
@@ -575,6 +580,10 @@ pub struct MockHostState {
     pub pg_gestures_destroyed: usize,
     pub pg_manager_released: usize,
     pub last_pointer_gesture_serial: Option<u32>,
+    rp_pointers: Vec<ZwpRelativePointerV1>,
+    pub rp_created: usize,
+    pub rp_destroyed: usize,
+    pub rp_manager_destroyed: usize,
     pub last_pointer_button_serial: Option<u32>,
     pub cursor_events: Vec<HostCursorEvent>,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
@@ -1754,6 +1763,59 @@ impl Dispatch<ZwpPointerGestureHoldV1, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ZwpRelativePointerManagerV1, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwpRelativePointerManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ZwpRelativePointerManagerV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZwpRelativePointerManagerV1,
+        request: zwp_relative_pointer_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_relative_pointer_manager_v1::Request::GetRelativePointer { id, .. } => {
+                state.rp_created += 1;
+                state.rp_pointers.push(data_init.init(id, ()));
+            },
+            zwp_relative_pointer_manager_v1::Request::Destroy => {
+                state.rp_manager_destroyed += 1;
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpRelativePointerV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwpRelativePointerV1,
+        request: zwp_relative_pointer_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, zwp_relative_pointer_v1::Request::Destroy) {
+            state.rp_destroyed += 1;
+            state.rp_pointers.retain(|rp| rp != resource);
+        }
+    }
+}
+
 smithay::delegate_dispatch2!(MockHostState);
 
 /// Minimal Smithay mock host compositor driving the host end of `wprsc`.
@@ -1777,6 +1839,7 @@ impl MockHost {
             Some(vec![24, 48]),
             true,
             Some(3),
+            true,
             None,
         )
     }
@@ -1791,6 +1854,7 @@ impl MockHost {
             Some(vec![24, 48]),
             true,
             Some(3),
+            true,
             None,
         )
     }
@@ -1808,6 +1872,7 @@ impl MockHost {
             Some(vec![24, 48]),
             true,
             Some(3),
+            true,
             initial_scale120,
         )
     }
@@ -1822,6 +1887,7 @@ impl MockHost {
             Some(vec![24, 48]),
             true,
             Some(3),
+            true,
             None,
         )
     }
@@ -1836,6 +1902,7 @@ impl MockHost {
             toplevel_icon_sizes,
             true,
             Some(3),
+            true,
             None,
         )
     }
@@ -1850,6 +1917,7 @@ impl MockHost {
             Some(vec![24, 48]),
             advertise_xdg_activation,
             Some(3),
+            true,
             None,
         )
     }
@@ -1864,6 +1932,22 @@ impl MockHost {
             Some(vec![24, 48]),
             true,
             pointer_gestures_version,
+            true,
+            None,
+        )
+    }
+
+    pub fn with_relative_pointer(advertise_relative_pointer: bool) -> Self {
+        Self::with_options(
+            MockHostDataControl::None,
+            true,
+            true,
+            true,
+            true,
+            Some(vec![24, 48]),
+            true,
+            Some(3),
+            advertise_relative_pointer,
             None,
         )
     }
@@ -1885,6 +1969,7 @@ impl MockHost {
             Some(vec![24, 48]),
             true,
             Some(3),
+            true,
             None,
         )
     }
@@ -1899,6 +1984,7 @@ impl MockHost {
         toplevel_icon_sizes: Option<Vec<i32>>,
         advertise_xdg_activation: bool,
         pointer_gestures_version: Option<u32>,
+        advertise_relative_pointer: bool,
         initial_fractional_scale120: Option<u32>,
     ) -> Self {
         let display: Display<MockHostState> =
@@ -1987,6 +2073,8 @@ impl MockHost {
                 dh.create_global::<MockHostState, ZwpPointerGesturesV1, _>(version, ())
             }),
             pointer_gestures_version,
+            relative_pointer_global: advertise_relative_pointer
+                .then(|| dh.create_global::<MockHostState, ZwpRelativePointerManagerV1, _>(1, ())),
             initial_fractional_scale: initial_fractional_scale120.map(|scale120| {
                 fractional_scale_to_f64(scale120).expect("Non-zero initial fractional scale.")
             }),
@@ -2020,6 +2108,10 @@ impl MockHost {
             pg_gestures_destroyed: 0,
             pg_manager_released: 0,
             last_pointer_gesture_serial: None,
+            rp_pointers: Vec::new(),
+            rp_created: 0,
+            rp_destroyed: 0,
+            rp_manager_destroyed: 0,
             last_pointer_button_serial: None,
             cursor_events: Vec::new(),
             surfaces: HashMap::new(),
@@ -2285,6 +2377,137 @@ impl MockHost {
             .flush_clients()
             .expect("Mock host flush_clients failed.");
         serial
+    }
+
+    pub fn advertises_relative_pointer(&self) -> bool {
+        self.state.relative_pointer_global.is_some()
+    }
+
+    pub fn client_has_bound_relative_pointer(&self, client: &Client) -> bool {
+        if self.state.relative_pointer_global.is_none() {
+            return true;
+        }
+        self.state
+            .rp_pointers
+            .iter()
+            .any(|rp| rp.is_alive() && rp.client().as_ref() == Some(client))
+    }
+
+    fn emit_relative_motion_unflushed(
+        &self,
+        surface: &WlSurface,
+        utime: u64,
+        dx: f64,
+        dy: f64,
+        dx_unaccel: f64,
+        dy_unaccel: f64,
+    ) {
+        let utime_hi = (utime >> 32) as u32;
+        let utime_lo = utime as u32;
+        let target_client = surface.client();
+        for rp in &self.state.rp_pointers {
+            if rp.is_alive() && rp.client() == target_client {
+                rp.relative_motion(utime_hi, utime_lo, dx, dy, dx_unaccel, dy_unaccel);
+            }
+        }
+    }
+
+    /// Sends a standalone `zwp_relative_pointer_v1.relative_motion` with NO
+    /// trailing `wl_pointer.frame` (explicitly permitted by the protocol spec).
+    pub fn send_relative_motion(
+        &mut self,
+        surface: &WlSurface,
+        utime: u64,
+        dx: f64,
+        dy: f64,
+        dx_unaccel: f64,
+        dy_unaccel: f64,
+    ) {
+        self.emit_relative_motion_unflushed(surface, utime, dx, dy, dx_unaccel, dy_unaccel);
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    /// Sends `wl_pointer.enter` (or `motion`), then
+    /// `zwp_relative_pointer_v1.relative_motion`, then `wl_pointer.frame` in
+    /// one atomic Wayland frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_motion_with_relative(
+        &mut self,
+        surface: &WlSurface,
+        x: f64,
+        y: f64,
+        utime: u64,
+        dx: f64,
+        dy: f64,
+        dx_unaccel: f64,
+        dy_unaccel: f64,
+    ) {
+        let pointer = self
+            .state
+            .seat
+            .get_pointer()
+            .expect("Mock host seat missing pointer.");
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = self.state.now_input_time();
+        pointer.motion(
+            &mut self.state,
+            Some((surface.clone(), (0.0, 0.0).into())),
+            &MotionEvent {
+                location: (x, y).into(),
+                serial,
+                time,
+            },
+        );
+        self.emit_relative_motion_unflushed(surface, utime, dx, dy, dx_unaccel, dy_unaccel);
+        pointer.frame(&mut self.state);
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    /// Sends `wl_pointer.button`, then
+    /// `zwp_relative_pointer_v1.relative_motion`, then `wl_pointer.frame` in
+    /// one atomic Wayland frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_button_with_relative(
+        &mut self,
+        surface: &WlSurface,
+        button: u32,
+        pressed: bool,
+        utime: u64,
+        dx: f64,
+        dy: f64,
+        dx_unaccel: f64,
+        dy_unaccel: f64,
+    ) {
+        let pointer = self
+            .state
+            .seat
+            .get_pointer()
+            .expect("Mock host seat missing pointer.");
+        let serial = SERIAL_COUNTER.next_serial();
+        self.state.last_pointer_button_serial = Some(serial.into());
+        let time = self.state.now_input_time();
+        pointer.button(
+            &mut self.state,
+            &ButtonEvent {
+                button,
+                state: if pressed {
+                    ButtonState::Pressed
+                } else {
+                    ButtonState::Released
+                },
+                serial,
+                time,
+            },
+        );
+        self.emit_relative_motion_unflushed(surface, utime, dx, dy, dx_unaccel, dy_unaccel);
+        pointer.frame(&mut self.state);
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
     }
 
     pub fn toplevel_icon(&self, idx: usize) -> Option<&ToplevelIcon> {

@@ -955,6 +955,62 @@ fn test_pointer_gesture_event_validation_and_miri_wire_roundtrip() {
     }
 }
 
+#[test]
+fn test_pointer_relative_motion_event_utime_validation_merge_and_miri_wire_roundtrip() {
+    use crate::serialization::Event;
+
+    // 1. 64-bit `utime_hi` / `utime_lo` reconstruction, including values above `u32::MAX`.
+    let utime_cases = [
+        (0u32, 0u32, 0u64),
+        (0, 0x1234_5678, 0x0000_0000_1234_5678),
+        (1, 0, 0x0000_0001_0000_0000),
+        (0xDEAD_BEEF, 0xCAFE_BABE, 0xDEAD_BEEF_CAFE_BABE),
+        (u32::MAX, u32::MAX, u64::MAX),
+    ];
+    for (hi, lo, expected_utime) in utime_cases {
+        let ev = PointerRelativeMotionEvent::from_parts(hi, lo, 12.25, -4.5, 16.0, -6.75);
+        assert_eq!(ev.utime, expected_utime);
+        assert_eq!(ev.utime_hi(), hi);
+        assert_eq!(ev.utime_lo(), lo);
+        assert!(ev.has_finite_floats());
+
+        let wire = Event::PointerRelativeMotion(ev);
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&wire).unwrap();
+        let decoded = rkyv::from_bytes::<Event, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, wire);
+    }
+
+    // 2. Non-finite float rejection across every motion field.
+    let bad_events = [
+        PointerRelativeMotionEvent::from_parts(0, 1, f64::NAN, 0.0, 0.0, 0.0),
+        PointerRelativeMotionEvent::from_parts(0, 2, 0.0, f64::INFINITY, 0.0, 0.0),
+        PointerRelativeMotionEvent::from_parts(0, 3, 0.0, 0.0, f64::NEG_INFINITY, 0.0),
+        PointerRelativeMotionEvent::from_parts(0, 4, 0.0, 0.0, 0.0, f64::NAN),
+    ];
+    for bad in bad_events {
+        assert!(!bad.has_finite_floats());
+        let good = PointerRelativeMotionEvent::from_parts(0, 5, 1.0, 2.0, 3.0, 4.0);
+        assert_eq!(bad.try_merge(good), None);
+        assert_eq!(good.try_merge(bad), None);
+    }
+
+    // 3. Additive `try_merge` sums all four deltas and adopts `newer.utime`.
+    let first = PointerRelativeMotionEvent::from_parts(2, 100, 1.25, -3.5, 2.0, -4.25);
+    let second = PointerRelativeMotionEvent::from_parts(2, 250, -0.75, 5.25, -1.5, 6.0);
+    assert_eq!(
+        first.try_merge(second),
+        Some(PointerRelativeMotionEvent::from_parts(
+            2, 250, 0.5, 1.75, 0.5, 1.75
+        ))
+    );
+
+    // 4. `try_merge` rejects sums that would exceed `wl_fixed` 24.8 bounds.
+    let large_pos = PointerRelativeMotionEvent::from_parts(0, 1, 5_000_000.0, 0.0, 0.0, 0.0);
+    assert_eq!(large_pos.try_merge(large_pos), None);
+    let large_neg = PointerRelativeMotionEvent::from_parts(0, 1, 0.0, 0.0, 0.0, -5_000_000.0);
+    assert_eq!(large_neg.try_merge(large_neg), None);
+}
+
 // Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`/`ArchivedVec`
 // dereferences `RelPtr` outside `&self`'s Stacked Borrows tag (passes under
 // `-Zmiri-tree-borrows`).

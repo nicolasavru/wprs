@@ -51,6 +51,10 @@ use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zw
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1 as ServerPgSwipe;
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gestures_v1 as server_pg_mgr;
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gestures_v1::ZwpPointerGesturesV1 as ServerPgManager;
+use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_manager_v1 as server_rp_mgr;
+use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1 as ServerRpManager;
+use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1 as server_rp;
+use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1::ZwpRelativePointerV1 as ServerRp;
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1 as server_spb_mgr;
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1 as ServerSinglePixelManager;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1 as server_primary_mgr;
@@ -312,6 +316,9 @@ enum HostPointerLifecycleReq {
     HoldCreate,
     HoldDestroy,
     ManagerRelease,
+    RelativePointerCreate,
+    RelativePointerDestroy,
+    RelativePointerManagerDestroy,
     PointerRelease,
 }
 
@@ -325,6 +332,8 @@ struct MockHostState {
     pg_swipes: Vec<ServerPgSwipe>,
     pg_pinches: Vec<ServerPgPinch>,
     pg_holds: Vec<ServerPgHold>,
+    rp_global: Option<ServerGlobalId>,
+    rp_pointers: Vec<ServerRp>,
     pg_lifecycle: Vec<HostPointerLifecycleReq>,
     cursor_set_has_surface: Vec<bool>,
     cursor_shape_device_created: usize,
@@ -1340,6 +1349,64 @@ impl ServerDispatch<ServerPgHold, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ServerRpManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerRpManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerRpManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerRpManager,
+        request: server_rp_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_rp_mgr::Request::GetRelativePointer { id, .. } => {
+                state
+                    .pg_lifecycle
+                    .push(HostPointerLifecycleReq::RelativePointerCreate);
+                state.rp_pointers.push(data_init.init(id, ()));
+            },
+            server_rp_mgr::Request::Destroy => {
+                state
+                    .pg_lifecycle
+                    .push(HostPointerLifecycleReq::RelativePointerManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerRp, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerRp,
+        request: server_rp::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, server_rp::Request::Destroy) {
+            state
+                .pg_lifecycle
+                .push(HostPointerLifecycleReq::RelativePointerDestroy);
+        }
+    }
+}
+
 impl GlobalDispatch<ServerWlDataDeviceManager, ()> for MockHostState {
     fn bind(
         _state: &mut Self,
@@ -1801,6 +1868,7 @@ impl ClientDndHarness {
         toplevel_icon_sizes: Option<Vec<i32>>,
         advertise_xdg_activation: bool,
         pointer_gestures_version: Option<u32>,
+        advertise_relative_pointer: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
@@ -1841,6 +1909,8 @@ impl ClientDndHarness {
         }
         let pg_global = pointer_gestures_version
             .map(|version| dh.create_global::<MockHostState, ServerPgManager, _>(version, ()));
+        let rp_global = advertise_relative_pointer
+            .then(|| dh.create_global::<MockHostState, ServerRpManager, _>(1, ()));
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 1);
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 2);
 
@@ -1851,6 +1921,7 @@ impl ClientDndHarness {
         let mut host = MockHostState {
             client: Some(server_client),
             pg_global,
+            rp_global,
             ..Default::default()
         };
 
@@ -1919,7 +1990,7 @@ impl ClientDndHarness {
     }
 
     fn new_with_data_control(data_control_mode: HostDataControlMode) -> Self {
-        Self::new_with_options(data_control_mode, 5, None, false, None, false, None).0
+        Self::new_with_options(data_control_mode, 5, None, false, None, false, None, false).0
     }
 
     fn new_with_compositor_version(compositor_version: u32) -> (Self, HashMap<String, u32>) {
@@ -1931,6 +2002,7 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
         );
         (h, outputs)
     }
@@ -1944,6 +2016,7 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
         )
         .0
     }
@@ -1957,6 +2030,7 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
         )
         .0
     }
@@ -1970,6 +2044,7 @@ impl ClientDndHarness {
             sizes,
             false,
             None,
+            false,
         );
         (h, initial_sizes)
     }
@@ -1983,6 +2058,7 @@ impl ClientDndHarness {
             None,
             advertise_xdg_activation,
             None,
+            false,
         )
         .0
     }
@@ -1996,6 +2072,24 @@ impl ClientDndHarness {
             None,
             false,
             version,
+            false,
+        )
+        .0
+    }
+
+    fn new_with_relative_pointer(
+        cursor_shape_version: Option<u32>,
+        advertise_relative_pointer: bool,
+    ) -> Self {
+        Self::new_with_options(
+            HostDataControlMode::None,
+            5,
+            cursor_shape_version,
+            false,
+            None,
+            false,
+            None,
+            advertise_relative_pointer,
         )
         .0
     }
@@ -2012,6 +2106,24 @@ impl ClientDndHarness {
 
     fn remove_pointer_gestures_global(&mut self) {
         if let Some(global) = self.host.pg_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
+    fn publish_relative_pointer_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerRpManager, _>(1, ());
+        self.host.rp_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_relative_pointer_global(&mut self) {
+        if let Some(global) = self.host.rp_global.take() {
             self.display.handle().remove_global::<MockHostState>(global);
             self.sync();
             self.sync();
@@ -4899,4 +5011,283 @@ fn test_wprsc_pointer_gestures_lifecycle_destroy_and_pointer_churn() {
             },
         })]
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_relative_pointer_dynamic_global_and_raii_order() {
+    use crate::serialization::wayland::PointerRelativeMotionEvent;
+
+    // 1. Strict `zwp_relative_pointer_v1.destroy` before `wl_pointer.release`
+    //    across BOTH `wp_cursor_shape_v1` (Shape) and `ThemedPointer` (Themed) paths.
+    for cursor_shape_version in [Some(2u32), None] {
+        let mut h = ClientDndHarness::new_with_relative_pointer(cursor_shape_version, true);
+        assert_eq!(
+            h.host.pg_lifecycle,
+            vec![HostPointerLifecycleReq::RelativePointerCreate]
+        );
+        h.host.pg_lifecycle.clear();
+
+        let ClientDndHarness {
+            mut display,
+            mut host,
+            conn,
+            client,
+            ..
+        } = h;
+        drop(client);
+        let _ = conn.flush();
+        display.dispatch_clients(&mut host).unwrap();
+        display.flush_clients().unwrap();
+
+        let destroy_idx = host
+            .pg_lifecycle
+            .iter()
+            .position(|r| *r == HostPointerLifecycleReq::RelativePointerDestroy)
+            .expect("zwp_relative_pointer_v1.destroy must be sent on drop");
+        let release_idx = host
+            .pg_lifecycle
+            .iter()
+            .position(|r| *r == HostPointerLifecycleReq::PointerRelease)
+            .expect("wl_pointer.release must be sent on drop");
+        assert!(
+            destroy_idx < release_idx,
+            "cursor_shape={cursor_shape_version:?}: RelativePointerDestroy must precede PointerRelease: {:?}",
+            host.pg_lifecycle,
+        );
+        assert!(
+            host.pg_lifecycle
+                .contains(&HostPointerLifecycleReq::RelativePointerManagerDestroy),
+            "zwp_relative_pointer_manager_v1.destroy must be sent on drop: {:?}",
+            host.pg_lifecycle,
+        );
+    }
+
+    // 2. Pointer-before-global ordering: host omits global initially (clean
+    //    no-op), enters a remote surface, then dynamically publishes
+    //    `zwp_relative_pointer_manager_v1` and later removes it.
+    let mut h = ClientDndHarness::new_with_relative_pointer(Some(2), false);
+    assert!(h.host.pg_lifecycle.is_empty());
+    let host_surf = h.create_remote_surface(1, 950);
+    let host_ptr = h.host.pointer.clone().unwrap();
+    host_ptr.enter(10, &host_surf, 5.0, 5.0);
+    host_ptr.frame();
+    h.sync();
+    let _ = h.drain_events();
+
+    h.publish_relative_pointer_global();
+    assert_eq!(
+        h.host.pg_lifecycle,
+        vec![HostPointerLifecycleReq::RelativePointerCreate]
+    );
+
+    // Standalone `relative_motion` (no `wl_pointer.frame`) with 64-bit `utime`
+    // above `u32::MAX` forwards immediately because the pointer is already
+    // entered on the remote surface.
+    let rp = h.host.rp_pointers.last().unwrap().clone();
+    rp.relative_motion(0x0000_0003, 0x1234_5678, 7.25, -3.5, 9.0, -4.25);
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::PointerRelativeMotion(
+            PointerRelativeMotionEvent::from_parts(
+                0x0000_0003,
+                0x1234_5678,
+                7.25,
+                -3.5,
+                9.0,
+                -4.25,
+            )
+        )]
+    );
+
+    // Removing the global destroys the relative pointer proxy and then the
+    // manager; stale events from the removed proxy are ignored.
+    h.host.pg_lifecycle.clear();
+    h.remove_relative_pointer_global();
+    assert_eq!(
+        h.host.pg_lifecycle,
+        vec![
+            HostPointerLifecycleReq::RelativePointerDestroy,
+            HostPointerLifecycleReq::RelativePointerManagerDestroy,
+        ]
+    );
+    rp.relative_motion(0x0000_0003, 0x1234_6000, 1.0, 1.0, 1.0, 1.0);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_relative_pointer_frame_ordering_standalone_churn_and_filters() {
+    use smithay::reexports::wayland_server::protocol::wl_pointer as server_pointer;
+    use smithay::reexports::wayland_server::protocol::wl_seat as server_seat;
+
+    use crate::serialization::wayland::PointerEvent;
+    use crate::serialization::wayland::PointerEventKind;
+    use crate::serialization::wayland::PointerRelativeMotionEvent;
+
+    let mut h = ClientDndHarness::new_with_relative_pointer(Some(2), true);
+    let client_id = ClientId(1);
+    let sid = WlSurfaceId(960);
+    let host_surf = h.create_remote_surface(client_id.0, sid.0);
+
+    // Local non-remote surface (not in `object_bimap`).
+    let _non_remote = h
+        .client
+        .globals
+        .compositor_state
+        .create_surface(&h.client.qh);
+    h.sync();
+    let unknown_host_surf = h.host.surfaces.last().unwrap().clone();
+    assert_ne!(unknown_host_surf.id(), host_surf.id());
+
+    let host_ptr = h.host.pointer.clone().unwrap();
+    let rp = h.host.rp_pointers[0].clone();
+
+    // 1. Unfocused and non-remote surface relative motion are ignored.
+    rp.relative_motion(0, 100, 1.0, 2.0, 1.0, 2.0);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    host_ptr.enter(1, &unknown_host_surf, 1.0, 1.0);
+    rp.relative_motion(0, 110, 1.0, 2.0, 1.0, 2.0);
+    host_ptr.frame();
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    // 2. Same-frame `wl_pointer.enter` + `zwp_relative_pointer_v1.relative_motion`
+    //    + `wl_pointer.frame` MUST emit `PointerFrame([Enter])` strictly BEFORE
+    //    `PointerRelativeMotion` so `wprsd` already has pointer focus.
+    host_ptr.leave(2, &unknown_host_surf);
+    host_ptr.enter(3, &host_surf, 12.0, 18.0);
+    rp.relative_motion(0x0000_0005, 0x0000_0200, 4.5, -2.25, 5.0, -3.0);
+    host_ptr.frame();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::PointerFrame(vec![PointerEvent {
+                surface_id: sid,
+                position: (12.0, 18.0).into(),
+                kind: PointerEventKind::Enter { serial: 3 },
+            }]),
+            Event::PointerRelativeMotion(PointerRelativeMotionEvent::from_parts(
+                0x0000_0005,
+                0x0000_0200,
+                4.5,
+                -2.25,
+                5.0,
+                -3.0,
+            )),
+        ]
+    );
+
+    // 3. Standalone `relative_motion` WITHOUT `wl_pointer.frame` forwards
+    //    immediately with full 64-bit `utime`.
+    rp.relative_motion(0x0000_0005, 0x0000_0400, -1.25, 6.5, -2.0, 7.75);
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::PointerRelativeMotion(
+            PointerRelativeMotionEvent::from_parts(
+                0x0000_0005,
+                0x0000_0400,
+                -1.25,
+                6.5,
+                -2.0,
+                7.75,
+            )
+        )]
+    );
+
+    // 4. Same-frame `wl_pointer.button` + `relative_motion` + `wl_pointer.frame`
+    //    emits `PointerFrame([Press])` strictly BEFORE `PointerRelativeMotion`.
+    host_ptr.button(4, 100, 0x110, server_pointer::ButtonState::Pressed);
+    rp.relative_motion(0x0000_0005, 0x0000_0600, 2.0, 3.0, 2.5, 3.5);
+    host_ptr.frame();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::PointerFrame(vec![PointerEvent {
+                surface_id: sid,
+                position: (12.0, 18.0).into(),
+                kind: PointerEventKind::Press {
+                    button: 0x110,
+                    serial: 4,
+                },
+            }]),
+            Event::PointerRelativeMotion(PointerRelativeMotionEvent::from_parts(
+                0x0000_0005,
+                0x0000_0600,
+                2.0,
+                3.0,
+                2.5,
+                3.5,
+            )),
+        ]
+    );
+
+    // 5. Pointer capability churn: destroys `zwp_relative_pointer_v1` BEFORE
+    //    `wl_pointer.release`, ignores stale proxy events, and attaches a
+    //    fresh `zwp_relative_pointer_v1` when pointer capability returns.
+    h.host.pg_lifecycle.clear();
+    h.host
+        .seat
+        .as_ref()
+        .unwrap()
+        .capabilities(server_seat::Capability::empty());
+    h.sync();
+    assert_eq!(
+        h.host.pg_lifecycle,
+        vec![
+            HostPointerLifecycleReq::RelativePointerDestroy,
+            HostPointerLifecycleReq::PointerRelease,
+        ]
+    );
+    rp.relative_motion(0x0000_0005, 0x0000_0700, 1.0, 1.0, 1.0, 1.0);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    h.host.pg_lifecycle.clear();
+    h.host
+        .seat
+        .as_ref()
+        .unwrap()
+        .capabilities(server_seat::Capability::Pointer);
+    h.sync();
+    assert_eq!(
+        h.host.pg_lifecycle,
+        vec![HostPointerLifecycleReq::RelativePointerCreate]
+    );
+    let host_ptr2 = h.host.pointer.clone().unwrap();
+    let rp2 = h.host.rp_pointers.last().unwrap().clone();
+    host_ptr2.enter(10, &host_surf, 5.0, 5.0);
+    host_ptr2.frame();
+    h.sync();
+    let _ = h.drain_events();
+
+    rp2.relative_motion(0, 1_100, 3.0, 4.0, 3.0, 4.0);
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::PointerRelativeMotion(
+            PointerRelativeMotionEvent::from_parts(0, 1_100, 3.0, 4.0, 3.0, 4.0)
+        )]
+    );
+
+    // 6. Remote surface destruction clears pointer focus so subsequent host
+    //    `relative_motion` before host `leave` is ignored.
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    rp2.relative_motion(0, 1_400, 9.0, 9.0, 9.0, 9.0);
+    h.sync();
+    assert!(h.drain_events().is_empty());
 }
