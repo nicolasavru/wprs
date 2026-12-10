@@ -211,6 +211,21 @@ pub struct SetFullscreenResponse {
     pub updated_toplevels: usize,
 }
 
+/// State transition reported by `wprsc` for [`WprscControlRequest::Reattach`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReattachState {
+    Reattaching,
+    AlreadyConnected,
+    AlreadyConnecting,
+}
+
+/// Response payload returned by `wprsc` for [`WprscControlRequest::Reattach`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
+pub struct ReattachResponse {
+    pub state: ReattachState,
+}
+
 /// Live or final status snapshot of `wprsc`'s opt-in wire-stream recorder.
 #[derive(
     Debug, Clone, Default, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize,
@@ -255,6 +270,10 @@ pub enum WprscControlRequest {
     SetFullscreen {
         #[serde(default)]
         action: FullscreenAction,
+    },
+    Reattach {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        force: Option<bool>,
     },
     StartWireRecord {
         path: String,
@@ -476,6 +495,10 @@ pub struct WprscInfo {
     pub shortcuts_inhibited_toplevels: usize,
     #[serde(default)]
     pub escaped_toplevels: usize,
+    #[serde(default)]
+    pub standby: bool,
+    #[serde(default)]
+    pub output_count: usize,
 }
 
 struct ControlReplySlot<T> {

@@ -1224,4 +1224,63 @@ fn test_ungrab_chord_parsing_display_serde_keysyms_and_cli() {
             .run_inner(&["--fullscreen", "--no-fullscreen"][..])
             .is_err()
     );
+
+    let inhibit_opts = inhibit_shortcuts().to_options();
+    assert_eq!(inhibit_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        inhibit_opts
+            .run_inner(&["--inhibit-shortcuts"][..])
+            .unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        inhibit_opts
+            .run_inner(&["--no-inhibit-shortcuts"][..])
+            .unwrap(),
+        Some(false)
+    );
+    assert!(
+        inhibit_opts
+            .run_inner(&["--inhibit-shortcuts", "--no-inhibit-shortcuts"][..])
+            .is_err()
+    );
+
+    let standby_opts = standby_on_displace().to_options();
+    assert_eq!(standby_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        standby_opts
+            .run_inner(&["--standby-on-displace"][..])
+            .unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        standby_opts
+            .run_inner(&["--no-standby-on-displace"][..])
+            .unwrap(),
+        Some(false)
+    );
+    assert!(
+        standby_opts
+            .run_inner(&["--standby-on-displace", "--no-standby-on-displace"][..])
+            .is_err()
+    );
+
+    let hook_opts = on_displace_command().to_options();
+    assert_eq!(hook_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        hook_opts
+            .run_inner(&["--on-displace-command", "/usr/bin/swaylock"][..])
+            .unwrap(),
+        Some(Some("/usr/bin/swaylock".to_string()))
+    );
+    assert!(
+        hook_opts
+            .run_inner(&["--on-displace-command", ""][..])
+            .is_err()
+    );
+    assert!(
+        hook_opts
+            .run_inner(&["--on-displace-command", "bad\0path"][..])
+            .is_err()
+    );
 }

@@ -15,7 +15,10 @@
 use wprs_proto::serialization::xdg_shell::FullscreenState;
 
 use super::GrabTitleStatus;
+use super::HostOutputLayoutEntry;
 use super::format_toplevel_title;
+use super::ordered_host_output_ids;
+use super::select_client_fullscreen_output_id;
 use super::should_retry_post_restore_fullscreen;
 
 #[test]
@@ -108,4 +111,65 @@ fn test_should_retry_post_restore_fullscreen_single_shot_guard() {
         Some(FullscreenState::Set(None)),
         false,
     ));
+}
+
+#[test]
+fn test_ordered_host_output_ids_and_deterministic_fullscreen_pinning() {
+    let entries = vec![
+        HostOutputLayoutEntry {
+            id: 10,
+            x: 1920,
+            y: 0,
+            name: "DP-2".to_string(),
+        },
+        HostOutputLayoutEntry {
+            id: 20,
+            x: 0,
+            y: 1080,
+            name: "HDMI-A-1".to_string(),
+        },
+        HostOutputLayoutEntry {
+            id: 30,
+            x: 0,
+            y: 0,
+            name: "DP-1".to_string(),
+        },
+        HostOutputLayoutEntry {
+            id: 40,
+            x: 1920,
+            y: 0,
+            name: "DP-1".to_string(),
+        },
+    ];
+    // Spatial order: (0,0) -> (0,1080) -> (1920,0,DP-1) -> (1920,0,DP-2).
+    let ordered = ordered_host_output_ids(&entries);
+    assert_eq!(ordered, vec![30, 20, 40, 10]);
+
+    // Empty output list yields None.
+    assert_eq!(select_client_fullscreen_output_id(&[], &[]), None);
+
+    // Distinct toplevels claim free outputs in layout order.
+    let mut occupied = Vec::new();
+    for expected in [30, 20, 40, 10] {
+        let picked = select_client_fullscreen_output_id(&ordered, &occupied);
+        assert_eq!(picked, Some(expected));
+        occupied.push(expected);
+    }
+
+    // Once all outputs are occupied, additional toplevels wrap deterministically.
+    assert_eq!(
+        select_client_fullscreen_output_id(&ordered, &occupied),
+        Some(30)
+    );
+    occupied.push(30);
+    assert_eq!(
+        select_client_fullscreen_output_id(&ordered, &occupied),
+        Some(20)
+    );
+
+    // Releasing an earlier output frees it for the next toplevel.
+    assert_eq!(
+        select_client_fullscreen_output_id(&ordered, &[30, 40, 10]),
+        Some(20)
+    );
 }

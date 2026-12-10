@@ -301,6 +301,8 @@ impl MockControlState {
             ungrab_chord: "Ctrl+Alt+Shift+G".to_string(),
             shortcuts_inhibited_toplevels: 0,
             escaped_toplevels: 0,
+            standby: false,
+            output_count: 1,
         };
         Self {
             info,
@@ -523,6 +525,7 @@ mod tests {
                     },
                     WprscControlRequest::Caps
                     | WprscControlRequest::SetFullscreen { .. }
+                    | WprscControlRequest::Reattach { .. }
                     | WprscControlRequest::StartWireRecord { .. }
                     | WprscControlRequest::StopWireRecord => Ok("null".to_string()),
                 }

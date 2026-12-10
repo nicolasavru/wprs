@@ -366,6 +366,16 @@ impl WprsClientState {
         if !had_toplevel_role_before && let Some(binding) = &incoming_session_binding {
             self.release_active_app_session_holder(&binding.key, Some((client_id, surface_id)));
         }
+        let pinned_fullscreen_output = if !had_toplevel_role_before
+            && self.client_fullscreen
+            && matches!(
+                &surface_state.role,
+                Some(wayland::Role::XdgToplevel(tl)) if tl.fullscreen.is_none()
+            ) {
+            self.pick_client_fullscreen_output()
+        } else {
+            None
+        };
         if self.preserved_server_instance_id.is_some() {
             for child in &surface_state.z_ordered_children {
                 if child.id != surface_id {
@@ -575,6 +585,7 @@ impl WprsClientState {
                     &self.qh,
                     &self.title_prefix,
                     self.client_fullscreen,
+                    pinned_fullscreen_output,
                     was_preserved,
                 )
                 .location(loc!())?;
@@ -620,6 +631,10 @@ impl WprsClientState {
                 _ => {},
             }
         }
+        let is_live_toplevel = !buffer_removed
+            && surfaces
+                .get(&surface_id)
+                .is_some_and(|s| matches!(s.role, Some(Role::XdgToplevel(_))));
         let strip_cursor_overlay = surfaces.get(&surface_id).is_some_and(|s| {
             matches!(s.role, Some(Role::Cursor))
                 && s.buffer
@@ -628,6 +643,9 @@ impl WprsClientState {
         });
         if unmapped_toplevel {
             self.clear_local_grab_override_on_unmap(target);
+        }
+        if is_live_toplevel {
+            self.apply_client_inhibit_shortcuts_for_toplevel(target);
         }
         if strip_cursor_overlay {
             self.strip_debug_overlay_for_surface(target);

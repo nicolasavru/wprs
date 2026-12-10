@@ -840,3 +840,67 @@ fn test_wprsc_config_fullscreen_and_ungrab_chord_ron_and_cli() {
             .is_err()
     );
 }
+
+#[test]
+fn test_wprsc_config_portable_session_flags_ron_and_cli() {
+    let mut cfg = WprscConfig::default();
+    assert!(!cfg.inhibit_shortcuts);
+    assert!(!cfg.standby_on_displace);
+    assert_eq!(cfg.on_displace_command, None);
+
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let ron_cfg: OptionalWprscConfig = opts
+        .from_str(
+            r#"(
+                inhibit_shortcuts: true,
+                standby_on_displace: true,
+                on_displace_command: "/usr/bin/wprs-portable-session",
+            )"#,
+        )
+        .unwrap();
+    ron_cfg.apply_to(&mut cfg);
+    assert!(cfg.inhibit_shortcuts);
+    assert!(cfg.standby_on_displace);
+    assert_eq!(
+        cfg.on_displace_command.as_deref(),
+        Some("/usr/bin/wprs-portable-session")
+    );
+
+    let cli_override = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(
+            &[
+                "--no-inhibit-shortcuts",
+                "--no-standby-on-displace",
+                "--on-displace-command",
+                "/usr/bin/swaylock",
+            ][..],
+        )
+        .unwrap();
+    cli_override.apply_to(&mut cfg);
+    assert!(!cfg.inhibit_shortcuts);
+    assert!(!cfg.standby_on_displace);
+    assert_eq!(
+        cfg.on_displace_command.as_deref(),
+        Some("/usr/bin/swaylock")
+    );
+
+    assert!(
+        OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(&["--inhibit-shortcuts", "--no-inhibit-shortcuts"][..])
+            .is_err()
+    );
+    assert!(
+        OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(&["--standby-on-displace", "--no-standby-on-displace"][..])
+            .is_err()
+    );
+    assert!(
+        OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(&["--on-displace-command", ""][..])
+            .is_err()
+    );
+}

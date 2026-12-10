@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=wprs Portable Desktop
+Comment=Minimal labwc Wayland shell attached to a persistent local wprs desktop session
+Exec=/usr/bin/wprs-portable-session
+TryExec=labwc
+Type=Application
