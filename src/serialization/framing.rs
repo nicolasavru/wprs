@@ -25,6 +25,20 @@ use crate::prelude::*;
 
 const_assert!(mem::size_of::<usize>() >= mem::size_of::<u32>());
 
+/// Explicit version tag hashed into `SERIALIZATION_TREE_HASH` for hand-framed
+/// wire encodings whose function bodies are intentionally excluded from the
+/// schema hash so byte-preserving refactors keep the digest stable.
+///
+/// Bump this constant whenever changing the wire format of:
+/// - `impl Framed` in `src/serialization/framing.rs` (`u8`, `bool`, `u32`,
+///   `usize`, `NonZeroUsize`, `Vec<u8>`, `AlignedVec`, `String`),
+/// - `impl Framed` in `src/serialization/mod.rs` (`Version`, `MessageType`),
+/// - `impl Framed` and `streaming_framed_decompress_*` in
+///   `src/sharding_compression.rs` (`CompressedShard`, `CompressedShards`), or
+/// - message sequencing in `read_loop` / `write_loop` (`src/serialization/mod.rs`).
+#[allow(dead_code)]
+pub(crate) const WIRE_FRAMING_VERSION: u32 = 1;
+
 pub trait Framed: Sized {
     fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()>;
     fn framed_read<R: Read>(stream: &mut R) -> Result<Self>;

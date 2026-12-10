@@ -78,6 +78,10 @@ pub mod xdg_shell;
 
 use framing::Framed;
 
+// Lock rkyv's aligned little-endian 32-bit wire format at compile time because
+// Cargo.lock cannot detect zero-dependency rkyv format-control features.
+static_assertions::assert_type_eq_all!(rkyv::primitive::ArchivedUsize, rkyv::rend::u32_le);
+
 #[derive(Archive, Deserialize, Serialize, Debug, Copy, Clone, Hash, Eq, PartialEq)]
 pub struct ClientId(pub u64);
 
