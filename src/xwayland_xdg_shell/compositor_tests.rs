@@ -478,3 +478,176 @@ fn test_xwayland_compositor_outputs_and_surface_scale_wire() {
     roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
     assert_eq!(server.last_commit, Some((2, SmithayWlTransform::_180)));
 }
+
+#[test]
+fn test_select_x11_parent_id_priority_and_edge_cases() {
+    let win_a = ParentCandidate {
+        id: 1u32,
+        x11_window_id: 101,
+        pid: Some(1000),
+        geometry: rect(560, 240, 800, 600),
+        role: CandidateRole::Toplevel,
+    };
+    let win_b_same_pos_other_app = ParentCandidate {
+        id: 2u32,
+        x11_window_id: 102,
+        pid: Some(2000),
+        geometry: rect(560, 240, 800, 600),
+        role: CandidateRole::Toplevel,
+    };
+    let win_a2_monitor2 = ParentCandidate {
+        id: 3u32,
+        x11_window_id: 103,
+        pid: Some(1000),
+        geometry: rect(2800, 420, 800, 600),
+        role: CandidateRole::Toplevel,
+    };
+    let popup_a = ParentCandidate {
+        id: 4u32,
+        x11_window_id: 104,
+        pid: Some(1000),
+        geometry: rect(700, 350, 200, 180),
+        role: CandidateRole::Popup,
+    };
+    let candidates = [win_a, win_b_same_pos_other_app, win_a2_monitor2, popup_a];
+
+    // 1. Explicit WM_TRANSIENT_FOR always wins (unless self).
+    assert_eq!(
+        select_x11_parent_id(
+            99,
+            Some(101),
+            Some(1000),
+            rect(2900, 500, 150, 100),
+            Some(3),
+            Some(2),
+            &candidates,
+        ),
+        Some(1)
+    );
+    // Self-transient does not return self.
+    assert_eq!(
+        select_x11_parent_id(
+            1,
+            Some(101),
+            Some(1000),
+            rect(600, 300, 150, 100),
+            Some(2),
+            Some(1),
+            &candidates,
+        ),
+        Some(4)
+    );
+    // Unmapped/roleless WM_TRANSIENT_FOR (unknown window id) falls back cleanly.
+    assert_eq!(
+        select_x11_parent_id(
+            99,
+            Some(9999),
+            Some(2000),
+            rect(620, 310, 150, 100),
+            Some(2),
+            Some(1),
+            &candidates,
+        ),
+        Some(2)
+    );
+
+    // 2. Stale pointer on another app (PID 2000) must NOT steal a menu
+    // spawned by PID 1000: falls back to keyboard focus / PID match.
+    assert_eq!(
+        select_x11_parent_id(
+            99,
+            None,
+            Some(1000),
+            rect(620, 310, 150, 100),
+            Some(2),
+            Some(1),
+            &candidates,
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        select_x11_parent_id(
+            99,
+            None,
+            Some(1000),
+            rect(2850, 480, 150, 100),
+            Some(2),
+            Some(2),
+            &candidates,
+        ),
+        Some(3)
+    );
+
+    // 3. Keyboard-triggered context menu on monitor 1 (win_a) while pointer
+    // hovers a second window of the SAME PID on monitor 2 (win_a2_monitor2):
+    // proximity check picks win_a instead of monitor 2!
+    assert_eq!(
+        select_x11_parent_id(
+            99,
+            None,
+            Some(1000),
+            rect(620, 310, 150, 100),
+            Some(3),
+            Some(1),
+            &candidates,
+        ),
+        Some(1)
+    );
+
+    // 4. Popup mapped at (0, 0) before initial ConfigureNotify still picks
+    // the focused same-PID window (last_pointer first).
+    assert_eq!(
+        select_x11_parent_id(
+            99,
+            None,
+            Some(1000),
+            rect(0, 0, 150, 100),
+            Some(3),
+            Some(1),
+            &candidates,
+        ),
+        Some(3)
+    );
+
+    // 5. Nested submenu spawned while pointer is inside `popup_a` parents
+    // to `popup_a` rather than the toplevel behind it.
+    assert_eq!(
+        select_x11_parent_id(
+            99,
+            None,
+            Some(1000),
+            rect(895, 380, 140, 120),
+            Some(4),
+            Some(1),
+            &candidates,
+        ),
+        Some(4)
+    );
+
+    // 6. PID-less client (e.g. forwarded X11 app without _NET_WM_PID) uses
+    // live pointer/keyboard focus, then geometry fallback.
+    assert_eq!(
+        select_x11_parent_id(
+            99,
+            None,
+            None,
+            rect(600, 300, 100, 80),
+            Some(2),
+            Some(1),
+            &candidates,
+        ),
+        Some(2)
+    );
+    assert_eq!(
+        select_x11_parent_id(
+            99,
+            None,
+            None,
+            rect(2850, 480, 100, 80),
+            None,
+            None,
+            &candidates,
+        ),
+        Some(3)
+    );
+}
