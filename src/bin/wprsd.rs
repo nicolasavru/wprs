@@ -19,9 +19,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bpaf::Parser;
-use optional_struct::optional_struct;
-use serde_derive::Deserialize;
-use serde_derive::Serialize;
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::calloop::Interest;
 use smithay::reexports::calloop::Mode;
@@ -30,68 +27,13 @@ use smithay::reexports::calloop::channel::Event;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::wayland_server::Display;
 use smithay::wayland::socket::ListeningSocketSource;
-use tracing::Level;
 use wprs::args;
 use wprs::args::Config;
-use wprs::args::OptionalConfig;
-use wprs::args::SerializableLevel;
 use wprs::prelude::*;
 use wprs::serialization::Serializer;
 use wprs::server::WprsServerState;
 use wprs::server::smithay_handlers::ClientState;
 use wprs::utils;
-
-#[optional_struct]
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-pub struct WprsdConfig {
-    // Skip serializing fields which aren't ever useful to put into a config
-    // file.
-    #[serde(skip_serializing)]
-    print_default_config_and_exit: bool,
-    #[serde(skip_serializing)]
-    config_file: PathBuf,
-    wayland_display: String,
-    socket: PathBuf,
-    framerate: u32,
-    // Optional fields don't get wrapped unless we specify it ourselves
-    #[optional_wrap]
-    log_file: Option<PathBuf>,
-    stderr_log_level: SerializableLevel,
-    file_log_level: SerializableLevel,
-    log_priv_data: bool,
-    enable_xwayland: bool,
-    xwayland_xdg_shell_path: String,
-    xwayland_xdg_shell_wayland_debug: bool,
-    xwayland_xdg_shell_args: Vec<String>,
-    kde_server_side_decorations: bool,
-}
-
-impl Default for WprsdConfig {
-    fn default() -> Self {
-        Self {
-            print_default_config_and_exit: false,
-            config_file: args::default_config_file("wprsd"),
-            wayland_display: "wprs-0".to_string(),
-            socket: args::default_socket_path(),
-            framerate: 60,
-            log_file: None,
-            stderr_log_level: SerializableLevel(Level::INFO),
-            file_log_level: SerializableLevel(Level::TRACE),
-            log_priv_data: false,
-            enable_xwayland: true,
-            xwayland_xdg_shell_path: "xwayland-xdg-shell".to_string(),
-            xwayland_xdg_shell_wayland_debug: false,
-            xwayland_xdg_shell_args: Vec::new(),
-            kde_server_side_decorations: false,
-        }
-    }
-}
-
-impl Config for WprsdConfig {
-    fn config_file(&self) -> PathBuf {
-        self.config_file.clone()
-    }
-}
 
 fn enable_xwayland() -> impl Parser<Option<bool>> {
     bpaf::long("enable-xwayland")
@@ -127,48 +69,20 @@ fn kde_server_side_decorations() -> impl Parser<Option<bool>> {
         .optional()
 }
 
-impl OptionalConfig<WprsdConfig> for OptionalWprsdConfig {
-    fn parse_args() -> Self {
-        let print_default_config_and_exit = args::print_default_config_and_exit();
-        let config_file = args::config_file();
-        let wayland_display = args::wayland_display();
-        let socket = args::socket();
-        let framerate = args::framerate();
-        let log_file = args::log_file();
-        let stderr_log_level = args::stderr_log_level();
-        let file_log_level = args::file_log_level();
-        let log_priv_data = args::log_priv_data();
-        let enable_xwayland = enable_xwayland();
-        let xwayland_xdg_shell_path = xwayland_xdg_shell_path();
-        let xwayland_xdg_shell_wayland_debug = xwayland_xdg_shell_wayland_debug();
-        let xwayland_xdg_shell_args = xwayland_xdg_shell_args();
-        let kde_server_side_decorations = kde_server_side_decorations();
-        bpaf::construct!(Self {
-            print_default_config_and_exit,
-            config_file,
-            wayland_display,
-            socket,
-            framerate,
-            log_file,
-            stderr_log_level,
-            file_log_level,
-            log_priv_data,
-            enable_xwayland,
-            xwayland_xdg_shell_path,
-            xwayland_xdg_shell_wayland_debug,
-            xwayland_xdg_shell_args,
-            kde_server_side_decorations,
-        })
-        .to_options()
-        .run()
-    }
-
-    fn print_default_config_and_exit(&self) -> Option<bool> {
-        self.print_default_config_and_exit
-    }
-
-    fn config_file(&self) -> Option<PathBuf> {
-        self.config_file.clone()
+wprs::define_bin_config! {
+    bin_name = "wprsd",
+    config = pub struct WprsdConfig,
+    optional = pub struct OptionalWprsdConfig,
+    common_vis = ,
+    fields = {
+        wayland_display: String = "wprs-0".to_string() => args::wayland_display(),
+        socket: PathBuf = args::default_socket_path() => args::socket(),
+        framerate: u32 = 60 => args::framerate(),
+        enable_xwayland: bool = true => enable_xwayland(),
+        xwayland_xdg_shell_path: String = "xwayland-xdg-shell".to_string() => xwayland_xdg_shell_path(),
+        xwayland_xdg_shell_wayland_debug: bool = false => xwayland_xdg_shell_wayland_debug(),
+        xwayland_xdg_shell_args: Vec<String> = Vec::new() => xwayland_xdg_shell_args(),
+        kde_server_side_decorations: bool = false => kde_server_side_decorations(),
     }
 }
 
@@ -235,14 +149,8 @@ fn start_xwayland_xdg_shell(
 
 #[allow(clippy::missing_panics_doc)]
 pub fn main() -> Result<()> {
-    let config = args::init_config::<WprsdConfig, OptionalWprsdConfig>();
-    args::set_log_priv_data(config.log_priv_data);
-    utils::configure_tracing(
-        config.stderr_log_level.0,
-        config.log_file,
-        config.file_log_level.0,
-    )
-    .location(loc!())?;
+    let config = args::init_config::<WprsdConfig, OptionalWprsdConfig>().location(loc!())?;
+    config.init_logging().location(loc!())?;
     utils::exit_on_thread_panic();
 
     fs::create_dir_all(config.socket.parent().location(loc!())?).location(loc!())?;

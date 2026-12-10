@@ -64,10 +64,10 @@ pub mod wmname;
 pub mod xwayland;
 
 use client::Role;
-use client::WprsClientState;
 use client::XWaylandBuffer;
 use client::XWaylandXdgPopup;
 use client::XWaylandXdgToplevel;
+use client::XwaylandClientState;
 use compositor::DecorationBehavior;
 use compositor::WprsCompositorState;
 use compositor::X11Parent;
@@ -344,7 +344,7 @@ pub struct WprsState {
     pub dh: DisplayHandle,
     pub event_loop_handle: LoopHandle<'static, Self>,
     pub registration_tokens: Vec<RegistrationToken>,
-    pub client_state: WprsClientState,
+    pub client_state: XwaylandClientState,
     pub compositor_state: WprsCompositorState,
     pub surface_bimap: BiMap<CompositorObjectId, ClientObjectId>,
     pub surfaces: HashMap<CompositorObjectId, XWaylandSurface>,
@@ -370,7 +370,7 @@ impl WprsState {
         Ok(Self {
             dh: dh.clone(),
             event_loop_handle: event_loop_handle.clone(),
-            client_state: WprsClientState::new(globals, qh, conn).location(loc!())?,
+            client_state: XwaylandClientState::new(globals, qh, conn).location(loc!())?,
             compositor_state: WprsCompositorState::new(
                 dh,
                 &event_loop_handle,

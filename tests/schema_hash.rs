@@ -174,7 +174,6 @@ version = ""
                 "src/serialization/framing.rs",
                 "src/serialization/geometry.rs",
                 "src/serialization/mod.rs",
-                "src/serialization/tuple.rs",
                 "src/serialization/wayland.rs",
                 "src/serialization/xdg_shell.rs",
             ]
@@ -198,6 +197,7 @@ version = ""
             "wayland.rs::BufferFormat",
             "wayland.rs::BufferMetadata",
             "wayland.rs::ClientSurface",
+            "wayland.rs::RegionRect",
             "wayland.rs::SurfaceState",
             "xdg_shell.rs::XdgToplevelState",
         ] {

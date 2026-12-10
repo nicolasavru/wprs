@@ -123,8 +123,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
         let writer = state.serializer.writer();
 
         writer.send(SendType::Object(Request::Surface(SurfaceRequest {
-            client: surface_state.client,
-            surface: surface_state.id,
+            surface: surface_state.client_surface(),
             payload: SurfaceRequestPayload::Destroyed,
         })));
 

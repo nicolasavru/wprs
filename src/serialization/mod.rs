@@ -70,7 +70,6 @@ use crate::utils;
 
 pub mod framing;
 pub mod geometry;
-pub mod tuple;
 pub mod wayland;
 pub mod xdg_shell;
 

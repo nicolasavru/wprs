@@ -80,6 +80,7 @@ use crate::client::SeatObject;
 use crate::client::WprsClientState;
 use crate::prelude::*;
 use crate::serialization::wayland;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::DataDestinationEvent;
 use crate::serialization::wayland::DataEvent;
 use crate::serialization::wayland::DataSource;
@@ -103,7 +104,11 @@ use crate::serialization::SendType;
 
 impl WprsClientState {
     fn send_surface_outputs(&self, surface: &WlSurface) {
-        let Some(&(_, surface_id)) = self.object_bimap.get_by_right(&surface.id()) else {
+        let Some(&ClientSurface {
+            client: _,
+            surface: surface_id,
+        }) = self.object_bimap.get_by_right(&surface.id())
+        else {
             return;
         };
         let outputs = surface.data::<SurfaceData<()>>().map(SurfaceData::outputs);
@@ -158,7 +163,11 @@ impl CompositorHandler for WprsClientState {
         surface: &WlSurface,
         _time: u32,
     ) {
-        let Some(&(client_id, surface_id)) = self.object_bimap.get_by_right(&surface.id()) else {
+        let Some(&ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        }) = self.object_bimap.get_by_right(&surface.id())
+        else {
             return;
         };
         let Some(client) = self.remote_display.clients.get_mut(&client_id) else {
@@ -240,7 +249,10 @@ impl OutputHandler for WprsClientState {
 impl WindowHandler for WprsClientState {
     #[instrument(skip_all, level = "debug")]
     fn request_close(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, window: &Window) {
-        let Some(&(_, surface_id)) = self.object_bimap.get_by_right(&window.wl_surface().id())
+        let Some(&ClientSurface {
+            client: _,
+            surface: surface_id,
+        }) = self.object_bimap.get_by_right(&window.wl_surface().id())
         else {
             return;
         };
@@ -261,8 +273,10 @@ impl WindowHandler for WprsClientState {
         configure: WindowConfigure,
         _serial: u32,
     ) {
-        let Some(&(client_id, surface_id)) =
-            self.object_bimap.get_by_right(&window.wl_surface().id())
+        let Some(&ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        }) = self.object_bimap.get_by_right(&window.wl_surface().id())
         else {
             return;
         };
@@ -299,8 +313,10 @@ impl popup::PopupHandler for WprsClientState {
         popup: &popup::Popup,
         configure: popup::PopupConfigure,
     ) {
-        let Some(&(client_id, surface_id)) =
-            self.object_bimap.get_by_right(&popup.wl_surface().id())
+        let Some(&ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        }) = self.object_bimap.get_by_right(&popup.wl_surface().id())
         else {
             return;
         };
@@ -430,7 +446,11 @@ impl KeyboardHandler for WprsClientState {
         keysyms: &[Keysym],
     ) {
         self.current_focus = Some(surface.clone());
-        let Some(&(_, surface_id)) = self.object_bimap.get_by_right(&surface.id()) else {
+        let Some(&ClientSurface {
+            client: _,
+            surface: surface_id,
+        }) = self.object_bimap.get_by_right(&surface.id())
+        else {
             // Ignore host enter events for surfaces already removed from
             // `object_bimap` (e.g., racing with destruction or reconnect).
             return;
@@ -616,7 +636,11 @@ impl PointerHandler for WprsClientState {
     ) {
         let mut serialized_events = Vec::with_capacity(events.len());
         for event in events {
-            let Some(&(_, surface_id)) = self.object_bimap.get_by_right(&event.surface.id()) else {
+            let Some(&ClientSurface {
+                client: _,
+                surface: surface_id,
+            }) = self.object_bimap.get_by_right(&event.surface.id())
+            else {
                 continue;
             };
 
@@ -675,7 +699,10 @@ impl DataDeviceHandler for WprsClientState {
         if mime_types.contains(&"_wprs_marker".to_string()) {
             return;
         }
-        let Some(&(_, surface_id)) = self.object_bimap.get_by_right(&drag_offer.surface.id())
+        let Some(&ClientSurface {
+            client: _,
+            surface: surface_id,
+        }) = self.object_bimap.get_by_right(&drag_offer.surface.id())
         else {
             return;
         };

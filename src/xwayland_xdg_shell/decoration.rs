@@ -25,9 +25,9 @@ use tracing::warn;
 use crate::prelude::*;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::client::Role;
-use crate::xwayland_xdg_shell::client::WprsClientState;
 use crate::xwayland_xdg_shell::client::XWaylandSubSurface;
 use crate::xwayland_xdg_shell::client::XWaylandXdgToplevel;
+use crate::xwayland_xdg_shell::client::XwaylandClientState;
 use crate::xwayland_xdg_shell::xsurface_from_client_surface;
 
 fn parent(surface: &WlSurface) -> Option<&WlSurface> {
@@ -108,7 +108,7 @@ pub trait FramedSurface {
 
     fn handle_pointer_event_inner(
         &mut self,
-        client_state: &mut WprsClientState,
+        client_state: &mut XwaylandClientState,
         x11_surface: &X11Surface,
         qh: &QueueHandle<WprsState>,
         pointer: &WlPointer,
@@ -117,7 +117,7 @@ pub trait FramedSurface {
 
     fn handle_pointer_event(
         &mut self,
-        client_state: &mut WprsClientState,
+        client_state: &mut XwaylandClientState,
         x11_surface: &X11Surface,
         conn: &Connection,
         qh: &QueueHandle<WprsState>,
@@ -214,7 +214,7 @@ impl FramedSurface for XWaylandXdgToplevel {
 
     fn handle_pointer_event_inner(
         &mut self,
-        client_state: &mut WprsClientState,
+        client_state: &mut XwaylandClientState,
         x11_surface: &X11Surface,
         _qh: &QueueHandle<WprsState>,
         pointer: &WlPointer,
@@ -294,7 +294,7 @@ impl FramedSurface for XWaylandSubSurface {
 
     fn handle_pointer_event_inner(
         &mut self,
-        client_state: &mut WprsClientState,
+        client_state: &mut XwaylandClientState,
         x11_surface: &X11Surface,
         qh: &QueueHandle<WprsState>,
         pointer: &WlPointer,
