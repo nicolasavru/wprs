@@ -30,6 +30,14 @@ use smithay::input::keyboard::ModifiersState;
 use smithay::input::pointer::ButtonEvent;
 use smithay::input::pointer::CursorImageStatus as SmithayCursorImageStatus;
 use smithay::input::pointer::CursorImageSurfaceData;
+use smithay::input::pointer::GestureHoldBeginEvent;
+use smithay::input::pointer::GestureHoldEndEvent;
+use smithay::input::pointer::GesturePinchBeginEvent;
+use smithay::input::pointer::GesturePinchEndEvent;
+use smithay::input::pointer::GesturePinchUpdateEvent;
+use smithay::input::pointer::GestureSwipeBeginEvent;
+use smithay::input::pointer::GestureSwipeEndEvent;
+use smithay::input::pointer::GestureSwipeUpdateEvent;
 use smithay::input::pointer::MotionEvent;
 use smithay::output::Output;
 use smithay::output::PhysicalProperties;
@@ -79,6 +87,9 @@ use crate::serialization::wayland::KeyboardEvent;
 use crate::serialization::wayland::OutputEvent;
 use crate::serialization::wayland::PointerEvent;
 use crate::serialization::wayland::PointerEventKind;
+use crate::serialization::wayland::PointerGestureEvent;
+use crate::serialization::wayland::PointerGestureEventKind;
+use crate::serialization::wayland::PointerGestureKind;
 use crate::serialization::wayland::RawModifiers;
 use crate::serialization::wayland::RepeatInfo;
 use crate::serialization::wayland::Role;
@@ -98,6 +109,7 @@ use crate::serialization::xdg_shell::PopupConfigureKind;
 use crate::serialization::xdg_shell::PopupEvent;
 use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::ToplevelEvent;
+use crate::server::ActivePointerGesture;
 use crate::server::ClientSession;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
@@ -190,8 +202,17 @@ impl WprsServerState {
             match event.kind {
                 PointerEventKind::Enter { serial } => {
                     debug!("pointer entered at {:?}", event.position);
+                    if self
+                        .session_ref()
+                        .active_pointer_gesture
+                        .is_some_and(|gesture| gesture.surface_id != event.surface_id)
+                    {
+                        self.cancel_active_pointer_gesture();
+                    }
                     let serial = {
                         let session = self.session_mut();
+                        session.last_pointer_pos =
+                            Some((event.surface_id, (event.position.x, event.position.y)));
                         session.last_pointer_enter_serial = Some(serial);
                         session.serial_map.insert(serial)
                     };
@@ -207,6 +228,8 @@ impl WprsServerState {
                 },
                 PointerEventKind::Leave { serial } => {
                     debug!("pointer left");
+                    self.cancel_active_pointer_gesture();
+                    self.session_mut().last_pointer_pos = None;
 
                     // During a proxied drag/drop, the host compositor sends
                     // `wl_pointer.leave` and drives the session via
@@ -245,6 +268,15 @@ impl WprsServerState {
                 },
                 PointerEventKind::Motion => {
                     debug!("pointer moved to {:?}", event.position);
+                    if self
+                        .session_ref()
+                        .active_pointer_gesture
+                        .is_some_and(|gesture| gesture.surface_id != event.surface_id)
+                    {
+                        self.cancel_active_pointer_gesture();
+                    }
+                    self.session_mut().last_pointer_pos =
+                        Some((event.surface_id, (event.position.x, event.position.y)));
                     pointer.motion(
                         self,
                         Some((surface, (0 as f64, 0 as f64).into())),
@@ -299,6 +331,262 @@ impl WprsServerState {
             }
         }
         pointer.frame(self);
+
+        Ok(())
+    }
+
+    fn send_pointer_gesture_end(
+        &mut self,
+        active: ActivePointerGesture,
+        serial: Serial,
+        time: InputTime,
+        cancelled: bool,
+    ) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        match active.kind {
+            PointerGestureKind::Swipe => {
+                pointer.gesture_swipe_end(
+                    self,
+                    &GestureSwipeEndEvent {
+                        serial,
+                        time,
+                        cancelled,
+                    },
+                );
+            },
+            PointerGestureKind::Pinch => {
+                pointer.gesture_pinch_end(
+                    self,
+                    &GesturePinchEndEvent {
+                        serial,
+                        time,
+                        cancelled,
+                    },
+                );
+            },
+            PointerGestureKind::Hold => {
+                pointer.gesture_hold_end(
+                    self,
+                    &GestureHoldEndEvent {
+                        serial,
+                        time,
+                        cancelled,
+                    },
+                );
+            },
+        }
+    }
+
+    fn cancel_active_pointer_gesture(&mut self) {
+        let Some(active) = self
+            .session
+            .as_mut()
+            .and_then(|session| session.active_pointer_gesture.take())
+        else {
+            return;
+        };
+        self.send_pointer_gesture_end(
+            active,
+            SERIAL_COUNTER.next_serial(),
+            InputTime::from_millis(active.last_time),
+            true,
+        );
+    }
+
+    pub(crate) fn cancel_active_pointer_gesture_for_surface(&mut self, surface_id: WlSurfaceId) {
+        let Some(active) = self.session.as_mut().and_then(|session| {
+            session
+                .active_pointer_gesture
+                .take_if(|gesture| gesture.surface_id == surface_id)
+        }) else {
+            return;
+        };
+        self.send_pointer_gesture_end(
+            active,
+            SERIAL_COUNTER.next_serial(),
+            InputTime::from_millis(active.last_time),
+            true,
+        );
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn handle_pointer_gesture(&mut self, event: PointerGestureEvent) -> Result<()> {
+        if !event.has_finite_floats() {
+            warn!(
+                surface = event.surface_id.0,
+                "Ignoring pointer gesture event with non-finite floats.",
+            );
+            return Ok(());
+        }
+        let pointer = self.seat.get_pointer().location(loc!())?;
+        let time = InputTime::from_millis(event.time);
+
+        match event.kind {
+            PointerGestureEventKind::SwipeBegin { serial, fingers }
+            | PointerGestureEventKind::PinchBegin { serial, fingers }
+            | PointerGestureEventKind::HoldBegin { serial, fingers } => {
+                let res = self
+                    .object_client_surface_from_id(&event.surface_id)
+                    .map_err(|err| match err {
+                        UnknownSurfaceErr::ObjectId(surface_id) => {
+                            anyhow!("Ignoring pointer gesture for unknown object {surface_id:?}.")
+                        },
+                        UnknownSurfaceErr::Client(object_id) => {
+                            anyhow!("Ignoring pointer gesture for unknown client {object_id:?}.")
+                        },
+                        UnknownSurfaceErr::Surface(client) => {
+                            anyhow!("Ignoring pointer gesture for unknown surface {client:?}.")
+                        },
+                    })
+                    .warn(loc!());
+                let Ok((_, _, surface)) = res else {
+                    return Ok(());
+                };
+                if !surface.is_alive() {
+                    return Ok(());
+                }
+
+                self.cancel_active_pointer_gesture();
+
+                if pointer.current_focus().as_ref() != Some(&surface) {
+                    let location = self
+                        .session_ref()
+                        .last_pointer_pos
+                        .filter(|(sid, _)| *sid == event.surface_id)
+                        .map_or((0.0, 0.0), |(_, pos)| pos);
+                    pointer.motion(
+                        self,
+                        Some((surface.clone(), (0.0, 0.0).into())),
+                        &MotionEvent {
+                            location: location.into(),
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time,
+                        },
+                    );
+                    pointer.frame(self);
+                }
+                if pointer.current_focus().as_ref() != Some(&surface) {
+                    return Ok(());
+                }
+
+                let gesture_kind = event.kind.gesture_kind();
+                let server_serial = self.session_mut().serial_map.insert(serial);
+                self.session_mut().active_pointer_gesture = Some(ActivePointerGesture {
+                    kind: gesture_kind,
+                    surface_id: event.surface_id,
+                    last_time: event.time,
+                });
+
+                match gesture_kind {
+                    PointerGestureKind::Swipe => {
+                        pointer.gesture_swipe_begin(
+                            self,
+                            &GestureSwipeBeginEvent {
+                                serial: server_serial,
+                                time,
+                                fingers,
+                            },
+                        );
+                    },
+                    PointerGestureKind::Pinch => {
+                        pointer.gesture_pinch_begin(
+                            self,
+                            &GesturePinchBeginEvent {
+                                serial: server_serial,
+                                time,
+                                fingers,
+                            },
+                        );
+                    },
+                    PointerGestureKind::Hold => {
+                        pointer.gesture_hold_begin(
+                            self,
+                            &GestureHoldBeginEvent {
+                                serial: server_serial,
+                                time,
+                                fingers,
+                            },
+                        );
+                    },
+                }
+            },
+            PointerGestureEventKind::SwipeUpdate { dx, dy } => {
+                let Some(active) = self.session_ref().active_pointer_gesture else {
+                    return Ok(());
+                };
+                if active.kind != PointerGestureKind::Swipe || active.surface_id != event.surface_id
+                {
+                    return Ok(());
+                }
+                let focus_matches = pointer.current_focus().is_some_and(|focused| {
+                    focused.is_alive() && WlSurfaceId::from_surface(&focused) == event.surface_id
+                });
+                if !focus_matches {
+                    self.session_mut().active_pointer_gesture = None;
+                    return Ok(());
+                }
+                if let Some(active_mut) = self.session_mut().active_pointer_gesture.as_mut() {
+                    active_mut.last_time = event.time;
+                }
+                pointer.gesture_swipe_update(
+                    self,
+                    &GestureSwipeUpdateEvent {
+                        time,
+                        delta: (dx, dy).into(),
+                    },
+                );
+            },
+            PointerGestureEventKind::PinchUpdate {
+                dx,
+                dy,
+                scale,
+                rotation,
+            } => {
+                let Some(active) = self.session_ref().active_pointer_gesture else {
+                    return Ok(());
+                };
+                if active.kind != PointerGestureKind::Pinch || active.surface_id != event.surface_id
+                {
+                    return Ok(());
+                }
+                let focus_matches = pointer.current_focus().is_some_and(|focused| {
+                    focused.is_alive() && WlSurfaceId::from_surface(&focused) == event.surface_id
+                });
+                if !focus_matches {
+                    self.session_mut().active_pointer_gesture = None;
+                    return Ok(());
+                }
+                if let Some(active_mut) = self.session_mut().active_pointer_gesture.as_mut() {
+                    active_mut.last_time = event.time;
+                }
+                pointer.gesture_pinch_update(
+                    self,
+                    &GesturePinchUpdateEvent {
+                        time,
+                        delta: (dx, dy).into(),
+                        scale,
+                        rotation,
+                    },
+                );
+            },
+            PointerGestureEventKind::SwipeEnd { serial, cancelled }
+            | PointerGestureEventKind::PinchEnd { serial, cancelled }
+            | PointerGestureEventKind::HoldEnd { serial, cancelled } => {
+                let gesture_kind = event.kind.gesture_kind();
+                let Some(active) = self.session_mut().active_pointer_gesture.take_if(|active| {
+                    active.kind == gesture_kind && active.surface_id == event.surface_id
+                }) else {
+                    return Ok(());
+                };
+                let server_serial = match serial {
+                    Some(host_serial) => self.session_mut().serial_map.insert(host_serial),
+                    None => SERIAL_COUNTER.next_serial(),
+                };
+                self.send_pointer_gesture_end(active, server_serial, time, cancelled);
+            },
+        }
 
         Ok(())
     }
@@ -398,7 +686,12 @@ impl WprsServerState {
         Ok(())
     }
 
-    fn reset_input_state(&mut self, pressed_keys: Vec<u32>, pressed_buttons: Vec<u32>) {
+    fn reset_input_state(
+        &mut self,
+        pressed_keys: Vec<u32>,
+        pressed_buttons: Vec<u32>,
+        active_pointer_gesture: Option<ActivePointerGesture>,
+    ) {
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
             let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
@@ -418,6 +711,15 @@ impl WprsServerState {
         self.data_device_state.set_selection_focus(&self.dh, None);
         let seat = self.seat.clone();
         compositor_utils::sync_keyboard_modifiers(&seat, self, RawModifiers::default(), 0);
+
+        if let Some(active) = active_pointer_gesture {
+            self.send_pointer_gesture_end(
+                active,
+                SERIAL_COUNTER.next_serial(),
+                InputTime::from_millis(active.last_time),
+                true,
+            );
+        }
 
         if let Some(pointer) = self.seat.get_pointer() {
             let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
@@ -851,7 +1153,11 @@ impl WprsServerState {
         let pressed_buttons: Vec<u32> = mem::take(&mut session.pressed_buttons)
             .into_iter()
             .collect();
-        self.reset_input_state(pressed_keys, pressed_buttons);
+        self.reset_input_state(
+            pressed_keys,
+            pressed_buttons,
+            session.active_pointer_gesture.take(),
+        );
         // Dropping `session` closes any pending transfer pipes and discards all
         // remaining per-session state (`surfaces`, `serial_map`).
     }
@@ -973,7 +1279,7 @@ impl WprsServerState {
         if self.session.is_some() {
             self.end_session();
         } else {
-            self.reset_input_state(Vec::new(), Vec::new());
+            self.reset_input_state(Vec::new(), Vec::new(), None);
         }
         self.reset_dnd_state();
         self.session = Some(ClientSession::new());
@@ -1439,6 +1745,7 @@ impl WprsServerState {
             RecvType::Object(Event::Popup(popup)) => self.handle_popup(popup),
             RecvType::Object(Event::KeyboardEvent(event)) => self.handle_keyboard_event(event),
             RecvType::Object(Event::PointerFrame(events)) => self.handle_pointer_frame(events),
+            RecvType::Object(Event::PointerGesture(event)) => self.handle_pointer_gesture(event),
             RecvType::Object(Event::Output(output_event)) => self.handle_output(output_event),
             RecvType::Object(Event::Selection(selection_event)) => {
                 self.handle_selection_event(selection_event)

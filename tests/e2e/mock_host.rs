@@ -64,6 +64,14 @@ use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_da
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::ExtDataControlOfferV1;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1;
+use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_hold_v1;
+use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1;
+use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_pinch_v1;
+use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1;
+use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_swipe_v1;
+use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1;
+use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gestures_v1;
+use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1::XdgActivationTokenV1;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_v1;
@@ -533,6 +541,8 @@ pub struct MockHostState {
     _single_pixel_buffer_state: Option<SinglePixelBufferState>,
     toplevel_icon_global: Option<GlobalId>,
     _activation_global: Option<GlobalId>,
+    pointer_gestures_global: Option<GlobalId>,
+    pointer_gestures_version: Option<u32>,
     initial_fractional_scale: Option<f64>,
     initial_toplevel_bounds: Option<(i32, i32)>,
     ignore_unmapped_window_geometry: bool,
@@ -556,6 +566,15 @@ pub struct MockHostState {
     pub activation_token_commits: Vec<MockHostActivationTokenCommit>,
     pub pending_activation_tokens: Vec<(XdgActivationTokenV1, String)>,
     pub activation_requests: Vec<(String, ObjectId)>,
+    pg_swipes: Vec<ZwpPointerGestureSwipeV1>,
+    pg_pinches: Vec<ZwpPointerGesturePinchV1>,
+    pg_holds: Vec<ZwpPointerGestureHoldV1>,
+    pub pg_swipe_created: usize,
+    pub pg_pinch_created: usize,
+    pub pg_hold_created: usize,
+    pub pg_gestures_destroyed: usize,
+    pub pg_manager_released: usize,
+    pub last_pointer_gesture_serial: Option<u32>,
     pub last_pointer_button_serial: Option<u32>,
     pub cursor_events: Vec<HostCursorEvent>,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
@@ -1640,6 +1659,101 @@ impl Dispatch<XdgActivationTokenV1, Mutex<MockHostActivationTokenData>> for Mock
     }
 }
 
+impl GlobalDispatch<ZwpPointerGesturesV1, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwpPointerGesturesV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ZwpPointerGesturesV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZwpPointerGesturesV1,
+        request: zwp_pointer_gestures_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_pointer_gestures_v1::Request::GetSwipeGesture { id, .. } => {
+                state.pg_swipe_created += 1;
+                state.pg_swipes.push(data_init.init(id, ()));
+            },
+            zwp_pointer_gestures_v1::Request::GetPinchGesture { id, .. } => {
+                state.pg_pinch_created += 1;
+                state.pg_pinches.push(data_init.init(id, ()));
+            },
+            zwp_pointer_gestures_v1::Request::GetHoldGesture { id, .. } => {
+                state.pg_hold_created += 1;
+                state.pg_holds.push(data_init.init(id, ()));
+            },
+            zwp_pointer_gestures_v1::Request::Release => {
+                state.pg_manager_released += 1;
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpPointerGestureSwipeV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwpPointerGestureSwipeV1,
+        request: zwp_pointer_gesture_swipe_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, zwp_pointer_gesture_swipe_v1::Request::Destroy) {
+            state.pg_gestures_destroyed += 1;
+            state.pg_swipes.retain(|g| g != resource);
+        }
+    }
+}
+
+impl Dispatch<ZwpPointerGesturePinchV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwpPointerGesturePinchV1,
+        request: zwp_pointer_gesture_pinch_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, zwp_pointer_gesture_pinch_v1::Request::Destroy) {
+            state.pg_gestures_destroyed += 1;
+            state.pg_pinches.retain(|g| g != resource);
+        }
+    }
+}
+
+impl Dispatch<ZwpPointerGestureHoldV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwpPointerGestureHoldV1,
+        request: zwp_pointer_gesture_hold_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, zwp_pointer_gesture_hold_v1::Request::Destroy) {
+            state.pg_gestures_destroyed += 1;
+            state.pg_holds.retain(|g| g != resource);
+        }
+    }
+}
+
 smithay::delegate_dispatch2!(MockHostState);
 
 /// Minimal Smithay mock host compositor driving the host end of `wprsc`.
@@ -1662,6 +1776,7 @@ impl MockHost {
             true,
             Some(vec![24, 48]),
             true,
+            Some(3),
             None,
         )
     }
@@ -1675,6 +1790,7 @@ impl MockHost {
             true,
             Some(vec![24, 48]),
             true,
+            Some(3),
             None,
         )
     }
@@ -1691,6 +1807,7 @@ impl MockHost {
             true,
             Some(vec![24, 48]),
             true,
+            Some(3),
             initial_scale120,
         )
     }
@@ -1704,6 +1821,7 @@ impl MockHost {
             advertise_single_pixel_buffer,
             Some(vec![24, 48]),
             true,
+            Some(3),
             None,
         )
     }
@@ -1717,6 +1835,7 @@ impl MockHost {
             true,
             toplevel_icon_sizes,
             true,
+            Some(3),
             None,
         )
     }
@@ -1730,6 +1849,21 @@ impl MockHost {
             true,
             Some(vec![24, 48]),
             advertise_xdg_activation,
+            Some(3),
+            None,
+        )
+    }
+
+    pub fn with_pointer_gestures(pointer_gestures_version: Option<u32>) -> Self {
+        Self::with_options(
+            MockHostDataControl::None,
+            true,
+            true,
+            true,
+            true,
+            Some(vec![24, 48]),
+            true,
+            pointer_gestures_version,
             None,
         )
     }
@@ -1750,6 +1884,7 @@ impl MockHost {
             true,
             Some(vec![24, 48]),
             true,
+            Some(3),
             None,
         )
     }
@@ -1763,6 +1898,7 @@ impl MockHost {
         advertise_single_pixel_buffer: bool,
         toplevel_icon_sizes: Option<Vec<i32>>,
         advertise_xdg_activation: bool,
+        pointer_gestures_version: Option<u32>,
         initial_fractional_scale120: Option<u32>,
     ) -> Self {
         let display: Display<MockHostState> =
@@ -1847,6 +1983,10 @@ impl MockHost {
             }),
             _activation_global: advertise_xdg_activation
                 .then(|| dh.create_global::<MockHostState, XdgActivationV1, _>(1, ())),
+            pointer_gestures_global: pointer_gestures_version.map(|version| {
+                dh.create_global::<MockHostState, ZwpPointerGesturesV1, _>(version, ())
+            }),
+            pointer_gestures_version,
             initial_fractional_scale: initial_fractional_scale120.map(|scale120| {
                 fractional_scale_to_f64(scale120).expect("Non-zero initial fractional scale.")
             }),
@@ -1871,6 +2011,15 @@ impl MockHost {
             activation_token_commits: Vec::new(),
             pending_activation_tokens: Vec::new(),
             activation_requests: Vec::new(),
+            pg_swipes: Vec::new(),
+            pg_pinches: Vec::new(),
+            pg_holds: Vec::new(),
+            pg_swipe_created: 0,
+            pg_pinch_created: 0,
+            pg_hold_created: 0,
+            pg_gestures_destroyed: 0,
+            pg_manager_released: 0,
+            last_pointer_gesture_serial: None,
             last_pointer_button_serial: None,
             cursor_events: Vec::new(),
             surfaces: HashMap::new(),
@@ -1987,6 +2136,155 @@ impl MockHost {
 
     pub fn advertises_toplevel_icon(&self) -> bool {
         self.state.toplevel_icon_global.is_some()
+    }
+
+    pub fn advertises_pointer_gestures(&self) -> bool {
+        self.state.pointer_gestures_global.is_some()
+    }
+
+    pub fn client_has_bound_pointer_gestures(&self, client: &Client) -> bool {
+        let Some(version) = self.state.pointer_gestures_version else {
+            return true;
+        };
+        let has_swipe = self
+            .state
+            .pg_swipes
+            .iter()
+            .any(|g| g.is_alive() && g.client().as_ref() == Some(client));
+        let has_pinch = self
+            .state
+            .pg_pinches
+            .iter()
+            .any(|g| g.is_alive() && g.client().as_ref() == Some(client));
+        let has_hold = version < 3
+            || self
+                .state
+                .pg_holds
+                .iter()
+                .any(|g| g.is_alive() && g.client().as_ref() == Some(client));
+        has_swipe && has_pinch && has_hold
+    }
+
+    pub fn send_swipe_begin(&mut self, surface: &WlSurface, time: u32, fingers: u32) -> u32 {
+        let serial: u32 = SERIAL_COUNTER.next_serial().into();
+        self.state.last_pointer_gesture_serial = Some(serial);
+        let target_client = surface.client();
+        for g in &self.state.pg_swipes {
+            if g.is_alive() && g.client() == target_client {
+                g.begin(serial, time, surface, fingers);
+            }
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+        serial
+    }
+
+    pub fn send_swipe_update(&mut self, surface: &WlSurface, time: u32, dx: f64, dy: f64) {
+        let target_client = surface.client();
+        for g in &self.state.pg_swipes {
+            if g.is_alive() && g.client() == target_client {
+                g.update(time, dx, dy);
+            }
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn send_swipe_end(&mut self, surface: &WlSurface, time: u32, cancelled: bool) -> u32 {
+        let serial: u32 = SERIAL_COUNTER.next_serial().into();
+        self.state.last_pointer_gesture_serial = Some(serial);
+        let target_client = surface.client();
+        for g in &self.state.pg_swipes {
+            if g.is_alive() && g.client() == target_client {
+                g.end(serial, time, i32::from(cancelled));
+            }
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+        serial
+    }
+
+    pub fn send_pinch_begin(&mut self, surface: &WlSurface, time: u32, fingers: u32) -> u32 {
+        let serial: u32 = SERIAL_COUNTER.next_serial().into();
+        self.state.last_pointer_gesture_serial = Some(serial);
+        let target_client = surface.client();
+        for g in &self.state.pg_pinches {
+            if g.is_alive() && g.client() == target_client {
+                g.begin(serial, time, surface, fingers);
+            }
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+        serial
+    }
+
+    pub fn send_pinch_update(
+        &mut self,
+        surface: &WlSurface,
+        time: u32,
+        dx: f64,
+        dy: f64,
+        scale: f64,
+        rotation: f64,
+    ) {
+        let target_client = surface.client();
+        for g in &self.state.pg_pinches {
+            if g.is_alive() && g.client() == target_client {
+                g.update(time, dx, dy, scale, rotation);
+            }
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn send_pinch_end(&mut self, surface: &WlSurface, time: u32, cancelled: bool) -> u32 {
+        let serial: u32 = SERIAL_COUNTER.next_serial().into();
+        self.state.last_pointer_gesture_serial = Some(serial);
+        let target_client = surface.client();
+        for g in &self.state.pg_pinches {
+            if g.is_alive() && g.client() == target_client {
+                g.end(serial, time, i32::from(cancelled));
+            }
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+        serial
+    }
+
+    pub fn send_hold_begin(&mut self, surface: &WlSurface, time: u32, fingers: u32) -> u32 {
+        let serial: u32 = SERIAL_COUNTER.next_serial().into();
+        self.state.last_pointer_gesture_serial = Some(serial);
+        let target_client = surface.client();
+        for g in &self.state.pg_holds {
+            if g.is_alive() && g.client() == target_client {
+                g.begin(serial, time, surface, fingers);
+            }
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+        serial
+    }
+
+    pub fn send_hold_end(&mut self, surface: &WlSurface, time: u32, cancelled: bool) -> u32 {
+        let serial: u32 = SERIAL_COUNTER.next_serial().into();
+        self.state.last_pointer_gesture_serial = Some(serial);
+        let target_client = surface.client();
+        for g in &self.state.pg_holds {
+            if g.is_alive() && g.client() == target_client {
+                g.end(serial, time, i32::from(cancelled));
+            }
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+        serial
     }
 
     pub fn toplevel_icon(&self, idx: usize) -> Option<&ToplevelIcon> {

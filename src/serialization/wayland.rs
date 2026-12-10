@@ -576,6 +576,150 @@ pub struct PointerEvent {
     pub kind: PointerEventKind,
 }
 
+/// Identifies which `zwp_pointer_gestures_v1` gesture family an event belongs to.
+#[derive(Debug, Copy, Clone, Hash, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum PointerGestureKind {
+    Swipe,
+    Pinch,
+    Hold,
+}
+
+impl PointerGestureKind {
+    pub const ALL: [Self; 3] = [Self::Swipe, Self::Pinch, Self::Hold];
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Archive, Deserialize, Serialize)]
+pub enum PointerGestureEventKind {
+    SwipeBegin {
+        serial: u32,
+        fingers: u32,
+    },
+    SwipeUpdate {
+        dx: f64,
+        dy: f64,
+    },
+    SwipeEnd {
+        /// Host `zwp_pointer_gesture_swipe_v1.end` serial, or `None` when
+        /// synthesized locally on cancellation (teardown or disconnect).
+        serial: Option<u32>,
+        cancelled: bool,
+    },
+    PinchBegin {
+        serial: u32,
+        fingers: u32,
+    },
+    PinchUpdate {
+        dx: f64,
+        dy: f64,
+        scale: f64,
+        rotation: f64,
+    },
+    PinchEnd {
+        /// Host `zwp_pointer_gesture_pinch_v1.end` serial, or `None` when
+        /// synthesized locally on cancellation (teardown or disconnect).
+        serial: Option<u32>,
+        cancelled: bool,
+    },
+    HoldBegin {
+        serial: u32,
+        fingers: u32,
+    },
+    HoldEnd {
+        /// Host `zwp_pointer_gesture_hold_v1.end` serial, or `None` when
+        /// synthesized locally on cancellation (teardown or disconnect).
+        serial: Option<u32>,
+        cancelled: bool,
+    },
+}
+
+impl PointerGestureEventKind {
+    #[inline]
+    pub const fn gesture_kind(&self) -> PointerGestureKind {
+        match self {
+            Self::SwipeBegin { .. } | Self::SwipeUpdate { .. } | Self::SwipeEnd { .. } => {
+                PointerGestureKind::Swipe
+            },
+            Self::PinchBegin { .. } | Self::PinchUpdate { .. } | Self::PinchEnd { .. } => {
+                PointerGestureKind::Pinch
+            },
+            Self::HoldBegin { .. } | Self::HoldEnd { .. } => PointerGestureKind::Hold,
+        }
+    }
+
+    #[inline]
+    pub const fn has_finite_floats(&self) -> bool {
+        match *self {
+            Self::SwipeUpdate { dx, dy } => dx.is_finite() && dy.is_finite(),
+            Self::PinchUpdate {
+                dx,
+                dy,
+                scale,
+                rotation,
+            } => dx.is_finite() && dy.is_finite() && scale.is_finite() && rotation.is_finite(),
+            Self::SwipeBegin { .. }
+            | Self::SwipeEnd { .. }
+            | Self::PinchBegin { .. }
+            | Self::PinchEnd { .. }
+            | Self::HoldBegin { .. }
+            | Self::HoldEnd { .. } => true,
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Archive, Deserialize, Serialize)]
+pub struct PointerGestureEvent {
+    pub surface_id: WlSurfaceId,
+    pub time: u32,
+    pub kind: PointerGestureEventKind,
+}
+
+impl PointerGestureEvent {
+    #[inline]
+    pub const fn begin(
+        kind: PointerGestureKind,
+        surface_id: WlSurfaceId,
+        serial: u32,
+        time: u32,
+        fingers: u32,
+    ) -> Self {
+        let kind = match kind {
+            PointerGestureKind::Swipe => PointerGestureEventKind::SwipeBegin { serial, fingers },
+            PointerGestureKind::Pinch => PointerGestureEventKind::PinchBegin { serial, fingers },
+            PointerGestureKind::Hold => PointerGestureEventKind::HoldBegin { serial, fingers },
+        };
+        Self {
+            surface_id,
+            time,
+            kind,
+        }
+    }
+
+    #[inline]
+    pub const fn end(
+        kind: PointerGestureKind,
+        surface_id: WlSurfaceId,
+        serial: Option<u32>,
+        time: u32,
+        cancelled: bool,
+    ) -> Self {
+        let kind = match kind {
+            PointerGestureKind::Swipe => PointerGestureEventKind::SwipeEnd { serial, cancelled },
+            PointerGestureKind::Pinch => PointerGestureEventKind::PinchEnd { serial, cancelled },
+            PointerGestureKind::Hold => PointerGestureEventKind::HoldEnd { serial, cancelled },
+        };
+        Self {
+            surface_id,
+            time,
+            kind,
+        }
+    }
+
+    #[inline]
+    pub const fn has_finite_floats(&self) -> bool {
+        self.kind.has_finite_floats()
+    }
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct SubSurfaceState {
     pub parent: WlSurfaceId,

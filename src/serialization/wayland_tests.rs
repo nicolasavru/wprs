@@ -876,6 +876,85 @@ fn test_activation_sanitization() {
     assert_eq!(sanitize_activation_app_id(max_app.clone()), Some(max_app));
 }
 
+#[test]
+fn test_pointer_gesture_event_validation_and_miri_wire_roundtrip() {
+    use crate::serialization::Event;
+
+    let surface_id = WlSurfaceId(77);
+    let events = [
+        PointerGestureEvent::begin(PointerGestureKind::Swipe, surface_id, 10, 1000, 3),
+        PointerGestureEvent {
+            surface_id,
+            time: 1016,
+            kind: PointerGestureEventKind::SwipeUpdate {
+                dx: 12.5,
+                dy: -3.25,
+            },
+        },
+        PointerGestureEvent::end(PointerGestureKind::Swipe, surface_id, Some(11), 1032, false),
+        PointerGestureEvent::end(PointerGestureKind::Swipe, surface_id, None, 1032, true),
+        PointerGestureEvent::begin(PointerGestureKind::Pinch, surface_id, 20, 2000, 2),
+        PointerGestureEvent {
+            surface_id,
+            time: 2016,
+            kind: PointerGestureEventKind::PinchUpdate {
+                dx: -1.5,
+                dy: 2.25,
+                scale: 1.75,
+                rotation: -45.5,
+            },
+        },
+        PointerGestureEvent::end(PointerGestureKind::Pinch, surface_id, Some(21), 2032, true),
+        PointerGestureEvent::begin(PointerGestureKind::Hold, surface_id, 30, 3000, 4),
+        PointerGestureEvent::end(PointerGestureKind::Hold, surface_id, Some(31), 3050, false),
+    ];
+
+    for event in events {
+        assert!(event.has_finite_floats());
+        let wire_event = Event::PointerGesture(event);
+
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&wire_event).unwrap();
+        let decoded = rkyv::from_bytes::<Event, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, wire_event);
+    }
+
+    assert_eq!(events[0].kind.gesture_kind(), PointerGestureKind::Swipe);
+    assert_eq!(events[5].kind.gesture_kind(), PointerGestureKind::Pinch);
+    assert_eq!(events[8].kind.gesture_kind(), PointerGestureKind::Hold);
+
+    let bad_floats = [
+        PointerGestureEventKind::SwipeUpdate {
+            dx: f64::NAN,
+            dy: 0.0,
+        },
+        PointerGestureEventKind::SwipeUpdate {
+            dx: 0.0,
+            dy: f64::INFINITY,
+        },
+        PointerGestureEventKind::PinchUpdate {
+            dx: f64::NEG_INFINITY,
+            dy: 0.0,
+            scale: 1.0,
+            rotation: 0.0,
+        },
+        PointerGestureEventKind::PinchUpdate {
+            dx: 0.0,
+            dy: 0.0,
+            scale: f64::NAN,
+            rotation: 0.0,
+        },
+        PointerGestureEventKind::PinchUpdate {
+            dx: 0.0,
+            dy: 0.0,
+            scale: 1.0,
+            rotation: f64::INFINITY,
+        },
+    ];
+    for kind in bad_floats {
+        assert!(!kind.has_finite_floats());
+    }
+}
+
 // Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`/`ArchivedVec`
 // dereferences `RelPtr` outside `&self`'s Stacked Borrows tag (passes under
 // `-Zmiri-tree-borrows`).
