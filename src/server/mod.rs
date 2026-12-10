@@ -55,10 +55,12 @@ use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::server::proto_conv::SurfaceStateExt;
 use crate::sharding_compression::ShardingCompressor;
 use crate::utils::SerialMap;
 
 pub mod client_handlers;
+pub mod proto_conv;
 pub mod smithay_handlers;
 mod sync_tree;
 #[cfg(test)]
@@ -271,7 +273,7 @@ impl WprsServerState {
     /// `LockedSurfaceState`).
     #[instrument(skip(self), level = "debug")]
     pub fn insert_surface(&mut self, surface: &WlSurface) -> Result<()> {
-        let initial_state = SurfaceState::new(surface, None).location(loc!())?;
+        let initial_state = SurfaceState::from_surface(surface, None).location(loc!())?;
         self.object_map.insert(initial_state.id, surface.id());
 
         let newly_inserted = compositor::with_states(surface, |surface_data| {

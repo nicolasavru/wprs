@@ -34,6 +34,8 @@ use std::thread::Scope;
 use std::thread::ScopedJoinHandle;
 use std::time::Duration;
 
+use calloop::channel;
+use calloop::channel::Channel;
 use crossbeam_channel::Receiver;
 use crossbeam_channel::RecvTimeoutError;
 use crossbeam_channel::Sender;
@@ -52,9 +54,6 @@ use rkyv::bytecheck;
 use rkyv::rancor::Error as RancorError;
 use rkyv::ser::allocator::ArenaHandle;
 use rkyv::util::AlignedVec;
-use smithay::reexports::calloop::channel;
-use smithay::reexports::calloop::channel::Channel;
-use smithay::reexports::wayland_server::Client;
 use sysctl::Ctl;
 use sysctl::Sysctl;
 
@@ -62,7 +61,6 @@ use crate::arc_slice::ArcSlice;
 use crate::channel_utils::DiscardingSender;
 use crate::channel_utils::InfallibleSender;
 use crate::prelude::*;
-use crate::server::smithay_handlers::ClientState;
 use crate::sharding_compression::CompressedShards;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::ShardingDecompressor;
@@ -86,13 +84,6 @@ impl ClientId {
         let id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
         assert!(id != 0, "ClientId counter overflowed u64");
         Self(id)
-    }
-
-    pub fn new(client: &Client) -> Self {
-        client
-            .get_data::<ClientState>()
-            .expect("Wayland client missing ClientState")
-            .id()
     }
 }
 

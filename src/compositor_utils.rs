@@ -40,6 +40,8 @@ use crate::prelude::*;
 use crate::serialization::geometry::Rectangle as SerRectangle;
 use crate::serialization::wayland::OutputInfo;
 use crate::serialization::wayland::ViewportState;
+use crate::server::proto_conv::FromSmithay;
+use crate::server::proto_conv::IntoSmithay;
 
 pub fn with_buffer_contents<F, T>(buffer: &WlBuffer, f: F) -> Result<T, BufferAccessError>
 where
@@ -125,7 +127,7 @@ pub fn update_output(local_output: &mut Output, output: OutputInfo) {
         refresh: 0,
     });
     let received_mode = Mode {
-        size: output.mode.dimensions.into(),
+        size: output.mode.dimensions.into_smithay(),
         refresh: output.mode.refresh_rate,
     };
     if current_mode != received_mode {
@@ -134,9 +136,9 @@ pub fn update_output(local_output: &mut Output, output: OutputInfo) {
 
     local_output.change_current_state(
         Some(received_mode),
-        Some(output.transform.into()),
+        Some(output.transform.into_smithay()),
         Some(Scale::Integer(output.scale_factor)),
-        Some(output.location.into()),
+        Some(output.location.into_smithay()),
     );
 
     if output.mode.preferred {
@@ -279,7 +281,7 @@ pub fn damage_to_buffer_rects(
                 buffer_size,
             ),
         })
-        .map(Into::into)
+        .map(SerRectangle::from_smithay)
         .collect()
 }
 

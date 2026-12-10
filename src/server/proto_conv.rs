@@ -1,0 +1,450 @@
+// Copyright 2024 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Conversions between wire protocol types in [`crate::serialization`] and
+//! `smithay` / `wayland-server` types.
+
+use smithay::backend::input::AxisSource as SmithayAxisSource;
+use smithay::input::dnd::DndAction as SmithayDndAction;
+use smithay::input::dnd::SourceMetadata as SmithaySourceMetadata;
+use smithay::output::Subpixel as SmithaySubpixel;
+use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgToplevelState;
+use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::Mode as KdeDecorationMode;
+use smithay::reexports::wayland_server::Client;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::protocol::wl_output::Transform as SmithayWlTransform;
+use smithay::reexports::wayland_server::protocol::wl_shm::Format as SmithayBufferFormat;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils;
+use smithay::utils::Coordinate;
+use smithay::utils::Transform as SmithayTransform;
+use smithay::wayland::compositor;
+use smithay::wayland::compositor::RectangleKind as SmithayRectangleKind;
+use smithay::wayland::compositor::RegionAttributes;
+use smithay::wayland::compositor::SurfaceData;
+use smithay::wayland::shell::xdg::PopupSurface;
+use smithay::wayland::shell::xdg::PositionerState;
+use smithay::wayland::shell::xdg::ToplevelStateSet;
+use smithay::wayland::shm::BufferData as SmithayBufferData;
+use smithay::wayland::viewporter::ViewportCachedState;
+
+use crate::buffer_pointer::BufferPointer;
+use crate::prelude::*;
+use crate::serialization::ClientId;
+use crate::serialization::geometry::Point;
+use crate::serialization::geometry::Rectangle;
+use crate::serialization::geometry::Size;
+use crate::serialization::wayland::AxisSource;
+use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::BufferFormat;
+use crate::serialization::wayland::BufferMetadata;
+use crate::serialization::wayland::ClientSurface;
+use crate::serialization::wayland::RectangleKind;
+use crate::serialization::wayland::Region;
+use crate::serialization::wayland::RegionRect;
+use crate::serialization::wayland::SourceMetadata;
+use crate::serialization::wayland::Subpixel;
+use crate::serialization::wayland::SurfaceState;
+use crate::serialization::wayland::Transform;
+use crate::serialization::wayland::ViewportState;
+use crate::serialization::wayland::WlSurfaceId;
+use crate::serialization::xdg_shell::DecorationMode;
+use crate::serialization::xdg_shell::WindowState;
+use crate::serialization::xdg_shell::XdgPopupState;
+use crate::serialization::xdg_shell::XdgPositioner;
+use crate::server::smithay_handlers::ClientState;
+use crate::sharding_compression::ShardingCompressor;
+
+/// Infallible conversion from a `smithay` / `wayland-server` value into a
+/// wire protocol value.
+pub trait FromSmithay<T>: Sized {
+    fn from_smithay(value: T) -> Self;
+}
+
+/// Fallible conversion from a `smithay` / `wayland-server` value into a
+/// wire protocol value.
+pub trait TryFromSmithay<T>: Sized {
+    fn try_from_smithay(value: T) -> Result<Self>;
+}
+
+/// Infallible conversion from a wire protocol value into a `smithay` /
+/// `wayland-server` value.
+pub trait IntoSmithay<T>: Sized {
+    fn into_smithay(self) -> T;
+}
+
+impl<N, T> IntoSmithay<utils::Point<N, T>> for Point<N> {
+    #[inline]
+    fn into_smithay(self) -> utils::Point<N, T> {
+        <(N, N)>::from(self).into()
+    }
+}
+
+impl<N, T> FromSmithay<utils::Point<N, T>> for Point<N> {
+    #[inline]
+    fn from_smithay(point: utils::Point<N, T>) -> Self {
+        <(N, N)>::from(point).into()
+    }
+}
+
+impl<N: Coordinate, T> IntoSmithay<utils::Size<N, T>> for Size<N> {
+    #[inline]
+    fn into_smithay(self) -> utils::Size<N, T> {
+        <(N, N)>::from(self).into()
+    }
+}
+
+impl<N, T> FromSmithay<utils::Size<N, T>> for Size<N> {
+    #[inline]
+    fn from_smithay(size: utils::Size<N, T>) -> Self {
+        <(N, N)>::from(size).into()
+    }
+}
+
+impl<N, T> FromSmithay<utils::Rectangle<N, T>> for Rectangle<N> {
+    #[inline]
+    fn from_smithay(rect: utils::Rectangle<N, T>) -> Self {
+        Self {
+            loc: Point::from_smithay(rect.loc),
+            size: Size::from_smithay(rect.size),
+        }
+    }
+}
+
+/// Server-side [`ClientId`] extraction from a Smithay `Client`.
+pub trait ClientIdExt {
+    fn from_client(client: &Client) -> ClientId;
+}
+
+impl ClientIdExt for ClientId {
+    fn from_client(client: &Client) -> Self {
+        client
+            .get_data::<ClientState>()
+            .expect("Wayland client missing ClientState")
+            .id()
+    }
+}
+
+/// Server-side [`WlSurfaceId`] extraction from Smithay surface objects.
+pub trait WlSurfaceIdExt {
+    /// Returns the collision-free monotonic ID stored in `surface_data`,
+    /// assigning one on first access.
+    ///
+    /// Call this instead of [`Self::from_surface`] when already inside a
+    /// `compositor::with_states` or `compositor::with_surface_tree_*`
+    /// callback for the same surface, because `compositor::with_states`
+    /// locks a non-reentrant per-surface mutex.
+    fn from_surface_data(surface_data: &SurfaceData) -> WlSurfaceId;
+    fn from_surface(wl_surface: &WlSurface) -> WlSurfaceId;
+}
+
+impl WlSurfaceIdExt for WlSurfaceId {
+    fn from_surface_data(surface_data: &SurfaceData) -> Self {
+        *surface_data.data_map.get_or_insert_threadsafe(Self::next)
+    }
+
+    fn from_surface(wl_surface: &WlSurface) -> Self {
+        compositor::with_states(wl_surface, Self::from_surface_data)
+    }
+}
+
+/// Server-side [`ClientSurface`] extraction from a Smithay `WlSurface`.
+pub trait ClientSurfaceExt {
+    fn from_surface(wl_surface: &WlSurface) -> Result<ClientSurface>;
+}
+
+impl ClientSurfaceExt for ClientSurface {
+    fn from_surface(wl_surface: &WlSurface) -> Result<Self> {
+        Ok(Self {
+            client: ClientId::from_client(&wl_surface.client().location(loc!())?),
+            surface: WlSurfaceId::from_surface(wl_surface),
+        })
+    }
+}
+
+/// Server-side [`SurfaceState`] helpers bridging Smithay surfaces and buffers.
+pub trait SurfaceStateExt {
+    fn from_surface(surface: &WlSurface, buffer: Option<BufferAssignment>) -> Result<SurfaceState>;
+    fn set_smithay_buffer(
+        &mut self,
+        metadata: &SmithayBufferData,
+        data: BufferPointer<u8>,
+        compressor: &mut ShardingCompressor,
+    ) -> Result<()>;
+}
+
+impl SurfaceStateExt for SurfaceState {
+    fn from_surface(surface: &WlSurface, buffer: Option<BufferAssignment>) -> Result<Self> {
+        Ok(Self::new(
+            ClientId::from_client(&surface.client().location(loc!())?),
+            WlSurfaceId::from_surface(surface),
+            buffer,
+        ))
+    }
+
+    fn set_smithay_buffer(
+        &mut self,
+        metadata: &SmithayBufferData,
+        data: BufferPointer<u8>,
+        compressor: &mut ShardingCompressor,
+    ) -> Result<()> {
+        let metadata = BufferMetadata::try_from_smithay(metadata).location(loc!())?;
+        self.set_buffer(metadata, data, compressor)
+    }
+}
+
+/// Server-side [`XdgPopupState`] construction from a Smithay `PopupSurface`.
+pub trait XdgPopupStateExt {
+    fn from_popup(popup: &PopupSurface, positioner: &PositionerState) -> Result<XdgPopupState>;
+}
+
+impl XdgPopupStateExt for XdgPopupState {
+    fn from_popup(popup: &PopupSurface, positioner: &PositionerState) -> Result<Self> {
+        Ok(Self {
+            parent_surface_id: WlSurfaceId::from_surface(
+                &popup.get_parent_surface().location(loc!())?,
+            ),
+            positioner: XdgPositioner::from_smithay(positioner),
+            grab_requested: false,
+        })
+    }
+}
+
+impl FromSmithay<&PositionerState> for XdgPositioner {
+    fn from_smithay(positioner: &PositionerState) -> Self {
+        Self {
+            width: positioner.rect_size.w,
+            height: positioner.rect_size.h,
+            anchor_rect: Rectangle::from_smithay(positioner.anchor_rect),
+            anchor_edges: positioner.anchor_edges.into(),
+            gravity: positioner.gravity.into(),
+            constraint_adjustment: positioner.constraint_adjustment.into(),
+            offset: Point::from_smithay(positioner.offset),
+            reactive: positioner.reactive,
+            parent_size: positioner.parent_size.map(Size::from_smithay),
+            parent_configure: positioner.parent_configure.map(Into::into),
+        }
+    }
+}
+
+impl IntoSmithay<XdgDecorationMode> for DecorationMode {
+    fn into_smithay(self) -> XdgDecorationMode {
+        match self {
+            Self::Client => XdgDecorationMode::ClientSide,
+            Self::Server => XdgDecorationMode::ServerSide,
+        }
+    }
+}
+
+impl TryFromSmithay<XdgDecorationMode> for DecorationMode {
+    fn try_from_smithay(decoration_mode: XdgDecorationMode) -> Result<Self> {
+        match decoration_mode {
+            XdgDecorationMode::ClientSide => Ok(Self::Client),
+            XdgDecorationMode::ServerSide => Ok(Self::Server),
+            _ => Err(anyhow!("unknown decoration mode {decoration_mode:?}")),
+        }
+    }
+}
+
+impl TryFromSmithay<KdeDecorationMode> for DecorationMode {
+    fn try_from_smithay(decoration_mode: KdeDecorationMode) -> Result<Self> {
+        match decoration_mode {
+            KdeDecorationMode::Client => Ok(Self::Client),
+            KdeDecorationMode::Server => Ok(Self::Server),
+            _ => Err(anyhow!("unknown decoration mode {decoration_mode:?}")),
+        }
+    }
+}
+
+impl IntoSmithay<ToplevelStateSet> for WindowState {
+    fn into_smithay(self) -> ToplevelStateSet {
+        let mut states = ToplevelStateSet::default();
+        let window_states =
+            Self::from_bits(self.bits()).expect("WindowState contains unknown window-state bits");
+        if window_states.contains(Self::MAXIMIZED) {
+            states.set(XdgToplevelState::Maximized);
+        }
+        if window_states.contains(Self::FULLSCREEN) {
+            states.set(XdgToplevelState::Fullscreen);
+        }
+        if window_states.contains(Self::RESIZING) {
+            states.set(XdgToplevelState::Resizing);
+        }
+        if window_states.contains(Self::ACTIVATED) {
+            states.set(XdgToplevelState::Activated);
+        }
+        if window_states.contains(Self::TILED_LEFT) {
+            states.set(XdgToplevelState::TiledLeft);
+        }
+        if window_states.contains(Self::TILED_RIGHT) {
+            states.set(XdgToplevelState::TiledRight);
+        }
+        if window_states.contains(Self::TILED_TOP) {
+            states.set(XdgToplevelState::TiledTop);
+        }
+        if window_states.contains(Self::TILED_BOTTOM) {
+            states.set(XdgToplevelState::TiledBottom);
+        }
+        if window_states.contains(Self::SUSPENDED) {
+            states.set(XdgToplevelState::Suspended);
+        }
+        states
+    }
+}
+
+impl TryFromSmithay<SmithayBufferFormat> for BufferFormat {
+    fn try_from_smithay(format: SmithayBufferFormat) -> Result<Self> {
+        match format {
+            SmithayBufferFormat::Argb8888 => Ok(Self::Argb8888),
+            SmithayBufferFormat::Xrgb8888 => Ok(Self::Xrgb8888),
+            _ => bail!("invalid buffer format {format:?}"),
+        }
+    }
+}
+
+impl TryFromSmithay<&SmithayBufferData> for BufferMetadata {
+    fn try_from_smithay(spec: &SmithayBufferData) -> Result<Self> {
+        let metadata = Self {
+            width: spec.width,
+            height: spec.height,
+            stride: spec.stride,
+            format: BufferFormat::try_from_smithay(spec.format).location(loc!())?,
+        };
+        metadata.validate().location(loc!())?;
+        Ok(metadata)
+    }
+}
+
+impl IntoSmithay<SmithayAxisSource> for AxisSource {
+    fn into_smithay(self) -> SmithayAxisSource {
+        match self {
+            Self::Wheel => SmithayAxisSource::Wheel,
+            Self::Finger => SmithayAxisSource::Finger,
+            Self::Continuous => SmithayAxisSource::Continuous,
+            Self::WheelTilt => SmithayAxisSource::WheelTilt,
+        }
+    }
+}
+
+impl FromSmithay<&SmithayRectangleKind> for RectangleKind {
+    fn from_smithay(kind: &SmithayRectangleKind) -> Self {
+        match kind {
+            SmithayRectangleKind::Add => Self::Add,
+            SmithayRectangleKind::Subtract => Self::Subtract,
+        }
+    }
+}
+
+impl FromSmithay<&RegionAttributes> for Region {
+    fn from_smithay(region: &RegionAttributes) -> Self {
+        Self::from_rects(region.rects.iter().map(|(kind, rect)| RegionRect {
+            kind: RectangleKind::from_smithay(kind),
+            rect: Rectangle::from_smithay(*rect),
+        }))
+    }
+}
+
+impl FromSmithay<SmithayTransform> for Transform {
+    fn from_smithay(transform: SmithayTransform) -> Self {
+        match transform {
+            SmithayTransform::Normal => Self::Normal,
+            SmithayTransform::_90 => Self::_90,
+            SmithayTransform::_180 => Self::_180,
+            SmithayTransform::_270 => Self::_270,
+            SmithayTransform::Flipped => Self::Flipped,
+            SmithayTransform::Flipped90 => Self::Flipped90,
+            SmithayTransform::Flipped180 => Self::Flipped180,
+            SmithayTransform::Flipped270 => Self::Flipped270,
+        }
+    }
+}
+
+impl FromSmithay<SmithayWlTransform> for Transform {
+    fn from_smithay(transform: SmithayWlTransform) -> Self {
+        match transform {
+            SmithayWlTransform::Normal => Self::Normal,
+            SmithayWlTransform::_90 => Self::_90,
+            SmithayWlTransform::_180 => Self::_180,
+            SmithayWlTransform::_270 => Self::_270,
+            SmithayWlTransform::Flipped => Self::Flipped,
+            SmithayWlTransform::Flipped90 => Self::Flipped90,
+            SmithayWlTransform::Flipped180 => Self::Flipped180,
+            SmithayWlTransform::Flipped270 => Self::Flipped270,
+            _ => {
+                warn!("Unknown transformation {transform:?}, using Normal instead.");
+                Self::Normal
+            },
+        }
+    }
+}
+
+impl IntoSmithay<SmithayTransform> for Transform {
+    fn into_smithay(self) -> SmithayTransform {
+        match self {
+            Self::Normal => SmithayTransform::Normal,
+            Self::_90 => SmithayTransform::_90,
+            Self::_180 => SmithayTransform::_180,
+            Self::_270 => SmithayTransform::_270,
+            Self::Flipped => SmithayTransform::Flipped,
+            Self::Flipped90 => SmithayTransform::Flipped90,
+            Self::Flipped180 => SmithayTransform::Flipped180,
+            Self::Flipped270 => SmithayTransform::Flipped270,
+        }
+    }
+}
+
+impl IntoSmithay<SmithaySubpixel> for Subpixel {
+    fn into_smithay(self) -> SmithaySubpixel {
+        match self {
+            Self::Unknown => SmithaySubpixel::Unknown,
+            Self::None => SmithaySubpixel::None,
+            Self::HorizontalRgb => SmithaySubpixel::HorizontalRgb,
+            Self::HorizontalBgr => SmithaySubpixel::HorizontalBgr,
+            Self::VerticalRgb => SmithaySubpixel::VerticalRgb,
+            Self::VerticalBgr => SmithaySubpixel::VerticalBgr,
+        }
+    }
+}
+
+impl FromSmithay<SmithaySourceMetadata> for SourceMetadata {
+    fn from_smithay(source_metadata: SmithaySourceMetadata) -> Self {
+        let mut dnd_actions = 0u32;
+        for action in source_metadata.dnd_actions {
+            dnd_actions |= match action {
+                SmithayDndAction::None => 0,
+                SmithayDndAction::Copy => 1,
+                SmithayDndAction::Move => 2,
+                SmithayDndAction::Ask => 4,
+            };
+        }
+        Self {
+            mime_types: source_metadata.mime_types,
+            dnd_actions,
+        }
+    }
+}
+
+impl FromSmithay<&ViewportCachedState> for ViewportState {
+    fn from_smithay(viewport_state: &ViewportCachedState) -> Self {
+        Self {
+            src: viewport_state.src.map(Rectangle::from_smithay),
+            dst: viewport_state.dst.map(Size::from_smithay),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "proto_conv_tests.rs"]
+mod tests;

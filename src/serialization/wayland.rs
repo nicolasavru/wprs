@@ -19,42 +19,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use anyhow::Error;
 use enum_as_inner::EnumAsInner;
 use num_enum::IntoPrimitive;
 use num_enum::TryFromPrimitive;
 use rkyv::Archive;
 use rkyv::Deserialize;
 use rkyv::Serialize;
-use smithay::backend::input::AxisSource as SmithayAxisSource;
-use smithay::input::dnd::DndAction as SmithayDndAction;
-use smithay::input::dnd::SourceMetadata as SmithaySourceMetadata;
-use smithay::output::Subpixel as SmithaySubpixel;
-use smithay::reexports::wayland_server::Resource;
-use smithay::reexports::wayland_server::protocol::wl_output::Transform as SmithayWlTransform;
-use smithay::reexports::wayland_server::protocol::wl_shm::Format as SmithayBufferFormat;
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::Transform as SmithayTransform;
-use smithay::wayland::compositor;
-use smithay::wayland::compositor::RectangleKind as SmithayRectangleKind;
-use smithay::wayland::compositor::RegionAttributes;
-use smithay::wayland::compositor::SurfaceData;
-use smithay::wayland::shm::BufferData as SmithayBufferData;
-use smithay::wayland::viewporter::ViewportCachedState;
-use smithay_client_toolkit::compositor::CompositorState;
-use smithay_client_toolkit::compositor::Region as SctkRegion;
-use smithay_client_toolkit::output::Mode as SctkMode;
-use smithay_client_toolkit::output::OutputInfo as SctkOutputInfo;
-use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction as SctkWlDndAction;
-use smithay_client_toolkit::reexports::client::protocol::wl_output::Subpixel as SctkSubpixel;
-use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as SctkTransform;
-use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisSource as SctkAxisSource;
-use smithay_client_toolkit::reexports::client::protocol::wl_shm::Format as SctkBufferFormat;
-use smithay_client_toolkit::seat::keyboard::Modifiers as SmithayModifiers;
-use smithay_client_toolkit::seat::keyboard::RepeatInfo as SctkRepeatInfo;
-use smithay_client_toolkit::seat::pointer::AxisScroll as SctkAxisScroll;
-use smithay_client_toolkit::seat::pointer::PointerEvent as SctkPointerEvent;
-use smithay_client_toolkit::seat::pointer::PointerEventKind as SctkPointerEventKind;
 
 use crate::args;
 use crate::buffer_pointer::BufferPointer;
@@ -73,26 +43,11 @@ use crate::vec4u8::Vec4u8s;
 pub struct WlSurfaceId(pub u64);
 
 impl WlSurfaceId {
-    fn next() -> Self {
+    pub(crate) fn next() -> Self {
         static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed);
         assert!(id != 0, "WlSurfaceId counter overflowed u64");
         Self(id)
-    }
-
-    /// Returns the collision-free monotonic ID stored in `surface_data`,
-    /// assigning one on first access.
-    ///
-    /// Call this instead of [`Self::new`] when already inside a
-    /// `compositor::with_states` or `compositor::with_surface_tree_*`
-    /// callback for the same surface, because `compositor::with_states`
-    /// locks a non-reentrant per-surface mutex.
-    pub fn from_surface_data(surface_data: &SurfaceData) -> Self {
-        *surface_data.data_map.get_or_insert_threadsafe(Self::next)
-    }
-
-    pub fn new(wl_surface: &WlSurface) -> Self {
-        compositor::with_states(wl_surface, Self::from_surface_data)
     }
 }
 
@@ -100,15 +55,6 @@ impl WlSurfaceId {
 pub struct ClientSurface {
     pub client: ClientId,
     pub surface: WlSurfaceId,
-}
-
-impl ClientSurface {
-    pub fn new(wl_surface: &WlSurface) -> Result<Self> {
-        Ok(Self {
-            client: ClientId::new(&wl_surface.client().location(loc!())?),
-            surface: WlSurfaceId::new(wl_surface),
-        })
-    }
 }
 
 #[derive(Archive, Deserialize, Serialize, Debug, Copy, Clone, Hash, Eq, PartialEq)]
@@ -145,52 +91,6 @@ pub struct BufferMetadata {
     pub height: i32,
     pub stride: i32,
     pub format: BufferFormat,
-}
-
-impl TryFrom<SmithayBufferFormat> for BufferFormat {
-    type Error = Error;
-    fn try_from(format: SmithayBufferFormat) -> Result<Self> {
-        match format {
-            SmithayBufferFormat::Argb8888 => Ok(Self::Argb8888),
-            SmithayBufferFormat::Xrgb8888 => Ok(Self::Xrgb8888),
-            _ => bail!("invalid buffer format {format:?}"),
-        }
-    }
-}
-
-impl TryFrom<SctkBufferFormat> for BufferFormat {
-    type Error = Error;
-    fn try_from(format: SctkBufferFormat) -> Result<Self> {
-        match format {
-            SctkBufferFormat::Argb8888 => Ok(Self::Argb8888),
-            SctkBufferFormat::Xrgb8888 => Ok(Self::Xrgb8888),
-            _ => bail!("invalid buffer format {format:?}"),
-        }
-    }
-}
-
-impl From<BufferFormat> for SctkBufferFormat {
-    fn from(format: BufferFormat) -> Self {
-        match format {
-            BufferFormat::Argb8888 => Self::Argb8888,
-            BufferFormat::Xrgb8888 => Self::Xrgb8888,
-        }
-    }
-}
-
-impl TryFrom<&SmithayBufferData> for BufferMetadata {
-    type Error = Error;
-
-    fn try_from(spec: &SmithayBufferData) -> Result<Self> {
-        let metadata = Self {
-            width: spec.width,
-            height: spec.height,
-            stride: spec.stride,
-            format: spec.format.try_into().location(loc!())?,
-        };
-        metadata.validate().location(loc!())?;
-        Ok(metadata)
-    }
 }
 
 impl BufferMetadata {
@@ -269,11 +169,11 @@ pub struct Buffer {
 
 impl Buffer {
     pub fn new(
-        metadata: &SmithayBufferData,
+        metadata: BufferMetadata,
         data: BufferPointer<u8>,
         compressor: &mut ShardingCompressor,
     ) -> Result<Self> {
-        let metadata = BufferMetadata::try_from(metadata).location(loc!())?;
+        metadata.validate().location(loc!())?;
         let compressed_data = BufferData::Compressed(CompressedBufferData(Arc::new(
             filtering::filter_and_compress(data, compressor),
         )));
@@ -294,11 +194,12 @@ impl Buffer {
     #[allow(clippy::missing_panics_doc)]
     pub fn update(
         &mut self,
-        metadata: &SmithayBufferData,
+        metadata: BufferMetadata,
         data: BufferPointer<u8>,
         compressor: &mut ShardingCompressor,
     ) -> Result<()> {
-        self.metadata = BufferMetadata::try_from(metadata).location(loc!())?;
+        metadata.validate().location(loc!())?;
+        self.metadata = metadata;
         self.data = BufferData::Compressed(CompressedBufferData(Arc::new(
             filtering::filter_and_compress(data, compressor),
         )));
@@ -343,15 +244,6 @@ pub enum RepeatInfo {
     Disable,
 }
 
-impl From<SctkRepeatInfo> for RepeatInfo {
-    fn from(info: SctkRepeatInfo) -> Self {
-        match info {
-            SctkRepeatInfo::Repeat { rate, delay } => Self::Repeat { rate, delay },
-            SctkRepeatInfo::Disable => Self::Disable,
-        }
-    }
-}
-
 // Make this a separate struct so we can override debug just for this variant instead of the entire enum.
 #[derive(Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct KeyInner {
@@ -387,19 +279,6 @@ pub struct ModifierState {
     pub num_lock: bool,
 }
 
-impl From<SmithayModifiers> for ModifierState {
-    fn from(modifiers: SmithayModifiers) -> Self {
-        Self {
-            ctrl: modifiers.ctrl,
-            alt: modifiers.alt,
-            shift: modifiers.shift,
-            caps_lock: modifiers.caps_lock,
-            logo: modifiers.logo,
-            num_lock: modifiers.num_lock,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum KeyboardEvent {
     Enter {
@@ -427,45 +306,12 @@ pub struct AxisScroll {
     pub stop: bool,
 }
 
-impl From<SctkAxisScroll> for AxisScroll {
-    fn from(axis_scroll: SctkAxisScroll) -> Self {
-        Self {
-            absolute: axis_scroll.absolute,
-            discrete: axis_scroll.discrete,
-            stop: axis_scroll.stop,
-        }
-    }
-}
-
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum AxisSource {
     Finger,
     Continuous,
     Wheel,
     WheelTilt,
-}
-
-impl From<SctkAxisSource> for AxisSource {
-    fn from(axis_source: SctkAxisSource) -> Self {
-        match axis_source {
-            SctkAxisSource::Wheel => Self::Wheel,
-            SctkAxisSource::Finger => Self::Finger,
-            SctkAxisSource::Continuous => Self::Continuous,
-            SctkAxisSource::WheelTilt => Self::WheelTilt,
-            _ => unreachable!(), // TODO: error message
-        }
-    }
-}
-
-impl From<AxisSource> for SmithayAxisSource {
-    fn from(axis_source: AxisSource) -> Self {
-        match axis_source {
-            AxisSource::Wheel => Self::Wheel,
-            AxisSource::Finger => Self::Finger,
-            AxisSource::Continuous => Self::Continuous,
-            AxisSource::WheelTilt => Self::WheelTilt,
-        }
-    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -492,51 +338,11 @@ pub enum PointerEventKind {
     },
 }
 
-impl From<SctkPointerEventKind> for PointerEventKind {
-    fn from(event: SctkPointerEventKind) -> Self {
-        match event {
-            SctkPointerEventKind::Enter { serial } => Self::Enter { serial },
-            SctkPointerEventKind::Leave { serial } => Self::Leave { serial },
-            SctkPointerEventKind::Motion { time: _ } => Self::Motion,
-            SctkPointerEventKind::Press {
-                time: _,
-                button,
-                serial,
-            } => Self::Press { button, serial },
-            SctkPointerEventKind::Release {
-                time: _,
-                button,
-                serial,
-            } => Self::Release { button, serial },
-            SctkPointerEventKind::Axis {
-                time: _,
-                horizontal,
-                vertical,
-                source,
-            } => Self::Axis {
-                horizontal: horizontal.into(),
-                vertical: vertical.into(),
-                source: source.map(Into::into),
-            },
-        }
-    }
-}
-
 #[derive(Debug, Copy, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub struct PointerEvent {
     pub surface_id: WlSurfaceId,
     pub position: Point<f64>,
     pub kind: PointerEventKind,
-}
-
-impl PointerEvent {
-    pub fn from_smithay(surface_id: &WlSurfaceId, event: &SctkPointerEvent) -> Self {
-        Self {
-            surface_id: *surface_id,
-            position: event.position.into(),
-            kind: event.kind.clone().into(),
-        }
-    }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
@@ -570,15 +376,6 @@ pub enum RectangleKind {
     Subtract,
 }
 
-impl From<&SmithayRectangleKind> for RectangleKind {
-    fn from(kind: &SmithayRectangleKind) -> Self {
-        match kind {
-            SmithayRectangleKind::Add => Self::Add,
-            SmithayRectangleKind::Subtract => Self::Subtract,
-        }
-    }
-}
-
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct RegionRect {
     pub kind: RectangleKind,
@@ -596,42 +393,19 @@ pub struct Region {
     rects: Vec<RegionRect>,
 }
 
-impl From<&RegionAttributes> for Region {
-    fn from(region: &RegionAttributes) -> Self {
-        Self {
-            rects: region
-                .rects
-                .iter()
-                .map(|(kind, rect)| RegionRect {
-                    kind: kind.into(),
-                    rect: (*rect).into(),
-                })
-                .collect(),
-        }
-    }
-}
-
 impl Region {
     pub fn new() -> Self {
         Self { rects: Vec::new() }
     }
 
-    pub fn create_compositor_region(
-        &self,
-        compositor_state: &CompositorState,
-    ) -> Result<SctkRegion> {
-        let region = SctkRegion::new(compositor_state).location(loc!())?;
-        for r in &self.rects {
-            match r.kind {
-                RectangleKind::Add => {
-                    region.add(r.rect.loc.x, r.rect.loc.y, r.rect.size.w, r.rect.size.h);
-                },
-                RectangleKind::Subtract => {
-                    region.subtract(r.rect.loc.x, r.rect.loc.y, r.rect.size.w, r.rect.size.h);
-                },
-            }
+    pub fn from_rects(rects: impl IntoIterator<Item = impl Into<RegionRect>>) -> Self {
+        Self {
+            rects: rects.into_iter().map(Into::into).collect(),
         }
-        Ok(region)
+    }
+
+    pub fn rects(&self) -> &[RegionRect] {
+        &self.rects
     }
 }
 
@@ -651,89 +425,6 @@ pub enum Transform {
     Flipped90,
     Flipped180,
     Flipped270,
-}
-
-impl From<SctkTransform> for Transform {
-    fn from(transform: SctkTransform) -> Self {
-        match transform {
-            SctkTransform::Normal => Self::Normal,
-            SctkTransform::_90 => Self::_90,
-            SctkTransform::_180 => Self::_180,
-            SctkTransform::_270 => Self::_270,
-            SctkTransform::Flipped => Self::Flipped,
-            SctkTransform::Flipped90 => Self::Flipped90,
-            SctkTransform::Flipped180 => Self::Flipped180,
-            SctkTransform::Flipped270 => Self::Flipped270,
-            _ => {
-                warn!("Unknown transformation {transform:?}, using Normal instead.");
-                Self::Normal
-            },
-        }
-    }
-}
-
-impl From<Transform> for SctkTransform {
-    fn from(transform: Transform) -> Self {
-        match transform {
-            Transform::Normal => Self::Normal,
-            Transform::_90 => Self::_90,
-            Transform::_180 => Self::_180,
-            Transform::_270 => Self::_270,
-            Transform::Flipped => Self::Flipped,
-            Transform::Flipped90 => Self::Flipped90,
-            Transform::Flipped180 => Self::Flipped180,
-            Transform::Flipped270 => Self::Flipped270,
-        }
-    }
-}
-
-impl From<SmithayTransform> for Transform {
-    fn from(transform: SmithayTransform) -> Self {
-        match transform {
-            SmithayTransform::Normal => Self::Normal,
-            SmithayTransform::_90 => Self::_90,
-            SmithayTransform::_180 => Self::_180,
-            SmithayTransform::_270 => Self::_270,
-            SmithayTransform::Flipped => Self::Flipped,
-            SmithayTransform::Flipped90 => Self::Flipped90,
-            SmithayTransform::Flipped180 => Self::Flipped180,
-            SmithayTransform::Flipped270 => Self::Flipped270,
-        }
-    }
-}
-
-impl From<SmithayWlTransform> for Transform {
-    fn from(transform: SmithayWlTransform) -> Self {
-        match transform {
-            SmithayWlTransform::Normal => Self::Normal,
-            SmithayWlTransform::_90 => Self::_90,
-            SmithayWlTransform::_180 => Self::_180,
-            SmithayWlTransform::_270 => Self::_270,
-            SmithayWlTransform::Flipped => Self::Flipped,
-            SmithayWlTransform::Flipped90 => Self::Flipped90,
-            SmithayWlTransform::Flipped180 => Self::Flipped180,
-            SmithayWlTransform::Flipped270 => Self::Flipped270,
-            _ => {
-                warn!("Unknown transformation {transform:?}, using Normal instead.");
-                Self::Normal
-            },
-        }
-    }
-}
-
-impl From<Transform> for SmithayTransform {
-    fn from(transform: Transform) -> Self {
-        match transform {
-            Transform::Normal => Self::Normal,
-            Transform::_90 => Self::_90,
-            Transform::_180 => Self::_180,
-            Transform::_270 => Self::_270,
-            Transform::Flipped => Self::Flipped,
-            Transform::Flipped90 => Self::Flipped90,
-            Transform::Flipped180 => Self::Flipped180,
-            Transform::Flipped270 => Self::Flipped270,
-        }
-    }
 }
 
 /// An entry for a vector of child surfaces. The (x, y) position is stored
@@ -769,10 +460,10 @@ pub struct SurfaceState {
 }
 
 impl SurfaceState {
-    pub fn new(surface: &WlSurface, buffer: Option<BufferAssignment>) -> Result<Self> {
-        Ok(Self {
-            client: ClientId::new(&surface.client().location(loc!())?),
-            id: WlSurfaceId::new(surface),
+    pub fn new(client: ClientId, id: WlSurfaceId, buffer: Option<BufferAssignment>) -> Self {
+        Self {
+            client,
+            id,
             buffer,
             role: None,
             buffer_scale: 1,
@@ -784,7 +475,7 @@ impl SurfaceState {
             output_ids: Vec::new(),
             viewport_state: None,
             xdg_surface_state: None,
-        })
+        }
     }
 
     pub const fn client_surface(&self) -> ClientSurface {
@@ -797,7 +488,7 @@ impl SurfaceState {
     #[instrument(skip(data, compressor), level = "debug")]
     pub fn set_buffer(
         &mut self,
-        metadata: &SmithayBufferData,
+        metadata: BufferMetadata,
         data: BufferPointer<u8>,
         compressor: &mut ShardingCompressor,
     ) -> Result<()> {
@@ -885,50 +576,12 @@ pub enum Subpixel {
     VerticalBgr,
 }
 
-impl From<SctkSubpixel> for Subpixel {
-    fn from(subpixel: SctkSubpixel) -> Self {
-        match subpixel {
-            SctkSubpixel::Unknown => Self::Unknown,
-            SctkSubpixel::None => Self::None,
-            SctkSubpixel::HorizontalRgb => Self::HorizontalRgb,
-            SctkSubpixel::HorizontalBgr => Self::HorizontalBgr,
-            SctkSubpixel::VerticalRgb => Self::VerticalRgb,
-            SctkSubpixel::VerticalBgr => Self::VerticalBgr,
-            _ => Self::Unknown,
-        }
-    }
-}
-
-impl From<Subpixel> for SmithaySubpixel {
-    fn from(subpixel: Subpixel) -> Self {
-        match subpixel {
-            Subpixel::Unknown => Self::Unknown,
-            Subpixel::None => Self::None,
-            Subpixel::HorizontalRgb => Self::HorizontalRgb,
-            Subpixel::HorizontalBgr => Self::HorizontalBgr,
-            Subpixel::VerticalRgb => Self::VerticalRgb,
-            Subpixel::VerticalBgr => Self::VerticalBgr,
-        }
-    }
-}
-
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct Mode {
     pub dimensions: Size<i32>,
     pub refresh_rate: i32,
     pub current: bool,
     pub preferred: bool,
-}
-
-impl From<&SctkMode> for Mode {
-    fn from(mode: &SctkMode) -> Self {
-        Self {
-            dimensions: mode.dimensions.into(),
-            refresh_rate: mode.refresh_rate,
-            current: mode.current,
-            preferred: mode.preferred,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
@@ -944,29 +597,6 @@ pub struct OutputInfo {
     pub mode: Mode,
     pub name: Option<String>,
     pub description: Option<String>,
-}
-
-impl From<SctkOutputInfo> for OutputInfo {
-    fn from(output: SctkOutputInfo) -> Self {
-        Self {
-            id: output.id,
-            model: output.model.clone(),
-            make: output.make.clone(),
-            location: output.location.into(),
-            physical_size: output.physical_size.into(),
-            subpixel: output.subpixel.into(),
-            transform: output.transform.into(),
-            scale_factor: output.scale_factor,
-            mode: output
-                .modes
-                .iter()
-                .rfind(|mode| mode.current)
-                .unwrap()
-                .into(),
-            name: output.name.clone(),
-            description: output.description.clone(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -992,31 +622,6 @@ impl SourceMetadata {
         Self {
             mime_types,
             dnd_actions: 0,
-        }
-    }
-
-    pub fn from_dnd_actions(dnd_actions: SctkWlDndAction) -> Self {
-        Self {
-            mime_types: Vec::new(),
-            dnd_actions: dnd_actions.into(),
-        }
-    }
-}
-
-impl From<SmithaySourceMetadata> for SourceMetadata {
-    fn from(source_metadata: SmithaySourceMetadata) -> Self {
-        let mut dnd_actions = 0u32;
-        for action in source_metadata.dnd_actions {
-            dnd_actions |= match action {
-                SmithayDndAction::None => 0,
-                SmithayDndAction::Copy => 1,
-                SmithayDndAction::Move => 2,
-                SmithayDndAction::Ask => 4,
-            };
-        }
-        Self {
-            mime_types: source_metadata.mime_types,
-            dnd_actions,
         }
     }
 }
@@ -1178,15 +783,6 @@ pub struct SurfaceEvent {
 pub struct ViewportState {
     pub src: Option<Rectangle<f64>>,
     pub dst: Option<Size<i32>>,
-}
-
-impl From<&ViewportCachedState> for ViewportState {
-    fn from(viewport_state: &ViewportCachedState) -> Self {
-        Self {
-            src: viewport_state.src.map(Into::into),
-            dst: viewport_state.dst.map(Into::into),
-        }
-    }
 }
 
 #[cfg(test)]

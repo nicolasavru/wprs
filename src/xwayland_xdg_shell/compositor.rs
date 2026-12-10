@@ -82,6 +82,7 @@ use crate::fallible_entry::FallibleEntryExt;
 use crate::prelude::*;
 use crate::serialization::geometry::Point;
 use crate::serialization::wayland::OutputInfo;
+use crate::server::proto_conv::IntoSmithay;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::XWaylandSurface;
 use crate::xwayland_xdg_shell::client::Role;
@@ -229,8 +230,8 @@ impl WprsCompositorState {
                     output.name.clone().unwrap_or("None".to_string())
                 ),
                 PhysicalProperties {
-                    size: output.physical_size.into(),
-                    subpixel: output.subpixel.into(),
+                    size: output.physical_size.into_smithay(),
+                    subpixel: output.subpixel.into_smithay(),
                     make: output.make.clone(),
                     model: output.model.clone(),
                     serial_number: String::new(),

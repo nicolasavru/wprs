@@ -21,6 +21,7 @@ use crate::client::RemoteXdgPopup;
 use crate::client::RemoteXdgToplevel;
 use crate::client::Role;
 use crate::client::WprsClientState;
+use crate::client::proto_conv::IntoSctk;
 use crate::client::subsurface;
 use crate::client::subsurface::RemoteSubSurface;
 use crate::fallible_entry::FallibleEntryExt;
@@ -56,7 +57,7 @@ impl WprsClientState {
                     RemoteSurface::new(
                         client.id,
                         surface_id,
-                        &self.compositor_state,
+                        &self.globals.compositor_state,
                         &self.qh,
                         &mut self.object_bimap,
                     )
@@ -73,20 +74,26 @@ impl WprsClientState {
 
             remote_surface.set_transformation(
                 surface_state.buffer_scale,
-                surface_state.buffer_transform.map(Into::into),
+                surface_state.buffer_transform.map(IntoSctk::into_sctk),
             );
 
             remote_surface.set_viewport_state(
                 surface_state.viewport_state,
-                &self.wp_viewporter,
+                &self.globals.wp_viewporter,
                 &self.qh,
             );
 
             remote_surface
-                .set_input_region(surface_state.input_region.take(), &self.compositor_state)
+                .set_input_region(
+                    surface_state.input_region.take(),
+                    &self.globals.compositor_state,
+                )
                 .location(loc!())?;
             remote_surface
-                .set_opaque_region(surface_state.opaque_region.take(), &self.compositor_state)
+                .set_opaque_region(
+                    surface_state.opaque_region.take(),
+                    &self.globals.compositor_state,
+                )
                 .location(loc!())?;
 
             remote_surface
@@ -100,8 +107,8 @@ impl WprsClientState {
             client.id,
             surface_id,
             surfaces,
-            &self.compositor_state,
-            &self.subcompositor,
+            &self.globals.compositor_state,
+            &self.globals.subcompositor,
             &self.qh,
             &mut self.object_bimap,
         )
@@ -115,8 +122,8 @@ impl WprsClientState {
                 surface_state,
                 surface_id,
                 surfaces,
-                &self.compositor_state,
-                &self.subcompositor,
+                &self.globals.compositor_state,
+                &self.globals.subcompositor,
                 &self.qh,
                 &mut self.object_bimap,
             )
@@ -125,7 +132,7 @@ impl WprsClientState {
                 surface_state,
                 surface_id,
                 surfaces,
-                &self.xdg_shell_state,
+                &self.globals.xdg_shell_state,
                 &self.qh,
                 &self.title_prefix,
             )
@@ -134,7 +141,7 @@ impl WprsClientState {
                 surface_state,
                 surface_id,
                 surfaces,
-                &self.xdg_shell_state,
+                &self.globals.xdg_shell_state,
                 &self.qh,
             )
             .location(loc!())?,
