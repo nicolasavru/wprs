@@ -488,7 +488,7 @@ fn accept_loop<ST, RT>(
             .unwrap();
             let read_thread_result = utils::join_unwrap(read_thread);
             debug!("read thread joined: {read_thread_result:?}");
-            other_end_connected.store(false, Ordering::Relaxed);
+            other_end_connected.store(false, Ordering::Release);
             // Shut down the socket before joining `write_thread` so a `write_all`
             // or `flush` blocked on a full send buffer wakes immediately with
             // `EPIPE`/`ESHUTDOWN` if the peer stopped reading. Ignore `ENOTCONN`
@@ -505,6 +505,7 @@ fn client_loop<ST, RT>(
     read_channel_tx: channel::SyncSender<RecvType<RT>>,
     write_channel_rx: Receiver<SendType<ST>>,
     other_end_connected: Arc<AtomicBool>,
+    local_disconnect: Arc<AtomicBool>,
 ) -> Result<()>
 where
     ST: Serializable,
@@ -528,6 +529,9 @@ where
         // if was actually just a disconnection and not some other error.
         let result = utils::join_unwrap(read_thread);
         debug!("read thread joined: {:?}", result);
+        if local_disconnect.load(Ordering::Acquire) {
+            return Ok(());
+        }
         eprintln!("server disconnected: {result:?}");
         process::exit(1);
     })
@@ -545,6 +549,22 @@ where
     read_handle: Option<Channel<RecvType<RT>>>,
     write_handle: DiscardingSender<Sender<SendType<ST>>>,
     other_end_connected: Arc<AtomicBool>,
+    client_stream: Option<UnixStream>,
+    local_disconnect: Arc<AtomicBool>,
+}
+
+impl<ST, RT> Drop for Serializer<ST, RT>
+where
+    ST: Serializable,
+    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+    RT: Serializable,
+    RT::Archived: Deserialize<RT, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    fn drop(&mut self) {
+        self.disconnect_active_connection();
+    }
 }
 
 impl<ST, RT> Serializer<ST, RT>
@@ -580,22 +600,35 @@ where
             read_handle: Some(reader_rx),
             write_handle: writer_tx,
             other_end_connected,
+            client_stream: None,
+            local_disconnect: Arc::new(AtomicBool::new(false)),
         })
     }
 
     pub fn new_client<P: AsRef<Path>>(sock_path: P) -> Result<Self> {
         let stream = UnixStream::connect(sock_path).location(loc!())?;
         enlarge_socket_buffer(&stream);
+        let client_stream = stream.try_clone().location(loc!())?;
 
         let (reader_tx, reader_rx): (channel::SyncSender<RecvType<RT>>, Channel<RecvType<RT>>) =
             channel::sync_channel(CHANNEL_SIZE);
         let (writer_tx, writer_rx): (Sender<SendType<ST>>, Receiver<SendType<ST>>) =
             crossbeam_channel::unbounded();
         let other_end_connected = Arc::new(AtomicBool::new(true));
+        let local_disconnect = Arc::new(AtomicBool::new(false));
 
         {
             let other_end_connected = other_end_connected.clone();
-            thread::spawn(move || client_loop(stream, reader_tx, writer_rx, other_end_connected));
+            let local_disconnect = local_disconnect.clone();
+            thread::spawn(move || {
+                client_loop(
+                    stream,
+                    reader_tx,
+                    writer_rx,
+                    other_end_connected,
+                    local_disconnect,
+                )
+            });
         }
 
         let writer_tx = DiscardingSender {
@@ -607,7 +640,17 @@ where
             read_handle: Some(reader_rx),
             write_handle: writer_tx,
             other_end_connected,
+            client_stream: Some(client_stream),
+            local_disconnect,
         })
+    }
+
+    pub fn disconnect_active_connection(&mut self) {
+        self.local_disconnect.store(true, Ordering::Release);
+        self.other_end_connected.store(false, Ordering::Release);
+        if let Some(stream) = self.client_stream.take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 
     // TODO: https://github.com/rust-lang/rfcs/issues/1215 - Ideally this would
@@ -644,6 +687,8 @@ where
                 read_handle: Some(reader_rx),
                 write_handle: writer_tx,
                 other_end_connected,
+                client_stream: None,
+                local_disconnect: Arc::new(AtomicBool::new(false)),
             },
             writer_rx,
         )
