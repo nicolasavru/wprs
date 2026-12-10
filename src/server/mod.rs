@@ -34,6 +34,7 @@ use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::TraversalAction;
+use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::xdg::PopupSurface;
@@ -207,6 +208,7 @@ pub struct WprsServerState {
     pub output_manager_state: OutputManagerState,
     pub data_device_state: WprsDataDeviceState,
     pub viewporter_state: ViewporterState,
+    pub content_type_state: ContentTypeState,
     pub(crate) pipe_pump: PipePump<Self>,
 
     pub seat: Seat<Self>,
@@ -275,6 +277,7 @@ impl WprsServerState {
             output_manager_state: OutputManagerState::new_with_xdg_output::<Self>(&dh),
             data_device_state: WprsDataDeviceState::new(&dh),
             viewporter_state: ViewporterState::new::<Self>(&dh),
+            content_type_state: ContentTypeState::new::<Self>(&dh),
             pipe_pump,
             seat,
             serializer,

@@ -445,6 +445,15 @@ pub struct SubsurfacePosition {
     pub position: Point<i32>,
 }
 
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum ContentType {
+    #[default]
+    None,
+    Photo,
+    Video,
+    Game,
+}
+
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub struct SurfaceState {
     pub client: ClientId,
@@ -465,6 +474,7 @@ pub struct SurfaceState {
     // server-side only
     pub output_ids: Vec<u32>,
     pub viewport_state: Option<ViewportState>,
+    pub content_type: ContentType,
 
     // Interfaces
     pub xdg_surface_state: Option<xdg_shell::XdgSurfaceState>,
@@ -486,6 +496,7 @@ impl SurfaceState {
             damage: None,
             output_ids: Vec::new(),
             viewport_state: None,
+            content_type: ContentType::None,
             xdg_surface_state: None,
         }
     }

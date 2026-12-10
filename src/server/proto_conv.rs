@@ -18,6 +18,7 @@
 use smithay::backend::input::AxisRelativeDirection as SmithayAxisRelativeDirection;
 use smithay::backend::input::AxisSource as SmithayAxisSource;
 use smithay::output::Subpixel as SmithaySubpixel;
+use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as SmithayContentType;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgToplevelState;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::Mode as KdeDecorationMode;
@@ -51,6 +52,7 @@ use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::ClientSurface;
+use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::RectangleKind;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::RegionRect;
@@ -410,6 +412,32 @@ impl IntoSmithay<SmithayTransform> for Transform {
             Self::Flipped90 => SmithayTransform::Flipped90,
             Self::Flipped180 => SmithayTransform::Flipped180,
             Self::Flipped270 => SmithayTransform::Flipped270,
+        }
+    }
+}
+
+impl FromSmithay<SmithayContentType> for ContentType {
+    fn from_smithay(content_type: SmithayContentType) -> Self {
+        match content_type {
+            SmithayContentType::None => Self::None,
+            SmithayContentType::Photo => Self::Photo,
+            SmithayContentType::Video => Self::Video,
+            SmithayContentType::Game => Self::Game,
+            _ => {
+                warn!("Unknown content type {content_type:?}, using None instead.");
+                Self::None
+            },
+        }
+    }
+}
+
+impl IntoSmithay<SmithayContentType> for ContentType {
+    fn into_smithay(self) -> SmithayContentType {
+        match self {
+            Self::None => SmithayContentType::None,
+            Self::Photo => SmithayContentType::Photo,
+            Self::Video => SmithayContentType::Video,
+            Self::Game => SmithayContentType::Game,
         }
     }
 }

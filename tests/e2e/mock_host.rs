@@ -104,6 +104,8 @@ use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::compositor::SubsurfaceCachedState;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::TraversalAction;
+use smithay::wayland::content_type::ContentTypeState;
+use smithay::wayland::content_type::ContentTypeSurfaceCachedState;
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
@@ -131,7 +133,9 @@ use smithay::wayland::shm::ShmHandler;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 use wprs::compositor_utils;
+use wprs::serialization::wayland::ContentType;
 use wprs::serialization::wayland::SelectionKind;
+use wprs::server::proto_conv::FromSmithay;
 
 use crate::pipe_io::AsyncPipeReader;
 use crate::pipe_io::AsyncPipeWriter;
@@ -168,6 +172,8 @@ pub struct HostSurfaceRecord {
     pub z_order: Vec<ObjectId>,
     pub window_geometry: Option<Rectangle<i32, Logical>>,
     pub window_geometry_on_bufferless_commit: Option<Rectangle<i32, Logical>>,
+    pub content_type: ContentType,
+    pub has_content_type_state: bool,
 }
 
 #[derive(Default)]
@@ -436,6 +442,7 @@ pub struct MockHostState {
     _ext_dc_global: Option<GlobalId>,
     _wlr_dc_global: Option<GlobalId>,
     _viewporter_state: ViewporterState,
+    _content_type_state: Option<ContentTypeState>,
     initial_toplevel_bounds: Option<(i32, i32)>,
     ignore_unmapped_window_geometry: bool,
     pub seat: Seat<Self>,
@@ -496,6 +503,20 @@ impl MockHostState {
                         .current()
                         .location;
                     record.subsurface_location = Some((loc.x, loc.y));
+                }
+
+                if surface_data
+                    .cached_state
+                    .has::<ContentTypeSurfaceCachedState>()
+                {
+                    record.has_content_type_state = true;
+                    record.content_type = ContentType::from_smithay(
+                        *surface_data
+                            .cached_state
+                            .get::<ContentTypeSurfaceCachedState>()
+                            .current()
+                            .content_type(),
+                    );
                 }
 
                 let mut attrs_guard = surface_data.cached_state.get::<SurfaceAttributes>();
@@ -1178,6 +1199,10 @@ impl MockHost {
         Self::with_data_control(MockHostDataControl::None)
     }
 
+    pub fn with_content_type(advertise_content_type: bool) -> Self {
+        Self::with_options(MockHostDataControl::None, advertise_content_type)
+    }
+
     pub fn without_primary_selection_or_data_control() -> Self {
         let host = Self::with_data_control(MockHostDataControl::None);
         let global = host.state.primary_selection_state.global();
@@ -1186,6 +1211,10 @@ impl MockHost {
     }
 
     pub fn with_data_control(data_control: MockHostDataControl) -> Self {
+        Self::with_options(data_control, true)
+    }
+
+    fn with_options(data_control: MockHostDataControl, advertise_content_type: bool) -> Self {
         let display: Display<MockHostState> =
             Display::new().expect("Failed to create mock host Wayland display.");
         let dh = display.handle();
@@ -1255,6 +1284,8 @@ impl MockHost {
             _ext_dc_global: ext_dc_global,
             _wlr_dc_global: wlr_dc_global,
             _viewporter_state: ViewporterState::new::<MockHostState>(&dh),
+            _content_type_state: advertise_content_type
+                .then(|| ContentTypeState::new::<MockHostState>(&dh)),
             initial_toplevel_bounds: None,
             ignore_unmapped_window_geometry: false,
             seat,
@@ -1380,6 +1411,22 @@ impl MockHost {
             .surfaces
             .get(&id)?
             .window_geometry_on_bufferless_commit
+    }
+
+    pub fn toplevel_content_type(&self, idx: usize) -> ContentType {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .map_or(ContentType::None, |record| record.content_type)
+    }
+
+    pub fn toplevel_has_content_type_state(&self, idx: usize) -> bool {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .is_some_and(|record| record.has_content_type_state)
     }
 
     pub fn toplevel_z_order(&self, idx: usize) -> &[ObjectId] {

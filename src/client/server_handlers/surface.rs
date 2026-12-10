@@ -107,6 +107,11 @@ impl WprsClientState {
                 &self.globals.wp_viewporter,
                 &self.qh,
             );
+            remote_surface.set_content_type(
+                surface_state.content_type,
+                &self.globals.wp_content_type_manager,
+                &self.qh,
+            );
 
             remote_surface
                 .set_input_region(

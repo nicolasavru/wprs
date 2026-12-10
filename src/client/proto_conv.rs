@@ -25,6 +25,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisRelativ
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisSource as SctkAxisSource;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm::Format as SctkBufferFormat;
 use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
+use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::Type as SctkContentType;
 use smithay_client_toolkit::seat::keyboard::RawModifiers as SctkRawModifiers;
 use smithay_client_toolkit::seat::keyboard::RepeatInfo as SctkRepeatInfo;
 use smithay_client_toolkit::seat::pointer::AxisScroll as SctkAxisScroll;
@@ -40,6 +41,7 @@ use crate::serialization::wayland::AxisRelativeDirection;
 use crate::serialization::wayland::AxisScroll;
 use crate::serialization::wayland::AxisSource;
 use crate::serialization::wayland::BufferFormat;
+use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::Mode;
 use crate::serialization::wayland::OutputInfo;
 use crate::serialization::wayland::PointerEvent;
@@ -232,6 +234,32 @@ impl IntoSctk<SctkTransform> for Transform {
             Self::Flipped90 => SctkTransform::Flipped90,
             Self::Flipped180 => SctkTransform::Flipped180,
             Self::Flipped270 => SctkTransform::Flipped270,
+        }
+    }
+}
+
+impl FromSctk<SctkContentType> for ContentType {
+    fn from_sctk(content_type: SctkContentType) -> Self {
+        match content_type {
+            SctkContentType::None => Self::None,
+            SctkContentType::Photo => Self::Photo,
+            SctkContentType::Video => Self::Video,
+            SctkContentType::Game => Self::Game,
+            _ => {
+                warn!("Unknown content type {content_type:?}, using None instead.");
+                Self::None
+            },
+        }
+    }
+}
+
+impl IntoSctk<SctkContentType> for ContentType {
+    fn into_sctk(self) -> SctkContentType {
+        match self {
+            Self::None => SctkContentType::None,
+            Self::Photo => SctkContentType::Photo,
+            Self::Video => SctkContentType::Video,
+            Self::Game => SctkContentType::Game,
         }
     }
 }

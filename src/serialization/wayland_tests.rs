@@ -351,3 +351,19 @@ fn test_keyboard_modifiers_wire_roundtrip() {
     let decoded = rkyv::from_bytes::<KeyboardEvent, rkyv::rancor::Error>(&bytes).unwrap();
     assert_eq!(decoded, event);
 }
+
+#[test]
+fn test_content_type_wire_roundtrip() {
+    assert_eq!(ContentType::default(), ContentType::None);
+
+    for wire in [
+        ContentType::None,
+        ContentType::Photo,
+        ContentType::Video,
+        ContentType::Game,
+    ] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&wire).unwrap();
+        let decoded = rkyv::from_bytes::<ContentType, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, wire);
+    }
+}

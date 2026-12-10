@@ -32,6 +32,7 @@ use smithay::wayland::compositor::SubsurfaceCachedState;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::TraversalAction;
+use smithay::wayland::content_type::ContentTypeSurfaceCachedState;
 use smithay::wayland::viewporter::ViewportCachedState;
 
 use super::ClientState;
@@ -43,6 +44,7 @@ use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::geometry::Point;
 use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::Role;
 use crate::serialization::wayland::SubSurfaceState;
@@ -255,6 +257,23 @@ pub fn set_viewport_state(viewport_state: &ViewportCachedState, surface_state: &
     surface_state.viewport_state = Some(ViewportState::from_smithay(viewport_state));
 }
 
+pub fn set_content_type(surface_data: &SurfaceData, surface_state: &mut SurfaceState) {
+    surface_state.content_type = if surface_data
+        .cached_state
+        .has::<ContentTypeSurfaceCachedState>()
+    {
+        ContentType::from_smithay(
+            *surface_data
+                .cached_state
+                .get::<ContentTypeSurfaceCachedState>()
+                .current()
+                .content_type(),
+        )
+    } else {
+        ContentType::None
+    };
+}
+
 #[allow(clippy::iter_with_drain)]
 #[instrument(skip(state), level = "debug")]
 pub fn commit_impl(
@@ -344,6 +363,7 @@ pub fn commit_impl(
     set_regions(surface_attributes, surface_state);
     set_transformation(surface_attributes, surface_state);
     set_viewport_state(viewport_state, surface_state);
+    set_content_type(surface_data, surface_state);
     set_xdg_surface_attributes(surface_data, surface_state);
 
     match &mut surface_state.role {

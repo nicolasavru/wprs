@@ -84,6 +84,8 @@ use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
+use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
@@ -282,6 +284,7 @@ pub struct AppClientState {
     wlr_dc_device: Option<ZwlrDataControlDeviceV1>,
     xdg_wm_base: Option<XdgWmBase>,
     xdg_decoration_manager: Option<ZxdgDecorationManagerV1>,
+    content_type_manager: Option<WpContentTypeManagerV1>,
     outputs: Vec<WlOutput>,
 
     pending_toplevel_configures: HashMap<ObjectId, PendingToplevelConfigure>,
@@ -352,6 +355,7 @@ impl AppClientState {
             && self.wlr_dc_device.is_some()
             && self.xdg_wm_base.is_some()
             && self.xdg_decoration_manager.is_some()
+            && self.content_type_manager.is_some()
     }
 }
 
@@ -407,6 +411,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                     state.xdg_decoration_manager =
                         Some(registry.bind(name, version.min(2), qh, ()));
                 },
+                "wp_content_type_manager_v1" => {
+                    state.content_type_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                },
                 "wl_output" => {
                     state
                         .outputs
@@ -450,6 +457,30 @@ impl Dispatch<WlSubcompositor, ()> for AppClientState {
         _state: &mut Self,
         _proxy: &WlSubcompositor,
         _event: <WlSubcompositor as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpContentTypeManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpContentTypeManagerV1,
+        _event: <WpContentTypeManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpContentTypeV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpContentTypeV1,
+        _event: <WpContentTypeV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
@@ -1421,6 +1452,15 @@ impl RemoteApp {
         let _cb = self.conn.display().sync(&self.qh, Arc::clone(&done));
         self.conn.flush().expect("Remote app sync flush failed.");
         done
+    }
+
+    pub fn get_surface_content_type(&self, surface: &WlSurface) -> WpContentTypeV1 {
+        let mgr = self
+            .state
+            .content_type_manager
+            .as_ref()
+            .expect("Remote app has not bound wp_content_type_manager_v1.");
+        mgr.get_surface_content_type(surface, &self.qh, ())
     }
 
     pub fn create_shm_buffer(

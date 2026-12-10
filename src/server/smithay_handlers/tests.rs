@@ -626,6 +626,7 @@ fn test_move_and_resize_serial_lookup_is_nondestructive() {
 
 #[test]
 fn test_sync_subsurface_role() {
+    use crate::serialization::wayland::ContentType;
     use crate::serialization::wayland::Role;
     use crate::serialization::wayland::SubSurfaceState;
     use crate::serialization::wayland::SurfaceState;
@@ -644,6 +645,7 @@ fn test_sync_subsurface_role() {
         damage: None,
         output_ids: Vec::new(),
         viewport_state: None,
+        content_type: ContentType::None,
         xdg_surface_state: None,
     };
 
