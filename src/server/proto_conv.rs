@@ -15,6 +15,7 @@
 //! Conversions between wire protocol types in [`crate::serialization`] and
 //! `smithay` / `wayland-server` types.
 
+use smithay::backend::input::AxisRelativeDirection as SmithayAxisRelativeDirection;
 use smithay::backend::input::AxisSource as SmithayAxisSource;
 use smithay::input::dnd::DndAction as SmithayDndAction;
 use smithay::input::dnd::SourceMetadata as SmithaySourceMetadata;
@@ -46,6 +47,7 @@ use crate::serialization::ClientId;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::geometry::Size;
+use crate::serialization::wayland::AxisRelativeDirection;
 use crate::serialization::wayland::AxisSource;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::BufferFormat;
@@ -324,6 +326,15 @@ impl TryFromSmithay<&SmithayBufferData> for BufferMetadata {
         };
         metadata.validate().location(loc!())?;
         Ok(metadata)
+    }
+}
+
+impl IntoSmithay<SmithayAxisRelativeDirection> for AxisRelativeDirection {
+    fn into_smithay(self) -> SmithayAxisRelativeDirection {
+        match self {
+            Self::Identical => SmithayAxisRelativeDirection::Identical,
+            Self::Inverted => SmithayAxisRelativeDirection::Inverted,
+        }
     }
 }
 

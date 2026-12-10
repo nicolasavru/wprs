@@ -16,6 +16,9 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use smithay::backend::input::Axis;
+use smithay::backend::input::InputTime;
+use smithay::input::pointer::AxisFrame;
 use smithay::output::Mode;
 use smithay::output::Output;
 use smithay::output::Scale;
@@ -38,6 +41,8 @@ use smithay::wayland::shm::BufferData;
 use crate::buffer_pointer::BufferPointer;
 use crate::prelude::*;
 use crate::serialization::geometry::Rectangle as SerRectangle;
+use crate::serialization::wayland::AxisScroll;
+use crate::serialization::wayland::AxisSource;
 use crate::serialization::wayland::OutputInfo;
 use crate::serialization::wayland::ViewportState;
 use crate::server::proto_conv::FromSmithay;
@@ -283,6 +288,34 @@ pub fn damage_to_buffer_rects(
         })
         .map(SerRectangle::from_smithay)
         .collect()
+}
+
+/// Builds a Smithay [`AxisFrame`] from normalized horizontal and vertical
+/// scroll payloads, omitting `v120` for continuous (non-wheel) scrolls so
+/// Smithay leaves `AxisFrame::v120` as `None`.
+pub fn build_axis_frame(
+    time: InputTime,
+    horizontal: AxisScroll,
+    vertical: AxisScroll,
+    source: Option<AxisSource>,
+) -> AxisFrame {
+    let mut axis_frame = AxisFrame::new(time);
+    if let Some(source) = source {
+        axis_frame = axis_frame.source(source.into_smithay());
+    }
+    for (axis, scroll) in [(Axis::Horizontal, horizontal), (Axis::Vertical, vertical)] {
+        axis_frame = axis_frame.relative_direction(axis, scroll.relative_direction.into_smithay());
+        if scroll.absolute != 0.0 {
+            axis_frame = axis_frame.value(axis, scroll.absolute);
+        }
+        if scroll.v120 != 0 {
+            axis_frame = axis_frame.v120(axis, scroll.v120);
+        }
+        if scroll.stop {
+            axis_frame = axis_frame.stop(axis);
+        }
+    }
+    axis_frame
 }
 
 #[cfg(test)]

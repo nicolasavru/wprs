@@ -97,3 +97,25 @@ fn test_subsurface_id_bijective_and_wire_roundtrip() {
     let decoded = rkyv::from_bytes::<SubSurfaceId, rkyv::rancor::Error>(&bytes).unwrap();
     assert_eq!(decoded, sub_max);
 }
+
+#[test]
+fn test_axis_scroll_wire_roundtrip() {
+    let event = PointerEventKind::Axis {
+        horizontal: AxisScroll {
+            absolute: 12.25,
+            v120: 0,
+            relative_direction: AxisRelativeDirection::Inverted,
+            stop: true,
+        },
+        vertical: AxisScroll {
+            absolute: -15.0,
+            v120: -120,
+            relative_direction: AxisRelativeDirection::Identical,
+            stop: false,
+        },
+        source: Some(AxisSource::Wheel),
+    };
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&event).unwrap();
+    let decoded = rkyv::from_bytes::<PointerEventKind, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, event);
+}

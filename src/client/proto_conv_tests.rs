@@ -15,10 +15,12 @@
 use std::num::NonZeroU32;
 
 use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as SctkTransform;
+use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisRelativeDirection as SctkAxisRelativeDirection;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm::Format as SctkBufferFormat;
 use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
 use smithay_client_toolkit::seat::keyboard::Modifiers as SctkModifiers;
 use smithay_client_toolkit::seat::keyboard::RepeatInfo as SctkRepeatInfo;
+use smithay_client_toolkit::seat::pointer::AxisScroll as SctkAxisScroll;
 use smithay_client_toolkit::shell::xdg::popup::ConfigureKind;
 use smithay_client_toolkit::shell::xdg::window::DecorationMode as SctkDecorationMode;
 
@@ -122,4 +124,94 @@ fn test_input_transform_and_decoration_from_sctk() {
         assert_eq!(Transform::from_sctk(sctk_t), wire_t);
         assert_eq!(wire_t.into_sctk(), sctk_t);
     }
+}
+
+#[test]
+fn test_axis_scroll_from_sctk() {
+    // `wl_pointer` v8+: `value120` populated, deprecated `discrete == 0`.
+    for (value120, absolute, rel_dir, expected_dir) in [
+        (
+            120,
+            15.0,
+            Some(SctkAxisRelativeDirection::Identical),
+            AxisRelativeDirection::Identical,
+        ),
+        (
+            -120,
+            -15.0,
+            Some(SctkAxisRelativeDirection::Inverted),
+            AxisRelativeDirection::Inverted,
+        ),
+        (60, 7.5, None, AxisRelativeDirection::Identical),
+    ] {
+        let converted = AxisScroll::from_sctk(SctkAxisScroll {
+            absolute,
+            discrete: 0,
+            value120,
+            relative_direction: rel_dir,
+            stop: false,
+        });
+        assert_eq!(
+            converted,
+            AxisScroll {
+                absolute,
+                v120: value120,
+                relative_direction: expected_dir,
+                stop: false,
+            }
+        );
+    }
+
+    // `wl_pointer` v5-v7: `discrete` populated, `value120 == 0`.
+    for (discrete, expected_v120) in [
+        (1, 120),
+        (-2, -240),
+        (i32::MAX, i32::MAX),
+        (i32::MIN, i32::MIN),
+    ] {
+        let converted = AxisScroll::from_sctk(SctkAxisScroll {
+            absolute: 15.0,
+            discrete,
+            value120: 0,
+            relative_direction: None,
+            stop: false,
+        });
+        assert_eq!(
+            converted,
+            AxisScroll {
+                absolute: 15.0,
+                v120: expected_v120,
+                relative_direction: AxisRelativeDirection::Identical,
+                stop: false,
+            }
+        );
+    }
+
+    // Continuous touchpad scroll: `absolute != 0.0`, `discrete == 0`, `value120 == 0`.
+    let continuous = AxisScroll::from_sctk(SctkAxisScroll {
+        absolute: 12.25,
+        discrete: 0,
+        value120: 0,
+        relative_direction: Some(SctkAxisRelativeDirection::Inverted),
+        stop: true,
+    });
+    assert_eq!(
+        continuous,
+        AxisScroll {
+            absolute: 12.25,
+            v120: 0,
+            relative_direction: AxisRelativeDirection::Inverted,
+            stop: true,
+        }
+    );
+
+    // If both `value120` and `discrete` are non-zero, `value120` takes precedence.
+    let both = AxisScroll::from_sctk(SctkAxisScroll {
+        absolute: 7.5,
+        discrete: 1,
+        value120: 60,
+        relative_direction: None,
+        stop: false,
+    });
+    assert_eq!(both.v120, 60);
 }

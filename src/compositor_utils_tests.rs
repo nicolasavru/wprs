@@ -12,8 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use smithay::backend::input::AxisRelativeDirection as SmithayAxisRelativeDirection;
+use smithay::backend::input::AxisSource as SmithayAxisSource;
+use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisRelativeDirection as SctkAxisRelativeDirection;
+use smithay_client_toolkit::seat::pointer::AxisScroll as SctkAxisScroll;
+
 use super::*;
+use crate::client::proto_conv::FromSctk;
 use crate::serialization::geometry;
+use crate::serialization::wayland::AxisRelativeDirection;
 
 fn viewport(src: Option<geometry::Rectangle<f64>>, dst: Option<(i32, i32)>) -> ViewportState {
     ViewportState {
@@ -375,4 +382,116 @@ fn full_surface_max_and_negative_damage_clamps_under_transforms() {
             );
         }
     }
+}
+
+#[test]
+fn test_build_axis_frame() {
+    // `wl_pointer` v8+ vertical wheel scroll (`value120 = 120`, `discrete = 0`).
+    let wheel_frame = build_axis_frame(
+        InputTime::from_millis(42),
+        AxisScroll::default(),
+        AxisScroll::from_sctk(SctkAxisScroll {
+            absolute: 15.0,
+            discrete: 0,
+            value120: 120,
+            relative_direction: Some(SctkAxisRelativeDirection::Inverted),
+            stop: false,
+        }),
+        Some(AxisSource::Wheel),
+    );
+    assert_eq!(wheel_frame.time, InputTime::from_millis(42));
+    assert_eq!(wheel_frame.source, Some(SmithayAxisSource::Wheel));
+    assert_eq!(wheel_frame.axis, (0.0, 15.0));
+    assert_eq!(wheel_frame.v120, Some((0, 120)));
+    assert_eq!(
+        wheel_frame.relative_direction,
+        (
+            SmithayAxisRelativeDirection::Identical,
+            SmithayAxisRelativeDirection::Inverted,
+        )
+    );
+    assert_eq!(wheel_frame.stop, (false, false));
+
+    // High-resolution two-axis scroll combined with legacy v5-v7 `discrete`.
+    let mixed_frame = build_axis_frame(
+        InputTime::from_millis(99),
+        AxisScroll::from_sctk(SctkAxisScroll {
+            absolute: -7.5,
+            discrete: 0,
+            value120: -60,
+            relative_direction: None,
+            stop: false,
+        }),
+        AxisScroll::from_sctk(SctkAxisScroll {
+            absolute: -30.0,
+            discrete: -2,
+            value120: 0,
+            relative_direction: None,
+            stop: false,
+        }),
+        Some(AxisSource::WheelTilt),
+    );
+    assert_eq!(mixed_frame.source, Some(SmithayAxisSource::WheelTilt));
+    assert_eq!(mixed_frame.axis, (-7.5, -30.0));
+    assert_eq!(mixed_frame.v120, Some((-60, -240)));
+
+    // Continuous touchpad scroll leaves `v120 == None`.
+    let touchpad_frame = build_axis_frame(
+        InputTime::from_millis(123),
+        AxisScroll {
+            absolute: 3.5,
+            v120: 0,
+            relative_direction: AxisRelativeDirection::Inverted,
+            stop: false,
+        },
+        AxisScroll {
+            absolute: -4.25,
+            v120: 0,
+            relative_direction: AxisRelativeDirection::Inverted,
+            stop: false,
+        },
+        Some(AxisSource::Finger),
+    );
+    assert_eq!(touchpad_frame.source, Some(SmithayAxisSource::Finger));
+    assert_eq!(touchpad_frame.axis, (3.5, -4.25));
+    assert_eq!(touchpad_frame.v120, None);
+    assert_eq!(
+        touchpad_frame.relative_direction,
+        (
+            SmithayAxisRelativeDirection::Inverted,
+            SmithayAxisRelativeDirection::Inverted,
+        )
+    );
+    assert_eq!(touchpad_frame.stop, (false, false));
+
+    // `source: None` with asymmetric `stop` flags and zero deltas.
+    let stop_h = build_axis_frame(
+        InputTime::from_millis(456),
+        AxisScroll {
+            stop: true,
+            ..AxisScroll::default()
+        },
+        AxisScroll::default(),
+        None,
+    );
+    assert_eq!(stop_h.time, InputTime::from_millis(456));
+    assert_eq!(stop_h.source, None);
+    assert_eq!(stop_h.axis, (0.0, 0.0));
+    assert_eq!(stop_h.v120, None);
+    assert_eq!(stop_h.stop, (true, false));
+
+    let stop_v = build_axis_frame(
+        InputTime::from_millis(789),
+        AxisScroll::default(),
+        AxisScroll {
+            stop: true,
+            ..AxisScroll::default()
+        },
+        Some(AxisSource::Continuous),
+    );
+    assert_eq!(stop_v.time, InputTime::from_millis(789));
+    assert_eq!(stop_v.source, Some(SmithayAxisSource::Continuous));
+    assert_eq!(stop_v.axis, (0.0, 0.0));
+    assert_eq!(stop_v.v120, None);
+    assert_eq!(stop_v.stop, (false, true));
 }
