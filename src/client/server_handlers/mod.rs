@@ -52,11 +52,13 @@ impl WprsClientState {
                 remote_client.surfaces.keys().copied().collect();
             surface_ids.sort_unstable_by_key(|id| id.0);
             for surface_id in surface_ids {
-                if let Some(surface) = remote_client.surfaces.get_mut(&surface_id)
-                    && let Some(Role::XdgToplevel(toplevel)) = &mut surface.role
-                    && toplevel.parent.take().is_some()
-                {
-                    toplevel.local_window.set_parent(None);
+                if let Some(surface) = remote_client.surfaces.get_mut(&surface_id) {
+                    surface.clear_host_alpha_modifier();
+                    if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role
+                        && toplevel.parent.take().is_some()
+                    {
+                        toplevel.local_window.set_parent(None);
+                    }
                 }
             }
             subsurface::detach_all_subsurfaces(&mut remote_client.surfaces);

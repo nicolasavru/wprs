@@ -89,6 +89,8 @@ use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsur
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_touch;
 use smithay_client_toolkit::reexports::client::protocol::wl_touch::WlTouch;
+use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1;
+use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_v1::WpAlphaModifierV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
@@ -497,6 +499,7 @@ pub struct AppClientState {
     pub toplevel_icon_sizes_done: bool,
     xdg_activation: Option<XdgActivationV1>,
     content_type_manager: Option<WpContentTypeManagerV1>,
+    alpha_modifier: Option<WpAlphaModifierV1>,
     cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     pointer_gestures: Option<ZwpPointerGesturesV1>,
@@ -619,6 +622,7 @@ impl AppClientState {
             && self.toplevel_icon_global.is_some()
             && self.xdg_activation.is_some()
             && self.content_type_manager.is_some()
+            && self.alpha_modifier.is_some()
             && self.cursor_shape_manager.is_some()
             && self.fractional_scale_manager.is_some()
             && self.pointer_gestures.is_some()
@@ -698,6 +702,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 },
                 "wp_content_type_manager_v1" => {
                     state.content_type_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "wp_alpha_modifier_v1" => {
+                    state.alpha_modifier = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "wp_cursor_shape_manager_v1" => {
                     state.cursor_shape_manager = Some(registry.bind(name, version.min(2), qh, ()));
@@ -809,6 +816,30 @@ impl Dispatch<WpContentTypeV1, ()> for AppClientState {
         _state: &mut Self,
         _proxy: &WpContentTypeV1,
         _event: <WpContentTypeV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpAlphaModifierV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpAlphaModifierV1,
+        _event: <WpAlphaModifierV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpAlphaModifierSurfaceV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpAlphaModifierSurfaceV1,
+        _event: <WpAlphaModifierSurfaceV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
@@ -2616,6 +2647,15 @@ impl RemoteApp {
             .as_ref()
             .expect("Remote app has not bound wp_content_type_manager_v1.");
         mgr.get_surface_content_type(surface, &self.qh, ())
+    }
+
+    pub fn get_alpha_modifier_surface(&self, surface: &WlSurface) -> WpAlphaModifierSurfaceV1 {
+        let mgr = self
+            .state
+            .alpha_modifier
+            .as_ref()
+            .expect("Remote app has not bound wp_alpha_modifier_v1.");
+        mgr.get_surface(surface, &self.qh, ())
     }
 
     pub fn create_idle_inhibitor(&self, surface: &WlSurface) -> ZwpIdleInhibitorV1 {

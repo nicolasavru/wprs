@@ -7779,3 +7779,235 @@ fn e2e_zwp_keyboard_shortcuts_inhibit_v1_missing_host_global_degrades_gracefully
     });
     h.roundtrip_app();
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wp_alpha_modifier_v1_forwarding_subsurface_destroy_and_reconnect() {
+    let mut h = E2eHarness::with_default_options("alpha-modifier-forwarding");
+
+    // 1. Map a toplevel with default alpha: `MockHost` must see `None` without
+    //    `wprsc` creating a host `wp_alpha_modifier_surface_v1`.
+    let frame1 = make_pattern_frame(256, 192, 61);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Alpha Modifier Window",
+        "org.wprs.e2e.alpha_modifier",
+        None,
+        256,
+        192,
+        &frame1,
+    );
+    assert_eq!(h.host.toplevel_alpha_multiplier(0), None);
+    assert!(
+        !h.host.toplevel_has_alpha_modifier_state(0),
+        "Default alpha must not create or touch wp_alpha_modifier_surface_v1 on the host.",
+    );
+
+    // 2. Bufferless `set_multiplier` with an odd raw `u32` preserves full
+    //    32-bit precision end-to-end without disturbing the attached buffer.
+    let alpha_tl = h.app.get_alpha_modifier_surface(&toplevel.surface);
+    alpha_tl.set_multiplier(0x8000_0001);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes toplevel alpha multiplier 0x8000_0001",
+        |h| h.host.toplevel_alpha_multiplier(0) == Some(0x8000_0001),
+    );
+    assert!(h.host.toplevel_has_alpha_modifier_state(0));
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Toplevel buffer must remain intact.")
+            .pixels,
+        frame1,
+    );
+
+    // 3. Change multiplier to `0` (completely transparent).
+    alpha_tl.set_multiplier(0);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes toplevel alpha multiplier 0",
+        |h| h.host.toplevel_alpha_multiplier(0) == Some(0),
+    );
+
+    // 4. Synchronized subsurface alpha multiplier is deferred until parent
+    //    commits and then applied atomically on the host.
+    let sub = h.app.create_subsurface(&toplevel.surface, 16, 24, true);
+    let sub_pixels = make_pattern_frame(64, 48, 67);
+    let sub_buf = h
+        .app
+        .create_shm_buffer(64, 48, wl_shm::Format::Argb8888, &sub_pixels);
+    let alpha_sub = h.app.get_alpha_modifier_surface(&sub.surface);
+    alpha_sub.set_multiplier(0x4000_0003);
+    sub.surface.attach(Some(&sub_buf.wl_buffer), 0, 0);
+    sub.surface.damage_buffer(0, 0, 64, 48);
+    sub.surface.commit();
+    h.app.flush();
+
+    for _ in 0..3 {
+        h.roundtrip_app();
+        h.pump_once();
+    }
+    assert_eq!(
+        h.host.toplevel_z_order(0).len(),
+        1,
+        "Synchronized subsurface must not commit on host before parent commit.",
+    );
+
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes synchronized subsurface with alpha multiplier 0x4000_0003",
+        |h| {
+            let parent_id = h.host.state.toplevels[0].wl_surface().id();
+            h.host.toplevel_z_order(0).iter().any(|id| {
+                *id != parent_id
+                    && h.host
+                        .surface_record(id)
+                        .is_some_and(|rec| rec.alpha_multiplier == Some(0x4000_0003))
+            })
+        },
+    );
+
+    // 5. Disconnect and reconnect `wprsc` on a fresh `MockHost`: both toplevel
+    //    (`Some(0)`) and subsurface (`Some(0x4000_0003)`) resync automatically.
+    h.disconnect_client();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd observes client disconnect", |h| {
+        !h.server.state().serializer.other_end_connected()
+    });
+    h.roundtrip_app();
+
+    h.reconnect_client_on_fresh_host(ClientOptions::default());
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host receives resynced toplevel and subsurface alpha multipliers",
+        |h| {
+            if h.host.toplevel_count() != 1
+                || h.host.toplevel_buffer(0).is_none()
+                || h.host.toplevel_alpha_multiplier(0) != Some(0)
+            {
+                return false;
+            }
+            let parent_id = h.host.state.toplevels[0].wl_surface().id();
+            h.host.toplevel_z_order(0).iter().any(|id| {
+                *id != parent_id
+                    && h.host
+                        .surface_record(id)
+                        .is_some_and(|rec| rec.alpha_multiplier == Some(0x4000_0003))
+            })
+        },
+    );
+
+    // 6. Setting `u32::MAX` resets host multiplier to default `None`; setting a
+    //    new value afterwards cleanly re-creates the host surface modifier.
+    alpha_tl.set_multiplier(u32::MAX);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host resets toplevel alpha to None on u32::MAX",
+        |h| h.host.toplevel_alpha_multiplier(0).is_none(),
+    );
+
+    alpha_tl.set_multiplier(0x1234_5678);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes re-applied toplevel alpha multiplier 0x1234_5678",
+        |h| h.host.toplevel_alpha_multiplier(0) == Some(0x1234_5678),
+    );
+
+    // 7. Destroying `wp_alpha_modifier_surface_v1` resets to `None` on commit,
+    //    and re-creating it on the same surface works cleanly.
+    alpha_tl.destroy();
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host resets toplevel alpha to None after destroy",
+        |h| h.host.toplevel_alpha_multiplier(0).is_none(),
+    );
+
+    let alpha_tl_2 = h.app.get_alpha_modifier_surface(&toplevel.surface);
+    alpha_tl_2.set_multiplier(0xAAAA_BBBB);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes recreated toplevel alpha multiplier 0xAAAA_BBBB",
+        |h| h.host.toplevel_alpha_multiplier(0) == Some(0xAAAA_BBBB),
+    );
+
+    alpha_sub.destroy();
+    sub.subsurface.destroy();
+    sub.surface.destroy();
+    alpha_tl_2.destroy();
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wp_alpha_modifier_v1_noop_when_host_lacks_global() {
+    let mut h = E2eHarness::with_mock_host(
+        "alpha-modifier-no-host-global",
+        ClientOptions::default(),
+        MockHost::with_alpha_modifier(false),
+    );
+
+    let frame1 = make_pattern_frame(256, 192, 71);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "No AlphaModifier Global Window",
+        "org.wprs.e2e.alpha_modifier.noop",
+        None,
+        256,
+        192,
+        &frame1,
+    );
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Initial buffer missing.")
+            .pixels,
+        frame1,
+    );
+
+    // Remote app sets an alpha multiplier against `wprsd`, commits bufferless,
+    // then commits a second frame; `wprsc` degrades gracefully without
+    // disrupting rendering or protocol health.
+    let alpha_tl = h.app.get_alpha_modifier_surface(&toplevel.surface);
+    alpha_tl.set_multiplier(0x8000_0000);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.roundtrip_app();
+
+    let frame2 = make_pattern_frame(256, 192, 73);
+    let _buf2 = commit_toplevel_frame(&mut h, &toplevel, 256, 192, (0, 0, 256, 192), &frame2, 2);
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Second buffer missing.")
+            .pixels,
+        frame2,
+    );
+    assert_eq!(h.host.toplevel_alpha_multiplier(0), None);
+    assert!(!h.host.toplevel_has_alpha_modifier_state(0));
+
+    alpha_tl.destroy();
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
