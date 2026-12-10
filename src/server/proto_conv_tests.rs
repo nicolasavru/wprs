@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as SmithayContentType;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgToplevelState;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::Mode as KdeDecorationMode;
@@ -173,5 +174,18 @@ fn test_decoration_transform_and_source_metadata_conversions() {
         assert_eq!(Transform::from_smithay(smithay_t), wire_t);
         assert_eq!(Transform::from_smithay(wl_t), wire_t);
         assert_eq!(wire_t.into_smithay(), smithay_t);
+    }
+}
+
+#[test]
+fn test_content_type_smithay_conversions() {
+    for (wire, smithay) in [
+        (ContentType::None, SmithayContentType::None),
+        (ContentType::Photo, SmithayContentType::Photo),
+        (ContentType::Video, SmithayContentType::Video),
+        (ContentType::Game, SmithayContentType::Game),
+    ] {
+        assert_eq!(ContentType::from_smithay(smithay), wire);
+        assert_eq!(wire.into_smithay(), smithay);
     }
 }

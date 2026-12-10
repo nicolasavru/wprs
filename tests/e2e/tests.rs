@@ -27,10 +27,12 @@ use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction as ClientDndAction;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::Type as ClientContentType;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ClientDecoMode;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel as client_xdg_toplevel;
 use wprs::client::ClientOptions;
 use wprs::selection::DataControlProtocol;
+use wprs::serialization::wayland::ContentType;
 
 use crate::harness::DEFAULT_TIMEOUT;
 use crate::harness::E2eHarness;
@@ -3099,4 +3101,157 @@ fn e2e_keyboard_repeat_info_and_v10_compositor_repeat() {
         })
         .collect();
     assert_eq!(repeat_events, vec![(33, 500)]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wp_content_type_v1_forwarding_transitions_destroy_and_reconnect() {
+    let mut h = E2eHarness::with_default_options("content-type-forwarding");
+
+    // 1. Map a toplevel and commit with default `None`: `MockHost` must see
+    //    `None` without `wprsc` creating a `wp_content_type_v1` unnecessarily.
+    let frame1 = make_pattern_frame(256, 192, 41);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Content Type Window",
+        "org.wprs.e2e.content_type",
+        None,
+        256,
+        192,
+        &frame1,
+    );
+    assert_eq!(h.host.toplevel_content_type(0), ContentType::None);
+    assert!(
+        !h.host.toplevel_has_content_type_state(0),
+        "Default ContentType::None must not create or touch wp_content_type_v1 on the host.",
+    );
+
+    // 2. Remote app creates `wp_content_type_v1`, sets `Video`, and commits
+    //    without attaching a new buffer (content-type-only commit).
+    let content_type = h.app.get_surface_content_type(&toplevel.surface);
+    content_type.set_content_type(ClientContentType::Video);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(DEFAULT_TIMEOUT, "host observes ContentType::Video", |h| {
+        h.host.toplevel_content_type(0) == ContentType::Video
+    });
+    assert!(h.host.toplevel_has_content_type_state(0));
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Toplevel buffer must remain intact.")
+            .pixels,
+        frame1,
+    );
+
+    // 3. Content-type-only transitions `Video -> Photo -> Game` must not be
+    //    deduplicated away by `wprsd` even without attaching a new buffer.
+    for (client_ty, wire_ty, label) in [
+        (
+            ClientContentType::Photo,
+            ContentType::Photo,
+            "host observes ContentType::Photo",
+        ),
+        (
+            ClientContentType::Game,
+            ContentType::Game,
+            "host observes ContentType::Game",
+        ),
+    ] {
+        content_type.set_content_type(client_ty);
+        toplevel.surface.commit();
+        h.app.flush();
+        h.pump_until(DEFAULT_TIMEOUT, label, |h| {
+            h.host.toplevel_content_type(0) == wire_ty
+        });
+    }
+
+    // 4. Disconnect and reconnect `wprsc` on a fresh `MockHost`: `wprsd` must
+    //    automatically resync `ContentType::Game` onto the new host.
+    h.disconnect_client();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd observes client disconnect", |h| {
+        !h.server.state().serializer.other_end_connected()
+    });
+    h.roundtrip_app();
+
+    h.reconnect_client_on_fresh_host(ClientOptions::default());
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host receives resynced toplevel with ContentType::Game",
+        |h| {
+            h.host.toplevel_count() == 1
+                && h.host.toplevel_buffer(0).is_some()
+                && h.host.toplevel_content_type(0) == ContentType::Game
+        },
+    );
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Resynced toplevel buffer missing.")
+            .pixels,
+        frame1,
+    );
+
+    // 5. Remote app destroys `wp_content_type_v1` and commits: `MockHost` must
+    //    reset back to `ContentType::None`.
+    content_type.destroy();
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host resets content type to ContentType::None after destroy",
+        |h| h.host.toplevel_content_type(0) == ContentType::None,
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wp_content_type_v1_noop_when_host_lacks_global() {
+    let mut h = E2eHarness::with_mock_host(
+        "content-type-no-host-global",
+        ClientOptions::default(),
+        MockHost::with_content_type(false),
+    );
+
+    let frame1 = make_pattern_frame(256, 192, 53);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "No ContentType Global Window",
+        "org.wprs.e2e.content_type.noop",
+        None,
+        256,
+        192,
+        &frame1,
+    );
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Initial buffer missing.")
+            .pixels,
+        frame1,
+    );
+
+    // Remote app sets `Video` against `wprsd`, commits content-type-only, then
+    // commits a second buffer; `wprsc` must treat missing host global as a
+    // clean no-op without disrupting pixel updates.
+    let content_type = h.app.get_surface_content_type(&toplevel.surface);
+    content_type.set_content_type(ClientContentType::Video);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.roundtrip_app();
+
+    let frame2 = make_pattern_frame(256, 192, 59);
+    let _buf2 = commit_toplevel_frame(&mut h, &toplevel, 256, 192, (0, 0, 256, 192), &frame2, 2);
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Second buffer missing.")
+            .pixels,
+        frame2,
+    );
+    assert_eq!(h.host.toplevel_content_type(0), ContentType::None);
+    assert!(!h.host.toplevel_has_content_type_state(0));
+    content_type.destroy();
 }

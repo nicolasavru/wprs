@@ -18,6 +18,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisRelativeDirection as SctkAxisRelativeDirection;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm::Format as SctkBufferFormat;
 use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
+use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::Type as SctkContentType;
 use smithay_client_toolkit::seat::keyboard::RawModifiers as SctkRawModifiers;
 use smithay_client_toolkit::seat::keyboard::RepeatInfo as SctkRepeatInfo;
 use smithay_client_toolkit::seat::pointer::AxisScroll as SctkAxisScroll;
@@ -208,4 +209,17 @@ fn test_axis_scroll_from_sctk() {
         stop: false,
     });
     assert_eq!(both.v120, 60);
+}
+
+#[test]
+fn test_content_type_sctk_conversions() {
+    for (wire, sctk) in [
+        (ContentType::None, SctkContentType::None),
+        (ContentType::Photo, SctkContentType::Photo),
+        (ContentType::Video, SctkContentType::Video),
+        (ContentType::Game, SctkContentType::Game),
+    ] {
+        assert_eq!(ContentType::from_sctk(sctk), wire);
+        assert_eq!(wire.into_sctk(), sctk);
+    }
 }
