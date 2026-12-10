@@ -67,6 +67,7 @@ use crate::serialization::wayland::Buffer;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::BufferData;
 use crate::serialization::wayland::BufferMetadata;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::SubsurfacePosition;
 use crate::serialization::wayland::UncompressedBufferData;
@@ -84,7 +85,7 @@ use subsurface::RemoteSubSurface;
 use xdg_shell::RemoteXdgPopup;
 use xdg_shell::RemoteXdgToplevel;
 
-type ObjectBimap = BiMap<(ClientId, WlSurfaceId), SctkObjectId>;
+type ObjectBimap = BiMap<ClientSurface, SctkObjectId>;
 
 pub struct ClientOptions {
     pub title_prefix: String,
@@ -342,7 +343,10 @@ impl RemoteSurface {
         let local_surface = Some(Surface::new(compositor_state, qh).location(loc!())?);
 
         object_bimap.insert(
-            (client_id, id),
+            ClientSurface {
+                client: client_id,
+                surface: id,
+            },
             local_surface.as_ref().location(loc!())?.wl_surface().id(),
         );
 

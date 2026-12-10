@@ -157,8 +157,10 @@ impl WprsServerState {
         self.serializer
             .writer()
             .send(SendType::Object(Request::Toplevel(ToplevelRequest {
-                client: serialization::ClientId::new(&client),
-                surface: WlSurfaceId::new(surface),
+                surface: ClientSurface {
+                    client: serialization::ClientId::new(&client),
+                    surface: WlSurfaceId::new(surface),
+                },
                 payload,
             })))
     }
@@ -331,8 +333,10 @@ impl XdgShellHandler for WprsServerState {
             self.serializer
                 .writer()
                 .send(SendType::Object(Request::Popup(PopupRequest {
-                    client: serialization::ClientId::new(&client),
-                    surface: WlSurfaceId::new(popup.wl_surface()),
+                    surface: ClientSurface {
+                        client: serialization::ClientId::new(&client),
+                        surface: WlSurfaceId::new(popup.wl_surface()),
+                    },
                     payload: PopupRequestPayload::Destroyed,
                 })));
         }
@@ -462,12 +466,10 @@ impl XdgShellHandler for WprsServerState {
             }
 
             let surface_state_to_send = surface_state.clone_without_buffer();
-            let client = surface_state_to_send.client;
-            let surface = surface_state_to_send.id;
+            let surface = surface_state_to_send.client_surface();
             self.serializer
                 .writer()
                 .send(SendType::Object(Request::Surface(SurfaceRequest {
-                    client,
                     surface,
                     payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                 })));
@@ -965,13 +967,11 @@ pub fn commit_impl(
     );
     surface_state_to_send.damage = Some(damage);
 
-    let client = surface_state_to_send.client;
-    let surface = surface_state_to_send.id;
+    let surface = surface_state_to_send.client_surface();
     state
         .serializer
         .writer()
         .send(SendType::Object(Request::Surface(SurfaceRequest {
-            client,
             surface,
             payload: SurfaceRequestPayload::Commit(surface_state_to_send),
         })));
@@ -2302,8 +2302,7 @@ mod tests {
                     Request::Surface(SurfaceRequest {
                         surface,
                         payload: SurfaceRequestPayload::Commit(_),
-                        ..
-                    }) => Some(surface),
+                    }) => Some(surface.surface),
                     _ => None,
                 })
                 .collect()

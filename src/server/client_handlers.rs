@@ -673,8 +673,7 @@ impl WprsServerState {
             self.serializer
                 .writer()
                 .send(SendType::Object(Request::Surface(SurfaceRequest {
-                    client: surface_state.client,
-                    surface: surface_state.id,
+                    surface: surface_state.client_surface(),
                     payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                 })));
         });
