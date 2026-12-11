@@ -23,6 +23,7 @@ use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_buffer;
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::Transform as SmithayTransform;
 use smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState;
 use smithay::wayland::background_effect::BackgroundEffectSurfaceCachedState;
 use smithay::wayland::background_effect::ExtBackgroundEffectHandler;
@@ -37,6 +38,8 @@ use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::content_type::ContentTypeSurfaceCachedState;
+#[cfg(feature = "dmabuf")]
+use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::fractional_scale;
 use smithay::wayland::fractional_scale::FractionalScaleHandler;
 use smithay::wayland::single_pixel_buffer;
@@ -47,11 +50,14 @@ use super::xdg_shell::set_xdg_surface_attributes;
 use super::xdg_shell::set_xdg_toplevel_attributes;
 #[cfg(feature = "av1")]
 use crate::args::MIN_VIDEO_MODE_DIM;
+use crate::buffer_pointer::BufferPointer;
 use crate::compositor_utils;
 use crate::constants;
 use crate::filtering;
 use crate::filtering::IncrementalSnapshotOutcome;
 use crate::filtering::PreparedFrame;
+use crate::filtering::ServerTileCache;
+use crate::local_shm::LocalShmServerPool;
 use crate::local_shm::PrepareLocalShmOutcome;
 use crate::local_shm::SlotReservation;
 use crate::prelude::*;
@@ -92,18 +98,37 @@ use crate::server::DrainedDirtySync;
 use crate::server::InFlightEncode;
 use crate::server::LockedSurfaceState;
 use crate::server::PendingDamage;
+use crate::server::PendingPointerHint;
 use crate::server::SyncedSurfaceBuffer;
 use crate::server::TrackedSurfaceState;
 use crate::server::WprsServerState;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf::DmabufReadRect;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf::DmabufReadbackDone;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf::DmabufReadbackJob;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf::HeldBufferRelease;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf::InFlightDmabufReadback;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf::PendingDmabufCommit;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf::plan_dmabuf_read_rect;
 use crate::server::encode_worker::EncodeJob;
 use crate::server::encode_worker::EncodeJobKind;
 use crate::server::fallback_fractional_scale;
 use crate::server::link_estimator::DegradedQuads;
+use crate::server::link_estimator::HybridEncodeParams;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::SurfaceStateExt;
 use crate::server::proto_conv::TryFromSmithay;
 use crate::server::proto_conv::WlSurfaceIdExt;
+use crate::sharding_compression::ShardingCompressor;
 #[cfg(feature = "av1")]
 use crate::video;
 #[cfg(feature = "av1")]
@@ -112,6 +137,8 @@ use crate::video::VideoSnapshotStats;
 use crate::video::tracker::ActiveVideoDecision;
 #[cfg(feature = "av1")]
 use crate::video::tracker::ActiveVideoRegion;
+#[cfg(feature = "av1")]
+use crate::video::tracker::LinkSnapshot;
 #[cfg(feature = "av1")]
 use crate::video::tracker::PendingVideoRefresh;
 #[cfg(feature = "av1")]
@@ -158,6 +185,16 @@ impl CompositorHandler for WprsServerState {
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
         &client.get_data::<ClientState>().unwrap().compositor_state
+    }
+
+    #[cfg(feature = "dmabuf")]
+    fn new_surface(&mut self, surface: &WlSurface) {
+        if self.dmabuf_backend.is_some() {
+            compositor::add_pre_commit_hook::<Self, _>(
+                surface,
+                dmabuf::attach_dmabuf_fence_blocker,
+            );
+        }
     }
 
     #[instrument(skip(self), level = "debug")]
@@ -263,6 +300,180 @@ pub(crate) fn sync_subsurface_role(
 pub struct CommitOutcome {
     pub sent: bool,
     pub unmapped_xdg_surface: bool,
+}
+
+#[cfg(feature = "dmabuf")]
+#[allow(clippy::too_many_arguments)]
+fn commit_dmabuf_buffer(
+    surface: &WlSurface,
+    surface_id: WlSurfaceId,
+    dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+    release: HeldBufferRelease,
+    tracked: &mut TrackedSurfaceState,
+    surface_attributes: &mut SurfaceAttributes,
+    state: &mut WprsServerState,
+    connected: bool,
+    is_paused: bool,
+    frame_callbacks: Vec<WlCallback>,
+    frame_ready_at: Instant,
+) -> Result<CommitOutcome> {
+    let metadata = match dmabuf::dmabuf_buffer_metadata(&dmabuf) {
+        Ok(metadata) => metadata,
+        Err(err) => {
+            release.release_now();
+            state.schedule_or_fire_frame_callbacks(
+                surface.clone(),
+                surface_id,
+                frame_callbacks,
+                frame_ready_at,
+            );
+            return Err(err).location(loc!());
+        },
+    };
+    let prev_meta = match tracked.state.buffer {
+        Some(BufferAssignment::New(meta)) => Some(meta),
+        _ => None,
+    };
+    let commit_damage_rects = if prev_meta != Some(metadata) || surface_attributes.damage.is_empty()
+    {
+        None
+    } else {
+        Some(compositor_utils::damage_to_buffer_rects(
+            &surface_attributes.damage,
+            tracked.state.buffer_scale,
+            tracked
+                .state
+                .buffer_transform
+                .unwrap_or(Transform::Normal)
+                .into_smithay(),
+            tracked.state.viewport_state.as_ref(),
+            Some((metadata.width, metadata.height)),
+        ))
+    };
+    surface_attributes.damage.clear();
+    tracked.state.buffer = Some(BufferAssignment::New(metadata));
+
+    if !connected {
+        match commit_damage_rects {
+            Some(rects) if tracked.dmabuf.has_matching_backing(metadata) => {
+                tracked.dmabuf.readback_damage.merge(rects);
+            },
+            _ => tracked.dmabuf.readback_damage.mark_full(),
+        }
+        tracked.dmabuf.pending_dmabuf = Some(PendingDmabufCommit {
+            dmabuf,
+            metadata,
+            release,
+        });
+        tracked.has_committed = true;
+        tracked.dirty = true;
+        if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
+            popup_state.grab_serial = None;
+        }
+        state.schedule_or_fire_frame_callbacks(
+            surface.clone(),
+            surface_id,
+            frame_callbacks,
+            frame_ready_at,
+        );
+        return Ok(CommitOutcome {
+            sent: false,
+            unmapped_xdg_surface: false,
+        });
+    }
+
+    let must_defer = is_paused
+        || !state.can_start_encode()
+        || state
+            .session_ref()
+            .frame_backpressure
+            .is_deferred(surface_id)
+        || tracked.dmabuf.readback_in_flight.is_some();
+
+    if must_defer {
+        match commit_damage_rects {
+            Some(rects) => {
+                if tracked.dmabuf.has_matching_backing(metadata) && prev_meta == Some(metadata) {
+                    tracked.dmabuf.readback_damage.merge(rects.clone());
+                } else {
+                    tracked.dmabuf.readback_damage.mark_full();
+                }
+                tracked.pending_damage.merge(rects);
+            },
+            None => {
+                tracked.dmabuf.readback_damage.mark_full();
+                tracked.pending_damage.mark_full();
+            },
+        }
+        // Replacing `pending_dmabuf` immediately releases and signals any
+        // earlier unread dmabuf superseded before GLES readback started.
+        tracked.dmabuf.pending_dmabuf = Some(PendingDmabufCommit {
+            dmabuf,
+            metadata,
+            release,
+        });
+        tracked.has_committed = true;
+        tracked.dirty = true;
+        if !is_paused && tracked.dmabuf.readback_in_flight.is_none() {
+            state.session_mut().frame_backpressure.defer(surface_id);
+            state.notify_backpressure_defer(Instant::now());
+        }
+        state.hold_frame_callbacks(surface, surface_id, frame_callbacks, frame_ready_at);
+        return Ok(CommitOutcome {
+            sent: false,
+            unmapped_xdg_surface: false,
+        });
+    }
+
+    match commit_damage_rects {
+        Some(rects) => {
+            if tracked.dmabuf.has_matching_backing(metadata) {
+                tracked.dmabuf.readback_damage.merge(rects.clone());
+            } else {
+                tracked.dmabuf.readback_damage.mark_full();
+            }
+            tracked.pending_damage.merge(rects);
+        },
+        None => {
+            tracked.dmabuf.readback_damage.mark_full();
+            tracked.pending_damage.mark_full();
+        },
+    }
+    let readback_damage = tracked.dmabuf.readback_damage.take_rects();
+    let read_rect = plan_dmabuf_read_rect(
+        metadata.width,
+        metadata.height,
+        readback_damage.as_deref(),
+        tracked.dmabuf.has_matching_backing(metadata),
+    );
+    match state.dispatch_dmabuf_readback(
+        surface_id,
+        tracked.dmabuf.generation,
+        dmabuf,
+        metadata,
+        read_rect,
+        release,
+    ) {
+        Ok(job_id) => {
+            tracked.dmabuf.readback_in_flight = Some(job_id);
+            tracked.has_committed = true;
+            tracked.dirty = true;
+            state.hold_frame_callbacks(surface, surface_id, frame_callbacks, frame_ready_at);
+            Ok(CommitOutcome {
+                sent: false,
+                unmapped_xdg_surface: false,
+            })
+        },
+        Err(err) => {
+            state.schedule_or_fire_frame_callbacks(
+                surface.clone(),
+                surface_id,
+                frame_callbacks,
+                frame_ready_at,
+            );
+            Err(err).location(loc!())
+        },
+    }
 }
 
 #[instrument(skip_all, level = "debug")]
@@ -467,6 +678,281 @@ pub(crate) enum EncodeBufferOutcome {
     },
     Unchanged,
     Failed(anyhow::Error),
+}
+
+enum SnapshotOutcome {
+    Unchanged {
+        synced: SyncedSurfaceBuffer,
+        metadata: BufferMetadata,
+    },
+    Incremental {
+        synced: SyncedSurfaceBuffer,
+        metadata: BufferMetadata,
+        snapshot: filtering::IncrementalSnapshot,
+        #[cfg(feature = "av1")]
+        outside_subrect: Option<VideoRect>,
+    },
+    Full {
+        synced: SyncedSurfaceBuffer,
+        metadata: BufferMetadata,
+        snapshot: filtering::FullSnapshot,
+    },
+    #[cfg(feature = "av1")]
+    Video {
+        synced: SyncedSurfaceBuffer,
+        metadata: BufferMetadata,
+        region: ActiveVideoRegion,
+        stats: VideoSnapshotStats,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_local_shm_pixels(
+    local_shm: &mut LocalShmServerPool,
+    surface_id: WlSurfaceId,
+    data: BufferPointer<'_, u8>,
+    app_metadata: BufferMetadata,
+    buffer_scale: i32,
+    buffer_transform: SmithayTransform,
+    viewport_state: Option<&ViewportState>,
+    scan_damage: ScanDamage<'_>,
+) -> PrepareLocalShmOutcome {
+    let damage_rects: Option<Vec<Rectangle<i32>>> = match scan_damage {
+        ScanDamage::Full | ScanDamage::Raw([]) | ScanDamage::BufferRects([]) => None,
+        ScanDamage::Raw(raw) => Some(compositor_utils::damage_to_buffer_rects(
+            raw,
+            buffer_scale,
+            buffer_transform,
+            viewport_state,
+            Some((app_metadata.width, app_metadata.height)),
+        )),
+        ScanDamage::BufferRects(rects) => Some(rects.to_vec()),
+    };
+    local_shm.prepare_and_copy(surface_id, data, app_metadata, damage_rects.as_deref())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn snapshot_buffer_pixels(
+    data: BufferPointer<'_, u8>,
+    metadata: BufferMetadata,
+    surface_state: &SurfaceState,
+    scan_damage: ScanDamage<'_>,
+    #[cfg_attr(not(feature = "av1"), allow(unused_mut))] mut prev_synced: Option<
+        SyncedSurfaceBuffer,
+    >,
+    pending_hint: Option<PendingPointerHint>,
+    compression_mode: CompressionMode,
+    compressor: &mut ShardingCompressor,
+    tile_cache_ref: &ServerTileCache,
+    #[cfg(feature = "av1")] video_active_region: Option<ActiveVideoRegion>,
+    #[cfg(feature = "av1")] video_min_area_px: u64,
+    force_full_speshka: bool,
+) -> SnapshotOutcome {
+    #[cfg(feature = "av1")]
+    let mut outside_subrect: Option<VideoRect> = None;
+
+    #[cfg(feature = "av1")]
+    if let Some(region) = video_active_region {
+        let width_u32 = metadata.width as u32;
+        let height_u32 = metadata.height as u32;
+        let stride = metadata.stride as usize;
+        let byte_len = (metadata.height as usize) * stride;
+        let check_alpha = metadata.format == BufferFormat::Argb8888;
+        match region {
+            ActiveVideoRegion::FullSurface => {
+                let video_dims_ok = width_u32 >= MIN_VIDEO_MODE_DIM
+                    && height_u32 >= MIN_VIDEO_MODE_DIM
+                    && u64::from(width_u32).saturating_mul(u64::from(height_u32))
+                        >= video_min_area_px;
+                if video_dims_ok {
+                    let (mut synced, same_meta) = match prev_synced.take() {
+                        Some(synced) if synced.metadata == metadata => (synced, true),
+                        other => {
+                            let shadow =
+                                other.map_or_else(filtering::ShadowBuffer::new, |old| old.shadow);
+                            (
+                                SyncedSurfaceBuffer {
+                                    metadata,
+                                    shadow,
+                                    last_active: Instant::now(),
+                                    degraded_quads: DegradedQuads::default(),
+                                    last_copy_rects: filtering::LastCopyRects::default(),
+                                },
+                                false,
+                            )
+                        },
+                    };
+                    synced.last_copy_rects.clear();
+                    let shadow_raw = synced.shadow.ensure_raw_mut(compressor, byte_len);
+                    let stats = video::snapshot_video_buffer(
+                        data,
+                        stride,
+                        shadow_raw,
+                        metadata.width as usize,
+                        metadata.height as usize,
+                        same_meta,
+                        check_alpha,
+                    );
+                    return SnapshotOutcome::Video {
+                        synced,
+                        metadata,
+                        region: ActiveVideoRegion::FullSurface,
+                        stats,
+                    };
+                }
+            },
+            ActiveVideoRegion::SubRect(rect) => {
+                let rect_ok = rect.fits_within(width_u32, height_u32)
+                    && rect.width >= MIN_VIDEO_MODE_DIM
+                    && rect.height >= MIN_VIDEO_MODE_DIM
+                    && rect.area_px() >= video_min_area_px;
+                if rect_ok
+                    && prev_synced
+                        .as_ref()
+                        .is_some_and(|synced| synced.metadata == metadata)
+                {
+                    let mut synced = prev_synced
+                        .take()
+                        .expect("checked prev_synced.is_some() above");
+                    let damage_inside =
+                        damage_contained_in_video_rect(scan_damage, surface_state, metadata, rect);
+                    let outside_changed = !damage_inside && {
+                        let raw_shadow = synced.shadow.ensure_raw(compressor);
+                        video::outside_subrect_changed(
+                            data,
+                            stride,
+                            raw_shadow,
+                            metadata.width as usize,
+                            metadata.height as usize,
+                            rect,
+                            check_alpha,
+                        )
+                    };
+                    if !outside_changed {
+                        synced.last_copy_rects.clear();
+                        let shadow_raw = synced.shadow.ensure_raw_mut(compressor, byte_len);
+                        let stats = video::copy_diff_video_subrect(
+                            data,
+                            stride,
+                            shadow_raw,
+                            metadata.width as usize,
+                            metadata.height as usize,
+                            rect,
+                            check_alpha,
+                        );
+                        return SnapshotOutcome::Video {
+                            synced,
+                            metadata,
+                            region: ActiveVideoRegion::SubRect(rect),
+                            stats,
+                        };
+                    }
+                    // Surrounding UI pixels changed: leave `synced.shadow` untouched
+                    // and fall through to incremental `speshka` for this commit.
+                    prev_synced = Some(synced);
+                    outside_subrect = Some(rect);
+                }
+            },
+        }
+    }
+
+    match prev_synced {
+        Some(mut synced) if synced.metadata == metadata && !force_full_speshka => {
+            // Use partial row-bands when `< 75%` of height is damaged to avoid
+            // scanning undamaged rows, while still running full-frame
+            // incremental diffing on `>= 75%` or undamaged commits to skip
+            // unchanged `128x128` quadrants.
+            let scan_bands = match scan_damage {
+                ScanDamage::Full | ScanDamage::Raw([]) | ScanDamage::BufferRects([]) => None,
+                ScanDamage::Raw(raw) => {
+                    let damage = compositor_utils::damage_to_buffer_rects(
+                        raw,
+                        surface_state.buffer_scale,
+                        surface_state
+                            .buffer_transform
+                            .unwrap_or(Transform::Normal)
+                            .into_smithay(),
+                        surface_state.viewport_state.as_ref(),
+                        Some((metadata.width, metadata.height)),
+                    );
+                    filtering::compute_partial_row_bands(&damage, metadata.width, metadata.height)
+                },
+                ScanDamage::BufferRects(rects) => {
+                    filtering::compute_partial_row_bands(rects, metadata.width, metadata.height)
+                },
+            };
+            let frame_hints = filtering::FrameHints {
+                translation: pending_hint.and_then(|hint| {
+                    compositor_utils::surface_translation_hint_to_buffer(
+                        hint.focus_logical,
+                        hint.delta_logical,
+                        surface_state.buffer_scale,
+                        surface_state
+                            .buffer_transform
+                            .unwrap_or(Transform::Normal)
+                            .into_smithay(),
+                        surface_state.viewport_state.as_ref(),
+                        (metadata.width, metadata.height),
+                    )
+                }),
+            };
+            match filtering::snapshot_incremental_frame(
+                data,
+                metadata,
+                compression_mode,
+                scan_bands.as_deref(),
+                &mut synced.shadow,
+                Some(&mut synced.last_copy_rects),
+                frame_hints,
+                Some(tile_cache_ref),
+                compressor,
+            ) {
+                IncrementalSnapshotOutcome::Unchanged => {
+                    SnapshotOutcome::Unchanged { synced, metadata }
+                },
+                IncrementalSnapshotOutcome::Changed(snapshot) => SnapshotOutcome::Incremental {
+                    synced,
+                    metadata,
+                    snapshot,
+                    #[cfg(feature = "av1")]
+                    outside_subrect,
+                },
+            }
+        },
+        other => {
+            let mut shadow = other.map_or_else(filtering::ShadowBuffer::new, |old| old.shadow);
+            let snapshot = filtering::snapshot_full_frame(
+                data,
+                metadata,
+                compression_mode,
+                &mut shadow,
+                Some(tile_cache_ref),
+                compressor,
+            );
+            SnapshotOutcome::Full {
+                synced: SyncedSurfaceBuffer {
+                    metadata,
+                    shadow,
+                    last_copy_rects: filtering::LastCopyRects::EMPTY,
+                    last_active: Instant::now(),
+                    degraded_quads: DegradedQuads::default(),
+                },
+                metadata,
+                snapshot,
+            }
+        },
+    }
+}
+
+struct PreparedEncodeInputs {
+    encode_params: HybridEncodeParams,
+    #[cfg(feature = "av1")]
+    link_snapshot: LinkSnapshot,
+    prev_synced: Option<SyncedSurfaceBuffer>,
+    pending_hint: Option<PendingPointerHint>,
+    #[cfg(feature = "av1")]
+    video_active_region: Option<ActiveVideoRegion>,
+    force_full_speshka: bool,
 }
 
 impl WprsServerState {
@@ -675,6 +1161,41 @@ impl WprsServerState {
             .expect("wprsd-encode worker must remain alive while WprsServerState exists");
     }
 
+    fn commit_local_shm_reservation(
+        &mut self,
+        surface_state: &mut SurfaceState,
+        reservation: SlotReservation,
+        app_metadata: BufferMetadata,
+    ) -> EncodeBufferOutcome {
+        let surface_id = surface_state.id;
+        let sent_at = Instant::now();
+        let (pending_resize, local_ref, damage) = {
+            let session = self.session_mut();
+            let frame_seq = session
+                .frame_backpressure
+                .allocate_local_shm_seq(surface_id, sent_at);
+            let local_shm = session
+                .local_shm
+                .as_mut()
+                .expect("local_shm active for session");
+            let pending_resize = local_shm.take_pending_resize();
+            let (local_ref, damage) = local_shm.commit_reservation(reservation, frame_seq);
+            session.clear_synced_buffer(surface_id);
+            session.clear_surface_video_state(surface_id);
+            (pending_resize, local_ref, damage)
+        };
+        if let Some((pool_id, new_size)) = pending_resize {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::LocalShmPoolResize {
+                    pool_id,
+                    new_size,
+                }));
+        }
+        surface_state.buffer = Some(BufferAssignment::New(app_metadata));
+        EncodeBufferOutcome::SentLocalShm { local_ref, damage }
+    }
+
     fn try_encode_and_send_local_shm(
         &mut self,
         wl_buffer: &wl_buffer::WlBuffer,
@@ -702,22 +1223,15 @@ impl WprsServerState {
                 .expect("checked local_shm.is_some() above");
             compositor_utils::with_buffer_contents(wl_buffer, |data, spec| -> Result<bool> {
                 let app_metadata = BufferMetadata::try_from_smithay(&spec).location(loc!())?;
-                let damage_rects: Option<Vec<Rectangle<i32>>> = match scan_damage {
-                    ScanDamage::Full | ScanDamage::Raw([]) | ScanDamage::BufferRects([]) => None,
-                    ScanDamage::Raw(raw) => Some(compositor_utils::damage_to_buffer_rects(
-                        raw,
-                        buffer_scale,
-                        buffer_transform,
-                        viewport_state.as_ref(),
-                        Some((app_metadata.width, app_metadata.height)),
-                    )),
-                    ScanDamage::BufferRects(rects) => Some(rects.to_vec()),
-                };
-                match local_shm.prepare_and_copy(
+                match prepare_local_shm_pixels(
+                    local_shm,
                     surface_id,
                     data,
                     app_metadata,
-                    damage_rects.as_deref(),
+                    buffer_scale,
+                    buffer_transform,
+                    viewport_state.as_ref(),
+                    scan_damage,
                 ) {
                     PrepareLocalShmOutcome::Ready {
                         reservation,
@@ -736,32 +1250,7 @@ impl WprsServerState {
                 let (reservation, app_metadata) = pending_reservation
                     .take()
                     .expect("PrepareLocalShmOutcome::Ready populates pending_reservation");
-                let sent_at = Instant::now();
-                let (pending_resize, local_ref, damage) = {
-                    let session = self.session_mut();
-                    let frame_seq = session
-                        .frame_backpressure
-                        .allocate_local_shm_seq(surface_id, sent_at);
-                    let local_shm = session
-                        .local_shm
-                        .as_mut()
-                        .expect("local_shm active for session");
-                    let pending_resize = local_shm.take_pending_resize();
-                    let (local_ref, damage) = local_shm.commit_reservation(reservation, frame_seq);
-                    session.clear_synced_buffer(surface_id);
-                    session.clear_surface_video_state(surface_id);
-                    (pending_resize, local_ref, damage)
-                };
-                if let Some((pool_id, new_size)) = pending_resize {
-                    self.serializer
-                        .writer()
-                        .send(SendType::Object(Request::LocalShmPoolResize {
-                            pool_id,
-                            new_size,
-                        }));
-                }
-                surface_state.buffer = Some(BufferAssignment::New(app_metadata));
-                Some(EncodeBufferOutcome::SentLocalShm { local_ref, damage })
+                Some(self.commit_local_shm_reservation(surface_state, reservation, app_metadata))
             },
             Ok(Ok(false)) => None,
             Ok(Err(err)) => {
@@ -785,51 +1274,42 @@ impl WprsServerState {
         }
     }
 
-    pub(crate) fn encode_and_send_buffer(
+    #[cfg(feature = "dmabuf")]
+    fn try_encode_and_send_local_shm_cpu(
         &mut self,
-        wl_buffer: &wl_buffer::WlBuffer,
+        data: BufferPointer<'_, u8>,
+        metadata: BufferMetadata,
         surface_state: &mut SurfaceState,
         scan_damage: ScanDamage<'_>,
-    ) -> EncodeBufferOutcome {
-        enum SnapshotOutcome {
-            Unchanged {
-                synced: SyncedSurfaceBuffer,
-                metadata: BufferMetadata,
-            },
-            Incremental {
-                synced: SyncedSurfaceBuffer,
-                metadata: BufferMetadata,
-                snapshot: filtering::IncrementalSnapshot,
-                #[cfg(feature = "av1")]
-                outside_subrect: Option<VideoRect>,
-            },
-            Full {
-                synced: SyncedSurfaceBuffer,
-                metadata: BufferMetadata,
-                snapshot: filtering::FullSnapshot,
-            },
-            #[cfg(feature = "av1")]
-            Video {
-                synced: SyncedSurfaceBuffer,
-                metadata: BufferMetadata,
-                region: ActiveVideoRegion,
-                stats: VideoSnapshotStats,
-            },
+    ) -> Option<EncodeBufferOutcome> {
+        let local_shm = self.session_mut().local_shm.as_mut()?;
+        let buffer_transform = surface_state
+            .buffer_transform
+            .unwrap_or(Transform::Normal)
+            .into_smithay();
+        match prepare_local_shm_pixels(
+            local_shm,
+            surface_state.id,
+            data,
+            metadata,
+            surface_state.buffer_scale,
+            buffer_transform,
+            surface_state.viewport_state.as_ref(),
+            scan_damage,
+        ) {
+            PrepareLocalShmOutcome::Ready {
+                reservation,
+                app_metadata,
+            } => Some(self.commit_local_shm_reservation(surface_state, reservation, app_metadata)),
+            PrepareLocalShmOutcome::FallbackToSpeshka => None,
         }
+    }
 
-        debug_assert!(self.can_start_encode());
-
-        if let Some(outcome) =
-            self.try_encode_and_send_local_shm(wl_buffer, surface_state, scan_damage)
-        {
-            return outcome;
-        }
-
-        // Remove the existing shadow buffer before reading `wl_shm` so a
-        // `BadMap` or validation failure never leaves a half-updated shadow
-        // in `session.surfaces`. Consume any pending advisory pointer hint on
+    fn prepare_encode_inputs(&mut self, surface_id: WlSurfaceId) -> PreparedEncodeInputs {
+        // Remove the existing shadow buffer before reading pixel memory so a
+        // `BadMap` or validation failure never leaves a half-updated shadow in
+        // `session.surfaces`. Consume any pending advisory pointer hint on
         // every commit so stale hints never leak to future frames.
-        let surface_id = surface_state.id;
         let encode_params = self.session_ref().link_estimator.current_encode_params();
         #[cfg(feature = "av1")]
         let link_snapshot = {
@@ -838,10 +1318,7 @@ impl WprsServerState {
                 .link_estimator
                 .video_link_snapshot(session.frame_backpressure.in_flight_count())
         };
-        #[cfg_attr(not(feature = "av1"), allow(unused_mut))]
-        let (mut prev_synced, pending_hint) =
-            self.session_mut().take_buffer_encode_inputs(surface_id);
-        let compression_mode = encode_params.mode;
+        let (prev_synced, pending_hint) = self.session_mut().take_buffer_encode_inputs(surface_id);
 
         #[cfg(feature = "av1")]
         let video_active_region = {
@@ -872,244 +1349,33 @@ impl WprsServerState {
                 .is_some_and(|s| s.video_tracker.needs_full_speshka_refresh());
         #[cfg(not(feature = "av1"))]
         let force_full_speshka = false;
-        #[cfg(feature = "av1")]
-        let video_min_area_px = self.video_mode.min_area_px;
-        let compressor = self
-            .compressor
-            .as_mut()
-            .expect("compressor must be owned before starting Phase A");
-        let tile_cache_ref = self
-            .tile_cache
-            .as_ref()
-            .expect("tile_cache must be owned before starting Phase A");
 
-        // Phase A runs inside `with_buffer_contents` without mutating
-        // `tile_cache`, allocating a `frame_seq`, or sending on `writer`, so
-        // any `SIGBUS` (`Err(BadMap)`) fails cleanly before anything hits the
-        // wire.
-        let snapshot_res =
-            compositor_utils::with_buffer_contents(wl_buffer, |data, spec| -> Result<_> {
-                let metadata = BufferMetadata::try_from_smithay(&spec).location(loc!())?;
-                #[cfg(feature = "av1")]
-                let mut outside_subrect: Option<VideoRect> = None;
+        PreparedEncodeInputs {
+            encode_params,
+            #[cfg(feature = "av1")]
+            link_snapshot,
+            prev_synced,
+            pending_hint,
+            #[cfg(feature = "av1")]
+            video_active_region,
+            force_full_speshka,
+        }
+    }
 
-                #[cfg(feature = "av1")]
-                if let Some(region) = video_active_region {
-                    let width_u32 = metadata.width as u32;
-                    let height_u32 = metadata.height as u32;
-                    let stride = metadata.stride as usize;
-                    let byte_len = (metadata.height as usize) * stride;
-                    let check_alpha = metadata.format == BufferFormat::Argb8888;
-                    match region {
-                        ActiveVideoRegion::FullSurface => {
-                            let video_dims_ok = width_u32 >= MIN_VIDEO_MODE_DIM
-                                && height_u32 >= MIN_VIDEO_MODE_DIM
-                                && u64::from(width_u32).saturating_mul(u64::from(height_u32))
-                                    >= video_min_area_px;
-                            if video_dims_ok {
-                                let (mut synced, same_meta) = match prev_synced.take() {
-                                    Some(synced) if synced.metadata == metadata => (synced, true),
-                                    other => {
-                                        let shadow = other
-                                            .map_or_else(filtering::ShadowBuffer::new, |old| {
-                                                old.shadow
-                                            });
-                                        (
-                                            SyncedSurfaceBuffer {
-                                                metadata,
-                                                shadow,
-                                                last_active: Instant::now(),
-                                                degraded_quads: DegradedQuads::default(),
-                                                last_copy_rects: filtering::LastCopyRects::default(
-                                                ),
-                                            },
-                                            false,
-                                        )
-                                    },
-                                };
-                                synced.last_copy_rects.clear();
-                                let shadow_raw = synced.shadow.ensure_raw_mut(compressor, byte_len);
-                                let stats = video::snapshot_video_buffer(
-                                    data,
-                                    stride,
-                                    shadow_raw,
-                                    metadata.width as usize,
-                                    metadata.height as usize,
-                                    same_meta,
-                                    check_alpha,
-                                );
-                                return Ok(SnapshotOutcome::Video {
-                                    synced,
-                                    metadata,
-                                    region: ActiveVideoRegion::FullSurface,
-                                    stats,
-                                });
-                            }
-                        },
-                        ActiveVideoRegion::SubRect(rect) => {
-                            let rect_ok = rect.fits_within(width_u32, height_u32)
-                                && rect.width >= MIN_VIDEO_MODE_DIM
-                                && rect.height >= MIN_VIDEO_MODE_DIM
-                                && rect.area_px() >= video_min_area_px;
-                            if rect_ok
-                                && prev_synced
-                                    .as_ref()
-                                    .is_some_and(|synced| synced.metadata == metadata)
-                            {
-                                let mut synced = prev_synced
-                                    .take()
-                                    .expect("checked prev_synced.is_some() above");
-                                let damage_inside = damage_contained_in_video_rect(
-                                    scan_damage,
-                                    surface_state,
-                                    metadata,
-                                    rect,
-                                );
-                                let outside_changed = !damage_inside && {
-                                    let raw_shadow = synced.shadow.ensure_raw(compressor);
-                                    video::outside_subrect_changed(
-                                        data,
-                                        stride,
-                                        raw_shadow,
-                                        metadata.width as usize,
-                                        metadata.height as usize,
-                                        rect,
-                                        check_alpha,
-                                    )
-                                };
-                                if !outside_changed {
-                                    synced.last_copy_rects.clear();
-                                    let shadow_raw =
-                                        synced.shadow.ensure_raw_mut(compressor, byte_len);
-                                    let stats = video::copy_diff_video_subrect(
-                                        data,
-                                        stride,
-                                        shadow_raw,
-                                        metadata.width as usize,
-                                        metadata.height as usize,
-                                        rect,
-                                        check_alpha,
-                                    );
-                                    return Ok(SnapshotOutcome::Video {
-                                        synced,
-                                        metadata,
-                                        region: ActiveVideoRegion::SubRect(rect),
-                                        stats,
-                                    });
-                                }
-                                // Surrounding UI pixels changed: leave `synced.shadow` untouched
-                                // and fall through to incremental `speshka` for this commit.
-                                prev_synced = Some(synced);
-                                outside_subrect = Some(rect);
-                            }
-                        },
-                    }
-                }
-                match prev_synced {
-                    Some(mut synced) if synced.metadata == metadata && !force_full_speshka => {
-                        // Use partial row-bands when `< 75%` of height is
-                        // damaged to avoid scanning undamaged rows, while
-                        // still running full-frame incremental diffing on
-                        // `>= 75%` or undamaged commits to skip unchanged
-                        // `128x128` quadrants.
-                        let scan_bands = match scan_damage {
-                            ScanDamage::Full
-                            | ScanDamage::Raw([])
-                            | ScanDamage::BufferRects([]) => None,
-                            ScanDamage::Raw(raw) => {
-                                let damage = compositor_utils::damage_to_buffer_rects(
-                                    raw,
-                                    surface_state.buffer_scale,
-                                    surface_state
-                                        .buffer_transform
-                                        .unwrap_or(Transform::Normal)
-                                        .into_smithay(),
-                                    surface_state.viewport_state.as_ref(),
-                                    Some((metadata.width, metadata.height)),
-                                );
-                                filtering::compute_partial_row_bands(
-                                    &damage,
-                                    metadata.width,
-                                    metadata.height,
-                                )
-                            },
-                            ScanDamage::BufferRects(rects) => filtering::compute_partial_row_bands(
-                                rects,
-                                metadata.width,
-                                metadata.height,
-                            ),
-                        };
-                        let frame_hints = filtering::FrameHints {
-                            translation: pending_hint.and_then(|hint| {
-                                compositor_utils::surface_translation_hint_to_buffer(
-                                    hint.focus_logical,
-                                    hint.delta_logical,
-                                    surface_state.buffer_scale,
-                                    surface_state
-                                        .buffer_transform
-                                        .unwrap_or(Transform::Normal)
-                                        .into_smithay(),
-                                    surface_state.viewport_state.as_ref(),
-                                    (metadata.width, metadata.height),
-                                )
-                            }),
-                        };
-                        match filtering::snapshot_incremental_frame(
-                            data,
-                            metadata,
-                            compression_mode,
-                            scan_bands.as_deref(),
-                            &mut synced.shadow,
-                            Some(&mut synced.last_copy_rects),
-                            frame_hints,
-                            Some(tile_cache_ref),
-                            compressor,
-                        ) {
-                            IncrementalSnapshotOutcome::Unchanged => {
-                                Ok(SnapshotOutcome::Unchanged { synced, metadata })
-                            },
-                            IncrementalSnapshotOutcome::Changed(snapshot) => {
-                                Ok(SnapshotOutcome::Incremental {
-                                    synced,
-                                    metadata,
-                                    snapshot,
-                                    #[cfg(feature = "av1")]
-                                    outside_subrect,
-                                })
-                            },
-                        }
-                    },
-                    other => {
-                        let mut shadow =
-                            other.map_or_else(filtering::ShadowBuffer::new, |old| old.shadow);
-                        let snapshot = filtering::snapshot_full_frame(
-                            data,
-                            metadata,
-                            compression_mode,
-                            &mut shadow,
-                            Some(tile_cache_ref),
-                            compressor,
-                        );
-                        Ok(SnapshotOutcome::Full {
-                            synced: SyncedSurfaceBuffer {
-                                metadata,
-                                shadow,
-                                last_copy_rects: filtering::LastCopyRects::EMPTY,
-                                last_active: Instant::now(),
-                                degraded_quads: DegradedQuads::default(),
-                            },
-                            metadata,
-                            snapshot,
-                        })
-                    },
-                }
-            });
-
-        match snapshot_res {
-            Ok(Ok(SnapshotOutcome::Unchanged {
+    fn finalize_snapshot_outcome(
+        &mut self,
+        surface_state: &mut SurfaceState,
+        encode_params: HybridEncodeParams,
+        #[cfg(feature = "av1")] link_snapshot: LinkSnapshot,
+        #[cfg(feature = "av1")] video_active_region: Option<ActiveVideoRegion>,
+        outcome: SnapshotOutcome,
+    ) -> EncodeBufferOutcome {
+        let surface_id = surface_state.id;
+        match outcome {
+            SnapshotOutcome::Unchanged {
                 mut synced,
                 metadata,
-            })) => {
+            } => {
                 surface_state.buffer = Some(BufferAssignment::New(metadata));
                 if !synced.shadow.is_compressed() {
                     synced.last_active = Instant::now();
@@ -1117,13 +1383,13 @@ impl WprsServerState {
                 self.session_mut().set_synced_buffer(surface_id, synced);
                 EncodeBufferOutcome::Unchanged
             },
-            Ok(Ok(SnapshotOutcome::Incremental {
+            SnapshotOutcome::Incremental {
                 mut synced,
                 metadata,
                 snapshot,
                 #[cfg(feature = "av1")]
                 outside_subrect,
-            })) => {
+            } => {
                 surface_state.buffer = Some(BufferAssignment::New(metadata));
                 let tile_cache = self
                     .tile_cache
@@ -1189,11 +1455,11 @@ impl WprsServerState {
                 );
                 EncodeBufferOutcome::Sent { metadata, damage }
             },
-            Ok(Ok(SnapshotOutcome::Full {
+            SnapshotOutcome::Full {
                 synced,
                 metadata,
                 snapshot,
-            })) => {
+            } => {
                 #[cfg(feature = "av1")]
                 if video_active_region.is_some() {
                     self.session_mut()
@@ -1225,12 +1491,12 @@ impl WprsServerState {
                 }
             },
             #[cfg(feature = "av1")]
-            Ok(Ok(SnapshotOutcome::Video {
+            SnapshotOutcome::Video {
                 mut synced,
                 metadata,
                 region,
                 stats,
-            })) => {
+            } => {
                 let now = Instant::now();
                 let width_u32 = metadata.width as u32;
                 let height_u32 = metadata.height as u32;
@@ -1388,8 +1654,459 @@ impl WprsServerState {
                     },
                 }
             },
+        }
+    }
+
+    pub(crate) fn encode_and_send_buffer(
+        &mut self,
+        wl_buffer: &wl_buffer::WlBuffer,
+        surface_state: &mut SurfaceState,
+        scan_damage: ScanDamage<'_>,
+    ) -> EncodeBufferOutcome {
+        debug_assert!(self.can_start_encode());
+
+        if let Some(outcome) =
+            self.try_encode_and_send_local_shm(wl_buffer, surface_state, scan_damage)
+        {
+            return outcome;
+        }
+
+        let inputs = self.prepare_encode_inputs(surface_state.id);
+        #[cfg(feature = "av1")]
+        let video_min_area_px = self.video_mode.min_area_px;
+
+        let compressor = self
+            .compressor
+            .as_mut()
+            .expect("compressor must be owned before starting Phase A");
+        let tile_cache_ref = self
+            .tile_cache
+            .as_ref()
+            .expect("tile_cache must be owned before starting Phase A");
+
+        // Phase A runs inside `with_buffer_contents` without mutating
+        // `tile_cache`, allocating a `frame_seq`, or sending on `writer`, so
+        // any `SIGBUS` (`Err(BadMap)`) fails cleanly before anything hits the
+        // wire.
+        let snapshot_res =
+            compositor_utils::with_buffer_contents(wl_buffer, |data, spec| -> Result<_> {
+                let metadata = BufferMetadata::try_from_smithay(&spec).location(loc!())?;
+                Ok(snapshot_buffer_pixels(
+                    data,
+                    metadata,
+                    surface_state,
+                    scan_damage,
+                    inputs.prev_synced,
+                    inputs.pending_hint,
+                    inputs.encode_params.mode,
+                    compressor,
+                    tile_cache_ref,
+                    #[cfg(feature = "av1")]
+                    inputs.video_active_region,
+                    #[cfg(feature = "av1")]
+                    video_min_area_px,
+                    inputs.force_full_speshka,
+                ))
+            });
+
+        match snapshot_res {
+            Ok(Ok(outcome)) => self.finalize_snapshot_outcome(
+                surface_state,
+                inputs.encode_params,
+                #[cfg(feature = "av1")]
+                inputs.link_snapshot,
+                #[cfg(feature = "av1")]
+                inputs.video_active_region,
+                outcome,
+            ),
             Ok(Err(err)) => EncodeBufferOutcome::Failed(err),
             Err(err) => EncodeBufferOutcome::Failed(err.into()),
+        }
+    }
+
+    #[cfg(feature = "dmabuf")]
+    pub(crate) fn encode_and_send_cpu_buffer(
+        &mut self,
+        data: BufferPointer<'_, u8>,
+        metadata: BufferMetadata,
+        surface_state: &mut SurfaceState,
+        scan_damage: ScanDamage<'_>,
+    ) -> EncodeBufferOutcome {
+        debug_assert!(self.can_start_encode());
+
+        if let Some(outcome) =
+            self.try_encode_and_send_local_shm_cpu(data, metadata, surface_state, scan_damage)
+        {
+            return outcome;
+        }
+
+        let inputs = self.prepare_encode_inputs(surface_state.id);
+        #[cfg(feature = "av1")]
+        let video_min_area_px = self.video_mode.min_area_px;
+
+        let compressor = self
+            .compressor
+            .as_mut()
+            .expect("compressor must be owned before starting Phase A");
+        let tile_cache_ref = self
+            .tile_cache
+            .as_ref()
+            .expect("tile_cache must be owned before starting Phase A");
+
+        let outcome = snapshot_buffer_pixels(
+            data,
+            metadata,
+            surface_state,
+            scan_damage,
+            inputs.prev_synced,
+            inputs.pending_hint,
+            inputs.encode_params.mode,
+            compressor,
+            tile_cache_ref,
+            #[cfg(feature = "av1")]
+            inputs.video_active_region,
+            #[cfg(feature = "av1")]
+            video_min_area_px,
+            inputs.force_full_speshka,
+        );
+        self.finalize_snapshot_outcome(
+            surface_state,
+            inputs.encode_params,
+            #[cfg(feature = "av1")]
+            inputs.link_snapshot,
+            #[cfg(feature = "av1")]
+            inputs.video_active_region,
+            outcome,
+        )
+    }
+
+    #[cfg(feature = "dmabuf")]
+    #[instrument(
+        skip(self, dmabuf, release),
+        fields(surface = surface_id.0, generation, rect = ?read_rect),
+        level = "debug"
+    )]
+    pub(crate) fn dispatch_dmabuf_readback(
+        &mut self,
+        surface_id: WlSurfaceId,
+        generation: u64,
+        dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+        metadata: BufferMetadata,
+        read_rect: DmabufReadRect,
+        release: HeldBufferRelease,
+    ) -> Result<u64> {
+        let backend = self
+            .dmabuf_backend
+            .as_ref()
+            .context(loc!(), "DMA-BUF backend is not initialized.")?;
+        let job_id = self
+            .next_dmabuf_job_id
+            .checked_add(1)
+            .expect("dmabuf job_id counter overflowed u64");
+        self.next_dmabuf_job_id = job_id;
+        backend
+            .enqueue(DmabufReadbackJob {
+                job_id,
+                surface_id,
+                generation,
+                dmabuf,
+                metadata,
+                read_rect,
+            })
+            .location(loc!())?;
+        self.in_flight_dmabuf_readbacks.insert(
+            job_id,
+            InFlightDmabufReadback {
+                surface_id,
+                _release: release,
+            },
+        );
+        Ok(job_id)
+    }
+
+    #[cfg(feature = "dmabuf")]
+    #[instrument(
+        skip(self, done),
+        fields(
+            job_id = done.job_id,
+            surface = done.surface_id.0,
+            generation = done.generation,
+            rect = ?done.read_rect,
+        ),
+        level = "debug"
+    )]
+    pub(crate) fn on_dmabuf_readback_done(&mut self, done: DmabufReadbackDone) {
+        enum ReadbackCompletion {
+            Sent,
+            SkippedUnchanged,
+            Failed,
+            DeferredOrChained,
+            StaleOrDisconnected,
+        }
+
+        // Dropping the in-flight entry immediately signals any explicit
+        // `DrmSyncPoint` release fence and sends `wl_buffer.release()` now
+        // that `"wprsd-gl-readback"` has finished reading the GPU buffer.
+        drop(self.in_flight_dmabuf_readbacks.remove(&done.job_id));
+
+        let surface_id = done.surface_id;
+        let Ok((_, _, surface)) = self.object_client_surface_from_id(&surface_id) else {
+            self.maybe_emit_initial_sync_complete();
+            return;
+        };
+        if !surface.is_alive() {
+            self.maybe_emit_initial_sync_complete();
+            return;
+        }
+
+        let surface_order = get_surface_z_order(&surface);
+        let parent = compositor::get_parent(&surface);
+        let sync = parent.is_some() && compositor::is_sync_subsurface(&surface);
+        let parent_id = parent.as_ref().map(WlSurfaceId::from_surface);
+        let drained_dirty = if sync {
+            DrainedDirtySync::empty()
+        } else if let Some(session) = self.session.as_mut() {
+            session.sync_tree.drain_dirty_descendants(&surface)
+        } else {
+            DrainedDirtySync::empty()
+        };
+        let children_dirty = !drained_dirty.is_empty();
+
+        let completion = compositor::with_states(&surface, |surface_data| {
+            let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
+                return ReadbackCompletion::StaleOrDisconnected;
+            };
+            let mut tracked_guard = locked_state.0.lock().unwrap();
+            let tracked = &mut *tracked_guard;
+
+            let readback_ok = match done.pixels {
+                Ok(pixels) => match tracked.dmabuf.apply_completed_readback(
+                    done.job_id,
+                    done.generation,
+                    done.metadata,
+                    done.read_rect,
+                    pixels,
+                ) {
+                    Ok(true) => true,
+                    Ok(false) => return ReadbackCompletion::StaleOrDisconnected,
+                    Err(err) => {
+                        warn!(?err, "Failed applying completed GLES dmabuf readback.");
+                        if !tracked
+                            .dmabuf
+                            .on_readback_failed(done.job_id, done.generation)
+                        {
+                            return ReadbackCompletion::StaleOrDisconnected;
+                        }
+                        false
+                    },
+                },
+                Err(err) => {
+                    warn!(?err, "GLES dmabuf readback failed on worker thread.");
+                    if !tracked
+                        .dmabuf
+                        .on_readback_failed(done.job_id, done.generation)
+                    {
+                        return ReadbackCompletion::StaleOrDisconnected;
+                    }
+                    false
+                },
+            };
+
+            if !self.is_connected() {
+                return ReadbackCompletion::StaleOrDisconnected;
+            }
+
+            let is_paused = self.session_ref().is_surface_paused(surface_id);
+            if tracked.dmabuf.pending_dmabuf.is_some() {
+                if is_paused {
+                    tracked.dirty = true;
+                    return ReadbackCompletion::DeferredOrChained;
+                }
+                let next = tracked
+                    .dmabuf
+                    .pending_dmabuf
+                    .take()
+                    .expect("checked pending_dmabuf.is_some() above");
+                let readback_damage = tracked.dmabuf.readback_damage.take_rects();
+                let read_rect = plan_dmabuf_read_rect(
+                    next.metadata.width,
+                    next.metadata.height,
+                    readback_damage.as_deref(),
+                    tracked.dmabuf.has_matching_backing(next.metadata),
+                );
+                match self.dispatch_dmabuf_readback(
+                    surface_id,
+                    tracked.dmabuf.generation,
+                    next.dmabuf,
+                    next.metadata,
+                    read_rect,
+                    next.release,
+                ) {
+                    Ok(job_id) => {
+                        tracked.dmabuf.readback_in_flight = Some(job_id);
+                        return ReadbackCompletion::DeferredOrChained;
+                    },
+                    Err(err) => {
+                        warn!(?err, "Failed to dispatch chained GLES dmabuf readback.");
+                        return ReadbackCompletion::Failed;
+                    },
+                }
+            }
+
+            if !readback_ok {
+                return ReadbackCompletion::Failed;
+            }
+
+            if is_paused {
+                tracked.dirty = true;
+                return ReadbackCompletion::DeferredOrChained;
+            }
+
+            if !self.can_start_encode() {
+                tracked.dirty = true;
+                self.session_mut().frame_backpressure.defer(surface_id);
+                self.notify_backpressure_defer(Instant::now());
+                return ReadbackCompletion::DeferredOrChained;
+            }
+
+            sync_subsurface_role(
+                &mut tracked.state,
+                matches!(surface_data.role, Some("subsurface")),
+                parent_id,
+            );
+            if let Some(Role::SubSurface(subsurface_state)) = &mut tracked.state.role {
+                subsurface_state.sync = sync;
+                subsurface_state.location = Point::from_smithay(
+                    surface_data
+                        .cached_state
+                        .get::<SubsurfaceCachedState>()
+                        .pending()
+                        .location,
+                );
+            }
+            tracked.state.z_ordered_children = surface_order;
+
+            let pending_damage_rects = tracked.pending_damage.take_rects();
+            let pending_buffer_delta = tracked.pending_buffer_delta.take();
+            let was_committed = self.session_ref().is_surface_committed(surface_id);
+            let icon_dirty = self.session_ref().is_toplevel_icon_dirty(surface_id);
+
+            let Some(backing) = tracked.dmabuf.cpu_backing.as_ref() else {
+                return ReadbackCompletion::Failed;
+            };
+            let scan_damage = match &pending_damage_rects {
+                Some(rects) => ScanDamage::BufferRects(rects),
+                None => ScanDamage::Full,
+            };
+            let mut buffer_to_send = None;
+            let mut damage_to_send = None;
+            match self.encode_and_send_cpu_buffer(
+                backing.as_buffer_pointer(),
+                backing.metadata(),
+                &mut tracked.state,
+                scan_damage,
+            ) {
+                EncodeBufferOutcome::Sent { metadata, damage } => {
+                    buffer_to_send = Some(BufferAssignment::New(metadata));
+                    damage_to_send = damage;
+                },
+                EncodeBufferOutcome::SentLocalShm { local_ref, damage } => {
+                    buffer_to_send = Some(BufferAssignment::LocalShm(local_ref));
+                    damage_to_send = damage;
+                },
+                EncodeBufferOutcome::Unchanged => {},
+                EncodeBufferOutcome::Failed(err) => {
+                    warn!(?err, "Failed encoding completed dmabuf CPU backing.");
+                    return ReadbackCompletion::Failed;
+                },
+            }
+
+            if was_committed
+                && !tracked.dirty
+                && buffer_to_send.is_none()
+                && pending_buffer_delta.is_none()
+                && !children_dirty
+                && !icon_dirty
+            {
+                return ReadbackCompletion::SkippedUnchanged;
+            }
+
+            let mut surface_state_to_send = tracked.state.clone_without_buffer();
+            surface_state_to_send.buffer = buffer_to_send;
+            surface_state_to_send.buffer_delta = pending_buffer_delta;
+            surface_state_to_send.damage = damage_to_send;
+            if let Some(Role::XdgToplevel(toplevel_state)) = &mut surface_state_to_send.role {
+                toplevel_state.icon = tracked.pending_icon_update(was_committed, icon_dirty);
+                if !was_committed {
+                    toplevel_state.session_binding = self
+                        .session_management_state
+                        .binding_for_wire(surface_id, true);
+                }
+            }
+
+            let client_surface = surface_state_to_send.client_surface();
+            if matches!(surface_state_to_send.role, Some(Role::XdgToplevel(_))) {
+                self.flush_pending_xdg_toplevel_drag_attach(surface_id);
+            }
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::Surface(SurfaceRequest {
+                    surface: client_surface,
+                    payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+                })));
+            {
+                let session = self.session_mut();
+                session.mark_surface_committed(surface_id);
+                session.clear_toplevel_icon_dirty(surface_id);
+            }
+            if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
+                popup_state.grab_serial = None;
+            }
+            tracked.dirty = false;
+            ReadbackCompletion::Sent
+        });
+
+        match completion {
+            ReadbackCompletion::Sent => {
+                let flush_sync_ancestors = if let Some(session) = self.session.as_mut() {
+                    session.sync_tree.record_commit(
+                        &surface,
+                        surface_id,
+                        sync,
+                        true,
+                        true,
+                        &session.frame_backpressure,
+                    );
+                    sync && session.sync_tree.mark_sync_refresh(surface_id, parent)
+                } else {
+                    false
+                };
+                if flush_sync_ancestors {
+                    self.flush_ready_deferred_sync_ancestors();
+                }
+                self.release_held_frame_callbacks(surface_id);
+                self.maybe_emit_initial_sync_complete();
+            },
+            ReadbackCompletion::SkippedUnchanged => {
+                if let Some(session) = self.session.as_mut() {
+                    session.complete_initial_sync_surface(surface_id);
+                }
+                self.release_held_frame_callbacks(surface_id);
+                self.maybe_emit_initial_sync_complete();
+            },
+            ReadbackCompletion::Failed => {
+                if let Some(session) = self.session.as_mut() {
+                    session.sync_tree.restore_dirty(drained_dirty);
+                    session.complete_initial_sync_surface(surface_id);
+                }
+                self.release_held_frame_callbacks(surface_id);
+                self.maybe_emit_initial_sync_complete();
+            },
+            ReadbackCompletion::DeferredOrChained | ReadbackCompletion::StaleOrDisconnected => {
+                if let Some(session) = self.session.as_mut() {
+                    session.sync_tree.restore_dirty(drained_dirty);
+                }
+            },
         }
     }
 }
@@ -1423,6 +2140,7 @@ fn commit_single_pixel_buffer(
     {
         buffer.release();
     }
+    tracked.dmabuf.clear();
     surface_attributes.damage.clear();
     tracked.pending_damage = PendingDamage::None;
     tracked.state.buffer = Some(BufferAssignment::SinglePixel(spb));
@@ -1563,6 +2281,8 @@ pub fn commit_impl(
     }
 
     // TODO: make a function and dedupe with compositor.rs.
+    #[cfg(feature = "dmabuf")]
+    let incoming_release_point = dmabuf::take_committed_release_point(surface_data);
     debug!("buffer assignment: {:?}", &surface_attributes.buffer);
     let mut has_new_buffer = false;
     let mut buffer_removed = false;
@@ -1577,7 +2297,20 @@ pub fn commit_impl(
         },
         _ => None,
     };
+    #[cfg(feature = "dmabuf")]
+    let incoming_dmabuf = match &surface_attributes.buffer {
+        Some(SmithayBufferAssignment::NewBuffer(buffer)) if single_pixel.is_none() => {
+            get_dmabuf(buffer).cloned().ok()
+        },
+        _ => None,
+    };
     if let Some(spb) = single_pixel {
+        #[cfg(feature = "dmabuf")]
+        if let Some(rp) = incoming_release_point
+            && let Err(err) = rp.signal()
+        {
+            warn!(?err, "Failed to signal unexpected syncobj release point.");
+        }
         match commit_single_pixel_buffer(
             surface,
             surface_id,
@@ -1601,6 +2334,35 @@ pub fn commit_impl(
             },
         }
     } else {
+        #[cfg(feature = "dmabuf")]
+        if let Some(dmabuf) = incoming_dmabuf {
+            let Some(SmithayBufferAssignment::NewBuffer(buffer)) = surface_attributes
+                .buffer
+                .replace(SmithayBufferAssignment::Removed)
+            else {
+                unreachable!("incoming_dmabuf requires SmithayBufferAssignment::NewBuffer");
+            };
+            let release = HeldBufferRelease::new(buffer, incoming_release_point);
+            return commit_dmabuf_buffer(
+                surface,
+                surface_id,
+                dmabuf,
+                release,
+                tracked,
+                surface_attributes,
+                state,
+                connected,
+                is_paused,
+                frame_callbacks,
+                frame_ready_at,
+            );
+        }
+        #[cfg(feature = "dmabuf")]
+        if let Some(rp) = incoming_release_point
+            && let Err(err) = rp.signal()
+        {
+            warn!(?err, "Failed to signal unexpected syncobj release point.");
+        }
         match &surface_attributes.buffer {
             Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
                 if !connected {
@@ -1614,6 +2376,7 @@ pub fn commit_impl(
                         frame_ready_at,
                     );
                     res.location(loc!())?.location(loc!())?;
+                    tracked.dmabuf.clear();
                     has_new_buffer = true;
                 } else if is_paused
                     || !state.can_start_encode()
@@ -1660,6 +2423,7 @@ pub fn commit_impl(
                         tracked.pending_damage.merge(rects);
                     }
                     surface_attributes.damage.clear();
+                    tracked.dmabuf.clear();
                     tracked.has_committed = true;
                     tracked.dirty = true;
                     if !is_paused {
@@ -1693,12 +2457,14 @@ pub fn commit_impl(
                             damage,
                         } => {
                             surface_attributes.damage.clear();
+                            tracked.dmabuf.clear();
                             has_new_buffer = true;
                             raw_buffer_sent = true;
                             encoded_damage = Some(damage);
                         },
                         EncodeBufferOutcome::SentLocalShm { local_ref, damage } => {
                             surface_attributes.damage.clear();
+                            tracked.dmabuf.clear();
                             has_new_buffer = true;
                             raw_buffer_sent = true;
                             encoded_damage = Some(damage);
@@ -1706,6 +2472,7 @@ pub fn commit_impl(
                         },
                         EncodeBufferOutcome::Unchanged => {
                             surface_attributes.damage.clear();
+                            tracked.dmabuf.clear();
                             encoded_damage = Some(None);
                         },
                         EncodeBufferOutcome::Failed(err) => {
@@ -1716,6 +2483,7 @@ pub fn commit_impl(
             },
             Some(SmithayBufferAssignment::Removed) => {
                 surface_attributes.damage.clear();
+                tracked.dmabuf.clear();
                 tracked.pending_damage = PendingDamage::None;
                 tracked.pending_buffer_delta = None;
                 tracked.state.buffer = None;
@@ -1757,6 +2525,7 @@ pub fn commit_impl(
                         .session_ref()
                         .frame_backpressure
                         .is_deferred(surface_id)
+                        || tracked.dmabuf.readback_in_flight.is_some()
                         || (is_paused && tracked.state.buffer.is_some()));
                 if defer_bufferless {
                     if !surface_attributes.damage.is_empty() {

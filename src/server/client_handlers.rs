@@ -138,6 +138,8 @@ use crate::server::LockedSurfaceState;
 use crate::server::PendingDamage;
 use crate::server::TrackedSurfaceState;
 use crate::server::WprsServerState;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf::plan_dmabuf_read_rect;
 use crate::server::fallback_fractional_scale;
 use crate::server::proto_conv::ClientSurfaceExt;
 use crate::server::proto_conv::FromSmithay;
@@ -1510,144 +1512,227 @@ impl WprsServerState {
         };
         let children_dirty = !drained_dirty.is_empty();
 
-        let res = compositor::with_states(&surface, |surface_data| -> Result<bool> {
-            let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
-                return Ok(false);
-            };
-            let mut tracked = locked_state.0.lock().unwrap();
-            if !tracked.has_committed {
-                return Ok(false);
-            }
+        enum DeferredFlushOutcome {
+            Sent,
+            Skipped,
+            #[cfg(feature = "dmabuf")]
+            ReadbackInFlight,
+        }
 
-            sync_subsurface_role(
-                &mut tracked.state,
-                matches!(surface_data.role, Some("subsurface")),
-                parent.as_ref().map(WlSurfaceId::from_surface),
-            );
-            if let Some(Role::SubSurface(subsurface_state)) = &mut tracked.state.role {
-                subsurface_state.sync = sync;
-                subsurface_state.location = Point::from_smithay(
-                    surface_data
-                        .cached_state
-                        .get::<SubsurfaceCachedState>()
-                        .pending()
-                        .location,
-                );
-            }
-            tracked.state.z_ordered_children = surface_order;
-
-            let pending_damage_rects = tracked.pending_damage.take_rects();
-            let pending_buffer_delta = tracked.pending_buffer_delta.take();
-            let (was_committed, icon_dirty) = self.active_session().map_or((false, false), |s| {
-                (
-                    s.is_surface_committed(surface_id),
-                    s.is_toplevel_icon_dirty(surface_id),
-                )
-            });
-
-            let mut surface_state_to_send = tracked.state.clone_without_buffer();
-            surface_state_to_send.buffer_delta = pending_buffer_delta;
-            if let Some(Role::XdgToplevel(toplevel_state)) = &mut surface_state_to_send.role {
-                toplevel_state.icon = tracked.pending_icon_update(was_committed, icon_dirty);
-                if !was_committed {
-                    toplevel_state.session_binding = self
-                        .session_management_state
-                        .binding_for_wire(surface_id, true);
+        let res = compositor::with_states(
+            &surface,
+            |surface_data| -> Result<DeferredFlushOutcome> {
+                let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
+                    return Ok(DeferredFlushOutcome::Skipped);
+                };
+                let mut tracked_guard = locked_state.0.lock().unwrap();
+                let tracked = &mut *tracked_guard;
+                if !tracked.has_committed {
+                    return Ok(DeferredFlushOutcome::Skipped);
                 }
-            }
 
-            let mut has_buffer_to_send = false;
-            match &tracked.state.buffer {
-                Some(BufferAssignment::New(_)) => {
-                    let Some(wl_buffer) = committed_wl_buffer(surface_data) else {
-                        warn!(
-                            "surface {:?} had deferred External buffer without committed WlBuffer; clearing buffer",
-                            surface_id
-                        );
-                        tracked.state.buffer = None;
-                        self.invalidate_surface_shadow(surface_id);
-                        return Ok(false);
-                    };
-                    let scan_damage = match &pending_damage_rects {
-                        Some(rects) => ScanDamage::BufferRects(rects),
-                        None => ScanDamage::Full,
-                    };
-                    match self.encode_and_send_buffer(&wl_buffer, &mut tracked.state, scan_damage) {
-                        EncodeBufferOutcome::Sent { metadata, damage } => {
-                            surface_state_to_send.buffer = Some(BufferAssignment::New(metadata));
-                            surface_state_to_send.damage = damage;
-                            has_buffer_to_send = true;
-                        },
-                        EncodeBufferOutcome::SentLocalShm { local_ref, damage } => {
-                            surface_state_to_send.buffer =
-                                Some(BufferAssignment::LocalShm(local_ref));
-                            surface_state_to_send.damage = damage;
-                            has_buffer_to_send = true;
-                        },
-                        EncodeBufferOutcome::Unchanged => {},
-                        EncodeBufferOutcome::Failed(err) => {
-                            return Err(err).location(loc!());
-                        },
+                sync_subsurface_role(
+                    &mut tracked.state,
+                    matches!(surface_data.role, Some("subsurface")),
+                    parent.as_ref().map(WlSurfaceId::from_surface),
+                );
+                if let Some(Role::SubSurface(subsurface_state)) = &mut tracked.state.role {
+                    subsurface_state.sync = sync;
+                    subsurface_state.location = Point::from_smithay(
+                        surface_data
+                            .cached_state
+                            .get::<SubsurfaceCachedState>()
+                            .pending()
+                            .location,
+                    );
+                }
+                tracked.state.z_ordered_children = surface_order;
+
+                #[cfg(feature = "dmabuf")]
+                if matches!(tracked.state.buffer, Some(BufferAssignment::New(_)))
+                    && committed_wl_buffer(surface_data).is_none()
+                {
+                    if tracked.dmabuf.readback_in_flight.is_some() {
+                        return Ok(DeferredFlushOutcome::ReadbackInFlight);
                     }
-                },
-                Some(BufferAssignment::LocalShm(_)) => {
-                    unreachable!("tracked.state.buffer on wprsd never stores LocalShm")
-                },
-                Some(BufferAssignment::SinglePixel(spb)) => {
-                    self.invalidate_surface_shadow(surface_id);
-                    surface_state_to_send.buffer = Some(BufferAssignment::SinglePixel(*spb));
-                    surface_state_to_send.damage = None;
-                    has_buffer_to_send = true;
-                },
-                Some(BufferAssignment::Removed) | None => {},
-            }
+                    if let Some(pending) = tracked.dmabuf.pending_dmabuf.take() {
+                        let readback_damage = tracked.dmabuf.readback_damage.take_rects();
+                        let read_rect = plan_dmabuf_read_rect(
+                            pending.metadata.width,
+                            pending.metadata.height,
+                            readback_damage.as_deref(),
+                            tracked.dmabuf.has_matching_backing(pending.metadata),
+                        );
+                        let job_id = self.dispatch_dmabuf_readback(
+                            surface_id,
+                            tracked.dmabuf.generation,
+                            pending.dmabuf,
+                            pending.metadata,
+                            read_rect,
+                            pending.release,
+                        )?;
+                        tracked.dmabuf.readback_in_flight = Some(job_id);
+                        return Ok(DeferredFlushOutcome::ReadbackInFlight);
+                    }
+                }
 
-            if was_committed
-                && !tracked.dirty
-                && !has_buffer_to_send
-                && pending_buffer_delta.is_none()
-                && !children_dirty
-            {
-                return Ok(false);
-            }
+                let pending_damage_rects = tracked.pending_damage.take_rects();
+                let pending_buffer_delta = tracked.pending_buffer_delta.take();
+                let (was_committed, icon_dirty) =
+                    self.active_session().map_or((false, false), |s| {
+                        (
+                            s.is_surface_committed(surface_id),
+                            s.is_toplevel_icon_dirty(surface_id),
+                        )
+                    });
 
-            let client_surface = surface_state_to_send.client_surface();
-            if matches!(surface_state_to_send.role, Some(Role::XdgToplevel(_))) {
-                self.flush_pending_xdg_toplevel_drag_attach(surface_id);
-            }
-            self.serializer
-                .writer()
-                .send(SendType::Object(Request::Surface(SurfaceRequest {
-                    surface: client_surface,
-                    payload: SurfaceRequestPayload::Commit(surface_state_to_send),
-                })));
-            {
-                let session = self.session_mut();
-                session.mark_surface_committed(surface_id);
-                session.clear_toplevel_icon_dirty(surface_id);
-            }
-            if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
-                popup_state.grab_serial = None;
-            }
-            tracked.dirty = false;
-            Ok(true)
-        });
+                let mut surface_state_to_send = tracked.state.clone_without_buffer();
+                surface_state_to_send.buffer_delta = pending_buffer_delta;
+                if let Some(Role::XdgToplevel(toplevel_state)) = &mut surface_state_to_send.role {
+                    toplevel_state.icon = tracked.pending_icon_update(was_committed, icon_dirty);
+                    if !was_committed {
+                        toplevel_state.session_binding = self
+                            .session_management_state
+                            .binding_for_wire(surface_id, true);
+                    }
+                }
+
+                let mut has_buffer_to_send = false;
+                match &tracked.state.buffer {
+                    Some(BufferAssignment::New(_)) => {
+                        let scan_damage = match &pending_damage_rects {
+                            Some(rects) => ScanDamage::BufferRects(rects),
+                            None => ScanDamage::Full,
+                        };
+                        #[cfg(feature = "dmabuf")]
+                        let encoded = if committed_wl_buffer(surface_data).is_none()
+                            && let Some(backing) = tracked.dmabuf.cpu_backing.as_ref()
+                        {
+                            Some(self.encode_and_send_cpu_buffer(
+                                backing.as_buffer_pointer(),
+                                backing.metadata(),
+                                &mut tracked.state,
+                                scan_damage,
+                            ))
+                        } else {
+                            committed_wl_buffer(surface_data).map(|wl_buffer| {
+                                self.encode_and_send_buffer(
+                                    &wl_buffer,
+                                    &mut tracked.state,
+                                    scan_damage,
+                                )
+                            })
+                        };
+                        #[cfg(not(feature = "dmabuf"))]
+                        let encoded = committed_wl_buffer(surface_data).map(|wl_buffer| {
+                            self.encode_and_send_buffer(&wl_buffer, &mut tracked.state, scan_damage)
+                        });
+                        if let Some(outcome) = encoded {
+                            match outcome {
+                                EncodeBufferOutcome::Sent { metadata, damage } => {
+                                    surface_state_to_send.buffer =
+                                        Some(BufferAssignment::New(metadata));
+                                    surface_state_to_send.damage = damage;
+                                    has_buffer_to_send = true;
+                                },
+                                EncodeBufferOutcome::SentLocalShm { local_ref, damage } => {
+                                    surface_state_to_send.buffer =
+                                        Some(BufferAssignment::LocalShm(local_ref));
+                                    surface_state_to_send.damage = damage;
+                                    has_buffer_to_send = true;
+                                },
+                                EncodeBufferOutcome::Unchanged => {},
+                                EncodeBufferOutcome::Failed(err) => {
+                                    return Err(err).location(loc!());
+                                },
+                            }
+                        } else {
+                            warn!(
+                                "surface {:?} had deferred External buffer without committed WlBuffer; clearing buffer",
+                                surface_id
+                            );
+                            tracked.state.buffer = None;
+                            self.invalidate_surface_shadow(surface_id);
+                            return Ok(DeferredFlushOutcome::Skipped);
+                        }
+                    },
+                    Some(BufferAssignment::LocalShm(_)) => {
+                        unreachable!("tracked.state.buffer on wprsd never stores LocalShm")
+                    },
+                    Some(BufferAssignment::SinglePixel(spb)) => {
+                        self.invalidate_surface_shadow(surface_id);
+                        surface_state_to_send.buffer = Some(BufferAssignment::SinglePixel(*spb));
+                        surface_state_to_send.damage = None;
+                        has_buffer_to_send = true;
+                    },
+                    Some(BufferAssignment::Removed) | None => {},
+                }
+
+                if was_committed
+                    && !tracked.dirty
+                    && !has_buffer_to_send
+                    && pending_buffer_delta.is_none()
+                    && !children_dirty
+                {
+                    return Ok(DeferredFlushOutcome::Skipped);
+                }
+
+                let client_surface = surface_state_to_send.client_surface();
+                if matches!(surface_state_to_send.role, Some(Role::XdgToplevel(_))) {
+                    self.flush_pending_xdg_toplevel_drag_attach(surface_id);
+                }
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Request::Surface(SurfaceRequest {
+                        surface: client_surface,
+                        payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+                    })));
+                {
+                    let session = self.session_mut();
+                    session.mark_surface_committed(surface_id);
+                    session.clear_toplevel_icon_dirty(surface_id);
+                }
+                if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
+                    popup_state.grab_serial = None;
+                }
+                tracked.dirty = false;
+                Ok(DeferredFlushOutcome::Sent)
+            },
+        );
 
         let connected = self.is_connected();
         match res {
-            Ok(sent) => {
+            Ok(DeferredFlushOutcome::Sent) => {
                 if let Some(session) = self.session.as_mut() {
-                    if !sent {
-                        session.complete_initial_sync_surface(surface_id);
-                    }
                     session.sync_tree.record_commit(
                         &surface,
                         surface_id,
                         sync,
-                        sent,
+                        true,
                         connected,
                         &session.frame_backpressure,
                     );
+                }
+                self.release_held_frame_callbacks(surface_id);
+            },
+            Ok(DeferredFlushOutcome::Skipped) => {
+                if let Some(session) = self.session.as_mut() {
+                    session.complete_initial_sync_surface(surface_id);
+                    session.sync_tree.record_commit(
+                        &surface,
+                        surface_id,
+                        sync,
+                        false,
+                        connected,
+                        &session.frame_backpressure,
+                    );
+                }
+                self.release_held_frame_callbacks(surface_id);
+            },
+            #[cfg(feature = "dmabuf")]
+            Ok(DeferredFlushOutcome::ReadbackInFlight) => {
+                if let Some(session) = self.session.as_mut() {
+                    session.sync_tree.restore_dirty(drained_dirty);
                 }
             },
             Err(err) => {
@@ -1656,9 +1741,9 @@ impl WprsServerState {
                     session.sync_tree.restore_dirty(drained_dirty);
                 }
                 Err::<(), _>(err).log_and_ignore(loc!());
+                self.release_held_frame_callbacks(surface_id);
             },
         }
-        self.release_held_frame_callbacks(surface_id);
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -1702,7 +1787,8 @@ impl WprsServerState {
                 let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
                     return;
                 };
-                let mut tracked = locked_state.0.lock().unwrap();
+                let mut tracked_guard = locked_state.0.lock().unwrap();
+                let tracked = &mut *tracked_guard;
                 if !tracked.has_committed {
                     return;
                 }
@@ -1730,7 +1816,10 @@ impl WprsServerState {
     }
 
     fn run_idle_sharp_refresh(&mut self, surface_id: WlSurfaceId) {
-        if !self.is_connected() || !self.can_start_encode() {
+        if !self.is_connected()
+            || !self.can_start_encode()
+            || self.has_dmabuf_readback_in_flight(surface_id)
+        {
             return;
         }
         let tier0_mode = self.session_ref().compression_mode;
@@ -1912,7 +2001,10 @@ impl WprsServerState {
 
     #[cfg(feature = "av1")]
     fn run_idle_video_lossless_refresh(&mut self, surface_id: WlSurfaceId) {
-        if !self.is_connected() || !self.can_start_encode() {
+        if !self.is_connected()
+            || !self.can_start_encode()
+            || self.has_dmabuf_readback_in_flight(surface_id)
+        {
             return;
         }
         let (synced_meta, pending_refresh) = {
@@ -2139,6 +2231,7 @@ impl WprsServerState {
                         if surface_state.paused
                             || session.frame_backpressure.is_deferred(id)
                             || session.frame_backpressure.has_in_flight_for_surface(id)
+                            || self.has_dmabuf_readback_in_flight(id)
                         {
                             return None;
                         }
@@ -2315,7 +2408,8 @@ impl WprsServerState {
                 let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
                     return;
                 };
-                let mut tracked = locked_state.0.lock().unwrap();
+                let mut tracked_guard = locked_state.0.lock().unwrap();
+                let tracked = &mut *tracked_guard;
                 if !tracked.has_committed {
                     return;
                 }
@@ -2349,18 +2443,74 @@ impl WprsServerState {
 
                 match &surface_state.buffer {
                     Some(BufferAssignment::New(_)) => {
-                        if !self.can_start_encode() {
-                            tracked.pending_damage.mark_full();
-                            tracked.dirty = true;
-                            self.session_mut().frame_backpressure.defer(surface_id);
-                            self.notify_backpressure_defer(Instant::now());
-                            self.session_mut().record_initial_sync_deferred(surface_id);
-                            return;
-                        }
-                        match committed_wl_buffer(surface_data) {
-                            Some(wl_buffer) => {
-                                match self.encode_and_send_buffer(
-                                    &wl_buffer,
+                        #[cfg(feature = "dmabuf")]
+                        if committed_wl_buffer(surface_data).is_none()
+                            && (tracked.dmabuf.pending_dmabuf.is_some()
+                                || tracked.dmabuf.readback_in_flight.is_some()
+                                || tracked.dmabuf.cpu_backing.is_some())
+                        {
+                            let is_paused = self.session_ref().is_surface_paused(surface_id);
+                            if tracked.dmabuf.readback_in_flight.is_some() {
+                                tracked.pending_damage.mark_full();
+                                tracked.dirty = true;
+                                self.session_mut().record_initial_sync_deferred(surface_id);
+                                return;
+                            }
+                            if tracked.dmabuf.pending_dmabuf.is_some() {
+                                if is_paused {
+                                    tracked.pending_damage.mark_full();
+                                    tracked.dirty = true;
+                                    self.session_mut().record_initial_sync_deferred(surface_id);
+                                    return;
+                                }
+                                let pending = tracked
+                                    .dmabuf
+                                    .pending_dmabuf
+                                    .take()
+                                    .expect("checked pending_dmabuf.is_some()");
+                                let readback_damage = tracked.dmabuf.readback_damage.take_rects();
+                                let read_rect = plan_dmabuf_read_rect(
+                                    pending.metadata.width,
+                                    pending.metadata.height,
+                                    readback_damage.as_deref(),
+                                    tracked.dmabuf.has_matching_backing(pending.metadata),
+                                );
+                                match self.dispatch_dmabuf_readback(
+                                    surface_id,
+                                    tracked.dmabuf.generation,
+                                    pending.dmabuf,
+                                    pending.metadata,
+                                    read_rect,
+                                    pending.release,
+                                ) {
+                                    Ok(job_id) => {
+                                        tracked.dmabuf.readback_in_flight = Some(job_id);
+                                        tracked.pending_damage.mark_full();
+                                        tracked.dirty = true;
+                                        self.session_mut().record_initial_sync_deferred(surface_id);
+                                        return;
+                                    },
+                                    Err(err) => {
+                                        warn!(
+                                            "skipping unreadable dmabuf during surface sync: {err:?}"
+                                        );
+                                        surface_state_to_send.buffer = None;
+                                    },
+                                }
+                            } else if let Some(backing) = tracked.dmabuf.cpu_backing.as_ref() {
+                                if is_paused || !self.can_start_encode() {
+                                    tracked.pending_damage.mark_full();
+                                    tracked.dirty = true;
+                                    if !is_paused {
+                                        self.session_mut().frame_backpressure.defer(surface_id);
+                                        self.notify_backpressure_defer(Instant::now());
+                                    }
+                                    self.session_mut().record_initial_sync_deferred(surface_id);
+                                    return;
+                                }
+                                match self.encode_and_send_cpu_buffer(
+                                    backing.as_buffer_pointer(),
+                                    backing.metadata(),
                                     &mut surface_state_to_send,
                                     ScanDamage::Full,
                                 ) {
@@ -2377,19 +2527,100 @@ impl WprsServerState {
                                     },
                                     EncodeBufferOutcome::Failed(err) => {
                                         warn!(
-                                            "skipping unreadable shm buffer during surface sync: {err:?}"
+                                            "skipping unreadable dmabuf backing during surface sync: {err:?}"
                                         );
                                         surface_state_to_send.buffer = None;
                                     },
                                 }
-                            },
-                            None => {
-                                warn!(
-                                    "surface {:?} had BufferAssignment::New without committed WlBuffer; clearing buffer for sync",
-                                    surface_id
-                                );
-                                surface_state_to_send.buffer = None;
-                            },
+                            }
+                        } else {
+                            if !self.can_start_encode() {
+                                tracked.pending_damage.mark_full();
+                                tracked.dirty = true;
+                                self.session_mut().frame_backpressure.defer(surface_id);
+                                self.notify_backpressure_defer(Instant::now());
+                                self.session_mut().record_initial_sync_deferred(surface_id);
+                                return;
+                            }
+                            match committed_wl_buffer(surface_data) {
+                                Some(wl_buffer) => {
+                                    match self.encode_and_send_buffer(
+                                        &wl_buffer,
+                                        &mut surface_state_to_send,
+                                        ScanDamage::Full,
+                                    ) {
+                                        EncodeBufferOutcome::Sent { metadata, .. } => {
+                                            surface_state_to_send.buffer =
+                                                Some(BufferAssignment::New(metadata));
+                                        },
+                                        EncodeBufferOutcome::SentLocalShm { local_ref, .. } => {
+                                            surface_state_to_send.buffer =
+                                                Some(BufferAssignment::LocalShm(local_ref));
+                                        },
+                                        EncodeBufferOutcome::Unchanged => {
+                                            surface_state_to_send.buffer = None;
+                                        },
+                                        EncodeBufferOutcome::Failed(err) => {
+                                            warn!(
+                                                "skipping unreadable shm buffer during surface sync: {err:?}"
+                                            );
+                                            surface_state_to_send.buffer = None;
+                                        },
+                                    }
+                                },
+                                None => {
+                                    warn!(
+                                        "surface {:?} had BufferAssignment::New without committed WlBuffer; clearing buffer for sync",
+                                        surface_id
+                                    );
+                                    surface_state_to_send.buffer = None;
+                                },
+                            }
+                        }
+                        #[cfg(not(feature = "dmabuf"))]
+                        {
+                            if !self.can_start_encode() {
+                                tracked.pending_damage.mark_full();
+                                tracked.dirty = true;
+                                self.session_mut().frame_backpressure.defer(surface_id);
+                                self.notify_backpressure_defer(Instant::now());
+                                self.session_mut().record_initial_sync_deferred(surface_id);
+                                return;
+                            }
+                            match committed_wl_buffer(surface_data) {
+                                Some(wl_buffer) => {
+                                    match self.encode_and_send_buffer(
+                                        &wl_buffer,
+                                        &mut surface_state_to_send,
+                                        ScanDamage::Full,
+                                    ) {
+                                        EncodeBufferOutcome::Sent { metadata, .. } => {
+                                            surface_state_to_send.buffer =
+                                                Some(BufferAssignment::New(metadata));
+                                        },
+                                        EncodeBufferOutcome::SentLocalShm { local_ref, .. } => {
+                                            surface_state_to_send.buffer =
+                                                Some(BufferAssignment::LocalShm(local_ref));
+                                        },
+                                        EncodeBufferOutcome::Unchanged => {
+                                            surface_state_to_send.buffer = None;
+                                        },
+                                        EncodeBufferOutcome::Failed(err) => {
+                                            warn!(
+                                                "skipping unreadable shm buffer during surface sync: {err:?}"
+                                            );
+                                            surface_state_to_send.buffer = None;
+                                        },
+                                    }
+                                },
+                                None => {
+                                    warn!(
+                                        "surface {:?} had BufferAssignment::New without committed WlBuffer; clearing buffer for sync",
+                                        surface_id
+                                    );
+                                    surface_state_to_send.buffer = None;
+                                },
+                            }
                         }
                     },
                     Some(BufferAssignment::LocalShm(_)) => {
@@ -2654,6 +2885,7 @@ impl WprsServerState {
                 && !session.has_synced_local_shm(surface_id)
                 && !encoding_live
                 && !session.frame_backpressure.is_deferred(surface_id)
+                && !self.has_dmabuf_readback_in_flight(surface_id)
         }) {
             self.sync_surface_tree(surface);
         }
@@ -2949,7 +3181,9 @@ impl WprsServerState {
     }
 
     fn resume_surface_if_unpaused(&mut self, surface_id: WlSurfaceId) -> bool {
-        if self.session_ref().is_surface_paused(surface_id) {
+        if self.session_ref().is_surface_paused(surface_id)
+            || self.has_dmabuf_readback_in_flight(surface_id)
+        {
             return false;
         }
         if self.surface_needs_resume_flush(surface_id) {

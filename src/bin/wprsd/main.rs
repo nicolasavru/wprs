@@ -34,6 +34,8 @@ use smithay::wayland::socket::ListeningSocketSource;
 use wprs::args;
 use wprs::args::AdaptiveHybridConfig;
 use wprs::args::Config;
+use wprs::args::DmabufConfig;
+use wprs::args::DmabufMode;
 use wprs::args::FramerateSetting;
 use wprs::args::VideoModeConfig;
 use wprs::args::XwaylandBackend;
@@ -104,6 +106,8 @@ wprs::define_bin_config! {
         xwayland_args: Vec<String> = Vec::new() => xwayland_args(),
         kde_server_side_decorations: bool = false => kde_server_side_decorations(),
         allow_force_disconnect: bool = true => args::allow_force_disconnect(),
+        dmabuf: DmabufMode = DmabufMode::default() => args::dmabuf(),
+        drm_render_node: Option<PathBuf> = None => args::drm_render_node(),
     }
 }
 
@@ -289,7 +293,7 @@ pub fn main() -> Result<()> {
     let initial_hz = config.framerate.resolve_base_hz(None);
     let frame_interval = FramerateSetting::frame_interval_for_hz(initial_hz);
 
-    let mut state = WprsServerState::new(
+    let mut state = WprsServerState::new_with_dmabuf(
         display.handle(),
         event_loop.handle(),
         serializer,
@@ -297,6 +301,10 @@ pub fn main() -> Result<()> {
         frame_interval,
         config.kde_server_side_decorations,
         state_dir::default_wprs_state_dir(),
+        DmabufConfig {
+            mode: config.dmabuf,
+            drm_render_node: config.drm_render_node.clone(),
+        },
     )
     .location(loc!())?;
     state.set_systemd_notifier(activation.notifier.clone());

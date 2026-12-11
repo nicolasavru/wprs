@@ -335,6 +335,91 @@ fn test_compression_cli_and_ron_parsing() {
 }
 
 #[test]
+fn test_dmabuf_mode_and_render_node_cli_and_ron_parsing() {
+    assert_eq!(DmabufMode::default(), DmabufMode::Auto);
+    assert_eq!(
+        DmabufConfig::off(),
+        DmabufConfig {
+            mode: DmabufMode::Off,
+            drm_render_node: None,
+        }
+    );
+    for (s, expected) in [
+        ("auto", DmabufMode::Auto),
+        ("on", DmabufMode::On),
+        ("off", DmabufMode::Off),
+    ] {
+        assert_eq!(DmabufMode::from_str(s).unwrap(), expected);
+        assert_eq!(expected.to_string(), s);
+
+        let serialized = ron::to_string(&expected).unwrap();
+        assert_eq!(ron::from_str::<DmabufMode>(&serialized).unwrap(), expected);
+        assert_eq!(
+            ron::from_str::<DmabufMode>(&format!("\"{s}\"")).unwrap(),
+            expected
+        );
+        assert_eq!(
+            serde_json::from_str::<DmabufMode>(&format!("\"{s}\"")).unwrap(),
+            expected
+        );
+    }
+    for bad in ["", "true", "false", "Auto", "ON", "disabled", "yes"] {
+        assert!(DmabufMode::from_str(bad).is_err());
+    }
+    assert!(ron::from_str::<DmabufMode>("Bogus").is_err());
+    assert!(ron::from_str::<DmabufMode>("\"bogus\"").is_err());
+
+    #[derive(Debug, Eq, PartialEq, Deserialize)]
+    struct Wrapper {
+        dmabuf: Option<DmabufMode>,
+    }
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    assert_eq!(
+        opts.from_str::<Wrapper>("(dmabuf: Auto)").unwrap().dmabuf,
+        Some(DmabufMode::Auto)
+    );
+    assert_eq!(
+        opts.from_str::<Wrapper>("(dmabuf: \"on\")").unwrap().dmabuf,
+        Some(DmabufMode::On)
+    );
+    assert_eq!(
+        opts.from_str::<Wrapper>("(dmabuf: Off)").unwrap().dmabuf,
+        Some(DmabufMode::Off)
+    );
+    assert_eq!(
+        opts.from_str::<Wrapper>("(dmabuf: None)").unwrap().dmabuf,
+        None
+    );
+
+    let empty: &[&str] = &[];
+    let mode_opts = dmabuf().to_options();
+    assert_eq!(mode_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        mode_opts.run_inner(&["--dmabuf", "auto"][..]).unwrap(),
+        Some(DmabufMode::Auto)
+    );
+    assert_eq!(
+        mode_opts.run_inner(&["--dmabuf", "on"][..]).unwrap(),
+        Some(DmabufMode::On)
+    );
+    assert_eq!(
+        mode_opts.run_inner(&["--dmabuf", "off"][..]).unwrap(),
+        Some(DmabufMode::Off)
+    );
+    assert!(mode_opts.run_inner(&["--dmabuf", "invalid"][..]).is_err());
+
+    let node_opts = drm_render_node().to_options();
+    assert_eq!(node_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        node_opts
+            .run_inner(&["--drm-render-node", "/dev/dri/renderD128"][..])
+            .unwrap(),
+        Some(Some(PathBuf::from("/dev/dri/renderD128")))
+    );
+    assert!(node_opts.run_inner(&["--drm-render-node", ""][..]).is_err());
+}
+
+#[test]
 fn test_tile_cache_cli_and_ron_parsing() {
     assert_eq!(TileCacheL1MiB::default().get(), DEFAULT_TILE_CACHE_L1_MIB);
     assert_eq!(
