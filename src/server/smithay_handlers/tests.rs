@@ -6974,10 +6974,9 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
     };
 
     let mut decompressor = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
-    let decode_shards = |shards: std::sync::Arc<crate::sharding_compression::CompressedShards>,
+    let decode_shards = |shards: crate::sharding_compression::StreamingCompressedShards,
                          decompressor: &mut ShardingDecompressor|
      -> Vec<u8> {
-        use crate::serialization::framing::Framed;
         let mut wire = Vec::new();
         shards.framed_write(&mut wire).unwrap();
         let filtered =
@@ -7551,16 +7550,24 @@ fn test_wprsd_commit_truncated_shm_worker_sigbus_posts_invalid_fd_without_crash(
     );
     let msgs = h.drain_messages();
     assert!(
-        !msgs.iter().any(|m| matches!(
+        msgs.iter().any(|m| matches!(m, SendType::RawBuffer { .. })),
+        "streaming commit queues RawBuffer before worker SIGBUS; got: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| matches!(
             m,
-            SendType::RawBuffer { .. }
-                | SendType::Object(Request::Surface(
-                    crate::serialization::wayland::SurfaceRequest {
-                        payload: crate::serialization::wayland::SurfaceRequestPayload::Commit(_),
-                        ..
-                    }
-                ))
+            SendType::Object(Request::Surface(
+                crate::serialization::wayland::SurfaceRequest {
+                    payload: crate::serialization::wayland::SurfaceRequestPayload::Commit(
+                        crate::serialization::wayland::SurfaceState {
+                            buffer: Some(crate::serialization::wayland::BufferAssignment::Removed),
+                            ..
+                        }
+                    ),
+                    ..
+                }
+            ))
         )),
-        "non-streaming faulted commit must not emit RawBuffer or Commit; got: {msgs:?}"
+        "faulted streaming commit must detach remote surface buffer; got: {msgs:?}"
     );
 }
