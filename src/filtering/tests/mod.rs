@@ -1337,6 +1337,125 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
     // byte copy must match `ScalarKernel` bit-for-bit across all alignments
     // and edge cases.
     verify_scroll_kernel_matches_scalar(kernel, tier_name);
+
+    // Bimodal horizontal delta / edge-run row scanner must match
+    // `ScalarKernel` bit-for-bit across all widths, channel boundaries,
+    // alpha variations, and SIMD chunk seams.
+    verify_bimodal_kernel_matches_scalar(kernel, tier_name);
+}
+
+#[inline(always)]
+fn verify_bimodal_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str) {
+    let check_row = |label: &str, row: &[Vec4u8]| {
+        let tw = row.len();
+        // SAFETY: `row` has `tw >= 2` initialized pixels.
+        let got = unsafe { kernel.scan_bimodal_row(row.as_ptr(), tw) };
+        // SAFETY: `row` has `tw >= 2` initialized pixels.
+        let exp = unsafe { ScalarKernel.scan_bimodal_row(row.as_ptr(), tw) };
+        assert_eq!(
+            got, exp,
+            "[{tier_name}] scan_bimodal_row mismatch on {label} (tw={tw})"
+        );
+    };
+
+    // 1. Exhaustive widths `2..=129` across alternating sharp/smooth,
+    //    all-smooth, all-sharp, and pseudo-random multi-band rows.
+    let mut rng = 0xB10D_A17E_575A_FE01u64;
+    let bimodal_widths: Vec<usize> = if cfg!(miri) {
+        vec![2, 3, 4, 5, 8, 9, 16, 17, 33, 64, 65]
+    } else {
+        (2..=129usize).collect()
+    };
+    for tw in bimodal_widths {
+        let mut smooth_row = Vec::with_capacity(tw);
+        let mut sharp_row = Vec::with_capacity(tw);
+        let mut alt_row = Vec::with_capacity(tw);
+        let mut rand_row = Vec::with_capacity(tw);
+        let mut r_b = 100u8;
+        let mut r_g = 120u8;
+        let mut r_r = 140u8;
+        for x in 0..tw {
+            let a = ((x * 53 + tw * 17) & 0xFF) as u8;
+            smooth_row.push(Vec4u8(
+                (20 + (x * 2) % 200) as u8,
+                (40 + x % 180) as u8,
+                (60 + (x * 3) % 190) as u8,
+                a,
+            ));
+            let hi = if x % 2 == 0 { 10u8 } else { 220u8 };
+            sharp_row.push(Vec4u8(hi, hi, hi, a));
+            let alt_v = if (x % 4) < 2 { 30u8 } else { 190u8 };
+            alt_row.push(Vec4u8(alt_v, 100, 100, a));
+
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mode = (rng >> 56) & 7;
+            let step = match mode {
+                0..=3 => ((rng >> 48) & 3) as i16,
+                4 | 5 => 4 + (((rng >> 48) % 36) as i16),
+                _ => 40 + (((rng >> 48) % 80) as i16),
+            };
+            let sign = if ((rng >> 40) & 1) == 0 { 1 } else { -1 };
+            match (rng >> 32) % 3 {
+                0 => r_b = (i16::from(r_b) + sign * step).clamp(0, 255) as u8,
+                1 => r_g = (i16::from(r_g) + sign * step).clamp(0, 255) as u8,
+                _ => r_r = (i16::from(r_r) + sign * step).clamp(0, 255) as u8,
+            }
+            rand_row.push(Vec4u8(r_b, r_g, r_r, (rng >> 24) as u8));
+        }
+        check_row("smooth", &smooth_row);
+        check_row("sharp_all", &sharp_row);
+        check_row("alt_runs", &alt_row);
+        check_row("rand", &rand_row);
+    }
+
+    // 2. Exact delta boundaries (`0, 1, 2, 3, 4, 39, 40, 41, 127, 128, 255`)
+    //    on B, G, R independently plus alpha-only jumps (alpha must be ignored!).
+    for ch in 0..4usize {
+        let mut row = Vec::with_capacity(64);
+        let mut cur = [128u8, 128, 128, 0];
+        row.push(Vec4u8(cur[0], cur[1], cur[2], cur[3]));
+        for &d in &[
+            0u8, 1, 2, 3, 4, 39, 40, 41, 127, 128, 255, 40, 40, 3, 40, 39, 4, 3,
+        ] {
+            cur[ch] = if cur[ch] >= d {
+                cur[ch] - d
+            } else {
+                cur[ch].saturating_add(d)
+            };
+            // Also scramble alpha on every step when testing RGB channels.
+            if ch < 3 {
+                cur[3] = cur[3].wrapping_add(97);
+            }
+            row.push(Vec4u8(cur[0], cur[1], cur[2], cur[3]));
+        }
+        check_row("channel_boundaries", &row);
+    }
+
+    // 3. Sharp edge-run carry across every SIMD chunk boundary (`4, 8, 16, 32, 64`),
+    //    both merged (`sharp[k-1] && sharp[k]`) and split (`sharp[k-1] && !sharp[k] && sharp[k+1]`).
+    let seam_list: &[usize] = if cfg!(miri) {
+        &[4, 8, 17, 33]
+    } else {
+        &[4, 5, 8, 9, 16, 17, 32, 33, 64, 65]
+    };
+    for &seam in seam_list {
+        for gap in [0usize, 1] {
+            let tw = seam + 19;
+            let mut row = vec![Vec4u8(100, 100, 100, 0xFF); tw];
+            // Pair `seam` is `(row[seam - 1], row[seam])`.
+            row[seam - 1] = Vec4u8(100, 100, 100, 0xFF);
+            row[seam] = Vec4u8(200, 100, 100, 0xFF); // sharp at pair `seam`
+            if gap == 0 {
+                row[seam + 1] = Vec4u8(100, 100, 100, 0xFF); // sharp at pair `seam + 1` (same run!)
+            } else {
+                row[seam + 1] = Vec4u8(200, 100, 100, 0xFF); // smooth at pair `seam + 1`
+                row[seam + 2] = Vec4u8(100, 100, 100, 0xFF); // sharp at pair `seam + 2` (new run!)
+            }
+            check_row("chunk_seam_run", &row);
+        }
+    }
 }
 
 #[inline(always)]

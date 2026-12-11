@@ -591,6 +591,17 @@ pub(crate) trait PaletteKernel: Copy {
         packed_row: &[u8],
         dst: &mut [MaybeUninit<Vec4u8>],
     );
+
+    /// Counts `(smooth_cnt, sharp_cnt, edge_runs)` over the `tw - 1`
+    /// horizontal adjacent pixel pairs in `row_ptr[..tw]` (ignoring alpha/X
+    /// byte 3): `smooth_cnt` counts pairs with `max(|dB|, |dG|, |dR|) <=
+    /// BIMODAL_SMOOTH_MAX_DELTA`, `sharp_cnt` counts pairs with delta
+    /// `>= BIMODAL_SHARP_MIN_DELTA`, and `edge_runs` counts maximal contiguous
+    /// runs of sharp pairs (`sharp[x] && !sharp[x - 1]`).
+    ///
+    /// # Safety
+    /// `row_ptr` must be valid for `tw` `Vec4u8` reads (`tw >= 2`).
+    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize);
 }
 
 /// Unified architecture row-kernel supertrait combining [`RowDiffKernel`],

@@ -55,6 +55,7 @@ use std::arch::x86_64::_mm512_castsi256_si512;
 use std::arch::x86_64::_mm512_castsi512_si128;
 use std::arch::x86_64::_mm512_castsi512_si256;
 use std::arch::x86_64::_mm512_cmpeq_epi32_mask;
+use std::arch::x86_64::_mm512_cmpneq_epi32_mask;
 use std::arch::x86_64::_mm512_cvtepi16_epi8;
 use std::arch::x86_64::_mm512_cvtepi32_epi8;
 use std::arch::x86_64::_mm512_cvtepu8_epi32;
@@ -74,6 +75,8 @@ use std::arch::x86_64::_mm512_mask_test_epi8_mask;
 use std::arch::x86_64::_mm512_maskz_loadu_epi8;
 use std::arch::x86_64::_mm512_maskz_permutexvar_epi8;
 use std::arch::x86_64::_mm512_maskz_sub_epi8;
+use std::arch::x86_64::_mm512_max_epu8;
+use std::arch::x86_64::_mm512_min_epu8;
 use std::arch::x86_64::_mm512_mul_epu32;
 use std::arch::x86_64::_mm512_permutex2var_epi8;
 use std::arch::x86_64::_mm512_permutexvar_epi8;
@@ -90,6 +93,7 @@ use std::arch::x86_64::_mm512_srlv_epi32;
 use std::arch::x86_64::_mm512_storeu_si512;
 use std::arch::x86_64::_mm512_stream_si512;
 use std::arch::x86_64::_mm512_sub_epi8;
+use std::arch::x86_64::_mm512_subs_epu8;
 use std::arch::x86_64::_mm512_ternarylogic_epi32;
 use std::arch::x86_64::_mm512_test_epi8_mask;
 use std::arch::x86_64::_mm512_xor_si512;
@@ -103,6 +107,8 @@ use crate::buffer_pointer::BufferPointer;
 use crate::filtering::AosKernel;
 use crate::filtering::PaletteKernel;
 use crate::filtering::RowDiffKernel;
+use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
+use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
 use crate::filtering::palette::PaletteLut4;
 use crate::filtering::palette::decode_palette_1bpp_scalar;
@@ -110,6 +116,7 @@ use crate::filtering::palette::decode_palette_2bpp_scalar;
 use crate::filtering::palette::decode_palette_4bpp_scalar;
 use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
+use crate::filtering::palette::scan_bimodal_row_scalar;
 use crate::filtering::phase_a::ActiveRowBandCtx;
 use crate::filtering::phase_a::QuadBbox;
 use crate::filtering::tile_hash;
@@ -2402,6 +2409,64 @@ unsafe fn decode_palette_4bpp_row_impl<const STREAM: bool>(
 
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
+unsafe fn scan_bimodal_row_impl(row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
+    debug_assert!(tw >= 2);
+    if tw < 17 {
+        // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
+        return unsafe { scan_bimodal_row_scalar(row_ptr, tw) };
+    }
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI and `row_ptr` valid for
+    // `tw >= 17` pixels; every 16-pixel (`64 B`) load at `x - 1` and `x`
+    // (`1 <= x <= tw - 16`) stays strictly inside `[0..tw)`.
+    unsafe {
+        let mask_rgb = _mm512_set1_epi32(0x00FF_FFFF);
+        let v_smooth = _mm512_set1_epi8(BIMODAL_SMOOTH_MAX_DELTA.cast_signed());
+        let v_sharp_m1 = _mm512_set1_epi8((BIMODAL_SHARP_MIN_DELTA - 1).cast_signed());
+        let zero = _mm512_setzero_si512();
+
+        let mut smooth = 0usize;
+        let mut sharp = 0usize;
+        let mut runs = 0usize;
+        let mut prev_sharp = 0u16;
+        let mut x = 1usize;
+
+        while x + 16 <= tw {
+            let a = _mm512_loadu_si512(row_ptr.add(x - 1).cast::<__m512i>());
+            let b = _mm512_loadu_si512(row_ptr.add(x).cast::<__m512i>());
+            let diff = _mm512_and_si512(
+                _mm512_sub_epi8(_mm512_max_epu8(a, b), _mm512_min_epu8(a, b)),
+                mask_rgb,
+            );
+            let sm = _mm512_cmpeq_epi32_mask(_mm512_subs_epu8(diff, v_smooth), zero);
+            let sh = _mm512_cmpneq_epi32_mask(_mm512_subs_epu8(diff, v_sharp_m1), zero);
+            smooth += sm.count_ones() as usize;
+            sharp += sh.count_ones() as usize;
+            runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
+            prev_sharp = sh >> 15;
+            x += 16;
+        }
+
+        if x < tw {
+            let shift = 16 - (tw - x);
+            let a = _mm512_loadu_si512(row_ptr.add(tw - 17).cast::<__m512i>());
+            let b = _mm512_loadu_si512(row_ptr.add(tw - 16).cast::<__m512i>());
+            let diff = _mm512_and_si512(
+                _mm512_sub_epi8(_mm512_max_epu8(a, b), _mm512_min_epu8(a, b)),
+                mask_rgb,
+            );
+            let sm = _mm512_cmpeq_epi32_mask(_mm512_subs_epu8(diff, v_smooth), zero) >> shift;
+            let sh = _mm512_cmpneq_epi32_mask(_mm512_subs_epu8(diff, v_sharp_m1), zero) >> shift;
+            smooth += sm.count_ones() as usize;
+            sharp += sh.count_ones() as usize;
+            runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
+        }
+
+        (smooth, sharp, runs)
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
 unsafe fn decode_palette_8bpp_row_impl<const STREAM: bool>(
     lut: &[u32; MAX_PALETTE_COLORS],
     packed_row: &[u8],
@@ -2523,5 +2588,12 @@ impl PaletteKernel for Kernel {
         // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
         // and caller upholds `packed_row` and `STREAM` alignment invariants.
         unsafe { decode_palette_8bpp_row_impl::<STREAM>(lut, packed_row, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support;
+        // caller guarantees `row_ptr` is valid for `tw >= 2`.
+        unsafe { scan_bimodal_row_impl(row_ptr, tw) }
     }
 }

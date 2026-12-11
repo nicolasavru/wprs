@@ -108,6 +108,38 @@ const _: () = assert!(SUBTILE_PIXELS * 4 == TILE_PIXELS);
 /// unique RGB colors on a solid background.
 const TEXT_SAFE_DOMINANT_BG_PCT: usize = 35;
 
+/// Maximum per-channel RGB delta `max(|dB|, |dG|, |dR|)` counted as a smooth
+/// adjacent pixel step (flat fill, CSS/desktop gradient, or frosted-glass blur)
+/// in the bimodal text-safe heuristic.
+pub(crate) const BIMODAL_SMOOTH_MAX_DELTA: u8 = 3;
+
+/// Minimum per-channel RGB delta `max(|dB|, |dG|, |dR|)` counted as a sharp
+/// glyph or UI stroke edge in the bimodal text-safe heuristic.
+pub(crate) const BIMODAL_SHARP_MIN_DELTA: u8 = 40;
+
+/// Minimum smooth-step share (%) required for bimodal text-safe classification.
+/// Allows dense monospace text (`~65%` smooth + `~28%` sharp + `~7%` mid) while
+/// rejecting high-contrast random pixel noise (`~50%` smooth).
+const BIMODAL_MIN_SMOOTH_PCT: usize = 60;
+
+/// Minimum sharp-edge share (%) required to distinguish gradient-backed text
+/// from pure smooth gradients with no crisp foreground strokes.
+const BIMODAL_MIN_SHARP_PCT: usize = 1;
+
+/// Maximum mid-range broadband texture share (%) (`4..=39` per-channel delta)
+/// permitted between the smooth and sharp modes.
+const BIMODAL_MAX_MID_PCT: usize = 12;
+
+/// Minimum distinct sharp horizontal edge runs (`sharp[x] && !sharp[x - 1]`) on
+/// a single row to count as a multi-stroke text row, rejecting single object
+/// silhouettes, horizons, 3D spheres, and glossy specular ribbons (`1..=3`
+/// runs/row).
+const BIMODAL_MIN_ROW_EDGE_RUNS: usize = 6;
+
+/// Minimum rows reaching [`BIMODAL_MIN_ROW_EDGE_RUNS`] required to classify a
+/// `Photo` quadrant as bimodal gradient-backed text.
+const BIMODAL_MIN_TEXT_ROWS: usize = 6;
+
 /// Loads one 4-byte `Vec4u8` pixel at `row_ptr.add(x)` as a little-endian
 /// `u32` (`[b, g, r, a]`) in a single unaligned 32-bit load, preventing LLVM
 /// from splitting masked `Xrgb8888` reads into byte + halfword loads.
@@ -119,6 +151,151 @@ unsafe fn load_pixel_le(row_ptr: *const Vec4u8, x: usize) -> u32 {
     // SAFETY: `Vec4u8` is `#[repr(C, packed)]` with size 4 and no padding;
     // caller guarantees `row_ptr.add(x)` is valid for a 4-byte read.
     u32::from_le(unsafe { row_ptr.add(x).cast::<u32>().read_unaligned() })
+}
+
+/// Portable scalar reference for [`PaletteKernel::scan_bimodal_row`]: counts
+/// `(smooth_cnt, sharp_cnt, edge_runs)` over the `tw - 1` horizontal adjacent
+/// pixel pairs in `row_ptr[..tw]`, ignoring byte 3 (alpha / padding).
+///
+/// # Safety
+/// `row_ptr` must be valid for `tw` `Vec4u8` reads (`tw >= 2`).
+#[inline(always)]
+pub(crate) unsafe fn scan_bimodal_row_scalar(
+    row_ptr: *const Vec4u8,
+    tw: usize,
+) -> (usize, usize, usize) {
+    debug_assert!(tw >= 2);
+    // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
+    let mut prev = unsafe { load_pixel_le(row_ptr, 0) };
+    let mut smooth = 0usize;
+    let mut sharp = 0usize;
+    let mut runs = 0usize;
+    let mut prev_sharp = false;
+    for x in 1..tw {
+        // SAFETY: `x < tw` and `row_ptr` is valid for `tw` reads.
+        let cur = unsafe { load_pixel_le(row_ptr, x) };
+        let db = (cur as u8).abs_diff(prev as u8);
+        let dg = ((cur >> 8) as u8).abs_diff((prev >> 8) as u8);
+        let dr = ((cur >> 16) as u8).abs_diff((prev >> 16) as u8);
+        let d = db.max(dg).max(dr);
+        if d <= BIMODAL_SMOOTH_MAX_DELTA {
+            smooth += 1;
+            prev_sharp = false;
+        } else if d >= BIMODAL_SHARP_MIN_DELTA {
+            sharp += 1;
+            if !prev_sharp {
+                runs += 1;
+            }
+            prev_sharp = true;
+        } else {
+            prev_sharp = false;
+        }
+        prev = cur;
+    }
+    (smooth, sharp, runs)
+}
+
+/// Classifies a non-palette, non-dominant-color rect (`HybridScan::Photo`) as
+/// bimodal gradient/frosted-glass text (`true`) vs photographic (`false`).
+///
+/// Crisp text and UI rendered over smooth CSS gradients, blurred translucent
+/// terminals, or multi-band diffs exhibit a bimodal horizontal pixel-delta
+/// distribution: mostly smooth steps (`<= 3`), sparse sharp multi-stroke glyph
+/// edges (`>= 40` across `>= 6` rows of `>= 6` distinct edge runs), and very
+/// little mid-range broadband texture (`4..=39`, `<= 12%`). Monotonic per-row
+/// early bailouts reject textured photos within the first few dozen rows with
+/// exact equivalence to a full-rect scan.
+#[inline(always)]
+pub(crate) fn is_bimodal_text_safe_with<K: PaletteKernel>(
+    kernel: K,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+) -> bool {
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+    if tw < 2 || th < BIMODAL_MIN_TEXT_ROWS {
+        return false;
+    }
+    assert!(x0 + tw <= img.width() && y0 + th <= img.height());
+
+    let stride_px = img.stride();
+    let row_pairs = tw - 1;
+    let n_pairs = th * row_pairs;
+    let min_smooth = (n_pairs * BIMODAL_MIN_SMOOTH_PCT).div_ceil(100);
+    let max_non_smooth = n_pairs - min_smooth;
+    let min_sharp = (n_pairs * BIMODAL_MIN_SHARP_PCT).div_ceil(100);
+    let max_mid = (n_pairs * BIMODAL_MAX_MID_PCT) / 100;
+
+    let mut smooth_cnt = 0usize;
+    let mut sharp_cnt = 0usize;
+    let mut text_rows = 0usize;
+    let mut scanned_pairs = 0usize;
+    let pf_rows = stride_px > tw && stride_px * 4 >= super::prefetch::MIN_PAGE_STRIDE_BYTES;
+
+    // SAFETY: Asserted `x0 + tw <= img.width()` and `y0 + th <= img.height()` above.
+    let mut row_ptr = unsafe { img.row_ptr(y0).add(x0) };
+    for ry in 0..th {
+        if pf_rows && ry + super::prefetch::PHASE_B_ROW_LOOKAHEAD < th {
+            // SAFETY: `y0 + ry + PHASE_B_ROW_LOOKAHEAD < y0 + th <= img.height()` and `x0 + tw <= img.width()`.
+            unsafe {
+                super::prefetch::row_t0(
+                    row_ptr
+                        .add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                        .cast::<u8>(),
+                    tw * 4,
+                );
+            }
+        }
+        // SAFETY: `row_ptr` is valid for `tw >= 2` `Vec4u8` reads.
+        let (row_smooth, row_sharp, row_runs) = unsafe { kernel.scan_bimodal_row(row_ptr, tw) };
+        debug_assert!(row_smooth + row_sharp <= row_pairs);
+        smooth_cnt += row_smooth;
+        sharp_cnt += row_sharp;
+        text_rows += usize::from(row_runs >= BIMODAL_MIN_ROW_EDGE_RUNS);
+        scanned_pairs += row_pairs;
+
+        // Exact monotonic early bailouts: `non_smooth` and `mid = non_smooth - sharp_cnt`
+        // only grow across rows, and `text_rows` can gain at most `th - 1 - ry`.
+        let non_smooth = scanned_pairs - smooth_cnt;
+        if non_smooth > max_non_smooth
+            || non_smooth - sharp_cnt > max_mid
+            || text_rows + (th - 1 - ry) < BIMODAL_MIN_TEXT_ROWS
+        {
+            return false;
+        }
+        if ry + 1 < th {
+            // SAFETY: `y0 + ry + 1 < y0 + th <= img.height()`.
+            row_ptr = unsafe { row_ptr.add(stride_px) };
+        }
+    }
+
+    sharp_cnt >= min_sharp
+}
+
+struct IsBimodalTextSafe<'a> {
+    img: ImagePointer<'a, Vec4u8>,
+    rect: TileRect,
+}
+
+impl WithRowKernel for IsBimodalTextSafe<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn call<K: RowKernel>(self, kernel: K) -> bool {
+        is_bimodal_text_safe_with(kernel, self.img, self.rect)
+    }
+}
+
+/// Dispatches [`is_bimodal_text_safe_with`] out-of-line on `tier`.
+#[inline]
+pub(super) fn is_bimodal_text_safe(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+) -> bool {
+    tier.dispatch_out_of_line(IsBimodalTextSafe { img, rect })
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]

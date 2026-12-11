@@ -33,6 +33,7 @@ use std::arch::aarch64::uint8x16_t;
 use std::arch::aarch64::uint8x16x3_t;
 use std::arch::aarch64::uint8x16x4_t;
 use std::arch::aarch64::uint32x4_t;
+use std::arch::aarch64::vabdq_u8;
 use std::arch::aarch64::vabsq_s8;
 use std::arch::aarch64::vadd_u8;
 use std::arch::aarch64::vaddq_u8;
@@ -46,6 +47,7 @@ use std::arch::aarch64::vandq_u8;
 use std::arch::aarch64::vandq_u32;
 use std::arch::aarch64::vbslq_u32;
 use std::arch::aarch64::vceqq_u32;
+use std::arch::aarch64::vceqzq_u32;
 use std::arch::aarch64::vcombine_u8;
 use std::arch::aarch64::vdup_n_u8;
 use std::arch::aarch64::vdupq_laneq_u8;
@@ -74,6 +76,7 @@ use std::arch::aarch64::vorrq_u8;
 use std::arch::aarch64::vorrq_u32;
 use std::arch::aarch64::vpadalq_u16;
 use std::arch::aarch64::vpaddlq_u8;
+use std::arch::aarch64::vqsubq_u8;
 use std::arch::aarch64::vqtbl1q_u8;
 use std::arch::aarch64::vreinterpretq_s8_u8;
 use std::arch::aarch64::vreinterpretq_s32_u32;
@@ -93,6 +96,7 @@ use std::arch::aarch64::vst4_u8;
 use std::arch::aarch64::vst4q_u8;
 use std::arch::aarch64::vsub_u8;
 use std::arch::aarch64::vsubq_u8;
+use std::arch::aarch64::vsubq_u32;
 use std::arch::aarch64::vtstq_u8;
 use std::arch::aarch64::vtstq_u32;
 use std::arch::aarch64::vuzp1q_u32;
@@ -110,6 +114,8 @@ use crate::buffer_pointer::BufferPointer;
 use crate::filtering::AosKernel;
 use crate::filtering::PaletteKernel;
 use crate::filtering::RowDiffKernel;
+use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
+use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
 use crate::filtering::palette::PaletteLut4;
 use crate::filtering::palette::decode_palette_1bpp_scalar;
@@ -117,6 +123,7 @@ use crate::filtering::palette::decode_palette_2bpp_scalar;
 use crate::filtering::palette::decode_palette_4bpp_scalar;
 use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
+use crate::filtering::palette::scan_bimodal_row_scalar;
 use crate::serialization::framing::packed_palette_indices_len;
 use crate::vec4u8::Vec4u8;
 
@@ -1208,6 +1215,61 @@ impl PaletteKernel for Kernel {
         }
         if lim < tw {
             decode_palette_8bpp_scalar(lut, &packed_row[lim..], &mut dst[lim..]);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
+        if tw < 5 {
+            // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
+            return unsafe { scan_bimodal_row_scalar(row_ptr, tw) };
+        }
+        // SAFETY: NEON is mandatory on AArch64; `tw >= 5` guarantees every
+        // 4-pixel (`16 B`) load at `x - 1` and `x` (`1 <= x <= tw - 4`) stays
+        // strictly inside `[0..tw)`.
+        unsafe {
+            let mask_rgb = vreinterpretq_u8_u32(vdupq_n_u32(0x00FF_FFFF));
+            let v_smooth = vdupq_n_u8(BIMODAL_SMOOTH_MAX_DELTA);
+            let v_sharp_m1 = vdupq_n_u8(BIMODAL_SHARP_MIN_DELTA - 1);
+            let lane_bits = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+            let mut v_smooth_acc = vdupq_n_u32(0);
+
+            let mut sharp = 0usize;
+            let mut runs = 0usize;
+            let mut prev_sharp = 0u32;
+            let mut x = 1usize;
+
+            while x + 4 <= tw {
+                let a = vld1q_u8(row_ptr.add(x - 1).cast::<u8>());
+                let b = vld1q_u8(row_ptr.add(x).cast::<u8>());
+                let diff = vandq_u8(vabdq_u8(a, b), mask_rgb);
+                let sm_lane = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_smooth)));
+                v_smooth_acc = vsubq_u32(v_smooth_acc, sm_lane);
+                let not_sh = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_sharp_m1)));
+                let sh = vaddvq_u32(vandq_u32(not_sh, lane_bits)) ^ 0xF;
+                sharp += sh.count_ones() as usize;
+                runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
+                prev_sharp = sh >> 3;
+                x += 4;
+            }
+
+            let mut smooth = vaddvq_u32(v_smooth_acc) as usize;
+
+            if x < tw {
+                let shift = 4 - (tw - x);
+                let a = vld1q_u8(row_ptr.add(tw - 5).cast::<u8>());
+                let b = vld1q_u8(row_ptr.add(tw - 4).cast::<u8>());
+                let diff = vandq_u8(vabdq_u8(a, b), mask_rgb);
+                let sm_lane = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_smooth)));
+                let sm = vaddvq_u32(vandq_u32(sm_lane, lane_bits)) >> shift;
+                let not_sh = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_sharp_m1)));
+                let sh = (vaddvq_u32(vandq_u32(not_sh, lane_bits)) ^ 0xF) >> shift;
+                smooth += sm.count_ones() as usize;
+                sharp += sh.count_ones() as usize;
+                runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
+            }
+
+            (smooth, sharp, runs)
         }
     }
 }

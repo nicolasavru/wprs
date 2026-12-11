@@ -34,6 +34,7 @@ use crate::filtering::palette::decode_palette_2bpp_scalar;
 use crate::filtering::palette::decode_palette_4bpp_scalar;
 use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
+use crate::filtering::palette::scan_bimodal_row_scalar;
 use crate::filtering::palette::validate_palette_indices_scalar;
 use crate::filtering::scroll;
 use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
@@ -615,6 +616,12 @@ impl PaletteKernel for ScalarKernel {
         dst: &mut [MaybeUninit<Vec4u8>],
     ) {
         decode_palette_8bpp_scalar(lut, packed_row, dst);
+    }
+
+    #[inline(always)]
+    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
+        // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
+        unsafe { scan_bimodal_row_scalar(row_ptr, tw) }
     }
 }
 

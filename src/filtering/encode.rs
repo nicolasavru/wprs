@@ -31,6 +31,7 @@ use crate::filtering::RowKernel;
 use crate::filtering::arch;
 use crate::filtering::arch::WithRowKernel;
 use crate::filtering::ensure_len;
+use crate::filtering::palette;
 use crate::filtering::palette::HybridScan;
 use crate::filtering::palette::SUBTILE_PIXELS;
 use crate::filtering::phase_a::BaseScanEntry;
@@ -654,13 +655,17 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     }
 
     // Non-splittable (`<= 128x128`): single-pass fused palette + text-safe
-    // classification — never scans pixels twice on overflow.
+    // classification — never scans pixels twice on overflow. Bimodal gradient
+    // text detection runs out-of-line only on `Photo` rects about to hit JPEG.
     if tw <= SUBTILE_W && th <= SUBTILE_H {
-        let scan = if HAS_ALPHA && !meta.tile.all_opaque {
+        let mut scan = if HAS_ALPHA && !meta.tile.all_opaque {
             state.palette.scan_hybrid_leaf::<true>(img, rect)
         } else {
             state.palette.scan_hybrid_leaf::<false>(img, rect)
         };
+        if scan == HybridScan::Photo && palette::is_bimodal_text_safe(tier, img, rect) {
+            scan = HybridScan::TextSafeNoPalette;
+        }
         return TilePayload::Leaf(match scan {
             HybridScan::Solid(px) => LeafPayload::Solid(px),
             HybridScan::Palette { n_colors } => {
@@ -758,13 +763,16 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
             text_safe_count += 1;
             continue;
         }
-        let scan = if HAS_ALPHA && !qmeta.all_opaque {
+        let mut scan = if HAS_ALPHA && !qmeta.all_opaque {
             state.palette.scan_hybrid_quadrant::<true>(q, img, quads[q])
         } else {
             state
                 .palette
                 .scan_hybrid_quadrant::<false>(q, img, quads[q])
         };
+        if scan == HybridScan::Photo && palette::is_bimodal_text_safe(tier, img, quads[q]) {
+            scan = HybridScan::TextSafeNoPalette;
+        }
         scans[q] = scan;
         text_safe_count += usize::from(scan.is_text_safe());
     }

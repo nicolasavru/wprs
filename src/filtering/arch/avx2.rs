@@ -19,6 +19,7 @@ use std::arch::x86_64::__m128i;
 use std::arch::x86_64::__m256i;
 use std::arch::x86_64::_mm_abs_epi8;
 use std::arch::x86_64::_mm_add_epi8;
+use std::arch::x86_64::_mm_add_epi32;
 use std::arch::x86_64::_mm_add_epi64;
 use std::arch::x86_64::_mm_alignr_epi8;
 use std::arch::x86_64::_mm_blend_epi32;
@@ -62,6 +63,8 @@ use std::arch::x86_64::_mm256_extracti128_si256;
 use std::arch::x86_64::_mm256_loadu_si256;
 use std::arch::x86_64::_mm256_madd_epi16;
 use std::arch::x86_64::_mm256_maddubs_epi16;
+use std::arch::x86_64::_mm256_max_epu8;
+use std::arch::x86_64::_mm256_min_epu8;
 use std::arch::x86_64::_mm256_movemask_epi8;
 use std::arch::x86_64::_mm256_movemask_ps;
 use std::arch::x86_64::_mm256_mul_epu32;
@@ -91,6 +94,8 @@ use std::arch::x86_64::_mm256_srlv_epi32;
 use std::arch::x86_64::_mm256_storeu_si256;
 use std::arch::x86_64::_mm256_stream_si256;
 use std::arch::x86_64::_mm256_sub_epi8;
+use std::arch::x86_64::_mm256_sub_epi32;
+use std::arch::x86_64::_mm256_subs_epu8;
 use std::arch::x86_64::_mm256_testz_si256;
 use std::arch::x86_64::_mm256_unpackhi_epi8;
 use std::arch::x86_64::_mm256_unpackhi_epi16;
@@ -108,6 +113,8 @@ use crate::buffer_pointer::BufferPointer;
 use crate::filtering::AosKernel;
 use crate::filtering::PaletteKernel;
 use crate::filtering::RowDiffKernel;
+use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
+use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
 use crate::filtering::palette::PaletteLut4;
 use crate::filtering::palette::decode_palette_1bpp_scalar;
@@ -115,6 +122,7 @@ use crate::filtering::palette::decode_palette_2bpp_scalar;
 use crate::filtering::palette::decode_palette_4bpp_scalar;
 use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
+use crate::filtering::palette::scan_bimodal_row_scalar;
 use crate::filtering::phase_a::ActiveRowBandCtx;
 use crate::filtering::phase_a::QuadBbox;
 use crate::filtering::tile_hash;
@@ -2221,6 +2229,75 @@ unsafe fn decode_palette_4bpp_row_impl<const STREAM: bool>(
 
 #[target_feature(enable = "avx2")]
 #[inline]
+unsafe fn scan_bimodal_row_impl(row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
+    debug_assert!(tw >= 2);
+    if tw < 9 {
+        // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
+        return unsafe { scan_bimodal_row_scalar(row_ptr, tw) };
+    }
+    // SAFETY: Caller guarantees AVX2 and `row_ptr` valid for `tw >= 9`
+    // pixels; every 8-pixel (`32 B`) load at `x - 1` and `x`
+    // (`1 <= x <= tw - 8`) stays strictly inside `[0..tw)`.
+    unsafe {
+        let mask_rgb = _mm256_set1_epi32(0x00FF_FFFF);
+        let v_smooth = _mm256_set1_epi8(BIMODAL_SMOOTH_MAX_DELTA.cast_signed());
+        let v_sharp_m1 = _mm256_set1_epi8((BIMODAL_SHARP_MIN_DELTA - 1).cast_signed());
+        let zero = _mm256_setzero_si256();
+        let mut v_smooth_acc = zero;
+
+        let mut sharp = 0usize;
+        let mut runs = 0usize;
+        let mut prev_sharp = 0u32;
+        let mut x = 1usize;
+
+        while x + 8 <= tw {
+            let a = _mm256_loadu_si256(row_ptr.add(x - 1).cast::<__m256i>());
+            let b = _mm256_loadu_si256(row_ptr.add(x).cast::<__m256i>());
+            let diff = _mm256_and_si256(
+                _mm256_sub_epi8(_mm256_max_epu8(a, b), _mm256_min_epu8(a, b)),
+                mask_rgb,
+            );
+            let sm_lane = _mm256_cmpeq_epi32(_mm256_subs_epu8(diff, v_smooth), zero);
+            v_smooth_acc = _mm256_sub_epi32(v_smooth_acc, sm_lane);
+            let not_sh = _mm256_cmpeq_epi32(_mm256_subs_epu8(diff, v_sharp_m1), zero);
+            let sh = _mm256_movemask_ps(_mm256_castsi256_ps(not_sh)).cast_unsigned() ^ 0xFF;
+            sharp += sh.count_ones() as usize;
+            runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
+            prev_sharp = sh >> 7;
+            x += 8;
+        }
+
+        let lo = _mm256_castsi256_si128(v_smooth_acc);
+        let hi = _mm256_extracti128_si256::<1>(v_smooth_acc);
+        let sum4 = _mm_add_epi32(lo, hi);
+        let sum2 = _mm_add_epi32(sum4, _mm_srli_si128::<8>(sum4));
+        let sum1 = _mm_add_epi32(sum2, _mm_srli_si128::<4>(sum2));
+        let mut smooth = _mm_cvtsi128_si32(sum1).cast_unsigned() as usize;
+
+        if x < tw {
+            let shift = 8 - (tw - x);
+            let a = _mm256_loadu_si256(row_ptr.add(tw - 9).cast::<__m256i>());
+            let b = _mm256_loadu_si256(row_ptr.add(tw - 8).cast::<__m256i>());
+            let diff = _mm256_and_si256(
+                _mm256_sub_epi8(_mm256_max_epu8(a, b), _mm256_min_epu8(a, b)),
+                mask_rgb,
+            );
+            let sm_lane = _mm256_cmpeq_epi32(_mm256_subs_epu8(diff, v_smooth), zero);
+            let sm = _mm256_movemask_ps(_mm256_castsi256_ps(sm_lane)).cast_unsigned() >> shift;
+            let not_sh = _mm256_cmpeq_epi32(_mm256_subs_epu8(diff, v_sharp_m1), zero);
+            let sh =
+                (_mm256_movemask_ps(_mm256_castsi256_ps(not_sh)).cast_unsigned() ^ 0xFF) >> shift;
+            smooth += sm.count_ones() as usize;
+            sharp += sh.count_ones() as usize;
+            runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
+        }
+
+        (smooth, sharp, runs)
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
 unsafe fn decode_palette_8bpp_row_impl<const STREAM: bool>(
     lut: &[u32; MAX_PALETTE_COLORS],
     packed_row: &[u8],
@@ -2328,5 +2405,11 @@ impl PaletteKernel for Kernel {
         // SAFETY: `self` witnesses `avx2` support, and caller upholds
         // `packed_row` and `STREAM` alignment invariants.
         unsafe { decode_palette_8bpp_row_impl::<STREAM>(lut, packed_row, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
+        // SAFETY: `self` witnesses `avx2` support; caller guarantees `row_ptr` is valid for `tw >= 2`.
+        unsafe { scan_bimodal_row_impl(row_ptr, tw) }
     }
 }
