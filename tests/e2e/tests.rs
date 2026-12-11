@@ -51,6 +51,7 @@ use wprs::client::ClientOptions;
 use wprs::client::HOST_FRAME_WITHHELD_THRESHOLD;
 use wprs::client::HeartbeatTickAction;
 use wprs::selection::DataControlProtocol;
+use wprs::serialization::CompressionMode;
 use wprs::serialization::geometry::Rectangle as WireRectangle;
 use wprs::serialization::wayland::BufferFormat;
 use wprs::serialization::wayland::ContentType;
@@ -341,6 +342,154 @@ fn e2e_surface_commits_lossless_and_partial_damage() {
     assert_eq!(
         host_snap3.pixels, frame1,
         "Frame 3 switchback pixel mismatch.",
+    );
+}
+
+fn assert_hybrid_frame_matches(
+    got: &[u8],
+    expected: &[u8],
+    width: usize,
+    height: usize,
+    ui_split_x: usize,
+    label: &str,
+) {
+    assert_eq!(
+        got.len(),
+        expected.len(),
+        "{label}: buffer length mismatch."
+    );
+
+    let mut photo_abs_err: u64 = 0;
+    let mut photo_channels: u64 = 0;
+    let mut photo_max_err: u8 = 0;
+
+    for y in 0..height {
+        for x in 0..width {
+            let off = (y * width + x) * 4;
+            if x >= ui_split_x {
+                assert_eq!(
+                    &got[off..off + 4],
+                    &expected[off..off + 4],
+                    "{label}: text-safe UI pixel mismatch at ({x}, {y}).",
+                );
+            } else {
+                // Alpha must stay strictly lossless even in Hybrid TurboJPEG tiles.
+                assert_eq!(
+                    got[off + 3],
+                    expected[off + 3],
+                    "{label}: alpha channel mismatch at ({x}, {y}).",
+                );
+                for ch in 0..3 {
+                    let diff = got[off + ch].abs_diff(expected[off + ch]);
+                    photo_abs_err += u64::from(diff);
+                    photo_channels += 1;
+                    photo_max_err = photo_max_err.max(diff);
+                }
+            }
+        }
+    }
+
+    let mean_err = photo_abs_err as f64 / photo_channels.max(1) as f64;
+    assert!(
+        mean_err <= 8.0 && photo_max_err <= 40,
+        "{label}: Hybrid photo error too high (mean={mean_err:.2}, max={photo_max_err}).",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_surface_commits_hybrid_textsafe_and_incremental() {
+    let options = ClientOptions {
+        compression_mode: CompressionMode::hybrid_default(),
+        ..ClientOptions::default()
+    };
+    let mut h = E2eHarness::new("hybrid-pixels", options);
+
+    let (w, h_px, ui_split_x) = (384usize, 384usize, 256usize);
+    let frame1 = make_mixed_frame(w, h_px, ui_split_x, 3);
+
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Hybrid Test Window",
+        "org.wprs.e2e.hybrid",
+        Some(ClientDecoMode::ClientSide),
+        w as i32,
+        h_px as i32,
+        &frame1,
+    );
+
+    let host_frame1 = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Host hybrid frame 1 missing.")
+        .pixels
+        .clone();
+    assert_hybrid_frame_matches(&host_frame1, &frame1, w, h_px, ui_split_x, "Hybrid frame 1");
+    assert_ne!(
+        host_frame1, frame1,
+        "Hybrid frame 1 photo region should exercise lossy TurboJPEG encoding.",
+    );
+
+    // Frame 2: incremental partial damage update inside the text-safe UI region (`x >= ui_split_x`).
+    let mut frame2 = frame1.clone();
+    patch_ui_rect(
+        &mut frame2,
+        w,
+        ui_split_x + 16,
+        64,
+        96,
+        80,
+        [0x18, 0x20, 0x28, 0xFF],
+        [0xFA, 0xF8, 0xF4, 0xFF],
+    );
+    let _buf2 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        ((ui_split_x + 16) as i32, 64, 96, 80),
+        &frame2,
+        2,
+    );
+    let host_frame2 = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Host hybrid frame 2 missing.")
+        .pixels
+        .clone();
+    assert_hybrid_frame_matches(&host_frame2, &frame2, w, h_px, ui_split_x, "Hybrid frame 2");
+    // Untouched photo region (`x < ui_split_x`) must match Frame 1 bit-for-bit (zero generation loss).
+    for y in 0..h_px {
+        let row_start = y * w * 4;
+        let row_end = (y * w + ui_split_x) * 4;
+        assert_eq!(
+            &host_frame2[row_start..row_end],
+            &host_frame1[row_start..row_end],
+            "Hybrid frame 2 untouched photo row {y} drifted.",
+        );
+    }
+
+    // Reconnecting with a default lossless client resets `wprsd`'s session
+    // compression mode back to bit-exact lossless.
+    h.disconnect_client();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd detaches hybrid client", |h| {
+        !h.server.state().serializer.other_end_connected()
+    });
+    h.reconnect_client_on_fresh_host(ClientOptions::default());
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh lossless host receives bit-exact resynced buffer",
+        |h| h.host.toplevel_count() == 1 && h.host.toplevel_buffer(0).is_some(),
+    );
+    let lossless_resync = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Lossless resync buffer missing.")
+        .pixels
+        .clone();
+    assert_eq!(
+        lossless_resync, frame2,
+        "Reconnecting a lossless client must reset session compression mode to bit-exact Lossless.",
     );
 }
 
@@ -1778,9 +1927,7 @@ fn e2e_disconnect_and_reconnect_resyncs_toplevel_subsurface_and_input() {
 
     // Connect a brand-new `wprsc` instance to the SAME `wprsd` socket against a
     // fresh `MockHost`.
-    h.reconnect_client_on_fresh_host(ClientOptions {
-        title_prefix: String::new(),
-    });
+    h.reconnect_client_on_fresh_host(ClientOptions::default());
 
     h.pump_until(
         DEFAULT_TIMEOUT,
@@ -2212,12 +2359,7 @@ fn e2e_initial_window_geometry_atomic_and_configure_bounds() {
     let mut fresh_host = MockHost::new();
     fresh_host.set_initial_toplevel_bounds(Some((1600, 900)));
     fresh_host.set_ignore_unmapped_window_geometry(true);
-    h.reconnect_client_on_host(
-        ClientOptions {
-            title_prefix: String::new(),
-        },
-        fresh_host,
-    );
+    h.reconnect_client_on_host(ClientOptions::default(), fresh_host);
 
     h.pump_until(
         DEFAULT_TIMEOUT,
@@ -8042,6 +8184,7 @@ fn e2e_wp_alpha_modifier_v1_noop_when_host_lacks_global() {
 fn e2e_xdg_toplevel_tag_v1_roundtrip_pre_commit_live_clear_destroy_and_reconnect() {
     let options = ClientOptions {
         title_prefix: "[remote] ".to_string(),
+        ..ClientOptions::default()
     };
     let mut h = E2eHarness::with_mock_host(
         "toplevel-tag-v1-roundtrip",
@@ -8206,6 +8349,7 @@ fn e2e_xdg_toplevel_tag_v1_roundtrip_pre_commit_live_clear_destroy_and_reconnect
     h.reconnect_client_on_host(
         ClientOptions {
             title_prefix: "[remote] ".to_string(),
+            ..ClientOptions::default()
         },
         MockHost::with_toplevel_tag(true),
     );

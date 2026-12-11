@@ -69,7 +69,9 @@ pub mod wayland;
 pub mod xdg_shell;
 
 use framing::CompressedTileStream;
+pub use framing::CompressionMode;
 use framing::Framed;
+pub use framing::JpegSubsamp;
 use framing::ObjectCompressor;
 use framing::ObjectDecompressor;
 use framing::StreamingCompressedTiles;
@@ -145,6 +147,7 @@ pub enum Event {
         seq: u64,
     },
     SessionLocked(bool),
+    SetCompressionMode(CompressionMode),
 }
 
 const CHANNEL_SIZE: usize = 1024;

@@ -34,7 +34,7 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev dmz-cursor-theme
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev dmz-cursor-theme cmake nasm
       - run: cargo test --all-features
       - name: Test non-AVX2 x86 SIMD backends
         run: |
@@ -60,7 +60,7 @@ jobs:
           toolchain: nightly
           components: miri
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
       - run: cargo +nightly miri test
 
   rustfmt:
@@ -90,7 +90,7 @@ jobs:
           toolchain: nightly
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
       - run: cargo +nightly clippy --all-targets -- -D warnings
       - name: Lint non-AVX2 x86 SIMD backends
         run: |
@@ -112,7 +112,7 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev dmz-cursor-theme
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev dmz-cursor-theme cmake
       - run: cargo test --all-features
 
   clippy-aarch64:
@@ -128,7 +128,7 @@ jobs:
           toolchain: nightly
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake
       - run: cargo +nightly clippy --all-targets -- -D warnings
 
   deny:

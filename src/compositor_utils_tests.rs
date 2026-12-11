@@ -1007,7 +1007,12 @@ mod sigbus_tests {
                     stride: spec.stride,
                     format: crate::serialization::wayland::BufferFormat::Xrgb8888,
                 };
-                filtering::filter_and_compress(data, meta, &mut comp)
+                filtering::filter_and_compress(
+                    data,
+                    meta,
+                    crate::serialization::CompressionMode::Lossless,
+                    &mut comp,
+                )
             });
             assert!(matches!(res, Err(BufferAccessError::BadMap)));
             assert_eq!(

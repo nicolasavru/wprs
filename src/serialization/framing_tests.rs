@@ -312,31 +312,38 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
     let opaque_tiles = [
         CompressedTile {
             tile_idx: 0,
-            payload: TilePayload::Solid([10, 20, 30, 0xFF]),
+            payload: TilePayload::Leaf(LeafPayload::Solid([10, 20, 30, 0xFF])),
         },
         CompressedTile {
             tile_idx: 0,
-            payload: TilePayload::Palette {
+            payload: TilePayload::Leaf(LeafPayload::Palette {
                 has_alpha: false,
                 palette: vec![1, 2, 3, 4, 5, 6],
                 data: EncodedBytes::Uncompressed(vec![0x5A, 0x05]),
-            },
+            }),
         },
         CompressedTile {
             tile_idx: 0,
-            payload: TilePayload::Palette {
+            payload: TilePayload::Leaf(LeafPayload::Palette {
                 has_alpha: false,
                 palette: vec![1; 17 * 3],
                 data: EncodedBytes::Zstd(vec![9, 8, 7]),
-            },
+            }),
         },
         CompressedTile {
             tile_idx: 0,
-            payload: TilePayload::AosZstd {
+            payload: TilePayload::Leaf(LeafPayload::AosZstd {
                 predictors: vec![0b00_10_01_00],
                 color: EncodedBytes::Uncompressed(vec![7u8; 4 * 3 * 3]),
                 alpha: AlphaChannel::Omitted,
-            },
+            }),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                alpha: AlphaChannel::Omitted,
+            }),
         },
     ];
     for tile in &opaque_tiles {
@@ -352,39 +359,60 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
     let translucent_tiles = [
         CompressedTile {
             tile_idx: 0,
-            payload: TilePayload::Solid([10, 20, 30, 0x80]),
+            payload: TilePayload::Leaf(LeafPayload::Solid([10, 20, 30, 0x80])),
         },
         CompressedTile {
             tile_idx: 0,
-            payload: TilePayload::Palette {
+            payload: TilePayload::Leaf(LeafPayload::Palette {
                 has_alpha: true,
                 palette: vec![1, 2, 3, 0x40, 4, 5, 6, 0xFF],
                 data: EncodedBytes::Uncompressed(vec![0x5A, 0x05]),
-            },
+            }),
         },
         CompressedTile {
             tile_idx: 0,
-            payload: TilePayload::AosZstd {
+            payload: TilePayload::Leaf(LeafPayload::AosZstd {
                 predictors: vec![0],
                 color: EncodedBytes::Zstd(vec![1, 2, 3, 4]),
                 alpha: AlphaChannel::Constant(0x80),
-            },
+            }),
         },
         CompressedTile {
             tile_idx: 0,
-            payload: TilePayload::AosZstd {
+            payload: TilePayload::Leaf(LeafPayload::AosZstd {
                 predictors: vec![0],
                 color: EncodedBytes::Zstd(vec![1, 2, 3, 4]),
                 alpha: AlphaChannel::Uncompressed(vec![0x55; 12]),
-            },
+            }),
         },
         CompressedTile {
             tile_idx: 0,
-            payload: TilePayload::AosZstd {
+            payload: TilePayload::Leaf(LeafPayload::AosZstd {
                 predictors: vec![0],
                 color: EncodedBytes::Zstd(vec![1, 2, 3, 4]),
                 alpha: AlphaChannel::Zstd(vec![5, 6]),
-            },
+            }),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                data: vec![0xFF, 0xD8, 0xAA, 0xFF, 0xD9],
+                alpha: AlphaChannel::Constant(0x80),
+            }),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                data: vec![0xFF, 0xD8, 0xBB, 0xFF, 0xD9],
+                alpha: AlphaChannel::Uncompressed(vec![0x42; 12]),
+            }),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                data: vec![0xFF, 0xD8, 0xCC, 0xFF, 0xD9],
+                alpha: AlphaChannel::Zstd(vec![7, 8, 9]),
+            }),
         },
     ];
     for tile in &translucent_tiles {
@@ -498,15 +526,15 @@ fn test_streaming_compressed_tiles_and_errors() {
     };
     let tile0 = CompressedTile {
         tile_idx: 0,
-        payload: TilePayload::Solid([1, 2, 3, 0xFF]),
+        payload: TilePayload::Leaf(LeafPayload::Solid([1, 2, 3, 0xFF])),
     };
     let tile1 = CompressedTile {
         tile_idx: 1,
-        payload: TilePayload::AosZstd {
+        payload: TilePayload::Leaf(LeafPayload::AosZstd {
             predictors: vec![0, 0],
             color: EncodedBytes::Zstd(vec![1, 2, 3, 4, 5]),
             alpha: AlphaChannel::Omitted,
-        },
+        }),
     };
     assert_eq!(
         CompressedTiles {
@@ -636,27 +664,27 @@ fn test_streaming_compressed_tiles_and_errors() {
     let pred_len = 256usize.div_ceil(4);
     let large0 = CompressedTile {
         tile_idx: 0,
-        payload: TilePayload::AosZstd {
+        payload: TilePayload::Leaf(LeafPayload::AosZstd {
             predictors: vec![0; pred_len],
             color: EncodedBytes::Zstd(vec![0xAA; half_cap - pred_len]),
             alpha: AlphaChannel::Omitted,
-        },
+        }),
     };
     let large1 = CompressedTile {
         tile_idx: 1,
-        payload: TilePayload::AosZstd {
+        payload: TilePayload::Leaf(LeafPayload::AosZstd {
             predictors: vec![0; pred_len],
             color: EncodedBytes::Zstd(vec![0xBB; half_cap - pred_len]),
             alpha: AlphaChannel::Omitted,
-        },
+        }),
     };
     let small2 = CompressedTile {
         tile_idx: 2,
-        payload: TilePayload::Solid([5, 6, 7, 0xFF]),
+        payload: TilePayload::Leaf(LeafPayload::Solid([5, 6, 7, 0xFF])),
     };
     let small3 = CompressedTile {
         tile_idx: 3,
-        payload: TilePayload::Solid([8, 9, 10, 0xFF]),
+        payload: TilePayload::Leaf(LeafPayload::Solid([8, 9, 10, 0xFF])),
     };
     assert_eq!(
         large0.compressed_len() + large1.compressed_len(),
@@ -875,4 +903,275 @@ fn test_object_compressor_roundtrip_and_errors() {
             .read_framed_with(&mut bad_tag.as_slice(), |_| Ok(()))
             .is_err()
     );
+}
+
+#[test]
+fn test_compression_mode_and_jpeg_subsamp() {
+    assert_eq!(JpegSubsamp::default(), JpegSubsamp::Sub444);
+    assert_eq!(CompressionMode::default(), CompressionMode::Lossless);
+    assert_eq!(
+        CompressionMode::hybrid_default(),
+        CompressionMode::Hybrid {
+            quality: 90,
+            subsamp: JpegSubsamp::Sub444,
+        }
+    );
+
+    for (s, subsamp, tj) in [
+        ("444", JpegSubsamp::Sub444, turbojpeg::Subsamp::None),
+        ("422", JpegSubsamp::Sub422, turbojpeg::Subsamp::Sub2x1),
+        ("420", JpegSubsamp::Sub420, turbojpeg::Subsamp::Sub2x2),
+    ] {
+        assert_eq!(JpegSubsamp::from_str(s).unwrap(), subsamp);
+        assert_eq!(subsamp.to_string(), s);
+        assert_eq!(turbojpeg::Subsamp::from(subsamp), tj);
+    }
+    for bad in ["", "411", "440", "gray", "Sub444"] {
+        assert!(JpegSubsamp::from_str(bad).is_err());
+    }
+
+    assert!(CompressionMode::Lossless.validate().is_ok());
+    assert!(CompressionMode::hybrid_default().validate().is_ok());
+    assert!(
+        CompressionMode::Hybrid {
+            quality: 1,
+            subsamp: JpegSubsamp::Sub420,
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        CompressionMode::Hybrid {
+            quality: 100,
+            subsamp: JpegSubsamp::Sub422,
+        }
+        .validate()
+        .is_ok()
+    );
+    for bad_q in [0u8, 101, 255] {
+        assert!(
+            CompressionMode::Hybrid {
+                quality: bad_q,
+                subsamp: JpegSubsamp::Sub444,
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn test_jpeg_and_split_framing_and_bounds() {
+    let tr = |x, y, w, h| TileRect { x, y, w, h };
+    let parent_256 = tr(256, 0, 256, 256);
+    let parent_256x128 = tr(0, 256, 256, 128);
+    let small_128 = tr(0, 0, 128, 128);
+
+    // 4-quadrant Split roundtrip (mixed Solid + Palette + AosZstd + Jpeg).
+    let split4 = CompressedTile {
+        tile_idx: 0,
+        payload: TilePayload::Split(vec![
+            SubTile {
+                rect: tr(256, 0, 128, 128),
+                payload: LeafPayload::Solid([1, 2, 3, 0xFF]),
+            },
+            SubTile {
+                rect: tr(384, 0, 128, 128),
+                payload: LeafPayload::Jpeg {
+                    data: vec![0xFF, 0xD8, 0x01, 0xFF, 0xD9],
+                    alpha: AlphaChannel::Omitted,
+                },
+            },
+            SubTile {
+                rect: tr(256, 128, 128, 128),
+                payload: LeafPayload::Palette {
+                    has_alpha: false,
+                    palette: vec![10, 20, 30, 40, 50, 60],
+                    data: EncodedBytes::Zstd(vec![1, 2, 3]),
+                },
+            },
+            SubTile {
+                rect: tr(384, 128, 128, 128),
+                payload: LeafPayload::Jpeg {
+                    data: vec![0xFF, 0xD8, 0x02, 0xFF, 0xD9],
+                    alpha: AlphaChannel::Constant(0x80),
+                },
+            },
+        ]),
+    };
+    let mut wire = Vec::new();
+    split4.write_framed(parent_256, true, &mut wire).unwrap();
+    // Translucent sub-tile fails on Xrgb8888 (both write and read).
+    assert!(
+        split4
+            .write_framed(parent_256, false, &mut Vec::new())
+            .is_err()
+    );
+    assert!(CompressedTile::read_framed(&[parent_256], false, &mut wire.as_slice()).is_err());
+    let decoded = CompressedTile::read_framed(&[parent_256], true, &mut wire.as_slice()).unwrap();
+    assert_eq!(decoded, split4);
+
+    // 2-quadrant Split on `256x128` roundtrip.
+    let split2 = CompressedTile {
+        tile_idx: 0,
+        payload: TilePayload::Split(vec![
+            SubTile {
+                rect: tr(0, 256, 128, 128),
+                payload: LeafPayload::Solid([9, 8, 7, 0xFF]),
+            },
+            SubTile {
+                rect: tr(128, 256, 128, 128),
+                payload: LeafPayload::Jpeg {
+                    data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                    alpha: AlphaChannel::Omitted,
+                },
+            },
+        ]),
+    };
+    let mut wire2 = Vec::new();
+    split2
+        .write_framed(parent_256x128, false, &mut wire2)
+        .unwrap();
+    assert_eq!(
+        CompressedTile::read_framed(&[parent_256x128], false, &mut wire2.as_slice()).unwrap(),
+        split2
+    );
+
+    // Oversized JPEG length (`max_jpeg_bytes + 1`) rejected BEFORE reading/allocating payload.
+    let small_px = small_128.checked_pixels().unwrap();
+    let over_jpeg = max_jpeg_bytes(small_px) + 1;
+    let mut bad_jpeg_wire = Vec::new();
+    0u32.framed_write(&mut bad_jpeg_wire).unwrap();
+    u8::from(PayloadTag::JpegOpaque)
+        .framed_write(&mut bad_jpeg_wire)
+        .unwrap();
+    over_jpeg.framed_write(&mut bad_jpeg_wire).unwrap();
+    let hdr_len = bad_jpeg_wire.len();
+    bad_jpeg_wire.resize(hdr_len + 16, 0xCD);
+    let mut rdr = bad_jpeg_wire.as_slice();
+    assert!(CompressedTile::read_framed(&[small_128], false, &mut rdr).is_err());
+    assert_eq!(rdr.len(), 16);
+
+    // Empty JPEG payload rejected on both write and read.
+    let empty_jpeg = CompressedTile {
+        tile_idx: 0,
+        payload: TilePayload::Leaf(LeafPayload::Jpeg {
+            data: Vec::new(),
+            alpha: AlphaChannel::Omitted,
+        }),
+    };
+    assert!(
+        empty_jpeg
+            .write_framed(small_128, false, &mut Vec::new())
+            .is_err()
+    );
+    let mut empty_jpeg_wire = Vec::new();
+    0u32.framed_write(&mut empty_jpeg_wire).unwrap();
+    u8::from(PayloadTag::JpegOpaque)
+        .framed_write(&mut empty_jpeg_wire)
+        .unwrap();
+    0u32.framed_write(&mut empty_jpeg_wire).unwrap();
+    assert!(
+        CompressedTile::read_framed(&[small_128], false, &mut empty_jpeg_wire.as_slice()).is_err()
+    );
+
+    // Split on non-splittable `<= 128x128` tile rejected before reading count.
+    let mut nonsplit_wire = Vec::new();
+    0u32.framed_write(&mut nonsplit_wire).unwrap();
+    u8::from(PayloadTag::Split)
+        .framed_write(&mut nonsplit_wire)
+        .unwrap();
+    2u8.framed_write(&mut nonsplit_wire).unwrap();
+    let mut rdr = nonsplit_wire.as_slice();
+    assert!(CompressedTile::read_framed(&[small_128], false, &mut rdr).is_err());
+    assert_eq!(rdr.len(), 1);
+
+    // Invalid Split count (`0`, `1`, `5`) rejected BEFORE reading sub-tiles.
+    for bad_count in [0u8, 1, 5, 255] {
+        let mut bad_cnt_wire = Vec::new();
+        0u32.framed_write(&mut bad_cnt_wire).unwrap();
+        u8::from(PayloadTag::Split)
+            .framed_write(&mut bad_cnt_wire)
+            .unwrap();
+        bad_count.framed_write(&mut bad_cnt_wire).unwrap();
+        bad_cnt_wire.extend_from_slice(&[0xEE; 16]);
+        let mut rdr = bad_cnt_wire.as_slice();
+        assert!(CompressedTile::read_framed(&[parent_256], false, &mut rdr).is_err());
+        assert_eq!(rdr.len(), 16);
+    }
+
+    // Nested Split (tag `PayloadTag::Split` inside a SubTile) must fail!
+    let mut nested_wire = Vec::new();
+    0u32.framed_write(&mut nested_wire).unwrap();
+    u8::from(PayloadTag::Split)
+        .framed_write(&mut nested_wire)
+        .unwrap();
+    2u8.framed_write(&mut nested_wire).unwrap();
+    tr(0, 256, 128, 128).write_framed(&mut nested_wire).unwrap();
+    u8::from(PayloadTag::Split)
+        .framed_write(&mut nested_wire)
+        .unwrap();
+    assert!(
+        CompressedTile::read_framed(&[parent_256x128], false, &mut nested_wire.as_slice()).is_err()
+    );
+
+    // Out-of-bounds, overlapping, and incomplete-coverage Splits must fail on read and validate.
+    for bad_subs in [
+        // Out of bounds (`x` shifted past parent right edge)
+        vec![
+            SubTile {
+                rect: tr(0, 256, 128, 128),
+                payload: LeafPayload::Solid([1, 2, 3, 0xFF]),
+            },
+            SubTile {
+                rect: tr(129, 256, 128, 128),
+                payload: LeafPayload::Solid([1, 2, 3, 0xFF]),
+            },
+        ],
+        // Overlapping sub-tiles whose summed area equals parent area (only overlap check catches this).
+        vec![
+            SubTile {
+                rect: tr(0, 256, 160, 128),
+                payload: LeafPayload::Solid([1, 2, 3, 0xFF]),
+            },
+            SubTile {
+                rect: tr(64, 256, 96, 128),
+                payload: LeafPayload::Solid([1, 2, 3, 0xFF]),
+            },
+        ],
+        // Incomplete coverage (hole in parent)
+        vec![
+            SubTile {
+                rect: tr(0, 256, 128, 128),
+                payload: LeafPayload::Solid([1, 2, 3, 0xFF]),
+            },
+            SubTile {
+                rect: tr(128, 256, 127, 128),
+                payload: LeafPayload::Solid([1, 2, 3, 0xFF]),
+            },
+        ],
+    ] {
+        assert!(validate_split_rects(parent_256x128, &bad_subs).is_err());
+        let mut bad_wire = Vec::new();
+        0u32.framed_write(&mut bad_wire).unwrap();
+        u8::from(PayloadTag::Split)
+            .framed_write(&mut bad_wire)
+            .unwrap();
+        (bad_subs.len() as u8).framed_write(&mut bad_wire).unwrap();
+        for sub in &bad_subs {
+            sub.rect.write_framed(&mut bad_wire).unwrap();
+            sub.payload
+                .write_framed(
+                    sub.rect,
+                    sub.rect.checked_pixels().unwrap(),
+                    false,
+                    &mut bad_wire,
+                )
+                .unwrap();
+        }
+        assert!(
+            CompressedTile::read_framed(&[parent_256x128], false, &mut bad_wire.as_slice())
+                .is_err()
+        );
+    }
 }

@@ -263,3 +263,70 @@ fn test_xwayland_backend_cli_and_ron_parsing() {
     );
     assert!(xw_opts.run_inner(&["--xwayland", "none"][..]).is_err());
 }
+
+#[test]
+fn test_compression_cli_and_ron_parsing() {
+    // CompressionKind Display / FromStr / RON
+    assert_eq!(CompressionKind::default(), CompressionKind::Lossless);
+    for (s, expected) in [
+        ("lossless", CompressionKind::Lossless),
+        ("hybrid", CompressionKind::Hybrid),
+    ] {
+        assert_eq!(CompressionKind::from_str(s).unwrap(), expected);
+        assert_eq!(expected.to_string(), s);
+    }
+    for bad in ["", "Lossless", "jpeg", "lossy"] {
+        assert!(CompressionKind::from_str(bad).is_err());
+    }
+
+    // JpegQuality bounds (`1..=100`), CLI parser, and RON roundtrip / rejection
+    assert_eq!(JpegQuality::default().get(), DEFAULT_JPEG_QUALITY);
+    assert_eq!(JpegQuality::from_str("1").unwrap().get(), 1);
+    assert_eq!(JpegQuality::from_str("90").unwrap().get(), 90);
+    assert_eq!(JpegQuality::from_str("100").unwrap().get(), 100);
+    assert_eq!(JpegQuality::new(85).unwrap().to_string(), "85");
+    for bad in ["0", "101", "255", "-1", "abc"] {
+        assert!(JpegQuality::from_str(bad).is_err());
+    }
+    let ron_q = ron::to_string(&JpegQuality::new(85).unwrap()).unwrap();
+    assert_eq!(ron_q, "85");
+    assert_eq!(
+        ron::from_str::<JpegQuality>(&ron_q).unwrap(),
+        JpegQuality::new(85).unwrap()
+    );
+    assert!(ron::from_str::<JpegQuality>("0").is_err());
+    assert!(ron::from_str::<JpegQuality>("101").is_err());
+
+    // bpaf parsers accept valid flags and reject out-of-range / invalid values
+    let empty: &[&str] = &[];
+    let mode_opts = compression_mode().to_options();
+    assert_eq!(mode_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        mode_opts
+            .run_inner(&["--compression-mode", "hybrid"][..])
+            .unwrap(),
+        Some(CompressionKind::Hybrid)
+    );
+    assert!(
+        mode_opts
+            .run_inner(&["--compression-mode", "turbo"][..])
+            .is_err()
+    );
+
+    let qual_opts = jpeg_quality().to_options();
+    assert_eq!(qual_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        qual_opts.run_inner(&["--jpeg-quality", "85"][..]).unwrap(),
+        Some(JpegQuality::new(85).unwrap())
+    );
+    assert!(qual_opts.run_inner(&["--jpeg-quality", "0"][..]).is_err());
+    assert!(qual_opts.run_inner(&["--jpeg-quality", "101"][..]).is_err());
+
+    let sub_opts = jpeg_subsamp().to_options();
+    assert_eq!(sub_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        sub_opts.run_inner(&["--jpeg-subsamp", "420"][..]).unwrap(),
+        Some(JpegSubsamp::Sub420)
+    );
+    assert!(sub_opts.run_inner(&["--jpeg-subsamp", "411"][..]).is_err());
+}

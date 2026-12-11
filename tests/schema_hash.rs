@@ -192,6 +192,8 @@ version = ""
             "mod.rs::Request",
             "mod.rs::Event",
             "mod.rs::MessageType",
+            "framing.rs::JpegSubsamp",
+            "framing.rs::CompressionMode",
             "framing.rs::RawBufferHeader",
             "framing.rs::TileRect",
             "framing.rs::CompressionTag",
@@ -230,6 +232,8 @@ version = ""
             .map(String::as_str)
             .collect();
         for expected_const in [
+            "framing.rs::MIN_JPEG_QUALITY",
+            "framing.rs::MAX_JPEG_QUALITY",
             "framing.rs::TILE_W",
             "framing.rs::TILE_H",
             "framing.rs::SUBTILE_W",

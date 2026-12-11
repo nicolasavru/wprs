@@ -29,6 +29,11 @@ const MAX_PALETTE_COLORS: usize = 256;
 const HASH_SLOTS: usize = 512;
 const HASH_MASK: usize = HASH_SLOTS - 1;
 
+/// Dominant-color pixel share threshold (%) for [`PaletteScratch::classify_text_safe`].
+/// Catches ClearType / LCD subpixel-antialiased text tiles that exceed 256
+/// unique RGB colors on a solid background.
+const TEXT_SAFE_DOMINANT_BG_PCT: usize = 35;
+
 fn pack_indices(indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
     let n = indices.len();
     let out_len = packed_palette_indices_len(n, n_colors);
@@ -74,6 +79,29 @@ pub(crate) struct PaletteScratch {
     pub(crate) packed: Vec<u8>,
 }
 
+/// Result of classifying a tile/quadrant for hybrid lossy/lossless encoding.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum TextSafeClass {
+    /// Confirmed `<= 256` unique RGB colors, or early-exited on a dominant
+    /// background before observing 257 unique colors (still eligible for
+    /// palette encoding).
+    PaletteCandidate,
+    /// Confirmed `> 256` unique RGB colors (`> 256` BGRA colors too, so
+    /// palette encoding cannot succeed) with a single RGB color covering
+    /// `>= 35%` of pixels.
+    DominantBg,
+    /// Neither `<= 256` unique RGB colors nor `>= 35%` dominant background;
+    /// eligible for JPEG encoding.
+    Photo,
+}
+
+impl TextSafeClass {
+    #[inline]
+    pub(crate) fn is_text_safe(self) -> bool {
+        !matches!(self, Self::Photo)
+    }
+}
+
 impl PaletteScratch {
     pub(crate) fn new() -> Self {
         Self {
@@ -107,7 +135,7 @@ impl PaletteScratch {
         let tw = rect.w as usize;
         let th = rect.h as usize;
         let n_px = tw * th;
-        debug_assert!(n_px > 0 && n_px <= TILE_PIXELS);
+        assert!(n_px > 0 && n_px <= TILE_PIXELS);
 
         self.cur_gen = self.cur_gen.wrapping_add(1);
         if self.cur_gen == 0 {
@@ -124,8 +152,8 @@ impl PaletteScratch {
 
         for ry in 0..th {
             let row_start = (y0 + ry) * stride_px + x0;
-            debug_assert!(row_start + tw <= aos.len());
-            // SAFETY: Caller guarantees `rect` is inside `aos` (`(y0 + ry) * stride_px + x0 + tw <= aos.len()`).
+            assert!(row_start + tw <= aos.len());
+            // SAFETY: Asserted `row_start + tw <= aos.len()` above.
             let row_ptr = unsafe { aos.ptr().add(row_start) };
             for x in 0..tw {
                 // SAFETY: `x < tw` and `row_ptr` is valid for `tw` `Vec4u8` reads.
@@ -172,6 +200,179 @@ impl PaletteScratch {
         }
         let packed_len = pack_indices(&self.indices[..n_px], count, &mut self.packed);
         Some((count, packed_len))
+    }
+
+    /// Classifies `rect` for hybrid lossy/lossless encoding: `TextSafe` iff
+    /// `<= 256` unique RGB colors OR a single RGB color covering `>= 35%` of
+    /// its pixels (alpha byte 3 is ignored because alpha is always coded
+    /// losslessly).
+    ///
+    /// Runs unique-color tracking in the existing 512-slot hash table alongside
+    /// 2-slot Misra-Gries heavy-hitter tracking (`k = 3`, mathematically
+    /// guaranteed to retain any color with `> 1/3 = 33.3%`, hence any `>= 35%`
+    /// color). Once the 257th unique RGB color appears, hashing stops and
+    /// remaining pixels run a tight Misra-Gries-only loop. Because `n0` and
+    /// `n1` are exact lower bounds on true color counts at every prefix, the
+    /// scan exits early as soon as either reaches the `35%` threshold;
+    /// otherwise exact bounds (`n <= count <= n + decrements`) resolve nearly
+    /// all tiles in a single pass, running an exact verification pass only in
+    /// the narrow uncertain band.
+    #[inline]
+    pub(crate) fn classify_text_safe(
+        &mut self,
+        aos: BufferPointer<Vec4u8>,
+        stride_px: usize,
+        rect: TileRect,
+    ) -> TextSafeClass {
+        let x0 = rect.x as usize;
+        let y0 = rect.y as usize;
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let n_px = tw * th;
+        assert!(n_px > 0 && n_px <= TILE_PIXELS);
+        if n_px <= MAX_PALETTE_COLORS {
+            return TextSafeClass::PaletteCandidate;
+        }
+
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            self.gens.fill(0);
+            self.cur_gen = 1;
+        }
+        let cur_epoch = self.cur_gen;
+
+        let threshold = (n_px * TEXT_SAFE_DOMINANT_BG_PCT).div_ceil(100);
+        let mut unique = 0usize;
+        let mut tracking_unique = true;
+        let mut last_color = 0u32;
+
+        // 2-slot Misra-Gries heavy-hitter state (`n0 > 0 && n1 > 0 => c0 != c1`).
+        let mut c0 = 0u32;
+        let mut n0 = 0usize;
+        let mut c1 = 0u32;
+        let mut n1 = 0usize;
+        let mut decrements = 0usize;
+
+        for ry in 0..th {
+            let row_start = (y0 + ry) * stride_px + x0;
+            assert!(row_start + tw <= aos.len());
+            // SAFETY: Asserted `row_start + tw <= aos.len()` above.
+            let row_ptr = unsafe { aos.ptr().add(row_start) };
+            let mut x = 0usize;
+            if tracking_unique {
+                while x < tw {
+                    // SAFETY: `x < tw` and `row_ptr` is valid for `tw` `Vec4u8` reads.
+                    let px = unsafe { row_ptr.add(x).read() };
+                    x += 1;
+                    let c = u32::from_le_bytes([px.0, px.1, px.2, 0xFF]);
+
+                    if n0 > 0 && c == c0 {
+                        n0 += 1;
+                    } else if n1 > 0 && c == c1 {
+                        n1 += 1;
+                    } else if n0 == 0 {
+                        c0 = c;
+                        n0 = 1;
+                    } else if n1 == 0 {
+                        c1 = c;
+                        n1 = 1;
+                    } else {
+                        n0 -= 1;
+                        n1 -= 1;
+                        decrements += 1;
+                    }
+
+                    if unique > 0 && c == last_color {
+                        continue;
+                    }
+                    let mut h = (c.wrapping_mul(0x9E37_79B1) >> 23) as usize & HASH_MASK;
+                    loop {
+                        if self.gens[h] != cur_epoch {
+                            if unique >= MAX_PALETTE_COLORS {
+                                tracking_unique = false;
+                                break;
+                            }
+                            self.gens[h] = cur_epoch;
+                            self.keys[h] = c;
+                            unique += 1;
+                            last_color = c;
+                            break;
+                        }
+                        if self.keys[h] == c {
+                            last_color = c;
+                            break;
+                        }
+                        h = (h + 1) & HASH_MASK;
+                    }
+                    if !tracking_unique {
+                        break;
+                    }
+                }
+            }
+            while x < tw {
+                // SAFETY: `x < tw` and `row_ptr` is valid for `tw` `Vec4u8` reads.
+                let px = unsafe { row_ptr.add(x).read() };
+                x += 1;
+                let c = u32::from_le_bytes([px.0, px.1, px.2, 0xFF]);
+
+                if n0 > 0 && c == c0 {
+                    n0 += 1;
+                } else if n1 > 0 && c == c1 {
+                    n1 += 1;
+                } else if n0 == 0 {
+                    c0 = c;
+                    n0 = 1;
+                } else if n1 == 0 {
+                    c1 = c;
+                    n1 = 1;
+                } else {
+                    n0 -= 1;
+                    n1 -= 1;
+                    decrements += 1;
+                }
+            }
+            if n0 >= threshold || n1 >= threshold {
+                return if tracking_unique {
+                    TextSafeClass::PaletteCandidate
+                } else {
+                    TextSafeClass::DominantBg
+                };
+            }
+        }
+
+        if tracking_unique {
+            return TextSafeClass::PaletteCandidate;
+        }
+
+        let check0 = n0 > 0 && n0 + decrements >= threshold;
+        let check1 = n1 > 0 && n1 + decrements >= threshold;
+        if !check0 && !check1 {
+            return TextSafeClass::Photo;
+        }
+
+        let mut exact0 = 0usize;
+        let mut exact1 = 0usize;
+        for ry in 0..th {
+            let row_start = (y0 + ry) * stride_px + x0;
+            // SAFETY: First pass already verified `row_start + tw <= aos.len()` for all `ry < th`.
+            let row_ptr = unsafe { aos.ptr().add(row_start) };
+            for x in 0..tw {
+                // SAFETY: `x < tw` and `row_ptr` is valid for `tw` `Vec4u8` reads.
+                let px = unsafe { row_ptr.add(x).read() };
+                let c = u32::from_le_bytes([px.0, px.1, px.2, 0xFF]);
+                if check0 && c == c0 {
+                    exact0 += 1;
+                } else if check1 && c == c1 {
+                    exact1 += 1;
+                }
+            }
+        }
+
+        if exact0 >= threshold || exact1 >= threshold {
+            TextSafeClass::DominantBg
+        } else {
+            TextSafeClass::Photo
+        }
     }
 }
 

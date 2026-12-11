@@ -528,6 +528,7 @@ impl WprsServerState {
         // behind.
         let surface_id = surface_state.id;
         let prev_synced = self.session_mut().take_synced_buffer(surface_id);
+        let compression_mode = self.session_ref().compression_mode;
         let mut raw_buffer_sent = false;
         let writer = self.serializer.writer();
         let frame_backpressure = &mut self.session.as_mut().unwrap().frame_backpressure;
@@ -577,6 +578,7 @@ impl WprsServerState {
                             surface_state.client,
                             surface_id,
                             metadata,
+                            compression_mode,
                             scan_bands.as_deref(),
                             &mut synced.pixels,
                             compressor,
@@ -614,6 +616,7 @@ impl WprsServerState {
                             surface_state.client,
                             surface_id,
                             metadata,
+                            compression_mode,
                             Some(&mut pixels),
                             compressor,
                             |mut raw_buffer_to_send| {

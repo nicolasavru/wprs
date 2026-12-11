@@ -26,7 +26,9 @@ use smithay_client_toolkit::reexports::client::ConnectError;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use wprs::args;
+use wprs::args::CompressionKind;
 use wprs::args::Config;
+use wprs::args::JpegQuality;
 use wprs::client::ClientOptions;
 use wprs::client::HeartbeatTickAction;
 use wprs::client::SessionLockMonitor;
@@ -34,6 +36,8 @@ use wprs::client::WprsClientState;
 use wprs::constants;
 use wprs::control_server;
 use wprs::prelude::*;
+use wprs::serialization::CompressionMode;
+use wprs::serialization::JpegSubsamp;
 use wprs::serialization::Serializer;
 use wprs::utils;
 
@@ -46,11 +50,27 @@ wprs::define_bin_config! {
         pub socket: PathBuf = args::default_socket_path() => args::socket(),
         pub control_socket: PathBuf = args::default_control_socket_path("wprsc") => args::control_socket(),
         pub title_prefix: String = String::new() => args::title_prefix(),
+        pub compression_mode: CompressionKind = CompressionKind::default() => args::compression_mode(),
+        pub jpeg_quality: JpegQuality = JpegQuality::default() => args::jpeg_quality(),
+        pub jpeg_subsamp: JpegSubsamp = JpegSubsamp::default() => args::jpeg_subsamp(),
+    }
+}
+
+impl WprscConfig {
+    pub fn resolved_compression_mode(&self) -> CompressionMode {
+        match self.compression_mode {
+            CompressionKind::Lossless => CompressionMode::Lossless,
+            CompressionKind::Hybrid => CompressionMode::Hybrid {
+                quality: self.jpeg_quality.get(),
+                subsamp: self.jpeg_subsamp,
+            },
+        }
     }
 }
 
 fn main() -> Result<()> {
     let config = args::init_config::<WprscConfig, OptionalWprscConfig>().location(loc!())?;
+    let compression_mode = config.resolved_compression_mode();
     config.init_logging().location(loc!())?;
     utils::exit_on_thread_panic();
 
@@ -77,6 +97,7 @@ fn main() -> Result<()> {
 
     let options = ClientOptions {
         title_prefix: config.title_prefix,
+        compression_mode,
     };
     let mut state = WprsClientState::new(
         event_queue.handle(),
@@ -163,3 +184,6 @@ fn main() -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
