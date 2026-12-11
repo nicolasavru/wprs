@@ -629,3 +629,576 @@ fn test_update_output_logical_position_and_fractional_scale() {
     assert!((output.current_scale().fractional_scale() - 1.0).abs() < f64::EPSILON);
     assert_eq!(output.modes().len(), 1);
 }
+
+#[cfg(all(unix, not(miri)))]
+mod sigbus_tests {
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::num::NonZeroUsize;
+    use std::os::fd::AsFd;
+    use std::os::fd::AsRawFd;
+    use std::os::fd::FromRawFd;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::Barrier;
+
+    use smithay::reexports::wayland_server::Client;
+    use smithay::reexports::wayland_server::Display;
+    use smithay::reexports::wayland_server::backend::ClientData;
+    use smithay::reexports::wayland_server::backend::ClientId as ServerClientId;
+    use smithay::reexports::wayland_server::backend::DisconnectReason;
+    use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer as ServerWlBuffer;
+    use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerWlSurface;
+    use smithay::wayland::buffer::BufferHandler;
+    use smithay::wayland::compositor;
+    use smithay::wayland::compositor::BufferAssignment;
+    use smithay::wayland::compositor::CompositorClientState;
+    use smithay::wayland::compositor::CompositorHandler;
+    use smithay::wayland::compositor::CompositorState;
+    use smithay::wayland::compositor::SurfaceAttributes;
+    use smithay::wayland::shm::ShmHandler;
+    use smithay::wayland::shm::ShmState;
+    use smithay_client_toolkit::reexports::client::Connection;
+    use smithay_client_toolkit::reexports::client::Dispatch;
+    use smithay_client_toolkit::reexports::client::EventQueue;
+    use smithay_client_toolkit::reexports::client::QueueHandle;
+    use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer as ClientWlBuffer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor as ClientWlCompositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm as client_wl_shm;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm::WlShm as ClientWlShm;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool as ClientWlShmPool;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+
+    use super::*;
+    use crate::filtering;
+    use crate::sharding_compression::ShardingCompressor;
+
+    struct TestClientData {
+        compositor_state: CompositorClientState,
+    }
+
+    impl ClientData for TestClientData {
+        fn initialized(&self, _: ServerClientId) {}
+        fn disconnected(&self, _: ServerClientId, _: DisconnectReason) {}
+    }
+
+    struct ShmTestServer {
+        compositor_state: CompositorState,
+        shm_state: ShmState,
+        last_buffer: Option<ServerWlBuffer>,
+    }
+
+    impl BufferHandler for ShmTestServer {
+        fn buffer_destroyed(&mut self, _: &ServerWlBuffer) {}
+    }
+
+    impl ShmHandler for ShmTestServer {
+        fn shm_state(&self) -> &ShmState {
+            &self.shm_state
+        }
+    }
+
+    impl CompositorHandler for ShmTestServer {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor_state
+        }
+
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client
+                .get_data::<TestClientData>()
+                .unwrap()
+                .compositor_state
+        }
+
+        fn commit(&mut self, surface: &ServerWlSurface) {
+            compositor::with_states(surface, |states| {
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                if let Some(BufferAssignment::NewBuffer(buf)) = &attrs.current().buffer {
+                    self.last_buffer = Some(buf.clone());
+                }
+            });
+        }
+    }
+
+    smithay::delegate_dispatch2!(ShmTestServer);
+
+    #[derive(Default)]
+    struct ShmTestClient {
+        compositor: Option<ClientWlCompositor>,
+        shm: Option<ClientWlShm>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for ShmTestClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                    },
+                    "wl_shm" => {
+                        state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    macro_rules! noop_dispatch {
+        ($ty:ty) => {
+            impl Dispatch<$ty, ()> for ShmTestClient {
+                fn event(
+                    _: &mut Self,
+                    _: &$ty,
+                    _: <$ty as smithay_client_toolkit::reexports::client::Proxy>::Event,
+                    _: &(),
+                    _: &Connection,
+                    _: &QueueHandle<Self>,
+                ) {
+                }
+            }
+        };
+    }
+
+    noop_dispatch!(ClientWlCompositor);
+    noop_dispatch!(ClientWlShm);
+    noop_dispatch!(ClientWlShmPool);
+    noop_dispatch!(ClientWlBuffer);
+    noop_dispatch!(ClientWlSurface);
+
+    struct ShmTestHarness {
+        display: Display<ShmTestServer>,
+        server: ShmTestServer,
+        conn: Connection,
+        queue: EventQueue<ShmTestClient>,
+        qh: QueueHandle<ShmTestClient>,
+        client: ShmTestClient,
+        surface: Option<ClientWlSurface>,
+    }
+
+    struct TestShmBuffer {
+        fd: OwnedFd,
+        _pool: ClientWlShmPool,
+        _client_buf: ClientWlBuffer,
+        server_buf: ServerWlBuffer,
+    }
+
+    fn create_memfd(bytes: &[u8]) -> OwnedFd {
+        let name = CString::new("wprs_sigbus_test").unwrap();
+        // SAFETY: Valid NUL-terminated C string and `MFD_CLOEXEC`.
+        let raw_fd = unsafe { nix::libc::memfd_create(name.as_ptr(), nix::libc::MFD_CLOEXEC) };
+        assert!(raw_fd >= 0, "memfd_create failed");
+        // SAFETY: `raw_fd` is a newly created owned fd.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let mut file = std::fs::File::from(fd);
+        file.write_all(bytes).unwrap();
+        OwnedFd::from(file)
+    }
+
+    fn truncate_fd(fd: &OwnedFd, new_len: i64) {
+        // SAFETY: `fd` is a valid writable `memfd` descriptor.
+        let rc = unsafe { nix::libc::ftruncate(fd.as_raw_fd(), new_len) };
+        assert_eq!(
+            rc,
+            0,
+            "ftruncate failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    impl ShmTestHarness {
+        fn new() -> Self {
+            let display = Display::<ShmTestServer>::new().unwrap();
+            let dh = display.handle();
+            let server = ShmTestServer {
+                compositor_state: CompositorState::new::<ShmTestServer>(&dh),
+                shm_state: ShmState::new::<ShmTestServer>(&dh, Vec::new()),
+                last_buffer: None,
+            };
+            let (s_sock, c_sock) = UnixStream::pair().unwrap();
+            display
+                .handle()
+                .insert_client(
+                    s_sock,
+                    Arc::new(TestClientData {
+                        compositor_state: CompositorClientState::default(),
+                    }),
+                )
+                .unwrap();
+            let conn = Connection::from_socket(c_sock).unwrap();
+            let queue = conn.new_event_queue::<ShmTestClient>();
+            let qh = queue.handle();
+            let _reg = conn.display().get_registry(&qh, ());
+            let mut h = Self {
+                display,
+                server,
+                conn,
+                queue,
+                qh,
+                client: ShmTestClient::default(),
+                surface: None,
+            };
+            h.pump();
+            h.surface = Some(
+                h.client
+                    .compositor
+                    .as_ref()
+                    .unwrap()
+                    .create_surface(&h.qh, ()),
+            );
+            h.pump();
+            h
+        }
+
+        fn pump(&mut self) {
+            for _ in 0..4 {
+                let _ = self.conn.flush();
+                let _ = self.display.dispatch_clients(&mut self.server);
+                let _ = self.display.flush_clients();
+                if let Some(guard) = self.conn.prepare_read() {
+                    let _ = guard.read();
+                }
+                let _ = self.queue.dispatch_pending(&mut self.client);
+            }
+        }
+
+        fn make_buffer(&mut self, width: i32, height: i32, bytes: &[u8]) -> TestShmBuffer {
+            let fd = create_memfd(bytes);
+            let shm = self.client.shm.as_ref().unwrap();
+            let pool = shm.create_pool(fd.as_fd(), bytes.len() as i32, &self.qh, ());
+            let cbuf = pool.create_buffer(
+                0,
+                width,
+                height,
+                width * 4,
+                client_wl_shm::Format::Xrgb8888,
+                &self.qh,
+                (),
+            );
+            self.server.last_buffer = None;
+            let surf = self.surface.as_ref().unwrap();
+            surf.attach(Some(&cbuf), 0, 0);
+            surf.commit();
+            self.pump();
+            let sbuf = self.server.last_buffer.take().expect("server WlBuffer");
+            TestShmBuffer {
+                fd,
+                _pool: pool,
+                _client_buf: cbuf,
+                server_buf: sbuf,
+            }
+        }
+
+        fn make_two_buffers_in_shared_pool(
+            &mut self,
+            width: i32,
+            height: i32,
+            bytes: &[u8],
+        ) -> (OwnedFd, ClientWlShmPool, ServerWlBuffer, ServerWlBuffer) {
+            let fd = create_memfd(bytes);
+            let shm = self.client.shm.as_ref().unwrap();
+            let pool = shm.create_pool(fd.as_fd(), bytes.len() as i32, &self.qh, ());
+            let half = (bytes.len() / 2) as i32;
+            let cbuf1 = pool.create_buffer(
+                0,
+                width,
+                height,
+                width * 4,
+                client_wl_shm::Format::Xrgb8888,
+                &self.qh,
+                (),
+            );
+            let cbuf2 = pool.create_buffer(
+                half,
+                width,
+                height,
+                width * 4,
+                client_wl_shm::Format::Xrgb8888,
+                &self.qh,
+                (),
+            );
+            self.server.last_buffer = None;
+            {
+                let surf = self.surface.as_ref().unwrap();
+                surf.attach(Some(&cbuf1), 0, 0);
+                surf.commit();
+            }
+            self.pump();
+            let sbuf1 = self.server.last_buffer.take().expect("server WlBuffer 1");
+            self.server.last_buffer = None;
+            {
+                let surf = self.surface.as_ref().unwrap();
+                surf.attach(Some(&cbuf2), 0, 0);
+                surf.commit();
+            }
+            self.pump();
+            let sbuf2 = self.server.last_buffer.take().expect("server WlBuffer 2");
+            (fd, pool, sbuf1, sbuf2)
+        }
+
+        fn protocol_error_code(&mut self) -> Option<u32> {
+            self.pump();
+            self.conn.protocol_error().map(|e| e.code)
+        }
+    }
+
+    #[test]
+    fn test_with_buffer_contents_sigbus_main_thread_posts_invalid_fd() {
+        let mut h = ShmTestHarness::new();
+        let buf = h.make_buffer(128, 128, &vec![0x5Au8; 128 * 128 * 4]);
+        truncate_fd(&buf.fd, 4096);
+
+        let res = with_buffer_contents(&buf.server_buf, |data, _| {
+            let mut sum = 0u64;
+            let base = data.ptr();
+            for off in (0..data.len()).step_by(4096) {
+                // SAFETY: `off < data.len()` within guarded pool mapping.
+                sum += u64::from(unsafe { std::ptr::read_volatile(base.add(off)) });
+            }
+            sum
+        });
+        assert!(matches!(res, Err(BufferAccessError::BadMap)));
+        assert_eq!(
+            h.protocol_error_code(),
+            Some(wl_shm::Error::InvalidFd as u32)
+        );
+    }
+
+    #[test]
+    fn test_with_buffer_contents_sigbus_worker_pool_and_burst() {
+        let width = 1024usize;
+        let height = 1024usize;
+        let byte_len = width * height * 4;
+        let pixels: Vec<u8> = (0..byte_len).map(|i| ((i * 31) ^ (i >> 7)) as u8).collect();
+        let mut comp = ShardingCompressor::new(NonZeroUsize::new(16).unwrap(), 1).unwrap();
+
+        // 1. Parallel filter + 16-worker compression on a truncated pool.
+        {
+            let mut h = ShmTestHarness::new();
+            let buf = h.make_buffer(width as i32, height as i32, &pixels);
+            truncate_fd(&buf.fd, 4096);
+
+            let res = with_buffer_contents(&buf.server_buf, |data, _| {
+                filtering::filter_and_compress(data, &mut comp)
+            });
+            assert!(matches!(res, Err(BufferAccessError::BadMap)));
+            assert_eq!(
+                h.protocol_error_code(),
+                Some(wl_shm::Error::InvalidFd as u32)
+            );
+        }
+
+        // 2. Synchronized 8-thread simultaneous fault burst on one pool.
+        {
+            let mut h = ShmTestHarness::new();
+            let buf = h.make_buffer(width as i32, height as i32, &pixels);
+            truncate_fd(&buf.fd, 4096);
+            let res = with_buffer_contents(&buf.server_buf, |data, _| {
+                let barrier = Barrier::new(8);
+                std::thread::scope(|s| {
+                    for t in 0..8usize {
+                        let barrier = &barrier;
+                        s.spawn(move || {
+                            barrier.wait();
+                            let base = data.ptr();
+                            let mut acc = 0u64;
+                            for page in 1..64usize {
+                                let off = (t * 64 + page) * 4096;
+                                // SAFETY: `off < data.len()` inside guarded pool.
+                                acc += u64::from(unsafe { std::ptr::read_volatile(base.add(off)) });
+                            }
+                            acc
+                        });
+                    }
+                });
+            });
+            assert!(matches!(res, Err(BufferAccessError::BadMap)));
+            assert_eq!(
+                h.protocol_error_code(),
+                Some(wl_shm::Error::InvalidFd as u32)
+            );
+        }
+    }
+
+    #[test]
+    fn test_with_buffer_contents_sigbus_concurrent_isolated_and_shared_pools() {
+        // 1. Isolated pools: 2 valid threads + 2 truncated threads overlap
+        //    in `ACTIVE_POOLS` with zero cross-talk.
+        let mut h1 = ShmTestHarness::new();
+        let mut h2 = ShmTestHarness::new();
+        let mut h3 = ShmTestHarness::new();
+        let mut h4 = ShmTestHarness::new();
+
+        let valid_a: Vec<u8> = (0..65536).map(|i| ((i * 13) & 0xFF) as u8).collect();
+        let valid_b: Vec<u8> = (0..65536).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+        let exp_a: u64 = valid_a.iter().map(|&b| u64::from(b)).sum();
+        let exp_b: u64 = valid_b.iter().map(|&b| u64::from(b)).sum();
+
+        let b1 = h1.make_buffer(128, 128, &valid_a);
+        let b2 = h2.make_buffer(128, 128, &valid_b);
+        let b3 = h3.make_buffer(128, 128, &vec![0xCCu8; 65536]);
+        let b4 = h4.make_buffer(128, 128, &vec![0xDDu8; 65536]);
+        truncate_fd(&b3.fd, 4096);
+        truncate_fd(&b4.fd, 4096);
+
+        let enter_barrier = Barrier::new(4);
+        let done_barrier = Barrier::new(4);
+        let run = |sbuf: &ServerWlBuffer| {
+            with_buffer_contents(sbuf, |data, _| {
+                enter_barrier.wait();
+                let mut sum = 0u64;
+                let base = data.ptr();
+                for i in 0..data.len() {
+                    // SAFETY: `i < data.len()` inside guarded pool.
+                    sum += u64::from(unsafe { std::ptr::read_volatile(base.add(i)) });
+                }
+                done_barrier.wait();
+                sum
+            })
+        };
+        let (r1, r2, r3, r4) = std::thread::scope(|s| {
+            let t1 = s.spawn(|| run(&b1.server_buf));
+            let t2 = s.spawn(|| run(&b2.server_buf));
+            let t3 = s.spawn(|| run(&b3.server_buf));
+            let t4 = s.spawn(|| run(&b4.server_buf));
+            (
+                t1.join().unwrap(),
+                t2.join().unwrap(),
+                t3.join().unwrap(),
+                t4.join().unwrap(),
+            )
+        });
+
+        assert_eq!(r1.unwrap(), exp_a);
+        assert_eq!(r2.unwrap(), exp_b);
+        assert!(matches!(r3, Err(BufferAccessError::BadMap)));
+        assert!(matches!(r4, Err(BufferAccessError::BadMap)));
+        assert_eq!(h1.protocol_error_code(), None);
+        assert_eq!(h2.protocol_error_code(), None);
+        assert_eq!(
+            h3.protocol_error_code(),
+            Some(wl_shm::Error::InvalidFd as u32)
+        );
+        assert_eq!(
+            h4.protocol_error_code(),
+            Some(wl_shm::Error::InvalidFd as u32)
+        );
+
+        // 2. Shared pool: two concurrent readers on two buffers from the
+        //    SAME `wl_shm_pool`. Thread 1 faults and nullifies the VMA;
+        //    Thread 2 must ALSO receive `BadMap` instead of silent zeros.
+        let mut hs = ShmTestHarness::new();
+        let (fd, _pool, sbuf1, sbuf2) =
+            hs.make_two_buffers_in_shared_pool(128, 128, &vec![0x77u8; 65536 * 2]);
+        truncate_fd(&fd, 4096);
+
+        let both_entered = Barrier::new(2);
+        let after_fault = Barrier::new(2);
+        let (rs1, rs2) = std::thread::scope(|s| {
+            let t1 = s.spawn(|| {
+                with_buffer_contents(&sbuf1, |data, _| {
+                    both_entered.wait();
+                    // Trigger SIGBUS past EOF (4096..65536).
+                    // SAFETY: `8192 < data.len()` inside guarded pool.
+                    let b = unsafe { std::ptr::read_volatile(data.ptr().add(8192)) };
+                    after_fault.wait();
+                    b
+                })
+            });
+            let t2 = s.spawn(|| {
+                with_buffer_contents(&sbuf2, |data, _| {
+                    both_entered.wait();
+                    // Wait until thread 1 already nullified the shared VMA
+                    // so thread 2 reads zeros without faulting itself.
+                    after_fault.wait();
+                    // SAFETY: `0 < data.len()` inside guarded pool.
+                    unsafe { std::ptr::read_volatile(data.ptr()) }
+                })
+            });
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+        assert!(matches!(rs1, Err(BufferAccessError::BadMap)));
+        assert!(matches!(rs2, Err(BufferAccessError::BadMap)));
+    }
+
+    #[test]
+    fn test_with_buffer_contents_chains_to_smithay_direct_sigbus() {
+        let mut h = ShmTestHarness::new();
+        // Ensure our handler is installed over Smithay's first.
+        let valid = h.make_buffer(64, 64, &vec![0x11u8; 64 * 64 * 4]);
+        assert_eq!(
+            with_buffer_contents(&valid.server_buf, |d, _| d.len()).unwrap(),
+            64 * 64 * 4
+        );
+
+        // Now call Smithay's `shm::with_buffer_contents` directly (no slot
+        // in `ACTIVE_POOLS`) on a truncated buffer and confirm our handler
+        // chains cleanly to Smithay's handler.
+        let trunc = h.make_buffer(128, 128, &vec![0x22u8; 128 * 128 * 4]);
+        truncate_fd(&trunc.fd, 4096);
+        let res = shm::with_buffer_contents(&trunc.server_buf, |ptr, len, _| {
+            assert!(len >= 8192);
+            // SAFETY: `8192 < len` inside Smithay's `SIGBUS_GUARD`.
+            let byte = unsafe { std::ptr::read_volatile(ptr.add(8192)) };
+            // TODO: Remove once upstream Smithay makes `SIGBUS_GUARD` atomic or
+            // inserts a compiler barrier around its thread-local `Cell` fault
+            // bit. When `LocalKey::with` inlines under `--release`, LLVM can
+            // otherwise forward `false` across the faulting volatile load and
+            // eliminate the `BadMap` branch.
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            byte
+        });
+        assert!(matches!(res, Err(BufferAccessError::BadMap)));
+        assert_eq!(
+            h.protocol_error_code(),
+            Some(wl_shm::Error::InvalidFd as u32)
+        );
+    }
+
+    #[test]
+    fn test_with_buffer_contents_panic_releases_guard_slot() {
+        // 1. End-to-end `with_buffer_contents` unwind on worker threads
+        //    (runs first so Smithay installs its `SIGBUS` handler before
+        //    ours, and each thread starts with a clean Smithay TLS guard).
+        let mut h = ShmTestHarness::new();
+        let buf = h.make_buffer(32, 32, &vec![0x33u8; 32 * 32 * 4]);
+        for _ in 0..4 {
+            let sbuf = buf.server_buf.clone();
+            let join = std::thread::spawn(move || {
+                let _ = with_buffer_contents(&sbuf, |_, _| {
+                    panic!("simulated panic inside with_buffer_contents");
+                });
+            })
+            .join();
+            assert!(join.is_err());
+        }
+
+        // 2. Direct `PoolGuard` unwinds across > `MAX_ACTIVE_POOLS` (64)
+        //    iterations prove `Drop` always reclaims slots cleanly.
+        for i in 0..80usize {
+            let res = std::panic::catch_unwind(|| {
+                let _guard = sigbus_guard::PoolGuard::enter(0x10000 + i * 0x1000, 4096);
+                panic!("simulated panic holding PoolGuard");
+            });
+            assert!(res.is_err());
+        }
+        assert_eq!(
+            with_buffer_contents(&buf.server_buf, |d, _| d.len()).unwrap(),
+            32 * 32 * 4
+        );
+    }
+}

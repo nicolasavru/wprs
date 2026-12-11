@@ -7467,3 +7467,100 @@ fn test_detached_commits_store_external_buffer_and_compress_on_connect_wire() {
             && matches!(&st.buffer, Some(BufferAssignment::New(b)) if b.data == BufferData::External)
     )));
 }
+
+#[test]
+#[cfg(all(unix, not(miri)))]
+fn test_wprsd_commit_truncated_shm_worker_sigbus_posts_invalid_fd_without_crash() {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+
+    let mut h = AlphaWireHarness::new(true);
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let shm = h.client_data.shm.clone().unwrap();
+
+    let width = 512usize;
+    let height = 512usize;
+    let stride = width * 4;
+    let byte_len = height * stride;
+    let pixels: Vec<u8> = (0..byte_len).map(|i| ((i * 19) ^ (i >> 5)) as u8).collect();
+
+    let path = std::env::temp_dir().join(format!(
+        "wprs_sigbus_commit_test_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(&pixels).unwrap();
+    _ = std::fs::remove_file(&path);
+
+    let pool = shm.create_pool(file.as_fd(), byte_len as i32, &h.qh, ());
+    let buf = pool.create_buffer(
+        0,
+        width as i32,
+        height as i32,
+        stride as i32,
+        wl_shm::Format::Xrgb8888,
+        &h.qh,
+        (),
+    );
+    let surface = compositor.create_surface(&h.qh, ());
+
+    // 1. Valid initial commit succeeds.
+    surface.attach(Some(&buf), 0, 0);
+    surface.commit();
+    h.roundtrip();
+    let mut frame_seq = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer { frame_seq: seq, .. } = msg {
+            frame_seq = Some(seq);
+        }
+    }
+    h.ack_frame(frame_seq.expect("initial valid frame sent"));
+
+    // 2. Truncate the backing shm file before a second commit so worker
+    //    threads fault with `SIGBUS` during parallel filtering/compression.
+    file.set_len(4096).unwrap();
+    surface.attach(Some(&buf), 0, 0);
+    surface.damage_buffer(0, 0, width as i32, height as i32);
+    surface.commit();
+    let _ = h.conn.flush();
+    let _ = h.display.dispatch_clients(&mut h.state);
+    let _ = h.display.flush_clients();
+    if let Some(guard) = h.conn.prepare_read() {
+        let _ = guard.read();
+    }
+    let _ = h.queue.dispatch_pending(&mut h.client_data);
+
+    let err = h
+        .conn
+        .protocol_error()
+        .expect("client must receive InvalidFd protocol error");
+    assert_eq!(
+        err.code,
+        smithay::reexports::wayland_server::protocol::wl_shm::Error::InvalidFd as u32
+    );
+    let msgs = h.drain_messages();
+    assert!(
+        !msgs.iter().any(|m| matches!(
+            m,
+            SendType::RawBuffer { .. }
+                | SendType::Object(Request::Surface(
+                    crate::serialization::wayland::SurfaceRequest {
+                        payload: crate::serialization::wayland::SurfaceRequestPayload::Commit(_),
+                        ..
+                    }
+                ))
+        )),
+        "non-streaming faulted commit must not emit RawBuffer or Commit; got: {msgs:?}"
+    );
+}

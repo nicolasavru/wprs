@@ -28,6 +28,7 @@ use smithay::output::Output;
 use smithay::output::Scale;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Buffer as BufferCoords;
 use smithay::utils::Logical;
@@ -54,15 +55,331 @@ use crate::serialization::wayland::ViewportState;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 
+#[cfg(all(unix, not(miri)))]
+mod sigbus_guard {
+    use std::mem;
+    use std::ptr;
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::sync::atomic::fence;
+
+    const MAX_ACTIVE_POOLS: usize = 64;
+    // Sentinel written to `state` while a slot is claimed for initialization
+    // or teardown. Real `mmap` bases are page-aligned (`base & 1 == 0`) and
+    // non-zero, so `base | 1` is always distinct from both `0` and `CLAIMING`.
+    const CLAIMING: usize = 1;
+
+    #[repr(align(64))]
+    struct PoolGuardSlot {
+        // Encodes slot lifecycle and fault status in one atomic word:
+        // - `0`: free
+        // - `CLAIMING` (`1`): exclusively claimed during enter/release
+        // - `base` (non-zero, even): active guard for `[base, base + len)`
+        // - `base | 1` (non-zero, odd): active guard that caught a `SIGBUS`
+        state: AtomicUsize,
+        len: AtomicUsize,
+        // Even when `len` is stable; incremented to odd before mutating `len`
+        // and back to even after, plus bumped on release, so `sigbus_handler`
+        // never pairs a recycled slot's `base` and `len`.
+        seq: AtomicU64,
+    }
+
+    impl PoolGuardSlot {
+        const fn new() -> Self {
+            Self {
+                state: AtomicUsize::new(0),
+                len: AtomicUsize::new(0),
+                seq: AtomicU64::new(0),
+            }
+        }
+    }
+
+    static ACTIVE_POOLS: [PoolGuardSlot; MAX_ACTIVE_POOLS] =
+        [const { PoolGuardSlot::new() }; MAX_ACTIVE_POOLS];
+    static PREV_SIGBUS_ACTION: OnceLock<nix::libc::sigaction> = OnceLock::new();
+
+    /// Installs our process-wide `SIGBUS` handler once, chaining to the
+    /// previously installed handler (Smithay's `place_sigbus_handler`, which
+    /// already ran before `shm::with_buffer_contents` invoked our closure).
+    fn ensure_handler_installed() {
+        let _ = PREV_SIGBUS_ACTION.get_or_init(|| {
+            // SAFETY: `libc::sigaction` is a C POD struct where all-zero bytes
+            // initialize all fields (including private padding/restorer fields)
+            // validly, and `sigbus_handler` matches the `SA_SIGINFO` C ABI.
+            unsafe {
+                let mut action: nix::libc::sigaction = mem::zeroed();
+                action.sa_sigaction = sigbus_handler as *const () as nix::libc::sighandler_t;
+                action.sa_flags = nix::libc::SA_SIGINFO | nix::libc::SA_NODEFER;
+
+                let mut old_action: nix::libc::sigaction = mem::zeroed();
+                if nix::libc::sigaction(nix::libc::SIGBUS, &action, &mut old_action) == -1 {
+                    panic!(
+                        "sigaction(SIGBUS) failed: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+                old_action
+            }
+        });
+    }
+
+    /// Restores the default `SIGBUS` disposition and re-raises `SIGBUS`.
+    ///
+    /// # Safety
+    /// Must only be invoked from our `SA_NODEFER` `SIGBUS` handler when the
+    /// fault cannot be recovered and the process should terminate with
+    /// `SIG_DFL`.
+    unsafe fn reraise_default_sigbus() {
+        // SAFETY: Both `sigaction` and `raise` are async-signal-safe POSIX
+        // calls, `libc::sigaction` accepts all-zero initialization, and
+        // `SA_NODEFER` leaves `SIGBUS` unblocked so `raise` terminates the
+        // process immediately with `SIG_DFL`.
+        unsafe {
+            let mut dfl: nix::libc::sigaction = mem::zeroed();
+            dfl.sa_sigaction = nix::libc::SIG_DFL;
+            nix::libc::sigaction(nix::libc::SIGBUS, &dfl, ptr::null_mut());
+            nix::libc::raise(nix::libc::SIGBUS);
+        }
+    }
+
+    /// Chains a non-matching `SIGBUS` signal to the handler that was installed
+    /// before [`ensure_handler_installed`].
+    ///
+    /// # Safety
+    /// Must only be invoked from [`sigbus_handler`] with the `signum`, `info`,
+    /// and `context` pointers supplied by the kernel.
+    unsafe fn chain_prev_action(
+        signum: nix::libc::c_int,
+        info: *mut nix::libc::siginfo_t,
+        context: *mut nix::libc::c_void,
+    ) {
+        let Some(prev) = PREV_SIGBUS_ACTION.get() else {
+            // SAFETY: Called from `sigbus_handler` before `PREV_SIGBUS_ACTION`
+            // was recorded; fall back to default `SIGBUS`.
+            unsafe { reraise_default_sigbus() };
+            return;
+        };
+
+        let handler = prev.sa_sigaction;
+        if (prev.sa_flags & nix::libc::SA_SIGINFO) != 0 {
+            if handler != 0 && handler != nix::libc::SIG_DFL && handler != nix::libc::SIG_IGN {
+                // SAFETY: `prev` was returned by `sigaction(SIGBUS, ...)` with
+                // `SA_SIGINFO`, and `handler` is neither null nor a sentinel,
+                // so `sa_sigaction` is a valid 3-arg C signal handler.
+                let f: extern "C" fn(
+                    nix::libc::c_int,
+                    *mut nix::libc::siginfo_t,
+                    *mut nix::libc::c_void,
+                ) = unsafe { mem::transmute(handler) };
+                f(signum, info, context);
+                return;
+            }
+        } else if handler == nix::libc::SIG_IGN {
+            return;
+        } else if handler != 0 && handler != nix::libc::SIG_DFL {
+            // SAFETY: `prev` was returned by `sigaction(SIGBUS, ...)` without
+            // `SA_SIGINFO`, and `handler` is neither null nor a sentinel, so
+            // `sa_sigaction` is a valid 1-arg C signal handler.
+            let f: extern "C" fn(nix::libc::c_int) = unsafe { mem::transmute(handler) };
+            f(signum);
+            return;
+        }
+
+        // SAFETY: `prev` is a valid `sigaction` returned by the kernel; both
+        // `sigaction` and `raise` are async-signal-safe POSIX calls.
+        unsafe {
+            nix::libc::sigaction(nix::libc::SIGBUS, prev, ptr::null_mut());
+            nix::libc::raise(nix::libc::SIGBUS);
+        }
+    }
+
+    extern "C" fn sigbus_handler(
+        signum: nix::libc::c_int,
+        info: *mut nix::libc::siginfo_t,
+        context: *mut nix::libc::c_void,
+    ) {
+        let addr = if info.is_null() {
+            0
+        } else {
+            // SAFETY: `info` is non-null and kernel-populated for `SA_SIGINFO`.
+            unsafe { (*info).si_addr() }.addr()
+        };
+
+        if addr != 0 {
+            let mut matched: Option<(usize, usize)> = None;
+            let mut already_nullified = false;
+            for slot in &ACTIVE_POOLS {
+                let seq1 = slot.seq.load(Ordering::Acquire);
+                if (seq1 & 1) != 0 {
+                    continue;
+                }
+                let s1 = slot.state.load(Ordering::Acquire);
+                let base = s1 & !1usize;
+                if base == 0 {
+                    continue;
+                }
+                let len = slot.len.load(Ordering::Relaxed);
+                fence(Ordering::Acquire);
+                let seq2 = slot.seq.load(Ordering::Relaxed);
+                if seq1 == seq2 && addr >= base && addr - base < len {
+                    matched = Some((base, len));
+                    if (s1 & 1) != 0 {
+                        already_nullified = true;
+                    }
+                }
+            }
+
+            if let Some((base, len)) = matched {
+                if !already_nullified {
+                    // SAFETY: `base..base + len` is a live page-aligned Smithay
+                    // `wl_shm_pool` mapping pinned by Smithay's `RwLockReadGuard`
+                    // for the lifetime of the active `PoolGuard`. `MAP_PRIVATE |
+                    // MAP_FIXED | MAP_ANONYMOUS` atomically replaces it with
+                    // readable zero pages (matching Smithay's `MemMap::nullify`)
+                    // and is async-signal-safe.
+                    let mapped = unsafe {
+                        nix::libc::mmap(
+                            ptr::without_provenance_mut(base),
+                            len,
+                            nix::libc::PROT_READ | nix::libc::PROT_WRITE,
+                            nix::libc::MAP_PRIVATE
+                                | nix::libc::MAP_FIXED
+                                | nix::libc::MAP_ANONYMOUS,
+                            -1,
+                            0,
+                        )
+                    };
+                    if mapped == nix::libc::MAP_FAILED {
+                        // SAFETY: Kernel failed to nullify the truncated map;
+                        // re-raise default `SIGBUS` from our signal handler.
+                        unsafe { reraise_default_sigbus() };
+                        return;
+                    }
+                }
+
+                // Mark every active slot guarding this pool mapping using CAS
+                // on exact `base` so concurrent readers of the same pool also
+                // observe `BadMap` while recycled slots are never touched.
+                for slot in &ACTIVE_POOLS {
+                    let _ = slot.state.compare_exchange(
+                        base,
+                        base | 1,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
+                }
+                return;
+            }
+        }
+
+        // SAFETY: Fault address is not in any active guarded pool; chain to
+        // Smithay's or the prior `SIGBUS` handler using the kernel-supplied
+        // signal parameters.
+        unsafe { chain_prev_action(signum, info, context) };
+    }
+
+    pub(super) struct PoolGuard {
+        slot: Option<usize>,
+    }
+
+    impl PoolGuard {
+        pub(super) fn enter(base: usize, len: usize) -> Self {
+            assert!(
+                base != 0 && (base & 1) == 0,
+                "shm pool mapping base {base:#x} must be non-zero and page-aligned"
+            );
+            ensure_handler_installed();
+
+            let idx = 'claim: loop {
+                for (i, slot) in ACTIVE_POOLS.iter().enumerate() {
+                    if slot
+                        .state
+                        .compare_exchange(0, CLAIMING, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        let seq = slot.seq.load(Ordering::Relaxed);
+                        slot.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+                        fence(Ordering::Release);
+                        slot.len.store(len, Ordering::Release);
+                        slot.seq.store(seq.wrapping_add(2), Ordering::Release);
+                        // Full barrier: publishes `len`/`seq` (Release) and
+                        // prevents subsequent shm loads from hoisting above
+                        // guard publication (Acquire).
+                        slot.state.swap(base, Ordering::SeqCst);
+                        break 'claim i;
+                    }
+                }
+                std::thread::yield_now();
+            };
+
+            Self { slot: Some(idx) }
+        }
+
+        pub(super) fn finish(mut self) -> bool {
+            self.release()
+        }
+
+        fn release(&mut self) -> bool {
+            let Some(idx) = self.slot.take() else {
+                return false;
+            };
+            let slot = &ACTIVE_POOLS[idx];
+            // Full barrier: prevents prior shm reads from sinking past
+            // unregistration while atomically capturing the fault bit.
+            let prev = slot.state.swap(CLAIMING, Ordering::SeqCst);
+            let seq = slot.seq.load(Ordering::Relaxed);
+            slot.seq.store(seq.wrapping_add(2), Ordering::Release);
+            slot.state.store(0, Ordering::Release);
+            (prev & 1) != 0
+        }
+    }
+
+    impl Drop for PoolGuard {
+        fn drop(&mut self) {
+            let _ = self.release();
+        }
+    }
+}
+
+#[cfg(not(all(unix, not(miri))))]
+mod sigbus_guard {
+    pub(super) struct PoolGuard;
+
+    impl PoolGuard {
+        pub(super) fn enter(_base: usize, _len: usize) -> Self {
+            Self
+        }
+
+        pub(super) fn finish(self) -> bool {
+            false
+        }
+    }
+}
+
+/// Runs `f` with a [`BufferPointer`] view over `buffer`'s `wl_shm` pixel range.
+///
+/// Installs a process-wide async-signal-safe `SIGBUS` guard covering both the
+/// calling thread and any scoped worker threads reading the mapping during `f`.
+/// If the client truncates the backing shm file, the pool mapping is atomically
+/// replaced with anonymous zero pages, `wl_shm::Error::InvalidFd` is posted on
+/// `buffer`, and `Err(BufferAccessError::BadMap)` is returned.
 pub fn with_buffer_contents<F, T>(buffer: &WlBuffer, f: F) -> Result<T, BufferAccessError>
 where
     F: FnOnce(BufferPointer<u8>, BufferData) -> T,
 {
-    shm::with_buffer_contents(buffer, |ptr, len, spec| {
+    enum GuardedOutcome<T> {
+        Ok(T),
+        NullMap,
+        Faulted,
+    }
+
+    let outcome = shm::with_buffer_contents(buffer, |ptr, len, spec| {
         // A failed `wl_shm_pool.resize` (`mremap`) leaves Smithay's pool map
         // null after posting `InvalidFd` to the client.
         if ptr.is_null() {
-            return Err(BufferAccessError::BadMap);
+            return GuardedOutcome::NullMap;
         }
         // Smithay's `wl_shm_pool.create_buffer` handler already validates
         // `offset >= 0`, `width > 0`, `height > 0`, `stride >= width * bpp`,
@@ -78,15 +395,30 @@ where
             .checked_add(buffer_len)
             .expect("validated by Smithay create_buffer");
         assert!(end <= len, "shm buffer range {start}..{end} exceeds {len}");
+
+        let guard = sigbus_guard::PoolGuard::enter(ptr.addr(), len);
         // SAFETY: `ptr` is non-null and `start..end` lies within the `len`-byte
         // mapping provided by Smithay's `shm::with_buffer_contents`.
-        unsafe {
+        let value = unsafe {
             let ptr = ptr.add(start);
             let buf = BufferPointer::new(&ptr, buffer_len);
-            Ok(f(buf, spec))
+            f(buf, spec)
+        };
+        if guard.finish() {
+            GuardedOutcome::Faulted
+        } else {
+            GuardedOutcome::Ok(value)
         }
-    })
-    .and_then(|res| res)
+    })?;
+
+    match outcome {
+        GuardedOutcome::Ok(value) => Ok(value),
+        GuardedOutcome::NullMap => Err(BufferAccessError::BadMap),
+        GuardedOutcome::Faulted => {
+            buffer.post_error(wl_shm::Error::InvalidFd, "Bad pool size.");
+            Err(BufferAccessError::BadMap)
+        },
+    }
 }
 
 // Based on https://github.com/Smithay/smithay/blob/b1c682742ac7b9fa08736476df3e651489709ac2/src/desktop/wayland/utils.rs.
