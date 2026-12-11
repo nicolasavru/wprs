@@ -3350,6 +3350,9 @@ pub enum TileStreamMarker {
     /// Interleaved high-priority compressed `Object` payload precedes the next
     /// tile in the `RawBuffer` stream.
     InterleavedObject = 1,
+    /// Server displaced this client mid-`RawBuffer` and is terminating the
+    /// stream immediately.
+    Displaced = 2,
 }
 
 impl Framed for TileStreamMarker {
@@ -3360,6 +3363,34 @@ impl Framed for TileStreamMarker {
     fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
         read_tag(stream, "TileStreamMarker").location(loc!())
     }
+}
+
+/// Action returned by the high-priority interleave callback inside
+/// [`StreamingCompressedTiles::framed_write_with_interleave`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum TileInterleaveAction {
+    None,
+    FlushedObjects,
+    Displaced,
+}
+
+/// Completion outcome of [`StreamingCompressedTiles::framed_write_with_interleave`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum TileStreamWriteOutcome {
+    /// All planned tiles were written with the reported compressed byte count.
+    Completed(usize),
+    /// The connection was displaced mid-frame and [`TileStreamMarker::Displaced`]
+    /// was written and flushed.
+    Displaced,
+}
+
+/// Completion outcome of [`CompressedTileStream::read_from_stream_with_interleave`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum TileStreamReadOutcome {
+    /// All planned tiles were read and forwarded to `tiles_rx`.
+    Completed,
+    /// The peer terminated the stream early with [`TileStreamMarker::Displaced`].
+    Displaced,
 }
 
 fn write_stream_tile<W: Write>(
@@ -3390,48 +3421,62 @@ fn recv_tile_or_interleave<W, F>(
     stream: &mut W,
     high_notify: &mut Option<&Receiver<()>>,
     drain_high: &mut F,
-) -> Result<CompressedTile>
+) -> Result<Option<CompressedTile>>
 where
     W: Write,
-    F: FnMut(&mut W) -> Result<bool>,
+    F: FnMut(&mut W) -> Result<TileInterleaveAction>,
 {
     loop {
         let Some(notify_rx) = *high_notify else {
             return tiles
                 .recv()
+                .map(Some)
                 .context(loc!(), "tile sender dropped before sending all tiles");
         };
         // Clear any stale notification token, then re-check `drain_high`
-        // before blocking in `select!` so a concurrent high-priority send
-        // cannot be missed.
+        // before blocking in `select!` so a concurrent high-priority send or
+        // displacement cannot be missed.
         match notify_rx.try_recv() {
             Ok(()) | Err(crossbeam_channel::TryRecvError::Empty) => {},
             Err(crossbeam_channel::TryRecvError::Disconnected) => {
                 *high_notify = None;
-                if drain_high(stream).location(loc!())? {
-                    stream.flush().location(loc!())?;
+                match drain_high(stream).location(loc!())? {
+                    TileInterleaveAction::None => {},
+                    TileInterleaveAction::FlushedObjects => stream.flush().location(loc!())?,
+                    TileInterleaveAction::Displaced => return Ok(None),
                 }
                 continue;
             },
         }
-        if drain_high(stream).location(loc!())? {
-            stream.flush().location(loc!())?;
+        match drain_high(stream).location(loc!())? {
+            TileInterleaveAction::None => {},
+            TileInterleaveAction::FlushedObjects => stream.flush().location(loc!())?,
+            TileInterleaveAction::Displaced => return Ok(None),
         }
         crossbeam_channel::select! {
             recv(tiles) -> tile_res => {
                 return tile_res
+                    .map(Some)
                     .context(loc!(), "tile sender dropped before sending all tiles");
             },
             recv(notify_rx) -> notify_res => {
                 if notify_res.is_err() {
                     *high_notify = None;
                 }
-                if drain_high(stream).location(loc!())? {
-                    stream.flush().location(loc!())?;
+                match drain_high(stream).location(loc!())? {
+                    TileInterleaveAction::None => {},
+                    TileInterleaveAction::FlushedObjects => stream.flush().location(loc!())?,
+                    TileInterleaveAction::Displaced => return Ok(None),
                 }
             },
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TilePaceOutcome {
+    Continue,
+    Displaced,
 }
 
 pub struct StreamingCompressedTiles {
@@ -3455,32 +3500,38 @@ impl StreamingCompressedTiles {
     }
 
     pub fn framed_write<W: Write>(self, stream: &mut W) -> Result<usize> {
-        self.framed_write_with_interleave(stream, None, |_| Ok(false))
+        match self
+            .framed_write_with_interleave(stream, None, |_| Ok(TileInterleaveAction::None))
+            .location(loc!())?
+        {
+            TileStreamWriteOutcome::Completed(bytes) => Ok(bytes),
+            TileStreamWriteOutcome::Displaced => {
+                unreachable!("non-displaceable framed_write cannot return Displaced")
+            },
+        }
     }
 
     /// Streams `RawBufferHeader` followed by marker-framed tiles, invoking
     /// `drain_high` at every tile boundary (and while waiting for tiles when
     /// `high_notify` is provided) so high-priority objects can interleave
-    /// immediately with [`TileStreamMarker::InterleavedObject`].
-    ///
-    /// `drain_high` returns `Ok(true)` if it wrote one or more interleaved
-    /// objects that should be flushed to `stream` immediately.
+    /// immediately with [`TileStreamMarker::InterleavedObject`] or abort
+    /// cleanly with [`TileStreamMarker::Displaced`] if the peer is displaced.
     pub fn framed_write_with_interleave<W, F>(
         self,
         stream: &mut W,
         high_notify: Option<&Receiver<()>>,
         drain_high: F,
-    ) -> Result<usize>
+    ) -> Result<TileStreamWriteOutcome>
     where
         W: Write,
-        F: FnMut(&mut W) -> Result<bool>,
+        F: FnMut(&mut W) -> Result<TileInterleaveAction>,
     {
         self.framed_write_with_interleave_and_pace(
             stream,
             high_notify,
             drain_high,
             MAX_COALESCED_TILE_BYTES,
-            |_, _, _, _| Ok(()),
+            |_, _, _, _| Ok(TilePaceOutcome::Continue),
         )
     }
 
@@ -3496,11 +3547,11 @@ impl StreamingCompressedTiles {
         mut drain_high: F,
         max_batch_bytes: usize,
         mut on_batch_flushed: P,
-    ) -> Result<usize>
+    ) -> Result<TileStreamWriteOutcome>
     where
         W: Write,
-        F: FnMut(&mut W) -> Result<bool>,
-        P: FnMut(&mut W, usize, bool, &mut F) -> Result<()>,
+        F: FnMut(&mut W) -> Result<TileInterleaveAction>,
+        P: FnMut(&mut W, usize, bool, &mut F) -> Result<TilePaceOutcome>,
     {
         let has_alpha = self.header.metadata.format == BufferFormat::Argb8888;
         self.header.framed_write(stream).location(loc!())?;
@@ -3514,8 +3565,16 @@ impl StreamingCompressedTiles {
         let mut total_compressed_size = 0;
 
         while remaining > 0 {
-            if drain_high(stream).location(loc!())? {
-                stream.flush().location(loc!())?;
+            match drain_high(stream).location(loc!())? {
+                TileInterleaveAction::None => {},
+                TileInterleaveAction::FlushedObjects => stream.flush().location(loc!())?,
+                TileInterleaveAction::Displaced => {
+                    TileStreamMarker::Displaced
+                        .framed_write(stream)
+                        .location(loc!())?;
+                    stream.flush().location(loc!())?;
+                    return Ok(TileStreamWriteOutcome::Displaced);
+                },
             }
 
             let tile = match self.tiles.try_recv() {
@@ -3524,15 +3583,30 @@ impl StreamingCompressedTiles {
                     bail!("tile sender dropped before sending all tiles");
                 },
                 Err(crossbeam_channel::TryRecvError::Empty) => {
-                    let tile = recv_tile_or_interleave(
+                    let Some(tile) = recv_tile_or_interleave(
                         &self.tiles,
                         stream,
                         &mut high_notify,
                         &mut drain_high,
                     )
-                    .location(loc!())?;
-                    if drain_high(stream).location(loc!())? {
+                    .location(loc!())?
+                    else {
+                        TileStreamMarker::Displaced
+                            .framed_write(stream)
+                            .location(loc!())?;
                         stream.flush().location(loc!())?;
+                        return Ok(TileStreamWriteOutcome::Displaced);
+                    };
+                    match drain_high(stream).location(loc!())? {
+                        TileInterleaveAction::None => {},
+                        TileInterleaveAction::FlushedObjects => stream.flush().location(loc!())?,
+                        TileInterleaveAction::Displaced => {
+                            TileStreamMarker::Displaced
+                                .framed_write(stream)
+                                .location(loc!())?;
+                            stream.flush().location(loc!())?;
+                            return Ok(TileStreamWriteOutcome::Displaced);
+                        },
                     }
                     tile
                 },
@@ -3544,13 +3618,31 @@ impl StreamingCompressedTiles {
             remaining -= 1;
 
             while remaining > 0 && batch_bytes < max_batch_bytes {
-                if drain_high(stream).location(loc!())? {
-                    stream.flush().location(loc!())?;
-                    if batch_bytes > 0 {
-                        on_batch_flushed(stream, batch_bytes, true, &mut drain_high)
+                match drain_high(stream).location(loc!())? {
+                    TileInterleaveAction::None => {},
+                    TileInterleaveAction::FlushedObjects => {
+                        stream.flush().location(loc!())?;
+                        if batch_bytes > 0 {
+                            if on_batch_flushed(stream, batch_bytes, true, &mut drain_high)
+                                .location(loc!())?
+                                == TilePaceOutcome::Displaced
+                            {
+                                TileStreamMarker::Displaced
+                                    .framed_write(stream)
+                                    .location(loc!())?;
+                                stream.flush().location(loc!())?;
+                                return Ok(TileStreamWriteOutcome::Displaced);
+                            }
+                            batch_bytes = 0;
+                        }
+                    },
+                    TileInterleaveAction::Displaced => {
+                        TileStreamMarker::Displaced
+                            .framed_write(stream)
                             .location(loc!())?;
-                        batch_bytes = 0;
-                    }
+                        stream.flush().location(loc!())?;
+                        return Ok(TileStreamWriteOutcome::Displaced);
+                    },
                 }
                 let Ok(tile) = self.tiles.try_recv() else {
                     break;
@@ -3563,13 +3655,20 @@ impl StreamingCompressedTiles {
             }
 
             stream.flush().location(loc!())?;
-            if batch_bytes > 0 {
-                on_batch_flushed(stream, batch_bytes, remaining > 0, &mut drain_high)
+            if batch_bytes > 0
+                && on_batch_flushed(stream, batch_bytes, remaining > 0, &mut drain_high)
+                    .location(loc!())?
+                    == TilePaceOutcome::Displaced
+            {
+                TileStreamMarker::Displaced
+                    .framed_write(stream)
                     .location(loc!())?;
+                stream.flush().location(loc!())?;
+                return Ok(TileStreamWriteOutcome::Displaced);
             }
         }
 
-        Ok(total_compressed_size)
+        Ok(TileStreamWriteOutcome::Completed(total_compressed_size))
     }
 }
 
@@ -3583,16 +3682,23 @@ impl CompressedTileStream {
     where
         F: FnOnce(Self) -> Result<()>,
     {
-        Self::read_from_stream_with_interleave(stream, on_stream, |_| {
+        match Self::read_from_stream_with_interleave(stream, on_stream, |_| {
             bail!("unexpected interleaved object in raw CompressedTileStream")
         })
+        .location(loc!())?
+        {
+            TileStreamReadOutcome::Completed => Ok(()),
+            TileStreamReadOutcome::Displaced => {
+                bail!("unexpected displaced marker in raw CompressedTileStream")
+            },
+        }
     }
 
     pub fn read_from_stream_with_interleave<R: Read, F, G>(
         stream: &mut R,
         on_stream: F,
         on_interleaved_object: G,
-    ) -> Result<()>
+    ) -> Result<TileStreamReadOutcome>
     where
         F: FnOnce(Self) -> Result<()>,
         G: FnMut(&mut R) -> Result<()>,
@@ -3614,7 +3720,7 @@ impl CompressedTileStream {
         on_stream: F,
         mut on_interleaved_object: G,
         on_complete: C,
-    ) -> Result<()>
+    ) -> Result<TileStreamReadOutcome>
     where
         F: FnOnce(Self) -> Result<()>,
         G: FnMut(&mut R) -> Result<()>,
@@ -3658,6 +3764,10 @@ impl CompressedTileStream {
                             .map_err(forward_err)
                             .location(loc!())?;
                     },
+                    TileStreamMarker::Displaced => {
+                        drop(tiles_tx);
+                        return Ok(TileStreamReadOutcome::Displaced);
+                    },
                 }
             };
             if tile_idx + 1 == n_tiles
@@ -3671,7 +3781,7 @@ impl CompressedTileStream {
             // the socket.
             _ = tiles_tx.send(Ok(tile));
         }
-        Ok(())
+        Ok(TileStreamReadOutcome::Completed)
     }
 }
 

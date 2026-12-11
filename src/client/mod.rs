@@ -124,6 +124,7 @@ use crate::selection::SetLocalOutcome;
 use crate::serialization::Capabilities;
 use crate::serialization::ClientId;
 use crate::serialization::CompressionMode;
+use crate::serialization::DisconnectReason;
 use crate::serialization::Event;
 use crate::serialization::Request;
 use crate::serialization::SendType;
@@ -1462,8 +1463,8 @@ pub struct WprsClientState {
     pub(crate) uplink_congested: bool,
     pointer_flush_timer_deadline: Option<Instant>,
     pointer_flush_timer_gen: u64,
-    timed_out: bool,
     session_locked: bool,
+    transport_closed: bool,
 
     // Declared after `serializer` and `remote_display` (and ahead of
     // `_host_registry_teardown`) so the active socket shuts down and all
@@ -1535,8 +1536,8 @@ impl WprsClientState {
             uplink_congested: false,
             pointer_flush_timer_deadline: None,
             pointer_flush_timer_gen: 0,
-            timed_out: false,
             session_locked: false,
+            transport_closed: false,
             decode_pipeline,
             _host_registry_teardown: host_registry_teardown,
         };
@@ -1728,15 +1729,30 @@ impl WprsClientState {
                     timeout = ?self.heartbeat.stall_timeout,
                     "Connection to wprsd timed out waiting for heartbeat ack; disconnecting.",
                 );
-                self.timed_out = true;
-                self.serializer.disconnect_active_connection();
+                self.serializer
+                    .disconnect_with_reason(DisconnectReason::StallTimeout);
                 HeartbeatTickAction::TimedOut
             },
         }
     }
 
+    pub fn on_transport_closed(&mut self) {
+        self.transport_closed = true;
+    }
+
+    pub fn is_transport_closed(&self) -> bool {
+        self.transport_closed
+    }
+
+    pub fn disconnect_reason(&self) -> Option<DisconnectReason> {
+        self.serializer.disconnect_reason()
+    }
+
     pub fn timed_out(&self) -> bool {
-        self.timed_out
+        matches!(
+            self.disconnect_reason(),
+            Some(DisconnectReason::StallTimeout)
+        )
     }
 
     pub(crate) fn cancel_all_touches(&mut self) {
