@@ -16,7 +16,6 @@
 
 use std::collections::HashMap;
 use std::mem;
-use std::sync::Arc;
 use std::time::Instant;
 
 use smithay::reexports::wayland_server::Client;
@@ -666,7 +665,7 @@ pub fn commit_impl(
     debug!("buffer assignment: {:?}", &incoming_buffer);
     let mut has_new_buffer = false;
     let mut buffer_removed = false;
-    let mut raw_buffer_to_send = None;
+    let mut raw_buffer_sent = false;
     let single_pixel = match &incoming_buffer {
         Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
             single_pixel_buffer::get_single_pixel_buffer(buffer)
@@ -857,22 +856,31 @@ pub fn commit_impl(
                         frame_callbacks,
                         frame_ready_at,
                     );
-                    match compositor_utils::with_buffer_contents(
+                    let writer = state.serializer.writer();
+                    let frame_backpressure =
+                        &mut state.session.as_mut().unwrap().frame_backpressure;
+                    let commit_buf_res = compositor_utils::with_buffer_contents(
                         &buffer,
                         |data, spec| -> Result<_> {
                             tracked
                                 .state
                                 .set_smithay_external_buffer(&spec)
                                 .location(loc!())?;
-                            Ok(Arc::new(filtering::filter_and_compress(
+                            filtering::filter_and_compress_streaming(
                                 data,
                                 &mut state.compressor,
-                            )))
+                                |shards| {
+                                    raw_buffer_sent = true;
+                                    let frame_seq = frame_backpressure.allocate_seq();
+                                    writer.send(SendType::RawBuffer { frame_seq, shards });
+                                },
+                            );
+                            Ok(())
                         },
-                    ) {
-                        Ok(Ok(shards)) => {
+                    );
+                    match commit_buf_res {
+                        Ok(Ok(())) => {
                             tracked.set_committed_wl_buffer(Some(buffer));
-                            raw_buffer_to_send = Some(shards);
                             has_new_buffer = true;
                         },
                         Ok(Err(err)) => {
@@ -882,10 +890,22 @@ pub fn commit_impl(
                             return Err(err).location(loc!());
                         },
                         Err(err) => {
+                            // `with_buffer_contents` reports SIGBUS as
+                            // `Err(BadMap)` after the closure returns, so
+                            // `raw_buffer_sent` may already be `true`.
                             if tracked.committed_wl_buffer.as_ref() != Some(&buffer) {
                                 buffer.release();
                             }
-                            return Err(err).location(loc!());
+                            if raw_buffer_sent {
+                                warn!(
+                                    "shm buffer faulted during commit ({err:?}); detaching remote surface buffer"
+                                );
+                                tracked.set_committed_wl_buffer(None);
+                                tracked.state.buffer = None;
+                                buffer_removed = true;
+                            } else {
+                                return Err(err).location(loc!());
+                            }
                         },
                     }
                 }
@@ -1008,6 +1028,7 @@ pub fn commit_impl(
             .iter()
             .any(|child| child.id != surface_id)
         && !has_new_buffer
+        && !raw_buffer_sent
     {
         tracked.dirty = true;
         return Ok(CommitOutcome {
@@ -1046,16 +1067,10 @@ pub fn commit_impl(
         surface_state_to_send.buffer = Some(BufferAssignment::SinglePixel(spb));
         surface_state_to_send.damage = None;
     } else {
-        if let Some(shards) = raw_buffer_to_send {
+        if raw_buffer_sent && !buffer_removed {
             surface_state_to_send
                 .buffer
                 .clone_from(&tracked.state.buffer);
-            let frame_seq = state.session_mut().frame_backpressure.allocate_seq();
-
-            state
-                .serializer
-                .writer()
-                .send(SendType::RawBuffer { frame_seq, shards });
         }
 
         let buffer_size = tracked
