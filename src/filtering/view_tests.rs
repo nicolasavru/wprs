@@ -153,13 +153,21 @@ fn image_pointer_rows_and_sub_rows() {
     let img = ImagePointer::new(bp, W, H, STRIDE);
 
     assert_eq!(img.width(), W);
+    assert_eq!(img.height(), H);
     assert_eq!(img.stride(), STRIDE);
+    assert_eq!(img.as_ptr(), pixels.as_ptr());
 
     for y in 0..H {
         let row = img.row(y);
         assert_eq!(row.len(), W);
         // SAFETY: `y * STRIDE` is strictly inside `pixels`.
         assert_eq!(row.ptr(), unsafe { pixels.as_ptr().add(y * STRIDE) });
+        assert_eq!(img.row_ptr(y), row.ptr());
+        // SAFETY: `y * STRIDE + 4` is strictly inside `pixels`.
+        assert_eq!(img.strip_ptr(y, 4), unsafe {
+            pixels.as_ptr().add(y * STRIDE + 4)
+        });
+        assert_eq!(img.read(y, 7), pixels[y * STRIDE + 7]);
 
         let sub = img.sub_row(y, 5, 11);
         assert_eq!(sub.len(), 11);
@@ -169,6 +177,17 @@ fn image_pointer_rows_and_sub_rows() {
             assert_eq!(px, pixels[y * STRIDE + 5 + i]);
         }
     }
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn image_pointer_rejects_oob_strip_ptr() {
+    let pixels = [Vec4u8(0, 0, 0, 0); 64];
+    let ptr = pixels.as_ptr();
+    // SAFETY: `pixels` stays live for the call.
+    let bp = unsafe { BufferPointer::new(&ptr, pixels.len()) };
+    let img = ImagePointer::new(bp, 20, 2, 20);
+    let _ = img.strip_ptr(0, 5);
 }
 
 #[test]

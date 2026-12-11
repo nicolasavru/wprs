@@ -34,6 +34,7 @@ use zstd::zstd_safe;
 
 use crate::prelude::*;
 use crate::serialization::ClientId;
+use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::WlSurfaceId;
@@ -597,6 +598,165 @@ impl TileRect {
         let pixels = rect.checked_pixels().location(loc!())?;
         Ok((rect, pixels))
     }
+}
+
+/// Maximum number of disjoint 2D [`CopyRect`] blits carried by a single
+/// incremental frame.
+pub const MAX_COPY_RECTS: usize = 4;
+
+/// 2D pixel-copy blit region replayed before decoding incremental tiles.
+///
+/// Copies the `w x h` rectangle at `(src_x, src_y)` to `(dst_x, dst_y)` within
+/// the surface buffer. Pure vertical scrolling is the special case
+/// `src_x == dst_x` (`dx == 0, dy != 0`).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct CopyRect {
+    pub src_x: u32,
+    pub src_y: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl CopyRect {
+    /// Validates that `self` is non-empty, has non-zero displacement, and has
+    /// both source and destination rectangles strictly inside
+    /// `[0, buf_width) x [0, buf_height)` without integer overflow.
+    #[inline]
+    pub fn validate_in_bounds(self, buf_width: u32, buf_height: u32) -> Result<()> {
+        if self.w == 0 || self.h == 0 {
+            bail!("empty CopyRect: {self:?}");
+        }
+        if self.src_x == self.dst_x && self.src_y == self.dst_y {
+            bail!("zero displacement in CopyRect: {self:?}");
+        }
+        let (src_x1, src_y1) = self.src_rect().checked_end().location(loc!())?;
+        let (dst_x1, dst_y1) = self.dst_rect().checked_end().location(loc!())?;
+        if src_x1 > buf_width || src_y1 > buf_height || dst_x1 > buf_width || dst_y1 > buf_height {
+            bail!("CopyRect {self:?} out of bounds for {buf_width}x{buf_height}");
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when this blit is a pure vertical scroll (`dx == 0, dy != 0`).
+    #[inline]
+    pub const fn is_pure_vertical(self) -> bool {
+        self.src_x == self.dst_x && self.src_y != self.dst_y
+    }
+
+    /// Returns `true` when this blit is a pure horizontal scroll (`dx != 0, dy == 0`).
+    #[inline]
+    pub const fn is_pure_horizontal(self) -> bool {
+        self.src_x != self.dst_x && self.src_y == self.dst_y
+    }
+
+    /// Returns the horizontal displacement `dst_x - src_x`.
+    #[inline]
+    pub const fn dx(self) -> i64 {
+        self.dst_x as i64 - self.src_x as i64
+    }
+
+    /// Returns the vertical displacement `dst_y - src_y`.
+    #[inline]
+    pub const fn dy(self) -> i64 {
+        self.dst_y as i64 - self.src_y as i64
+    }
+
+    /// Returns the copied pixel area `w * h`.
+    #[inline]
+    pub const fn area(self) -> u64 {
+        self.w as u64 * self.h as u64
+    }
+
+    /// Returns the source rectangle read by this blit as a 2D pixel rectangle
+    /// (`w * h` may exceed [`TILE_PIXELS`]).
+    #[inline]
+    pub const fn src_rect(self) -> TileRect {
+        TileRect {
+            x: self.src_x,
+            y: self.src_y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    /// Returns the destination rectangle overwritten by this blit as a 2D pixel
+    /// rectangle (`w * h` may exceed [`TILE_PIXELS`]).
+    #[inline]
+    pub const fn dst_rect(self) -> TileRect {
+        TileRect {
+            x: self.dst_x,
+            y: self.dst_y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    /// Returns the bounding box enclosing `src_rect U dst_rect`.
+    ///
+    /// Caller must have validated `self` via [`Self::validate_in_bounds`].
+    #[inline]
+    pub fn footprint(self) -> TileRect {
+        let x0 = self.src_x.min(self.dst_x);
+        let y0 = self.src_y.min(self.dst_y);
+        let x1 = (self.src_x + self.w).max(self.dst_x + self.w);
+        let y1 = (self.src_y + self.h).max(self.dst_y + self.h);
+        TileRect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        }
+    }
+
+    /// Returns the destination rectangle in buffer-space damage coordinates.
+    ///
+    /// Caller must have validated `self` against a valid [`BufferMetadata`].
+    #[inline]
+    pub fn dst_damage_rect(self) -> Rectangle<i32> {
+        Rectangle::new(
+            self.dst_x as i32,
+            self.dst_y as i32,
+            self.w as i32,
+            self.h as i32,
+        )
+    }
+}
+
+/// Validates a frame's [`CopyRect`] list: at most [`MAX_COPY_RECTS`] entries,
+/// every entry valid and in-bounds for `buf_width x buf_height`, and pairwise
+/// disjoint `(src_i U dst_i)` bounding-box footprints so multi-pane blits are
+/// order-independent and parallel-safe.
+pub fn validate_copy_rects(copy_rects: &[CopyRect], buf_width: u32, buf_height: u32) -> Result<()> {
+    if copy_rects.len() > MAX_COPY_RECTS {
+        bail!(
+            "copy_rects len {} exceeds MAX_COPY_RECTS ({MAX_COPY_RECTS})",
+            copy_rects.len()
+        );
+    }
+    let mut footprints = [TileRect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    }; MAX_COPY_RECTS];
+    for (i, &cr) in copy_rects.iter().enumerate() {
+        cr.validate_in_bounds(buf_width, buf_height)
+            .location(loc!())?;
+        let fp = cr.footprint();
+        for (j, &prev_fp) in footprints[..i].iter().enumerate() {
+            if fp.overlaps(prev_fp) {
+                bail!(
+                    "overlapping CopyRect footprints at indices {j} and {i}: {:?} vs {:?}",
+                    copy_rects[j],
+                    cr
+                );
+            }
+        }
+        footprints[i] = fp;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]

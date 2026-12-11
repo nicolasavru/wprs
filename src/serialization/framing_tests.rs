@@ -1175,3 +1175,152 @@ fn test_jpeg_and_split_framing_and_bounds() {
         );
     }
 }
+
+#[test]
+fn test_copy_rect_validation_and_footprint_disjointness() {
+    let vertical_up = CopyRect {
+        src_x: 0,
+        src_y: 116,
+        dst_x: 0,
+        dst_y: 80,
+        w: 1920,
+        h: 964,
+    };
+    assert!(vertical_up.is_pure_vertical());
+    assert!(!vertical_up.is_pure_horizontal());
+    assert_eq!((vertical_up.dx(), vertical_up.dy()), (0, -36));
+    assert_eq!(vertical_up.area(), 1920 * 964);
+    assert_eq!(
+        vertical_up.footprint(),
+        TileRect {
+            x: 0,
+            y: 80,
+            w: 1920,
+            h: 1000,
+        }
+    );
+    assert_eq!(
+        vertical_up.dst_damage_rect(),
+        Rectangle::new(0, 80, 1920, 964)
+    );
+    validate_copy_rects(&[vertical_up], 1920, 1080).unwrap();
+
+    let horiz_left = CopyRect {
+        src_x: 128,
+        src_y: 40,
+        dst_x: 0,
+        dst_y: 40,
+        w: 1792,
+        h: 1000,
+    };
+    assert!(horiz_left.is_pure_horizontal());
+    assert!(!horiz_left.is_pure_vertical());
+    assert_eq!((horiz_left.dx(), horiz_left.dy()), (-128, 0));
+    validate_copy_rects(&[horiz_left], 1920, 1080).unwrap();
+
+    let four_panes = [
+        CopyRect {
+            src_x: 0,
+            src_y: 64,
+            dst_x: 0,
+            dst_y: 0,
+            w: 900,
+            h: 400,
+        },
+        CopyRect {
+            src_x: 960,
+            src_y: 0,
+            dst_x: 960,
+            dst_y: 64,
+            w: 900,
+            h: 400,
+        },
+        CopyRect {
+            src_x: 80,
+            src_y: 540,
+            dst_x: 0,
+            dst_y: 540,
+            w: 820,
+            h: 460,
+        },
+        CopyRect {
+            src_x: 1020,
+            src_y: 580,
+            dst_x: 980,
+            dst_y: 540,
+            w: 840,
+            h: 460,
+        },
+    ];
+    validate_copy_rects(&four_panes, 1920, 1080).unwrap();
+
+    // Reject empty, zero-displacement, out-of-bounds, overflow, too many, and
+    // overlapping footprints.
+    for bad in [
+        CopyRect {
+            src_x: 0,
+            src_y: 10,
+            dst_x: 0,
+            dst_y: 0,
+            w: 0,
+            h: 100,
+        },
+        CopyRect {
+            src_x: 10,
+            src_y: 10,
+            dst_x: 10,
+            dst_y: 10,
+            w: 100,
+            h: 100,
+        },
+        CopyRect {
+            src_x: 0,
+            src_y: 100,
+            dst_x: 0,
+            dst_y: 0,
+            w: 1921,
+            h: 500,
+        },
+        CopyRect {
+            src_x: u32::MAX,
+            src_y: 0,
+            dst_x: 0,
+            dst_y: 10,
+            w: 10,
+            h: 10,
+        },
+    ] {
+        assert!(bad.validate_in_bounds(1920, 1080).is_err());
+    }
+
+    let mut five_panes = four_panes.to_vec();
+    five_panes.push(CopyRect {
+        src_x: 0,
+        src_y: 1010,
+        dst_x: 0,
+        dst_y: 1020,
+        w: 100,
+        h: 50,
+    });
+    assert!(validate_copy_rects(&five_panes, 1920, 1080).is_err());
+
+    let overlapping = [
+        CopyRect {
+            src_x: 0,
+            src_y: 64,
+            dst_x: 0,
+            dst_y: 0,
+            w: 500,
+            h: 400,
+        },
+        CopyRect {
+            src_x: 450,
+            src_y: 0,
+            dst_x: 450,
+            dst_y: 64,
+            w: 500,
+            h: 400,
+        },
+    ];
+    assert!(validate_copy_rects(&overlapping, 1920, 1080).is_err());
+}

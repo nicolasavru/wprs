@@ -28,6 +28,7 @@ use std::slice;
 use static_assertions::const_assert_eq;
 
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::scroll::STRIP_W;
 use crate::vec4u8::Vec4u8;
 
 /// Lifetime-tied 2D mutable image handle shared across threads that write
@@ -317,10 +318,22 @@ impl<'a, T: 'a + Copy> ImagePointer<'a, T> {
         self.width
     }
 
+    /// Image height in rows.
+    #[inline(always)]
+    pub(crate) fn height(self) -> usize {
+        self.height
+    }
+
     /// Row stride in elements of `T`.
     #[inline(always)]
     pub(crate) fn stride(self) -> usize {
         self.stride
+    }
+
+    /// Returns the raw base pointer of the underlying buffer.
+    #[inline(always)]
+    pub(crate) fn as_ptr(self) -> *const T {
+        self.buf.ptr()
     }
 
     /// Returns a [`BufferPointer`] covering row `y` (`0..self.width()`).
@@ -360,6 +373,51 @@ impl<'a, T: 'a + Copy> ImagePointer<'a, T> {
             std::hint::assert_unchecked(len <= self.buf.len() - off);
         }
         self.buf.split_at(off).1.split_at(len).0
+    }
+
+    /// Returns a raw pointer to the start of row `y` (valid for reads of
+    /// `self.width()` elements).
+    ///
+    /// # Panics
+    /// Panics if `y >= self.height()`.
+    #[inline(always)]
+    pub(crate) fn row_ptr(self, y: usize) -> *const T {
+        assert!(y < self.height, "ImagePointer row out of bounds");
+        // SAFETY: `y < self.height` and the constructor invariant guarantee
+        // `y * self.stride <= self.buf.len()`.
+        unsafe { self.buf.ptr().add(y * self.stride) }
+    }
+
+    /// Returns a raw pointer to a `STRIP_W`-element horizontal probe strip at
+    /// `(x, y)`, valid for reads of at least `STRIP_W` elements.
+    ///
+    /// # Panics
+    /// Panics if `y >= self.height()` or `x + STRIP_W > self.width()`.
+    #[inline(always)]
+    pub(crate) fn strip_ptr(self, y: usize, x: usize) -> *const T {
+        assert!(
+            y < self.height && x.checked_add(STRIP_W).is_some_and(|end| end <= self.width),
+            "ImagePointer strip out of bounds"
+        );
+        // SAFETY: `y < self.height` and `x + STRIP_W <= self.width` with the
+        // constructor invariant guarantee `y * self.stride + x + STRIP_W <= self.buf.len()`.
+        unsafe { self.buf.ptr().add(y * self.stride + x) }
+    }
+
+    /// Reads element `(x, y)` by value without creating a Rust reference into
+    /// shared memory.
+    ///
+    /// # Panics
+    /// Panics if `y >= self.height()` or `x >= self.width()`.
+    #[inline(always)]
+    pub(crate) fn read(self, y: usize, x: usize) -> T {
+        assert!(
+            y < self.height && x < self.width,
+            "ImagePointer pixel out of bounds"
+        );
+        // SAFETY: `y < self.height` and `x < self.width` with the constructor
+        // invariant guarantee `y * self.stride + x < self.buf.len()`.
+        unsafe { self.buf.ptr().add(y * self.stride + x).read() }
     }
 }
 

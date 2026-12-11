@@ -51,6 +51,7 @@ mod decode;
 mod encode;
 pub(crate) mod palette;
 mod phase_a;
+pub(crate) mod scroll;
 #[cfg(test)]
 mod tests;
 pub(crate) mod view;
@@ -66,6 +67,12 @@ pub use encode::filter_and_compress_incremental_streaming;
 pub use phase_a::compute_partial_row_bands;
 pub(crate) use phase_a::merge_row_bands;
 pub(crate) use phase_a::validate_tile_rects;
+pub use scroll::FrameHints;
+pub use scroll::TranslationHint;
+pub use scroll::apply_copy_rect_in_place;
+pub use scroll::apply_copy_rects_in_place;
+pub use scroll::detect_copy_rects;
+pub use scroll::detect_copy_rects_with_hints;
 
 use crate::buffer_pointer::BufferPointer;
 use crate::vec4u8::Vec4u8;
