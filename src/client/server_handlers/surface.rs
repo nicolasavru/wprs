@@ -113,7 +113,7 @@ impl WprsClientState {
                     buffer_assignment.clone(),
                     self.globals.single_pixel_buffer_manager(),
                     &self.qh,
-                    &mut self.pool,
+                    &self.decode_pipeline,
                 )
                 .location(loc!())?;
             if let Some(paused) = pause_transition {

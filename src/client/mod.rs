@@ -28,6 +28,7 @@ use std::time::Instant;
 use bimap::BiMap;
 use enum_as_inner::EnumAsInner;
 use smithay::reexports::calloop::LoopHandle;
+use smithay::reexports::calloop::channel::Channel;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
@@ -166,6 +167,7 @@ use crate::sharding_compression::ShardingDecompressor;
 mod alpha_modifier;
 mod background_effect;
 mod data_control;
+mod decode_worker;
 mod idle_inhibit;
 mod idle_notify;
 mod keyboard_shortcuts_inhibit;
@@ -203,6 +205,8 @@ use data_control::HostDataControlDevice;
 use data_control::HostDataControlManager;
 use data_control::HostDataControlOffer;
 use data_control::HostDataControlSource;
+use decode_worker::DecodePipeline;
+pub use decode_worker::DecodeResult;
 use idle_inhibit::ClientIdleInhibitState;
 use idle_inhibit::HostIdleInhibitManager;
 use idle_inhibit::HostIdleInhibitor;
@@ -1333,7 +1337,6 @@ pub struct WprsClientState {
         ClientKeyboardShortcutsInhibitState<SctkObjectId, HostKeyboardShortcutsInhibitor>,
     tablet: ClientTabletState,
     globals: WaylandGlobals,
-    pool: ShmSlotPool,
     input: InputState,
     selection: SelectionState,
     pub(crate) pipe_pump: PipePump<Self>,
@@ -1344,11 +1347,16 @@ pub struct WprsClientState {
     pub object_bimap: ObjectBimap,
 
     title_prefix: String,
-    decompressor: ShardingDecompressor,
-    pub(crate) tile_cache: filtering::ClientTileCache,
     pub(crate) heartbeat: ClientHeartbeatState,
     timed_out: bool,
     session_locked: bool,
+
+    // Declared after `serializer` and `remote_display` (and ahead of
+    // `_host_registry_teardown`) so the active socket shuts down and all
+    // `ShmBuffer`s drop before `DecodePipeline::drop` clears queued tile
+    // channels and joins `"wprsc-decode"`, while `ShmSlotPool` still drops
+    // before `wl_fixes.destroy_registry`.
+    decode_pipeline: DecodePipeline,
 
     // Declared LAST so `wl_fixes.destroy_registry`, `wl_fixes.destroy`, and
     // the final `Connection::flush` run strictly after every child proxy,
@@ -1381,6 +1389,14 @@ impl WprsClientState {
         // necessary.
         let pool = ShmSlotPool::new(3840 * 2160, &globals.shm_state)
             .context(loc!(), "failed to create pool")?;
+        let decompressor =
+            ShardingDecompressor::new(NonZeroUsize::new(8).unwrap()).location(loc!())?;
+        let tile_cache = filtering::ClientTileCache::with_budgets(
+            options.tile_cache_l1_bytes,
+            options.tile_cache_l2,
+        );
+        let decode_pipeline =
+            DecodePipeline::new(pool, decompressor, tile_cache).location(loc!())?;
 
         let mut state = Self {
             qh,
@@ -1391,7 +1407,6 @@ impl WprsClientState {
             keyboard_shortcuts_inhibit: ClientKeyboardShortcutsInhibitState::new(),
             tablet: ClientTabletState::new(),
             globals,
-            pool,
             input: InputState::new(),
             selection: SelectionState::new(),
             pipe_pump: PipePump::new(lh),
@@ -1399,18 +1414,13 @@ impl WprsClientState {
             remote_display: RemoteDisplay::new(),
             object_bimap: BiMap::new(),
             title_prefix: options.title_prefix,
-            decompressor: ShardingDecompressor::new(NonZeroUsize::new(8).unwrap())
-                .location(loc!())?,
-            tile_cache: filtering::ClientTileCache::with_budgets(
-                options.tile_cache_l1_bytes,
-                options.tile_cache_l2,
-            ),
             heartbeat: ClientHeartbeatState::new(
                 constants::STALE_INPUT_THRESHOLD,
                 constants::STALL_TIMEOUT,
             ),
             timed_out: false,
             session_locked: false,
+            decode_pipeline,
             _host_registry_teardown: host_registry_teardown,
         };
         let initial_seats: Vec<WlSeat> = state.globals.seat_state.seats().collect();
@@ -1430,6 +1440,54 @@ impl WprsClientState {
                 options.tile_cache_l2,
             )));
         Ok(state)
+    }
+
+    pub fn take_decode_result_channel(&mut self) -> Option<Channel<DecodeResult>> {
+        self.decode_pipeline.take_result_channel()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_pool_for_test<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut ShmSlotPool) -> R + Send + 'static,
+    ) -> R {
+        self.decode_pipeline.with_pool_for_test(f)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_tile_cache_for_test<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut filtering::ClientTileCache) -> R + Send + 'static,
+    ) -> R {
+        self.decode_pipeline.with_tile_cache_for_test(f)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copy_active_buffer_bytes_for_test(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    ) -> Option<Vec<u8>> {
+        let remote_buffer = self
+            .remote_display
+            .clients
+            .get_mut(&client_id)?
+            .surfaces
+            .get_mut(&surface_id)?
+            .buffer
+            .take()?;
+        let (remote_buffer, bytes) = self.with_pool_for_test(move |pool| {
+            let bytes = pool
+                .raw_data(&remote_buffer.active_buffer)
+                .map(<[u8]>::to_vec);
+            (remote_buffer, bytes)
+        });
+        if let Some(client) = self.remote_display.clients.get_mut(&client_id)
+            && let Some(surface) = client.surfaces.get_mut(&surface_id)
+        {
+            surface.buffer = Some(remote_buffer);
+        }
+        bytes
     }
 
     pub(crate) fn record_server_activity(&mut self) {
@@ -3148,6 +3206,10 @@ impl WprsClientState {
 
 impl Drop for WprsClientState {
     fn drop(&mut self) {
+        // Shut down any active socket before `decode_pipeline` drops and joins
+        // `"wprsc-decode"` so `read_loop` exits and closes any in-flight
+        // `CompressedTileStream` tile channel instead of hanging shutdown.
+        self.serializer.disconnect_active_connection();
         // Destroy host pointer-constraint proxies before `globals` (manager),
         // `input` (`wl_pointer.release`), and `remote_display` (`wl_surface.destroy`)
         // drop.
@@ -3557,7 +3619,7 @@ impl RemoteBuffer {
     }
 
     #[instrument(skip_all, level = "debug")]
-    fn canvas<'a>(
+    pub(crate) fn canvas<'a>(
         &mut self,
         incremental_rects: Option<&[TileRect]>,
         copy_rects: &[CopyRect],
@@ -3775,6 +3837,9 @@ pub struct RemoteSurface {
     pub client: ClientId,
     pub id: WlSurfaceId,
     pub buffer: Option<RemoteBuffer>,
+    /// True while this surface's `RemoteBuffer` is checked out to the
+    /// `"wprsc-decode"` worker thread for an in-flight `RawBuffer`.
+    pub(crate) decoding: bool,
     pub(crate) single_pixel_buffer: Option<SinglePixelSurfaceBuffer>,
     // Declared ahead of `local_surface` and `role` (and also dropped explicitly
     // first in `Drop`) so `wp_alpha_modifier_surface_v1.destroy` and
@@ -3845,6 +3910,7 @@ impl RemoteSurface {
             client: client_id,
             id,
             buffer: None,
+            decoding: false,
             single_pixel_buffer: None,
             alpha_modifier_surface: None,
             desired_alpha_multiplier: None,
@@ -3881,6 +3947,14 @@ impl RemoteSurface {
         reorder_children_list(self.id, &mut self.z_ordered_children, new_order)
     }
 
+    pub(crate) fn has_in_flight_buffer(&self) -> bool {
+        self.decoding
+            || matches!(
+                &self.buffer,
+                Some(buffer) if buffer.state == RemoteBufferState::Prepared
+            )
+    }
+
     pub(crate) fn has_dirty_buffer(&self) -> bool {
         self.buffer
             .as_ref()
@@ -3896,7 +3970,9 @@ impl RemoteSurface {
     /// `set_cursor_position_hint`) without prematurely committing staged
     /// buffer attributes ahead of a pending buffer attachment.
     pub(crate) fn can_commit_constraint_update(&self) -> bool {
-        !self.has_dirty_buffer() && self.pending_buffer_delta.is_none()
+        !self.has_in_flight_buffer()
+            && !self.has_dirty_buffer()
+            && self.pending_buffer_delta.is_none()
     }
 
     pub(crate) fn can_commit_surface_extension_update(&self) -> bool {
@@ -3913,42 +3989,6 @@ impl RemoteSurface {
     pub(crate) fn drop_buffer(&mut self) {
         self.buffer = None;
         self.pending_copy_damage.clear();
-    }
-
-    #[instrument(skip(self, pool, decompressor), level = "debug")]
-    pub(crate) fn prepare_buffer_canvas<'a>(
-        &mut self,
-        metadata: BufferMetadata,
-        incremental_rects: Option<&[TileRect]>,
-        copy_rects: &[CopyRect],
-        pool: &'a mut ShmSlotPool,
-        decompressor: &mut ShardingDecompressor,
-    ) -> Result<(&'a mut [u8], usize)> {
-        metadata.validate().location(loc!())?;
-        let buffer = match &mut self.buffer {
-            Some(buffer) if buffer.metadata == metadata => {
-                buffer.state = RemoteBufferState::Prepared;
-                buffer
-            },
-            _ => {
-                if incremental_rects.is_some() || !copy_rects.is_empty() {
-                    bail!(
-                        "received incremental/CopyRect update without a matching buffer ({:?} -> {metadata:?})",
-                        self.buffer.as_ref().map(|b| b.metadata)
-                    );
-                }
-                self.frame_damage = FrameDamage::Full;
-                self.buffer = Some(RemoteBuffer::new(metadata, pool).location(loc!())?);
-                self.buffer.as_mut().unwrap()
-            },
-        };
-        let (canvas, stride) = buffer
-            .canvas(incremental_rects, copy_rects, pool, decompressor)
-            .location(loc!())?;
-        self.pending_copy_damage.clear();
-        self.pending_copy_damage
-            .extend(copy_rects.iter().map(|cr| cr.dst_damage_rect()));
-        Ok((canvas, stride))
     }
 
     #[instrument(skip(self), level = "debug")]
@@ -3991,7 +4031,7 @@ impl RemoteSurface {
         spb: SinglePixelBuffer,
         single_pixel_manager: Option<&WpSinglePixelBufferManagerV1>,
         qh: &QueueHandle<WprsClientState>,
-        pool: &mut ShmSlotPool,
+        decode_pipeline: &DecodePipeline,
     ) -> Result<()> {
         self.buffer = None;
         self.frame_damage = FrameDamage::Empty;
@@ -4015,27 +4055,26 @@ impl RemoteSurface {
         }
 
         let (bgra, format) = spb.to_bgra8();
-        if let Some(SinglePixelSurfaceBuffer {
-            backing: SinglePixelBacking::Shm(buf),
-            dirty,
-        }) = &mut self.single_pixel_buffer
-            && buf.format == format
-            && let Some(canvas) = pool.canvas(&buf.shm_buffer)
+        if let Some(existing) = &mut self.single_pixel_buffer
+            && matches!(
+                &existing.backing,
+                SinglePixelBacking::Shm(buf)
+                    if buf.bgra == bgra && buf.format == format && buf.shm_buffer.is_released()
+            )
         {
-            if buf.bgra != bgra {
-                canvas[..4].copy_from_slice(&bgra);
-                buf.bgra = bgra;
-            }
-            *dirty = true;
+            existing.dirty = true;
             return Ok(());
         }
-        self.single_pixel_buffer = None;
-        let shm_buffer = pool
-            .create_buffer(1, 1, 4, format.into_sctk())
+        let prev_shm = match self.single_pixel_buffer.take() {
+            Some(SinglePixelSurfaceBuffer {
+                backing: SinglePixelBacking::Shm(prev),
+                ..
+            }) => Some((prev.format, prev.bgra, prev.shm_buffer)),
+            _ => None,
+        };
+        let shm_buffer = decode_pipeline
+            .create_single_pixel_shm_buffer(bgra, format, prev_shm)
             .location(loc!())?;
-        pool.canvas(&shm_buffer)
-            .expect("newly created buffer must be released")[..4]
-            .copy_from_slice(&bgra);
         self.single_pixel_buffer = Some(SinglePixelSurfaceBuffer {
             backing: SinglePixelBacking::Shm(SinglePixelShmBuffer {
                 shm_buffer,
@@ -4047,13 +4086,13 @@ impl RemoteSurface {
         Ok(())
     }
 
-    #[instrument(skip(self, single_pixel_manager, qh, pool), level = "debug")]
-    pub fn apply_buffer(
+    #[instrument(skip(self, single_pixel_manager, qh, decode_pipeline), level = "debug")]
+    pub(crate) fn apply_buffer(
         &mut self,
         new_buffer: Option<BufferAssignment>,
         single_pixel_manager: Option<&WpSinglePixelBufferManagerV1>,
         qh: &QueueHandle<WprsClientState>,
-        pool: &mut ShmSlotPool,
+        decode_pipeline: &DecodePipeline,
     ) -> Result<Option<bool>> {
         match new_buffer {
             Some(BufferAssignment::New(metadata)) => {
@@ -4075,7 +4114,7 @@ impl RemoteSurface {
                 Ok(None)
             },
             Some(BufferAssignment::SinglePixel(spb)) => {
-                self.apply_single_pixel_buffer(spb, single_pixel_manager, qh, pool)
+                self.apply_single_pixel_buffer(spb, single_pixel_manager, qh, decode_pipeline)
                     .location(loc!())?;
                 Ok(None)
             },
@@ -4096,6 +4135,13 @@ impl RemoteSurface {
     }
 
     fn draw_buffer_impl(&mut self, frame_qh: Option<&QueueHandle<WprsClientState>>) -> Result<()> {
+        // Don't commit while a `RawBuffer` is decoding or a decoded `Prepared`
+        // buffer awaits its `Request::Surface(Commit)`: a bare commit would
+        // consume `pending_buffer_delta` or apply pending state on top of the
+        // previously attached buffer.
+        if self.has_in_flight_buffer() {
+            return Ok(());
+        }
         let wl_surface = &self.wl_surface().clone();
         let buffer_delta = self
             .pending_buffer_delta

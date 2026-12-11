@@ -28,12 +28,12 @@ mod tablet;
 mod text_input;
 mod xdg_shell;
 
+use crate::client::DecodeResult;
 use crate::client::RemoteSurface;
 use crate::client::WprsClientState;
 use crate::client::subsurface;
+use crate::client_utils::FrameDamage;
 use crate::fallible_entry::FallibleEntryExt;
-use crate::filtering;
-use crate::filtering::ValidatedTileStream;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
 use crate::serialization::ClientId;
@@ -42,10 +42,29 @@ use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::framing::CompressedTileStream;
+use crate::serialization::wayland::CursorImage;
+use crate::serialization::wayland::CursorImageStatus;
+use crate::serialization::wayland::DataRequest;
+use crate::serialization::wayland::SelectionMessage;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
+use crate::serialization::wayland::WlSurfaceId;
 
 impl WprsClientState {
+    fn request_buffer_resync(&mut self, client_id: ClientId, surface_id: WlSurfaceId) {
+        if let Some(client) = self.remote_display.clients.get_mut(&client_id)
+            && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
+        {
+            remote_surface.drop_buffer();
+        }
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::Surface(SurfaceEvent {
+                surface_id,
+                payload: SurfaceEventPayload::BufferResyncRequested,
+            })));
+    }
+
     #[instrument(skip(self), level = "debug")]
     fn handle_client_disconnected(&mut self, client: ClientId) -> Result<()> {
         self.cancel_pointer_gestures_for_client(client);
@@ -69,90 +88,86 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     fn handle_capabilities(&mut self, caps: Capabilities) -> Result<()> {
-        self.tile_cache.clear_and_trim();
+        self.decode_pipeline.clear_tile_cache().location(loc!())?;
         self.capabilities.set(caps).location(loc!())
     }
 
-    #[instrument(skip_all, level = "debug")]
-    fn handle_buffer(&mut self, buffer_stream: CompressedTileStream) -> Result<()> {
+    #[instrument(
+        skip_all,
+        fields(
+            client = buffer_stream.header.client.0,
+            surface = buffer_stream.header.surface.0,
+            frame_seq = buffer_stream.header.frame_seq,
+        ),
+        level = "debug"
+    )]
+    fn dispatch_raw_buffer(&mut self, buffer_stream: CompressedTileStream) -> Result<()> {
         let client_id = buffer_stream.header.client;
         let surface_id = buffer_stream.header.surface;
         let frame_seq = buffer_stream.header.frame_seq;
-        let decode_res = (|| -> Result<()> {
-            if let Some(cfg) = buffer_stream.header.reset_tile_cache {
-                self.tile_cache.reset_in_band(cfg).location(loc!())?;
-            }
-            let validated = ValidatedTileStream::new(buffer_stream).location(loc!())?;
-            let metadata = validated.metadata();
 
-            let client = self.remote_display.client(&client_id);
-            let remote_surface = client
-                .surfaces
-                .entry(surface_id)
-                .or_insert_with_result(|| {
-                    RemoteSurface::new(
-                        client.id,
-                        surface_id,
-                        &self.globals.compositor_state,
-                        self.globals.fractional_scale_manager(),
-                        &self.qh,
-                        &mut self.object_bimap,
-                    )
-                })
-                .location(loc!())?;
+        let prev_buffer = if let Some(client) = self.remote_display.clients.get_mut(&client_id)
+            && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
+        {
+            remote_surface.decoding = true;
+            remote_surface.buffer.take()
+        } else {
+            None
+        };
 
-            let (canvas, canvas_stride) = match remote_surface.prepare_buffer_canvas(
-                metadata,
-                validated.incremental_tile_rects(),
-                validated.copy_rects(),
-                &mut self.pool,
-                &mut self.decompressor,
-            ) {
-                Ok(canvas) => canvas,
-                Err(err) => {
-                    filtering::decompress_cache_puts_only(
-                        validated,
-                        &mut self.decompressor,
-                        &mut self.tile_cache,
-                    )
-                    .log_and_ignore(loc!());
-                    return Err(err).location(loc!());
-                },
-            };
-            filtering::decompress_and_unfilter_streaming_with_stride(
-                validated,
-                &mut self.decompressor,
-                canvas,
-                canvas_stride,
-                Some(&mut self.tile_cache),
-            )
-            .location(loc!())
-        })();
-
-        if decode_res.is_err() {
+        if let Err(err) = self.decode_pipeline.decode_frame(
+            client_id,
+            surface_id,
+            frame_seq,
+            buffer_stream,
+            prev_buffer,
+        ) {
             if let Some(client) = self.remote_display.clients.get_mut(&client_id)
                 && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
             {
-                remote_surface.drop_buffer();
+                remote_surface.decoding = false;
             }
+            self.request_buffer_resync(client_id, surface_id);
             self.serializer
                 .writer()
-                .send(SendType::Object(Event::Surface(SurfaceEvent {
-                    surface_id,
-                    payload: SurfaceEventPayload::BufferResyncRequested,
-                })));
+                .send(SendType::Object(Event::FrameAck { seq: frame_seq }));
+            return Err(err).location(loc!());
         }
-
-        self.serializer
-            .writer()
-            .send(SendType::Object(Event::FrameAck { seq: frame_seq }));
-
-        decode_res
+        Ok(())
     }
 
-    #[instrument(skip(self), level = "debug")]
-    pub fn handle_request(&mut self, request: RecvType<Request>) {
-        self.record_server_activity();
+    fn is_immediate_request(request: &RecvType<Request>) -> bool {
+        matches!(
+            request,
+            RecvType::Object(
+                Request::HeartbeatAck { .. }
+                    | Request::CursorImage(CursorImage {
+                        status: CursorImageStatus::Hidden | CursorImageStatus::Named(_),
+                        ..
+                    })
+                    | Request::Selection(SelectionMessage::Data { .. })
+                    | Request::Data(DataRequest::TransferData(..))
+            )
+        )
+    }
+
+    fn dispatch_immediate_request(&mut self, request: RecvType<Request>) -> Result<()> {
+        match request {
+            RecvType::Object(Request::HeartbeatAck { seq: _ }) => Ok(()),
+            RecvType::Object(Request::CursorImage(cursor_image)) => {
+                self.handle_cursor_image(cursor_image)
+            },
+            RecvType::Object(Request::Selection(selection)) => self.handle_selection(selection),
+            RecvType::Object(Request::Data(data)) => self.handle_data(data),
+            other => unreachable!("non-immediate request routed to immediate handler: {other:?}"),
+        }
+    }
+
+    fn dispatch_ordered_request(&mut self, request: RecvType<Request>) -> Result<()> {
+        assert!(
+            !self.decode_pipeline.is_in_flight(),
+            "Ordered request dispatched while decode is in flight.",
+        );
         match request {
             RecvType::Connected => unreachable!("client never receives RecvType::Connected"),
             RecvType::Disconnected => unreachable!("client never receives RecvType::Disconnected"),
@@ -188,9 +203,108 @@ impl WprsClientState {
             },
             RecvType::Object(Request::Capabilities(caps)) => self.handle_capabilities(caps),
             RecvType::Object(Request::HeartbeatAck { seq: _ }) => Ok(()),
-            RecvType::RawBuffer(buffer) => self.handle_buffer(buffer),
+            RecvType::RawBuffer(buffer) => self.dispatch_raw_buffer(buffer),
         }
-        .log_and_ignore(loc!())
+    }
+
+    fn drain_pending_ordered_requests(&mut self) {
+        while let Some(request) = self.decode_pipeline.next_ready_ordered_request() {
+            self.dispatch_ordered_request(request)
+                .log_and_ignore(loc!());
+        }
+    }
+
+    #[instrument(
+        skip_all,
+        fields(
+            client = result.client_id.0,
+            surface = result.surface_id.0,
+            frame_seq = result.frame_seq,
+        ),
+        level = "debug"
+    )]
+    pub fn handle_decode_result(&mut self, result: DecodeResult) {
+        self.decode_pipeline.finish_in_flight();
+        let DecodeResult {
+            client_id,
+            surface_id,
+            frame_seq,
+            outcome,
+        } = result;
+
+        let apply_res: Result<()> = match outcome {
+            Ok(decoded) => (|| -> Result<()> {
+                let client = self.remote_display.client(&client_id);
+                let remote_surface = client
+                    .surfaces
+                    .entry(surface_id)
+                    .or_insert_with_result(|| {
+                        RemoteSurface::new(
+                            client.id,
+                            surface_id,
+                            &self.globals.compositor_state,
+                            self.globals.fractional_scale_manager(),
+                            &self.qh,
+                            &mut self.object_bimap,
+                        )
+                    })
+                    .location(loc!())?;
+                remote_surface.decoding = false;
+                if decoded.full_damage {
+                    remote_surface.frame_damage = FrameDamage::Full;
+                }
+                remote_surface.pending_copy_damage = decoded.copy_damage;
+                remote_surface.buffer = Some(decoded.buffer);
+                Ok(())
+            })(),
+            Err(err) => {
+                if let Some(client) = self.remote_display.clients.get_mut(&client_id)
+                    && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
+                {
+                    remote_surface.decoding = false;
+                }
+                Err(err)
+            },
+        };
+
+        if let Err(err) = apply_res {
+            Err::<(), _>(err).log_and_ignore(loc!());
+            // Request resync before acknowledging the credit so any deferred
+            // flush triggered by `FrameAck` sends a full frame instead of an
+            // incremental delta against corrupt state.
+            self.request_buffer_resync(client_id, surface_id);
+        }
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::FrameAck { seq: frame_seq }));
+
+        self.drain_pending_ordered_requests();
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub fn handle_request(&mut self, request: RecvType<Request>) {
+        self.record_server_activity();
+        if Self::is_immediate_request(&request) {
+            self.dispatch_immediate_request(request)
+                .log_and_ignore(loc!());
+            return;
+        }
+        let Some(request) = self.decode_pipeline.enqueue_if_in_flight(request) else {
+            return;
+        };
+        self.dispatch_ordered_request(request)
+            .log_and_ignore(loc!());
         // TODO: maybe send errors back to the server.
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_pending_decode(&mut self) {
+        while self.decode_pipeline.is_in_flight() {
+            let result = self
+                .decode_pipeline
+                .recv_result_for_test()
+                .expect("decode result channel must remain available for drain_pending_decode");
+            self.handle_decode_result(result);
+        }
     }
 }
