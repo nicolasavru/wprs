@@ -1,0 +1,203 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::thread;
+
+use super::DisjointImageMut;
+use super::ImagePointer;
+use crate::buffer_pointer::BufferPointer;
+use crate::vec4u8::Vec4u8;
+
+#[test]
+fn disjoint_image_mut_parallel_tiles_and_sub_tiles() {
+    const W: usize = 16;
+    const H: usize = 8;
+    const STRIDE: usize = 20;
+    let mut backing = vec![Vec4u8(0, 0, 0, 0); H * STRIDE];
+    let img = DisjointImageMut::from_slice(&mut backing, STRIDE);
+    assert_eq!(img.stride(), STRIDE);
+
+    // Carve four disjoint quadrants and write them concurrently across threads.
+    thread::scope(|s| {
+        for qy in 0..2 {
+            for qx in 0..2 {
+                s.spawn(move || {
+                    let x0 = qx * (W / 2);
+                    let y0 = qy * (H / 2);
+                    // SAFETY: The four `(qx, qy)` quadrants are pairwise disjoint
+                    // and strictly inside `W x H` with row stride `STRIDE`.
+                    let mut tile = unsafe { img.tile_mut(x0, y0, W / 2, H / 2) };
+                    assert_eq!(tile.width(), W / 2);
+                    assert_eq!(tile.height(), H / 2);
+                    assert_eq!(tile.stride(), STRIDE);
+                    // SAFETY: `(x0, y0)` is in bounds of `img`.
+                    assert_eq!(tile.as_mut_ptr(), unsafe { img.row_ptr(y0, x0) });
+                    for ry in 0..tile.height() {
+                        let row = tile.row_mut(ry);
+                        for (rx, slot) in row.iter_mut().enumerate() {
+                            *slot =
+                                Vec4u8((x0 + rx) as u8, (y0 + ry) as u8, (qx * 2 + qy) as u8, 0xFF);
+                        }
+                    }
+                    let mut sub = tile.sub_tile_mut(1, 1, 2, 2);
+                    sub.row_mut(0)[0].3 = 0xAA;
+                    sub.row_mut(1)[1].3 = 0xBB;
+
+                    // Zero-height and zero-width sub-tiles must succeed cleanly.
+                    let z_h = tile.sub_tile_mut(0, H / 2, W / 2, 0);
+                    assert_eq!(z_h.height(), 0);
+                    let mut z_w = tile.sub_tile_mut(W / 2, 0, 0, H / 2);
+                    assert_eq!(z_w.row_mut(H / 2 - 1).len(), 0);
+                });
+            }
+        }
+    });
+
+    for y in 0..H {
+        for x in 0..W {
+            let px = backing[y * STRIDE + x];
+            let qx = x / (W / 2);
+            let qy = y / (H / 2);
+            let lx = x % (W / 2);
+            let ly = y % (H / 2);
+            let expected_a = match (lx, ly) {
+                (1, 1) => 0xAA,
+                (2, 2) => 0xBB,
+                _ => 0xFF,
+            };
+            assert_eq!(
+                px,
+                Vec4u8(x as u8, y as u8, (qx * 2 + qy) as u8, expected_a)
+            );
+        }
+    }
+}
+
+#[test]
+fn disjoint_image_mut_parallel_row_mut_and_readback_provenance() {
+    let mut backing = vec![0u8; 64];
+    let img = DisjointImageMut::from_slice(&mut backing, 16);
+
+    // Two threads write strictly disjoint halves via `row_mut`, then read back
+    // their own pixels via `BufferPointer` derived from `img.as_ptr()` (mirroring
+    // full-frame shadow copy + encode).
+    thread::scope(|s| {
+        for half in 0..2 {
+            s.spawn(move || {
+                let y0 = half * 2;
+                for ry in 0..2 {
+                    // SAFETY: Rows `[y0, y0 + 2)` are in bounds and disjoint between threads.
+                    let row = unsafe { img.row_mut(y0 + ry, 0, 16) };
+                    for (x, dst) in row.iter_mut().enumerate() {
+                        *dst = ((y0 + ry) * 16 + x) as u8;
+                    }
+                }
+                let ptr = img.as_ptr();
+                // SAFETY: `backing` is live for `64` bytes and this thread exclusively
+                // accesses rows `[y0, y0 + 2)` after the `&mut [u8]` borrows above ended.
+                let bp = unsafe { BufferPointer::new(&ptr, 64) };
+                let view = ImagePointer::new(bp, 16, 4, 16);
+                for ry in 0..2 {
+                    let row = view.row(y0 + ry);
+                    for (x, val) in (&row).into_iter().enumerate() {
+                        assert_eq!(val, ((y0 + ry) * 16 + x) as u8);
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn tile_view_mut_rejects_oob_row() {
+    let mut buf = [0u8; 16];
+    let img = DisjointImageMut::from_slice(&mut buf, 4);
+    // SAFETY: `4x4` tile lies inside `buf`.
+    let mut tile = unsafe { img.tile_mut(0, 0, 4, 4) };
+    let _ = tile.row_mut(4);
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn tile_view_mut_rejects_oob_sub_tile() {
+    let mut buf = [0u8; 16];
+    let img = DisjointImageMut::from_slice(&mut buf, 4);
+    // SAFETY: `4x4` tile lies inside `buf`.
+    let mut tile = unsafe { img.tile_mut(0, 0, 4, 4) };
+    let _ = tile.sub_tile_mut(2, 0, 3, 2);
+}
+
+#[test]
+fn image_pointer_rows_and_sub_rows() {
+    const W: usize = 32;
+    const H: usize = 4;
+    const STRIDE: usize = 40;
+    let pixels: Vec<Vec4u8> = (0..H * STRIDE)
+        .map(|i| Vec4u8((i & 0xFF) as u8, ((i >> 8) & 0xFF) as u8, 7, 0xFF))
+        .collect();
+    let ptr = pixels.as_ptr();
+    // SAFETY: `pixels` stays live and immutable for the duration of the test.
+    let bp = unsafe { BufferPointer::new(&ptr, pixels.len()) };
+    let img = ImagePointer::new(bp, W, H, STRIDE);
+
+    assert_eq!(img.width(), W);
+    assert_eq!(img.stride(), STRIDE);
+
+    for y in 0..H {
+        let row = img.row(y);
+        assert_eq!(row.len(), W);
+        // SAFETY: `y * STRIDE` is strictly inside `pixels`.
+        assert_eq!(row.ptr(), unsafe { pixels.as_ptr().add(y * STRIDE) });
+
+        let sub = img.sub_row(y, 5, 11);
+        assert_eq!(sub.len(), 11);
+        // SAFETY: `y * STRIDE + 5` is strictly inside `pixels`.
+        assert_eq!(sub.ptr(), unsafe { pixels.as_ptr().add(y * STRIDE + 5) });
+        for (i, px) in (&sub).into_iter().enumerate() {
+            assert_eq!(px, pixels[y * STRIDE + 5 + i]);
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "exceeds buffer length")]
+fn image_pointer_rejects_short_buffer() {
+    let pixels = [Vec4u8(0, 0, 0, 0); 15];
+    let ptr = pixels.as_ptr();
+    // SAFETY: `pixels` stays live for the call.
+    let bp = unsafe { BufferPointer::new(&ptr, pixels.len()) };
+    let _ = ImagePointer::new(bp, 4, 4, 4);
+}
+
+#[test]
+#[should_panic(expected = "exceeds stride")]
+fn image_pointer_rejects_width_exceeding_stride() {
+    let pixels = [Vec4u8(0, 0, 0, 0); 32];
+    let ptr = pixels.as_ptr();
+    // SAFETY: `pixels` stays live for the call.
+    let bp = unsafe { BufferPointer::new(&ptr, pixels.len()) };
+    let _ = ImagePointer::new(bp, 5, 2, 4);
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn image_pointer_rejects_oob_sub_row() {
+    let pixels = [Vec4u8(0, 0, 0, 0); 32];
+    let ptr = pixels.as_ptr();
+    // SAFETY: `pixels` stays live for the call.
+    let bp = unsafe { BufferPointer::new(&ptr, pixels.len()) };
+    let img = ImagePointer::new(bp, 8, 4, 8);
+    let _ = img.sub_row(0, 6, 3);
+}

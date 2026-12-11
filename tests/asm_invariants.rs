@@ -704,14 +704,11 @@ mod tests {
                 assert_no_legacy_movntdq(func);
             }
 
-            let avx2_jpeg_alpha = bin.require_matching(
-                "dispatch_unsafe_avx2_out_of_line::<DecodeJpegAlphaRows>",
-                1,
-                |f| {
-                    f.name.contains("arch::dispatch_unsafe_avx2_out_of_line::<")
+            let avx2_jpeg_alpha =
+                bin.require_matching("dispatch_avx2_out_of_line::<DecodeJpegAlphaRows>", 1, |f| {
+                    f.name.contains("arch::dispatch_avx2_out_of_line::<")
                         && f.name.contains("DecodeJpegAlphaRows")
-                },
-            );
+                });
             for func in avx2_jpeg_alpha {
                 assert_no_stack_probes(func);
                 assert_no_forbidden_calls(func, &["row_up", "row_sub1_inverse"]);
@@ -770,11 +767,10 @@ mod tests {
         }
 
         let avx512_jpeg_alpha = bin.require_matching(
-            "dispatch_unsafe_avx512_out_of_line::<DecodeJpegAlphaRows>",
+            "dispatch_avx512_out_of_line::<DecodeJpegAlphaRows>",
             1,
             |f| {
-                f.name
-                    .contains("arch::dispatch_unsafe_avx512_out_of_line::<")
+                f.name.contains("arch::dispatch_avx512_out_of_line::<")
                     && f.name.contains("DecodeJpegAlphaRows")
             },
         );

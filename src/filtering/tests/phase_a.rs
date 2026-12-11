@@ -20,13 +20,14 @@ use crate::buffer_pointer::BufferPointer;
 use crate::filtering::arch;
 use crate::filtering::compute_partial_row_bands;
 use crate::filtering::phase_a::BaseScanEntry;
-use crate::filtering::phase_a::ShadowRows;
 use crate::filtering::phase_a::copy_rect_to_shadow;
 use crate::filtering::phase_a::diff_and_update_row_band_2d_with_tier;
 use crate::filtering::phase_a::diff_and_update_strip_with_tier;
 use crate::filtering::phase_a::plan_incremental_scan;
 use crate::filtering::phase_a::tile_quadrants;
 use crate::filtering::validate_tile_rects;
+use crate::filtering::view::DisjointImageMut;
+use crate::filtering::view::ImagePointer;
 use crate::serialization::framing::RowBand;
 use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Rectangle;
@@ -304,10 +305,7 @@ fn test_shadow_diff_and_copy_miri_safe() {
             // SAFETY: `src` outlives `bp` and `aos`.
             let bp = unsafe { BufferPointer::new(&src_ptr, len) };
             let aos = bp.cast::<Vec4u8>();
-            let shadow_rows = ShadowRows {
-                base: shadow.as_mut_ptr(),
-                stride,
-            };
+            let src_img = ImagePointer::new(aos, width, height, stride_px);
             let rect_band = TileRect {
                 x: 0,
                 y: 0,
@@ -321,24 +319,25 @@ fn test_shadow_diff_and_copy_miri_safe() {
                 h: 4,
             };
 
-            // SAFETY: Both rects lie inside `shadow` and are accessed single-threaded.
-            unsafe {
-                copy_rect_to_shadow(bp, &shadow_rows, stride, rect_band);
-                copy_rect_to_shadow(bp, &shadow_rows, stride, rect_strip);
-                assert!(!diff_and_update_strip_with_tier::<true>(
-                    tier,
-                    aos,
-                    &shadow_rows,
-                    stride_px,
-                    rect_strip
-                ));
-                assert!(!diff_and_update_strip_with_tier::<false>(
-                    tier,
-                    aos,
-                    &shadow_rows,
-                    stride_px,
-                    rect_strip
-                ));
+            {
+                let shadow_rows = DisjointImageMut::from_slice(&mut shadow, stride);
+                // SAFETY: Both rects lie inside `shadow` and are accessed single-threaded.
+                unsafe {
+                    copy_rect_to_shadow(bp, shadow_rows, rect_band);
+                    copy_rect_to_shadow(bp, shadow_rows, rect_strip);
+                    assert!(!diff_and_update_strip_with_tier::<true>(
+                        tier,
+                        src_img,
+                        shadow_rows,
+                        rect_strip
+                    ));
+                    assert!(!diff_and_update_strip_with_tier::<false>(
+                        tier,
+                        src_img,
+                        shadow_rows,
+                        rect_strip
+                    ));
+                }
             }
 
             // Flip only byte 3 (X/alpha) in quadrant 0 of `[0..12)` -> ignored
@@ -349,39 +348,42 @@ fn test_shadow_diff_and_copy_miri_safe() {
             // SAFETY: `src` outlives `bp` and `aos`.
             let bp = unsafe { BufferPointer::new(&src_ptr, len) };
             let aos = bp.cast::<Vec4u8>();
+            let src_img = ImagePointer::new(aos, width, height, stride_px);
             let slots_xrgb = [AtomicBool::new(false), AtomicBool::new(false)];
-            // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
-            unsafe {
-                diff_and_update_row_band_2d_with_tier::<false>(
-                    tier,
-                    bp,
-                    aos,
-                    &shadow_rows,
-                    width,
-                    stride,
-                    0,
-                    12,
-                    &slots_xrgb,
-                );
+            {
+                let shadow_rows = DisjointImageMut::from_slice(&mut shadow, stride);
+                // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
+                unsafe {
+                    diff_and_update_row_band_2d_with_tier::<false>(
+                        tier,
+                        bp,
+                        src_img,
+                        shadow_rows,
+                        0,
+                        12,
+                        &slots_xrgb,
+                    );
+                }
             }
             assert!(!slots_xrgb[0].load(Ordering::Relaxed));
             assert!(!slots_xrgb[1].load(Ordering::Relaxed));
             assert_ne!(shadow[a_off], src[a_off]);
 
             let slots_argb = [AtomicBool::new(false), AtomicBool::new(false)];
-            // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
-            unsafe {
-                diff_and_update_row_band_2d_with_tier::<true>(
-                    tier,
-                    bp,
-                    aos,
-                    &shadow_rows,
-                    width,
-                    stride,
-                    0,
-                    12,
-                    &slots_argb,
-                );
+            {
+                let shadow_rows = DisjointImageMut::from_slice(&mut shadow, stride);
+                // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
+                unsafe {
+                    diff_and_update_row_band_2d_with_tier::<true>(
+                        tier,
+                        bp,
+                        src_img,
+                        shadow_rows,
+                        0,
+                        12,
+                        &slots_argb,
+                    );
+                }
             }
             assert!(slots_argb[0].load(Ordering::Relaxed));
             assert!(!slots_argb[1].load(Ordering::Relaxed));
@@ -399,20 +401,22 @@ fn test_shadow_diff_and_copy_miri_safe() {
             // SAFETY: `src` outlives `bp` and `aos`.
             let bp = unsafe { BufferPointer::new(&src_ptr, len) };
             let aos = bp.cast::<Vec4u8>();
+            let src_img = ImagePointer::new(aos, width, height, stride_px);
             let slots_all = [AtomicBool::new(false), AtomicBool::new(false)];
-            // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
-            unsafe {
-                diff_and_update_row_band_2d_with_tier::<false>(
-                    tier,
-                    bp,
-                    aos,
-                    &shadow_rows,
-                    width,
-                    stride,
-                    0,
-                    12,
-                    &slots_all,
-                );
+            {
+                let shadow_rows = DisjointImageMut::from_slice(&mut shadow, stride);
+                // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
+                unsafe {
+                    diff_and_update_row_band_2d_with_tier::<false>(
+                        tier,
+                        bp,
+                        src_img,
+                        shadow_rows,
+                        0,
+                        12,
+                        &slots_all,
+                    );
+                }
             }
             assert!(slots_all[0].load(Ordering::Relaxed));
             assert!(slots_all[1].load(Ordering::Relaxed));
@@ -429,15 +433,18 @@ fn test_shadow_diff_and_copy_miri_safe() {
             // SAFETY: `src` outlives `bp` and `aos`.
             let bp = unsafe { BufferPointer::new(&src_ptr, len) };
             let aos = bp.cast::<Vec4u8>();
-            // SAFETY: `rect_strip` lies inside `shadow` and is accessed single-threaded.
-            unsafe {
-                assert!(diff_and_update_strip_with_tier::<false>(
-                    tier,
-                    aos,
-                    &shadow_rows,
-                    stride_px,
-                    rect_strip
-                ));
+            let src_img = ImagePointer::new(aos, width, height, stride_px);
+            {
+                let shadow_rows = DisjointImageMut::from_slice(&mut shadow, stride);
+                // SAFETY: `rect_strip` lies inside `shadow` and is accessed single-threaded.
+                unsafe {
+                    assert!(diff_and_update_strip_with_tier::<false>(
+                        tier,
+                        src_img,
+                        shadow_rows,
+                        rect_strip
+                    ));
+                }
             }
             assert_eq!(shadow[strip_off], src[strip_off]);
             assert_eq!(shadow[strip_last], src[strip_last]);
@@ -521,10 +528,7 @@ fn test_compute_partial_row_bands() {
 fn test_copy_rect_to_shadow_zero_width_or_height_is_noop() {
     let src = BufferPointer::from_slice(&[]);
     let mut shadow_buf = Vec::<u8>::new();
-    let shadow = ShadowRows {
-        base: shadow_buf.as_mut_ptr(),
-        stride: 16,
-    };
+    let shadow = DisjointImageMut::from_slice(&mut shadow_buf, 16);
     for rect in [
         TileRect {
             x: 0,
@@ -541,7 +545,7 @@ fn test_copy_rect_to_shadow_zero_width_or_height_is_noop() {
     ] {
         // SAFETY: `rect` is empty (`w == 0` or `h == 0`), so `copy_rect_to_shadow`
         // returns immediately without forming any pointer offset into `src` or `shadow`.
-        unsafe { copy_rect_to_shadow(src, &shadow, 16, rect) };
+        unsafe { copy_rect_to_shadow(src, shadow, rect) };
     }
 }
 
@@ -550,16 +554,12 @@ fn test_copy_rect_to_shadow_zero_width_or_height_is_noop() {
 fn test_copy_rect_to_shadow_stride_overflow_panics() {
     let src = BufferPointer::from_slice(&[]);
     let mut shadow_buf = Vec::<u8>::new();
-    let shadow = ShadowRows {
-        base: shadow_buf.as_mut_ptr(),
-        stride: usize::MAX,
-    };
+    let shadow = DisjointImageMut::from_slice(&mut shadow_buf, usize::MAX);
     // SAFETY: `last_row * stride` overflows `usize` and panics before touching `shadow`.
     unsafe {
         copy_rect_to_shadow(
             src,
-            &shadow,
-            usize::MAX,
+            shadow,
             TileRect {
                 x: 0,
                 y: 1,

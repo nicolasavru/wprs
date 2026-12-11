@@ -1,0 +1,368 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Lifetime-tied 2D image and tile views over raw pixel buffers.
+//!
+//! Replaces ad-hoc lifetime-less raw pointer handles (`*mut T` / `*const T`)
+//! across `decode`, `encode`, `phase_a`, and `palette` with narrow,
+//! zero-overhead abstractions that tie pointer provenance and liveness to the
+//! underlying Rust borrow while matching raw `(ptr, stride)` register codegen
+//! on hot paths.
+
+use std::marker::PhantomData;
+use std::mem::size_of;
+use std::ptr::NonNull;
+use std::slice;
+
+use static_assertions::const_assert_eq;
+
+use crate::buffer_pointer::BufferPointer;
+use crate::vec4u8::Vec4u8;
+
+/// Lifetime-tied 2D mutable image handle shared across threads that write
+/// strictly disjoint regions.
+///
+/// Kept at two pointer-sized words (`base` + `stride`) so passing it by value
+/// into hot worker structs matches a raw `(ptr, stride)` pair in registers.
+/// Constructing from `&'a mut [T]` ties `'a` to the underlying mutable borrow,
+/// preventing the handle from outliving its backing buffer or aliasing another
+/// Rust reference to the same allocation while live.
+pub(crate) struct DisjointImageMut<'a, T> {
+    // Safety invariant: `base` is derived from an exclusive allocation valid
+    // for writes across the backing 2D region for `'a` with row stride `stride`
+    // elements of `T`, and no other Rust reference aliases that allocation
+    // during `'a`.
+    base: *mut T,
+    stride: usize,
+    _marker: PhantomData<&'a mut [T]>,
+}
+
+impl<T> Copy for DisjointImageMut<'_, T> {}
+
+impl<T> Clone for DisjointImageMut<'_, T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+// SAFETY: Sharing a `DisjointImageMut<'a, T>` across threads is sound because
+// every dereferencing accessor is `unsafe` and requires callers to prove
+// thread-disjoint access, while `'a` prevents deallocation or aliasing.
+unsafe impl<T: Send> Send for DisjointImageMut<'_, T> {}
+// SAFETY: Same as `Send`.
+unsafe impl<T: Send> Sync for DisjointImageMut<'_, T> {}
+
+const_assert_eq!(
+    size_of::<DisjointImageMut<'_, Vec4u8>>(),
+    2 * size_of::<usize>()
+);
+const_assert_eq!(
+    size_of::<DisjointImageMut<'_, u8>>(),
+    2 * size_of::<usize>()
+);
+
+impl<'a, T> DisjointImageMut<'a, T> {
+    /// Creates a disjoint 2D mutable handle backed by `buf` with row stride
+    /// `stride` elements of `T`.
+    #[inline(always)]
+    pub(crate) fn from_slice(buf: &'a mut [T], stride: usize) -> Self {
+        Self {
+            base: buf.as_mut_ptr(),
+            stride,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Returns the raw base pointer as `*const T`.
+    #[inline(always)]
+    pub(crate) fn as_ptr(self) -> *const T {
+        self.base.cast_const()
+    }
+
+    /// Returns the row stride in elements of `T`.
+    #[inline(always)]
+    pub(crate) fn stride(self) -> usize {
+        self.stride
+    }
+
+    /// Returns a raw mutable pointer to element `(x, y)` (`y * stride + x`).
+    ///
+    /// # Safety
+    /// `y * self.stride + x` must lie within (or one past the end of) the
+    /// backing allocation, and any dereference must be disjoint from all
+    /// concurrent accesses.
+    #[inline(always)]
+    pub(crate) unsafe fn row_ptr(self, y: usize, x: usize) -> *mut T {
+        // SAFETY: Caller guarantees `y * self.stride + x` is in bounds.
+        unsafe { self.base.add(y * self.stride + x) }
+    }
+
+    /// Returns an exclusive mutable slice of `len` elements at `(x, y)`.
+    ///
+    /// # Safety
+    /// `[y * stride + x, y * stride + x + len)` must lie within the backing
+    /// allocation, be initialized for `T`, and be disjoint from every other
+    /// live reference or concurrent access for `'a`.
+    #[inline(always)]
+    pub(crate) unsafe fn row_mut(self, y: usize, x: usize, len: usize) -> &'a mut [T] {
+        // SAFETY: Caller guarantees the range is in bounds, aligned, and
+        // exclusively accessed for `'a`.
+        unsafe { slice::from_raw_parts_mut(self.row_ptr(y, x), len) }
+    }
+
+    /// Carves an exclusively-owned [`TileViewMut`] for rectangle
+    /// `[x, x + width) x [y, y + height)`.
+    ///
+    /// # Safety
+    /// - `y * self.stride + x` must lie within (or one past the end of) the
+    ///   backing allocation.
+    /// - When `height > 0`, `width <= self.stride` must hold and every row
+    ///   `[base + (y + ry) * stride + x, base + (y + ry) * stride + x + width)`
+    ///   for `ry in 0..height` must lie within the backing allocation, be
+    ///   properly initialized for `T`, and be disjoint from all other live
+    ///   views, references, or concurrent thread accesses for `'a`.
+    #[inline(always)]
+    pub(crate) unsafe fn tile_mut(
+        self,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+    ) -> TileViewMut<'a, T> {
+        TileViewMut {
+            // SAFETY: Caller guarantees `y * self.stride + x` is in bounds.
+            base: unsafe { self.base.add(y * self.stride + x) },
+            stride: self.stride,
+            width,
+            height,
+            _marker: PhantomData,
+        }
+    }
+}
+
+/// Exclusively-owned rectangular 2D mutable view over a strided pixel buffer.
+///
+/// Unlike [`DisjointImageMut`], `TileViewMut` is neither `Copy` nor `Clone`:
+/// once carved out of a [`DisjointImageMut`], Rust's borrow checker enforces
+/// exclusive access to its rectangle and exposes safe row slicing and sub-tile
+/// carving.
+pub(crate) struct TileViewMut<'a, T> {
+    // Safety invariant: when `height > 0`, `width <= stride` and for every
+    // `ry in 0..height`, `[base + ry * stride, base + ry * stride + width)`
+    // lies within a single allocated object, is properly aligned and valid for
+    // `T`, and is exclusively writable for `'a` with no aliasing Rust
+    // references.
+    base: *mut T,
+    stride: usize,
+    width: usize,
+    height: usize,
+    _marker: PhantomData<&'a mut [T]>,
+}
+
+// SAFETY: `TileViewMut<'a, T>` holds exclusive ownership of its elements for
+// `'a`, matching `&'a mut [T]`.
+unsafe impl<T: Send> Send for TileViewMut<'_, T> {}
+// SAFETY: Shared references `&TileViewMut<'a, T>` only expose metadata,
+// matching `&'a mut [T]`.
+unsafe impl<T: Sync> Sync for TileViewMut<'_, T> {}
+
+impl<'a, T> TileViewMut<'a, T> {
+    /// Width of the tile in elements of `T`.
+    #[inline(always)]
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Height of the tile in rows.
+    #[inline(always)]
+    pub(crate) fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Row stride of the underlying buffer in elements of `T`.
+    #[inline(always)]
+    pub(crate) fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// Returns a raw mutable pointer to the top-left element of the tile.
+    #[inline(always)]
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut T {
+        self.base
+    }
+
+    /// Returns a mutable slice covering row `ry` (`0..self.width()`).
+    ///
+    /// # Panics
+    /// Panics if `ry >= self.height()`.
+    #[inline(always)]
+    pub(crate) fn row_mut(&mut self, ry: usize) -> &mut [T] {
+        assert!(ry < self.height, "TileViewMut row out of bounds");
+        // SAFETY: `ry < self.height` and the type invariant guarantee
+        // `[base + ry * stride, base + ry * stride + width)` is in bounds,
+        // aligned, valid for `T`, and exclusively borrowed for `&mut self`.
+        unsafe { slice::from_raw_parts_mut(self.base.add(ry * self.stride), self.width) }
+    }
+
+    /// Reborrows a rectangular sub-tile `[x, x + width) x [y, y + height)`.
+    ///
+    /// # Panics
+    /// Panics if `x + width > self.width()` or `y + height > self.height()`.
+    #[inline(always)]
+    pub(crate) fn sub_tile_mut(
+        &mut self,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+    ) -> TileViewMut<'_, T> {
+        let x_end = x.checked_add(width).expect("sub_tile_mut x overflow");
+        let y_end = y.checked_add(height).expect("sub_tile_mut y overflow");
+        assert!(
+            x_end <= self.width && y_end <= self.height,
+            "TileViewMut sub-tile out of bounds"
+        );
+        let base = if height == 0 {
+            NonNull::dangling().as_ptr()
+        } else {
+            // SAFETY: `y < y_end <= self.height` and `x <= x_end <= self.width <= self.stride`,
+            // so `[x, x + width) x [y, y + height)` lies strictly inside `self`.
+            unsafe { self.base.add(y * self.stride + x) }
+        };
+        TileViewMut {
+            base,
+            stride: self.stride,
+            width,
+            height,
+            _marker: PhantomData,
+        }
+    }
+}
+
+/// Validated 2D read-only view over a [`BufferPointer`] (such as `wl_shm`).
+///
+/// Validates once at construction that all `height` rows of `width` elements
+/// spaced by `stride` lie within the underlying `BufferPointer`, making
+/// per-row and sub-row slicing safe without creating `&[T]` references over
+/// shared memory.
+pub(crate) struct ImagePointer<'a, T: 'a + Copy = Vec4u8> {
+    // Safety invariant: when `height > 0`, `width <= stride` and
+    // `(height - 1) * stride + width <= buf.len()` (computed without overflow).
+    buf: BufferPointer<'a, T>,
+    width: usize,
+    height: usize,
+    stride: usize,
+}
+
+impl<'a, T: 'a + Copy> Copy for ImagePointer<'a, T> {}
+
+impl<'a, T: 'a + Copy> Clone for ImagePointer<'a, T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, T: 'a + Copy> ImagePointer<'a, T> {
+    /// Constructs a validated 2D view over `buf`.
+    ///
+    /// # Panics
+    /// Panics if `height > 0` and either `width > stride` or
+    /// `(height - 1) * stride + width > buf.len()`.
+    #[inline]
+    pub(crate) fn new(
+        buf: BufferPointer<'a, T>,
+        width: usize,
+        height: usize,
+        stride: usize,
+    ) -> Self {
+        if height > 0 {
+            assert!(
+                width <= stride,
+                "ImagePointer width ({width}) exceeds stride ({stride})"
+            );
+            let required = (height - 1)
+                .checked_mul(stride)
+                .and_then(|v| v.checked_add(width))
+                .expect("ImagePointer extent overflow");
+            assert!(
+                required <= buf.len(),
+                "ImagePointer extent ({required}) exceeds buffer length ({})",
+                buf.len()
+            );
+        }
+        Self {
+            buf,
+            width,
+            height,
+            stride,
+        }
+    }
+
+    /// Image width in elements of `T`.
+    #[inline(always)]
+    pub(crate) fn width(self) -> usize {
+        self.width
+    }
+
+    /// Row stride in elements of `T`.
+    #[inline(always)]
+    pub(crate) fn stride(self) -> usize {
+        self.stride
+    }
+
+    /// Returns a [`BufferPointer`] covering row `y` (`0..self.width()`).
+    ///
+    /// # Panics
+    /// Panics if `y >= self.height()`.
+    #[inline(always)]
+    pub(crate) fn row(self, y: usize) -> BufferPointer<'a, T> {
+        assert!(y < self.height, "ImagePointer row out of bounds");
+        let off = y * self.stride;
+        // SAFETY: `y < self.height` and the constructor invariant
+        // `(height - 1) * stride + width <= buf.len()` guarantee
+        // `off + self.width <= self.buf.len()`.
+        unsafe {
+            std::hint::assert_unchecked(off <= self.buf.len());
+            std::hint::assert_unchecked(self.width <= self.buf.len() - off);
+        }
+        self.buf.split_at(off).1.split_at(self.width).0
+    }
+
+    /// Returns a [`BufferPointer`] covering `len` elements on row `y` starting
+    /// at column `x`.
+    ///
+    /// # Panics
+    /// Panics if `y >= self.height()` or `x + len > self.width()`.
+    #[inline(always)]
+    pub(crate) fn sub_row(self, y: usize, x: usize, len: usize) -> BufferPointer<'a, T> {
+        assert!(y < self.height, "ImagePointer row out of bounds");
+        let x_end = x.checked_add(len).expect("ImagePointer sub_row x overflow");
+        assert!(x_end <= self.width, "ImagePointer sub_row out of bounds");
+        let off = y * self.stride + x;
+        // SAFETY: `y < self.height` and `x + len <= self.width` with the
+        // constructor invariant `(height - 1) * stride + width <= buf.len()`
+        // guarantee `off + len <= self.buf.len()`.
+        unsafe {
+            std::hint::assert_unchecked(off <= self.buf.len());
+            std::hint::assert_unchecked(len <= self.buf.len() - off);
+        }
+        self.buf.split_at(off).1.split_at(len).0
+    }
+}
+
+#[cfg(test)]
+#[path = "view_tests.rs"]
+mod tests;

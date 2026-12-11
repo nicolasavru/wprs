@@ -18,7 +18,7 @@
 //! counter to avoid per-tile clearing, bailing out immediately on the 257th
 //! unique color so photo tiles exit within a few hundred pixels.
 
-use crate::buffer_pointer::BufferPointer;
+use crate::filtering::view::ImagePointer;
 use crate::prelude::*;
 use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TileRect;
@@ -115,19 +115,17 @@ impl PaletteScratch {
         }
     }
 
-    /// Scans `rect` in `aos` (stride `stride_px` pixels). Returns
-    /// `Some((n_colors, packed_len))` if the tile contains at most 256 unique
-    /// colors, populating `self.palette[..n_colors]` and
-    /// `self.packed[..packed_len]`. Returns `None` immediately upon seeing a
-    /// 257th unique color.
+    /// Scans `rect` in `img`. Returns `Some((n_colors, packed_len))` if the
+    /// tile contains at most 256 unique colors, populating
+    /// `self.palette[..n_colors]` and `self.packed[..packed_len]`. Returns
+    /// `None` immediately upon seeing a 257th unique color.
     ///
-    /// Reads directly from `BufferPointer` without creating a shared `&[u8]`
-    /// slice over client shm memory.
+    /// Reads directly through [`ImagePointer`] without creating a shared
+    /// `&[u8]` slice over client shm memory.
     #[inline]
     pub(crate) fn try_encode_2d<const HAS_ALPHA: bool>(
         &mut self,
-        aos: BufferPointer<Vec4u8>,
-        stride_px: usize,
+        img: ImagePointer<'_, Vec4u8>,
         rect: TileRect,
     ) -> Option<(usize, usize)> {
         let x0 = rect.x as usize;
@@ -151,13 +149,8 @@ impl PaletteScratch {
         let mut out_i = 0usize;
 
         for ry in 0..th {
-            let row_start = (y0 + ry) * stride_px + x0;
-            assert!(row_start + tw <= aos.len());
-            // SAFETY: Asserted `row_start + tw <= aos.len()` above.
-            let row_ptr = unsafe { aos.ptr().add(row_start) };
-            for x in 0..tw {
-                // SAFETY: `x < tw` and `row_ptr` is valid for `tw` `Vec4u8` reads.
-                let px = unsafe { row_ptr.add(x).read() };
+            let row = img.sub_row(y0 + ry, x0, tw);
+            for px in &row {
                 let c = u32::from_le_bytes([px.0, px.1, px.2, px.3]) | alpha_or;
                 if count > 0 && c == last_color {
                     self.indices[out_i] = last_idx;
@@ -220,8 +213,7 @@ impl PaletteScratch {
     #[inline]
     pub(crate) fn classify_text_safe(
         &mut self,
-        aos: BufferPointer<Vec4u8>,
-        stride_px: usize,
+        img: ImagePointer<'_, Vec4u8>,
         rect: TileRect,
     ) -> TextSafeClass {
         let x0 = rect.x as usize;
@@ -254,16 +246,10 @@ impl PaletteScratch {
         let mut decrements = 0usize;
 
         for ry in 0..th {
-            let row_start = (y0 + ry) * stride_px + x0;
-            assert!(row_start + tw <= aos.len());
-            // SAFETY: Asserted `row_start + tw <= aos.len()` above.
-            let row_ptr = unsafe { aos.ptr().add(row_start) };
-            let mut x = 0usize;
+            let row = img.sub_row(y0 + ry, x0, tw);
+            let mut iter = (&row).into_iter();
             if tracking_unique {
-                while x < tw {
-                    // SAFETY: `x < tw` and `row_ptr` is valid for `tw` `Vec4u8` reads.
-                    let px = unsafe { row_ptr.add(x).read() };
-                    x += 1;
+                for px in iter.by_ref() {
                     let c = u32::from_le_bytes([px.0, px.1, px.2, 0xFF]);
 
                     if n0 > 0 && c == c0 {
@@ -309,10 +295,7 @@ impl PaletteScratch {
                     }
                 }
             }
-            while x < tw {
-                // SAFETY: `x < tw` and `row_ptr` is valid for `tw` `Vec4u8` reads.
-                let px = unsafe { row_ptr.add(x).read() };
-                x += 1;
+            for px in iter {
                 let c = u32::from_le_bytes([px.0, px.1, px.2, 0xFF]);
 
                 if n0 > 0 && c == c0 {
@@ -353,12 +336,8 @@ impl PaletteScratch {
         let mut exact0 = 0usize;
         let mut exact1 = 0usize;
         for ry in 0..th {
-            let row_start = (y0 + ry) * stride_px + x0;
-            // SAFETY: First pass already verified `row_start + tw <= aos.len()` for all `ry < th`.
-            let row_ptr = unsafe { aos.ptr().add(row_start) };
-            for x in 0..tw {
-                // SAFETY: `x < tw` and `row_ptr` is valid for `tw` `Vec4u8` reads.
-                let px = unsafe { row_ptr.add(x).read() };
+            let row = img.sub_row(y0 + ry, x0, tw);
+            for px in &row {
                 let c = u32::from_le_bytes([px.0, px.1, px.2, 0xFF]);
                 if check0 && c == c0 {
                     exact0 += 1;
