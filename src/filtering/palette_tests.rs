@@ -582,3 +582,483 @@ fn test_is_text_safe_thresholds_and_misra_gries_adversarial() {
         assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &buf, w, r, true);
     }
 }
+
+fn colors_hashing_to(slot: usize, count: usize, alpha: u8) -> Vec<Vec4u8> {
+    let mut out = Vec::with_capacity(count);
+    let mut i = 0u32;
+    while out.len() < count {
+        let px = Vec4u8(
+            (i & 0xFF) as u8,
+            ((i >> 8) & 0xFF) as u8,
+            ((i >> 16) & 0xFF) as u8,
+            alpha,
+        );
+        let key = u32::from_le_bytes([px.0, px.1, px.2, alpha]);
+        if color_hash(key) == slot {
+            out.push(px);
+        }
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn test_color_entry_bit_packing_and_hash_range() {
+    let mut seen_slots = [false; HASH_SLOTS];
+    for i in 0u32..4096 {
+        let c = i.wrapping_mul(0x0101_0101) | 0xFF00_0000;
+        let h = color_hash(c);
+        assert!(h < HASH_SLOTS);
+        seen_slots[h] = true;
+    }
+    // All 1024 slots should be reachable via the top 10 hash bits.
+    assert!(seen_slots.iter().all(|&hit| hit));
+
+    for epoch in [1u16, 2, 0x7FFF, u16::MAX] {
+        let epoch_tag = ColorEntry::epoch_tag(epoch);
+        for key in [
+            0x0000_0000u32,
+            0x0000_0001,
+            0x7FFF_FFFF,
+            0xFF00_0000,
+            u32::MAX,
+        ] {
+            let want = ColorEntry::tag(epoch_tag, key);
+            // Default (epoch 0) slot must always report stale (`diff >= 256` and `diff >> 48 != 0`).
+            let stale_diff = ColorEntry::default().0 ^ want;
+            assert!(stale_diff >= 256);
+            assert_ne!(stale_diff >> 48, 0);
+
+            for val in [0u8, 1, 127, 255] {
+                let entry = ColorEntry::with_tag(want, val);
+                let hit_diff = entry.0 ^ want;
+                assert!(hit_diff < 256);
+                assert_eq!(hit_diff as u8, val);
+
+                // Different key in same epoch: miss (`>= 256`), non-stale (`>> 48 == 0`).
+                let other_want = ColorEntry::tag(epoch_tag, key ^ 1);
+                let coll_diff = entry.0 ^ other_want;
+                assert!(coll_diff >= 256);
+                assert_eq!(coll_diff >> 48, 0);
+
+                // Different epoch with same key: stale (`>= 256`, `>> 48 != 0`).
+                let next_epoch = if epoch == u16::MAX { 1 } else { epoch + 1 };
+                let next_want = ColorEntry::tag(ColorEntry::epoch_tag(next_epoch), key);
+                let old_diff = entry.0 ^ next_want;
+                assert!(old_diff >= 256);
+                assert_ne!(old_diff >> 48, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_color_table_epoch_wraparound_clears_stale_entries() {
+    let c0 = Vec4u8(10, 20, 30, 0xFF);
+    let c1 = Vec4u8(40, 50, 60, 0xFF);
+    let c2 = Vec4u8(70, 80, 90, 0xFF);
+    let c3 = Vec4u8(100, 110, 120, 0xFF);
+    let c0_u32 = u32::from_le_bytes([c0.0, c0.1, c0.2, c0.3]);
+    let c1_u32 = u32::from_le_bytes([c1.0, c1.1, c1.2, c1.3]);
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 16,
+        h: 2,
+    };
+
+    // 1. `try_encode_2d` across `u16::MAX -> 1` wraparound for both `HAS_ALPHA` modes:
+    //    stale epoch-1 entries `[c0 -> 0, c1 -> 1]` must be cleared so a post-wrap
+    //    tile starting with `[c1, c0]` assigns `c1 -> 0, c0 -> 1` cleanly.
+    for has_alpha in [false, true] {
+        let mut scratch = PaletteScratch::new();
+        let tile_epoch1: Vec<Vec4u8> = (0..32).map(|i| if i % 2 == 0 { c0 } else { c1 }).collect();
+        let p1 = tile_epoch1.as_ptr();
+        // SAFETY: `tile_epoch1` outlives `bp1`.
+        let bp1 = unsafe { BufferPointer::new(&p1, tile_epoch1.len()) };
+        let img1 = ImagePointer::new(bp1, 16, 2, 16);
+        let n1 = if has_alpha {
+            scratch.try_encode_2d::<true>(img1, rect).unwrap()
+        } else {
+            scratch.try_encode_2d::<false>(img1, rect).unwrap()
+        };
+        assert_eq!(n1, 2);
+        assert_eq!(scratch.table.cur_epoch, 1);
+        assert_eq!(scratch.palette[..2], [c0_u32, c1_u32]);
+
+        // Jump right before wraparound (`u16::MAX - 1` -> `u16::MAX` -> `1`).
+        scratch.table.cur_epoch = u16::MAX - 1;
+        let tile_max: Vec<Vec4u8> = (0..32).map(|i| if i % 2 == 0 { c2 } else { c3 }).collect();
+        let p_max = tile_max.as_ptr();
+        // SAFETY: `tile_max` outlives `bp_max`.
+        let bp_max = unsafe { BufferPointer::new(&p_max, tile_max.len()) };
+        let img_max = ImagePointer::new(bp_max, 16, 2, 16);
+        let n_max = if has_alpha {
+            scratch.try_encode_2d::<true>(img_max, rect).unwrap()
+        } else {
+            scratch.try_encode_2d::<false>(img_max, rect).unwrap()
+        };
+        assert_eq!(n_max, 2);
+        assert_eq!(scratch.table.cur_epoch, u16::MAX);
+
+        // Reversed order `[c1, c0]` on wrap to epoch `1` would corrupt indices if
+        // stale epoch-1 entries survived wraparound.
+        let tile_wrapped: Vec<Vec4u8> = (0..32).map(|i| if i % 2 == 0 { c1 } else { c0 }).collect();
+        let p_wrap = tile_wrapped.as_ptr();
+        // SAFETY: `tile_wrapped` outlives `bp_wrap`.
+        let bp_wrap = unsafe { BufferPointer::new(&p_wrap, tile_wrapped.len()) };
+        let img_wrap = ImagePointer::new(bp_wrap, 16, 2, 16);
+        let n_wrap = if has_alpha {
+            scratch.try_encode_2d::<true>(img_wrap, rect).unwrap()
+        } else {
+            scratch.try_encode_2d::<false>(img_wrap, rect).unwrap()
+        };
+        assert_eq!(n_wrap, 2);
+        assert_eq!(scratch.table.cur_epoch, 1);
+        assert_eq!(scratch.palette[..2], [c1_u32, c0_u32]);
+        for (i, &idx) in scratch.indices[..32].iter().enumerate() {
+            assert_eq!(idx, (i % 2) as u8);
+        }
+    }
+
+    // 2. `scan_hybrid_leaf` across `u16::MAX -> 1` wraparound (both `TRACK_ALPHA` modes),
+    //    plus `finish_translucent_rgb` triggering the wraparound internally.
+    for track_alpha in [false, true] {
+        let mut scratch = PaletteScratch::new();
+        let tile_epoch1: Vec<Vec4u8> = (0..32).map(|i| if i % 2 == 0 { c0 } else { c1 }).collect();
+        let p1 = tile_epoch1.as_ptr();
+        // SAFETY: `tile_epoch1` outlives `bp1`.
+        let bp1 = unsafe { BufferPointer::new(&p1, tile_epoch1.len()) };
+        let img1 = ImagePointer::new(bp1, 16, 2, 16);
+        let s1 = if track_alpha {
+            scratch.scan_hybrid_leaf::<true>(img1, rect)
+        } else {
+            scratch.scan_hybrid_leaf::<false>(img1, rect)
+        };
+        assert_eq!(s1, HybridScan::Palette { n_colors: 2 });
+        assert_eq!(scratch.table.cur_epoch, 1);
+        assert_eq!(scratch.palette[..2], [c0_u32, c1_u32]);
+
+        scratch.table.cur_epoch = u16::MAX;
+        let tile_wrapped: Vec<Vec4u8> = (0..32).map(|i| if i % 2 == 0 { c1 } else { c0 }).collect();
+        let pw = tile_wrapped.as_ptr();
+        // SAFETY: `tile_wrapped` outlives `bpw`.
+        let bpw = unsafe { BufferPointer::new(&pw, tile_wrapped.len()) };
+        let imgw = ImagePointer::new(bpw, 16, 2, 16);
+        let sw = if track_alpha {
+            scratch.scan_hybrid_leaf::<true>(imgw, rect)
+        } else {
+            scratch.scan_hybrid_leaf::<false>(imgw, rect)
+        };
+        assert_eq!(sw, HybridScan::Palette { n_colors: 2 });
+        assert_eq!(scratch.table.cur_epoch, 1);
+        assert_eq!(scratch.palette[..2], [c1_u32, c0_u32]);
+        for (i, &idx) in scratch.indices[..32].iter().enumerate() {
+            assert_eq!(idx, (i % 2) as u8);
+        }
+    }
+
+    // `scan_hybrid_leaf::<true>` runs at `u16::MAX`, overflows 256 BGRA colors,
+    // and `finish_translucent_rgb` wraps `next_epoch()` to `1`.
+    let mut scratch = PaletteScratch::new();
+    let seed_tile: Vec<Vec4u8> = (0..32).map(|i| if i % 2 == 0 { c0 } else { c1 }).collect();
+    let ps = seed_tile.as_ptr();
+    // SAFETY: `seed_tile` outlives `bps`.
+    let bps = unsafe { BufferPointer::new(&ps, seed_tile.len()) };
+    let imgs = ImagePointer::new(bps, 16, 2, 16);
+    assert_eq!(
+        scratch.scan_hybrid_leaf::<true>(imgs, rect),
+        HybridScan::Palette { n_colors: 2 }
+    );
+    assert_eq!(scratch.table.cur_epoch, 1);
+
+    scratch.table.cur_epoch = u16::MAX - 1;
+    let trans_257: Vec<Vec4u8> = (0..300)
+        .map(|i| {
+            let mut px = if i < 256 { c0 } else { c1 };
+            px.3 = (i & 0xFF) as u8;
+            px
+        })
+        .collect();
+    let rect_t = TileRect {
+        x: 0,
+        y: 0,
+        w: 20,
+        h: 15,
+    };
+    let pt = trans_257.as_ptr();
+    // SAFETY: `trans_257` outlives `bpt`.
+    let bpt = unsafe { BufferPointer::new(&pt, trans_257.len()) };
+    let imgt = ImagePointer::new(bpt, 20, 15, 20);
+    assert_eq!(
+        scratch.scan_hybrid_leaf::<true>(imgt, rect_t),
+        HybridScan::TextSafeNoPalette
+    );
+    assert_eq!(scratch.table.cur_epoch, 1);
+}
+
+#[test]
+fn test_color_table_hash_collisions_and_slot_wraparound() {
+    // Synthesize distinct opaque and translucent colors colliding at the last
+    // slot (`HASH_SLOTS - 1`), forcing linear probing to wrap
+    // `HASH_SLOTS - 1 -> 0 -> 1 -> ...`, interleaved with colors hashing
+    // directly to slot `0`.
+    let mut scratch = PaletteScratch::new();
+    let mut ref_scratch = PaletteScratch::new();
+    for has_alpha in [false, true] {
+        let alpha = if has_alpha { 0x80 } else { 0xFF };
+        let mut colliding = colors_hashing_to(HASH_SLOTS - 1, 8, alpha);
+        let slot0 = colors_hashing_to(0, 4, alpha);
+        colliding.extend_from_slice(&slot0);
+
+        for &c in &colliding[..8] {
+            assert_eq!(
+                color_hash(u32::from_le_bytes([c.0, c.1, c.2, alpha])),
+                HASH_SLOTS - 1
+            );
+        }
+        for &c in &colliding[8..] {
+            assert_eq!(color_hash(u32::from_le_bytes([c.0, c.1, c.2, alpha])), 0);
+        }
+
+        // Roundtrip through `try_encode_2d` across all supported tiers.
+        for tier in Tier::supported_tiers() {
+            encode_decode_palette_case(tier, &colliding, has_alpha, 19, 13, 24);
+        }
+
+        // Verify exact palette order and `scan_hybrid_leaf` / `scan_hybrid_quadrant`
+        // agreement on the same colliding sequence.
+        let mut pixels = Vec::with_capacity(24 * 16);
+        for i in 0..(24 * 16) {
+            pixels.push(colliding[i % colliding.len()]);
+        }
+        let rect = TileRect {
+            x: 0,
+            y: 0,
+            w: 24,
+            h: 16,
+        };
+        assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &pixels, 24, rect, has_alpha);
+
+        // Also verify `prefix_count` probes across `HASH_SLOTS - 1 -> 0`
+        // wraparound when overflowing 256 colors in `scan_hybrid`: place
+        // `dom_wrapped` (hashes to `HASH_SLOTS - 1`, linearly probes to slot 0)
+        // once in the 256-color prefix, overflow at pixel 256, and place
+        // exactly 349 more copies interleaved in the suffix so total is
+        // `1 + 349 = 350` (exact 35% threshold). Missing the `+1` prefix count
+        // across `HASH_SLOTS - 1 -> 0` would drop to `349` and misclassify as
+        // `Photo`.
+        let dom_wrapped = colliding[1];
+        let mut ovf = Vec::with_capacity(40 * 25);
+        for &c in &colliding {
+            ovf.push(c);
+        }
+        let mut next = 0u32;
+        while ovf.len() < 256 {
+            let px = Vec4u8((next & 0xFF) as u8, ((next >> 8) & 0xFF) as u8, 0x77, alpha);
+            if !ovf.contains(&px) {
+                ovf.push(px);
+            }
+            next += 1;
+        }
+        // Interleave `[u_a, u_b, dom_wrapped]` after pixel 256 so Misra-Gries
+        // enters the uncertain band and must call `prefix_count` on `dom_wrapped`.
+        let mut dom_left = 349usize;
+        let mut tail_id = 0u32;
+        while ovf.len() < 1000 {
+            let rem = 1000 - ovf.len();
+            if (dom_left > 0 && ovf.len() % 3 == 2) || rem <= dom_left {
+                ovf.push(dom_wrapped);
+                dom_left -= 1;
+            } else {
+                ovf.push(Vec4u8(
+                    (tail_id & 0xFF) as u8,
+                    ((tail_id >> 8) & 0xFF) as u8,
+                    0xEE,
+                    alpha,
+                ));
+                tail_id += 1;
+            }
+        }
+        let rect_ovf = TileRect {
+            x: 0,
+            y: 0,
+            w: 40,
+            h: 25,
+        };
+        assert_scan_matches_oracle(
+            &mut scratch,
+            &mut ref_scratch,
+            &ovf,
+            40,
+            rect_ovf,
+            has_alpha,
+        );
+        let p = ovf.as_ptr();
+        // SAFETY: `ovf` outlives `bp`.
+        let bp = unsafe { BufferPointer::new(&p, ovf.len()) };
+        let img = ImagePointer::new(bp, 40, 25, 40);
+        let scan = if has_alpha {
+            scratch.scan_hybrid_leaf::<true>(img, rect_ovf)
+        } else {
+            scratch.scan_hybrid_leaf::<false>(img, rect_ovf)
+        };
+        assert_eq!(scan, HybridScan::TextSafeNoPalette);
+    }
+}
+
+#[test]
+fn test_two_color_alternating_and_run_drain_edge_cases() {
+    // Exercises 1-px `bg <-> fg` alternation, short runs (1..=9 pixels covering the
+    // 8-px SIMD threshold and scalar run-drain tail), long runs (>= 16 px), odd
+    // widths, padded strides, and `0x0000_0000` with `HAS_ALPHA = true`.
+    let pairs = [
+        (
+            Vec4u8(0x1E, 0x1E, 0x1E, 0xFF),
+            Vec4u8(0xD4, 0xD4, 0xD4, 0xFF),
+            false,
+        ),
+        (
+            Vec4u8(0x00, 0x00, 0x00, 0x00),
+            Vec4u8(0xFF, 0xFF, 0xFF, 0x80),
+            true,
+        ),
+    ];
+    let mut scratch = PaletteScratch::new();
+    let mut ref_scratch = PaletteScratch::new();
+    let tws: &[usize] = if cfg!(miri) {
+        &[1, 7, 8, 9, 17]
+    } else {
+        &[1, 2, 7, 8, 9, 15, 16, 17, 33]
+    };
+    let run_lens: &[usize] = if cfg!(miri) {
+        &[1, 3, 8, 9]
+    } else {
+        &[1, 2, 3, 7, 8, 9, 17]
+    };
+    for (bg, fg, has_alpha) in pairs {
+        for &tw in tws {
+            let th = 6usize;
+            let stride_px = tw + 5;
+            let x0 = 3usize;
+            let y0 = 1usize;
+            let rect = TileRect {
+                x: x0 as u32,
+                y: y0 as u32,
+                w: tw as u32,
+                h: th as u32,
+            };
+            for &run_len in run_lens {
+                let mut frame = vec![Vec4u8(0x55, 0x66, 0x77, 0xFF); stride_px * (th + 2)];
+                for ry in 0..th {
+                    for rx in 0..tw {
+                        // Mix row-local run lengths and alternating rows so runs
+                        // end mid-row, at exact `tw`, and wrap across rows.
+                        let pos = ry * tw + rx;
+                        let px = if ((pos / run_len) + (ry & 1)) % 2 == 0 {
+                            bg
+                        } else {
+                            fg
+                        };
+                        frame[(y0 + ry) * stride_px + x0 + rx] = px;
+                    }
+                }
+                assert_scan_matches_oracle(
+                    &mut scratch,
+                    &mut ref_scratch,
+                    &frame,
+                    stride_px,
+                    rect,
+                    has_alpha,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_palette_256_saturation_and_257_bailout_both_alpha_modes() {
+    let mut scratch = PaletteScratch::new();
+    let mut ref_scratch = PaletteScratch::new();
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 16,
+        h: 20,
+    };
+
+    // 1. 256 unique opaque colors -> `Ok(256)` and `HybridScan::Palette { n_colors: 256 }`.
+    let mut buf_opaque: Vec<Vec4u8> = (0..320)
+        .map(|i| Vec4u8((i % 256) as u8, 42, 99, 0xFF))
+        .collect();
+    assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &buf_opaque, 16, rect, false);
+    assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &buf_opaque, 16, rect, true);
+    let p = buf_opaque.as_ptr();
+    // SAFETY: `buf_opaque` outlives `bp`.
+    let bp = unsafe { BufferPointer::new(&p, buf_opaque.len()) };
+    let img = ImagePointer::new(bp, 16, 20, 16);
+    assert_eq!(scratch.try_encode_2d::<false>(img, rect), Ok(256));
+    assert_eq!(scratch.try_encode_2d::<true>(img, rect), Ok(256));
+    assert_eq!(
+        scratch.scan_hybrid_leaf::<false>(img, rect),
+        HybridScan::Palette { n_colors: 256 }
+    );
+    assert_eq!(
+        scratch.scan_hybrid_leaf::<true>(img, rect),
+        HybridScan::Palette { n_colors: 256 }
+    );
+
+    // 2. 257th unique RGB color on row 19 (uniform, <35% dominant) -> `Err(19)` and `Photo`.
+    buf_opaque[19 * 16 + 7] = Vec4u8(1, 2, 3, 0xFF);
+    assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &buf_opaque, 16, rect, false);
+    assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &buf_opaque, 16, rect, true);
+    let p = buf_opaque.as_ptr();
+    // SAFETY: `buf_opaque` outlives `bp`.
+    let bp = unsafe { BufferPointer::new(&p, buf_opaque.len()) };
+    let img = ImagePointer::new(bp, 16, 20, 16);
+    assert_eq!(scratch.try_encode_2d::<false>(img, rect), Err(19));
+    assert_eq!(scratch.try_encode_2d::<true>(img, rect), Err(19));
+    assert_eq!(
+        scratch.scan_hybrid_leaf::<false>(img, rect),
+        HybridScan::Photo
+    );
+    assert_eq!(
+        scratch.scan_hybrid_leaf::<true>(img, rect),
+        HybridScan::Photo
+    );
+
+    // 3. 256 unique translucent BGRA colors sharing 1 RGB value -> `Ok(256)` for
+    //    `HAS_ALPHA = true`, `Ok(1)` for `HAS_ALPHA = false`.
+    let mut buf_trans: Vec<Vec4u8> = (0..320)
+        .map(|i| Vec4u8(10, 20, 30, if i < 256 { i as u8 } else { 0 }))
+        .collect();
+    assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &buf_trans, 16, rect, false);
+    assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &buf_trans, 16, rect, true);
+    let p = buf_trans.as_ptr();
+    // SAFETY: `buf_trans` outlives `bp`.
+    let bp = unsafe { BufferPointer::new(&p, buf_trans.len()) };
+    let img = ImagePointer::new(bp, 16, 20, 16);
+    assert_eq!(scratch.try_encode_2d::<false>(img, rect), Ok(1));
+    assert_eq!(scratch.try_encode_2d::<true>(img, rect), Ok(256));
+
+    // Adding a 257th unique BGRA (only 2nd unique RGB) on row 17: `try_encode_2d::<true>`
+    // bails at row 17, `try_encode_2d::<false>` sees 2 colors, `scan_hybrid_leaf::<true>`
+    // returns `TextSafeNoPalette` via `finish_translucent_rgb`.
+    buf_trans[17 * 16 + 3] = Vec4u8(40, 50, 60, 0x80);
+    assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &buf_trans, 16, rect, false);
+    assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &buf_trans, 16, rect, true);
+    let p = buf_trans.as_ptr();
+    // SAFETY: `buf_trans` outlives `bp`.
+    let bp = unsafe { BufferPointer::new(&p, buf_trans.len()) };
+    let img = ImagePointer::new(bp, 16, 20, 16);
+    assert_eq!(scratch.try_encode_2d::<false>(img, rect), Ok(2));
+    assert_eq!(scratch.try_encode_2d::<true>(img, rect), Err(17));
+    assert_eq!(
+        scratch.scan_hybrid_leaf::<false>(img, rect),
+        HybridScan::Palette { n_colors: 2 }
+    );
+    assert_eq!(
+        scratch.scan_hybrid_leaf::<true>(img, rect),
+        HybridScan::TextSafeNoPalette
+    );
+}
