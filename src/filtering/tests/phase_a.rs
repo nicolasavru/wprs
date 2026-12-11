@@ -326,8 +326,8 @@ fn test_shadow_diff_and_copy_miri_safe() {
                 let shadow_rows = DisjointImageMut::from_slice(&mut shadow, stride);
                 // SAFETY: Both rects lie inside `shadow` and are accessed single-threaded.
                 unsafe {
-                    copy_rect_to_shadow(bp, shadow_rows, rect_band);
-                    copy_rect_to_shadow(bp, shadow_rows, rect_strip);
+                    copy_rect_to_shadow(bp, shadow_rows.as_uninit(), rect_band);
+                    copy_rect_to_shadow(bp, shadow_rows.as_uninit(), rect_strip);
                     assert!(!diff_and_update_strip_with_tier::<true>(
                         tier,
                         src_img,

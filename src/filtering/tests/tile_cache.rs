@@ -22,6 +22,7 @@ use super::make_textured_document;
 use super::test_vec;
 use super::with_test_codec;
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::AosKernel;
 use crate::filtering::ClientTileCache;
 use crate::filtering::RowDiffKernel;
 use crate::filtering::ScalarKernel;
@@ -30,12 +31,19 @@ use crate::filtering::ValidatedTileStream;
 use crate::filtering::apply_copy_rects_in_place;
 use crate::filtering::apply_copy_rects_in_place_parallel;
 use crate::filtering::decompress_and_unfilter_streaming;
+use crate::filtering::decompress_cache_puts_only;
+use crate::filtering::encode::select_and_filter_row;
+use crate::filtering::ensure_len;
 use crate::filtering::filter_and_compress_full_streaming;
 use crate::filtering::filter_and_compress_incremental_streaming;
 use crate::filtering::phase_a::BaseScanEntry;
+use crate::filtering::phase_a::copy_rect_to_shadow;
+use crate::filtering::phase_a::plan_incremental_scan;
+use crate::filtering::phase_a::zero_shadow_row_padding;
 use crate::filtering::tile_cache;
 use crate::filtering::tile_cache::TileCacheAction;
 use crate::filtering::tile_cache::TileQuality;
+use crate::filtering::view::DisjointImageMut;
 use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::framing::AlphaChannel;
@@ -2683,5 +2691,524 @@ fn test_tight_bbox_scroll_exposed_strip_and_overlay_scrollbar() {
                 assert_canvas_matches_frame(&canvas, &f2, meta, 0xCC);
             }
         }
+    });
+}
+
+#[test]
+fn test_uninit_shadow_slot_and_row_scratch_miri_safe() {
+    use crate::serialization::framing::TILE_W;
+    use crate::vec4u8::Vec4u8;
+
+    // 1. Uninitialized shadow spare-capacity population across packed and
+    //    padded strides (`Strip1D` and `Tile2D` partitions).
+    let shadow_dims: &[(usize, usize)] = if cfg!(miri) {
+        &[(140, 5), (140, 12)]
+    } else {
+        &[(300, 5), (300, 20)]
+    };
+    for &(width, height) in shadow_dims {
+        for pad_bytes in [0usize, 12usize] {
+            let width_bytes = width * 4;
+            let stride = width_bytes + pad_bytes;
+            let byte_len = height * stride;
+            let src = test_vec(byte_len);
+            let src_ptr = src.as_ptr();
+            // SAFETY: `src` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&src_ptr, byte_len) };
+
+            let meta = BufferMetadata {
+                width: width as i32,
+                height: height as i32,
+                stride: stride as i32,
+                format: BufferFormat::Argb8888,
+            };
+            let (_, base_entries, _) = plan_incremental_scan(&meta, None).unwrap();
+
+            let mut shadow = Vec::with_capacity(byte_len);
+            {
+                let shadow_rows = DisjointImageMut::from_uninit_slice(
+                    &mut shadow.spare_capacity_mut()[..byte_len],
+                    stride,
+                );
+                for entry in &base_entries {
+                    let rect = entry.rect();
+                    // SAFETY: `base_entries` partitions `[0, width) x [0, height)`
+                    // strictly in-bounds and disjointly.
+                    unsafe {
+                        copy_rect_to_shadow(bp, shadow_rows, rect);
+                        zero_shadow_row_padding(shadow_rows, width_bytes, rect);
+                    }
+                }
+            }
+            // SAFETY: Every pixel byte and right-edge stride padding byte
+            // in `0..byte_len` was initialized above.
+            unsafe { shadow.set_len(byte_len) };
+
+            for y in 0..height {
+                let row = y * stride;
+                assert_eq!(
+                    &shadow[row..row + width_bytes],
+                    &src[row..row + width_bytes],
+                    "pixel mismatch at row {y} ({width}x{height}, pad={pad_bytes})"
+                );
+                assert_eq!(
+                    &shadow[row + width_bytes..row + stride],
+                    &vec![0u8; pad_bytes][..],
+                    "stride padding not zeroed at row {y} ({width}x{height}, pad={pad_bytes})"
+                );
+            }
+        }
+    }
+
+    // 2. `ClientTileCache` L2 commit + L2->L1 uninit promote + finalize under Miri.
+    let mut cli = ClientTileCache::new();
+    let rect = TileRect {
+        x: 16,
+        y: 8,
+        w: 12,
+        h: 6,
+    };
+    let px = Vec4u8(0x11, 0x22, 0x33, 0xFF);
+    let put_payload = TilePayload::Leaf(LeafPayload::Solid([0x11, 0x22, 0x33, 0xFF]));
+    let l2_bytes = put_payload.l2_cached_bytes();
+    cli.commit_frame_s3fifo(
+        &[],
+        vec![Some(tile_cache::FramePut {
+            put: CachePut::small(3),
+            rect,
+            payload: put_payload,
+        })],
+        false,
+    )
+    .unwrap();
+    assert_eq!(cli.occupied_slots(), 1);
+    assert_eq!(cli.used_bytes(), l2_bytes);
+    assert_eq!(cli.l1_occupied_slots(), 0);
+    assert_eq!(cli.l1_capacity_bytes(), 0);
+
+    let hit_raw = CacheHitRef {
+        slot_id: 3,
+        region: CacheHitRegion::Full,
+    }
+    .to_u24()
+    .unwrap()
+        + 1;
+    let hit_refs = [AtomicU32::new(hit_raw)];
+    let plan = cli
+        .prepare_step2_hits(&hit_refs, &[rect], &[], false)
+        .unwrap();
+    assert_eq!(plan.l1_promote_jobs.len(), 1);
+    let job = plan.l1_promote_jobs[0];
+    {
+        let (sync_l1, _) = cli.step2_views();
+        // SAFETY: Single-threaded exclusive ownership of `job.l1_idx`.
+        let mut claimed = unsafe { sync_l1.claim_l1_slot(0, job) };
+        {
+            let mut slot_view = claimed.pixels_spare_view_mut();
+            for ry in 0..slot_view.height() {
+                let row = slot_view.row_mut(ry);
+                // SAFETY: `STREAM = false` has no alignment requirement.
+                unsafe { ScalarKernel.splat_row::<false>(row, px) };
+            }
+        }
+        // SAFETY: All `12 * 6` pixels were initialized above.
+        let committed = unsafe { claimed.commit() };
+        assert_eq!(committed.len(), (rect.w * rect.h) as usize);
+        assert!(committed.iter().all(|&p| p == px));
+    }
+    cli.finalize_step2_promotions(&plan.l1_promote_jobs);
+    assert_eq!(cli.l1_occupied_slots(), 1);
+
+    // 3. `select_and_filter_row` with reusable candidate scratch across
+    //    short cropped (`tw < 256`), full `256`, and wide 1D strip (`tw > 256`).
+    let mut cand_sub = vec![0u8; TILE_W * 3];
+    let mut cand_up = vec![0u8; TILE_W * 3];
+    let mut cand_su = vec![0u8; TILE_W * 3];
+    for tw in [1usize, 7, 16, 128, 256, 300] {
+        let row_b = tw * 3;
+        ensure_len(&mut cand_sub, row_b);
+        ensure_len(&mut cand_up, row_b);
+        ensure_len(&mut cand_su, row_b);
+        let row0 = test_vec(row_b);
+        let row1: Vec<u8> = row0
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b.wrapping_add(((i % 7) as u8).wrapping_sub(3)))
+            .collect();
+        let mut filt0 = vec![0u8; row_b];
+        let mut filt1 = vec![0u8; row_b];
+        let p0 = select_and_filter_row(
+            ScalarKernel,
+            0,
+            &row0,
+            &[],
+            &mut filt0,
+            &mut cand_sub[..row_b],
+            &mut [],
+            &mut [],
+        );
+        assert!(p0 < 2, "row 0 predictor must be None or Sub, got {p0}");
+        let p1 = select_and_filter_row(
+            ScalarKernel,
+            1,
+            &row1,
+            &row0,
+            &mut filt1,
+            &mut cand_sub[..row_b],
+            &mut cand_up[..row_b],
+            &mut cand_su[..row_b],
+        );
+
+        let mut dec0 = vec![0u8; row_b];
+        match p0 {
+            0 => dec0.copy_from_slice(&filt0),
+            1 => ScalarKernel.row_sub3_inverse(&filt0, &mut dec0),
+            _ => unreachable!(),
+        }
+        assert_eq!(dec0, row0, "row 0 roundtrip failed for tw={tw}");
+
+        let mut dec1 = vec![0u8; row_b];
+        match p1 {
+            0 => dec1.copy_from_slice(&filt1),
+            1 => ScalarKernel.row_sub3_inverse(&filt1, &mut dec1),
+            2 => ScalarKernel.row_up_inverse(&filt1, &dec0, &mut dec1),
+            _ => ScalarKernel.row_subup3_inverse(&filt1, &dec0, &mut dec1),
+        }
+        assert_eq!(dec1, row1, "row 1 roundtrip failed for tw={tw}");
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_uninit_shadow_full_frame_and_puts_only_soundness() {
+    with_test_codec(|compressor, decompressor| {
+        let assert_shadow_exact =
+            |shadow: &[u8], src: &[u8], width: usize, height: usize, stride: usize, ctx: &str| {
+                let width_bytes = width * 4;
+                let pad_bytes = stride - width_bytes;
+                assert_eq!(shadow.len(), height * stride, "shadow len mismatch ({ctx})");
+                for y in 0..height {
+                    let row = y * stride;
+                    assert_eq!(
+                        &shadow[row..row + width_bytes],
+                        &src[row..row + width_bytes],
+                        "shadow pixel mismatch row {y} ({ctx})"
+                    );
+                    if pad_bytes > 0 {
+                        assert_eq!(
+                            &shadow[row + width_bytes..row + stride],
+                            &vec![0u8; pad_bytes][..],
+                            "shadow padding not zeroed row {y} ({ctx})"
+                        );
+                    }
+                }
+            };
+
+        let decode_stream = |st: StreamingCompressedTiles,
+                             decomp: &mut ShardingDecompressor,
+                             canvas: &mut [u8],
+                             cli: Option<&mut ClientTileCache>| {
+            let mut wire = Vec::new();
+            st.framed_write(&mut wire).unwrap();
+            let mut rx = None;
+            CompressedTileStream::read_from_stream(&mut wire.as_slice(), |s| {
+                rx = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let validated = ValidatedTileStream::new(rx.unwrap()).unwrap();
+            decompress_and_unfilter_streaming(validated, decomp, canvas, cli).unwrap();
+        };
+
+        // 1. Uninit shadow full frame across tightly packed and padded strides,
+        //    `Strip1D` (`300x5`) and multi-tile `Tile2D` (`300x270`), both
+        //    formats, cold-fill / warm-2-pass / no-cache, and early receiver drop.
+        for format in [BufferFormat::Xrgb8888, BufferFormat::Argb8888] {
+            for (width, height) in [(300usize, 5usize), (300usize, 270usize)] {
+                for pad_bytes in [0usize, 16usize] {
+                    let stride = width * 4 + pad_bytes;
+                    let byte_len = height * stride;
+                    let meta = BufferMetadata {
+                        width: width as i32,
+                        height: height as i32,
+                        stride: stride as i32,
+                        format,
+                    };
+                    let frame_a = test_vec(byte_len);
+                    let frame_b: Vec<u8> = frame_a.iter().map(|&b| b ^ 0x5A).collect();
+                    let mut canvas = vec![0xCCu8; byte_len];
+
+                    // (a) `tile_cache = Some` cold-fill (fresh empty shadow).
+                    let mut srv = ServerTileCache::new();
+                    let mut cli = ClientTileCache::new();
+                    let mut shadow = Vec::new();
+                    {
+                        let ptr = frame_a.as_ptr();
+                        // SAFETY: `frame_a` outlives `bp`.
+                        let bp = unsafe { BufferPointer::new(&ptr, byte_len) };
+                        let mut st = None;
+                        filter_and_compress_full_streaming(
+                            bp,
+                            ClientId(1),
+                            WlSurfaceId(1),
+                            meta,
+                            CompressionMode::Lossless,
+                            Some(&mut shadow),
+                            Some(&mut srv),
+                            compressor,
+                            |s| st = Some(s),
+                        );
+                        decode_stream(st.unwrap(), decompressor, &mut canvas, Some(&mut cli));
+                    }
+                    assert_shadow_exact(&shadow, &frame_a, width, height, stride, "cold_fill");
+                    assert_canvas_matches_frame(&canvas, &frame_a, meta, 0xCC);
+                    assert!(srv.occupied_slots() > 0);
+
+                    // (b) `tile_cache = Some` warm 2-pass with oversized sentinel shadow
+                    //     (verifies shrink + zeroed padding with no stale `0xDD` bytes).
+                    let mut oversized_shadow = vec![0xDDu8; byte_len * 3];
+                    {
+                        let ptr = frame_b.as_ptr();
+                        // SAFETY: `frame_b` outlives `bp`.
+                        let bp = unsafe { BufferPointer::new(&ptr, byte_len) };
+                        let mut st = None;
+                        filter_and_compress_full_streaming(
+                            bp,
+                            ClientId(1),
+                            WlSurfaceId(1),
+                            meta,
+                            CompressionMode::Lossless,
+                            Some(&mut oversized_shadow),
+                            Some(&mut srv),
+                            compressor,
+                            |s| st = Some(s),
+                        );
+                        decode_stream(st.unwrap(), decompressor, &mut canvas, Some(&mut cli));
+                    }
+                    assert_shadow_exact(
+                        &oversized_shadow,
+                        &frame_b,
+                        width,
+                        height,
+                        stride,
+                        "warm_2pass",
+                    );
+                    assert!(
+                        oversized_shadow.capacity() <= byte_len.saturating_mul(2),
+                        "oversized shadow did not shrink"
+                    );
+                    assert_canvas_matches_frame(&canvas, &frame_b, meta, 0xCC);
+
+                    // (c) `tile_cache = Some` cold-fill with early receiver drop
+                    //     (`disconnected = true`).
+                    let mut srv_drop = ServerTileCache::new();
+                    let mut shadow_cold_drop = Vec::new();
+                    {
+                        let ptr = frame_a.as_ptr();
+                        // SAFETY: `frame_a` outlives `bp`.
+                        let bp = unsafe { BufferPointer::new(&ptr, byte_len) };
+                        filter_and_compress_full_streaming(
+                            bp,
+                            ClientId(1),
+                            WlSurfaceId(1),
+                            meta,
+                            CompressionMode::Lossless,
+                            Some(&mut shadow_cold_drop),
+                            Some(&mut srv_drop),
+                            compressor,
+                            drop,
+                        );
+                    }
+                    assert_shadow_exact(
+                        &shadow_cold_drop,
+                        &frame_a,
+                        width,
+                        height,
+                        stride,
+                        "cold_fill_drop",
+                    );
+
+                    // (d) `tile_cache = None` normal.
+                    let mut shadow_nc = Vec::new();
+                    {
+                        let ptr = frame_a.as_ptr();
+                        // SAFETY: `frame_a` outlives `bp`.
+                        let bp = unsafe { BufferPointer::new(&ptr, byte_len) };
+                        let mut st = None;
+                        filter_and_compress_full_streaming(
+                            bp,
+                            ClientId(1),
+                            WlSurfaceId(1),
+                            meta,
+                            CompressionMode::Lossless,
+                            Some(&mut shadow_nc),
+                            None,
+                            compressor,
+                            |s| st = Some(s),
+                        );
+                        decode_stream(st.unwrap(), decompressor, &mut canvas, None);
+                    }
+                    assert_shadow_exact(&shadow_nc, &frame_a, width, height, stride, "nocache");
+                    assert_canvas_matches_frame(&canvas, &frame_a, meta, 0xCC);
+
+                    // (e) `tile_cache = None` early receiver drop (`disconnected = true`).
+                    let mut shadow_nc_drop = Vec::new();
+                    {
+                        let ptr = frame_b.as_ptr();
+                        // SAFETY: `frame_b` outlives `bp`.
+                        let bp = unsafe { BufferPointer::new(&ptr, byte_len) };
+                        filter_and_compress_full_streaming(
+                            bp,
+                            ClientId(1),
+                            WlSurfaceId(1),
+                            meta,
+                            CompressionMode::Lossless,
+                            Some(&mut shadow_nc_drop),
+                            None,
+                            compressor,
+                            drop,
+                        );
+                    }
+                    assert_shadow_exact(
+                        &shadow_nc_drop,
+                        &frame_b,
+                        width,
+                        height,
+                        stride,
+                        "nocache_drop",
+                    );
+                }
+            }
+        }
+
+        // 2. `decompress_cache_puts_only` success (L2 commit + bit-exact
+        //    subsequent `CacheHit` replay) and validation error (no L2 corruption).
+        let width = 300usize;
+        let height = 270usize;
+        let stride = width * 4;
+        let byte_len = height * stride;
+        let meta = BufferMetadata {
+            width: width as i32,
+            height: height as i32,
+            stride: stride as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+        let frame = make_textured_document(width, height, stride, BufferFormat::Xrgb8888);
+        let mut srv = ServerTileCache::new();
+        let mut shadow = Vec::new();
+        let mut wire_puts = Vec::new();
+        {
+            let ptr = frame.as_ptr();
+            // SAFETY: `frame` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&ptr, byte_len) };
+            let mut st = None;
+            filter_and_compress_full_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(2),
+                meta,
+                CompressionMode::Lossless,
+                Some(&mut shadow),
+                Some(&mut srv),
+                compressor,
+                |s| st = Some(s),
+            );
+            st.unwrap().framed_write(&mut wire_puts).unwrap();
+        }
+        let mut wire_hits = Vec::new();
+        {
+            let ptr = frame.as_ptr();
+            // SAFETY: `frame` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&ptr, byte_len) };
+            let mut st = None;
+            filter_and_compress_full_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(2),
+                meta,
+                CompressionMode::Lossless,
+                Some(&mut shadow),
+                Some(&mut srv),
+                compressor,
+                |s| st = Some(s),
+            );
+            st.unwrap().framed_write(&mut wire_hits).unwrap();
+        }
+
+        let mut cli = ClientTileCache::new();
+        {
+            let mut rx = None;
+            CompressedTileStream::read_from_stream(&mut wire_puts.as_slice(), |s| {
+                rx = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let validated = ValidatedTileStream::new(rx.unwrap()).unwrap();
+            decompress_cache_puts_only(validated, decompressor, &mut cli).unwrap();
+        }
+        assert_eq!(cli.occupied_slots(), srv.occupied_slots());
+        assert_eq!(cli.used_bytes(), srv.used_bytes());
+
+        let mut canvas = vec![0xCCu8; byte_len];
+        {
+            let mut rx = None;
+            CompressedTileStream::read_from_stream(&mut wire_hits.as_slice(), |s| {
+                rx = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let validated = ValidatedTileStream::new(rx.unwrap()).unwrap();
+            decompress_and_unfilter_streaming(validated, decompressor, &mut canvas, Some(&mut cli))
+                .unwrap();
+        }
+        assert_canvas_matches_frame(&canvas, &frame, meta, 0xCC);
+
+        let r64 = TileRect {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 64,
+        };
+        let m64 = BufferMetadata {
+            width: 64,
+            height: 64,
+            stride: 64 * 4,
+            format: BufferFormat::Xrgb8888,
+        };
+        let occupied_before = cli.occupied_slots();
+        let used_before = cli.used_bytes();
+        let empty_slot = 900u32;
+        let occupied_slot = 0u32;
+
+        for target_slot in [empty_slot, occupied_slot] {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            tx.send(Ok(CompressedTile {
+                tile_idx: 0,
+                cache_put: Some(CachePut::small(target_slot)),
+                // Translucent Solid on Xrgb8888 triggers an immediate validation error.
+                payload: TilePayload::Leaf(LeafPayload::Solid([1, 2, 3, 0x80])),
+            }))
+            .unwrap();
+            drop(tx);
+            let validated = ValidatedTileStream::new(CompressedTileStream {
+                header: RawBufferHeader {
+                    frame_seq: 0,
+                    client: ClientId(1),
+                    surface: WlSurfaceId(2),
+                    metadata: m64,
+                    incremental: true,
+                    copy_rects: Vec::new(),
+                    reset_tile_cache: None,
+                    tile_rects: vec![r64],
+                },
+                tiles: rx,
+            })
+            .unwrap();
+            assert!(decompress_cache_puts_only(validated, decompressor, &mut cli).is_err());
+        }
+        assert_eq!(cli.occupied_slots(), occupied_before);
+        assert_eq!(cli.used_bytes(), used_before);
+        assert!(cli.l2_slot_state(empty_slot).is_none());
+        assert!(cli.l2_slot_state(occupied_slot).is_some());
     });
 }

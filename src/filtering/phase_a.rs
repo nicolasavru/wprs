@@ -17,6 +17,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BinaryHeap;
+use std::mem::MaybeUninit;
 use std::ptr;
 use std::slice;
 use std::sync::atomic::AtomicU32;
@@ -385,28 +386,74 @@ pub(crate) fn tile_quadrants(rect: TileRect) -> ([TileRect; 4], usize) {
     (out, n)
 }
 
-/// Copies `rect` from `src` (`wl_shm` via [`BufferPointer`]) into `shadow`.
+/// Copies `rect` from `src` (`wl_shm` via [`BufferPointer`]) into `shadow`
+/// without reading destination bytes (safe when `shadow` points to
+/// uninitialized spare capacity).
 ///
 /// # Safety
-/// `rect` must be strictly in-bounds within `shadow` and disjoint from all
-/// regions concurrently accessed by other threads.
+/// `rect` must be strictly in-bounds within `shadow`, non-overlapping with
+/// `src`, and disjoint from all regions concurrently accessed by other
+/// threads.
 #[inline]
 pub(crate) unsafe fn copy_rect_to_shadow(
     src: BufferPointer<u8>,
-    shadow: DisjointImageMut<'_, u8>,
+    shadow: DisjointImageMut<'_, MaybeUninit<u8>>,
     rect: TileRect,
 ) {
     let stride = shadow.stride();
     let x_bytes = rect.x as usize * 4;
     let row_bytes = rect.w as usize * 4;
     let y0 = rect.y as usize;
-    for ry in 0..rect.h as usize {
+    let h = rect.h as usize;
+    if h > 0 && row_bytes > 0 {
+        let last_end = (y0 + h - 1) * stride + x_bytes + row_bytes;
+        assert!(last_end <= src.len());
+    }
+    for ry in 0..h {
         let row_off = (y0 + ry) * stride + x_bytes;
-        let (_, after_start) = src.split_at(row_off);
-        let (src_row, _) = after_start.split_at(row_bytes);
-        // SAFETY: Caller guarantees `rect` is in-bounds and disjoint across workers.
-        let dst_row = unsafe { shadow.row_mut(y0 + ry, x_bytes, row_bytes) };
-        src_row.copy_to_nonoverlapping(dst_row);
+        // SAFETY: Validated `last_end <= src.len()` above, and caller
+        // guarantees `rect` is in-bounds, non-overlapping with `src`, and
+        // disjoint across workers. Raw pointer copy avoids forming `&mut [u8]`
+        // over uninitialized spare capacity.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                src.ptr().add(row_off),
+                shadow.row_ptr(y0 + ry, x_bytes).cast::<u8>(),
+                row_bytes,
+            );
+        }
+    }
+}
+
+/// Zero-initializes trailing row-stride padding (`width_bytes..shadow.stride()`)
+/// for rows `rect.y..rect.y + rect.h` when `rect` touches the right edge of the
+/// frame.
+///
+/// # Safety
+/// `(rect.y + rect.h) * shadow.stride()` must lie within `shadow`'s allocated
+/// capacity, `width_bytes <= shadow.stride()`, and no other thread may
+/// concurrently access trailing padding bytes of rows `rect.y..rect.y + rect.h`.
+#[inline]
+pub(crate) unsafe fn zero_shadow_row_padding(
+    shadow: DisjointImageMut<'_, MaybeUninit<u8>>,
+    width_bytes: usize,
+    rect: TileRect,
+) {
+    let pad_bytes = shadow.stride() - width_bytes;
+    if pad_bytes != 0 && (rect.x + rect.w) as usize * 4 == width_bytes {
+        let y0 = rect.y as usize;
+        for ry in 0..rect.h as usize {
+            // SAFETY: Caller guarantees `(y0 + ry, width_bytes..shadow.stride())`
+            // lies within `shadow` and is exclusively owned by this right-edge
+            // rect.
+            unsafe {
+                ptr::write_bytes(
+                    shadow.row_ptr(y0 + ry, width_bytes).cast::<u8>(),
+                    0,
+                    pad_bytes,
+                );
+            }
+        }
     }
 }
 
