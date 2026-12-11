@@ -957,7 +957,172 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
                 assert_eq!(a_xrgb, s_xrgb);
             }
         }
+    }
 
+    // Exhaustive `diff_and_update_row::<false/true>` sweep across every width
+    // `0..=256` and `300` (compact subset under Miri), covering clean rows,
+    // single-pixel RGB and alpha-only diffs across all 1/4/8/16/32/64 vector
+    // boundaries, and multi-chunk dirty spans.
+    let diff_widths: Vec<usize> = if cfg!(miri) {
+        vec![
+            0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 300,
+        ]
+    } else {
+        (0..=256usize).chain([300]).collect()
+    };
+    for tw in diff_widths {
+        let base: Vec<Vec4u8> = (0..tw)
+            .map(|i| {
+                let k = (i * 37 + tw * 13 + 5) as u32;
+                Vec4u8(
+                    ((k * 11 + 3) & 0xFF) as u8,
+                    ((k * 23 + 17) & 0xFF) as u8,
+                    ((k * 41 + 9) & 0xFF) as u8,
+                    ((k * 19 + 7) & 0xFF) as u8,
+                )
+            })
+            .collect();
+        let p_base = base.as_ptr();
+        // SAFETY: `base` outlives `bp_base`.
+        let bp_base = unsafe { BufferPointer::new(&p_base, tw) };
+
+        let mut sh_s = base.clone();
+        let mut sh_k = base.clone();
+        assert_eq!(
+            kernel.diff_and_update_row::<false>(bp_base, &mut sh_k),
+            None,
+            "[{tier_name}] clean xrgb tw={tw}"
+        );
+        assert_eq!(
+            kernel.diff_and_update_row::<true>(bp_base, &mut sh_k),
+            None,
+            "[{tier_name}] clean argb tw={tw}"
+        );
+        assert_eq!(sh_k, base, "[{tier_name}] clean mutated shadow tw={tw}");
+        if tw == 0 {
+            continue;
+        }
+
+        let probe_positions = [0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, tw - 1];
+        for &pos in &probe_positions {
+            if pos >= tw {
+                continue;
+            }
+            // Alpha-only diff at `pos`.
+            let mut alt_a = base.clone();
+            alt_a[pos].3 ^= 0xA5;
+            let pa = alt_a.as_ptr();
+            // SAFETY: `alt_a` outlives `bpa`.
+            let bpa = unsafe { BufferPointer::new(&pa, tw) };
+            sh_s.clone_from(&base);
+            sh_k.clone_from(&base);
+            assert_eq!(
+                kernel.diff_and_update_row::<false>(bpa, &mut sh_k),
+                ScalarKernel.diff_and_update_row::<false>(bpa, &mut sh_s),
+                "[{tier_name}] alpha-only xrgb span tw={tw} pos={pos}"
+            );
+            assert_eq!(
+                sh_k, base,
+                "[{tier_name}] alpha-only xrgb must not write shadow tw={tw} pos={pos}"
+            );
+            assert_eq!(
+                kernel.diff_and_update_row::<true>(bpa, &mut sh_k),
+                ScalarKernel.diff_and_update_row::<true>(bpa, &mut sh_s),
+                "[{tier_name}] alpha-only argb span tw={tw} pos={pos}"
+            );
+            assert_eq!(
+                sh_k, sh_s,
+                "[{tier_name}] alpha-only argb shadow tw={tw} pos={pos}"
+            );
+
+            // Single-pixel RGB diff at `pos`.
+            let mut alt_rgb = base.clone();
+            alt_rgb[pos].0 ^= 0x5A;
+            let pr = alt_rgb.as_ptr();
+            // SAFETY: `alt_rgb` outlives `bpr`.
+            let bpr = unsafe { BufferPointer::new(&pr, tw) };
+            sh_s.clone_from(&base);
+            sh_k.clone_from(&base);
+            assert_eq!(
+                kernel.diff_and_update_row::<false>(bpr, &mut sh_k),
+                ScalarKernel.diff_and_update_row::<false>(bpr, &mut sh_s),
+                "[{tier_name}] single-px xrgb span tw={tw} pos={pos}"
+            );
+            assert_eq!(
+                sh_k, sh_s,
+                "[{tier_name}] single-px xrgb shadow tw={tw} pos={pos}"
+            );
+            sh_s.clone_from(&base);
+            sh_k.clone_from(&base);
+            assert_eq!(
+                kernel.diff_and_update_row::<true>(bpr, &mut sh_k),
+                ScalarKernel.diff_and_update_row::<true>(bpr, &mut sh_s),
+                "[{tier_name}] single-px argb span tw={tw} pos={pos}"
+            );
+            assert_eq!(
+                sh_k, sh_s,
+                "[{tier_name}] single-px argb shadow tw={tw} pos={pos}"
+            );
+        }
+
+        // Multi-chunk dirty spans crossing 16/32/64/128/256-px boundaries,
+        // including an unrelated alpha-only diff in a clean outer chunk
+        // under `HAS_ALPHA = false`.
+        let span_pairs = [
+            (0, tw - 1),
+            (1, tw.saturating_sub(2)),
+            (7, 33.min(tw - 1)),
+            (15, 65.min(tw - 1)),
+            (31, 129.min(tw - 1)),
+            (63, 255.min(tw - 1)),
+        ];
+        for (p0, p1) in span_pairs {
+            if p0 > p1 || p1 >= tw {
+                continue;
+            }
+            let mut alt = base.clone();
+            alt[p0].1 ^= 0x3C;
+            alt[p1].2 ^= 0xC3;
+            if p0 >= 16 {
+                // Alpha-only perturbation in an earlier clean 16-px chunk
+                // must remain ignored under `HAS_ALPHA = false`.
+                alt[0].3 ^= 0x77;
+            }
+            let pa = alt.as_ptr();
+            // SAFETY: `alt` outlives `bpa`.
+            let bpa = unsafe { BufferPointer::new(&pa, tw) };
+            sh_s.clone_from(&base);
+            sh_k.clone_from(&base);
+            let exp_xrgb = ScalarKernel.diff_and_update_row::<false>(bpa, &mut sh_s);
+            let got_xrgb = kernel.diff_and_update_row::<false>(bpa, &mut sh_k);
+            assert_eq!(
+                got_xrgb, exp_xrgb,
+                "[{tier_name}] multi-chunk xrgb span tw={tw} ({p0}..={p1})"
+            );
+            for j in 0..tw {
+                assert_eq!(
+                    (sh_k[j].0, sh_k[j].1, sh_k[j].2),
+                    (sh_s[j].0, sh_s[j].1, sh_s[j].2),
+                    "[{tier_name}] multi-chunk xrgb rgb tw={tw} ({p0}..={p1}) px={j}"
+                );
+            }
+
+            sh_s.clone_from(&base);
+            sh_k.clone_from(&base);
+            let exp_argb = ScalarKernel.diff_and_update_row::<true>(bpa, &mut sh_s);
+            let got_argb = kernel.diff_and_update_row::<true>(bpa, &mut sh_k);
+            assert_eq!(
+                got_argb, exp_argb,
+                "[{tier_name}] multi-chunk argb span tw={tw} ({p0}..={p1})"
+            );
+            assert_eq!(
+                sh_k, sh_s,
+                "[{tier_name}] multi-chunk argb shadow tw={tw} ({p0}..={p1})"
+            );
+        }
+    }
+
+    for tw in [1usize, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 128] {
         // `copy_and_scan_row` parity with `ScalarKernel` across solid,
         // garbage-X, translucent, and single-pixel diff inputs.
         let first_opq = u32::from_ne_bytes([0x12, 0x34, 0x56, 0xFF]);

@@ -97,6 +97,8 @@ pub use tile_cache::ServerTileCache;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
 use crate::filtering::palette::PaletteLut4;
+use crate::filtering::phase_a::ActiveRowBandCtx;
+use crate::filtering::phase_a::QuadBbox;
 use crate::vec4u8::Vec4u8;
 
 /// Minimum band height (rows) to partition into `256x256` 2D tiles. Bands
@@ -154,6 +156,43 @@ pub(crate) trait RowDiffKernel: Copy {
     ) -> (bool, bool);
 
     fn fence_stream(self);
+
+    /// Scans a horizontal `<= 128`-row 2D sub-band linearly row-by-row.
+    ///
+    /// # Safety
+    /// Rows `[ctx.y0, ctx.y1)` must be strictly in-bounds within `ctx.shadow`
+    /// and disjoint from all rows concurrently accessed by other threads.
+    #[inline(always)]
+    unsafe fn diff_and_update_row_band_2d<const HAS_ALPHA: bool>(self, ctx: &ActiveRowBandCtx<'_>) {
+        // SAFETY: Caller upholds disjoint-row shadow bounds invariants.
+        unsafe {
+            phase_a::diff_and_update_row_band_2d_with::<Self, HAS_ALPHA>(self, ctx);
+        }
+    }
+
+    /// Finishes a `RowBand2D` from trigger row `trigger_y` through `ctx.y1`
+    /// once at least one quadrant has either escalated to `bbox.full` or
+    /// crossed `CROP_CACHE_LOOKUP_MIN_PIXELS`.
+    ///
+    /// # Safety
+    /// Rows `[ctx.y0, ctx.y1)` must be strictly in-bounds within `ctx.shadow`
+    /// and exclusively owned by this worker, with rows `[ctx.y0, trigger_y]`
+    /// already updated in `ctx.shadow`.
+    #[inline(always)]
+    unsafe fn finish_active_row_band_2d<const HAS_ALPHA: bool>(
+        self,
+        ctx: &ActiveRowBandCtx<'_>,
+        qx_bboxes: &mut [QuadBbox],
+        trigger_y: usize,
+        full_count: usize,
+    ) {
+        // SAFETY: Caller upholds disjoint-row shadow bounds invariants.
+        unsafe {
+            phase_a::finish_active_row_band_2d_with::<Self, HAS_ALPHA>(
+                self, ctx, qx_bboxes, trigger_y, full_count,
+            );
+        }
+    }
 }
 
 /// Architecture-specific 3-byte `SubGreen(BGR)` AoS and 1-byte alpha row

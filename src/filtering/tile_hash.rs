@@ -40,8 +40,11 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::mem::MaybeUninit;
 
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::tile_cache::SlotScans;
+use crate::serialization::framing::SUBTILE_W;
 use crate::serialization::framing::TileRect;
 use crate::vec4u8::Vec4u8;
 
@@ -105,6 +108,48 @@ impl TileHashResult {
     };
 }
 
+/// Incremental row-oriented 128-bit keyed tile hasher state (`80 B`, 16-byte
+/// aligned so `30` quadrants across a 4K band fit in `< 2.4 KiB` of L1d).
+///
+/// Produces bit-identical [`TileHashResult`] to [`hash_rect_from_shadow`] and
+/// [`copy_and_hash_rect_to_shadow`] across all backends (`x86_vaes`, `x86_aes`,
+/// `aarch64_aes`, `portable`) while keeping `RowBand2D` scanning strictly
+/// linear row-major with zero vertical-stride re-reads.
+#[repr(C, align(16))]
+#[derive(Copy, Clone)]
+pub(crate) struct RowTileHasher {
+    lanes: [[u64; 2]; 4],
+    pub(crate) first_word: u32,
+    pub(crate) w: u16,
+    h: u16,
+    pub(crate) still_solid: bool,
+    pub(crate) still_opaque: bool,
+}
+
+/// Per-quadrant row action tag for [`process_band_row`].
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum BandRowAction {
+    /// Clean or below hash threshold — skip.
+    Skip = 0,
+    /// Active hasher, `!bbox.full`: absorb row `y` from L1d-hot `shadow`.
+    AbsorbShadow = 1,
+    /// Active hasher that just escalated to `bbox.full` on row `y`: absorb
+    /// row `y` from L1d-hot `shadow`, then transition to `CopyAndAbsorb`.
+    AbsorbShadowThenFull = 2,
+    /// Active hasher, `bbox.full`: copy row `y` from `src` to `shadow` and
+    /// absorb in-register in one linear pass.
+    CopyAndAbsorb = 3,
+    /// Newly crossed hash threshold on row `y` (`!bbox.full`): initialize
+    /// hasher, absorb L2-hot rows `0..=ry` from `shadow`, then transition to
+    /// `AbsorbShadow`.
+    StartAbsorb = 4,
+    /// Newly escalated to `bbox.full` on row `y` without a prior hasher:
+    /// initialize hasher, absorb L2-hot rows `0..=ry` from `shadow`, then
+    /// transition to `CopyAndAbsorb`.
+    StartFull = 5,
+}
+
 const DOMAIN_LEAF: u64 = b'L' as u64;
 const DOMAIN_PARENT: u64 = b'P' as u64;
 
@@ -166,7 +211,7 @@ pub struct TileHashKey {
     /// Four independent 128-bit lane IVs.
     iv: [[u64; 2]; 4],
     /// 128-bit secret round key mixed into every absorption step.
-    round_key: [u64; 2],
+    pub(crate) round_key: [u64; 2],
     /// Six independent 128-bit secret keys for lane folding and finalization.
     final_keys: [[u64; 2]; 6],
 }
@@ -325,7 +370,7 @@ mod x86_detect {
 }
 
 /// Returns whether the current CPU supports hardware AES tile hashing.
-#[cfg(all(test, target_arch = "x86_64", not(miri)))]
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline(always)]
 pub(crate) fn has_hw_aes() -> bool {
     #[cfg(target_feature = "aes")]
@@ -339,7 +384,7 @@ pub(crate) fn has_hw_aes() -> bool {
 }
 
 /// Returns whether the current `x86_64` CPU supports 512-bit VAES tile hashing.
-#[cfg(all(test, target_arch = "x86_64", not(miri)))]
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline(always)]
 pub(crate) fn has_hw_vaes() -> bool {
     x86_detect::detect_tier() == x86_detect::TIER_VAES512
@@ -364,6 +409,7 @@ pub(crate) fn has_hw_aes() -> bool {
     test,
     not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))
 ))]
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn has_hw_aes() -> bool {
     false
@@ -386,9 +432,12 @@ pub(crate) mod x86_aes {
     use std::arch::x86_64::_mm_setzero_si128;
     use std::arch::x86_64::_mm_storeu_si128;
     use std::arch::x86_64::_mm_xor_si128;
+    use std::mem::MaybeUninit;
     use std::ptr;
 
+    use super::BandRowAction;
     use super::RectScanMeta;
+    use super::RowTileHasher;
     use super::TileHash;
     use super::TileHashKey;
     use super::TileHashResult;
@@ -396,11 +445,13 @@ pub(crate) mod x86_aes {
     use super::leaf_meta;
     use super::parent_meta;
     use super::probe_three_pixels;
+    use crate::filtering::tile_cache::SlotScans;
+    use crate::serialization::framing::SUBTILE_W;
     use crate::serialization::framing::TileRect;
 
     #[inline]
     #[target_feature(enable = "aes")]
-    fn load_key_block(block: &[u64; 2]) -> __m128i {
+    pub(crate) fn load_key_block(block: &[u64; 2]) -> __m128i {
         // SAFETY: `[u64; 2]` is 16 readable initialized bytes.
         unsafe { _mm_loadu_si128(block.as_ptr().cast::<__m128i>()) }
     }
@@ -454,7 +505,7 @@ pub(crate) mod x86_aes {
 
     #[inline]
     #[target_feature(enable = "aes")]
-    fn alpha_lanes_all_opaque(aand0: __m128i, aand1: __m128i) -> bool {
+    pub(crate) fn alpha_lanes_all_opaque(aand0: __m128i, aand1: __m128i) -> bool {
         let combined = _mm_and_si128(aand0, aand1);
         (_mm_movemask_epi8(_mm_cmpeq_epi8(combined, _mm_set1_epi8(-1))) & 0x8888) == 0x8888
     }
@@ -473,7 +524,7 @@ pub(crate) mod x86_aes {
     #[inline]
     #[target_feature(enable = "aes")]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn absorb_row<
+    pub(crate) unsafe fn absorb_row<
         const HAS_ALPHA: bool,
         const COPY: bool,
         const TRACK_SOLID: bool,
@@ -1354,6 +1405,393 @@ pub(crate) mod x86_aes {
         }
         finalize(key, lanes, meta)
     }
+
+    #[inline]
+    #[target_feature(enable = "aes")]
+    pub(crate) unsafe fn load_hasher_lanes(h: &RowTileHasher) -> [__m128i; 4] {
+        // SAFETY: `h.lanes` is `[[u64; 2]; 4]` (64 readable bytes, 16-byte aligned).
+        unsafe {
+            [
+                _mm_loadu_si128(h.lanes[0].as_ptr().cast::<__m128i>()),
+                _mm_loadu_si128(h.lanes[1].as_ptr().cast::<__m128i>()),
+                _mm_loadu_si128(h.lanes[2].as_ptr().cast::<__m128i>()),
+                _mm_loadu_si128(h.lanes[3].as_ptr().cast::<__m128i>()),
+            ]
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "aes")]
+    pub(crate) unsafe fn store_hasher_lanes(h: &mut RowTileHasher, lanes: [__m128i; 4]) {
+        // SAFETY: `h.lanes` is `[[u64; 2]; 4]` (64 writable bytes, 16-byte aligned).
+        unsafe {
+            _mm_storeu_si128(h.lanes[0].as_mut_ptr().cast::<__m128i>(), lanes[0]);
+            _mm_storeu_si128(h.lanes[1].as_mut_ptr().cast::<__m128i>(), lanes[1]);
+            _mm_storeu_si128(h.lanes[2].as_mut_ptr().cast::<__m128i>(), lanes[2]);
+            _mm_storeu_si128(h.lanes[3].as_mut_ptr().cast::<__m128i>(), lanes[3]);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn start_row_hasher_from_shadow<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        shadow_base: *const u8,
+        stride: usize,
+        x_bytes: usize,
+        y0: usize,
+        cw: usize,
+        ch: usize,
+        absorbed_rows: usize,
+    ) -> RowTileHasher {
+        let rk = load_key_block(&key.round_key);
+        let alpha_mask = _mm_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        let row_bytes = cw * 4;
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+        let (meta_lo, meta_hi) = leaf_meta(cw as u32, ch as u32);
+        let (mut lanes, _) = init_lanes(key, meta_lo, meta_hi);
+
+        // SAFETY: Caller guarantees `absorbed_rows > 0`, `cw > 0`, and
+        // `[y0..y0 + absorbed_rows)` is readable for `row_bytes` at `x_bytes`.
+        let sh_ptr = unsafe { shadow_base.add(y0 * stride + x_bytes) };
+        let first_raw = unsafe { sh_ptr.cast::<u32>().read_unaligned() };
+        let first_word = if HAS_ALPHA {
+            first_raw
+        } else {
+            first_raw | XRGB_ALPHA_MASK_U32
+        };
+        let probe_ry = absorbed_rows - 1;
+        let probe_rx = if absorbed_rows > 1 { cw >> 1 } else { cw - 1 };
+        let probe_raw = unsafe {
+            sh_ptr
+                .add(probe_ry * stride + probe_rx * 4)
+                .cast::<u32>()
+                .read_unaligned()
+        };
+        let probe_word = if HAS_ALPHA {
+            probe_raw
+        } else {
+            probe_raw | XRGB_ALPHA_MASK_U32
+        };
+        let maybe_solid = first_word == probe_word;
+        let maybe_opaque =
+            !HAS_ALPHA || ((first_word & probe_word & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32);
+
+        let (still_solid, still_opaque) = if maybe_solid {
+            // SAFETY: `sh_ptr` is readable for `absorbed_rows` rows of `row_bytes`.
+            unsafe {
+                x86_absorb_rows_solid_then_fast!(
+                    sh_ptr,
+                    ptr::null_mut(),
+                    absorbed_rows,
+                    stride,
+                    full64,
+                    rem,
+                    HAS_ALPHA,
+                    false,
+                    rk,
+                    alpha_mask,
+                    first_word,
+                    &mut lanes,
+                    maybe_opaque
+                )
+            }
+        } else {
+            // SAFETY: `sh_ptr` is readable for `absorbed_rows` rows of `row_bytes`.
+            let opq = unsafe {
+                x86_absorb_rows_fast!(
+                    sh_ptr,
+                    ptr::null_mut(),
+                    absorbed_rows,
+                    stride,
+                    full64,
+                    rem,
+                    HAS_ALPHA,
+                    false,
+                    rk,
+                    alpha_mask,
+                    &mut lanes,
+                    maybe_opaque
+                )
+            };
+            (false, opq)
+        };
+
+        let mut out = RowTileHasher {
+            lanes: [[0; 2]; 4],
+            first_word,
+            w: cw as u16,
+            h: ch as u16,
+            still_solid,
+            still_opaque,
+        };
+        // SAFETY: `out.lanes` is valid for 64 bytes.
+        unsafe { store_hasher_lanes(&mut out, lanes) };
+        out
+    }
+
+    /// Expands one quadrant row absorption inline inside a
+    /// `#[target_feature(enable = "aes")]` loop so LLVM never outlines a
+    /// per-quadrant call or spills `rk`/`alpha_mask` across quadrants.
+    macro_rules! x86_absorb_one_hasher_row {
+        ($has_alpha:expr, $copy:expr, $h:expr, $src_row:expr, $dst_row:expr, $rk:expr, $alpha_mask:expr) => {{
+            let h: &mut crate::filtering::tile_hash::RowTileHasher = $h;
+            let src_row: *const u8 = $src_row;
+            let dst_row: *mut u8 = $dst_row;
+            let rk = $rk;
+            let alpha_mask = $alpha_mask;
+            let row_bytes = usize::from(h.w) * 4;
+            let full64 = row_bytes & !63;
+            let rem = row_bytes & 63;
+            let mut lanes = crate::filtering::tile_hash::x86_aes::load_hasher_lanes(h);
+            if !h.still_solid {
+                let mut dummy_dacc = std::arch::x86_64::_mm_setzero_si128();
+                let zero_px = std::arch::x86_64::_mm_setzero_si128();
+                if $has_alpha && h.still_opaque {
+                    let mut aand0 = std::arch::x86_64::_mm_set1_epi8(-1);
+                    let mut aand1 = std::arch::x86_64::_mm_set1_epi8(-1);
+                    crate::filtering::tile_hash::x86_aes::absorb_row::<true, $copy, false, true>(
+                        src_row,
+                        dst_row,
+                        full64,
+                        rem,
+                        rk,
+                        alpha_mask,
+                        0,
+                        zero_px,
+                        &mut lanes,
+                        &mut dummy_dacc,
+                        &mut aand0,
+                        &mut aand1,
+                    );
+                    h.still_opaque =
+                        crate::filtering::tile_hash::x86_aes::alpha_lanes_all_opaque(aand0, aand1);
+                } else {
+                    let mut dummy_a0 = std::arch::x86_64::_mm_setzero_si128();
+                    let mut dummy_a1 = std::arch::x86_64::_mm_setzero_si128();
+                    crate::filtering::tile_hash::x86_aes::absorb_row::<
+                        $has_alpha,
+                        $copy,
+                        false,
+                        false,
+                    >(
+                        src_row,
+                        dst_row,
+                        full64,
+                        rem,
+                        rk,
+                        alpha_mask,
+                        0,
+                        zero_px,
+                        &mut lanes,
+                        &mut dummy_dacc,
+                        &mut dummy_a0,
+                        &mut dummy_a1,
+                    );
+                }
+            } else {
+                let first_word = h.first_word;
+                let first_px = std::arch::x86_64::_mm_set1_epi32(first_word as i32);
+                let mut dacc = std::arch::x86_64::_mm_setzero_si128();
+                let mut aand0 = std::arch::x86_64::_mm_set1_epi8(-1);
+                let mut aand1 = std::arch::x86_64::_mm_set1_epi8(-1);
+                crate::filtering::tile_hash::x86_aes::absorb_row::<
+                    $has_alpha,
+                    $copy,
+                    true,
+                    $has_alpha,
+                >(
+                    src_row, dst_row, full64, rem, rk, alpha_mask, first_word, first_px,
+                    &mut lanes, &mut dacc, &mut aand0, &mut aand1,
+                );
+                if std::arch::x86_64::_mm_movemask_epi8(std::arch::x86_64::_mm_cmpeq_epi8(
+                    dacc,
+                    std::arch::x86_64::_mm_setzero_si128(),
+                )) != 0xFFFF
+                {
+                    h.still_solid = false;
+                    if $has_alpha && h.still_opaque {
+                        h.still_opaque =
+                            crate::filtering::tile_hash::x86_aes::alpha_lanes_all_opaque(
+                                aand0, aand1,
+                            );
+                    }
+                }
+            }
+            crate::filtering::tile_hash::x86_aes::store_hasher_lanes(h, lanes);
+        }};
+    }
+    pub(crate) use x86_absorb_one_hasher_row;
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn process_band_row<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_base: *const u8,
+        shadow_base: *mut u8,
+        stride: usize,
+        width: usize,
+        y0: usize,
+        ch: usize,
+        y: usize,
+        actions: &mut [BandRowAction],
+        hashers: &mut [MaybeUninit<RowTileHasher>],
+    ) {
+        let rk = load_key_block(&key.round_key);
+        let alpha_mask = _mm_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        let row_off = y * stride;
+        let absorbed_rows = (y - y0) + 1;
+        // SAFETY: Caller validated row `y` bounds in `src_base`.
+        let src_row_base = unsafe { src_base.add(row_off) };
+        // SAFETY: Caller validated row `y` exclusive bounds in `shadow_base`.
+        let sh_row_base = unsafe { shadow_base.add(row_off) };
+
+        let mut x = 0usize;
+        for (act, slot_h) in actions.iter_mut().zip(hashers.iter_mut()) {
+            let cw = (width - x).min(SUBTILE_W);
+            let x_bytes = x * 4;
+            match *act {
+                BandRowAction::Skip => {},
+                BandRowAction::AbsorbShadow | BandRowAction::AbsorbShadowThenFull => {
+                    if *act == BandRowAction::AbsorbShadowThenFull {
+                        *act = BandRowAction::CopyAndAbsorb;
+                    }
+                    // SAFETY: Non-`Skip` guarantees `slot_h` is initialized.
+                    let h = unsafe { slot_h.assume_init_mut() };
+                    // SAFETY: `sh_row_base + x_bytes` is readable for `cw * 4` bytes.
+                    unsafe {
+                        x86_absorb_one_hasher_row!(
+                            HAS_ALPHA,
+                            false,
+                            h,
+                            sh_row_base.cast_const().add(x_bytes),
+                            ptr::null_mut(),
+                            rk,
+                            alpha_mask
+                        );
+                    }
+                },
+                BandRowAction::CopyAndAbsorb => {
+                    // SAFETY: `CopyAndAbsorb` guarantees `slot_h` is initialized.
+                    let h = unsafe { slot_h.assume_init_mut() };
+                    // SAFETY: `src_row_base` readable and `sh_row_base` writable for `cw * 4` bytes.
+                    unsafe {
+                        x86_absorb_one_hasher_row!(
+                            HAS_ALPHA,
+                            true,
+                            h,
+                            src_row_base.add(x_bytes),
+                            sh_row_base.add(x_bytes),
+                            rk,
+                            alpha_mask
+                        );
+                    }
+                },
+                BandRowAction::StartAbsorb | BandRowAction::StartFull => {
+                    let next = if *act == BandRowAction::StartFull {
+                        BandRowAction::CopyAndAbsorb
+                    } else {
+                        BandRowAction::AbsorbShadow
+                    };
+                    // SAFETY: Rows `0..absorbed_rows` are finalized in `shadow_base`.
+                    let h = unsafe {
+                        start_row_hasher_from_shadow::<HAS_ALPHA>(
+                            key,
+                            shadow_base.cast_const(),
+                            stride,
+                            x_bytes,
+                            y0,
+                            cw,
+                            ch,
+                            absorbed_rows,
+                        )
+                    };
+                    slot_h.write(h);
+                    *act = next;
+                },
+            }
+            x += cw;
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn copy_and_absorb_band_rows<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_base: *const u8,
+        shadow_base: *mut u8,
+        stride: usize,
+        width: usize,
+        y_start: usize,
+        y_end: usize,
+        hashers: &mut [MaybeUninit<RowTileHasher>],
+    ) {
+        let rk = load_key_block(&key.round_key);
+        let alpha_mask = _mm_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        for y in y_start..y_end {
+            let row_off = y * stride;
+            // SAFETY: Caller validated `[y_start, y_end)` bounds in `src_base`.
+            let src_row_base = unsafe { src_base.add(row_off) };
+            // SAFETY: Caller validated `[y_start, y_end)` exclusive bounds in `shadow_base`.
+            let sh_row_base = unsafe { shadow_base.add(row_off) };
+            let mut x = 0usize;
+            for slot_h in hashers.iter_mut() {
+                let cw = (width - x).min(SUBTILE_W);
+                let x_bytes = x * 4;
+                // SAFETY: Caller guarantees every slot in `hashers` is initialized.
+                let h = unsafe { slot_h.assume_init_mut() };
+                // SAFETY: `src_row_base` readable and `sh_row_base` writable for `cw * 4` bytes.
+                unsafe {
+                    x86_absorb_one_hasher_row!(
+                        HAS_ALPHA,
+                        true,
+                        h,
+                        src_row_base.add(x_bytes),
+                        sh_row_base.add(x_bytes),
+                        rk,
+                        alpha_mask
+                    );
+                }
+                x += cw;
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    pub(crate) unsafe fn finish_band_hashers(
+        key: &TileHashKey,
+        actions: &[BandRowAction],
+        hashers: &[MaybeUninit<RowTileHasher>],
+        slot_base: usize,
+        scans: &SlotScans,
+    ) {
+        for (qx, (&act, slot_h)) in actions.iter().zip(hashers.iter()).enumerate() {
+            if act == BandRowAction::Skip {
+                continue;
+            }
+            // SAFETY: Every non-`Skip` slot was initialized by caller.
+            let h = unsafe { slot_h.assume_init_ref() };
+            // SAFETY: `h.lanes` is initialized and AES-NI is active.
+            let lanes = unsafe { load_hasher_lanes(h) };
+            let (meta_lo, meta_hi) = leaf_meta(u32::from(h.w), u32::from(h.h));
+            let meta = _mm_set_epi64x(meta_hi as i64, meta_lo as i64);
+            let res = TileHashResult {
+                hash: finalize(key, lanes, meta),
+                meta: RectScanMeta {
+                    solid_px: h.still_solid.then(|| h.first_word.to_ne_bytes()),
+                    all_opaque: h.still_opaque,
+                },
+            };
+            // SAFETY: Caller guarantees exclusive ownership of `slot_base + qx`.
+            unsafe { scans.write(slot_base + qx, res) };
+        }
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -1384,9 +1822,14 @@ pub(crate) mod x86_vaes {
     use std::arch::x86_64::_mm512_storeu_si512;
     use std::arch::x86_64::_mm512_test_epi32_mask;
     use std::arch::x86_64::_mm512_xor_si512;
+    use std::mem::MaybeUninit;
     use std::ptr;
 
+    use super::BandRowAction;
     use super::RectScanMeta;
+    use super::RowTileHasher;
+    use super::SUBTILE_W;
+    use super::SlotScans;
     use super::TileHash;
     use super::TileHashKey;
     use super::TileHashResult;
@@ -1413,7 +1856,7 @@ pub(crate) mod x86_vaes {
 
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vaes")]
-    fn load_round_key(key: &TileHashKey) -> __m512i {
+    pub(crate) fn load_round_key(key: &TileHashKey) -> __m512i {
         // SAFETY: `key.round_key` is `[u64; 2]` (16 readable initialized bytes).
         unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(key.round_key.as_ptr().cast::<__m128i>())) }
     }
@@ -1471,7 +1914,7 @@ pub(crate) mod x86_vaes {
 
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vaes")]
-    fn zmm_all_opaque(aand: __m512i) -> bool {
+    pub(crate) fn zmm_all_opaque(aand: __m512i) -> bool {
         let missing = _mm512_andnot_si512(aand, _mm512_set1_epi32(XRGB_ALPHA_MASK_U32 as i32));
         _mm512_test_epi32_mask(missing, missing) == 0
     }
@@ -1488,7 +1931,7 @@ pub(crate) mod x86_vaes {
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vaes")]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn absorb_row<
+    pub(crate) unsafe fn absorb_row<
         const HAS_ALPHA: bool,
         const COPY: bool,
         const TRACK_SOLID: bool,
@@ -2198,6 +2641,367 @@ pub(crate) mod x86_vaes {
         }
         finalize(key, state, meta)
     }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,vaes")]
+    pub(crate) unsafe fn load_hasher_state(h: &RowTileHasher) -> __m512i {
+        // SAFETY: `h.lanes` is `[[u64; 2]; 4]` (64 readable bytes, 16-byte aligned).
+        unsafe { _mm512_loadu_si512(h.lanes.as_ptr().cast()) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,vaes")]
+    pub(crate) unsafe fn store_hasher_state(h: &mut RowTileHasher, state: __m512i) {
+        // SAFETY: `h.lanes` is `[[u64; 2]; 4]` (64 writable bytes, 16-byte aligned).
+        unsafe { _mm512_storeu_si512(h.lanes.as_mut_ptr().cast(), state) };
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,vaes")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn start_row_hasher_from_shadow<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        shadow_base: *const u8,
+        stride: usize,
+        x_bytes: usize,
+        y0: usize,
+        cw: usize,
+        ch: usize,
+        absorbed_rows: usize,
+    ) -> RowTileHasher {
+        let rk = load_round_key(key);
+        let alpha_mask = _mm512_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        let row_bytes = cw * 4;
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+        let (meta_lo, meta_hi) = leaf_meta(cw as u32, ch as u32);
+        let (mut state, _) = init_state(key, meta_lo, meta_hi);
+
+        // SAFETY: Caller guarantees `absorbed_rows > 0`, `cw > 0`, and
+        // `[y0..y0 + absorbed_rows)` is readable for `row_bytes` at `x_bytes`.
+        let sh_ptr = unsafe { shadow_base.add(y0 * stride + x_bytes) };
+        let first_raw = unsafe { sh_ptr.cast::<u32>().read_unaligned() };
+        let first_word = if HAS_ALPHA {
+            first_raw
+        } else {
+            first_raw | XRGB_ALPHA_MASK_U32
+        };
+        let probe_ry = absorbed_rows - 1;
+        let probe_rx = if absorbed_rows > 1 { cw >> 1 } else { cw - 1 };
+        let probe_raw = unsafe {
+            sh_ptr
+                .add(probe_ry * stride + probe_rx * 4)
+                .cast::<u32>()
+                .read_unaligned()
+        };
+        let probe_word = if HAS_ALPHA {
+            probe_raw
+        } else {
+            probe_raw | XRGB_ALPHA_MASK_U32
+        };
+        let maybe_solid = first_word == probe_word;
+        let maybe_opaque =
+            !HAS_ALPHA || ((first_word & probe_word & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32);
+
+        let (still_solid, still_opaque) = if maybe_solid {
+            // SAFETY: `sh_ptr` is readable for `absorbed_rows` rows of `row_bytes`.
+            unsafe {
+                x86_vaes_absorb_rows_solid_then_fast!(
+                    sh_ptr,
+                    ptr::null_mut(),
+                    absorbed_rows,
+                    stride,
+                    full64,
+                    rem,
+                    HAS_ALPHA,
+                    false,
+                    rk,
+                    alpha_mask,
+                    first_word,
+                    &mut state,
+                    maybe_opaque
+                )
+            }
+        } else {
+            // SAFETY: `sh_ptr` is readable for `absorbed_rows` rows of `row_bytes`.
+            let opq = unsafe {
+                x86_vaes_absorb_rows_fast!(
+                    sh_ptr,
+                    ptr::null_mut(),
+                    absorbed_rows,
+                    stride,
+                    full64,
+                    rem,
+                    HAS_ALPHA,
+                    false,
+                    rk,
+                    alpha_mask,
+                    &mut state,
+                    maybe_opaque
+                )
+            };
+            (false, opq)
+        };
+
+        let mut out = RowTileHasher {
+            lanes: [[0; 2]; 4],
+            first_word,
+            w: cw as u16,
+            h: ch as u16,
+            still_solid,
+            still_opaque,
+        };
+        // SAFETY: `out.lanes` is valid for 64 bytes.
+        unsafe { store_hasher_state(&mut out, state) };
+        out
+    }
+
+    /// Expands one quadrant row absorption inline inside a
+    /// `#[target_feature(enable = "avx512f,avx512bw,avx512vl,vaes")]` loop so
+    /// LLVM keeps `state`, `rk`, and `alpha_mask` in ZMM registers with zero
+    /// per-quadrant call boundaries.
+    macro_rules! x86_vaes_absorb_one_hasher_row {
+        ($has_alpha:expr, $copy:expr, $h:expr, $src_row:expr, $dst_row:expr, $rk:expr, $alpha_mask:expr) => {{
+            let h: &mut crate::filtering::tile_hash::RowTileHasher = $h;
+            let src_row: *const u8 = $src_row;
+            let dst_row: *mut u8 = $dst_row;
+            let rk = $rk;
+            let alpha_mask = $alpha_mask;
+            let row_bytes = usize::from(h.w) * 4;
+            let full64 = row_bytes & !63;
+            let rem = row_bytes & 63;
+            let mut state = crate::filtering::tile_hash::x86_vaes::load_hasher_state(h);
+            if !h.still_solid {
+                let mut dummy_dacc = std::arch::x86_64::_mm512_setzero_si512();
+                let zero_px = std::arch::x86_64::_mm512_setzero_si512();
+                if $has_alpha && h.still_opaque {
+                    let mut aand = std::arch::x86_64::_mm512_set1_epi32(-1);
+                    crate::filtering::tile_hash::x86_vaes::absorb_row::<true, $copy, false, true>(
+                        src_row,
+                        dst_row,
+                        full64,
+                        rem,
+                        rk,
+                        alpha_mask,
+                        zero_px,
+                        &mut state,
+                        &mut dummy_dacc,
+                        &mut aand,
+                    );
+                    h.still_opaque = crate::filtering::tile_hash::x86_vaes::zmm_all_opaque(aand);
+                } else {
+                    let mut dummy_aand = std::arch::x86_64::_mm512_setzero_si512();
+                    crate::filtering::tile_hash::x86_vaes::absorb_row::<
+                        $has_alpha,
+                        $copy,
+                        false,
+                        false,
+                    >(
+                        src_row,
+                        dst_row,
+                        full64,
+                        rem,
+                        rk,
+                        alpha_mask,
+                        zero_px,
+                        &mut state,
+                        &mut dummy_dacc,
+                        &mut dummy_aand,
+                    );
+                }
+            } else {
+                let first_px = std::arch::x86_64::_mm512_set1_epi32(h.first_word as i32);
+                let mut dacc = std::arch::x86_64::_mm512_setzero_si512();
+                let mut aand = std::arch::x86_64::_mm512_set1_epi32(-1);
+                crate::filtering::tile_hash::x86_vaes::absorb_row::<
+                    $has_alpha,
+                    $copy,
+                    true,
+                    $has_alpha,
+                >(
+                    src_row, dst_row, full64, rem, rk, alpha_mask, first_px, &mut state, &mut dacc,
+                    &mut aand,
+                );
+                if std::arch::x86_64::_mm512_test_epi32_mask(dacc, dacc) != 0 {
+                    h.still_solid = false;
+                    if $has_alpha && h.still_opaque {
+                        h.still_opaque =
+                            crate::filtering::tile_hash::x86_vaes::zmm_all_opaque(aand);
+                    }
+                }
+            }
+            crate::filtering::tile_hash::x86_vaes::store_hasher_state(h, state);
+        }};
+    }
+    pub(crate) use x86_vaes_absorb_one_hasher_row;
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,vaes")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn process_band_row<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_base: *const u8,
+        shadow_base: *mut u8,
+        stride: usize,
+        width: usize,
+        y0: usize,
+        ch: usize,
+        y: usize,
+        actions: &mut [BandRowAction],
+        hashers: &mut [MaybeUninit<RowTileHasher>],
+    ) {
+        let rk = load_round_key(key);
+        let alpha_mask = _mm512_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        let row_off = y * stride;
+        let absorbed_rows = (y - y0) + 1;
+        // SAFETY: Caller validated row `y` bounds in `src_base`.
+        let src_row_base = unsafe { src_base.add(row_off) };
+        // SAFETY: Caller validated row `y` exclusive bounds in `shadow_base`.
+        let sh_row_base = unsafe { shadow_base.add(row_off) };
+
+        let mut x = 0usize;
+        for (act, slot_h) in actions.iter_mut().zip(hashers.iter_mut()) {
+            let cw = (width - x).min(SUBTILE_W);
+            let x_bytes = x * 4;
+            match *act {
+                BandRowAction::Skip => {},
+                BandRowAction::AbsorbShadow | BandRowAction::AbsorbShadowThenFull => {
+                    if *act == BandRowAction::AbsorbShadowThenFull {
+                        *act = BandRowAction::CopyAndAbsorb;
+                    }
+                    // SAFETY: Non-`Skip` guarantees `slot_h` is initialized.
+                    let h = unsafe { slot_h.assume_init_mut() };
+                    // SAFETY: `sh_row_base + x_bytes` is readable for `cw * 4` bytes.
+                    unsafe {
+                        x86_vaes_absorb_one_hasher_row!(
+                            HAS_ALPHA,
+                            false,
+                            h,
+                            sh_row_base.cast_const().add(x_bytes),
+                            ptr::null_mut(),
+                            rk,
+                            alpha_mask
+                        );
+                    }
+                },
+                BandRowAction::CopyAndAbsorb => {
+                    // SAFETY: `CopyAndAbsorb` guarantees `slot_h` is initialized.
+                    let h = unsafe { slot_h.assume_init_mut() };
+                    // SAFETY: `src_row_base` readable and `sh_row_base` writable for `cw * 4` bytes.
+                    unsafe {
+                        x86_vaes_absorb_one_hasher_row!(
+                            HAS_ALPHA,
+                            true,
+                            h,
+                            src_row_base.add(x_bytes),
+                            sh_row_base.add(x_bytes),
+                            rk,
+                            alpha_mask
+                        );
+                    }
+                },
+                BandRowAction::StartAbsorb | BandRowAction::StartFull => {
+                    let next = if *act == BandRowAction::StartFull {
+                        BandRowAction::CopyAndAbsorb
+                    } else {
+                        BandRowAction::AbsorbShadow
+                    };
+                    // SAFETY: Rows `0..absorbed_rows` are finalized in `shadow_base`.
+                    let h = unsafe {
+                        start_row_hasher_from_shadow::<HAS_ALPHA>(
+                            key,
+                            shadow_base.cast_const(),
+                            stride,
+                            x_bytes,
+                            y0,
+                            cw,
+                            ch,
+                            absorbed_rows,
+                        )
+                    };
+                    slot_h.write(h);
+                    *act = next;
+                },
+            }
+            x += cw;
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,vaes")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn copy_and_absorb_band_rows<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_base: *const u8,
+        shadow_base: *mut u8,
+        stride: usize,
+        width: usize,
+        y_start: usize,
+        y_end: usize,
+        hashers: &mut [MaybeUninit<RowTileHasher>],
+    ) {
+        let rk = load_round_key(key);
+        let alpha_mask = _mm512_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        for y in y_start..y_end {
+            let row_off = y * stride;
+            // SAFETY: Caller validated `[y_start, y_end)` bounds in `src_base`.
+            let src_row_base = unsafe { src_base.add(row_off) };
+            // SAFETY: Caller validated `[y_start, y_end)` exclusive bounds in `shadow_base`.
+            let sh_row_base = unsafe { shadow_base.add(row_off) };
+            let mut x = 0usize;
+            for slot_h in hashers.iter_mut() {
+                let cw = (width - x).min(SUBTILE_W);
+                let x_bytes = x * 4;
+                // SAFETY: Caller guarantees every slot in `hashers` is initialized.
+                let h = unsafe { slot_h.assume_init_mut() };
+                // SAFETY: `src_row_base` readable and `sh_row_base` writable for `cw * 4` bytes.
+                unsafe {
+                    x86_vaes_absorb_one_hasher_row!(
+                        HAS_ALPHA,
+                        true,
+                        h,
+                        src_row_base.add(x_bytes),
+                        sh_row_base.add(x_bytes),
+                        rk,
+                        alpha_mask
+                    );
+                }
+                x += cw;
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,vaes")]
+    pub(crate) unsafe fn finish_band_hashers(
+        key: &TileHashKey,
+        actions: &[BandRowAction],
+        hashers: &[MaybeUninit<RowTileHasher>],
+        slot_base: usize,
+        scans: &SlotScans,
+    ) {
+        for (qx, (&act, slot_h)) in actions.iter().zip(hashers.iter()).enumerate() {
+            if act == BandRowAction::Skip {
+                continue;
+            }
+            // SAFETY: Every non-`Skip` slot was initialized by caller.
+            let h = unsafe { slot_h.assume_init_ref() };
+            // SAFETY: `h.lanes` is initialized and AVX-512+VAES is active.
+            let state = unsafe { load_hasher_state(h) };
+            let (meta_lo, meta_hi) = leaf_meta(u32::from(h.w), u32::from(h.h));
+            let meta = _mm_set_epi64x(meta_hi as i64, meta_lo as i64);
+            let res = TileHashResult {
+                hash: finalize(key, state, meta),
+                meta: RectScanMeta {
+                    solid_px: h.still_solid.then(|| h.first_word.to_ne_bytes()),
+                    all_opaque: h.still_opaque,
+                },
+            };
+            // SAFETY: Caller guarantees exclusive ownership of `slot_base + qx`.
+            unsafe { scans.write(slot_base + qx, res) };
+        }
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
@@ -2214,9 +3018,14 @@ mod aarch64_aes {
     use std::arch::aarch64::vorrq_u8;
     use std::arch::aarch64::vreinterpretq_u8_u32;
     use std::arch::aarch64::vst1q_u8;
+    use std::mem::MaybeUninit;
     use std::ptr;
 
+    use super::BandRowAction;
     use super::RectScanMeta;
+    use super::RowTileHasher;
+    use super::SUBTILE_W;
+    use super::SlotScans;
     use super::TileHash;
     use super::TileHashKey;
     use super::TileHashResult;
@@ -3176,14 +3985,384 @@ mod aarch64_aes {
         }
         finalize(key, lanes, meta)
     }
+
+    #[inline]
+    #[target_feature(enable = "aes")]
+    unsafe fn load_hasher_lanes(h: &RowTileHasher) -> [uint8x16_t; 4] {
+        // SAFETY: `h.lanes` is `[[u64; 2]; 4]` (64 readable bytes).
+        unsafe {
+            [
+                vld1q_u8(h.lanes[0].as_ptr().cast::<u8>()),
+                vld1q_u8(h.lanes[1].as_ptr().cast::<u8>()),
+                vld1q_u8(h.lanes[2].as_ptr().cast::<u8>()),
+                vld1q_u8(h.lanes[3].as_ptr().cast::<u8>()),
+            ]
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "aes")]
+    unsafe fn store_hasher_lanes(h: &mut RowTileHasher, lanes: [uint8x16_t; 4]) {
+        // SAFETY: `h.lanes` is `[[u64; 2]; 4]` (64 writable bytes).
+        unsafe {
+            vst1q_u8(h.lanes[0].as_mut_ptr().cast::<u8>(), lanes[0]);
+            vst1q_u8(h.lanes[1].as_mut_ptr().cast::<u8>(), lanes[1]);
+            vst1q_u8(h.lanes[2].as_mut_ptr().cast::<u8>(), lanes[2]);
+            vst1q_u8(h.lanes[3].as_mut_ptr().cast::<u8>(), lanes[3]);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn start_row_hasher_from_shadow<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        shadow_base: *const u8,
+        stride: usize,
+        x_bytes: usize,
+        y0: usize,
+        cw: usize,
+        ch: usize,
+        absorbed_rows: usize,
+    ) -> RowTileHasher {
+        let rk = load_key_block(&key.round_key);
+        let alpha_mask = vreinterpretq_u8_u32(vdupq_n_u32(XRGB_ALPHA_MASK_U32));
+        let row_bytes = cw * 4;
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+        let (meta_lo, meta_hi) = leaf_meta(cw as u32, ch as u32);
+        let (mut lanes, _) = init_lanes(key, meta_lo, meta_hi);
+
+        // SAFETY: Caller guarantees `absorbed_rows > 0`, `cw > 0`, and
+        // `[y0..y0 + absorbed_rows)` is readable for `row_bytes` at `x_bytes`.
+        let sh_ptr = unsafe { shadow_base.add(y0 * stride + x_bytes) };
+        let first_raw = unsafe { sh_ptr.cast::<u32>().read_unaligned() };
+        let first_word = if HAS_ALPHA {
+            first_raw
+        } else {
+            first_raw | XRGB_ALPHA_MASK_U32
+        };
+        let probe_ry = absorbed_rows - 1;
+        let probe_rx = if absorbed_rows > 1 { cw >> 1 } else { cw - 1 };
+        let probe_raw = unsafe {
+            sh_ptr
+                .add(probe_ry * stride + probe_rx * 4)
+                .cast::<u32>()
+                .read_unaligned()
+        };
+        let probe_word = if HAS_ALPHA {
+            probe_raw
+        } else {
+            probe_raw | XRGB_ALPHA_MASK_U32
+        };
+        let maybe_solid = first_word == probe_word;
+        let maybe_opaque =
+            !HAS_ALPHA || ((first_word & probe_word & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32);
+
+        let (still_solid, still_opaque) = if maybe_solid {
+            // SAFETY: `sh_ptr` is readable for `absorbed_rows` rows of `row_bytes`.
+            unsafe {
+                a64_absorb_rows_solid_then_fast!(
+                    sh_ptr,
+                    ptr::null_mut(),
+                    absorbed_rows,
+                    stride,
+                    full64,
+                    rem,
+                    HAS_ALPHA,
+                    false,
+                    rk,
+                    alpha_mask,
+                    first_word,
+                    &mut lanes,
+                    maybe_opaque
+                )
+            }
+        } else {
+            // SAFETY: `sh_ptr` is readable for `absorbed_rows` rows of `row_bytes`.
+            let opq = unsafe {
+                a64_absorb_rows_fast!(
+                    sh_ptr,
+                    ptr::null_mut(),
+                    absorbed_rows,
+                    stride,
+                    full64,
+                    rem,
+                    HAS_ALPHA,
+                    false,
+                    rk,
+                    alpha_mask,
+                    &mut lanes,
+                    maybe_opaque
+                )
+            };
+            (false, opq)
+        };
+
+        let mut out = RowTileHasher {
+            lanes: [[0; 2]; 4],
+            first_word,
+            w: cw as u16,
+            h: ch as u16,
+            still_solid,
+            still_opaque,
+        };
+        // SAFETY: `out.lanes` is valid for 64 bytes.
+        unsafe { store_hasher_lanes(&mut out, lanes) };
+        out
+    }
+
+    macro_rules! a64_absorb_one_hasher_row {
+        ($has_alpha:expr, $copy:expr, $h:expr, $src_row:expr, $dst_row:expr, $rk:expr, $alpha_mask:expr) => {{
+            let h: &mut RowTileHasher = $h;
+            let src_row: *const u8 = $src_row;
+            let dst_row: *mut u8 = $dst_row;
+            let rk = $rk;
+            let alpha_mask = $alpha_mask;
+            let row_bytes = usize::from(h.w) * 4;
+            let full64 = row_bytes & !63;
+            let rem = row_bytes & 63;
+            let mut lanes = load_hasher_lanes(h);
+            if !h.still_solid {
+                let mut dummy_dacc = vdupq_n_u8(0);
+                let zero_px = vdupq_n_u8(0);
+                if $has_alpha && h.still_opaque {
+                    let mut aand0 = vdupq_n_u8(0xFF);
+                    let mut aand1 = vdupq_n_u8(0xFF);
+                    absorb_row::<true, $copy, false, true>(
+                        src_row,
+                        dst_row,
+                        full64,
+                        rem,
+                        rk,
+                        alpha_mask,
+                        0,
+                        zero_px,
+                        &mut lanes,
+                        &mut dummy_dacc,
+                        &mut aand0,
+                        &mut aand1,
+                    );
+                    h.still_opaque = alpha_lanes_all_opaque(aand0, aand1, alpha_mask);
+                } else {
+                    let mut dummy_a0 = vdupq_n_u8(0);
+                    let mut dummy_a1 = vdupq_n_u8(0);
+                    absorb_row::<$has_alpha, $copy, false, false>(
+                        src_row,
+                        dst_row,
+                        full64,
+                        rem,
+                        rk,
+                        alpha_mask,
+                        0,
+                        zero_px,
+                        &mut lanes,
+                        &mut dummy_dacc,
+                        &mut dummy_a0,
+                        &mut dummy_a1,
+                    );
+                }
+            } else {
+                let first_word = h.first_word;
+                let first_px = vreinterpretq_u8_u32(vdupq_n_u32(first_word));
+                let mut dacc = vdupq_n_u8(0);
+                let mut aand0 = vdupq_n_u8(0xFF);
+                let mut aand1 = vdupq_n_u8(0xFF);
+                absorb_row::<$has_alpha, $copy, true, $has_alpha>(
+                    src_row, dst_row, full64, rem, rk, alpha_mask, first_word, first_px,
+                    &mut lanes, &mut dacc, &mut aand0, &mut aand1,
+                );
+                if vmaxvq_u8(dacc) != 0 {
+                    h.still_solid = false;
+                    if $has_alpha && h.still_opaque {
+                        h.still_opaque = alpha_lanes_all_opaque(aand0, aand1, alpha_mask);
+                    }
+                }
+            }
+            store_hasher_lanes(h, lanes);
+        }};
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn process_band_row<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_base: *const u8,
+        shadow_base: *mut u8,
+        stride: usize,
+        width: usize,
+        y0: usize,
+        ch: usize,
+        y: usize,
+        actions: &mut [BandRowAction],
+        hashers: &mut [MaybeUninit<RowTileHasher>],
+    ) {
+        let rk = load_key_block(&key.round_key);
+        let alpha_mask = vreinterpretq_u8_u32(vdupq_n_u32(XRGB_ALPHA_MASK_U32));
+        let row_off = y * stride;
+        let absorbed_rows = (y - y0) + 1;
+        // SAFETY: Caller validated row `y` bounds in `src_base`.
+        let src_row_base = unsafe { src_base.add(row_off) };
+        // SAFETY: Caller validated row `y` exclusive bounds in `shadow_base`.
+        let sh_row_base = unsafe { shadow_base.add(row_off) };
+
+        let mut x = 0usize;
+        for (act, slot_h) in actions.iter_mut().zip(hashers.iter_mut()) {
+            let cw = (width - x).min(SUBTILE_W);
+            let x_bytes = x * 4;
+            match *act {
+                BandRowAction::Skip => {},
+                BandRowAction::AbsorbShadow | BandRowAction::AbsorbShadowThenFull => {
+                    if *act == BandRowAction::AbsorbShadowThenFull {
+                        *act = BandRowAction::CopyAndAbsorb;
+                    }
+                    // SAFETY: Non-`Skip` guarantees `slot_h` is initialized.
+                    let h = unsafe { slot_h.assume_init_mut() };
+                    // SAFETY: `sh_row_base + x_bytes` is readable for `cw * 4` bytes.
+                    unsafe {
+                        a64_absorb_one_hasher_row!(
+                            HAS_ALPHA,
+                            false,
+                            h,
+                            sh_row_base.cast_const().add(x_bytes),
+                            ptr::null_mut(),
+                            rk,
+                            alpha_mask
+                        );
+                    }
+                },
+                BandRowAction::CopyAndAbsorb => {
+                    // SAFETY: `CopyAndAbsorb` guarantees `slot_h` is initialized.
+                    let h = unsafe { slot_h.assume_init_mut() };
+                    // SAFETY: `src_row_base` readable and `sh_row_base` writable for `cw * 4` bytes.
+                    unsafe {
+                        a64_absorb_one_hasher_row!(
+                            HAS_ALPHA,
+                            true,
+                            h,
+                            src_row_base.add(x_bytes),
+                            sh_row_base.add(x_bytes),
+                            rk,
+                            alpha_mask
+                        );
+                    }
+                },
+                BandRowAction::StartAbsorb | BandRowAction::StartFull => {
+                    let next = if *act == BandRowAction::StartFull {
+                        BandRowAction::CopyAndAbsorb
+                    } else {
+                        BandRowAction::AbsorbShadow
+                    };
+                    // SAFETY: Rows `0..absorbed_rows` are finalized in `shadow_base`.
+                    let h = unsafe {
+                        start_row_hasher_from_shadow::<HAS_ALPHA>(
+                            key,
+                            shadow_base.cast_const(),
+                            stride,
+                            x_bytes,
+                            y0,
+                            cw,
+                            ch,
+                            absorbed_rows,
+                        )
+                    };
+                    slot_h.write(h);
+                    *act = next;
+                },
+            }
+            x += cw;
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn copy_and_absorb_band_rows<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_base: *const u8,
+        shadow_base: *mut u8,
+        stride: usize,
+        width: usize,
+        y_start: usize,
+        y_end: usize,
+        hashers: &mut [MaybeUninit<RowTileHasher>],
+    ) {
+        let rk = load_key_block(&key.round_key);
+        let alpha_mask = vreinterpretq_u8_u32(vdupq_n_u32(XRGB_ALPHA_MASK_U32));
+        for y in y_start..y_end {
+            let row_off = y * stride;
+            // SAFETY: Caller validated `[y_start, y_end)` bounds in `src_base`.
+            let src_row_base = unsafe { src_base.add(row_off) };
+            // SAFETY: Caller validated `[y_start, y_end)` exclusive bounds in `shadow_base`.
+            let sh_row_base = unsafe { shadow_base.add(row_off) };
+            let mut x = 0usize;
+            for slot_h in hashers.iter_mut() {
+                let cw = (width - x).min(SUBTILE_W);
+                let x_bytes = x * 4;
+                // SAFETY: Caller guarantees every slot in `hashers` is initialized.
+                let h = unsafe { slot_h.assume_init_mut() };
+                // SAFETY: `src_row_base` readable and `sh_row_base` writable for `cw * 4` bytes.
+                unsafe {
+                    a64_absorb_one_hasher_row!(
+                        HAS_ALPHA,
+                        true,
+                        h,
+                        src_row_base.add(x_bytes),
+                        sh_row_base.add(x_bytes),
+                        rk,
+                        alpha_mask
+                    );
+                }
+                x += cw;
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn finish_band_hashers(
+        key: &TileHashKey,
+        actions: &[BandRowAction],
+        hashers: &[MaybeUninit<RowTileHasher>],
+        slot_base: usize,
+        scans: &SlotScans,
+    ) {
+        for (qx, (&act, slot_h)) in actions.iter().zip(hashers.iter()).enumerate() {
+            if act == BandRowAction::Skip {
+                continue;
+            }
+            // SAFETY: Every non-`Skip` slot was initialized by caller.
+            let h = unsafe { slot_h.assume_init_ref() };
+            // SAFETY: `h.lanes` is initialized and ARMv8 AES is active.
+            let lanes = unsafe { load_hasher_lanes(h) };
+            let (meta_lo, meta_hi) = leaf_meta(u32::from(h.w), u32::from(h.h));
+            let meta = load_key_block(&[meta_lo, meta_hi]);
+            let res = TileHashResult {
+                hash: finalize(key, lanes, meta),
+                meta: RectScanMeta {
+                    solid_px: h.still_solid.then(|| h.first_word.to_ne_bytes()),
+                    all_opaque: h.still_opaque,
+                },
+            };
+            // SAFETY: Caller guarantees exclusive ownership of `slot_base + qx`.
+            unsafe { scans.write(slot_base + qx, res) };
+        }
+    }
 }
 
 /// Always-compiled portable 128-bit keyed fallback (used on CPUs without
 /// hardware AES, under Miri, and exercised directly in unit tests).
 mod portable {
+    use std::mem::MaybeUninit;
     use std::ptr;
 
+    use super::BandRowAction;
     use super::RectScanMeta;
+    use super::RowTileHasher;
+    use super::SUBTILE_W;
+    use super::SlotScans;
     use super::TileHash;
     use super::TileHashKey;
     use super::TileHashResult;
@@ -3766,6 +4945,274 @@ mod portable {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn start_row_hasher_from_shadow<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        shadow_base: *const u8,
+        stride: usize,
+        x_bytes: usize,
+        y0: usize,
+        cw: usize,
+        ch: usize,
+        absorbed_rows: usize,
+    ) -> RowTileHasher {
+        let row_bytes = cw * 4;
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+        let (meta_lo, meta_hi) = leaf_meta(cw as u32, ch as u32);
+        let mut lanes = init_lanes(key, meta_lo, meta_hi);
+        let [rk0, rk1] = key.round_key;
+
+        // SAFETY: Caller guarantees `absorbed_rows > 0`, `cw > 0`, and
+        // `[y0..y0 + absorbed_rows)` is readable for `row_bytes` at `x_bytes`.
+        let sh_ptr = unsafe { shadow_base.add(y0 * stride + x_bytes) };
+        let first_raw = unsafe { u32::from_ne_bytes(sh_ptr.cast::<[u8; 4]>().read()) };
+        let first_word = if HAS_ALPHA {
+            first_raw
+        } else {
+            first_raw | XRGB_ALPHA_MASK_U32
+        };
+        let probe_ry = absorbed_rows - 1;
+        let probe_rx = if absorbed_rows > 1 { cw >> 1 } else { cw - 1 };
+        let probe_raw = unsafe {
+            u32::from_ne_bytes(
+                sh_ptr
+                    .add(probe_ry * stride + probe_rx * 4)
+                    .cast::<[u8; 4]>()
+                    .read(),
+            )
+        };
+        let probe_word = if HAS_ALPHA {
+            probe_raw
+        } else {
+            probe_raw | XRGB_ALPHA_MASK_U32
+        };
+        let maybe_solid = first_word == probe_word;
+        let maybe_opaque =
+            !HAS_ALPHA || ((first_word & probe_word & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32);
+        let first_pair = dup_u32_to_u64(first_word);
+
+        // SAFETY: `sh_ptr` is readable for `absorbed_rows` rows of `row_bytes`.
+        let (still_solid, still_opaque) = unsafe {
+            absorb_rows_phased::<HAS_ALPHA, false>(
+                sh_ptr,
+                ptr::null_mut(),
+                absorbed_rows,
+                stride,
+                full64,
+                rem,
+                rk0,
+                rk1,
+                first_word,
+                first_pair,
+                &mut lanes,
+                maybe_solid,
+                maybe_opaque,
+            )
+        };
+
+        RowTileHasher {
+            lanes: [[lanes[0], 0], [lanes[1], 0], [lanes[2], 0], [lanes[3], 0]],
+            first_word,
+            w: cw as u16,
+            h: ch as u16,
+            still_solid,
+            still_opaque,
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn absorb_one_hasher_row<const HAS_ALPHA: bool, const COPY: bool>(
+        h: &mut RowTileHasher,
+        src_row: *const u8,
+        dst_row: *mut u8,
+        rk0: u64,
+        rk1: u64,
+    ) {
+        let row_bytes = usize::from(h.w) * 4;
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+        let mut lanes = [h.lanes[0][0], h.lanes[1][0], h.lanes[2][0], h.lanes[3][0]];
+        let first_pair = dup_u32_to_u64(h.first_word);
+        // SAFETY: Caller guarantees `src_row` readable and (when `COPY`) `dst_row` writable.
+        let (still_solid, still_opaque) = unsafe {
+            absorb_rows_phased::<HAS_ALPHA, COPY>(
+                src_row,
+                dst_row,
+                1,
+                0,
+                full64,
+                rem,
+                rk0,
+                rk1,
+                h.first_word,
+                first_pair,
+                &mut lanes,
+                h.still_solid,
+                h.still_opaque,
+            )
+        };
+        h.lanes = [[lanes[0], 0], [lanes[1], 0], [lanes[2], 0], [lanes[3], 0]];
+        h.still_solid = still_solid;
+        h.still_opaque = still_opaque;
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn process_band_row<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_base: *const u8,
+        shadow_base: *mut u8,
+        stride: usize,
+        width: usize,
+        y0: usize,
+        ch: usize,
+        y: usize,
+        actions: &mut [BandRowAction],
+        hashers: &mut [MaybeUninit<RowTileHasher>],
+    ) {
+        let [rk0, rk1] = key.round_key;
+        let row_off = y * stride;
+        let absorbed_rows = (y - y0) + 1;
+        // SAFETY: Caller validated row `y` bounds in `src_base`.
+        let src_row_base = unsafe { src_base.add(row_off) };
+        // SAFETY: Caller validated row `y` exclusive bounds in `shadow_base`.
+        let sh_row_base = unsafe { shadow_base.add(row_off) };
+
+        let mut x = 0usize;
+        for (act, slot_h) in actions.iter_mut().zip(hashers.iter_mut()) {
+            let cw = (width - x).min(SUBTILE_W);
+            let x_bytes = x * 4;
+            match *act {
+                BandRowAction::Skip => {},
+                BandRowAction::AbsorbShadow | BandRowAction::AbsorbShadowThenFull => {
+                    if *act == BandRowAction::AbsorbShadowThenFull {
+                        *act = BandRowAction::CopyAndAbsorb;
+                    }
+                    // SAFETY: Non-`Skip` guarantees `slot_h` is initialized.
+                    let h = unsafe { slot_h.assume_init_mut() };
+                    // SAFETY: `sh_row_base + x_bytes` is readable for `cw * 4` bytes.
+                    unsafe {
+                        absorb_one_hasher_row::<HAS_ALPHA, false>(
+                            h,
+                            sh_row_base.cast_const().add(x_bytes),
+                            ptr::null_mut(),
+                            rk0,
+                            rk1,
+                        );
+                    }
+                },
+                BandRowAction::CopyAndAbsorb => {
+                    // SAFETY: `CopyAndAbsorb` guarantees `slot_h` is initialized.
+                    let h = unsafe { slot_h.assume_init_mut() };
+                    // SAFETY: `src_row_base` readable and `sh_row_base` writable for `cw * 4` bytes.
+                    unsafe {
+                        absorb_one_hasher_row::<HAS_ALPHA, true>(
+                            h,
+                            src_row_base.add(x_bytes),
+                            sh_row_base.add(x_bytes),
+                            rk0,
+                            rk1,
+                        );
+                    }
+                },
+                BandRowAction::StartAbsorb | BandRowAction::StartFull => {
+                    let next = if *act == BandRowAction::StartFull {
+                        BandRowAction::CopyAndAbsorb
+                    } else {
+                        BandRowAction::AbsorbShadow
+                    };
+                    // SAFETY: Rows `0..absorbed_rows` are finalized in `shadow_base`.
+                    let h = unsafe {
+                        start_row_hasher_from_shadow::<HAS_ALPHA>(
+                            key,
+                            shadow_base.cast_const(),
+                            stride,
+                            x_bytes,
+                            y0,
+                            cw,
+                            ch,
+                            absorbed_rows,
+                        )
+                    };
+                    slot_h.write(h);
+                    *act = next;
+                },
+            }
+            x += cw;
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn copy_and_absorb_band_rows<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_base: *const u8,
+        shadow_base: *mut u8,
+        stride: usize,
+        width: usize,
+        y_start: usize,
+        y_end: usize,
+        hashers: &mut [MaybeUninit<RowTileHasher>],
+    ) {
+        let [rk0, rk1] = key.round_key;
+        for y in y_start..y_end {
+            let row_off = y * stride;
+            // SAFETY: Caller validated `[y_start, y_end)` bounds in `src_base`.
+            let src_row_base = unsafe { src_base.add(row_off) };
+            // SAFETY: Caller validated `[y_start, y_end)` exclusive bounds in `shadow_base`.
+            let sh_row_base = unsafe { shadow_base.add(row_off) };
+            let mut x = 0usize;
+            for slot_h in hashers.iter_mut() {
+                let cw = (width - x).min(SUBTILE_W);
+                let x_bytes = x * 4;
+                // SAFETY: Caller guarantees every slot in `hashers` is initialized.
+                let h = unsafe { slot_h.assume_init_mut() };
+                // SAFETY: `src_row_base` readable and `sh_row_base` writable for `cw * 4` bytes.
+                unsafe {
+                    absorb_one_hasher_row::<HAS_ALPHA, true>(
+                        h,
+                        src_row_base.add(x_bytes),
+                        sh_row_base.add(x_bytes),
+                        rk0,
+                        rk1,
+                    );
+                }
+                x += cw;
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub(super) unsafe fn finish_band_hashers(
+        key: &TileHashKey,
+        actions: &[BandRowAction],
+        hashers: &[MaybeUninit<RowTileHasher>],
+        slot_base: usize,
+        scans: &SlotScans,
+    ) {
+        for (qx, (&act, slot_h)) in actions.iter().zip(hashers.iter()).enumerate() {
+            if act == BandRowAction::Skip {
+                continue;
+            }
+            // SAFETY: Every non-`Skip` slot was initialized by caller.
+            let h = unsafe { slot_h.assume_init_ref() };
+            let lanes = [h.lanes[0][0], h.lanes[1][0], h.lanes[2][0], h.lanes[3][0]];
+            let (meta_lo, meta_hi) = leaf_meta(u32::from(h.w), u32::from(h.h));
+            let res = TileHashResult {
+                hash: finalize(key, lanes, meta_lo, meta_hi),
+                meta: RectScanMeta {
+                    solid_px: h.still_solid.then(|| h.first_word.to_ne_bytes()),
+                    all_opaque: h.still_opaque,
+                },
+            };
+            // SAFETY: Caller guarantees exclusive ownership of `slot_base + qx`.
+            unsafe { scans.write(slot_base + qx, res) };
+        }
+    }
+
     pub(super) fn combine_quad_hashes(
         key: &TileHashKey,
         w: u32,
@@ -3958,6 +5405,246 @@ pub fn hash_rect_from_ptr<const HAS_ALPHA: bool>(
     }
     // SAFETY: `aos` bounds validated above.
     unsafe { portable::hash_rect_raw::<HAS_ALPHA>(key, base, stride, rect) }
+}
+
+/// Processes one horizontal row `y` of active/starting quadrant hashers inside
+/// a `RowBand2D`, absorbing L1d-hot `shadow` rows for still-diffing quadrants,
+/// copying+absorbing `src -> shadow` linearly in-register for `bbox.full`
+/// quadrants, and initializing newly triggered quadrants from L2-hot `shadow`
+/// rows `0..=(y - y0)`.
+///
+/// # Safety
+/// `shadow_base` must be exclusively writable for `[y0, y0 + ch)` across
+/// `width * 4 <= stride` bytes, disjoint from `src`, `actions.len() ==
+/// hashers.len() == width.div_ceil(SUBTILE_W)`, and every non-`Skip`/non-`Start*`
+/// entry in `hashers` must already be initialized.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn process_band_row<const HAS_ALPHA: bool>(
+    key: &TileHashKey,
+    src: BufferPointer<u8>,
+    shadow_base: *mut u8,
+    stride: usize,
+    width: usize,
+    y0: usize,
+    ch: usize,
+    y: usize,
+    actions: &mut [BandRowAction],
+    hashers: &mut [MaybeUninit<RowTileHasher>],
+) {
+    assert_eq!(actions.len(), hashers.len());
+    assert!(y >= y0 && y < y0 + ch);
+    if width > 0 {
+        let row_end = y * stride + width * 4;
+        assert!(row_end <= src.len());
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    match x86_detect::detect_tier() {
+        x86_detect::TIER_VAES512 => {
+            // SAFETY: `TIER_VAES512` verified VAES; `src` bounds checked above.
+            unsafe {
+                x86_vaes::process_band_row::<HAS_ALPHA>(
+                    key,
+                    src.ptr(),
+                    shadow_base,
+                    stride,
+                    width,
+                    y0,
+                    ch,
+                    y,
+                    actions,
+                    hashers,
+                );
+            }
+            return;
+        },
+        x86_detect::TIER_AES => {
+            // SAFETY: `TIER_AES` verified AES-NI; `src` bounds checked above.
+            unsafe {
+                x86_aes::process_band_row::<HAS_ALPHA>(
+                    key,
+                    src.ptr(),
+                    shadow_base,
+                    stride,
+                    width,
+                    y0,
+                    ch,
+                    y,
+                    actions,
+                    hashers,
+                );
+            }
+            return;
+        },
+        _ => {},
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if has_hw_aes() {
+        // SAFETY: `has_hw_aes()` verified ARMv8 AES; `src` bounds checked above.
+        unsafe {
+            aarch64_aes::process_band_row::<HAS_ALPHA>(
+                key,
+                src.ptr(),
+                shadow_base,
+                stride,
+                width,
+                y0,
+                ch,
+                y,
+                actions,
+                hashers,
+            );
+        }
+        return;
+    }
+    // SAFETY: `src` bounds checked above; caller upholds `shadow_base` invariants.
+    unsafe {
+        portable::process_band_row::<HAS_ALPHA>(
+            key,
+            src.ptr(),
+            shadow_base,
+            stride,
+            width,
+            y0,
+            ch,
+            y,
+            actions,
+            hashers,
+        );
+    }
+}
+
+/// Streams remaining rows `[y_start, y_end)` of a fully-escalated `RowBand2D`
+/// linearly row-major, copying `src -> shadow` and absorbing every quadrant
+/// hasher in-register in one contiguous pass.
+///
+/// # Safety
+/// Every entry in `hashers` must already be initialized, and `shadow_base`
+/// must be exclusively writable for `[y_start, y_end)` across `width * 4 <=
+/// stride` bytes, disjoint from `src`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn copy_and_absorb_band_rows<const HAS_ALPHA: bool>(
+    key: &TileHashKey,
+    src: BufferPointer<u8>,
+    shadow_base: *mut u8,
+    stride: usize,
+    width: usize,
+    y_start: usize,
+    y_end: usize,
+    hashers: &mut [MaybeUninit<RowTileHasher>],
+) {
+    if y_start >= y_end || width == 0 {
+        return;
+    }
+    let last_end = (y_end - 1) * stride + width * 4;
+    assert!(last_end <= src.len());
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    match x86_detect::detect_tier() {
+        x86_detect::TIER_VAES512 => {
+            // SAFETY: `TIER_VAES512` verified VAES; `src` bounds checked above.
+            unsafe {
+                x86_vaes::copy_and_absorb_band_rows::<HAS_ALPHA>(
+                    key,
+                    src.ptr(),
+                    shadow_base,
+                    stride,
+                    width,
+                    y_start,
+                    y_end,
+                    hashers,
+                );
+            }
+            return;
+        },
+        x86_detect::TIER_AES => {
+            // SAFETY: `TIER_AES` verified AES-NI; `src` bounds checked above.
+            unsafe {
+                x86_aes::copy_and_absorb_band_rows::<HAS_ALPHA>(
+                    key,
+                    src.ptr(),
+                    shadow_base,
+                    stride,
+                    width,
+                    y_start,
+                    y_end,
+                    hashers,
+                );
+            }
+            return;
+        },
+        _ => {},
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if has_hw_aes() {
+        // SAFETY: `has_hw_aes()` verified ARMv8 AES; `src` bounds checked above.
+        unsafe {
+            aarch64_aes::copy_and_absorb_band_rows::<HAS_ALPHA>(
+                key,
+                src.ptr(),
+                shadow_base,
+                stride,
+                width,
+                y_start,
+                y_end,
+                hashers,
+            );
+        }
+        return;
+    }
+    // SAFETY: `src` bounds checked above; caller upholds `shadow_base` invariants.
+    unsafe {
+        portable::copy_and_absorb_band_rows::<HAS_ALPHA>(
+            key,
+            src.ptr(),
+            shadow_base,
+            stride,
+            width,
+            y_start,
+            y_end,
+            hashers,
+        );
+    }
+}
+
+/// Finalizes every active quadrant hasher in `hashers` directly from registers
+/// and writes its [`TileHashResult`] into `scans[slot_base + qx]`.
+///
+/// # Safety
+/// Every non-[`BandRowAction::Skip`] slot in `hashers` must be initialized,
+/// and `slot_base..slot_base + actions.len()` in `scans` must be exclusively
+/// owned by this worker.
+#[inline]
+pub(crate) unsafe fn finish_band_hashers(
+    key: &TileHashKey,
+    actions: &[BandRowAction],
+    hashers: &[MaybeUninit<RowTileHasher>],
+    slot_base: usize,
+    scans: &SlotScans,
+) {
+    assert_eq!(actions.len(), hashers.len());
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    match x86_detect::detect_tier() {
+        x86_detect::TIER_VAES512 => {
+            // SAFETY: `TIER_VAES512` verified VAES; caller upholds slot invariants.
+            unsafe { x86_vaes::finish_band_hashers(key, actions, hashers, slot_base, scans) };
+            return;
+        },
+        x86_detect::TIER_AES => {
+            // SAFETY: `TIER_AES` verified AES-NI; caller upholds slot invariants.
+            unsafe { x86_aes::finish_band_hashers(key, actions, hashers, slot_base, scans) };
+            return;
+        },
+        _ => {},
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if has_hw_aes() {
+        // SAFETY: `has_hw_aes()` verified ARMv8 AES; caller upholds slot invariants.
+        unsafe { aarch64_aes::finish_band_hashers(key, actions, hashers, slot_base, scans) };
+        return;
+    }
+    // SAFETY: Caller upholds slot invariants.
+    unsafe { portable::finish_band_hashers(key, actions, hashers, slot_base, scans) };
 }
 
 /// Combines `2..=4` quadrant hashes into a single domain-separated keyed

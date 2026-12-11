@@ -1189,3 +1189,402 @@ fn test_tile_hash_cross_arch_aes_golden_vectors() {
         );
     }
 }
+
+/// Verifies that incremental row-major [`RowTileHasher`] streaming
+/// (`process_band_row`, `copy_and_absorb_band_rows`, and `finish_band_hashers`)
+/// produces bit-identical 128-bit digests, [`RectScanMeta`], and raw shadow
+/// bytes to [`hash_rect_from_shadow`] across every supported backend
+/// (`Portable`, `X86Aes`, `X86Vaes`, `Aarch64Aes`) and Miri.
+#[test]
+fn test_row_tile_hasher_streaming_parity() {
+    let key = TileHashKey::from_seed(0x9876_5432_10FE_DCBA);
+
+    let shapes: &[(usize, usize)] = if cfg!(miri) {
+        &[(7usize, 4usize), (129, 6)]
+    } else {
+        &[(1, 1), (7, 8), (63, 19), (128, 128), (129, 17), (300, 32)]
+    };
+
+    for backend in Backend::all_supported() {
+        for &(width, ch) in shapes {
+            let stride = (width + 3) * 4;
+            let y0 = 2usize;
+            let total_h = y0 + ch + 1;
+            let n_qx = width.div_ceil(SUBTILE_W);
+
+            for has_alpha in [false, true] {
+                // Build a mixed source frame: Q0 non-solid, Q1 solid opaque,
+                // Q2 solid translucent (or garbage-X when `!has_alpha`).
+                let mut src = vec![0xAAu8; total_h * stride];
+                fill_pseudo_random(&mut src, (width as u64) * 97 + ch as u64);
+                if n_qx >= 2 {
+                    let cw1 = (width - SUBTILE_W).min(SUBTILE_W);
+                    for ry in 0..ch {
+                        for rx in 0..cw1 {
+                            let off = (y0 + ry) * stride + (SUBTILE_W + rx) * 4;
+                            src[off..off + 4].copy_from_slice(&[0x12, 0x34, 0x56, 0xFF]);
+                        }
+                    }
+                }
+                if n_qx >= 3 {
+                    let cw2 = (width - 2 * SUBTILE_W).min(SUBTILE_W);
+                    for ry in 0..ch {
+                        for rx in 0..cw2 {
+                            let off = (y0 + ry) * stride + (2 * SUBTILE_W + rx) * 4;
+                            src[off] = 0x77;
+                            src[off + 1] = 0x88;
+                            src[off + 2] = 0x99;
+                            src[off + 3] = if has_alpha {
+                                0x80
+                            } else {
+                                ((ry * 13 + rx * 7) & 0xFF) as u8
+                            };
+                        }
+                    }
+                }
+
+                // Reference hashes over `src` directly.
+                let mut expected = Vec::with_capacity(n_qx);
+                for qx in 0..n_qx {
+                    let x0 = qx * SUBTILE_W;
+                    let cw = (width - x0).min(SUBTILE_W);
+                    let qrect = TileRect {
+                        x: x0 as u32,
+                        y: y0 as u32,
+                        w: cw as u32,
+                        h: ch as u32,
+                    };
+                    // SAFETY: `qrect` lies strictly within `src`.
+                    let res = if has_alpha {
+                        unsafe { backend.hash_shadow::<true>(&key, src.as_ptr(), stride, qrect) }
+                    } else {
+                        unsafe { backend.hash_shadow::<false>(&key, src.as_ptr(), stride, qrect) }
+                    };
+                    expected.push(res);
+                }
+
+                // Test transitions: start at row 0, mid-band, or last row,
+                // escalating to `CopyAndAbsorb` at `start_ry`, mid, or never.
+                let start_rows = [0usize, ch / 2, ch - 1];
+                for &start_ry in &start_rows {
+                    for &escalate_full in &[false, true] {
+                        let full_ry = if escalate_full {
+                            (start_ry + 1).min(ch - 1)
+                        } else {
+                            ch
+                        };
+                        let mut shadow = vec![0x55u8; total_h * stride];
+                        // Pre-populate rows `0..=start_ry` in shadow.
+                        for ry in 0..=start_ry {
+                            let off = (y0 + ry) * stride;
+                            shadow[off..off + width * 4]
+                                .copy_from_slice(&src[off..off + width * 4]);
+                        }
+                        let mut actions = vec![
+                            if escalate_full && start_ry == full_ry {
+                                BandRowAction::StartFull
+                            } else {
+                                BandRowAction::StartAbsorb
+                            };
+                            n_qx
+                        ];
+                        let mut hashers = vec![MaybeUninit::<RowTileHasher>::uninit(); n_qx];
+
+                        let run_row = |y: usize,
+                                       acts: &mut [BandRowAction],
+                                       hs: &mut [MaybeUninit<RowTileHasher>],
+                                       sh: &mut [u8]| {
+                            match backend {
+                                Backend::Portable => unsafe {
+                                    if has_alpha {
+                                        portable::process_band_row::<true>(
+                                            &key,
+                                            src.as_ptr(),
+                                            sh.as_mut_ptr(),
+                                            stride,
+                                            width,
+                                            y0,
+                                            ch,
+                                            y,
+                                            acts,
+                                            hs,
+                                        );
+                                    } else {
+                                        portable::process_band_row::<false>(
+                                            &key,
+                                            src.as_ptr(),
+                                            sh.as_mut_ptr(),
+                                            stride,
+                                            width,
+                                            y0,
+                                            ch,
+                                            y,
+                                            acts,
+                                            hs,
+                                        );
+                                    }
+                                },
+                                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                                Backend::X86Aes => unsafe {
+                                    if has_alpha {
+                                        x86_aes::process_band_row::<true>(
+                                            &key,
+                                            src.as_ptr(),
+                                            sh.as_mut_ptr(),
+                                            stride,
+                                            width,
+                                            y0,
+                                            ch,
+                                            y,
+                                            acts,
+                                            hs,
+                                        );
+                                    } else {
+                                        x86_aes::process_band_row::<false>(
+                                            &key,
+                                            src.as_ptr(),
+                                            sh.as_mut_ptr(),
+                                            stride,
+                                            width,
+                                            y0,
+                                            ch,
+                                            y,
+                                            acts,
+                                            hs,
+                                        );
+                                    }
+                                },
+                                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                                Backend::X86Vaes => unsafe {
+                                    if has_alpha {
+                                        x86_vaes::process_band_row::<true>(
+                                            &key,
+                                            src.as_ptr(),
+                                            sh.as_mut_ptr(),
+                                            stride,
+                                            width,
+                                            y0,
+                                            ch,
+                                            y,
+                                            acts,
+                                            hs,
+                                        );
+                                    } else {
+                                        x86_vaes::process_band_row::<false>(
+                                            &key,
+                                            src.as_ptr(),
+                                            sh.as_mut_ptr(),
+                                            stride,
+                                            width,
+                                            y0,
+                                            ch,
+                                            y,
+                                            acts,
+                                            hs,
+                                        );
+                                    }
+                                },
+                                #[cfg(all(target_arch = "aarch64", not(miri)))]
+                                Backend::Aarch64Aes => unsafe {
+                                    if has_alpha {
+                                        aarch64_aes::process_band_row::<true>(
+                                            &key,
+                                            src.as_ptr(),
+                                            sh.as_mut_ptr(),
+                                            stride,
+                                            width,
+                                            y0,
+                                            ch,
+                                            y,
+                                            acts,
+                                            hs,
+                                        );
+                                    } else {
+                                        aarch64_aes::process_band_row::<false>(
+                                            &key,
+                                            src.as_ptr(),
+                                            sh.as_mut_ptr(),
+                                            stride,
+                                            width,
+                                            y0,
+                                            ch,
+                                            y,
+                                            acts,
+                                            hs,
+                                        );
+                                    }
+                                },
+                            }
+                        };
+
+                        run_row(y0 + start_ry, &mut actions, &mut hashers, &mut shadow);
+
+                        let mut ry = start_ry + 1;
+                        while ry < ch {
+                            if escalate_full && ry > full_ry {
+                                // Exercise `copy_and_absorb_band_rows` for the remaining tail.
+                                match backend {
+                                    Backend::Portable => unsafe {
+                                        if has_alpha {
+                                            portable::copy_and_absorb_band_rows::<true>(
+                                                &key,
+                                                src.as_ptr(),
+                                                shadow.as_mut_ptr(),
+                                                stride,
+                                                width,
+                                                y0 + ry,
+                                                y0 + ch,
+                                                &mut hashers,
+                                            );
+                                        } else {
+                                            portable::copy_and_absorb_band_rows::<false>(
+                                                &key,
+                                                src.as_ptr(),
+                                                shadow.as_mut_ptr(),
+                                                stride,
+                                                width,
+                                                y0 + ry,
+                                                y0 + ch,
+                                                &mut hashers,
+                                            );
+                                        }
+                                    },
+                                    #[cfg(all(target_arch = "x86_64", not(miri)))]
+                                    Backend::X86Aes => unsafe {
+                                        if has_alpha {
+                                            x86_aes::copy_and_absorb_band_rows::<true>(
+                                                &key,
+                                                src.as_ptr(),
+                                                shadow.as_mut_ptr(),
+                                                stride,
+                                                width,
+                                                y0 + ry,
+                                                y0 + ch,
+                                                &mut hashers,
+                                            );
+                                        } else {
+                                            x86_aes::copy_and_absorb_band_rows::<false>(
+                                                &key,
+                                                src.as_ptr(),
+                                                shadow.as_mut_ptr(),
+                                                stride,
+                                                width,
+                                                y0 + ry,
+                                                y0 + ch,
+                                                &mut hashers,
+                                            );
+                                        }
+                                    },
+                                    #[cfg(all(target_arch = "x86_64", not(miri)))]
+                                    Backend::X86Vaes => unsafe {
+                                        if has_alpha {
+                                            x86_vaes::copy_and_absorb_band_rows::<true>(
+                                                &key,
+                                                src.as_ptr(),
+                                                shadow.as_mut_ptr(),
+                                                stride,
+                                                width,
+                                                y0 + ry,
+                                                y0 + ch,
+                                                &mut hashers,
+                                            );
+                                        } else {
+                                            x86_vaes::copy_and_absorb_band_rows::<false>(
+                                                &key,
+                                                src.as_ptr(),
+                                                shadow.as_mut_ptr(),
+                                                stride,
+                                                width,
+                                                y0 + ry,
+                                                y0 + ch,
+                                                &mut hashers,
+                                            );
+                                        }
+                                    },
+                                    #[cfg(all(target_arch = "aarch64", not(miri)))]
+                                    Backend::Aarch64Aes => unsafe {
+                                        if has_alpha {
+                                            aarch64_aes::copy_and_absorb_band_rows::<true>(
+                                                &key,
+                                                src.as_ptr(),
+                                                shadow.as_mut_ptr(),
+                                                stride,
+                                                width,
+                                                y0 + ry,
+                                                y0 + ch,
+                                                &mut hashers,
+                                            );
+                                        } else {
+                                            aarch64_aes::copy_and_absorb_band_rows::<false>(
+                                                &key,
+                                                src.as_ptr(),
+                                                shadow.as_mut_ptr(),
+                                                stride,
+                                                width,
+                                                y0 + ry,
+                                                y0 + ch,
+                                                &mut hashers,
+                                            );
+                                        }
+                                    },
+                                }
+                                break;
+                            }
+                            if ry <= full_ry {
+                                let off = (y0 + ry) * stride;
+                                shadow[off..off + width * 4]
+                                    .copy_from_slice(&src[off..off + width * 4]);
+                                if escalate_full && ry == full_ry {
+                                    actions.fill(BandRowAction::AbsorbShadowThenFull);
+                                }
+                            }
+                            run_row(y0 + ry, &mut actions, &mut hashers, &mut shadow);
+                            ry += 1;
+                        }
+
+                        let mut scans = SlotScans::new(n_qx, key);
+                        match backend {
+                            Backend::Portable => unsafe {
+                                portable::finish_band_hashers(&key, &actions, &hashers, 0, &scans);
+                            },
+                            #[cfg(all(target_arch = "x86_64", not(miri)))]
+                            Backend::X86Aes => unsafe {
+                                x86_aes::finish_band_hashers(&key, &actions, &hashers, 0, &scans);
+                            },
+                            #[cfg(all(target_arch = "x86_64", not(miri)))]
+                            Backend::X86Vaes => unsafe {
+                                x86_vaes::finish_band_hashers(&key, &actions, &hashers, 0, &scans);
+                            },
+                            #[cfg(all(target_arch = "aarch64", not(miri)))]
+                            Backend::Aarch64Aes => unsafe {
+                                aarch64_aes::finish_band_hashers(
+                                    &key, &actions, &hashers, 0, &scans,
+                                );
+                            },
+                        }
+
+                        let scans_slice = scans.as_slice();
+                        for (qx, &exp) in expected.iter().enumerate() {
+                            let got = scans_slice[qx];
+                            assert_eq!(
+                                got,
+                                exp,
+                                "{}: RowTileHasher mismatch {width}x{ch} qx={qx} has_alpha={has_alpha} start_ry={start_ry} full={escalate_full}",
+                                backend.name()
+                            );
+                        }
+                        for r in 0..ch {
+                            let off = (y0 + r) * stride;
+                            assert_eq!(
+                                &shadow[off..off + width * 4],
+                                &src[off..off + width * 4],
+                                "{}: shadow copy mismatch {width}x{ch} ry={r}",
+                                backend.name()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
