@@ -447,10 +447,11 @@ impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, KeyboardShortcutsInhibitorProxyDa
             _ => return,
         };
         let changed = if active {
+            let locked = state.is_session_locked();
             state.keyboard_shortcuts_inhibit.on_host_active(
                 data.surface,
                 &data.seat_id,
-                false,
+                locked,
                 |host| host.matches(proxy),
             )
         } else {

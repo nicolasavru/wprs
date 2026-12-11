@@ -147,6 +147,7 @@ pub enum Event {
     Heartbeat {
         seq: u64,
     },
+    SessionLocked(bool),
 }
 
 const CHANNEL_SIZE: usize = 1024;

@@ -49,6 +49,7 @@ use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel as client_xdg_toplevel;
 use wprs::client::ClientOptions;
 use wprs::client::HOST_FRAME_WITHHELD_THRESHOLD;
+use wprs::client::HeartbeatTickAction;
 use wprs::selection::DataControlProtocol;
 use wprs::serialization::geometry::Rectangle as WireRectangle;
 use wprs::serialization::wayland::BufferFormat;
@@ -187,6 +188,7 @@ fn map_initial_toplevel(
     height: i32,
     pixels: &[u8],
 ) -> (AppToplevel, AppShmBuffer) {
+    let host_idx = h.host.toplevel_count();
     let toplevel = h.app.create_toplevel(title, app_id, decoration_mode);
     let xdg_id = toplevel.xdg_surface.id();
     h.pump_until(DEFAULT_TIMEOUT, "initial toplevel configure", |h| {
@@ -218,9 +220,9 @@ fn map_initial_toplevel(
     h.app.flush();
 
     h.pump_until(DEFAULT_TIMEOUT, "initial toplevel buffer on host", |h| {
-        h.host.toplevel_count() >= 1
+        h.host.toplevel_count() > host_idx
             && h.host
-                .toplevel_buffer(0)
+                .toplevel_buffer(host_idx)
                 .is_some_and(|snap| snap.commit_count >= 1)
     });
     (toplevel, buf)
@@ -11725,4 +11727,387 @@ fn e2e_withheld_host_frame_callback_pauses_and_resumes_on_frame_done() {
     );
     drop(buf2);
     drop(buf3);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_lock_screen_pauses_all_surfaces_blocks_clipboard_and_resumes_on_unlock() {
+    const MIME_UTF8: &str = "text/plain;charset=utf-8";
+    const KEY_A: u32 = 30;
+    const INITIAL_SECRET: &[u8] = b"top-secret-local-clipboard";
+    const UPDATED_SECRET: &[u8] = b"updated-secret-while-locked";
+
+    let mut h = E2eHarness::with_default_options("lock-screen-pause");
+
+    // 1. Map two toplevels (`win_visible`, `win_suspended`), suspend the second,
+    //    focus the first, and advertise a local host clipboard secret.
+    let vis_frame1 = make_pattern_frame(320, 240, 31);
+    let (win_visible, _vis_buf1) = map_initial_toplevel(
+        &mut h,
+        "Visible Window",
+        "org.wprs.e2e.lock.visible",
+        None,
+        320,
+        240,
+        &vis_frame1,
+    );
+    let susp_frame1 = make_pattern_frame(320, 240, 37);
+    let (win_suspended, _susp_buf1) = map_initial_toplevel(
+        &mut h,
+        "Suspended Window",
+        "org.wprs.e2e.lock.suspended",
+        None,
+        320,
+        240,
+        &susp_frame1,
+    );
+    assert_eq!(h.host.toplevel_count(), 2);
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Visible Frame 1 missing.")
+            .pixels,
+        vis_frame1,
+    );
+    assert_eq!(
+        h.host
+            .toplevel_buffer(1)
+            .expect("Suspended Frame 1 missing.")
+            .pixels,
+        susp_frame1,
+    );
+
+    let susp_xdg_id = win_suspended.xdg_surface.id();
+    h.host
+        .send_toplevel_configure(1, Some((320, 240)), &[host_xdg_toplevel::State::Suspended]);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "win_suspended becomes individually paused",
+        |h| {
+            h.server.state().paused_surface_count() == 1
+                && h.app.state.toplevel_configures.iter().any(|cfg| {
+                    cfg.xdg_surface_id == susp_xdg_id
+                        && cfg.states.contains(&client_xdg_toplevel::State::Suspended)
+                })
+        },
+    );
+
+    let vis_app_surface_id = win_visible.surface.id();
+    let vis_host_surface = h.host.toplevel_surface(0);
+    h.host.keyboard_focus(Some(&vis_host_surface));
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app keyboard focus before lock",
+        |h| {
+            h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == vis_app_surface_id
+                )
+            })
+        },
+    );
+
+    h.host
+        .set_host_clipboard(vec![MIME_UTF8.to_string()], INITIAL_SECRET.to_vec());
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives initial host clipboard offer",
+        |h| {
+            h.app
+                .state
+                .selection_offer
+                .as_ref()
+                .is_some_and(|offer| offer.mime_types.iter().any(|m| m == MIME_UTF8))
+        },
+    );
+    let pre_lock_offer = h
+        .app
+        .state
+        .selection_offer
+        .as_ref()
+        .expect("Initial selection offer must exist.")
+        .offer
+        .clone();
+    let mut pre_lock_reader = h.app.receive_selection_offer(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(&mut pre_lock_reader, "pre-lock host clipboard paste"),
+        INITIAL_SECRET,
+    );
+
+    // 2. Lock the host session (`logind` Lock / `LockedHint = true`): `wprsd`
+    //    marks the session locked, clears host clipboard offer, and pauses all
+    //    existing and newly created surfaces while keeping heartbeats alive.
+    h.client
+        .as_mut()
+        .expect("wprsc must be connected.")
+        .state
+        .set_session_locked(true);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd locks session and clears host clipboard offer",
+        |h| h.server.state().is_session_locked() && h.app.state.selection_offer.is_none(),
+    );
+    assert_eq!(
+        h.server.state().paused_surface_count(),
+        1,
+        "Per-surface paused flag for win_suspended must stay preserved while locked.",
+    );
+
+    // Heartbeat must keep working while locked without false timeout.
+    assert_eq!(
+        h.client
+            .as_mut()
+            .expect("wprsc must be connected.")
+            .state
+            .handle_heartbeat_tick(Instant::now()),
+        HeartbeatTickAction::Continue,
+    );
+
+    // Input events on the host must be suppressed while locked.
+    let key_events_before_lock_input = h.app.state.keyboard_events.len();
+    let ptr_events_before_lock_input = h.app.state.pointer_events.len();
+    h.host.keyboard_key(KEY_A, true);
+    h.host.keyboard_key(KEY_A, false);
+    h.host.pointer_motion(&vis_host_surface, 40.0, 50.0);
+
+    // Commit new frames on `win_visible` and `win_suspended` while locked.
+    let mut vis_frame2 = vis_frame1.clone();
+    patch_ui_rect(
+        &mut vis_frame2,
+        320,
+        24,
+        32,
+        96,
+        64,
+        [0x10, 0xF0, 0x40, 0xFF],
+        [0x30, 0x20, 0xE0, 0xFF],
+    );
+    let vis_buf2 = h
+        .app
+        .create_shm_buffer(320, 240, wl_shm::Format::Argb8888, &vis_frame2);
+    let vis_cb2 = h.app.request_frame(&win_visible.surface);
+    win_visible.surface.attach(Some(&vis_buf2.wl_buffer), 0, 0);
+    win_visible.surface.damage_buffer(24, 32, 96, 64);
+    win_visible.surface.commit();
+
+    let mut susp_frame2 = susp_frame1.clone();
+    patch_ui_rect(
+        &mut susp_frame2,
+        320,
+        40,
+        40,
+        80,
+        60,
+        [0xE0, 0x30, 0x10, 0xFF],
+        [0x20, 0xE0, 0xD0, 0xFF],
+    );
+    let susp_buf2 = h
+        .app
+        .create_shm_buffer(320, 240, wl_shm::Format::Argb8888, &susp_frame2);
+    let susp_cb2 = h.app.request_frame(&win_suspended.surface);
+    win_suspended
+        .surface
+        .attach(Some(&susp_buf2.wl_buffer), 0, 0);
+    win_suspended.surface.damage_buffer(40, 40, 80, 60);
+    win_suspended.surface.commit();
+
+    // Create a brand-new 3rd toplevel while locked and commit its initial frame.
+    let win_new = h
+        .app
+        .create_toplevel("Locked New Window", "org.wprs.e2e.lock.new", None);
+    let new_xdg_id = win_new.xdg_surface.id();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "new toplevel receives initial configure while locked",
+        |h| {
+            h.app
+                .state
+                .toplevel_configures
+                .iter()
+                .any(|cfg| cfg.xdg_surface_id == new_xdg_id)
+        },
+    );
+    let new_init_serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == new_xdg_id)
+        .expect("Initial configure for new toplevel missing.")
+        .serial;
+    let new_frame1 = make_pattern_frame(240, 180, 73);
+    let new_buf1 = h
+        .app
+        .create_shm_buffer(240, 180, wl_shm::Format::Argb8888, &new_frame1);
+    win_new.xdg_surface.ack_configure(new_init_serial);
+    win_new.xdg_surface.set_window_geometry(0, 0, 240, 180);
+    let new_cb1 = h.app.request_frame(&win_new.surface);
+    win_new.surface.attach(Some(&new_buf1.wl_buffer), 0, 0);
+    win_new.surface.damage_buffer(0, 0, 240, 180);
+    win_new.surface.commit();
+    h.app.flush();
+    h.roundtrip_app();
+
+    // Remote app tries to paste using the pre-lock offer while locked -> 0 bytes (clean EOF).
+    let mut locked_paste_reader = h.app.receive_data_offer(&pre_lock_offer, MIME_UTF8);
+    let leaked_before_update = h.read_pipe_to_end(
+        &mut locked_paste_reader,
+        "locked paste attempt returns immediate EOF",
+    );
+    assert!(
+        leaked_before_update.is_empty(),
+        "Zero local clipboard bytes may leak while locked; got {} bytes.",
+        leaked_before_update.len(),
+    );
+
+    // Host updates local clipboard while locked: offer must stay hidden and
+    // zero bytes may leak while locked, while `wprsc` remembers it for unlock.
+    h.host
+        .set_host_clipboard(vec![MIME_UTF8.to_string()], UPDATED_SECRET.to_vec());
+    thread::sleep(Duration::from_millis(25));
+    for _ in 0..8 {
+        h.pump_once();
+    }
+    h.roundtrip_app();
+
+    assert!(
+        h.app.state.selection_offer.is_none(),
+        "Host clipboard update must not be advertised to remote apps while locked.",
+    );
+    let mut locked_paste_reader2 = h.app.receive_data_offer(&pre_lock_offer, MIME_UTF8);
+    let leaked_after_update = h.read_pipe_to_end(
+        &mut locked_paste_reader2,
+        "locked paste attempt after host clipboard change returns EOF",
+    );
+    assert!(
+        leaked_after_update.is_empty(),
+        "Zero updated local clipboard bytes may leak while locked.",
+    );
+
+    // Verify zero wire pixel frames reached MockHost, all frame callbacks stay
+    // withheld, and input stayed suppressed while locked.
+    assert!(
+        !vis_cb2.load(Ordering::Acquire),
+        "win_visible frame callback must remain withheld while locked.",
+    );
+    assert!(
+        !susp_cb2.load(Ordering::Acquire),
+        "win_suspended frame callback must remain withheld while locked.",
+    );
+    assert!(
+        !new_cb1.load(Ordering::Acquire),
+        "win_new frame callback must remain withheld while locked.",
+    );
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("win_visible Frame 1 must remain intact.")
+            .commit_count,
+        1,
+        "Zero new wire frames may reach MockHost for win_visible while locked.",
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, vis_frame1,);
+    assert_eq!(
+        h.host
+            .toplevel_buffer(1)
+            .expect("win_suspended Frame 1 must remain intact.")
+            .commit_count,
+        1,
+        "Zero new wire frames may reach MockHost for win_suspended while locked.",
+    );
+    assert!(
+        h.host.toplevel_buffer(2).is_none(),
+        "Zero pixel frames may reach MockHost for win_new while locked.",
+    );
+    assert_eq!(
+        h.app.state.keyboard_events.len(),
+        key_events_before_lock_input,
+        "New keyboard events must be suppressed while locked.",
+    );
+    assert_eq!(
+        h.app.state.pointer_events.len(),
+        ptr_events_before_lock_input,
+        "New pointer events must be suppressed while locked.",
+    );
+
+    // 3. Unlock the host session: `win_visible` and `win_new` immediately flush
+    //    their latest bit-exact pixels and fire held frame callbacks,
+    //    `win_suspended` STAYS paused, and the latest host clipboard is
+    //    re-advertised and readable.
+    h.client
+        .as_mut()
+        .expect("wprsc must be connected.")
+        .state
+        .set_session_locked(false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "unlock resumes non-suspended surfaces and re-advertises host clipboard",
+        |h| {
+            !h.server.state().is_session_locked()
+                && vis_cb2.load(Ordering::Acquire)
+                && new_cb1.load(Ordering::Acquire)
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|snap| snap.commit_count >= 2)
+                && h.host
+                    .toplevel_buffer(2)
+                    .is_some_and(|snap| snap.commit_count >= 1)
+                && h.app
+                    .state
+                    .selection_offer
+                    .as_ref()
+                    .is_some_and(|offer| offer.mime_types.iter().any(|m| m == MIME_UTF8))
+        },
+    );
+
+    let vis_after = h
+        .host
+        .toplevel_buffer(0)
+        .expect("win_visible Frame 2 missing after unlock.");
+    assert_eq!(vis_after.commit_count, 2);
+    assert_eq!(
+        vis_after.pixels, vis_frame2,
+        "win_visible pixels after unlock must match Frame 2 bit-for-bit.",
+    );
+
+    let new_after = h
+        .host
+        .toplevel_buffer(2)
+        .expect("win_new Frame 1 missing after unlock.");
+    assert_eq!(new_after.commit_count, 1);
+    assert_eq!(
+        new_after.pixels, new_frame1,
+        "win_new pixels after unlock must match Frame 1 bit-for-bit.",
+    );
+
+    // Confirm `win_suspended` stays paused after unlock.
+    thread::sleep(Duration::from_millis(25));
+    for _ in 0..8 {
+        h.pump_once();
+    }
+    h.roundtrip_app();
+    assert_eq!(h.server.state().paused_surface_count(), 1);
+    assert!(
+        !susp_cb2.load(Ordering::Acquire),
+        "win_suspended frame callback must remain withheld after unlock.",
+    );
+    let susp_after = h
+        .host
+        .toplevel_buffer(1)
+        .expect("win_suspended Frame 1 must remain intact.");
+    assert_eq!(susp_after.commit_count, 1);
+    assert_eq!(susp_after.pixels, susp_frame1);
+
+    // Remote app pastes the updated local host clipboard cleanly after unlock.
+    let mut post_unlock_reader = h.app.receive_selection_offer(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(&mut post_unlock_reader, "post-unlock host clipboard paste"),
+        UPDATED_SECRET,
+        "Remote app must read the latest local clipboard bytes after unlock.",
+    );
+
+    drop(vis_buf2);
+    drop(susp_buf2);
+    drop(new_buf1);
 }

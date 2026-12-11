@@ -24,6 +24,10 @@ use crate::serialization::wayland::PointerWarpRequest;
 impl WprsClientState {
     #[instrument(skip_all, level = "debug")]
     pub(super) fn handle_pointer_warp(&mut self, request: PointerWarpRequest) -> Result<()> {
+        if self.is_session_locked() {
+            debug!("Suppressing wp_pointer_warp_v1.warp_pointer while session-locked.");
+            return Ok(());
+        }
         if !request.has_finite_floats() {
             warn!(
                 x = request.position.x,

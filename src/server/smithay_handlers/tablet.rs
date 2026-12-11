@@ -2916,6 +2916,13 @@ impl WprsServerState {
             .on_surface_destroyed(surface_id, surface, &mut emitter);
     }
 
+    pub(crate) fn on_tablet_session_locked(&mut self) {
+        let mut emitter = WaylandTabletEmitter::new(&self.dh);
+        self.tablet_manager_state
+            .registry
+            .on_session_locked(&mut emitter);
+    }
+
     pub(crate) fn on_tablet_disconnected(&mut self) {
         let mut emitter = WaylandTabletEmitter::new(&self.dh);
         self.tablet_manager_state
@@ -2929,7 +2936,7 @@ impl WprsServerState {
             warn!("Ignoring invalid tablet event from wprsc.");
             return Ok(());
         }
-        let session_locked = false;
+        let session_locked = self.session_ref().session_locked;
         match event {
             TabletEvent::TabletAdded { id, descriptor } => {
                 let mut emitter = WaylandTabletEmitter::new(&self.dh);

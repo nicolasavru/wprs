@@ -165,6 +165,7 @@ use crate::serialization::wayland::RawModifiers as SerRawModifiers;
 use crate::serialization::wayland::Output;
 use crate::serialization::wayland::OutputEvent;
 use crate::serialization::wayland::OutputInfo;
+use crate::serialization::wayland::PointerConstraintEvent;
 use crate::serialization::wayland::RepeatInfo as SerRepeatInfo;
 use crate::serialization::wayland::SelectionKind;
 use crate::serialization::wayland::SurfaceEvent;
@@ -659,6 +660,10 @@ impl KeyboardHandler for WprsClientState {
             // `object_bimap` (e.g., racing with destruction or reconnect).
             return;
         };
+        if self.is_session_locked() {
+            self.input.sent_pressed_keys.clear();
+            return;
+        }
 
         let (keycodes, keysyms) = if self.is_input_suppressed(Instant::now()) {
             self.input.sent_pressed_keys.clear();
@@ -834,6 +839,9 @@ impl KeyboardHandler for WprsClientState {
         raw_modifiers: RawModifiers,
         variant: u32,
     ) {
+        if self.is_session_locked() {
+            return;
+        }
         self.serializer
             .writer()
             .send(SendType::Object(Event::KeyboardEvent(
@@ -943,6 +951,7 @@ impl PointerHandler for WprsClientState {
         }
 
         let pointer_id = pointer.id();
+        let locked = self.is_session_locked();
         if let Some((pending_constraints, pending_relative)) =
             self.input.host_pointer_for_mut(&pointer_id).map(|hp| {
                 let constraints = hp.take_pending_constraint_events();
@@ -951,7 +960,9 @@ impl PointerHandler for WprsClientState {
             })
         {
             for constraint_event in pending_constraints {
-                self.send_pointer_constraint_event(constraint_event);
+                if !locked || matches!(constraint_event, PointerConstraintEvent::Inactive { .. }) {
+                    self.send_pointer_constraint_event(constraint_event);
+                }
             }
             for rel_event in pending_relative {
                 self.send_pointer_relative_motion(rel_event);
@@ -986,6 +997,10 @@ impl DataDeviceHandler for WprsClientState {
         }
         // SCTK destroys any previous `drag_offer` when handling `Event::Enter`.
         self.selection.dropped_dnd_offers.clear();
+
+        if self.is_session_locked() {
+            return;
+        }
 
         let data_device = self.input.data_device_for(data_device).unwrap().data();
         let Some(drag_offer) = data_device.drag_offer() else {
@@ -1040,6 +1055,9 @@ impl DataDeviceHandler for WprsClientState {
         x: f64,
         y: f64,
     ) {
+        if self.is_session_locked() {
+            return;
+        }
         let Some((offer_id, _)) = &self.selection.active_dnd_offer else {
             return;
         };
@@ -1095,6 +1113,12 @@ impl DataDeviceHandler for WprsClientState {
         let Some((offer_id, mut offer)) = self.selection.active_dnd_offer.take() else {
             return;
         };
+        if self.is_session_locked() {
+            self.serializer.writer().send(SendType::Object(Event::Data(
+                DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave { offer_id }),
+            )));
+            return;
+        }
         if let Some(updated) = self
             .input
             .data_device_for(data_device)
@@ -1122,6 +1146,9 @@ impl DataOfferHandler for WprsClientState {
         offer: &mut DragOffer,
         actions: DndAction,
     ) {
+        if self.is_session_locked() {
+            return;
+        }
         if let Some(offer_id) = self.selection.dnd_offer_id_for(offer) {
             self.serializer.writer().send(SendType::Object(Event::Data(
                 DataEvent::DestinationEvent(DataDestinationEvent::DnDSourceActions {
@@ -1140,6 +1167,9 @@ impl DataOfferHandler for WprsClientState {
         offer: &mut DragOffer,
         actions: DndAction,
     ) {
+        if self.is_session_locked() {
+            return;
+        }
         if let Some(offer_id) = self.selection.dnd_offer_id_for(offer) {
             self.serializer.writer().send(SendType::Object(Event::Data(
                 DataEvent::DestinationEvent(DataDestinationEvent::DnDActionSelected {
@@ -1160,6 +1190,9 @@ impl DataSourceHandler for WprsClientState {
         source: &WlDataSource,
         mime: Option<String>,
     ) {
+        if self.is_session_locked() {
+            return;
+        }
         if let Some(source_id) = self.selection.dnd_source_id_for(source) {
             self.serializer
                 .writer()
@@ -1181,6 +1214,9 @@ impl DataSourceHandler for WprsClientState {
         mime: String,
         write_pipe: WritePipe,
     ) {
+        if self.is_session_locked() {
+            return;
+        }
         let Some(source_id) = self.selection.dnd_source_id_for(source) else {
             if !self.on_host_source_send_request(
                 SelectionKind::Clipboard,
@@ -1573,14 +1609,19 @@ impl Dispatch<XdgActivationTokenV1, ActivationTokenData> for WprsClientState {
         if !activation.complete_token(data.request_id, proxy) {
             return;
         }
-        let token = sanitize_activation_token(token);
-        if token.is_none() {
-            warn!(
-                request_id = data.request_id,
-                limit = MAX_ACTIVATION_TOKEN_LEN,
-                "Host xdg_activation_token_v1 returned empty, oversized, or invalid token.",
-            );
-        }
+        let token = if state.is_session_locked() {
+            None
+        } else {
+            let sanitized = sanitize_activation_token(token);
+            if sanitized.is_none() {
+                warn!(
+                    request_id = data.request_id,
+                    limit = MAX_ACTIVATION_TOKEN_LEN,
+                    "Host xdg_activation_token_v1 returned empty, oversized, or invalid token.",
+                );
+            }
+            sanitized
+        };
         state
             .serializer
             .writer()

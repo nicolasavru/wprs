@@ -40,11 +40,13 @@ impl WprsClientState {
                     .upsert_create(id, surface, kind, lifetime, region)
                 {
                     UpsertCreateOutcome::Existing { region_changed } => {
-                        if region_changed {
-                            self.apply_host_constraint_region(id, surface)
-                                .location(loc!())?;
+                        if !self.is_session_locked() {
+                            if region_changed {
+                                self.apply_host_constraint_region(id, surface)
+                                    .location(loc!())?;
+                            }
+                            self.materialize_pointer_constraint(id).location(loc!())?;
                         }
-                        self.materialize_pointer_constraint(id).location(loc!())?;
                     },
                     UpsertCreateOutcome::Inserted { replaced } => {
                         if let Some((old_id, was_active)) = replaced {
@@ -55,7 +57,9 @@ impl WprsClientState {
                                 );
                             }
                         }
-                        self.materialize_pointer_constraint(id).location(loc!())?;
+                        if !self.is_session_locked() {
+                            self.materialize_pointer_constraint(id).location(loc!())?;
+                        }
                     },
                 }
             },
@@ -63,8 +67,10 @@ impl WprsClientState {
                 let Some(surface) = self.input.pointer_constraints.set_region(id, region) else {
                     return Ok(());
                 };
-                self.apply_host_constraint_region(id, surface)
-                    .location(loc!())?;
+                if !self.is_session_locked() {
+                    self.apply_host_constraint_region(id, surface)
+                        .location(loc!())?;
+                }
             },
             PointerConstraintRequest::SetCursorPositionHint { id, x, y } => {
                 let Some(surface) = self
@@ -74,7 +80,9 @@ impl WprsClientState {
                 else {
                     return Ok(());
                 };
-                self.apply_host_constraint_cursor_hint(id, surface, x, y);
+                if !self.is_session_locked() {
+                    self.apply_host_constraint_cursor_hint(id, surface, x, y);
+                }
             },
             PointerConstraintRequest::Destroy { id } => {
                 let _ = self.input.pointer_constraints.destroy(id);

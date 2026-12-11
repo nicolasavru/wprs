@@ -627,8 +627,12 @@ impl WprsServerState {
 
     #[instrument(skip_all, level = "debug")]
     pub(crate) fn handle_text_input_event(&mut self, event: TextInputEvent) {
+        let session_locked = self.session_ref().session_locked;
         match event {
             TextInputEvent::Enter { surface } => {
+                if session_locked {
+                    return;
+                }
                 let Some(wl_surface) = self.resolve_live_client_surface(surface) else {
                     warn!(
                         client = surface.client.0,
@@ -668,7 +672,7 @@ impl WprsServerState {
                 let Some(resource) = self
                     .text_input_manager_state
                     .registry
-                    .on_host_done(&done, false)
+                    .on_host_done(&done, session_locked)
                 else {
                     return;
                 };
@@ -836,7 +840,9 @@ impl Dispatch<ZwpTextInputV3, TextInputResourceData> for WprsServerState {
                     .set_cursor_rectangle(id, Rectangle::new(x, y, width, height));
             },
             zwp_text_input_v3::Request::Commit => {
-                let can_forward = state.active_session().is_some();
+                let can_forward = state
+                    .active_session()
+                    .is_some_and(|session| !session.session_locked);
                 if let Some(req) = state
                     .text_input_manager_state
                     .registry

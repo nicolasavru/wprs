@@ -278,10 +278,13 @@ impl Dispatch<XdgActivationV1, ()> for WprsServerState {
                     );
                     return;
                 }
-                if !state.is_connected() {
+                if state
+                    .active_session()
+                    .is_none_or(|session| session.session_locked)
+                {
                     debug!(
                         surface = client_surface.surface.0,
-                        "Suppressing xdg_activation_v1.activate while detached.",
+                        "Suppressing xdg_activation_v1.activate while detached or session-locked.",
                     );
                     return;
                 }
@@ -359,7 +362,10 @@ impl Dispatch<XdgActivationTokenV1, XdgActivationTokenData> for WprsServerState 
                     )
                 };
 
-                if !state.is_connected() {
+                let send_to_host = state
+                    .active_session()
+                    .is_some_and(|session| !session.session_locked);
+                if !send_to_host {
                     let fallback = state.activation_manager_state.mint_immediate_fallback();
                     if resource.is_alive() {
                         resource.done(fallback);

@@ -573,6 +573,9 @@ impl WprsServerState {
     }
 
     pub(crate) fn flush_pending_xdg_toplevel_drag_attach(&mut self, surface_id: WlSurfaceId) {
+        if self.is_session_locked() {
+            return;
+        }
         if let Some((source_id, offset, target)) = self
             .xdg_toplevel_drag_state
             .registry
@@ -743,7 +746,9 @@ impl Dispatch<XdgToplevelDragV1, XdgToplevelDragResourceData> for WprsServerStat
                         );
                     },
                     AttachOutcome::Forward { source_id } => {
-                        state.send_toplevel_drag_attach(source_id, client_surface, offset);
+                        if !state.is_session_locked() {
+                            state.send_toplevel_drag_attach(source_id, client_surface, offset);
+                        }
                     },
                 }
             },

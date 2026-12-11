@@ -28,13 +28,17 @@ impl WprsClientState {
                 commit_serial,
                 action,
             } => {
+                let locked = self.is_session_locked();
+                if locked {
+                    return Ok(());
+                }
                 if let Some(host_ti) = self.input.seat_objects.iter_mut().find_map(|seat_obj| {
                     seat_obj
                         .text_input
                         .as_mut()
                         .filter(|ti| ti.forwarded_surface() == Some(surface))
                 }) {
-                    host_ti.apply_remote_commit(id, surface, commit_serial, action, false);
+                    host_ti.apply_remote_commit(id, surface, commit_serial, action, locked);
                 }
             },
             TextInputRequest::Deactivate { id } => {
