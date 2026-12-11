@@ -15,7 +15,6 @@
 //! Drag-and-drop and clipboard/primary selection request handlers.
 
 use std::os::fd::OwnedFd;
-use std::sync::atomic::Ordering;
 
 use smithay_client_toolkit::data_device_manager::data_offer;
 use smithay_client_toolkit::reexports::client::Proxy;
@@ -157,7 +156,10 @@ impl WprsClientState {
                 transfer_id,
                 mime_type,
             } => {
-                let writer = self.serializer.writer().into_inner();
+                let writer = self.serializer.writer();
+                let Some(conn_id) = writer.active_conn_id() else {
+                    return Ok(());
+                };
                 let read_fd = self
                     .selection
                     .coordinator
@@ -180,15 +182,13 @@ impl WprsClientState {
                                 eof = chunk.eof,
                                 "Streaming selection chunk to server."
                             );
-                            if !writer.actually_send.load(Ordering::Acquire) {
-                                return false;
-                            }
-                            writer
-                                .send(SendType::Object(Event::Selection(SelectionMessage::Data {
+                            writer.send_on_connection(
+                                conn_id,
+                                SendType::Object(Event::Selection(SelectionMessage::Data {
                                     transfer_id,
                                     chunk,
-                                })))
-                                .is_ok()
+                                })),
+                            )
                         });
                 } else {
                     debug!(
@@ -198,10 +198,13 @@ impl WprsClientState {
                         locked = self.is_session_locked(),
                         "Rejecting selection read with immediate EOF."
                     );
-                    _ = writer.send(SendType::Object(Event::Selection(SelectionMessage::Data {
-                        transfer_id,
-                        chunk: DataToTransfer::empty_eof(),
-                    })));
+                    writer.send_on_connection(
+                        conn_id,
+                        SendType::Object(Event::Selection(SelectionMessage::Data {
+                            transfer_id,
+                            chunk: DataToTransfer::empty_eof(),
+                        })),
+                    );
                 }
             },
             SelectionMessage::Data { transfer_id, chunk } => {
@@ -384,7 +387,10 @@ impl WprsClientState {
                 mime_type,
                 transfer_id,
             }) => {
-                let writer = self.serializer.writer().into_inner();
+                let writer = self.serializer.writer();
+                let Some(conn_id) = writer.active_conn_id() else {
+                    return Ok(());
+                };
                 let read_fd = (!self.is_session_locked())
                     .then(|| self.selection.dnd_offer_by_id(offer_id))
                     .flatten()
@@ -406,15 +412,13 @@ impl WprsClientState {
                                 eof = chunk.eof,
                                 "Streaming DnD chunk to server."
                             );
-                            if !writer.actually_send.load(Ordering::Acquire) {
-                                return false;
-                            }
-                            writer
-                                .send(SendType::Object(Event::Data(DataEvent::TransferData(
+                            writer.send_on_connection(
+                                conn_id,
+                                SendType::Object(Event::Data(DataEvent::TransferData(
                                     transfer_id,
                                     chunk,
-                                ))))
-                                .is_ok()
+                                ))),
+                            )
                         });
                 } else {
                     debug!(
@@ -423,10 +427,13 @@ impl WprsClientState {
                         locked = self.is_session_locked(),
                         "Rejecting DnD read with immediate EOF."
                     );
-                    _ = writer.send(SendType::Object(Event::Data(DataEvent::TransferData(
-                        transfer_id,
-                        DataToTransfer::empty_eof(),
-                    ))));
+                    writer.send_on_connection(
+                        conn_id,
+                        SendType::Object(Event::Data(DataEvent::TransferData(
+                            transfer_id,
+                            DataToTransfer::empty_eof(),
+                        ))),
+                    );
                 }
             },
             DataRequest::DestinationRequest(DataDestinationRequest::DnDSetDestinationActions {

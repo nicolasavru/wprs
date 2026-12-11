@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
+use crossbeam_channel::TryRecvError;
+
 use super::*;
 
 #[test]
@@ -42,15 +46,17 @@ fn test_server_accept_and_reconnect_teardown() {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let msg = reader.recv().unwrap();
+    let (c1, msg) = reader.recv().unwrap();
     assert!(matches!(msg, RecvType::Connected));
+    assert!(!server.other_end_connected());
+    assert!(server.activate_connection(c1));
     assert!(server.other_end_connected());
 
     // Drain the initial handshake version frame, then exercise server
     // `write_loop` framing + per-message `flush()`.
     assert_eq!(Version::framed_read(&mut stream).unwrap(), Version::new());
     let expected_req = Request::ClientDisconnected(ClientId(7));
-    server.writer().send(SendType::Object(expected_req.clone()));
+    assert!(server.writer().send(SendType::Object(expected_req.clone())));
     assert_eq!(
         MessageType::framed_read(&mut stream).unwrap(),
         MessageType::Object
@@ -67,12 +73,15 @@ fn test_server_accept_and_reconnect_teardown() {
     // Dropping `stream` ends `read_loop` and tears down `write_loop`,
     // emitting `Disconnected` before `accept_loop` accepts a reconnect.
     drop(stream);
-    let disc = reader.recv().unwrap();
+    let (disc_c1, disc) = reader.recv().unwrap();
+    assert_eq!(disc_c1, c1);
     assert!(matches!(disc, RecvType::Disconnected));
 
     let mut stream2 = UnixStream::connect(&sock_path).unwrap();
-    let msg2 = reader.recv().unwrap();
+    let (c2, msg2) = reader.recv().unwrap();
+    assert!(c2 > c1);
     assert!(matches!(msg2, RecvType::Connected));
+    assert!(server.activate_connection(c2));
     assert!(server.other_end_connected());
 
     Version::new().framed_write(&mut stream2).unwrap();
@@ -86,7 +95,8 @@ fn test_server_accept_and_reconnect_teardown() {
     let shards = compressor.compress(NonZeroUsize::new(1).unwrap(), serialized_event);
     shards.framed_write(&mut stream2).unwrap();
 
-    let event_msg = reader.recv().unwrap();
+    let (ev_c2, event_msg) = reader.recv().unwrap();
+    assert_eq!(ev_c2, c2);
     assert!(matches!(event_msg, RecvType::Object(ev) if ev == expected_event));
 
     // Force-disconnecting an active silent peer (`stream2` still open) via
@@ -95,16 +105,100 @@ fn test_server_accept_and_reconnect_teardown() {
     assert!(server.disconnect_active_connection());
     assert!(!server.disconnect_active_connection());
     assert!(!server.other_end_connected());
-    let disc2 = reader.recv().unwrap();
+    let (disc_c2, disc2) = reader.recv().unwrap();
+    assert_eq!(disc_c2, c2);
     assert!(matches!(disc2, RecvType::Disconnected));
 
     let stream3 = UnixStream::connect(&sock_path).unwrap();
-    let msg3 = reader.recv().unwrap();
+    let (c3, msg3) = reader.recv().unwrap();
+    assert!(c3 > c2);
     assert!(matches!(msg3, RecvType::Connected));
 
     drop(stream2);
     drop(stream3);
     _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+fn test_connection_slot_session_gating() {
+    let slot: Arc<ConnectionSlot<SendType<u32>>> = ConnectionSlot::new_server();
+    let writer = SerializerWriter(slot.clone());
+
+    // 1. Detached server discards sends and reports disconnected.
+    assert!(!slot.is_connected());
+    assert!(!slot.is_active_connection(1));
+    assert_eq!(writer.active_conn_id(), None);
+    assert!(!writer.send(SendType::Object(10)));
+
+    // 2. Pending session keeps `is_connected() == false` and discards pre-activation sends.
+    let (tx1, rx1) = crossbeam_channel::unbounded();
+    let c1 = slot.begin_connection(tx1, None);
+    assert_eq!(c1, 1);
+    assert!(!slot.is_connected());
+    assert!(!slot.is_active_connection(c1));
+    assert_eq!(writer.active_conn_id(), None);
+    assert!(!writer.send(SendType::Object(20)));
+    assert!(matches!(rx1.try_recv(), Err(TryRecvError::Empty)));
+
+    // 3. Ending a pending connection before activation drops sender and rejects late activation.
+    slot.end_connection(c1);
+    assert!(matches!(rx1.try_recv(), Err(TryRecvError::Disconnected)));
+    assert!(!slot.activate_connection(c1));
+    assert!(!slot.is_connected());
+
+    // 4. Activating `c2` delivers messages once and rejects duplicate activation.
+    let (tx2, rx2) = crossbeam_channel::unbounded();
+    let c2 = slot.begin_connection(tx2, None);
+    assert_eq!(c2, 2);
+    assert!(slot.activate_connection(c2));
+    assert!(!slot.activate_connection(c2));
+    assert!(slot.is_connected());
+    assert!(slot.is_active_connection(c2));
+    assert_eq!(writer.active_conn_id(), Some(c2));
+    assert!(writer.send(SendType::Object(30)));
+    assert!(matches!(rx2.try_recv(), Ok(SendType::Object(30))));
+    assert!(writer.send_on_connection(c2, SendType::Object(31)));
+    assert!(matches!(rx2.try_recv(), Ok(SendType::Object(31))));
+    assert!(!writer.send_on_connection(c1, SendType::Object(32)));
+    assert!(matches!(rx2.try_recv(), Err(TryRecvError::Empty)));
+
+    // 5. Rapid reconnect `c3` immediately closes `rx2`, ignores stale `c2`
+    // calls, and buffers nothing until `c3` activates.
+    let (tx3, rx3) = crossbeam_channel::unbounded();
+    let c3 = slot.begin_connection(tx3, None);
+    assert_eq!(c3, 3);
+    assert!(!slot.is_connected());
+    assert!(!slot.is_active_connection(c2));
+    assert!(matches!(rx2.try_recv(), Err(TryRecvError::Disconnected)));
+    assert!(!writer.send(SendType::Object(40)));
+    assert!(matches!(rx3.try_recv(), Err(TryRecvError::Empty)));
+    slot.end_connection(c2);
+    assert!(!slot.activate_connection(c2));
+    assert!(slot.activate_connection(c3));
+    assert!(!slot.is_active_connection(c2));
+    slot.end_connection(c2);
+    assert!(slot.is_connected());
+    assert!(slot.is_active_connection(c3));
+    assert!(writer.send(SendType::Object(50)));
+    assert!(matches!(rx3.try_recv(), Ok(SendType::Object(50))));
+
+    // 6. Ending `c3` drops `tx3` and leaves `writer.send` a safe no-op.
+    slot.end_connection(c3);
+    assert!(!slot.is_connected());
+    assert!(!slot.is_active_connection(c3));
+    assert!(matches!(rx3.try_recv(), Err(TryRecvError::Disconnected)));
+    assert!(!writer.send(SendType::Object(60)));
+
+    // 7. Client slot starts active immediately.
+    let (tx_client, rx_client) = crossbeam_channel::unbounded();
+    let client_slot: Arc<ConnectionSlot<SendType<u32>>> =
+        ConnectionSlot::new_client(tx_client, None);
+    let client_writer = SerializerWriter(client_slot.clone());
+    assert!(client_slot.is_connected());
+    assert!(client_slot.is_active_connection(1));
+    assert!(!client_slot.is_active_connection(2));
+    assert!(client_writer.send(SendType::Object(70)));
+    assert!(matches!(rx_client.try_recv(), Ok(SendType::Object(70))));
 }
 
 #[test]

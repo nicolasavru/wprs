@@ -189,6 +189,7 @@ struct IconTestHarness {
     qh: QueueHandle<IconWireClient>,
     client_data: IconWireClient,
     rx: Receiver<SendType<Request>>,
+    conn_id: u64,
 }
 
 impl IconTestHarness {
@@ -196,7 +197,7 @@ impl IconTestHarness {
         let display: Display<WprsServerState> = Display::new().unwrap();
         let mut dh = display.handle();
         let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-        let (serializer, rx) = Serializer::new_test();
+        let serializer = Serializer::new_test_server();
         let mut state = WprsServerState::new(
             dh.clone(),
             event_loop.handle(),
@@ -206,16 +207,18 @@ impl IconTestHarness {
             false,
         )
         .unwrap();
-        if connected {
-            state.handle_event(RecvType::Connected);
+        let (conn_id, rx) = if connected {
+            let (conn_id, rx) = state.serializer.connect_test_client();
+            state.handle_event(conn_id, RecvType::Connected);
+            (conn_id, rx)
         } else {
-            state.serializer.set_other_end_connected(false);
-        }
+            (0, crossbeam_channel::unbounded().1)
+        };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         dh.insert_client(
             server_sock,
-            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(state.serializer.writer())),
         )
         .unwrap();
 
@@ -236,11 +239,25 @@ impl IconTestHarness {
                 ..IconWireClient::default()
             },
             rx,
+            conn_id,
         };
         harness.roundtrip();
         harness.roundtrip();
         harness.drain_requests();
         harness
+    }
+
+    fn connect_wprsc(&mut self) {
+        let (conn_id, rx) = self.state.serializer.connect_test_client();
+        self.conn_id = conn_id;
+        self.rx = rx;
+        self.state.handle_event(conn_id, RecvType::Connected);
+    }
+
+    fn disconnect_wprsc(&mut self) {
+        let conn_id = self.conn_id;
+        self.state.serializer.disconnect_test_client(conn_id);
+        self.state.handle_event(conn_id, RecvType::Disconnected);
     }
 
     fn roundtrip(&mut self) {
@@ -311,10 +328,12 @@ impl IconTestHarness {
     fn configure_toplevel(&mut self, sid: WlSurfaceId) {
         let mut cfg = smithay_client_toolkit::shell::xdg::window::WindowConfigure::default();
         cfg.state = smithay_client_toolkit::reexports::csd_frame::WindowState::ACTIVATED;
-        self.state
-            .handle_event(RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+        self.state.handle_event(
+            self.conn_id,
+            RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
                 ToplevelConfigure::from_sctk_configure(&sid, cfg),
-            ))));
+            ))),
+        );
         self.roundtrip();
     }
 
@@ -371,24 +390,25 @@ fn test_xdg_toplevel_icon_sizes_and_double_buffered_forwarding_wire() {
     );
 
     // Host reports custom preferred sizes; subsequent binds receive them.
-    h.state
-        .handle_event(RecvType::Object(Event::ToplevelIconSizes(vec![
-            24, 48, 24, 0,
-        ])));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::ToplevelIconSizes(vec![24, 48, 24, 0])),
+    );
     h.rebind_toplevel_icon_manager();
     assert!(h.client_data.toplevel_icon_done);
     assert_eq!(h.client_data.toplevel_icon_sizes, vec![24, 48]);
 
     // Host reports empty preferred sizes; subsequent binds receive only `done`.
-    h.state
-        .handle_event(RecvType::Object(Event::ToplevelIconSizes(Vec::new())));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::ToplevelIconSizes(Vec::new())),
+    );
     h.rebind_toplevel_icon_manager();
     assert!(h.client_data.toplevel_icon_done);
     assert!(h.client_data.toplevel_icon_sizes.is_empty());
 
     // Disconnect clears host sizes and falls back to defaults.
-    h.state.serializer.set_other_end_connected(false);
-    h.state.end_session();
+    h.disconnect_wprsc();
     h.rebind_toplevel_icon_manager();
     assert!(h.client_data.toplevel_icon_done);
     assert_eq!(
@@ -398,7 +418,7 @@ fn test_xdg_toplevel_icon_sizes_and_double_buffered_forwarding_wire() {
             .map(|s| s as i32)
             .collect::<Vec<_>>(),
     );
-    h.state.handle_event(RecvType::Connected);
+    h.connect_wprsc();
     h.drain_requests();
 
     // Create a committed, configured toplevel.
@@ -546,7 +566,7 @@ fn test_xdg_toplevel_icon_sizes_and_double_buffered_forwarding_wire() {
     );
 
     // Reconnect replays the stored icon via `sync_surface_tree`.
-    h.state.handle_event(RecvType::Connected);
+    h.connect_wprsc();
     let sync_reqs = h.drain_requests();
     assert!(
         sync_reqs.iter().any(|r| matches!(

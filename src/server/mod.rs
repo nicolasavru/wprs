@@ -41,8 +41,6 @@ use smithay::wayland::alpha_modifier::AlphaModifierState;
 use smithay::wayland::background_effect::BackgroundEffectState;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
-use smithay::wayland::compositor::SurfaceData;
-use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::fixes::FixesState;
@@ -399,6 +397,7 @@ pub(crate) struct ActivePointerGesture {
 /// per-connection surface, input, or transfer state can leak across
 /// `wprsc` reconnects.
 pub(crate) struct ClientSession {
+    pub(crate) conn_id: u64,
     pub(crate) surfaces: HashMap<WlSurfaceId, SessionSurfaceState>,
     pub(crate) sync_tree: SyncTreeTracker,
     pub(crate) frame_backpressure: FrameBackpressure,
@@ -419,8 +418,9 @@ pub(crate) struct ClientSession {
 }
 
 impl ClientSession {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(conn_id: u64) -> Self {
         Self {
+            conn_id,
             surfaces: HashMap::new(),
             sync_tree: SyncTreeTracker::default(),
             frame_backpressure: FrameBackpressure::new(constants::MAX_IN_FLIGHT_FRAMES),
@@ -633,6 +633,12 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
         let surface_obj_id = surface.id();
         state.toplevel_surfaces.remove(&surface_obj_id);
         state.popup_surfaces.remove(&surface_obj_id);
+        if matches!(
+            &state.cursor_status,
+            Some(SmithayCursorImageStatus::Surface(cursor_surface)) if cursor_surface == surface
+        ) {
+            state.cursor_status = None;
+        }
         let was_deferred = state
             .session
             .as_mut()
@@ -843,12 +849,13 @@ impl WprsServerState {
     pub(crate) fn active_session(&self) -> Option<&ClientSession> {
         self.session
             .as_ref()
-            .filter(|_| self.serializer.other_end_connected())
+            .filter(|session| self.serializer.is_active_connection(session.conn_id))
     }
 
     #[inline]
     pub(crate) fn active_session_mut(&mut self) -> Option<&mut ClientSession> {
-        if self.serializer.other_end_connected() {
+        let conn_id = self.session.as_ref()?.conn_id;
+        if self.serializer.is_active_connection(conn_id) {
             self.session.as_mut()
         } else {
             None
@@ -1075,30 +1082,5 @@ impl WprsServerState {
             compositor::add_destruction_hook(surface, surface_destruction_callback);
         }
         Ok(())
-    }
-
-    pub fn for_each_surface<F>(&self, mut processor: F)
-    where
-        F: FnMut(&WlSurface, &SurfaceData),
-    {
-        for surface in self.xdg_shell_state.toplevel_surfaces() {
-            compositor::with_surface_tree_downward(
-                surface.wl_surface(),
-                (),
-                |_, _, _| TraversalAction::DoChildren(()),
-                |surface, surface_data, _| processor(surface, surface_data),
-                |_, _, _| true,
-            );
-        }
-
-        for surface in self.xdg_shell_state.popup_surfaces() {
-            compositor::with_surface_tree_downward(
-                surface.wl_surface(),
-                (),
-                |_, _, _| TraversalAction::DoChildren(()),
-                |surface, surface_data, _| processor(surface, surface_data),
-                |_, _, _| true,
-            )
-        }
     }
 }

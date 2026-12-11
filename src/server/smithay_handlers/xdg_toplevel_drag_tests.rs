@@ -426,6 +426,7 @@ struct ToplevelDragWireHarness {
     _event_loop: EventLoop<'static, WprsServerState>,
     state: WprsServerState,
     rx: crossbeam_channel::Receiver<SendType<Request>>,
+    conn_id: u64,
     conn: Connection,
     queue: EventQueue<DragWireClientData>,
     qh: QueueHandle<DragWireClientData>,
@@ -436,7 +437,7 @@ impl ToplevelDragWireHarness {
     fn new(connected: bool) -> Self {
         let display: Display<WprsServerState> = Display::new().unwrap();
         let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-        let (serializer, rx) = Serializer::new_test();
+        let serializer = Serializer::new_test_server();
         let mut state = WprsServerState::new(
             display.handle(),
             event_loop.handle(),
@@ -446,16 +447,20 @@ impl ToplevelDragWireHarness {
             false,
         )
         .unwrap();
-        if connected {
-            state.handle_event(RecvType::Connected);
-        }
+        let (conn_id, rx) = if connected {
+            let (conn_id, rx) = state.serializer.connect_test_client();
+            state.handle_event(conn_id, RecvType::Connected);
+            (conn_id, rx)
+        } else {
+            (0, crossbeam_channel::unbounded().1)
+        };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         display
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+                Arc::new(ClientState::new(state.serializer.writer())),
             )
             .unwrap();
 
@@ -469,6 +474,7 @@ impl ToplevelDragWireHarness {
             _event_loop: event_loop,
             state,
             rx,
+            conn_id,
             conn,
             queue,
             qh,
@@ -489,9 +495,7 @@ impl ToplevelDragWireHarness {
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(
-                    self.state.serializer.writer().into_inner(),
-                )),
+                Arc::new(ClientState::new(self.state.serializer.writer())),
             )
             .unwrap();
 
@@ -585,8 +589,9 @@ impl ToplevelDragWireHarness {
     }
 
     fn configure_toplevel(&mut self, surface_id: WlSurfaceId) {
-        self.state
-            .handle_event(RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+        self.state.handle_event(
+            self.conn_id,
+            RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
                 ToplevelConfigure {
                     surface_id,
                     new_size: Size { w: None, h: None },
@@ -594,7 +599,8 @@ impl ToplevelDragWireHarness {
                     decoration_mode: DecorationMode::Client,
                     state: WindowState::EMPTY,
                 },
-            ))));
+            ))),
+        );
         self.roundtrip();
     }
 }
@@ -606,8 +612,9 @@ fn establish_pointer_press(
     press_serial: u32,
 ) -> u32 {
     h.client_data.last_button_serial = None;
-    h.state
-        .handle_event(RecvType::Object(Event::PointerFrame(vec![
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::PointerFrame(vec![
             PointerEvent {
                 surface_id,
                 position: (10.0, 10.0).into(),
@@ -623,7 +630,8 @@ fn establish_pointer_press(
                     serial: press_serial,
                 },
             },
-        ])));
+        ])),
+    );
     h.roundtrip();
     h.client_data
         .last_button_serial
@@ -809,12 +817,14 @@ fn test_xdg_toplevel_drag_v1_tab_tear_pre_commit_live_unmap_reattach_and_existin
 
     // Host `DnDDropPerformed` ends the drag so `drag1.destroy()` succeeds cleanly
     // BEFORE `DnDFinished` / `source1.destroy()`.
-    h.state
-        .handle_event(RecvType::Object(Event::Data(DataEvent::SourceEvent(
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Data(DataEvent::SourceEvent(
             DataSourceEvent::DnDDropPerformed {
                 source_id: source_id_1,
             },
-        ))));
+        ))),
+    );
     h.roundtrip();
     assert_eq!(h.client_data.data_source_drop_performed, 1);
 
@@ -822,12 +832,14 @@ fn test_xdg_toplevel_drag_v1_tab_tear_pre_commit_live_unmap_reattach_and_existin
     assert!(h.try_roundtrip().is_none());
     assert_eq!(h.state.xdg_toplevel_drag_state.live_drag_count(), 0);
 
-    h.state
-        .handle_event(RecvType::Object(Event::Data(DataEvent::SourceEvent(
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Data(DataEvent::SourceEvent(
             DataSourceEvent::DnDFinished {
                 source_id: source_id_1,
             },
-        ))));
+        ))),
+    );
     h.roundtrip();
     source1.destroy();
     h.roundtrip();
@@ -868,12 +880,14 @@ fn test_xdg_toplevel_drag_v1_tab_tear_pre_commit_live_unmap_reattach_and_existin
     );
 
     // 3. Host `DnDCancelled` ends the drag so `drag2.destroy()` succeeds cleanly.
-    h.state
-        .handle_event(RecvType::Object(Event::Data(DataEvent::SourceEvent(
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Data(DataEvent::SourceEvent(
             DataSourceEvent::DnDCancelled {
                 source_id: start_drag2.source_id,
             },
-        ))));
+        ))),
+    );
     h.roundtrip();
     assert_eq!(h.client_data.data_source_cancelled, 1);
     drag2.destroy();
@@ -894,7 +908,8 @@ fn test_xdg_toplevel_drag_v1_tab_tear_pre_commit_live_unmap_reattach_and_existin
     let drag4 = drag_mgr_2.get_xdg_toplevel_drag(&source4, &h.qh, ());
     dd.start_drag(Some(&source4), &origin_surf, None, press_serial_4);
     h.roundtrip();
-    h.state.handle_event(RecvType::Disconnected);
+    h.state.serializer.disconnect_test_client(h.conn_id);
+    h.state.handle_event(h.conn_id, RecvType::Disconnected);
     h.roundtrip();
     assert_eq!(h.client_data.data_source_cancelled, 2);
     drag4.destroy();
@@ -998,8 +1013,9 @@ fn test_xdg_toplevel_drag_v1_protocol_errors_and_abrupt_disconnect_wire() {
     // 4. `invalid_source`: `get_xdg_toplevel_drag` AFTER `wl_data_device.start_drag`.
     {
         let (mut c, surf, xdg, tl, sid) = setup_extra_with_toplevel(&mut h);
-        h.state
-            .handle_event(RecvType::Object(Event::PointerFrame(vec![
+        h.state.handle_event(
+            h.conn_id,
+            RecvType::Object(Event::PointerFrame(vec![
                 PointerEvent {
                     surface_id: sid,
                     position: (5.0, 5.0).into(),
@@ -1013,7 +1029,8 @@ fn test_xdg_toplevel_drag_v1_protocol_errors_and_abrupt_disconnect_wire() {
                         serial: 401,
                     },
                 },
-            ])));
+            ])),
+        );
         h.roundtrip_extra(&mut c);
         let serial = c.client_data.last_button_serial.unwrap();
         let ddm = c.client_data.data_device_manager.clone().unwrap();
@@ -1056,8 +1073,9 @@ fn test_xdg_toplevel_drag_v1_protocol_errors_and_abrupt_disconnect_wire() {
     // 6. `ongoing_drag`: destroying `xdg_toplevel_drag_v1` while drag is Active.
     {
         let (mut c, surf, xdg, tl, sid) = setup_extra_with_toplevel(&mut h);
-        h.state
-            .handle_event(RecvType::Object(Event::PointerFrame(vec![
+        h.state.handle_event(
+            h.conn_id,
+            RecvType::Object(Event::PointerFrame(vec![
                 PointerEvent {
                     surface_id: sid,
                     position: (5.0, 5.0).into(),
@@ -1071,7 +1089,8 @@ fn test_xdg_toplevel_drag_v1_protocol_errors_and_abrupt_disconnect_wire() {
                         serial: 501,
                     },
                 },
-            ])));
+            ])),
+        );
         h.roundtrip_extra(&mut c);
         let serial = c.client_data.last_button_serial.unwrap();
         let ddm = c.client_data.data_device_manager.clone().unwrap();
@@ -1093,8 +1112,9 @@ fn test_xdg_toplevel_drag_v1_protocol_errors_and_abrupt_disconnect_wire() {
     // 7. Abrupt client disconnect during an active drag cleans up cleanly.
     {
         let (mut c, surf, xdg, tl, sid) = setup_extra_with_toplevel(&mut h);
-        h.state
-            .handle_event(RecvType::Object(Event::PointerFrame(vec![
+        h.state.handle_event(
+            h.conn_id,
+            RecvType::Object(Event::PointerFrame(vec![
                 PointerEvent {
                     surface_id: sid,
                     position: (5.0, 5.0).into(),
@@ -1108,7 +1128,8 @@ fn test_xdg_toplevel_drag_v1_protocol_errors_and_abrupt_disconnect_wire() {
                         serial: 601,
                     },
                 },
-            ])));
+            ])),
+        );
         h.roundtrip_extra(&mut c);
         let serial = c.client_data.last_button_serial.unwrap();
         let ddm = c.client_data.data_device_manager.clone().unwrap();

@@ -68,7 +68,7 @@ use crate::server::smithay_handlers::ClientState;
 
 #[test]
 fn test_client_session_remove_surface_and_state_isolation() {
-    let mut session = ClientSession::new();
+    let mut session = ClientSession::new(1);
     let s1 = WlSurfaceId(10);
     let s2 = WlSurfaceId(20);
 
@@ -115,7 +115,7 @@ fn test_client_session_remove_surface_and_state_isolation() {
         "clearing all fields must prune the empty SessionSurfaceState entry"
     );
 
-    let fresh = ClientSession::new();
+    let fresh = ClientSession::new(2);
     assert!(fresh.surfaces.is_empty());
     assert!(fresh.pressed_keys.is_empty());
     assert!(fresh.pressed_buttons.is_empty());
@@ -123,7 +123,7 @@ fn test_client_session_remove_surface_and_state_isolation() {
 
 #[test]
 fn test_client_session_is_surface_paused_combines_session_locked_and_surface_paused() {
-    let mut session = ClientSession::new();
+    let mut session = ClientSession::new(1);
     let s_visible = WlSurfaceId(1);
     let s_suspended = WlSurfaceId(2);
     let s_new = WlSurfaceId(3);
@@ -163,7 +163,7 @@ fn test_client_session_is_surface_paused_combines_session_locked_and_surface_pau
 fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
     let display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-    let (serializer, rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
         event_loop.handle(),
@@ -178,10 +178,11 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
     assert!(!state.is_connected());
 
     // Connecting installs a fresh ClientSession and emits Capabilities.
-    state.handle_event(RecvType::Connected);
+    let (c1, rx1) = state.serializer.connect_test_client();
+    state.handle_event(c1, RecvType::Connected);
     assert!(state.is_connected());
     assert!(matches!(
-        rx.try_recv().unwrap(),
+        rx1.try_recv().unwrap(),
         SendType::Object(Request::Capabilities(_))
     ));
 
@@ -196,16 +197,29 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
     };
 
     // Reconnect tears down the previous session atomically before creating a new one.
-    state.handle_event(RecvType::Connected);
+    let (c2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(c2, RecvType::Connected);
     assert!(state.is_connected());
+    assert!(matches!(
+        rx2.try_recv().unwrap(),
+        SendType::Object(Request::Capabilities(_))
+    ));
     let session = state.session_mut();
+    assert_eq!(session.conn_id, c2);
     assert!(session.surfaces.is_empty());
     assert!(session.pressed_keys.is_empty());
     assert!(session.pressed_buttons.is_empty());
     assert_eq!(session.serial_map.get(serial), None);
 
+    // Stale events and stale `Disconnected` from `c1` do not affect `c2`.
+    state.handle_event(c1, RecvType::Object(Event::Heartbeat { seq: 11 }));
+    assert!(rx2.try_recv().is_err());
+    state.handle_event(c1, RecvType::Disconnected);
+    assert!(state.is_connected());
+    assert_eq!(state.active_session().unwrap().conn_id, c2);
+
     // If serializer drops connection, active_session/is_connected immediately report false.
-    state.serializer.set_other_end_connected(false);
+    state.serializer.disconnect_test_client(c2);
     assert!(!state.is_connected());
     state.end_session();
     assert!(state.session.is_none());
@@ -838,7 +852,7 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
         .handle()
         .insert_client(
             server_sock,
-            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(state.serializer.writer())),
         )
         .unwrap();
     let conn = Connection::from_socket(client_sock).unwrap();
@@ -875,9 +889,9 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
 
     // Activate `wprsc` session 1.
     let wprsc1 = UnixStream::connect(&sock_path).unwrap();
-    let msg1 = reader.recv().unwrap();
+    let (c1, msg1) = reader.recv().unwrap();
     assert!(matches!(msg1, RecvType::Connected));
-    state.handle_event(msg1);
+    state.handle_event(c1, msg1);
 
     // Compile a 2-layout keymap where evdev keycode 58 (CapsLock) is remapped
     // to BackSpace so any synthetic keycode-58 injection would immediately show up.
@@ -898,42 +912,53 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
     let ctrl_bit = 1u32 << keymap.mod_get_index(xkb::MOD_NAME_CTRL);
     let alt_bit = 1u32 << keymap.mod_get_index(xkb::MOD_NAME_ALT);
 
-    state.handle_event(RecvType::Object(Event::KeyboardEvent(
-        KeyboardEvent::Keymap(keymap_str.clone()),
-    )));
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Keymap(
+            keymap_str.clone(),
+        ))),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     app.kbd_events.clear();
 
     // 1. Unknown-surface Enter must NOT leak keys into `pressed_keys` or Smithay.
-    state.handle_event(RecvType::Object(Event::KeyboardEvent(
-        KeyboardEvent::Enter {
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Enter {
             serial: 1,
             surface_id: WlSurfaceId(999_999),
             keycodes: vec![59, 14],
             keysyms: Vec::new(),
-        },
-    )));
+        })),
+    );
     assert!(state.active_session().unwrap().pressed_keys.is_empty());
     assert!(state.seat.get_keyboard().unwrap().pressed_keys().is_empty());
 
     // 2. Enter surf_a, verify RepeatInfo::Repeat and RepeatInfo::Disable.
-    state.handle_event(RecvType::Object(Event::KeyboardEvent(
-        KeyboardEvent::Enter {
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Enter {
             serial: 2,
             surface_id: wid_a,
             keycodes: Vec::new(),
             keysyms: Vec::new(),
-        },
-    )));
-    state.handle_event(RecvType::Object(Event::KeyboardEvent(
-        KeyboardEvent::RepeatInfo(RepeatInfo::Repeat {
-            rate: NonZeroU32::new(25).unwrap(),
-            delay: 400,
-        }),
-    )));
-    state.handle_event(RecvType::Object(Event::KeyboardEvent(
-        KeyboardEvent::RepeatInfo(RepeatInfo::Disable),
-    )));
+        })),
+    );
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::RepeatInfo(
+            RepeatInfo::Repeat {
+                rate: NonZeroU32::new(25).unwrap(),
+                delay: 400,
+            },
+        ))),
+    );
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::RepeatInfo(
+            RepeatInfo::Disable,
+        ))),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert!(app.kbd_events.contains(&KbdWireEvent::RepeatInfo {
         rate: 25,
@@ -947,8 +972,9 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
 
     // 3. Modifiers sync updates depressed/locked + layout 1 with ZERO fake
     //    KEY_CAPSLOCK (58) / KEY_NUMLOCK (69) keypresses.
-    state.handle_event(RecvType::Object(Event::KeyboardEvent(
-        KeyboardEvent::Modifiers {
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Modifiers {
             serial: 3,
             raw_modifiers: RawModifiers {
                 depressed: ctrl_bit | alt_bit,
@@ -956,8 +982,8 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
                 locked: caps_bit | num_bit,
             },
             layout_index: 1,
-        },
-    )));
+        })),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert!(
         !app.kbd_events
@@ -978,13 +1004,14 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
     app.kbd_events.clear();
 
     // Clearing back to layout 0 and zero modifiers notifies focused client cleanly.
-    state.handle_event(RecvType::Object(Event::KeyboardEvent(
-        KeyboardEvent::Modifiers {
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Modifiers {
             serial: 4,
             raw_modifiers: RawModifiers::default(),
             layout_index: 0,
-        },
-    )));
+        })),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert!(
         !app.kbd_events
@@ -1010,13 +1037,14 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
         (8, KeyState::Released),
         (9, KeyState::Released),
     ] {
-        state.handle_event(RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(
-            KeyInner {
+        state.handle_event(
+            c1,
+            RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
                 serial,
                 raw_code: 14,
                 state: key_state,
-            },
-        ))));
+            }))),
+        );
     }
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     let key_events: Vec<_> = app
@@ -1052,24 +1080,26 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
     // 5. Enter surf_b while surf_a is still focused (missed Leave) with key 59 held:
     //    surf_a must receive Leave (NOT a spurious Key(14, Pressed)), and surf_b
     //    must receive Enter with ONLY `[14]`, not stale `59`.
-    state.handle_event(RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(
-        KeyInner {
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
             serial: 10,
             raw_code: 59, // KEY_F1
             state: KeyState::Pressed,
-        },
-    ))));
+        }))),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     app.kbd_events.clear();
 
-    state.handle_event(RecvType::Object(Event::KeyboardEvent(
-        KeyboardEvent::Enter {
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Enter {
             serial: 11,
             surface_id: wid_b,
             keycodes: vec![14],
             keysyms: Vec::new(),
-        },
-    )));
+        })),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert!(
         !app.kbd_events
@@ -1092,22 +1122,25 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
     //    LeftShift (42), CapsLock + layout 1, and a pointer button pressed;
     //    reconnecting `wprsc2` must reset all input state and allow clean
     //    re-entry onto the SAME surf_b with working F1 & Backspace.
-    state.handle_event(RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(
-        KeyInner {
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
             serial: 12,
             raw_code: 59,
             state: KeyState::Pressed,
-        },
-    ))));
-    state.handle_event(RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(
-        KeyInner {
+        }))),
+    );
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
             serial: 13,
             raw_code: 42,
             state: KeyState::Pressed,
-        },
-    ))));
-    state.handle_event(RecvType::Object(Event::KeyboardEvent(
-        KeyboardEvent::Modifiers {
+        }))),
+    );
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Modifiers {
             serial: 14,
             raw_modifiers: RawModifiers {
                 depressed: 0,
@@ -1115,23 +1148,26 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
                 locked: caps_bit,
             },
             layout_index: 1,
-        },
-    )));
-    state.handle_event(RecvType::Object(Event::PointerFrame(vec![
-        PointerEvent {
-            surface_id: wid_b,
-            position: (10.0, 20.0).into(),
-            kind: PointerEventKind::Enter { serial: 15 },
-        },
-        PointerEvent {
-            surface_id: wid_b,
-            position: (10.0, 20.0).into(),
-            kind: PointerEventKind::Press {
-                button: 0x110,
-                serial: 16,
+        })),
+    );
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::PointerFrame(vec![
+            PointerEvent {
+                surface_id: wid_b,
+                position: (10.0, 20.0).into(),
+                kind: PointerEventKind::Enter { serial: 15 },
             },
-        },
-    ])));
+            PointerEvent {
+                surface_id: wid_b,
+                position: (10.0, 20.0).into(),
+                kind: PointerEventKind::Press {
+                    button: 0x110,
+                    serial: 16,
+                },
+            },
+        ])),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     app.kbd_events.clear();
     app.pointer_leaves.clear();
@@ -1139,13 +1175,14 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
 
     // Sudden disconnect (no Leave / Release) + reconnect.
     drop(wprsc1);
-    let disc = reader.recv().unwrap();
+    let (disc_c1, disc) = reader.recv().unwrap();
+    assert_eq!(disc_c1, c1);
     assert!(matches!(disc, RecvType::Disconnected));
-    state.handle_event(disc);
+    state.handle_event(disc_c1, disc);
     let wprsc2 = UnixStream::connect(&sock_path).unwrap();
-    let msg2 = reader.recv().unwrap();
+    let (c2, msg2) = reader.recv().unwrap();
     assert!(matches!(msg2, RecvType::Connected));
-    state.handle_event(msg2);
+    state.handle_event(c2, msg2);
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
 
     assert!(
@@ -1168,30 +1205,33 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
 
     // New session sends Keymap + Enter on the SAME surf_b -> must deliver fresh
     // Enter with empty keys and exact F1 (59) & Backspace (14) keycodes.
-    state.handle_event(RecvType::Object(Event::KeyboardEvent(
-        KeyboardEvent::Keymap(keymap_str),
-    )));
-    state.handle_event(RecvType::Object(Event::KeyboardEvent(
-        KeyboardEvent::Enter {
+    state.handle_event(
+        c2,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Keymap(keymap_str))),
+    );
+    state.handle_event(
+        c2,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Enter {
             serial: 20,
             surface_id: wid_b,
             keycodes: Vec::new(),
             keysyms: Vec::new(),
-        },
-    )));
+        })),
+    );
     for (serial, code, key_state) in [
         (21, 59, KeyState::Pressed),
         (22, 59, KeyState::Released),
         (23, 14, KeyState::Pressed),
         (24, 14, KeyState::Released),
     ] {
-        state.handle_event(RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(
-            KeyInner {
+        state.handle_event(
+            c2,
+            RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
                 serial,
                 raw_code: code,
                 state: key_state,
-            },
-        ))));
+            }))),
+        );
     }
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
 
@@ -1264,7 +1304,7 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
         description: Some(format!("Test Output {id}")),
     };
 
-    let (serializer, _rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
     let mut state = WprsServerState::new(
@@ -1276,10 +1316,11 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
         false,
     )
     .unwrap();
-    state.handle_event(RecvType::Connected);
+    let (conn_id, _rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
-    let client_state = Arc::new(ClientState::new(state.serializer.writer().into_inner()));
+    let client_state = Arc::new(ClientState::new(state.serializer.writer()));
     display
         .handle()
         .insert_client(server_sock, client_state)
@@ -1308,10 +1349,13 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     assert_eq!(app.fractional_scales.get(&pid_after), Some(&vec![120]));
 
     // Invalid `0` must be ignored cleanly without populating session state.
-    state.handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
-        surface_id: wid_after,
-        payload: SurfaceEventPayload::PreferredFractionalScale(0),
-    })));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: wid_after,
+            payload: SurfaceEventPayload::PreferredFractionalScale(0),
+        })),
+    );
     assert_eq!(
         state
             .active_session()
@@ -1322,18 +1366,27 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert_eq!(app.fractional_scales.get(&pid_after), Some(&vec![120]));
 
-    state.handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
-        surface_id: wid_after,
-        payload: SurfaceEventPayload::PreferredFractionalScale(150),
-    })));
-    state.handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
-        surface_id: wid_after,
-        payload: SurfaceEventPayload::PreferredFractionalScale(150),
-    })));
-    state.handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
-        surface_id: wid_after,
-        payload: SurfaceEventPayload::PreferredFractionalScale(210),
-    })));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: wid_after,
+            payload: SurfaceEventPayload::PreferredFractionalScale(150),
+        })),
+    );
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: wid_after,
+            payload: SurfaceEventPayload::PreferredFractionalScale(150),
+        })),
+    );
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: wid_after,
+            payload: SurfaceEventPayload::PreferredFractionalScale(210),
+        })),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert_eq!(
         app.fractional_scales.get(&pid_after),
@@ -1348,22 +1401,29 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     let wid_before = server_surface_id(&state, &surf_before);
 
-    state.handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
-        surface_id: wid_before,
-        payload: SurfaceEventPayload::PreferredFractionalScale(180),
-    })));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: wid_before,
+            payload: SurfaceEventPayload::PreferredFractionalScale(180),
+        })),
+    );
     let fs_before = fs_mgr.get_fractional_scale(&surf_before, &qh, pid_before);
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert_eq!(app.fractional_scales.get(&pid_before), Some(&vec![180]));
 
     // Output updates must NOT clobber a host-provided fractional scale.
-    state.handle_event(RecvType::Object(Event::Output(OutputEvent::New(
-        make_output(1, 2),
-    ))));
-    state.handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
-        surface_id: wid_before,
-        payload: SurfaceEventPayload::OutputsChanged(vec![WireOutput { id: 1 }]),
-    })));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Output(OutputEvent::New(make_output(1, 2)))),
+    );
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: wid_before,
+            payload: SurfaceEventPayload::OutputsChanged(vec![WireOutput { id: 1 }]),
+        })),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert_eq!(app.fractional_scales.get(&pid_before), Some(&vec![180]));
 
@@ -1378,16 +1438,21 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     let wid_fallback = server_surface_id(&state, &surf_fallback);
     assert_eq!(app.fractional_scales.get(&pid_fallback), Some(&vec![120]));
 
-    state.handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
-        surface_id: wid_fallback,
-        payload: SurfaceEventPayload::OutputsChanged(vec![WireOutput { id: 1 }]),
-    })));
-    state.handle_event(RecvType::Object(Event::Output(OutputEvent::Update(
-        make_output(1, 3),
-    ))));
-    state.handle_event(RecvType::Object(Event::Output(OutputEvent::Destroy(
-        make_output(1, 3),
-    ))));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: wid_fallback,
+            payload: SurfaceEventPayload::OutputsChanged(vec![WireOutput { id: 1 }]),
+        })),
+    );
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Output(OutputEvent::Update(make_output(1, 3)))),
+    );
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Output(OutputEvent::Destroy(make_output(1, 3)))),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert_eq!(
         app.fractional_scales.get(&pid_fallback),
@@ -1396,12 +1461,12 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
 
     // 4. Client disconnect clears `ClientSession` (no stale host scale lingers),
     //    and reconnecting to a 1x host without fractional-scale falls back cleanly.
-    state.serializer.set_other_end_connected(false);
+    state.serializer.disconnect_test_client(conn_id);
     state.end_session();
     assert!(state.active_session().is_none());
 
-    state.serializer.set_other_end_connected(true);
-    state.handle_event(RecvType::Connected);
+    let (conn_id2, _rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn_id2, RecvType::Connected);
     assert_eq!(
         state
             .active_session()
@@ -1409,13 +1474,17 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
             .preferred_fractional_scale(wid_before),
         None
     );
-    state.handle_event(RecvType::Object(Event::Output(OutputEvent::New(
-        make_output(2, 1),
-    ))));
-    state.handle_event(RecvType::Object(Event::Surface(SurfaceEvent {
-        surface_id: wid_before,
-        payload: SurfaceEventPayload::OutputsChanged(vec![WireOutput { id: 2 }]),
-    })));
+    state.handle_event(
+        conn_id2,
+        RecvType::Object(Event::Output(OutputEvent::New(make_output(2, 1)))),
+    );
+    state.handle_event(
+        conn_id2,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: wid_before,
+            payload: SurfaceEventPayload::OutputsChanged(vec![WireOutput { id: 2 }]),
+        })),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert_eq!(
         app.fractional_scales.get(&pid_before),
@@ -1437,7 +1506,7 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
     use crate::serialization::wayland::CursorImageStatus;
     use crate::serialization::wayland::CursorShape;
 
-    let (serializer, rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
     let mut state = WprsServerState::new(
@@ -1449,10 +1518,11 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
         false,
     )
     .unwrap();
-    state.handle_event(RecvType::Connected);
+    let (conn_id, rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
-    let client_state = Arc::new(ClientState::new(state.serializer.writer().into_inner()));
+    let client_state = Arc::new(ClientState::new(state.serializer.writer()));
     display
         .handle()
         .insert_client(server_sock, client_state)
@@ -1497,11 +1567,14 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
     assert!(drain_cursors(&rx).is_empty());
 
     // Enter pointer with host serial 777 -> app receives server enter serial.
-    state.handle_event(RecvType::Object(Event::PointerFrame(vec![PointerEvent {
-        surface_id: wid,
-        position: (10.0, 20.0).into(),
-        kind: PointerEventKind::Enter { serial: 777 },
-    }])));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+            surface_id: wid,
+            position: (10.0, 20.0).into(),
+            kind: PointerEventKind::Enter { serial: 777 },
+        }])),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     let server_enter_serial = *app
         .pointer_enter_serials
@@ -1533,12 +1606,11 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
     );
 
     // Reconnect resyncs current cursor status with `serial: None` (no stale 777).
-    state.serializer.set_other_end_connected(false);
+    state.serializer.disconnect_test_client(conn_id);
     state.end_session();
-    let _ = drain_cursors(&rx);
-    state.serializer.set_other_end_connected(true);
-    state.handle_event(RecvType::Connected);
-    let reconnect_cursors = drain_cursors(&rx);
+    let (conn_id2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn_id2, RecvType::Connected);
+    let reconnect_cursors = drain_cursors(&rx2);
     assert_eq!(reconnect_cursors.len(), 1);
     assert_eq!(reconnect_cursors[0].serial, None);
     assert_eq!(
@@ -1556,7 +1628,7 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
     use crate::serialization::wayland::PointerGestureEvent;
     use crate::serialization::wayland::PointerGestureEventKind;
 
-    let (serializer, _rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
     let mut state = WprsServerState::new(
@@ -1568,14 +1640,15 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
         false,
     )
     .unwrap();
-    state.handle_event(RecvType::Connected);
+    let (conn_id, _rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
         .handle()
         .insert_client(
             server_sock,
-            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(state.serializer.writer())),
         )
         .unwrap();
 
@@ -1658,7 +1731,7 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
             },
         },
     ] {
-        state.handle_event(RecvType::Object(Event::PointerGesture(ev)));
+        state.handle_event(conn_id, RecvType::Object(Event::PointerGesture(ev)));
     }
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert_eq!(app.pointer_enter_serials.len(), 1);
@@ -1744,7 +1817,7 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
             },
         },
     ] {
-        state.handle_event(RecvType::Object(Event::PointerGesture(ev)));
+        state.handle_event(conn_id, RecvType::Object(Event::PointerGesture(ev)));
     }
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert_eq!(app.gesture_events.len(), 5);
@@ -1804,21 +1877,25 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
     app.gesture_events.clear();
 
     // 3. `PointerEventKind::Leave` cancels active gesture with ZERO duplicate `end`.
-    state.handle_event(RecvType::Object(Event::PointerGesture(
-        PointerGestureEvent {
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerGesture(PointerGestureEvent {
             surface_id: wid_a,
             time: 4_000,
             kind: PointerGestureEventKind::PinchBegin {
                 serial: 800,
                 fingers: 2,
             },
-        },
-    )));
-    state.handle_event(RecvType::Object(Event::PointerFrame(vec![PointerEvent {
-        surface_id: wid_a,
-        position: (0.0, 0.0).into(),
-        kind: PointerEventKind::Leave { serial: 801 },
-    }])));
+        })),
+    );
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+            surface_id: wid_a,
+            position: (0.0, 0.0).into(),
+            kind: PointerEventKind::Leave { serial: 801 },
+        }])),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert_eq!(app.gesture_events.len(), 2);
     assert!(matches!(
@@ -1833,31 +1910,33 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
 
     // 4. Destroying the target `wl_surface` mid-gesture cancels cleanly with
     //    ZERO duplicate `end` when a trailing wire `SwipeEnd` arrives.
-    state.handle_event(RecvType::Object(Event::PointerGesture(
-        PointerGestureEvent {
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerGesture(PointerGestureEvent {
             surface_id: wid_a,
             time: 5_000,
             kind: PointerGestureEventKind::SwipeBegin {
                 serial: 900,
                 fingers: 3,
             },
-        },
-    )));
+        })),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     app.gesture_events.clear();
 
     surf_a.destroy();
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
-    state.handle_event(RecvType::Object(Event::PointerGesture(
-        PointerGestureEvent {
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerGesture(PointerGestureEvent {
             surface_id: wid_a,
             time: 5_000,
             kind: PointerGestureEventKind::SwipeEnd {
                 serial: None,
                 cancelled: true,
             },
-        },
-    )));
+        })),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert_eq!(app.gesture_events.len(), 1);
     assert!(matches!(
@@ -1872,16 +1951,17 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
 
     // 5. `RecvType::Disconnected` mid-gesture on `surf_b` cancels cleanly with
     //    ZERO duplicate `end`.
-    state.handle_event(RecvType::Object(Event::PointerGesture(
-        PointerGestureEvent {
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerGesture(PointerGestureEvent {
             surface_id: wid_b,
             time: 6_000,
             kind: PointerGestureEventKind::HoldBegin {
                 serial: 950,
                 fingers: 3,
             },
-        },
-    )));
+        })),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert!(matches!(
         app.gesture_events.as_slice(),
@@ -1894,8 +1974,8 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
     ));
     app.gesture_events.clear();
 
-    state.serializer.set_other_end_connected(false);
-    state.handle_event(RecvType::Disconnected);
+    state.serializer.disconnect_test_client(conn_id);
+    state.handle_event(conn_id, RecvType::Disconnected);
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert_eq!(app.gesture_events.len(), 1);
     assert!(matches!(
@@ -1919,7 +1999,7 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
 fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
     use crate::serialization::wayland::PointerRelativeMotionEvent;
 
-    let (serializer, _rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
     let mut state = WprsServerState::new(
@@ -1931,7 +2011,8 @@ fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
         false,
     )
     .unwrap();
-    state.handle_event(RecvType::Connected);
+    let (conn_id, _rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
 
     // Connect two independent remote Wayland apps to verify client focus isolation.
     let (server_sock_a, client_sock_a) = UnixStream::pair().unwrap();
@@ -1939,7 +2020,7 @@ fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
         .handle()
         .insert_client(
             server_sock_a,
-            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(state.serializer.writer())),
         )
         .unwrap();
     let conn_a = Connection::from_socket(client_sock_a).unwrap();
@@ -1955,7 +2036,7 @@ fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
         .handle()
         .insert_client(
             server_sock_b,
-            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(state.serializer.writer())),
         )
         .unwrap();
     let conn_b = Connection::from_socket(client_sock_b).unwrap();
@@ -1997,9 +2078,12 @@ fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
     roundtrip_app(&mut display, &mut state, &conn_b, &mut queue_b, &mut app_b);
 
     // 1. Unfocused pointer drops relative motion cleanly.
-    state.handle_event(RecvType::Object(Event::PointerRelativeMotion(
-        PointerRelativeMotionEvent::from_parts(0x0000_0007, 0x0000_0010, 1.0, 2.0, 1.0, 2.0),
-    )));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerRelativeMotion(
+            PointerRelativeMotionEvent::from_parts(0x0000_0007, 0x0000_0010, 1.0, 2.0, 1.0, 2.0),
+        )),
+    );
     roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
     roundtrip_app(&mut display, &mut state, &conn_b, &mut queue_b, &mut app_b);
     assert!(app_a.relative_motion_events.is_empty());
@@ -2007,11 +2091,14 @@ fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
 
     // 2. Focus `surf_a`: full 64-bit `utime` (`utime_hi != 0`) and exact
     //    accelerated/unaccelerated deltas reach ONLY `app_a`, never `app_b`.
-    state.handle_event(RecvType::Object(Event::PointerFrame(vec![PointerEvent {
-        surface_id: wid_a,
-        position: (10.0, 20.0).into(),
-        kind: PointerEventKind::Enter { serial: 100 },
-    }])));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+            surface_id: wid_a,
+            position: (10.0, 20.0).into(),
+            kind: PointerEventKind::Enter { serial: 100 },
+        }])),
+    );
     for ev in [
         PointerRelativeMotionEvent::from_parts(0x0000_0007, 0xABCD_1234, 12.25, -4.5, 16.75, -6.25),
         // Non-finite floats must be ignored.
@@ -2026,7 +2113,7 @@ fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
         ),
         PointerRelativeMotionEvent::from_parts(0xDEAD_BEEF, 0xCAFE_BABE, -3.5, 8.75, -4.0, 9.5),
     ] {
-        state.handle_event(RecvType::Object(Event::PointerRelativeMotion(ev)));
+        state.handle_event(conn_id, RecvType::Object(Event::PointerRelativeMotion(ev)));
     }
     roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
     roundtrip_app(&mut display, &mut state, &conn_b, &mut queue_b, &mut app_b);
@@ -2055,29 +2142,41 @@ fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
     app_a.relative_motion_events.clear();
 
     // 3. `Leave` clears pointer focus so subsequent relative motion is dropped.
-    state.handle_event(RecvType::Object(Event::PointerFrame(vec![PointerEvent {
-        surface_id: wid_a,
-        position: (10.0, 20.0).into(),
-        kind: PointerEventKind::Leave { serial: 101 },
-    }])));
-    state.handle_event(RecvType::Object(Event::PointerRelativeMotion(
-        PointerRelativeMotionEvent::from_parts(0x0000_0008, 3, 1.0, 1.0, 1.0, 1.0),
-    )));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+            surface_id: wid_a,
+            position: (10.0, 20.0).into(),
+            kind: PointerEventKind::Leave { serial: 101 },
+        }])),
+    );
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerRelativeMotion(
+            PointerRelativeMotionEvent::from_parts(0x0000_0008, 3, 1.0, 1.0, 1.0, 1.0),
+        )),
+    );
     roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
     assert!(app_a.relative_motion_events.is_empty());
 
     // 4. Destroying the focused surface drops subsequent relative motion cleanly.
-    state.handle_event(RecvType::Object(Event::PointerFrame(vec![PointerEvent {
-        surface_id: wid_a,
-        position: (10.0, 20.0).into(),
-        kind: PointerEventKind::Enter { serial: 102 },
-    }])));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+            surface_id: wid_a,
+            position: (10.0, 20.0).into(),
+            kind: PointerEventKind::Enter { serial: 102 },
+        }])),
+    );
     roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
     surf_a.destroy();
     roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
-    state.handle_event(RecvType::Object(Event::PointerRelativeMotion(
-        PointerRelativeMotionEvent::from_parts(0x0000_0008, 4, 1.0, 1.0, 1.0, 1.0),
-    )));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerRelativeMotion(
+            PointerRelativeMotionEvent::from_parts(0x0000_0008, 4, 1.0, 1.0, 1.0, 1.0),
+        )),
+    );
     roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
     assert!(app_a.relative_motion_events.is_empty());
 
@@ -2247,7 +2346,7 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
         .handle()
         .insert_client(
             server_sock,
-            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(state.serializer.writer())),
         )
         .unwrap();
     let conn = Connection::from_socket(client_sock).unwrap();
@@ -2269,7 +2368,7 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
         .unwrap();
 
     // 1. Test Heartbeat -> HeartbeatAck on test serializer.
-    let (test_ser, test_rx) = Serializer::new_test();
+    let test_ser = Serializer::new_test_server();
     let test_display: Display<WprsServerState> = Display::new().unwrap();
     let test_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
     let mut test_state = WprsServerState::new(
@@ -2281,9 +2380,10 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
         false,
     )
     .unwrap();
-    test_state.handle_event(RecvType::Connected);
+    let (test_cid, test_rx) = test_state.serializer.connect_test_client();
+    test_state.handle_event(test_cid, RecvType::Connected);
     while test_rx.try_recv().is_ok() {}
-    test_state.handle_event(RecvType::Object(Event::Heartbeat { seq: 42 }));
+    test_state.handle_event(test_cid, RecvType::Object(Event::Heartbeat { seq: 42 }));
     let ack = test_rx.try_recv().unwrap();
     assert!(matches!(
         ack,
@@ -2294,47 +2394,52 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
     //    `STALL_TIMEOUT` -> server resets input, closes the dead stream,
     //    and accepts a new connection cleanly.
     let wprsc1 = UnixStream::connect(&sock_path).unwrap();
-    let msg1 = reader.recv().unwrap();
+    let (c1, msg1) = reader.recv().unwrap();
     assert!(matches!(msg1, RecvType::Connected));
-    state.handle_event(msg1);
+    state.handle_event(c1, msg1);
 
-    state.handle_event(RecvType::Object(Event::KeyboardEvent(
-        KeyboardEvent::Enter {
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Enter {
             serial: 1,
             surface_id: wid,
             keycodes: Vec::new(),
             keysyms: Vec::new(),
-        },
-    )));
-    state.handle_event(RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(
-        KeyInner {
+        })),
+    );
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
             serial: 2,
             raw_code: 30,
             state: KeyState::Pressed,
-        },
-    ))));
-    state.handle_event(RecvType::Object(Event::PointerFrame(vec![
-        PointerEvent {
-            surface_id: wid,
-            position: (5.0, 5.0).into(),
-            kind: PointerEventKind::Enter { serial: 3 },
-        },
-        PointerEvent {
-            surface_id: wid,
-            position: (5.0, 5.0).into(),
-            kind: PointerEventKind::Press {
-                button: 0x110,
-                serial: 4,
+        }))),
+    );
+    state.handle_event(
+        c1,
+        RecvType::Object(Event::PointerFrame(vec![
+            PointerEvent {
+                surface_id: wid,
+                position: (5.0, 5.0).into(),
+                kind: PointerEventKind::Enter { serial: 3 },
             },
-        },
-    ])));
+            PointerEvent {
+                surface_id: wid,
+                position: (5.0, 5.0).into(),
+                kind: PointerEventKind::Press {
+                    button: 0x110,
+                    serial: 4,
+                },
+            },
+        ])),
+    );
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     app.kbd_events.clear();
     app.pointer_leaves.clear();
     app.pointer_button_releases.clear();
 
     // Heartbeat refreshes activity timestamp; before timeout no disconnect.
-    state.handle_event(RecvType::Object(Event::Heartbeat { seq: 1 }));
+    state.handle_event(c1, RecvType::Object(Event::Heartbeat { seq: 1 }));
     let now = Instant::now();
     assert!(!state.check_client_stall(now + constants::STALL_TIMEOUT - Duration::from_secs(1)));
     assert!(state.serializer.other_end_connected());
@@ -2356,14 +2461,15 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
     // Even while the vanished peer (`wprsc1`) still holds its fd open,
     // shutting down the server's stream allows accept_loop to emit
     // Disconnected and accept a replacement peer immediately.
-    let disc_msg1 = reader.recv().unwrap();
+    let (disc_c1, disc_msg1) = reader.recv().unwrap();
+    assert_eq!(disc_c1, c1);
     assert!(matches!(disc_msg1, RecvType::Disconnected));
-    state.handle_event(disc_msg1);
+    state.handle_event(disc_c1, disc_msg1);
 
     let wprsc2 = UnixStream::connect(&sock_path).unwrap();
-    let msg2 = reader.recv().unwrap();
+    let (c2, msg2) = reader.recv().unwrap();
     assert!(matches!(msg2, RecvType::Connected));
-    state.handle_event(msg2);
+    state.handle_event(c2, msg2);
     assert!(state.serializer.other_end_connected());
 
     drop(wprsc1);

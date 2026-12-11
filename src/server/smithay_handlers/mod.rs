@@ -36,7 +36,6 @@ pub(crate) mod xdg_foreign;
 mod xdg_shell;
 pub(crate) mod xdg_toplevel_drag;
 
-use crossbeam_channel::Sender;
 pub use idle_inhibit::IdleInhibitManagerState;
 pub use idle_notify::IdleNotifyManagerState;
 pub use keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitManagerState;
@@ -71,21 +70,21 @@ pub use xdg_shell::set_xdg_surface_attributes;
 pub use xdg_shell::set_xdg_toplevel_attributes;
 pub use xdg_toplevel_drag::XdgToplevelDragManagerState;
 
-use crate::channel_utils::DiscardingSender;
 use crate::prelude::*;
 use crate::serialization;
 use crate::serialization::Request;
 use crate::serialization::SendType;
+use crate::serialization::SerializerWriter;
 use crate::server::WprsServerState;
 
 pub struct ClientState {
     id: serialization::ClientId,
     compositor_state: CompositorClientState,
-    pub writer: DiscardingSender<Sender<SendType<Request>>>,
+    pub writer: SerializerWriter<Request>,
 }
 
 impl ClientState {
-    pub fn new(writer: DiscardingSender<Sender<SendType<Request>>>) -> Self {
+    pub fn new(writer: SerializerWriter<Request>) -> Self {
         Self {
             id: serialization::ClientId::next(),
             compositor_state: CompositorClientState::default(),
@@ -105,11 +104,7 @@ impl ClientData for ClientState {
     #[instrument(skip(self), fields(id = self.id.0), level = "debug")]
     fn disconnected(&self, client_id: BackendClientId, reason: DisconnectReason) {
         self.writer
-            .send(SendType::Object(Request::ClientDisconnected(self.id)))
-            // This should be infallible, writer is an InfallibleWriter,
-            // but we can't put an InfallibleWriter into ClientState
-            // for ClientData trait API reasons.
-            .unwrap();
+            .send(SendType::Object(Request::ClientDisconnected(self.id)));
     }
 }
 

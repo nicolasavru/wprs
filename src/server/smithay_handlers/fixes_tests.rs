@@ -170,7 +170,7 @@ impl FixesWireHarness {
     fn new() -> Self {
         let display: Display<WprsServerState> = Display::new().unwrap();
         let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-        let (serializer, _rx) = Serializer::new_test();
+        let serializer = Serializer::new_test_server();
         let state = WprsServerState::new(
             display.handle(),
             event_loop.handle(),
@@ -186,7 +186,7 @@ impl FixesWireHarness {
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+                Arc::new(ClientState::new(state.serializer.writer())),
             )
             .unwrap();
 
@@ -398,7 +398,7 @@ fn test_wl_fixes_v1_destroy_registry_stops_global_events_and_clean_destroy_wire(
         .handle()
         .insert_client(
             srv_sock,
-            Arc::new(ClientState::new(h.state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(h.state.serializer.writer())),
         )
         .unwrap();
     let conn2 = Connection::from_socket(cli_sock).unwrap();

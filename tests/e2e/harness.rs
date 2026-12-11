@@ -129,7 +129,7 @@ impl WprsdNode {
         event_loop
             .handle()
             .insert_source(reader, |event, _metadata, state| match event {
-                ChannelEvent::Msg(msg) => state.handle_event(msg),
+                ChannelEvent::Msg((conn_id, msg)) => state.handle_event(conn_id, msg),
                 ChannelEvent::Closed => {
                     unreachable!("wprsd serializer reader channel closed unexpectedly.");
                 },
@@ -151,7 +151,7 @@ impl WprsdNode {
     }
 
     fn insert_app_client(&self, stream: UnixStream) {
-        let writer = self.state().serializer.writer().into_inner();
+        let writer = self.state().serializer.writer();
         self.display
             .as_ref()
             .expect("WprsdNode display already dropped.")
@@ -250,7 +250,7 @@ impl WprscNode {
         event_loop
             .handle()
             .insert_source(reader, |event, _metadata, state| match event {
-                ChannelEvent::Msg(msg) => state.handle_request(msg),
+                ChannelEvent::Msg((_, msg)) => state.handle_request(msg),
                 ChannelEvent::Closed => {
                     unreachable!("wprsc serializer reader channel closed unexpectedly.");
                 },

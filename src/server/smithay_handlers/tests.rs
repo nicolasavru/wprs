@@ -51,6 +51,26 @@ use crate::server::proto_conv::ClientIdExt;
 use crate::server::proto_conv::ClientSurfaceExt;
 use crate::server::proto_conv::WlSurfaceIdExt;
 
+fn drain_requests_from(rx: &crossbeam_channel::Receiver<SendType<Request>>) -> Vec<Request> {
+    let mut out = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        if let SendType::Object(req) = msg {
+            out.push(req);
+        }
+    }
+    out
+}
+
+fn drain_messages_from(
+    rx: &crossbeam_channel::Receiver<SendType<Request>>,
+) -> Vec<SendType<Request>> {
+    let mut out = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        out.push(msg);
+    }
+    out
+}
+
 struct MiniServer {
     compositor_state: CompositorState,
     committed: Vec<(WireClientId, WlSurfaceId, u32)>,
@@ -152,11 +172,7 @@ fn test_monotonic_client_and_surface_ids_across_clients_and_protocol_reuse() {
         committed: Vec::new(),
     };
 
-    let (tx, rx) = crossbeam_channel::unbounded();
-    let writer = DiscardingSender {
-        sender: tx,
-        actually_send: Arc::new(AtomicBool::new(true)),
-    };
+    let (writer, rx) = SerializerWriter::new_test_writer();
 
     let (srv_a, cli_a) = UnixStream::pair().unwrap();
     let (srv_b, cli_b) = UnixStream::pair().unwrap();
@@ -382,7 +398,7 @@ fn test_indexed_xdg_shell_lookups_track_create_destroy_and_reuse() {
 
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-    let (serializer, _rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
         event_loop.handle(),
@@ -396,7 +412,7 @@ fn test_indexed_xdg_shell_lookups_track_create_destroy_and_reuse() {
     assert!(state.seat.get_pointer().is_some());
 
     let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
-    let writer = state.serializer.writer().into_inner();
+    let writer = state.serializer.writer();
     display
         .handle()
         .insert_client(srv_sock, Arc::new(ClientState::new(writer)))
@@ -559,7 +575,7 @@ fn test_move_and_resize_serial_lookup_is_nondestructive() {
 
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-    let (serializer, rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
         event_loop.handle(),
@@ -569,10 +585,11 @@ fn test_move_and_resize_serial_lookup_is_nondestructive() {
         false,
     )
     .unwrap();
-    state.handle_event(RecvType::Connected);
+    let (conn_id, rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
 
     let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
-    let writer = state.serializer.writer().into_inner();
+    let writer = state.serializer.writer();
     display
         .handle()
         .insert_client(srv_sock, Arc::new(ClientState::new(writer)))
@@ -809,7 +826,7 @@ fn test_subsurface_reparent_and_detach_wire() {
 
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-    let (serializer, rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
         event_loop.handle(),
@@ -819,14 +836,15 @@ fn test_subsurface_reparent_and_detach_wire() {
         false,
     )
     .unwrap();
-    state.handle_event(RecvType::Connected);
+    let (conn_id, rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
         .handle()
         .insert_client(
             server_sock,
-            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(state.serializer.writer())),
         )
         .unwrap();
 
@@ -1027,8 +1045,9 @@ fn test_subsurface_reparent_and_detach_wire() {
 
     // Reconnect: `sync_surface_tree` must send live `parent == p3_id` and
     // live `z_ordered_children` without deadlocking `PrivateSurfaceData`.
-    state.handle_event(RecvType::Connected);
-    let sync_reqs = drain_requests();
+    let (conn_id2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn_id2, RecvType::Connected);
+    let sync_reqs = drain_requests_from(&rx2);
     assert!(sync_reqs.iter().any(|r| matches!(
         r,
         Request::Surface(SurfaceRequest {
@@ -1191,7 +1210,7 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
 
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-    let (serializer, rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
         event_loop.handle(),
@@ -1201,14 +1220,15 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
         false,
     )
     .unwrap();
-    state.handle_event(RecvType::Connected);
+    let (conn_id, rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
         .handle()
         .insert_client(
             server_sock,
-            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(state.serializer.writer())),
         )
         .unwrap();
 
@@ -1375,17 +1395,20 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
     let buffer = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &qh, ());
 
     // Deliver the deferred host configure so attaching a buffer is valid.
-    state.handle_event(RecvType::Object(crate::serialization::Event::Toplevel(
-        crate::serialization::xdg_shell::ToplevelEvent::Configure(
-            crate::serialization::xdg_shell::ToplevelConfigure {
-                surface_id,
-                new_size: (None, None).into(),
-                suggested_bounds: None,
-                decoration_mode: DecorationMode::Client,
-                state: crate::serialization::xdg_shell::WindowState::ACTIVATED,
-            },
-        ),
-    )));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(crate::serialization::Event::Toplevel(
+            crate::serialization::xdg_shell::ToplevelEvent::Configure(
+                crate::serialization::xdg_shell::ToplevelConfigure {
+                    surface_id,
+                    new_size: (None, None).into(),
+                    suggested_bounds: None,
+                    decoration_mode: DecorationMode::Client,
+                    state: crate::serialization::xdg_shell::WindowState::ACTIVATED,
+                },
+            ),
+        )),
+    );
     roundtrip(
         &mut display,
         &mut state,
@@ -1518,8 +1541,9 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
     );
     let uncommitted_id = server_surface_id(&state, &uncommitted_surf);
 
-    state.handle_event(RecvType::Connected);
-    let sync_reqs = drain_requests();
+    let (conn_id2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn_id2, RecvType::Connected);
+    let sync_reqs = drain_requests_from(&rx2);
     assert!(sync_reqs.iter().any(|r| matches!(
         r,
         Request::Surface(SurfaceRequest {
@@ -1730,7 +1754,7 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
 
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-    let (serializer, rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
         event_loop.handle(),
@@ -1740,14 +1764,15 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
         false,
     )
     .unwrap();
-    state.handle_event(RecvType::Connected);
+    let (conn_id, rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
         .handle()
         .insert_client(
             server_sock,
-            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(state.serializer.writer())),
         )
         .unwrap();
 
@@ -1864,17 +1889,20 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
         &mut client_data,
     );
     let tl_sid = server_surface_id(&state, &tl_surface);
-    state.handle_event(RecvType::Object(Event::Toplevel(
-        crate::serialization::xdg_shell::ToplevelEvent::Configure(
-            crate::serialization::xdg_shell::ToplevelConfigure {
-                surface_id: tl_sid,
-                new_size: (None, None).into(),
-                suggested_bounds: None,
-                decoration_mode: crate::serialization::xdg_shell::DecorationMode::Client,
-                state: crate::serialization::xdg_shell::WindowState::ACTIVATED,
-            },
-        ),
-    )));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Toplevel(
+            crate::serialization::xdg_shell::ToplevelEvent::Configure(
+                crate::serialization::xdg_shell::ToplevelConfigure {
+                    surface_id: tl_sid,
+                    new_size: (None, None).into(),
+                    suggested_bounds: None,
+                    decoration_mode: crate::serialization::xdg_shell::DecorationMode::Client,
+                    state: crate::serialization::xdg_shell::WindowState::ACTIVATED,
+                },
+            ),
+        )),
+    );
     roundtrip(
         &mut display,
         &mut state,
@@ -2013,15 +2041,16 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
         &mut client_data,
     );
     let nonreactive_sid = server_surface_id(&state, &nonreactive_surface);
-    state.handle_event(RecvType::Object(Event::Popup(PopupEvent::Configure(
-        PopupConfigure {
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
             surface_id: nonreactive_sid,
             position: (10, 10).into(),
             width: 200,
             height: 150,
             kind: PopupConfigureKind::Initial,
-        },
-    ))));
+        }))),
+    );
     roundtrip(
         &mut display,
         &mut state,
@@ -2042,15 +2071,16 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
     client_data.popup_configures.clear();
 
     for extra_kind in [PopupConfigureKind::Reactive, PopupConfigureKind::Initial] {
-        state.handle_event(RecvType::Object(Event::Popup(PopupEvent::Configure(
-            PopupConfigure {
+        state.handle_event(
+            conn_id,
+            RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
                 surface_id: nonreactive_sid,
                 position: (99, 88).into(),
                 width: 300,
                 height: 250,
                 kind: extra_kind,
-            },
-        ))));
+            }))),
+        );
         roundtrip(
             &mut display,
             &mut state,
@@ -2116,15 +2146,16 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
         &mut client_data,
     );
     let reactive_sid = server_surface_id(&state, &reactive_surface);
-    state.handle_event(RecvType::Object(Event::Popup(PopupEvent::Configure(
-        PopupConfigure {
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
             surface_id: reactive_sid,
             position: (10, 10).into(),
             width: 180,
             height: 90,
             kind: PopupConfigureKind::Initial,
-        },
-    ))));
+        }))),
+    );
     roundtrip(
         &mut display,
         &mut state,
@@ -2143,15 +2174,16 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
     );
     client_data.popup_configures.clear();
 
-    state.handle_event(RecvType::Object(Event::Popup(PopupEvent::Configure(
-        PopupConfigure {
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
             surface_id: reactive_sid,
             position: (30, 45).into(),
             width: 210,
             height: 110,
             kind: PopupConfigureKind::Reactive,
-        },
-    ))));
+        }))),
+    );
     roundtrip(
         &mut display,
         &mut state,
@@ -2374,7 +2406,7 @@ fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire(
     let make_harness = |connected: bool| {
         let mut display: Display<WprsServerState> = Display::new().unwrap();
         let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-        let (serializer, rx) = Serializer::new_test();
+        let serializer = Serializer::new_test_server();
         let mut state = WprsServerState::new(
             display.handle(),
             event_loop.handle(),
@@ -2384,15 +2416,19 @@ fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire(
             false,
         )
         .unwrap();
-        if connected {
-            state.handle_event(RecvType::Connected);
-        }
+        let (conn_id, rx) = if connected {
+            let (conn_id, rx) = state.serializer.connect_test_client();
+            state.handle_event(conn_id, RecvType::Connected);
+            (conn_id, rx)
+        } else {
+            (0, crossbeam_channel::unbounded().1)
+        };
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         display
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+                Arc::new(ClientState::new(state.serializer.writer())),
             )
             .unwrap();
         let conn = Connection::from_socket(client_sock).unwrap();
@@ -2422,6 +2458,7 @@ fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire(
             qh,
             client_data,
             rx,
+            conn_id,
         )
     };
 
@@ -2457,7 +2494,8 @@ fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire(
 
     // Part A: Connected mode defers initial configure until host configure.
     {
-        let (mut display, _el, mut state, conn, mut eq, qh, mut cd, _rx) = make_harness(true);
+        let (mut display, _el, mut state, conn, mut eq, qh, mut cd, _rx, conn_id) =
+            make_harness(true);
         let compositor = cd.compositor.clone().unwrap();
         let xdg_wm_base = cd.xdg_wm_base.clone().unwrap();
         let dec_mgr = cd.xdg_decoration_manager.clone().unwrap();
@@ -2485,9 +2523,12 @@ fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire(
         host_configure.decoration_mode =
             smithay_client_toolkit::shell::xdg::window::DecorationMode::Server;
         host_configure.state = smithay_client_toolkit::reexports::csd_frame::WindowState::ACTIVATED;
-        state.handle_event(RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
-            ToplevelConfigure::from_sctk_configure(&surface_id, host_configure),
-        ))));
+        state.handle_event(
+            conn_id,
+            RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+                ToplevelConfigure::from_sctk_configure(&surface_id, host_configure),
+            ))),
+        );
         roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
         assert_eq!(
             cd.configures,
@@ -2526,9 +2567,12 @@ fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire(
             smithay_client_toolkit::shell::xdg::window::DecorationMode::Client;
         host_configure2.state =
             smithay_client_toolkit::reexports::csd_frame::WindowState::ACTIVATED;
-        state.handle_event(RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
-            ToplevelConfigure::from_sctk_configure(&surf2_id, host_configure2),
-        ))));
+        state.handle_event(
+            conn_id,
+            RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+                ToplevelConfigure::from_sctk_configure(&surf2_id, host_configure2),
+            ))),
+        );
         roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
         cd.configures.clear();
 
@@ -2551,7 +2595,8 @@ fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire(
 
     // Part B: Detached mode answers initial commit, post-commit changes, and remap.
     {
-        let (mut display, _el, mut state, conn, mut eq, qh, mut cd, _rx) = make_harness(false);
+        let (mut display, _el, mut state, conn, mut eq, qh, mut cd, _rx, _conn_id) =
+            make_harness(false);
         let compositor = cd.compositor.clone().unwrap();
         let shm = cd.shm.clone().unwrap();
         let xdg_wm_base = cd.xdg_wm_base.clone().unwrap();
@@ -2790,7 +2835,7 @@ fn test_toplevel_configure_forwards_suggested_bounds_wire() {
 
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-    let (serializer, _rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
         event_loop.handle(),
@@ -2800,14 +2845,15 @@ fn test_toplevel_configure_forwards_suggested_bounds_wire() {
         false,
     )
     .unwrap();
-    state.handle_event(RecvType::Connected);
+    let (conn_id, _rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
         .handle()
         .insert_client(
             server_sock,
-            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(state.serializer.writer())),
         )
         .unwrap();
 
@@ -2856,15 +2902,18 @@ fn test_toplevel_configure_forwards_suggested_bounds_wire() {
     cd.toplevel_configure_bounds.clear();
 
     let mut send_bounds = |suggested_bounds: Option<Size<u32>>| {
-        state.handle_event(RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
-            ToplevelConfigure {
-                surface_id: sid,
-                new_size: (None, None).into(),
-                suggested_bounds,
-                decoration_mode: DecorationMode::Client,
-                state: WindowState::ACTIVATED,
-            },
-        ))));
+        state.handle_event(
+            conn_id,
+            RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+                ToplevelConfigure {
+                    surface_id: sid,
+                    new_size: (None, None).into(),
+                    suggested_bounds,
+                    decoration_mode: DecorationMode::Client,
+                    state: WindowState::ACTIVATED,
+                },
+            ))),
+        );
         roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
         (
             cd.surface_configures,
@@ -3089,7 +3138,7 @@ fn test_xdg_output_forwards_multi_monitor_and_fractional_layout() {
 
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-    let (serializer, _rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
         event_loop.handle(),
@@ -3099,14 +3148,15 @@ fn test_xdg_output_forwards_multi_monitor_and_fractional_layout() {
         false,
     )
     .unwrap();
-    state.handle_event(RecvType::Connected);
+    let (conn_id, _rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
         .handle()
         .insert_client(
             server_sock,
-            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(state.serializer.writer())),
         )
         .unwrap();
 
@@ -3199,7 +3249,10 @@ fn test_xdg_output_forwards_multi_monitor_and_fractional_layout() {
     );
 
     for output in [left, middle.clone(), right] {
-        state.handle_event(RecvType::Object(Event::Output(OutputEvent::New(output))));
+        state.handle_event(
+            conn_id,
+            RecvType::Object(Event::Output(OutputEvent::New(output))),
+        );
     }
     // Two roundtrips: first discovers `wl_output` globals and sends
     // `get_xdg_output`; second receives initial `zxdg_output_v1` events.
@@ -3242,9 +3295,10 @@ fn test_xdg_output_forwards_multi_monitor_and_fractional_layout() {
     updated_middle.scale_factor = 1;
     updated_middle.logical_position = Some((1920, 100).into());
     updated_middle.logical_size = Some((2048, 1152).into());
-    state.handle_event(RecvType::Object(Event::Output(OutputEvent::Update(
-        updated_middle.clone(),
-    ))));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Output(OutputEvent::Update(updated_middle.clone()))),
+    );
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
 
     let middle_snap = cd
@@ -3259,9 +3313,10 @@ fn test_xdg_output_forwards_multi_monitor_and_fractional_layout() {
     assert_eq!(middle_snap.xdg_logical_size, Some((2048, 1152)));
 
     // Destroying an output withdraws its global cleanly.
-    state.handle_event(RecvType::Object(Event::Output(OutputEvent::Destroy(
-        updated_middle,
-    ))));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Output(OutputEvent::Destroy(updated_middle))),
+    );
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
     assert_eq!(cd.output_snapshots.len(), 2);
     assert!(
@@ -3416,7 +3471,7 @@ fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire()
     let run = |connected: bool| {
         let mut display: Display<WprsServerState> = Display::new().unwrap();
         let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-        let (serializer, rx) = Serializer::new_test();
+        let serializer = Serializer::new_test_server();
         let mut state = WprsServerState::new(
             display.handle(),
             event_loop.handle(),
@@ -3426,16 +3481,20 @@ fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire()
             false,
         )
         .unwrap();
-        if connected {
-            state.handle_event(RecvType::Connected);
-        }
+        let (conn_id, rx) = if connected {
+            let (conn_id, rx) = state.serializer.connect_test_client();
+            state.handle_event(conn_id, RecvType::Connected);
+            (conn_id, rx)
+        } else {
+            (0, crossbeam_channel::unbounded().1)
+        };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         display
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+                Arc::new(ClientState::new(state.serializer.writer())),
             )
             .unwrap();
         let conn = Connection::from_socket(client_sock).unwrap();
@@ -3527,15 +3586,16 @@ fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire()
             assert_eq!(popup_state.reposition_token, None);
 
             // Host compositor replies with slid/flipped coordinates.
-            state.handle_event(RecvType::Object(Event::Popup(PopupEvent::Configure(
-                PopupConfigure {
+            state.handle_event(
+                conn_id,
+                RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
                     surface_id: popup_sid,
                     position: (40, 20).into(),
                     width: 200,
                     height: 150,
                     kind: PopupConfigureKind::Initial,
-                },
-            ))));
+                }))),
+            );
             roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
             assert_eq!(
                 cd.configures,
@@ -3581,15 +3641,16 @@ fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire()
             assert_eq!(repositioned_state.positioner.width, 220);
             assert_eq!(repositioned_state.positioner.height, 160);
 
-            state.handle_event(RecvType::Object(Event::Popup(PopupEvent::Configure(
-                PopupConfigure {
+            state.handle_event(
+                conn_id,
+                RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
                     surface_id: popup_sid,
                     position: (10, 15).into(),
                     width: 220,
                     height: 160,
                     kind: PopupConfigureKind::Reposition { token: 42 },
-                },
-            ))));
+                }))),
+            );
             roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
             assert_eq!(
                 cd.configures,
@@ -3607,7 +3668,10 @@ fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire()
             cd.configures.clear();
 
             // Host dismissal forwards `xdg_popup.popup_done`.
-            state.handle_event(RecvType::Object(Event::Popup(PopupEvent::Done(popup_sid))));
+            state.handle_event(
+                conn_id,
+                RecvType::Object(Event::Popup(PopupEvent::Done(popup_sid))),
+            );
             roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
             assert_eq!(cd.configures, vec![PopupWireEvent::PopupDone]);
         } else {
@@ -3886,7 +3950,7 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
 
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-    let (serializer, rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
         event_loop.handle(),
@@ -3896,7 +3960,8 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
         false,
     )
     .unwrap();
-    state.handle_event(RecvType::Connected);
+    let (conn_id, rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
     while rx.try_recv().is_ok() {}
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -3904,7 +3969,7 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
         .handle()
         .insert_client(
             server_sock,
-            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(state.serializer.writer())),
         )
         .unwrap();
     let conn = Connection::from_socket(client_sock).unwrap();
@@ -3966,21 +4031,24 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
 
     // Deliver a pointer button press carrying host serial 4242 so `wprsd`
     // records a `server_serial -> 4242` mapping in `serial_map`.
-    state.handle_event(RecvType::Object(Event::PointerFrame(vec![
-        PointerEvent {
-            surface_id: parent_sid,
-            position: (20.0, 20.0).into(),
-            kind: PointerEventKind::Enter { serial: 4241 },
-        },
-        PointerEvent {
-            surface_id: parent_sid,
-            position: (20.0, 20.0).into(),
-            kind: PointerEventKind::Press {
-                button: 0x110,
-                serial: 4242,
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerFrame(vec![
+            PointerEvent {
+                surface_id: parent_sid,
+                position: (20.0, 20.0).into(),
+                kind: PointerEventKind::Enter { serial: 4241 },
             },
-        },
-    ])));
+            PointerEvent {
+                surface_id: parent_sid,
+                position: (20.0, 20.0).into(),
+                kind: PointerEventKind::Press {
+                    button: 0x110,
+                    serial: 4242,
+                },
+            },
+        ])),
+    );
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
     let server_button_serial = cd
         .last_button_serial
@@ -4067,8 +4135,9 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
 
     // 4. Reconnect clears `serial_map` and never replays stale `grab_serial`
     //    on synced popups OR new popups using a pre-reconnect serial.
-    state.handle_event(RecvType::Connected);
-    let sync_reqs = drain_requests();
+    let (conn_id, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
+    let sync_reqs = drain_requests_from(&rx2);
     for sid in [popup1_sid, popup2_sid] {
         let synced = sync_reqs
             .iter()
@@ -4092,7 +4161,7 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
 
     let popup4_sid = server_sid(&state, &popup4_surface);
-    let reqs = drain_requests();
+    let reqs = drain_requests_from(&rx2);
     let popup4_state = reqs
         .iter()
         .find_map(|req| match req {
@@ -4106,7 +4175,10 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
     assert_eq!(popup4_state.grab_serial, None);
 
     // 5. Host grab dismissal delivers `xdg_popup.popup_done`.
-    state.handle_event(RecvType::Object(Event::Popup(PopupEvent::Done(popup1_sid))));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Popup(PopupEvent::Done(popup1_sid))),
+    );
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
     assert_eq!(cd.popup_done_count, 1);
 }
@@ -4284,7 +4356,7 @@ fn test_subsurface_parent_z_order_and_nested_subsurfaces_wire() {
 
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-    let (serializer, rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
         event_loop.handle(),
@@ -4294,7 +4366,8 @@ fn test_subsurface_parent_z_order_and_nested_subsurfaces_wire() {
         false,
     )
     .unwrap();
-    state.handle_event(RecvType::Connected);
+    let (conn_id, rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
     while rx.try_recv().is_ok() {}
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -4302,7 +4375,7 @@ fn test_subsurface_parent_z_order_and_nested_subsurfaces_wire() {
         .handle()
         .insert_client(
             server_sock,
-            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(state.serializer.writer())),
         )
         .unwrap();
     let conn = Connection::from_socket(client_sock).unwrap();
@@ -4458,8 +4531,9 @@ fn test_subsurface_parent_z_order_and_nested_subsurfaces_wire() {
 
     // 4. Reconnect `sync_surface_tree` preserves exact stacking order for
     //    both parent and nested child without mixing grandchildren.
-    state.handle_event(RecvType::Connected);
-    let sync_reqs = drain_requests();
+    let (conn_id2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn_id2, RecvType::Connected);
+    let sync_reqs = drain_requests_from(&rx2);
     assert_eq!(last_z_order(&sync_reqs, p_id), expected_p_order);
     assert_eq!(
         last_z_order(&sync_reqs, c1_id),
@@ -4655,7 +4729,7 @@ fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire
 
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-    let (serializer, rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
         event_loop.handle(),
@@ -4665,7 +4739,8 @@ fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire
         false,
     )
     .unwrap();
-    state.handle_event(RecvType::Connected);
+    let (conn_id, rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
     while rx.try_recv().is_ok() {}
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -4673,7 +4748,7 @@ fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire
         .handle()
         .insert_client(
             server_sock,
-            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(state.serializer.writer())),
         )
         .unwrap();
     let conn = Connection::from_socket(client_sock).unwrap();
@@ -4733,21 +4808,24 @@ fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire
 
     // Deliver a pointer button press with host serial 777 so `serial_map`
     // maps the client's server serial back to 777.
-    state.handle_event(RecvType::Object(Event::PointerFrame(vec![
-        PointerEvent {
-            surface_id: sid,
-            position: (120.0, 45.0).into(),
-            kind: PointerEventKind::Enter { serial: 776 },
-        },
-        PointerEvent {
-            surface_id: sid,
-            position: (120.0, 45.0).into(),
-            kind: PointerEventKind::Press {
-                button: 0x111,
-                serial: 777,
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerFrame(vec![
+            PointerEvent {
+                surface_id: sid,
+                position: (120.0, 45.0).into(),
+                kind: PointerEventKind::Enter { serial: 776 },
             },
-        },
-    ])));
+            PointerEvent {
+                surface_id: sid,
+                position: (120.0, 45.0).into(),
+                kind: PointerEventKind::Press {
+                    button: 0x111,
+                    serial: 777,
+                },
+            },
+        ])),
+    );
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
     let server_button_serial = cd
         .last_button_serial
@@ -4786,11 +4864,12 @@ fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire
     assert!(drain_requests().is_empty());
 
     // 4. Stale serial from prior session is ignored after reconnect.
-    state.handle_event(RecvType::Connected);
-    drain_requests();
+    let (conn_id2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn_id2, RecvType::Connected);
+    drain_requests_from(&rx2);
     toplevel.show_window_menu(&seat, server_button_serial, 30, 40);
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
-    assert!(drain_requests().is_empty());
+    assert!(drain_requests_from(&rx2).is_empty());
 }
 
 #[test]
@@ -4934,7 +5013,7 @@ fn test_buffer_delta_forwarded_once_and_not_replayed_wire() {
 
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-    let (serializer, rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
         event_loop.handle(),
@@ -4944,7 +5023,8 @@ fn test_buffer_delta_forwarded_once_and_not_replayed_wire() {
         false,
     )
     .unwrap();
-    state.handle_event(RecvType::Connected);
+    let (conn_id, rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
     while rx.try_recv().is_ok() {}
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -4952,7 +5032,7 @@ fn test_buffer_delta_forwarded_once_and_not_replayed_wire() {
         .handle()
         .insert_client(
             server_sock,
-            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(state.serializer.writer())),
         )
         .unwrap();
     let conn = Connection::from_socket(client_sock).unwrap();
@@ -5265,7 +5345,7 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
 
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-    let (serializer, rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
         event_loop.handle(),
@@ -5275,7 +5355,8 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
         false,
     )
     .unwrap();
-    state.handle_event(RecvType::Connected);
+    let (conn_id, rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
     while rx.try_recv().is_ok() {}
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -5283,7 +5364,7 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
         .handle()
         .insert_client(
             server_sock,
-            Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(state.serializer.writer())),
         )
         .unwrap();
     let conn = Connection::from_socket(client_sock).unwrap();
@@ -5351,7 +5432,10 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
     };
 
     for output in [make_output(10, "DP-1", 0), make_output(20, "DP-2", 1920)] {
-        state.handle_event(RecvType::Object(Event::Output(OutputEvent::New(output))));
+        state.handle_event(
+            conn_id,
+            RecvType::Object(Event::Output(OutputEvent::New(output))),
+        );
     }
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
@@ -5408,9 +5492,12 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
     let mut fs_configure = smithay_client_toolkit::shell::xdg::window::WindowConfigure::default();
     fs_configure.state = smithay_client_toolkit::reexports::csd_frame::WindowState::FULLSCREEN
         | smithay_client_toolkit::reexports::csd_frame::WindowState::ACTIVATED;
-    state.handle_event(RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
-        ToplevelConfigure::from_sctk_configure(&sid, fs_configure),
-    ))));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+            ToplevelConfigure::from_sctk_configure(&sid, fs_configure),
+        ))),
+    );
     let server_tl = state
         .xdg_shell_state
         .toplevel_surfaces()
@@ -5437,9 +5524,12 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
     let mut normal_configure =
         smithay_client_toolkit::shell::xdg::window::WindowConfigure::default();
     normal_configure.state = smithay_client_toolkit::reexports::csd_frame::WindowState::ACTIVATED;
-    state.handle_event(RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
-        ToplevelConfigure::from_sctk_configure(&sid, normal_configure),
-    ))));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+            ToplevelConfigure::from_sctk_configure(&sid, normal_configure),
+        ))),
+    );
     let cleared_fs_out = compositor::with_states(server_tl.wl_surface(), |data| {
         data.data_map
             .get::<XdgToplevelSurfaceData>()
@@ -5453,8 +5543,9 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
 
     // 4. Reconnect clears stale `output_id` in `FullscreenState::Set` so the
     //    new session does not bind to an unrelated output ID.
-    state.handle_event(RecvType::Connected);
-    let sync_reqs = drain_requests();
+    let (conn_id2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn_id2, RecvType::Connected);
+    let sync_reqs = drain_requests_from(&rx2);
     assert!(sync_reqs.iter().any(|r| matches!(
         r,
         Request::Surface(SurfaceRequest {
@@ -5471,7 +5562,7 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
     toplevel.set_fullscreen(None);
     toplevel.unset_fullscreen();
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
-    let reqs = drain_requests();
+    let reqs = drain_requests_from(&rx2);
     assert!(reqs.iter().any(|r| matches!(
         r,
         Request::Toplevel(ToplevelRequest {
@@ -5649,7 +5740,7 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
     let mut display: Display<WprsServerState> = Display::new().unwrap();
     let mut dh = display.handle();
     let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-    let (serializer, rx) = Serializer::new_test();
+    let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         dh.clone(),
         event_loop.handle(),
@@ -5659,12 +5750,13 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
         false,
     )
     .unwrap();
-    state.handle_event(RecvType::Connected);
+    let (conn_id, rx) = state.serializer.connect_test_client();
+    state.handle_event(conn_id, RecvType::Connected);
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     dh.insert_client(
         server_sock,
-        Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+        Arc::new(ClientState::new(state.serializer.writer())),
     )
     .unwrap();
 
@@ -5712,9 +5804,12 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
 
     let mut cfg = smithay_client_toolkit::shell::xdg::window::WindowConfigure::default();
     cfg.state = smithay_client_toolkit::reexports::csd_frame::WindowState::ACTIVATED;
-    state.handle_event(RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
-        ToplevelConfigure::from_sctk_configure(&sid, cfg),
-    ))));
+    state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+            ToplevelConfigure::from_sctk_configure(&sid, cfg),
+        ))),
+    );
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
     drain_messages();
 
@@ -5835,8 +5930,9 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
     assert!(released2.load(Ordering::Acquire));
     drain_messages();
 
-    state.handle_event(RecvType::Connected);
-    let resync_msgs = drain_messages();
+    let (conn_id2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn_id2, RecvType::Connected);
+    let resync_msgs = drain_messages_from(&rx2);
     assert!(
         !resync_msgs
             .iter()
@@ -6053,6 +6149,7 @@ struct AlphaWireHarness {
     event_loop: smithay::reexports::calloop::EventLoop<'static, WprsServerState>,
     state: WprsServerState,
     rx: crossbeam_channel::Receiver<SendType<Request>>,
+    conn_id: u64,
     conn: Connection,
     queue: smithay_client_toolkit::reexports::client::EventQueue<AlphaWireClientData>,
     qh: QueueHandle<AlphaWireClientData>,
@@ -6064,7 +6161,7 @@ impl AlphaWireHarness {
         let display: Display<WprsServerState> = Display::new().unwrap();
         let event_loop: smithay::reexports::calloop::EventLoop<WprsServerState> =
             smithay::reexports::calloop::EventLoop::try_new().unwrap();
-        let (serializer, rx) = crate::serialization::Serializer::new_test();
+        let serializer = crate::serialization::Serializer::new_test_server();
         let mut state = WprsServerState::new(
             display.handle(),
             event_loop.handle(),
@@ -6074,16 +6171,20 @@ impl AlphaWireHarness {
             false,
         )
         .unwrap();
-        if connected {
-            state.handle_event(crate::serialization::RecvType::Connected);
-        }
+        let (conn_id, rx) = if connected {
+            let (conn_id, rx) = state.serializer.connect_test_client();
+            state.handle_event(conn_id, crate::serialization::RecvType::Connected);
+            (conn_id, rx)
+        } else {
+            (0, crossbeam_channel::unbounded().1)
+        };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         display
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+                Arc::new(ClientState::new(state.serializer.writer())),
             )
             .unwrap();
 
@@ -6097,6 +6198,7 @@ impl AlphaWireHarness {
             event_loop,
             state,
             rx,
+            conn_id,
             conn,
             queue,
             qh,
@@ -6158,10 +6260,10 @@ impl AlphaWireHarness {
     }
 
     fn ack_frame(&mut self, seq: u64) {
-        self.state
-            .handle_event(crate::serialization::RecvType::Object(
-                crate::serialization::Event::FrameAck { seq },
-            ));
+        self.state.handle_event(
+            self.conn_id,
+            crate::serialization::RecvType::Object(crate::serialization::Event::FrameAck { seq }),
+        );
     }
 
     fn pump_timers(&mut self, duration: Duration) {
@@ -6189,13 +6291,18 @@ impl AlphaWireHarness {
     }
 
     fn disconnect_wprsc(&mut self) {
+        let conn_id = self.conn_id;
+        self.state.serializer.disconnect_test_client(conn_id);
         self.state
-            .handle_event(crate::serialization::RecvType::Disconnected);
+            .handle_event(conn_id, crate::serialization::RecvType::Disconnected);
     }
 
     fn connect_wprsc(&mut self) {
+        let (conn_id, rx) = self.state.serializer.connect_test_client();
+        self.conn_id = conn_id;
+        self.rx = rx;
         self.state
-            .handle_event(crate::serialization::RecvType::Connected);
+            .handle_event(conn_id, crate::serialization::RecvType::Connected);
     }
 }
 
@@ -6425,7 +6532,7 @@ fn test_wp_alpha_modifier_v1_protocol_errors_and_abrupt_disconnect_wire() {
         .handle()
         .insert_client(
             server_sock,
-            Arc::new(ClientState::new(h4.state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(h4.state.serializer.writer())),
         )
         .unwrap();
     let conn_b = Connection::from_socket(client_sock).unwrap();
@@ -6756,7 +6863,7 @@ fn test_ext_background_effect_v1_protocol_errors_inert_destroy_and_abrupt_discon
         .handle()
         .insert_client(
             server_sock,
-            Arc::new(ClientState::new(h4.state.serializer.writer().into_inner())),
+            Arc::new(ClientState::new(h4.state.serializer.writer())),
         )
         .unwrap();
     let conn_b = Connection::from_socket(client_sock).unwrap();
@@ -7275,4 +7382,88 @@ fn test_wl_surface_frame_pacing_deferred_detached_and_disconnect_wire() {
     commit_frame(&mut h, &mut file, 0x60, 400);
     h.pump_timers(Duration::from_millis(20));
     assert_eq!(h.client_data.frame_callbacks_done, vec![400]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_detached_commits_store_external_buffer_and_compress_on_connect_wire() {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+
+    use crate::serialization::wayland::BufferAssignment;
+    use crate::serialization::wayland::BufferData;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+
+    let mut h = AlphaWireHarness::new(false);
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let shm = h.client_data.shm.clone().unwrap();
+    let wm_base = h.client_data.xdg_wm_base.clone().unwrap();
+
+    let path = std::env::temp_dir().join(format!(
+        "wprs_detached_ext_test_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(&[0xAB; 16]).unwrap();
+    _ = std::fs::remove_file(&path);
+    let pool = shm.create_pool(file.as_fd(), 16, &h.qh, ());
+    let buf = pool.create_buffer(0, 2, 2, 8, wl_shm::Format::Argb8888, &h.qh, ());
+
+    let surface = compositor.create_surface(&h.qh, ());
+    let xdg_surf = wm_base.get_xdg_surface(&surface, &h.qh, ());
+    let _toplevel = xdg_surf.get_toplevel(&h.qh, ());
+    surface.commit();
+    h.roundtrip();
+
+    // Commit a buffer while detached: no outbound messages, stored buffer is
+    // metadata-only `BufferData::External`.
+    surface.attach(Some(&buf), 0, 0);
+    surface.commit();
+    h.roundtrip();
+    assert!(h.drain_messages().is_empty());
+
+    let sid = h.server_surface_id(&surface);
+    let (_, _, server_surf) = h.state.object_client_surface_from_id(&sid).ok().unwrap();
+    compositor::with_states(&server_surf, |surface_data| {
+        let tracked = surface_data
+            .data_map
+            .get::<crate::server::LockedSurfaceState>()
+            .unwrap()
+            .0
+            .lock()
+            .unwrap();
+        assert!(matches!(
+            &tracked.state.buffer,
+            Some(BufferAssignment::New(b)) if b.data == BufferData::External
+        ));
+    });
+
+    // Connecting compresses the retained `WlBuffer` on demand and emits a
+    // `RawBuffer` followed by `SurfaceRequestPayload::Commit` with `External`.
+    h.connect_wprsc();
+    let msgs = h.drain_messages();
+    assert!(
+        msgs.iter().any(|m| matches!(m, SendType::RawBuffer { .. })),
+        "handle_connect must compress retained detached WlBuffer on demand"
+    );
+    assert!(msgs.iter().any(|m| matches!(
+        m,
+        SendType::Object(Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        })) if surface.surface == sid
+            && matches!(&st.buffer, Some(BufferAssignment::New(b)) if b.data == BufferData::External)
+    )));
 }

@@ -457,6 +457,7 @@ struct KsiWireHarness {
     _event_loop: smithay::reexports::calloop::EventLoop<'static, crate::server::WprsServerState>,
     state: crate::server::WprsServerState,
     rx: crossbeam_channel::Receiver<crate::serialization::SendType<crate::serialization::Request>>,
+    conn_id: u64,
     conn: smithay_client_toolkit::reexports::client::Connection,
     queue: smithay_client_toolkit::reexports::client::EventQueue<KsiWireClientData>,
     qh: smithay_client_toolkit::reexports::client::QueueHandle<KsiWireClientData>,
@@ -480,7 +481,7 @@ impl KsiWireHarness {
 
         let display: Display<WprsServerState> = Display::new().unwrap();
         let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-        let (serializer, rx) = Serializer::new_test();
+        let serializer = Serializer::new_test_server();
         let mut state = WprsServerState::new(
             display.handle(),
             event_loop.handle(),
@@ -490,16 +491,20 @@ impl KsiWireHarness {
             false,
         )
         .unwrap();
-        if connected {
-            state.handle_event(RecvType::Connected);
-        }
+        let (conn_id, rx) = if connected {
+            let (conn_id, rx) = state.serializer.connect_test_client();
+            state.handle_event(conn_id, RecvType::Connected);
+            (conn_id, rx)
+        } else {
+            (0, crossbeam_channel::unbounded().1)
+        };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         display
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+                Arc::new(ClientState::new(state.serializer.writer())),
             )
             .unwrap();
 
@@ -513,6 +518,7 @@ impl KsiWireHarness {
             _event_loop: event_loop,
             state,
             rx,
+            conn_id,
             conn,
             queue,
             qh,
@@ -572,9 +578,7 @@ impl KsiWireHarness {
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(
-                    self.state.serializer.writer().into_inner(),
-                )),
+                Arc::new(ClientState::new(self.state.serializer.writer())),
             )
             .unwrap();
         let conn = Connection::from_socket(client_sock).unwrap();
@@ -647,13 +651,18 @@ impl KsiWireHarness {
     }
 
     fn disconnect_wprsc(&mut self) {
+        let conn_id = self.conn_id;
+        self.state.serializer.disconnect_test_client(conn_id);
         self.state
-            .handle_event(crate::serialization::RecvType::Disconnected);
+            .handle_event(conn_id, crate::serialization::RecvType::Disconnected);
     }
 
     fn connect_wprsc(&mut self) {
+        let (conn_id, rx) = self.state.serializer.connect_test_client();
+        self.conn_id = conn_id;
+        self.rx = rx;
         self.state
-            .handle_event(crate::serialization::RecvType::Connected);
+            .handle_event(conn_id, crate::serialization::RecvType::Connected);
     }
 }
 
@@ -720,13 +729,15 @@ fn test_keyboard_shortcuts_inhibit_v1_active_inactive_dedup_and_surface_destroy_
     assert!(events_a.lock().unwrap().is_empty());
 
     // 2. Inhibitor starts inactive: `active: false` before `active: true` emits nothing.
-    h.state
-        .handle_event(RecvType::Object(Event::KeyboardShortcutsInhibit(
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::KeyboardShortcutsInhibit(
             KeyboardShortcutsInhibitEvent {
                 surface: cs_a,
                 active: false,
             },
-        )));
+        )),
+    );
     h.roundtrip();
     assert!(
         events_a.lock().unwrap().is_empty(),
@@ -735,13 +746,15 @@ fn test_keyboard_shortcuts_inhibit_v1_active_inactive_dedup_and_surface_destroy_
 
     // 3. `active: true` delivers once; duplicate `active: true` is deduplicated.
     for _ in 0..2 {
-        h.state
-            .handle_event(RecvType::Object(Event::KeyboardShortcutsInhibit(
+        h.state.handle_event(
+            h.conn_id,
+            RecvType::Object(Event::KeyboardShortcutsInhibit(
                 KeyboardShortcutsInhibitEvent {
                     surface: cs_a,
                     active: true,
                 },
-            )));
+            )),
+        );
     }
     h.roundtrip();
     assert_eq!(
@@ -751,13 +764,15 @@ fn test_keyboard_shortcuts_inhibit_v1_active_inactive_dedup_and_surface_destroy_
 
     // 4. `active: false` delivers once; duplicate `active: false` is deduplicated.
     for _ in 0..2 {
-        h.state
-            .handle_event(RecvType::Object(Event::KeyboardShortcutsInhibit(
+        h.state.handle_event(
+            h.conn_id,
+            RecvType::Object(Event::KeyboardShortcutsInhibit(
                 KeyboardShortcutsInhibitEvent {
                     surface: cs_a,
                     active: false,
                 },
-            )));
+            )),
+        );
     }
     h.roundtrip();
     assert_eq!(
@@ -815,13 +830,15 @@ fn test_keyboard_shortcuts_inhibit_v1_active_inactive_dedup_and_surface_destroy_
         },
         other => panic!("Expected KeyboardShortcutsInhibit(true) for surface_b, got {other:?}"),
     };
-    h.state
-        .handle_event(RecvType::Object(Event::KeyboardShortcutsInhibit(
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::KeyboardShortcutsInhibit(
             KeyboardShortcutsInhibitEvent {
                 surface: cs_b,
                 active: true,
             },
-        )));
+        )),
+    );
     h.roundtrip();
     assert_eq!(
         *events_b.lock().unwrap(),
@@ -991,13 +1008,15 @@ fn test_keyboard_shortcuts_inhibit_disconnect_and_wprsc_reconnect_resync_wire() 
     ));
 
     // Activate ONLY `surface_1` (leave `surface_2` inactive).
-    h.state
-        .handle_event(RecvType::Object(Event::KeyboardShortcutsInhibit(
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::KeyboardShortcutsInhibit(
             KeyboardShortcutsInhibitEvent {
                 surface: cs_1,
                 active: true,
             },
-        )));
+        )),
+    );
     h.roundtrip();
     assert_eq!(
         *events_1.lock().unwrap(),
@@ -1182,13 +1201,15 @@ fn test_xwayland_keyboard_grab_v1_refcounting_disconnect_and_coexistence_wire() 
     assert_eq!(h.state.live_xwayland_keyboard_grab_count(), 2);
 
     // Host activates inhibition while grabs hold the surface.
-    h.state
-        .handle_event(RecvType::Object(Event::KeyboardShortcutsInhibit(
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::KeyboardShortcutsInhibit(
             KeyboardShortcutsInhibitEvent {
                 surface: cs,
                 active: true,
             },
-        )));
+        )),
+    );
     h.roundtrip();
 
     // 2. Coexistence: creating a `zwp_keyboard_shortcuts_inhibitor_v1` on the

@@ -20,7 +20,6 @@ use std::mem;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use smithay::backend::input::ButtonState;
@@ -1399,9 +1398,6 @@ impl WprsServerState {
             match &tracked.state.buffer {
                 Some(BufferAssignment::New(buf)) => {
                     let raw_buffer_to_send = match &buf.data {
-                        BufferData::Compressed(_) => surface_state_to_send
-                            .update_with_external_buffer(&tracked.state.buffer)
-                            .location(loc!())?,
                         BufferData::External => {
                             let Some(wl_buffer) = committed_wl_buffer(surface_data) else {
                                 warn!(
@@ -1656,11 +1652,6 @@ impl WprsServerState {
                             return;
                         }
                         let raw_buffer_to_send = match &buf.data {
-                            BufferData::Compressed(_) => Some(
-                                surface_state_to_send
-                                    .update_with_external_buffer(&surface_state.buffer)
-                                    .unwrap(),
-                            ),
                             BufferData::External => match committed_wl_buffer(surface_data) {
                                 Some(wl_buffer) => {
                                     match compositor_utils::with_buffer_contents(
@@ -1744,7 +1735,7 @@ impl WprsServerState {
     }
 
     #[instrument(skip_all, level = "debug")]
-    fn handle_connect(&mut self) -> Result<()> {
+    fn handle_connect(&mut self, conn_id: u64) -> Result<()> {
         let old_outputs: Vec<_> = self.outputs.drain().collect();
         // Clear all previous-session `output_ids` unconditionally (including IDs
         // recorded by `OutputsChanged` before `OutputEvent::New` arrived), and
@@ -1779,8 +1770,7 @@ impl WprsServerState {
             self.reset_input_state(Vec::new(), Vec::new(), None, ServerTouchState::default());
         }
         self.reset_dnd_state();
-        self.session = Some(ClientSession::new());
-        self.serializer.set_other_end_connected(true);
+        self.session = Some(ClientSession::new(conn_id));
 
         self.serializer
             .writer()
@@ -1965,7 +1955,8 @@ impl WprsServerState {
                 transfer_id,
                 mime_type,
             } => {
-                let writer = self.serializer.writer().into_inner();
+                let writer = self.serializer.writer();
+                let conn_id = self.session_ref().conn_id;
                 let locked = self.session_ref().session_locked;
                 let source = self
                     .data_device_state
@@ -1974,23 +1965,25 @@ impl WprsServerState {
                     .filter(|source| source.is_alive())
                     .cloned();
                 let Some(source) = source else {
-                    _ = writer.send(SendType::Object(Request::Selection(
-                        SelectionMessage::Data {
+                    writer.send_on_connection(
+                        conn_id,
+                        SendType::Object(Request::Selection(SelectionMessage::Data {
                             transfer_id,
                             chunk: DataToTransfer::empty_eof(),
-                        },
-                    )));
+                        })),
+                    );
                     return Ok(());
                 };
                 let (recv_fd, send_fd) = match pipe_pump::create_nonblocking_read_pipe() {
                     Ok(fds) => fds,
                     Err(err) => {
-                        _ = writer.send(SendType::Object(Request::Selection(
-                            SelectionMessage::Data {
+                        writer.send_on_connection(
+                            conn_id,
+                            SendType::Object(Request::Selection(SelectionMessage::Data {
                                 transfer_id,
                                 chunk: DataToTransfer::empty_eof(),
-                            },
-                        )));
+                            })),
+                        );
                         return Err(err).location(loc!());
                     },
                 };
@@ -2004,14 +1997,13 @@ impl WprsServerState {
                             eof = chunk.eof,
                             "Streaming selection chunk to client."
                         );
-                        if !writer.actually_send.load(Ordering::Acquire) {
-                            return false;
-                        }
-                        writer
-                            .send(SendType::Object(Request::Selection(
-                                SelectionMessage::Data { transfer_id, chunk },
-                            )))
-                            .is_ok()
+                        writer.send_on_connection(
+                            conn_id,
+                            SendType::Object(Request::Selection(SelectionMessage::Data {
+                                transfer_id,
+                                chunk,
+                            })),
+                        )
                     });
             },
             SelectionMessage::Data { transfer_id, chunk } => {
@@ -2038,20 +2030,28 @@ impl WprsServerState {
                 mime_type,
                 transfer_id,
             }) => {
-                let writer = self.serializer.writer().into_inner();
+                let writer = self.serializer.writer();
+                let conn_id = self.session_ref().conn_id;
                 if self.session_ref().session_locked {
-                    _ = writer.send(SendType::Object(Request::Data(DataRequest::TransferData(
-                        transfer_id,
-                        DataToTransfer::empty_eof(),
-                    ))));
+                    writer.send_on_connection(
+                        conn_id,
+                        SendType::Object(Request::Data(DataRequest::TransferData(
+                            transfer_id,
+                            DataToTransfer::empty_eof(),
+                        ))),
+                    );
                     return Ok(());
                 }
                 let (recv_fd, send_fd) = match pipe_pump::create_nonblocking_read_pipe() {
                     Ok(fds) => fds,
                     Err(err) => {
-                        _ = writer.send(SendType::Object(Request::Data(
-                            DataRequest::TransferData(transfer_id, DataToTransfer::empty_eof()),
-                        )));
+                        writer.send_on_connection(
+                            conn_id,
+                            SendType::Object(Request::Data(DataRequest::TransferData(
+                                transfer_id,
+                                DataToTransfer::empty_eof(),
+                            ))),
+                        );
                         return Err(err).location(loc!());
                     },
                 };
@@ -2059,10 +2059,13 @@ impl WprsServerState {
                     .data_device_state
                     .request_client_dnd_send(source_id, mime_type, send_fd)
                 {
-                    _ = writer.send(SendType::Object(Request::Data(DataRequest::TransferData(
-                        transfer_id,
-                        DataToTransfer::empty_eof(),
-                    ))));
+                    writer.send_on_connection(
+                        conn_id,
+                        SendType::Object(Request::Data(DataRequest::TransferData(
+                            transfer_id,
+                            DataToTransfer::empty_eof(),
+                        ))),
+                    );
                     return Err(err);
                 }
                 _ = self.dh.flush_clients();
@@ -2074,15 +2077,13 @@ impl WprsServerState {
                             eof = chunk.eof,
                             "Streaming DnD chunk to client."
                         );
-                        if !writer.actually_send.load(Ordering::Acquire) {
-                            return false;
-                        }
-                        writer
-                            .send(SendType::Object(Request::Data(DataRequest::TransferData(
+                        writer.send_on_connection(
+                            conn_id,
+                            SendType::Object(Request::Data(DataRequest::TransferData(
                                 transfer_id,
                                 chunk,
-                            ))))
-                            .is_ok()
+                            ))),
+                        )
                     });
             },
             DataEvent::SourceEvent(DataSourceEvent::DnDActionSelected { source_id, action }) => {
@@ -2346,25 +2347,38 @@ impl WprsServerState {
     }
 
     #[instrument(skip(self), level = "debug")]
-    pub fn handle_event(&mut self, event: RecvType<Event>) {
-        if matches!(event, RecvType::Disconnected) {
-            self.end_session();
-            return;
-        }
-        if !matches!(event, RecvType::Connected) {
-            if let Some(session) = self.active_session_mut() {
-                session.heartbeat.on_activity(Instant::now());
-            } else {
-                if self.session.is_some() {
-                    self.end_session();
+    pub fn handle_event(&mut self, conn_id: u64, event: RecvType<Event>) {
+        match event {
+            RecvType::Connected => {
+                if !self.serializer.activate_connection(conn_id) {
+                    debug!("ignoring Connected from already-disconnected session {conn_id}");
+                    return;
                 }
-                debug!("ignoring event with no active wprsc session: {event:?}");
+            },
+            RecvType::Disconnected => {
+                if self.session.as_ref().is_some_and(|s| s.conn_id == conn_id) {
+                    self.end_session();
+                } else {
+                    debug!("ignoring Disconnected for non-active session {conn_id}");
+                }
                 return;
-            }
+            },
+            _ => {
+                if !self.serializer.is_active_connection(conn_id) {
+                    debug!("ignoring stale event from session {conn_id}");
+                    return;
+                }
+                let session = self.session_mut();
+                assert_eq!(
+                    session.conn_id, conn_id,
+                    "active serializer connection ID diverged from ClientSession"
+                );
+                session.heartbeat.on_activity(Instant::now());
+            },
         }
 
         match event {
-            RecvType::Connected => self.handle_connect(),
+            RecvType::Connected => self.handle_connect(conn_id),
             RecvType::Disconnected => unreachable!("handled above"),
             RecvType::Object(Event::Toplevel(toplevel)) => self.handle_toplevel(toplevel),
             RecvType::Object(Event::Popup(popup)) => self.handle_popup(popup),

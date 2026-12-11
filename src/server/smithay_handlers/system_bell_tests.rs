@@ -118,6 +118,7 @@ struct SbWireHarness {
     _event_loop: EventLoop<'static, WprsServerState>,
     state: WprsServerState,
     rx: Receiver<SendType<Request>>,
+    conn_id: u64,
     conn: Connection,
     queue: EventQueue<SbClientData>,
     qh: QueueHandle<SbClientData>,
@@ -128,7 +129,7 @@ impl SbWireHarness {
     fn new(connected: bool) -> Self {
         let display: Display<WprsServerState> = Display::new().unwrap();
         let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-        let (serializer, rx) = Serializer::new_test();
+        let serializer = Serializer::new_test_server();
         let mut state = WprsServerState::new(
             display.handle(),
             event_loop.handle(),
@@ -138,16 +139,20 @@ impl SbWireHarness {
             false,
         )
         .unwrap();
-        if connected {
-            state.handle_event(RecvType::Connected);
-        }
+        let (conn_id, rx) = if connected {
+            let (conn_id, rx) = state.serializer.connect_test_client();
+            state.handle_event(conn_id, RecvType::Connected);
+            (conn_id, rx)
+        } else {
+            (0, crossbeam_channel::unbounded().1)
+        };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         display
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+                Arc::new(ClientState::new(state.serializer.writer())),
             )
             .unwrap();
 
@@ -161,6 +166,7 @@ impl SbWireHarness {
             _event_loop: event_loop,
             state,
             rx,
+            conn_id,
             conn,
             queue,
             qh,
@@ -173,12 +179,16 @@ impl SbWireHarness {
     }
 
     fn connect_wprsc(&mut self) {
-        self.state.handle_event(RecvType::Connected);
+        let (conn_id, rx) = self.state.serializer.connect_test_client();
+        self.conn_id = conn_id;
+        self.rx = rx;
+        self.state.handle_event(conn_id, RecvType::Connected);
     }
 
     fn disconnect_wprsc(&mut self) {
-        self.state.serializer.set_other_end_connected(false);
-        self.state.handle_event(RecvType::Disconnected);
+        let conn_id = self.conn_id;
+        self.state.serializer.disconnect_test_client(conn_id);
+        self.state.handle_event(conn_id, RecvType::Disconnected);
     }
 
     fn roundtrip(&mut self) {

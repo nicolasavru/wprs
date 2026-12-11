@@ -17,6 +17,7 @@ use std::fmt::Debug;
 use std::io::BufWriter;
 use std::io::Read;
 use std::io::Write;
+use std::mem;
 use std::net::Shutdown;
 use std::num::NonZeroUsize;
 use std::os::fd::AsFd;
@@ -33,12 +34,10 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::thread::Scope;
 use std::thread::ScopedJoinHandle;
-use std::time::Duration;
 
 use calloop::channel;
 use calloop::channel::Channel;
 use crossbeam_channel::Receiver;
-use crossbeam_channel::RecvTimeoutError;
 use crossbeam_channel::Sender;
 use nix::sys::socket;
 use nix::sys::socket::sockopt::RcvBuf;
@@ -59,8 +58,6 @@ use sysctl::Ctl;
 use sysctl::Sysctl;
 
 use crate::arc_slice::ArcSlice;
-use crate::channel_utils::DiscardingSender;
-use crate::channel_utils::InfallibleSender;
 use crate::prelude::*;
 use crate::sharding_compression::CompressedShards;
 use crate::sharding_compression::ShardingCompressor;
@@ -307,7 +304,224 @@ impl Framed for MessageType {
     }
 }
 
-fn read_loop<R, RT>(mut stream: R, output_channel: channel::SyncSender<RecvType<RT>>) -> Result<()>
+enum ConnectionSession<T> {
+    Disconnected,
+    Pending {
+        conn_id: u64,
+        sender: Sender<T>,
+        stream: Option<UnixStream>,
+    },
+    Active {
+        conn_id: u64,
+        sender: Sender<T>,
+        stream: Option<UnixStream>,
+    },
+}
+
+struct ConnectionState<T> {
+    next_conn_id: u64,
+    session: ConnectionSession<T>,
+}
+
+struct ConnectionSlot<T> {
+    state: Mutex<ConnectionState<T>>,
+}
+
+impl<T> ConnectionSlot<T> {
+    fn new_server() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ConnectionState {
+                next_conn_id: 0,
+                session: ConnectionSession::Disconnected,
+            }),
+        })
+    }
+
+    fn new_client(sender: Sender<T>, stream: Option<UnixStream>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ConnectionState {
+                next_conn_id: 1,
+                session: ConnectionSession::Active {
+                    conn_id: 1,
+                    sender,
+                    stream,
+                },
+            }),
+        })
+    }
+
+    fn begin_connection(&self, sender: Sender<T>, stream: Option<UnixStream>) -> u64 {
+        let (conn_id, _old_session) = {
+            let mut guard = self.state.lock().unwrap();
+            guard.next_conn_id += 1;
+            let conn_id = guard.next_conn_id;
+            let old = mem::replace(
+                &mut guard.session,
+                ConnectionSession::Pending {
+                    conn_id,
+                    sender,
+                    stream,
+                },
+            );
+            (conn_id, old)
+        };
+        conn_id
+    }
+
+    fn activate_connection(&self, conn_id: u64) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        if !matches!(
+            guard.session,
+            ConnectionSession::Pending {
+                conn_id: pending_id,
+                ..
+            } if pending_id == conn_id
+        ) {
+            return false;
+        }
+        let ConnectionSession::Pending { sender, stream, .. } =
+            mem::replace(&mut guard.session, ConnectionSession::Disconnected)
+        else {
+            unreachable!();
+        };
+        guard.session = ConnectionSession::Active {
+            conn_id,
+            sender,
+            stream,
+        };
+        true
+    }
+
+    fn is_connected(&self) -> bool {
+        matches!(
+            self.state.lock().unwrap().session,
+            ConnectionSession::Active { .. }
+        )
+    }
+
+    fn is_active_connection(&self, conn_id: u64) -> bool {
+        matches!(
+            &self.state.lock().unwrap().session,
+            ConnectionSession::Active { conn_id: active_id, .. } if *active_id == conn_id
+        )
+    }
+
+    fn active_conn_id(&self) -> Option<u64> {
+        match &self.state.lock().unwrap().session {
+            ConnectionSession::Active { conn_id, .. } => Some(*conn_id),
+            ConnectionSession::Disconnected | ConnectionSession::Pending { .. } => None,
+        }
+    }
+
+    fn end_connection(&self, conn_id: u64) {
+        let _old_session = {
+            let mut guard = self.state.lock().unwrap();
+            let matches_id = match &guard.session {
+                ConnectionSession::Disconnected => false,
+                ConnectionSession::Pending { conn_id: id, .. }
+                | ConnectionSession::Active { conn_id: id, .. } => *id == conn_id,
+            };
+            if matches_id {
+                Some(mem::replace(
+                    &mut guard.session,
+                    ConnectionSession::Disconnected,
+                ))
+            } else {
+                None
+            }
+        };
+    }
+
+    fn disconnect_active(&self) -> bool {
+        let old_session = {
+            let mut guard = self.state.lock().unwrap();
+            if !matches!(guard.session, ConnectionSession::Active { .. }) {
+                return false;
+            }
+            mem::replace(&mut guard.session, ConnectionSession::Disconnected)
+        };
+        if let ConnectionSession::Active {
+            stream: Some(stream),
+            ..
+        } = old_session
+        {
+            // Ignore ENOTCONN when the peer already closed the socket.
+            _ = stream.shutdown(Shutdown::Both);
+        }
+        true
+    }
+}
+
+pub struct SerializerWriter<ST>(Arc<ConnectionSlot<SendType<ST>>>)
+where
+    ST: Serializable,
+    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>;
+
+impl<ST> fmt::Debug for SerializerWriter<ST>
+where
+    ST: Serializable,
+    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SerializerWriter").finish_non_exhaustive()
+    }
+}
+
+impl<ST> SerializerWriter<ST>
+where
+    ST: Serializable,
+    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    pub fn send(&self, msg: SendType<ST>) -> bool {
+        let guard = self.0.state.lock().unwrap();
+        if let ConnectionSession::Active { sender, .. } = &guard.session {
+            return sender.send(msg).is_ok();
+        }
+        false
+    }
+
+    pub fn active_conn_id(&self) -> Option<u64> {
+        self.0.active_conn_id()
+    }
+
+    pub fn send_on_connection(&self, expected_conn_id: u64, msg: SendType<ST>) -> bool {
+        let guard = self.0.state.lock().unwrap();
+        if let ConnectionSession::Active {
+            conn_id, sender, ..
+        } = &guard.session
+            && *conn_id == expected_conn_id
+        {
+            return sender.send(msg).is_ok();
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_test_writer() -> (Self, Receiver<SendType<ST>>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        (Self(ConnectionSlot::new_client(tx, None)), rx)
+    }
+}
+
+impl<ST> Clone for SerializerWriter<ST>
+where
+    ST: Serializable,
+    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+fn read_loop<R, RT>(
+    conn_id: u64,
+    mut stream: R,
+    output_channel: channel::SyncSender<(u64, RecvType<RT>)>,
+) -> Result<()>
 where
     R: Read,
     RT: Serializable,
@@ -340,7 +554,7 @@ where
                         );
                         debug!("read obj: {obj:?}");
                         output_channel
-                            .send(obj)
+                            .send((conn_id, obj))
                             // The error type is not Send + Sync, which anyhow requires.
                             .map_err(|e| anyhow!("{e}"))
                             .location(loc!())?;
@@ -361,7 +575,7 @@ where
                 };
                 debug!("read obj: {obj:?}");
                 output_channel
-                    .send(obj)
+                    .send((conn_id, obj))
                     // The error type is not Send + Sync, which anyhow requires.
                     .map_err(|e| anyhow!("{e}"))
                     .location(loc!())?;
@@ -370,11 +584,7 @@ where
     }
 }
 
-fn write_loop<W, ST>(
-    stream: W,
-    input_channel: Receiver<SendType<ST>>,
-    other_end_connected: Arc<AtomicBool>,
-) -> Result<()>
+fn write_loop<W, ST>(stream: W, input_channel: Receiver<SendType<ST>>) -> Result<()>
 where
     W: Write,
     ST: Serializable,
@@ -395,20 +605,7 @@ where
     Version::new().framed_write(&mut stream).location(loc!())?;
     stream.flush().location(loc!())?;
 
-    loop {
-        let obj = match input_channel.recv_timeout(Duration::from_secs(1)) {
-            Ok(obj) => obj,
-            Err(RecvTimeoutError::Timeout) => {
-                if !other_end_connected.load(Ordering::Acquire) {
-                    break;
-                } else {
-                    continue;
-                }
-            },
-            Err(RecvTimeoutError::Disconnected) => {
-                break;
-            },
-        };
+    while let Ok(obj) = input_channel.recv() {
         debug!("sending obj: {:?}", obj);
 
         // recv blocks while waiting for data, so start the span afterward.
@@ -481,10 +678,10 @@ where
 
 fn spawn_rw_loops<'scope, ST, RT>(
     scope: &'scope Scope<'scope, '_>,
+    conn_id: u64,
     stream: UnixStream,
-    read_channel_tx: channel::SyncSender<RecvType<RT>>,
+    read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
     write_channel_rx: Receiver<SendType<ST>>,
-    other_end_connected: Arc<AtomicBool>,
 ) -> Result<(
     ScopedJoinHandle<'scope, Result<()>>,
     ScopedJoinHandle<'scope, Result<()>>,
@@ -498,21 +695,18 @@ where
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
     let read_stream = stream.try_clone().location(loc!())?;
-    let read_thread = scope.spawn(move || read_loop(read_stream, read_channel_tx));
+    let read_thread = scope.spawn(move || read_loop(conn_id, read_stream, read_channel_tx));
 
     let write_stream = stream.try_clone().location(loc!())?;
-    let write_thread =
-        scope.spawn(move || write_loop(write_stream, write_channel_rx, other_end_connected));
+    let write_thread = scope.spawn(move || write_loop(write_stream, write_channel_rx));
 
     Ok((read_thread, write_thread))
 }
 
 fn accept_loop<ST, RT>(
     listener: UnixListener,
-    read_channel_tx: channel::SyncSender<RecvType<RT>>,
-    write_channel_rx: Receiver<SendType<ST>>,
-    other_end_connected: Arc<AtomicBool>,
-    active_stream: Arc<Mutex<Option<UnixStream>>>,
+    read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
+    slot: Arc<ConnectionSlot<SendType<ST>>>,
 ) where
     ST: Serializable,
     ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
@@ -526,29 +720,30 @@ fn accept_loop<ST, RT>(
             debug!("waiting for client connection");
             let (stream, _) = listener.accept().unwrap();
             info!("wprs client connected");
-            *active_stream.lock().unwrap() = stream.try_clone().ok();
-            other_end_connected.store(true, Ordering::Release);
+            let (conn_tx, conn_rx) = crossbeam_channel::unbounded();
+            let conn_id = slot.begin_connection(conn_tx, stream.try_clone().ok());
             // Notify the server event loop immediately on `accept()` rather than
             // waiting for a client-initiated packet: over `ssh -L`, OpenSSH holds
             // client writes until remote `sshd` connects and confirms the channel,
             // so activating on `accept()` saves a full WAN round-trip on attach.
-            if read_channel_tx.send(RecvType::Connected).is_err() {
-                other_end_connected.store(false, Ordering::Release);
-                *active_stream.lock().unwrap() = None;
+            if read_channel_tx
+                .send((conn_id, RecvType::Connected))
+                .is_err()
+            {
+                slot.end_connection(conn_id);
                 break;
             }
             let (read_thread, write_thread) = spawn_rw_loops(
                 scope,
+                conn_id,
                 stream.try_clone().unwrap(),
                 read_channel_tx.clone(),
-                write_channel_rx.clone(),
-                other_end_connected.clone(),
+                conn_rx,
             )
             .unwrap();
             let read_thread_result = utils::join_unwrap(read_thread);
             debug!("read thread joined: {read_thread_result:?}");
-            other_end_connected.store(false, Ordering::Release);
-            *active_stream.lock().unwrap() = None;
+            slot.end_connection(conn_id);
             // Shut down the socket before joining `write_thread` so a `write_all`
             // or `flush` blocked on a full send buffer wakes immediately with
             // `EPIPE`/`ESHUTDOWN` if the peer stopped reading. Ignore `ENOTCONN`
@@ -556,7 +751,10 @@ fn accept_loop<ST, RT>(
             _ = stream.shutdown(Shutdown::Both);
             let write_thread_result = utils::join_unwrap(write_thread);
             debug!("write thread joined: {write_thread_result:?}");
-            if read_channel_tx.send(RecvType::Disconnected).is_err() {
+            if read_channel_tx
+                .send((conn_id, RecvType::Disconnected))
+                .is_err()
+            {
                 break;
             }
         }
@@ -565,9 +763,9 @@ fn accept_loop<ST, RT>(
 
 fn client_loop<ST, RT>(
     stream: UnixStream,
-    read_channel_tx: channel::SyncSender<RecvType<RT>>,
+    read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
     write_channel_rx: Receiver<SendType<ST>>,
-    other_end_connected: Arc<AtomicBool>,
+    slot: Arc<ConnectionSlot<SendType<ST>>>,
     local_disconnect: Arc<AtomicBool>,
 ) -> Result<()>
 where
@@ -580,21 +778,15 @@ where
 {
     thread::scope(|scope| {
         let shutdown_stream = stream.try_clone().location(loc!())?;
-        let (read_thread, write_thread) = spawn_rw_loops(
-            scope,
-            stream,
-            read_channel_tx,
-            write_channel_rx,
-            other_end_connected.clone(),
-        )
-        .location(loc!())?;
+        let (read_thread, write_thread) =
+            spawn_rw_loops(scope, 1, stream, read_channel_tx, write_channel_rx).location(loc!())?;
 
         // TODO: consider actually look at the error and not printing the reason
         // if was actually just a disconnection and not some other error.
         let result = utils::join_unwrap(read_thread);
         debug!("read thread joined: {:?}", result);
         let is_local_disconnect = local_disconnect.load(Ordering::Acquire);
-        other_end_connected.store(false, Ordering::Release);
+        slot.end_connection(1);
         _ = shutdown_stream.shutdown(Shutdown::Both);
         let write_result = utils::join_unwrap(write_thread);
         debug!("write thread joined: {:?}", write_result);
@@ -615,10 +807,8 @@ where
     RT::Archived: Deserialize<RT, HighDeserializer<RancorError>>
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
-    read_handle: Option<Channel<RecvType<RT>>>,
-    write_handle: DiscardingSender<Sender<SendType<ST>>>,
-    other_end_connected: Arc<AtomicBool>,
-    active_stream: Arc<Mutex<Option<UnixStream>>>,
+    read_handle: Option<Channel<(u64, RecvType<RT>)>>,
+    slot: Arc<ConnectionSlot<SendType<ST>>>,
     local_disconnect: Arc<AtomicBool>,
 }
 
@@ -649,37 +839,20 @@ where
         let listener = utils::bind_user_socket(sock_path).location(loc!())?;
         enlarge_socket_buffer(&listener);
 
-        let (reader_tx, reader_rx): (channel::SyncSender<RecvType<RT>>, Channel<RecvType<RT>>) =
-            channel::sync_channel(CHANNEL_SIZE);
-        let (writer_tx, writer_rx): (Sender<SendType<ST>>, Receiver<SendType<ST>>) =
-            crossbeam_channel::unbounded();
-        let other_end_connected = Arc::new(AtomicBool::new(false));
-        let active_stream = Arc::new(Mutex::new(None));
+        let (reader_tx, reader_rx): (
+            channel::SyncSender<(u64, RecvType<RT>)>,
+            Channel<(u64, RecvType<RT>)>,
+        ) = channel::sync_channel(CHANNEL_SIZE);
+        let slot = ConnectionSlot::new_server();
 
         {
-            let other_end_connected = other_end_connected.clone();
-            let active_stream = active_stream.clone();
-            thread::spawn(move || {
-                accept_loop(
-                    listener,
-                    reader_tx,
-                    writer_rx,
-                    other_end_connected,
-                    active_stream,
-                )
-            });
+            let slot = slot.clone();
+            thread::spawn(move || accept_loop(listener, reader_tx, slot));
         }
-
-        let writer_tx = DiscardingSender {
-            sender: writer_tx,
-            actually_send: other_end_connected.clone(),
-        };
 
         Ok(Self {
             read_handle: Some(reader_rx),
-            write_handle: writer_tx,
-            other_end_connected,
-            active_stream,
+            slot,
             local_disconnect: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -689,110 +862,97 @@ where
         enlarge_socket_buffer(&stream);
         let client_stream = stream.try_clone().location(loc!())?;
 
-        let (reader_tx, reader_rx): (channel::SyncSender<RecvType<RT>>, Channel<RecvType<RT>>) =
-            channel::sync_channel(CHANNEL_SIZE);
+        let (reader_tx, reader_rx): (
+            channel::SyncSender<(u64, RecvType<RT>)>,
+            Channel<(u64, RecvType<RT>)>,
+        ) = channel::sync_channel(CHANNEL_SIZE);
         let (writer_tx, writer_rx): (Sender<SendType<ST>>, Receiver<SendType<ST>>) =
             crossbeam_channel::unbounded();
-        let other_end_connected = Arc::new(AtomicBool::new(true));
+        let slot = ConnectionSlot::new_client(writer_tx, Some(client_stream));
         let local_disconnect = Arc::new(AtomicBool::new(false));
-        let active_stream = Arc::new(Mutex::new(Some(client_stream)));
 
         {
-            let other_end_connected = other_end_connected.clone();
+            let slot = slot.clone();
             let local_disconnect = local_disconnect.clone();
             thread::spawn(move || {
-                client_loop(
-                    stream,
-                    reader_tx,
-                    writer_rx,
-                    other_end_connected,
-                    local_disconnect,
-                )
+                client_loop(stream, reader_tx, writer_rx, slot, local_disconnect)
             });
         }
 
-        let writer_tx = DiscardingSender {
-            sender: writer_tx,
-            actually_send: other_end_connected.clone(),
-        };
-
         Ok(Self {
             read_handle: Some(reader_rx),
-            write_handle: writer_tx,
-            other_end_connected,
-            active_stream,
+            slot,
             local_disconnect,
         })
     }
 
     pub fn disconnect_active_connection(&self) -> bool {
         self.local_disconnect.store(true, Ordering::Release);
-        let was_connected = self.other_end_connected.swap(false, Ordering::AcqRel);
-        if let Some(stream) = self.active_stream.lock().unwrap().take() {
-            _ = stream.shutdown(Shutdown::Both);
-        }
-        was_connected
+        self.slot.disconnect_active()
     }
 
     // TODO: https://github.com/rust-lang/rfcs/issues/1215 - Ideally this would
     // return an &mut, but we can't afford to tie up the entire serializer for,
     // well, ever. Change this to return an &mut once rust supports partial
     // borrowing of struct fields.
-    pub fn reader(&mut self) -> Option<Channel<RecvType<RT>>> {
+    pub fn reader(&mut self) -> Option<Channel<(u64, RecvType<RT>)>> {
         self.read_handle.take()
     }
 
-    pub fn writer(&self) -> InfallibleSender<'_, DiscardingSender<Sender<SendType<ST>>>> {
-        InfallibleSender::new(self.write_handle.clone(), self)
+    pub fn writer(&self) -> SerializerWriter<ST> {
+        SerializerWriter(self.slot.clone())
     }
 
     pub fn other_end_connected(&self) -> bool {
-        self.other_end_connected.load(Ordering::Acquire)
+        self.slot.is_connected()
     }
 
-    pub fn set_other_end_connected(&mut self, state: bool) {
-        self.other_end_connected.store(state, Ordering::Relaxed);
+    pub fn activate_connection(&mut self, conn_id: u64) -> bool {
+        self.slot.activate_connection(conn_id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_test() -> (Self, Receiver<SendType<ST>>) {
-        let (_reader_tx, reader_rx) = channel::sync_channel(CHANNEL_SIZE);
-        let (writer_tx, writer_rx) = crossbeam_channel::unbounded();
-        let other_end_connected = Arc::new(AtomicBool::new(false));
-        let writer_tx = DiscardingSender {
-            sender: writer_tx,
-            actually_send: other_end_connected.clone(),
-        };
-        (
-            Self {
-                read_handle: Some(reader_rx),
-                write_handle: writer_tx,
-                other_end_connected,
-                active_stream: Arc::new(Mutex::new(None)),
-                local_disconnect: Arc::new(AtomicBool::new(false)),
-            },
-            writer_rx,
-        )
+    pub fn is_active_connection(&self, conn_id: u64) -> bool {
+        self.slot.is_active_connection(conn_id)
+    }
+}
+
+#[cfg(test)]
+impl<ST, RT> Serializer<ST, RT>
+where
+    ST: Serializable,
+    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+    RT: Serializable,
+    RT::Archived: Deserialize<RT, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    pub(crate) fn new_test_server() -> Self {
+        Self {
+            read_handle: None,
+            slot: ConnectionSlot::new_server(),
+            local_disconnect: Arc::new(AtomicBool::new(false)),
+        }
     }
 
-    #[cfg(test)]
     pub(crate) fn new_test_client() -> (Self, Receiver<SendType<ST>>) {
-        let (_reader_tx, reader_rx) = channel::sync_channel(CHANNEL_SIZE);
-        let (writer_tx, writer_rx) = crossbeam_channel::unbounded();
-        let other_end_connected = Arc::new(AtomicBool::new(true));
-        let writer_tx = DiscardingSender {
-            sender: writer_tx,
-            actually_send: other_end_connected.clone(),
-        };
+        let (tx, rx) = crossbeam_channel::unbounded();
         (
             Self {
-                read_handle: Some(reader_rx),
-                write_handle: writer_tx,
-                other_end_connected,
-                active_stream: Arc::new(Mutex::new(None)),
+                read_handle: None,
+                slot: ConnectionSlot::new_client(tx, None),
                 local_disconnect: Arc::new(AtomicBool::new(false)),
             },
-            writer_rx,
+            rx,
         )
+    }
+
+    pub(crate) fn connect_test_client(&mut self) -> (u64, Receiver<SendType<ST>>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let conn_id = self.slot.begin_connection(tx, None);
+        (conn_id, rx)
+    }
+
+    pub(crate) fn disconnect_test_client(&mut self, conn_id: u64) {
+        self.slot.end_connection(conn_id);
     }
 }

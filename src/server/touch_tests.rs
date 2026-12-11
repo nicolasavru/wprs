@@ -319,6 +319,7 @@ struct TouchWireHarness {
     _event_loop: smithay::reexports::calloop::EventLoop<'static, WprsServerState>,
     state: WprsServerState,
     rx: crossbeam_channel::Receiver<crate::serialization::SendType<crate::serialization::Request>>,
+    conn_id: u64,
     conn: smithay_client_toolkit::reexports::client::Connection,
     queue: smithay_client_toolkit::reexports::client::EventQueue<TouchWireClientData>,
     qh: smithay_client_toolkit::reexports::client::QueueHandle<TouchWireClientData>,
@@ -341,7 +342,7 @@ impl TouchWireHarness {
 
         let display: Display<WprsServerState> = Display::new().unwrap();
         let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-        let (serializer, rx) = Serializer::new_test();
+        let serializer = Serializer::new_test_server();
         let mut state = WprsServerState::new(
             display.handle(),
             event_loop.handle(),
@@ -351,16 +352,20 @@ impl TouchWireHarness {
             false,
         )
         .unwrap();
-        if connected {
-            state.handle_event(RecvType::Connected);
-        }
+        let (conn_id, rx) = if connected {
+            let (conn_id, rx) = state.serializer.connect_test_client();
+            state.handle_event(conn_id, RecvType::Connected);
+            (conn_id, rx)
+        } else {
+            (0, crossbeam_channel::unbounded().1)
+        };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         display
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+                Arc::new(ClientState::new(state.serializer.writer())),
             )
             .unwrap();
 
@@ -374,6 +379,7 @@ impl TouchWireHarness {
             _event_loop: event_loop,
             state,
             rx,
+            conn_id,
             conn,
             queue,
             qh,
@@ -423,9 +429,7 @@ impl TouchWireHarness {
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(
-                    self.state.serializer.writer().into_inner(),
-                )),
+                Arc::new(ClientState::new(self.state.serializer.writer())),
             )
             .unwrap();
         let conn = Connection::from_socket(client_sock).unwrap();
@@ -485,8 +489,10 @@ impl TouchWireHarness {
     }
 
     fn disconnect_wprsc(&mut self) {
+        let conn_id = self.conn_id;
+        self.state.serializer.disconnect_test_client(conn_id);
         self.state
-            .handle_event(crate::serialization::RecvType::Disconnected);
+            .handle_event(conn_id, crate::serialization::RecvType::Disconnected);
     }
 }
 
@@ -536,8 +542,10 @@ fn test_wl_touch_multitouch_v5_gating_serial_map_cancel_and_lifecycle_wire() {
 
     // Enable touch capability dynamically; Client 1 (wl_seat v7) receives
     // `Capability::Touch` and binds `wl_touch`.
-    h.state
-        .handle_event(RecvType::Object(Event::Touch(TouchEvent::Capability(true))));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Touch(TouchEvent::Capability(true))),
+    );
     h.roundtrip();
     assert!(h.state.has_touch_capability());
     assert!(h.client_data.touch.is_some());
@@ -545,8 +553,10 @@ fn test_wl_touch_multitouch_v5_gating_serial_map_cancel_and_lifecycle_wire() {
 
     // Duplicate `Capability(true)` must be a no-op (not flap or invalidate `wl_touch`).
     let caps_before = h.client_data.seat_capabilities.len();
-    h.state
-        .handle_event(RecvType::Object(Event::Touch(TouchEvent::Capability(true))));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Touch(TouchEvent::Capability(true))),
+    );
     h.roundtrip();
     assert_eq!(h.client_data.seat_capabilities.len(), caps_before);
 
@@ -629,7 +639,8 @@ fn test_wl_touch_multitouch_v5_gating_serial_map_cancel_and_lifecycle_wire() {
         },
         TouchEvent::Frame,
     ] {
-        h.state.handle_event(RecvType::Object(Event::Touch(ev)));
+        h.state
+            .handle_event(h.conn_id, RecvType::Object(Event::Touch(ev)));
     }
     h.roundtrip();
     h.roundtrip_extra(&mut c2);
@@ -723,7 +734,8 @@ fn test_wl_touch_multitouch_v5_gating_serial_map_cancel_and_lifecycle_wire() {
         },
         TouchEvent::Frame,
     ] {
-        h.state.handle_event(RecvType::Object(Event::Touch(ev)));
+        h.state
+            .handle_event(h.conn_id, RecvType::Object(Event::Touch(ev)));
     }
     h.roundtrip();
     h.roundtrip_extra(&mut c2);
@@ -792,14 +804,16 @@ fn test_wl_touch_multitouch_v5_gating_serial_map_cancel_and_lifecycle_wire() {
     // 4. `Up` on slot 0 registers host serial 6161 in `SerialMap`, and `Cancel`
     //    AFTER `Frame` (between frames!) cleanly cancels both Client 1 (slot 1)
     //    and Client 2 (slot 2) exactly once each.
-    h.state
-        .handle_event(RecvType::Object(Event::Touch(TouchEvent::Up {
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Touch(TouchEvent::Up {
             serial: 6161,
             time: 120,
             id: 0,
-        })));
+        })),
+    );
     h.state
-        .handle_event(RecvType::Object(Event::Touch(TouchEvent::Frame)));
+        .handle_event(h.conn_id, RecvType::Object(Event::Touch(TouchEvent::Frame)));
     h.roundtrip();
     assert_eq!(h.client_data.touch_events.len(), 2);
     let up_serial = match &h.client_data.touch_events[0] {
@@ -824,10 +838,14 @@ fn test_wl_touch_multitouch_v5_gating_serial_map_cancel_and_lifecycle_wire() {
 
     // Post-frame Cancel (pending_frame is empty) MUST deliver Cancel to both
     // remaining active clients, and a duplicate Cancel must be a no-op.
-    h.state
-        .handle_event(RecvType::Object(Event::Touch(TouchEvent::Cancel)));
-    h.state
-        .handle_event(RecvType::Object(Event::Touch(TouchEvent::Cancel)));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Touch(TouchEvent::Cancel)),
+    );
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Touch(TouchEvent::Cancel)),
+    );
     h.roundtrip();
     h.roundtrip_extra(&mut c2);
     assert_eq!(h.state.active_touch_slot_count(), 0);
@@ -858,7 +876,8 @@ fn test_wl_touch_multitouch_v5_gating_serial_map_cancel_and_lifecycle_wire() {
         },
         TouchEvent::Frame,
     ] {
-        h.state.handle_event(RecvType::Object(Event::Touch(bad)));
+        h.state
+            .handle_event(h.conn_id, RecvType::Object(Event::Touch(bad)));
     }
     h.roundtrip();
     assert_eq!(h.state.active_touch_slot_count(), 0);
@@ -884,7 +903,8 @@ fn test_wl_touch_multitouch_v5_gating_serial_map_cancel_and_lifecycle_wire() {
         },
         TouchEvent::Frame,
     ] {
-        h.state.handle_event(RecvType::Object(Event::Touch(ev)));
+        h.state
+            .handle_event(h.conn_id, RecvType::Object(Event::Touch(ev)));
     }
     h.roundtrip();
     h.client_data.touch_events.clear();
@@ -914,10 +934,10 @@ fn test_wl_touch_multitouch_v5_gating_serial_map_cancel_and_lifecycle_wire() {
 
     // 7. `Capability(false)` cancels active finger 1 first and removes
     //    `Capability::Touch` from `wl_seat`.
-    h.state
-        .handle_event(RecvType::Object(Event::Touch(TouchEvent::Capability(
-            false,
-        ))));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Touch(TouchEvent::Capability(false))),
+    );
     h.roundtrip();
     assert!(!h.state.has_touch_capability());
     assert_eq!(h.state.active_touch_slot_count(), 0);
@@ -934,20 +954,24 @@ fn test_wl_touch_multitouch_v5_gating_serial_map_cancel_and_lifecycle_wire() {
 
     // 8. Re-enable touch, start a touch point, then disconnect `wprsc`:
     //    `end_session` must emit `Cancel` AND remove `Capability::Touch`.
-    h.state
-        .handle_event(RecvType::Object(Event::Touch(TouchEvent::Capability(true))));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Touch(TouchEvent::Capability(true))),
+    );
     h.roundtrip();
     assert!(h.client_data.touch.is_some());
-    h.state
-        .handle_event(RecvType::Object(Event::Touch(TouchEvent::Down {
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Touch(TouchEvent::Down {
             serial: 9001,
             time: 170,
             surface_id: sid_b,
             id: 9,
             position: Point { x: 1.0, y: 2.0 },
-        })));
+        })),
+    );
     h.state
-        .handle_event(RecvType::Object(Event::Touch(TouchEvent::Frame)));
+        .handle_event(h.conn_id, RecvType::Object(Event::Touch(TouchEvent::Frame)));
     h.roundtrip();
     h.client_data.touch_events.clear();
 

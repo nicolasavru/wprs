@@ -1528,6 +1528,7 @@ struct TabletWireHarness {
     _event_loop: smithay::reexports::calloop::EventLoop<'static, WprsServerState>,
     state: WprsServerState,
     rx: crossbeam_channel::Receiver<SendType<Request>>,
+    conn_id: u64,
     conn: smithay_client_toolkit::reexports::client::Connection,
     queue: smithay_client_toolkit::reexports::client::EventQueue<TabletWireClientData>,
     qh: smithay_client_toolkit::reexports::client::QueueHandle<TabletWireClientData>,
@@ -1550,7 +1551,7 @@ impl TabletWireHarness {
 
         let display: Display<WprsServerState> = Display::new().unwrap();
         let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-        let (serializer, rx) = Serializer::new_test();
+        let serializer = Serializer::new_test_server();
         let mut state = WprsServerState::new(
             display.handle(),
             event_loop.handle(),
@@ -1560,16 +1561,20 @@ impl TabletWireHarness {
             false,
         )
         .unwrap();
-        if connected {
-            state.handle_event(RecvType::Connected);
-        }
+        let (conn_id, rx) = if connected {
+            let (conn_id, rx) = state.serializer.connect_test_client();
+            state.handle_event(conn_id, RecvType::Connected);
+            (conn_id, rx)
+        } else {
+            (0, crossbeam_channel::unbounded().1)
+        };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         display
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+                Arc::new(ClientState::new(state.serializer.writer())),
             )
             .unwrap();
 
@@ -1583,6 +1588,7 @@ impl TabletWireHarness {
             _event_loop: event_loop,
             state,
             rx,
+            conn_id,
             conn,
             queue,
             qh,
@@ -1610,9 +1616,7 @@ impl TabletWireHarness {
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(
-                    self.state.serializer.writer().into_inner(),
-                )),
+                Arc::new(ClientState::new(self.state.serializer.writer())),
             )
             .unwrap();
         let conn = Connection::from_socket(client_sock).unwrap();
@@ -1691,13 +1695,18 @@ impl TabletWireHarness {
     }
 
     fn disconnect_wprsc(&mut self) {
+        let conn_id = self.conn_id;
+        self.state.serializer.disconnect_test_client(conn_id);
         self.state
-            .handle_event(crate::serialization::RecvType::Disconnected);
+            .handle_event(conn_id, crate::serialization::RecvType::Disconnected);
     }
 
     fn connect_wprsc(&mut self) {
+        let (conn_id, rx) = self.state.serializer.connect_test_client();
+        self.conn_id = conn_id;
+        self.rx = rx;
         self.state
-            .handle_event(crate::serialization::RecvType::Connected);
+            .handle_event(conn_id, crate::serialization::RecvType::Connected);
     }
 
     fn drain_requests(&self) -> Vec<Request> {
@@ -1745,8 +1754,9 @@ fn test_zwp_tablet_v2_late_bind_v1_v2_stylus_pad_serial_map_and_isolation_wire()
     let tablet_id = TabletId(1);
     let tool_id = TabletToolId(2);
     let pad_id = TabletPadId(3);
-    h.state
-        .handle_event(RecvType::Object(Event::Tablet(TabletEvent::TabletAdded {
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::TabletAdded {
             id: tablet_id,
             descriptor: TabletDescriptor {
                 name: Some("Wacom Intuos Pro".to_string()),
@@ -1757,9 +1767,11 @@ fn test_zwp_tablet_v2_late_bind_v1_v2_stylus_pad_serial_map_and_isolation_wire()
                 ],
                 bustype: Some(TabletBusType::Usb),
             },
-        })));
-    h.state
-        .handle_event(RecvType::Object(Event::Tablet(TabletEvent::ToolAdded {
+        })),
+    );
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::ToolAdded {
             id: tool_id,
             descriptor: TabletToolDescriptor {
                 tool_type: Some(TabletToolType::Finger),
@@ -1774,9 +1786,11 @@ fn test_zwp_tablet_v2_late_bind_v1_v2_stylus_pad_serial_map_and_isolation_wire()
                     TabletToolCapability::Wheel,
                 ],
             },
-        })));
-    h.state
-        .handle_event(RecvType::Object(Event::Tablet(TabletEvent::PadAdded {
+        })),
+    );
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::PadAdded {
             id: pad_id,
             descriptor: TabletPadDescriptor {
                 paths: vec!["/dev/input/event12".to_string()],
@@ -1789,7 +1803,8 @@ fn test_zwp_tablet_v2_late_bind_v1_v2_stylus_pad_serial_map_and_isolation_wire()
                     modes: Some(3),
                 }],
             },
-        })));
+        })),
+    );
     assert_eq!(h.state.tablet_manager_state.tablet_count(), 1);
     assert_eq!(h.state.tablet_manager_state.tool_count(), 1);
     assert_eq!(h.state.tablet_manager_state.pad_count(), 1);
@@ -1947,7 +1962,8 @@ fn test_zwp_tablet_v2_late_bind_v1_v2_stylus_pad_serial_map_and_isolation_wire()
             time: 7000,
         },
     ] {
-        h.state.handle_event(RecvType::Object(Event::Tablet(ev)));
+        h.state
+            .handle_event(h.conn_id, RecvType::Object(Event::Tablet(ev)));
     }
     h.roundtrip();
     h.roundtrip_extra(&mut c2);
@@ -2112,7 +2128,8 @@ fn test_zwp_tablet_v2_late_bind_v1_v2_stylus_pad_serial_map_and_isolation_wire()
             time: 7005,
         },
     ] {
-        h.state.handle_event(RecvType::Object(Event::Tablet(ev)));
+        h.state
+            .handle_event(h.conn_id, RecvType::Object(Event::Tablet(ev)));
     }
     h.roundtrip();
     h.roundtrip_extra(&mut c2);
@@ -2235,21 +2252,26 @@ fn test_zwp_tablet_v2_surface_destroy_disconnect_and_role_error_wire() {
     let tablet_id = TabletId(1);
     let tool_id = TabletToolId(2);
     let pad_id = TabletPadId(3);
-    h.state
-        .handle_event(RecvType::Object(Event::Tablet(TabletEvent::TabletAdded {
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::TabletAdded {
             id: tablet_id,
             descriptor: TabletDescriptor::default(),
-        })));
-    h.state
-        .handle_event(RecvType::Object(Event::Tablet(TabletEvent::ToolAdded {
+        })),
+    );
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::ToolAdded {
             id: tool_id,
             descriptor: TabletToolDescriptor {
                 tool_type: Some(TabletToolType::Pen),
                 ..TabletToolDescriptor::default()
             },
-        })));
-    h.state
-        .handle_event(RecvType::Object(Event::Tablet(TabletEvent::PadAdded {
+        })),
+    );
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::PadAdded {
             id: pad_id,
             descriptor: TabletPadDescriptor {
                 groups: vec![TabletPadGroupDescriptor {
@@ -2261,7 +2283,8 @@ fn test_zwp_tablet_v2_surface_destroy_disconnect_and_role_error_wire() {
                 }],
                 ..TabletPadDescriptor::default()
             },
-        })));
+        })),
+    );
     h.roundtrip();
 
     let c1_comp = h.client_data.compositor.clone().unwrap();
@@ -2315,7 +2338,8 @@ fn test_zwp_tablet_v2_surface_destroy_disconnect_and_role_error_wire() {
             time: 8001,
         },
     ] {
-        h.state.handle_event(RecvType::Object(Event::Tablet(ev)));
+        h.state
+            .handle_event(h.conn_id, RecvType::Object(Event::Tablet(ev)));
     }
     h.roundtrip();
     h.client_data.tablet_events.clear();
@@ -2366,24 +2390,29 @@ fn test_zwp_tablet_v2_surface_destroy_disconnect_and_role_error_wire() {
     let sid2 = last_committed_tablet_surface_id(&h.drain_requests());
     h.client_data.tablet_events.clear();
 
-    h.state.handle_event(RecvType::Object(Event::Tablet(
-        TabletEvent::ToolProximityIn {
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::ToolProximityIn {
             tool: tool_id,
             tablet: tablet_id,
             surface_id: sid2,
             serial: 800,
-        },
-    )));
-    h.state
-        .handle_event(RecvType::Object(Event::Tablet(TabletEvent::ToolDown {
+        })),
+    );
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::ToolDown {
             tool: tool_id,
             serial: 801,
-        })));
-    h.state
-        .handle_event(RecvType::Object(Event::Tablet(TabletEvent::ToolFrame {
+        })),
+    );
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::ToolFrame {
             tool: tool_id,
             time: 8100,
-        })));
+        })),
+    );
     h.roundtrip();
     h.client_data.tablet_events.clear();
 
@@ -2424,31 +2453,38 @@ fn test_zwp_tablet_v2_surface_destroy_disconnect_and_role_error_wire() {
     // Passing a surface that already has xdg_toplevel role to set_cursor raises
     // zwp_tablet_tool_v2::Error::Role.
     h.connect_wprsc();
-    h.state
-        .handle_event(RecvType::Object(Event::Tablet(TabletEvent::TabletAdded {
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::TabletAdded {
             id: TabletId(10),
             descriptor: TabletDescriptor::default(),
-        })));
-    h.state
-        .handle_event(RecvType::Object(Event::Tablet(TabletEvent::ToolAdded {
+        })),
+    );
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::ToolAdded {
             id: TabletToolId(20),
             descriptor: TabletToolDescriptor::default(),
-        })));
+        })),
+    );
     h.roundtrip();
     h.client_data.tablet_events.clear();
-    h.state.handle_event(RecvType::Object(Event::Tablet(
-        TabletEvent::ToolProximityIn {
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::ToolProximityIn {
             tool: TabletToolId(20),
             tablet: TabletId(10),
             surface_id: sid2,
             serial: 900,
-        },
-    )));
-    h.state
-        .handle_event(RecvType::Object(Event::Tablet(TabletEvent::ToolFrame {
+        })),
+    );
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::Tablet(TabletEvent::ToolFrame {
             tool: TabletToolId(20),
             time: 9000,
-        })));
+        })),
+    );
     h.roundtrip();
     let prox_serial = h
         .client_data
