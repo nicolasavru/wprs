@@ -31,7 +31,7 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use crossbeam_channel::Receiver;
+use crate::serialization::PriorityReceiver;
 use nix::fcntl::OFlag;
 use nix::unistd;
 use smithay::reexports::calloop::EventLoop;
@@ -4052,7 +4052,7 @@ struct ClientDndHarness {
     event_loop: EventLoop<'static, WprsClientState>,
     client: WprsClientState,
     global_list_registry_id: smithay_client_toolkit::reexports::client::backend::ObjectId,
-    rx: Receiver<SendType<Event>>,
+    rx: PriorityReceiver<SendType<Event>>,
 }
 
 impl ClientDndHarness {
@@ -7247,6 +7247,67 @@ fn test_wprsc_toplevel_set_fullscreen_output_and_unset_wire() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn test_wprsc_stale_cursor_surface_cannot_revert_preempting_named_cursor() {
+    use crate::serialization::wayland::CursorImage;
+    use crate::serialization::wayland::CursorImageStatus;
+    use crate::serialization::wayland::CursorShape;
+
+    let mut h = ClientDndHarness::new();
+    let _surf = h.create_remote_surface(1, 10);
+
+    let named_cursor = CursorImage {
+        serial: None,
+        seq: 2,
+        status: CursorImageStatus::Named(CursorShape::Default),
+    };
+    let stale_surface_cursor = CursorImage {
+        serial: None,
+        seq: 1,
+        status: CursorImageStatus::Surface {
+            client_surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(10),
+            },
+            hotspot: (3, 4).into(),
+        },
+    };
+    let newer_surface_cursor = CursorImage {
+        serial: None,
+        seq: 3,
+        status: CursorImageStatus::Surface {
+            client_surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(10),
+            },
+            hotspot: (5, 6).into(),
+        },
+    };
+
+    // Preempting High-priority Named cursor (seq 2) arrives before an
+    // older Normal-lane Surface cursor (seq 1).
+    h.client
+        .handle_request(RecvType::Object(Request::CursorImage(named_cursor)));
+    assert_eq!(h.client.input.current_cursor_image, Some(named_cursor));
+
+    h.client
+        .handle_request(RecvType::Object(Request::CursorImage(stale_surface_cursor)));
+    assert_eq!(
+        h.client.input.current_cursor_image,
+        Some(named_cursor),
+        "stale Normal-lane CursorImage(Surface) must not revert newer High-priority cursor"
+    );
+
+    // Newer Surface cursor (seq 3) applies normally.
+    h.client
+        .handle_request(RecvType::Object(Request::CursorImage(newer_surface_cursor)));
+    assert_eq!(
+        h.client.input.current_cursor_image,
+        Some(newer_surface_cursor)
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn test_wprsc_cursor_shape_v1_and_v2_set_shape_reenter_and_destroy() {
     use crate::serialization::wayland::CursorImage;
     use crate::serialization::wayland::CursorImageStatus;
@@ -7268,6 +7329,7 @@ fn test_wprsc_cursor_shape_v1_and_v2_set_shape_reenter_and_destroy() {
         h.client
             .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
                 serial: None,
+                seq: 1,
                 status: CursorImageStatus::Named(CursorShape::Text),
             })));
         h.sync();
@@ -7284,14 +7346,18 @@ fn test_wprsc_cursor_shape_v1_and_v2_set_shape_reenter_and_destroy() {
 
         // Multiple shapes within the same Enter reuse serial 101 without
         // `.take()`, and v2-only shapes map to v1 fallbacks on a v1 host.
-        for shape in [
+        for (idx, shape) in [
             CursorShape::Pointer,
             CursorShape::DndAsk,
             CursorShape::AllResize,
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             h.client
                 .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
                     serial: Some(101),
+                    seq: 2 + idx as u64,
                     status: CursorImageStatus::Named(shape),
                 })));
         }
@@ -7321,6 +7387,7 @@ fn test_wprsc_cursor_shape_v1_and_v2_set_shape_reenter_and_destroy() {
         h.client
             .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
                 serial: Some(101),
+                seq: 5,
                 status: CursorImageStatus::Surface {
                     client_surface: ClientSurface {
                         client: ClientId(1),
@@ -7332,11 +7399,13 @@ fn test_wprsc_cursor_shape_v1_and_v2_set_shape_reenter_and_destroy() {
         h.client
             .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
                 serial: Some(101),
+                seq: 6,
                 status: CursorImageStatus::Hidden,
             })));
         h.client
             .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
                 serial: Some(101),
+                seq: 7,
                 status: CursorImageStatus::Named(CursorShape::Wait),
             })));
         h.sync();

@@ -23,7 +23,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
-use crossbeam_channel::Receiver;
+use crate::serialization::PriorityReceiver;
 use nix::fcntl::OFlag;
 use nix::unistd;
 use smithay::reexports::calloop::EventLoop;
@@ -740,7 +740,7 @@ struct DndHarness {
     display: Display<WprsServerState>,
     event_loop: EventLoop<'static, WprsServerState>,
     state: WprsServerState,
-    rx: Receiver<SendType<Request>>,
+    rx: PriorityReceiver<SendType<Request>>,
     conn_id: u64,
     connected: bool,
 }
@@ -759,7 +759,7 @@ impl DndHarness {
             false,
         )
         .unwrap();
-        let (_, rx) = crossbeam_channel::unbounded();
+        let rx = PriorityReceiver::empty();
         let mut harness = Self {
             display,
             event_loop,

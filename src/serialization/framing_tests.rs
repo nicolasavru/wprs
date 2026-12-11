@@ -769,17 +769,29 @@ fn test_streaming_compressed_tiles_and_errors() {
     let mut expected_hdr_wire = Vec::new();
     batch_header.framed_write(&mut expected_hdr_wire).unwrap();
     let mut expected_b1 = expected_hdr_wire.clone();
+    TileStreamMarker::Tile
+        .framed_write(&mut expected_b1)
+        .unwrap();
     large0
         .write_framed(large_rects[0], false, &mut expected_b1)
+        .unwrap();
+    TileStreamMarker::Tile
+        .framed_write(&mut expected_b1)
         .unwrap();
     large1
         .write_framed(large_rects[1], false, &mut expected_b1)
         .unwrap();
     let mut expected_b2 = expected_b1.clone();
+    TileStreamMarker::Tile
+        .framed_write(&mut expected_b2)
+        .unwrap();
     small2
         .write_framed(large_rects[2], false, &mut expected_b2)
         .unwrap();
     let mut expected_b3 = expected_b2.clone();
+    TileStreamMarker::Tile
+        .framed_write(&mut expected_b3)
+        .unwrap();
     small3
         .write_framed(large_rects[3], false, &mut expected_b3)
         .unwrap();
@@ -829,6 +841,9 @@ fn test_streaming_compressed_tiles_and_errors() {
     // Mid-stream truncation after 1 of 2 tiles must return `Err` AND forward an `Err` item.
     let mut truncated_wire = Vec::new();
     header.framed_write(&mut truncated_wire).unwrap();
+    TileStreamMarker::Tile
+        .framed_write(&mut truncated_wire)
+        .unwrap();
     tile0
         .write_framed(rect0, false, &mut truncated_wire)
         .unwrap();
@@ -1651,4 +1666,201 @@ fn test_tile_cache_framing_roundtrip_and_rejections() {
         .validate_put(rect_256, false)
         .is_err()
     );
+}
+
+#[test]
+fn test_streaming_compressed_tiles_interleave_and_invalid_marker() {
+    assert_eq!(u8::from(TileStreamMarker::Tile), 0);
+    assert_eq!(u8::from(TileStreamMarker::InterleavedObject), 1);
+    assert_eq!(
+        TileStreamMarker::try_from(0u8).unwrap(),
+        TileStreamMarker::Tile
+    );
+    assert_eq!(
+        TileStreamMarker::try_from(1u8).unwrap(),
+        TileStreamMarker::InterleavedObject
+    );
+    assert!(TileStreamMarker::try_from(2u8).is_err());
+
+    let rect0 = TileRect {
+        x: 0,
+        y: 0,
+        w: 16,
+        h: 16,
+    };
+    let rect1 = TileRect {
+        x: 16,
+        y: 0,
+        w: 16,
+        h: 16,
+    };
+    let tile0 = CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::Leaf(LeafPayload::Solid([1, 2, 3, 0xFF])),
+    };
+    let tile1 = CompressedTile {
+        tile_idx: 1,
+        cache_put: None,
+        payload: TilePayload::Leaf(LeafPayload::Solid([4, 5, 6, 0xFF])),
+    };
+
+    // 1. Zero-tile stream writes only RawBufferHeader (zero marker bytes).
+    let empty_header = RawBufferHeader {
+        frame_seq: 1,
+        client: ClientId(1),
+        surface: WlSurfaceId(2),
+        metadata: BufferMetadata {
+            width: 32,
+            height: 16,
+            stride: 32 * 4,
+            format: BufferFormat::Xrgb8888,
+        },
+        incremental: true,
+        copy_rects: Vec::new(),
+        reset_tile_cache: None,
+        tile_rects: Vec::new(),
+    };
+    let mut expected_hdr = Vec::new();
+    empty_header.framed_write(&mut expected_hdr).unwrap();
+    let (_tx0, rx0) = crossbeam_channel::unbounded();
+    let mut empty_wire = Vec::new();
+    let empty_written = StreamingCompressedTiles {
+        header: empty_header.clone(),
+        tiles: rx0,
+    }
+    .framed_write(&mut empty_wire)
+    .unwrap();
+    assert_eq!(empty_written, 0);
+    assert_eq!(empty_wire, expected_hdr);
+    let mut got_empty_tiles = None;
+    CompressedTileStream::read_from_stream_with_interleave(
+        &mut empty_wire.as_slice(),
+        |stream| {
+            assert_eq!(stream.header, empty_header);
+            got_empty_tiles = Some(stream.tiles);
+            Ok(())
+        },
+        |_| bail!("unexpected interleaved object on 0-tile frame"),
+    )
+    .unwrap();
+    assert!(got_empty_tiles.unwrap().into_iter().next().is_none());
+
+    // 2. Multi-object interleaving before tile0 and between tile0 and tile1.
+    let header = RawBufferHeader {
+        frame_seq: 2,
+        client: ClientId(1),
+        surface: WlSurfaceId(2),
+        metadata: BufferMetadata {
+            width: 32,
+            height: 16,
+            stride: 32 * 4,
+            format: BufferFormat::Xrgb8888,
+        },
+        incremental: false,
+        copy_rects: Vec::new(),
+        reset_tile_cache: None,
+        tile_rects: vec![rect0, rect1],
+    };
+    let (tx, rx) = crossbeam_channel::unbounded();
+    tx.send(tile0.clone()).unwrap();
+    tx.send(tile1.clone()).unwrap();
+    drop(tx);
+    let mut wire = Vec::new();
+    let mut call_idx = 0usize;
+    let written = StreamingCompressedTiles {
+        header: header.clone(),
+        tiles: rx,
+    }
+    .framed_write_with_interleave(&mut wire, None, |stream| {
+        call_idx += 1;
+        if call_idx == 1 {
+            TileStreamMarker::InterleavedObject.framed_write(stream)?;
+            101u32.framed_write(stream)?;
+            TileStreamMarker::InterleavedObject.framed_write(stream)?;
+            102u32.framed_write(stream)?;
+            Ok(true)
+        } else if call_idx == 2 {
+            TileStreamMarker::InterleavedObject.framed_write(stream)?;
+            201u32.framed_write(stream)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+    .unwrap();
+    assert_eq!(written, tile0.compressed_len() + tile1.compressed_len());
+
+    // Plain `read_from_stream` rejects interleaved objects.
+    assert!(CompressedTileStream::read_from_stream(&mut wire.as_slice(), |_| Ok(())).is_err());
+
+    // `read_from_stream_with_interleave` delivers all interleaved objects
+    // and all tiles bit-exact.
+    let mut interleaved = Vec::new();
+    let mut tiles_rx = None;
+    CompressedTileStream::read_from_stream_with_interleave(
+        &mut wire.as_slice(),
+        |stream| {
+            assert_eq!(stream.header, header);
+            tiles_rx = Some(stream.tiles);
+            Ok(())
+        },
+        |stream| {
+            interleaved.push(u32::framed_read(stream)?);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(interleaved, vec![101, 102, 201]);
+    let decoded_tiles: Vec<CompressedTile> = tiles_rx
+        .unwrap()
+        .into_iter()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(decoded_tiles, vec![tile0.clone(), tile1]);
+
+    // 3. Error returned by `on_interleaved_object` propagates to return
+    // value and `tiles_rx`.
+    let mut err_tiles_rx = None;
+    assert!(
+        CompressedTileStream::read_from_stream_with_interleave(
+            &mut wire.as_slice(),
+            |stream| {
+                err_tiles_rx = Some(stream.tiles);
+                Ok(())
+            },
+            |_| bail!("interleave handler error"),
+        )
+        .is_err()
+    );
+    let err_items: Vec<Result<CompressedTile>> = err_tiles_rx.unwrap().into_iter().collect();
+    assert_eq!(err_items.len(), 1);
+    assert!(err_items[0].is_err());
+
+    // 4. Invalid tile stream marker is rejected and forwarded to `tiles_rx`.
+    let mut bad_marker_wire = Vec::new();
+    header.framed_write(&mut bad_marker_wire).unwrap();
+    TileStreamMarker::Tile
+        .framed_write(&mut bad_marker_wire)
+        .unwrap();
+    tile0
+        .write_framed(rect0, false, &mut bad_marker_wire)
+        .unwrap();
+    2u8.framed_write(&mut bad_marker_wire).unwrap();
+    let mut bad_rx = None;
+    assert!(
+        CompressedTileStream::read_from_stream_with_interleave(
+            &mut bad_marker_wire.as_slice(),
+            |stream| {
+                bad_rx = Some(stream.tiles);
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .is_err()
+    );
+    let bad_items: Vec<Result<CompressedTile>> = bad_rx.unwrap().into_iter().collect();
+    assert_eq!(bad_items.len(), 2);
+    assert_eq!(bad_items[0].as_ref().unwrap(), &tile0);
+    assert!(bad_items[1].is_err());
 }

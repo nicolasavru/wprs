@@ -105,6 +105,14 @@ impl WprsClientState {
 
     #[instrument(skip_all, level = "debug")]
     pub(super) fn handle_cursor_image(&mut self, cursor_image: CursorImage) -> Result<()> {
+        if cursor_image.seq < self.input.last_cursor_seq {
+            debug!(
+                "ignoring stale cursor image seq {} < {}",
+                cursor_image.seq, self.input.last_cursor_seq
+            );
+            return Ok(());
+        }
+        self.input.last_cursor_seq = cursor_image.seq;
         if let CursorImageStatus::Surface { client_surface, .. } = cursor_image.status {
             self.ensure_cursor_surface(client_surface)
                 .location(loc!())?;

@@ -368,6 +368,7 @@ pub enum CursorImageStatus {
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct CursorImage {
     pub serial: Option<u32>,
+    pub seq: u64,
     pub status: CursorImageStatus,
 }
 

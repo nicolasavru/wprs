@@ -19,7 +19,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crossbeam_channel::Receiver;
+use crate::serialization::PriorityReceiver;
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::wayland_server::Display;
 use smithay_client_toolkit::reexports::client::Connection;
@@ -699,7 +699,7 @@ struct PcWireHarness {
     display: Display<WprsServerState>,
     _event_loop: EventLoop<'static, WprsServerState>,
     state: WprsServerState,
-    rx: Receiver<SendType<Request>>,
+    rx: PriorityReceiver<SendType<Request>>,
     conn_id: u64,
     conn: Connection,
     queue: EventQueue<PcClientData>,
@@ -726,7 +726,7 @@ impl PcWireHarness {
             state.handle_event(conn_id, RecvType::Connected);
             (conn_id, rx)
         } else {
-            (0, crossbeam_channel::unbounded().1)
+            (0, PriorityReceiver::empty())
         };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
