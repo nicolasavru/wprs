@@ -22,6 +22,7 @@ use super::*;
 use crate::filtering::decode::unfilter_tiles_parallel_with_tier;
 use crate::filtering::encode::filter_and_compress_full_streaming_with_tier;
 use crate::filtering::encode::filter_and_compress_incremental_streaming_with_tier;
+use crate::filtering::encode::select_and_filter_row;
 use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::framing::CompressedTile;
@@ -327,45 +328,79 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
         kernel.bgra_to_subgreen_bgr3::<true>(bp1, &mut bgr1_a, &mut alp1_a);
         assert_eq!(bgr1_a, bgr1_s, "[{tier_name}] bgra1 tw={tw}");
 
+        // Fused row-0 (`None`/`Sub`) and 4-predictor SADs + forward/inverse.
+        let (mut f_s, mut f_a) = (vec![0u8; row_b], vec![0u8; row_b]);
         assert_eq!(
-            kernel.sad_signed_bytes(&bgr0_a),
-            ScalarKernel.sad_signed_bytes(&bgr0_s),
-            "[{tier_name}] sad_signed_bytes tw={tw}"
+            kernel.row_sub3_forward_and_sads(&bgr0_a, &mut f_a),
+            ScalarKernel.row_sub3_forward_and_sads(&bgr0_s, &mut f_s),
+            "[{tier_name}] row_sub3_forward_and_sads tw={tw}"
+        );
+        assert_eq!(f_a, f_s, "[{tier_name}] sub3 fwd_and_sads out tw={tw}");
+
+        let (mut up_s, mut up_a) = (vec![0xBBu8; row_b], vec![0xBBu8; row_b]);
+        assert_eq!(
+            kernel.row_up_forward_and_sads_all4(&bgr1_a, &bgr0_a, &mut up_a),
+            ScalarKernel.row_up_forward_and_sads_all4(&bgr1_s, &bgr0_s, &mut up_s),
+            "[{tier_name}] row_up_forward_and_sads_all4 tw={tw}"
+        );
+        assert_eq!(
+            up_a, up_s,
+            "[{tier_name}] row_up_forward_and_sads_all4 out tw={tw}"
         );
 
         // Sub3 forward + inverse
-        let (mut f_s, mut f_a) = (vec![0u8; row_b], vec![0u8; row_b]);
-        assert_eq!(
-            kernel.row_sub3_forward_sad(&bgr0_a, &mut f_a),
-            ScalarKernel.row_sub3_forward_sad(&bgr0_s, &mut f_s),
-            "[{tier_name}] sub3 sad tw={tw}"
-        );
+        f_a.fill(0xAA);
+        f_s.fill(0xAA);
+        kernel.row_sub3_forward(&bgr0_a, &mut f_a);
+        ScalarKernel.row_sub3_forward(&bgr0_s, &mut f_s);
         assert_eq!(f_a, f_s, "[{tier_name}] sub3 fwd tw={tw}");
         let mut inv = vec![0xAAu8; row_b];
         kernel.row_sub3_inverse(&f_a, &mut inv);
         assert_eq!(inv, bgr0_s, "[{tier_name}] sub3 inv tw={tw}");
 
         // Up forward + inverse
-        assert_eq!(
-            kernel.row_up_forward_sad(&bgr1_a, &bgr0_a, &mut f_a),
-            ScalarKernel.row_up_forward_sad(&bgr1_s, &bgr0_s, &mut f_s),
-            "[{tier_name}] up sad tw={tw}"
-        );
+        f_a.fill(0xAA);
+        f_s.fill(0xAA);
+        kernel.row_up_forward(&bgr1_a, &bgr0_a, &mut f_a);
+        ScalarKernel.row_up_forward(&bgr1_s, &bgr0_s, &mut f_s);
         assert_eq!(f_a, f_s, "[{tier_name}] up fwd tw={tw}");
         inv.fill(0xAA);
         kernel.row_up_inverse(&f_a, &bgr0_a, &mut inv);
         assert_eq!(inv, bgr1_s, "[{tier_name}] up inv tw={tw}");
 
-        // SubUp3 forward + inverse
-        assert_eq!(
-            kernel.row_subup3_forward_sad(&bgr1_a, &bgr0_a, &mut f_a),
-            ScalarKernel.row_subup3_forward_sad(&bgr1_s, &bgr0_s, &mut f_s),
-            "[{tier_name}] subup3 sad tw={tw}"
-        );
-        assert_eq!(f_a, f_s, "[{tier_name}] subup3 fwd tw={tw}");
+        // Sub3 in-place (on `up` -> produces `SubUp3`) + inverse
+        let mut su_a = up_a.clone();
+        let mut su_s = up_s.clone();
+        kernel.row_sub3_forward_in_place(&mut su_a);
+        ScalarKernel.row_sub3_forward_in_place(&mut su_s);
+        assert_eq!(su_a, su_s, "[{tier_name}] sub3 in-place tw={tw}");
         inv.fill(0xAA);
-        kernel.row_subup3_inverse(&f_a, &bgr0_a, &mut inv);
+        kernel.row_subup3_inverse(&su_a, &bgr0_a, &mut inv);
         assert_eq!(inv, bgr1_s, "[{tier_name}] subup3 inv tw={tw}");
+
+        // End-to-end `select_and_filter_row` parity for row 0 and row > 0.
+        let (mut sel_s, mut sel_a) = (vec![0xAAu8; row_b], vec![0xAAu8; row_b]);
+        let p0_s = select_and_filter_row(ScalarKernel, 0, &bgr0_s, &[], &mut sel_s);
+        let p0_a = select_and_filter_row(kernel, 0, &bgr0_a, &[], &mut sel_a);
+        assert_eq!(
+            p0_a, p0_s,
+            "[{tier_name}] select_and_filter row 0 p tw={tw}"
+        );
+        assert_eq!(
+            sel_a, sel_s,
+            "[{tier_name}] select_and_filter row 0 out tw={tw}"
+        );
+
+        let p1_s = select_and_filter_row(ScalarKernel, 1, &bgr1_s, &bgr0_s, &mut sel_s);
+        let p1_a = select_and_filter_row(kernel, 1, &bgr1_a, &bgr0_a, &mut sel_a);
+        assert_eq!(
+            p1_a, p1_s,
+            "[{tier_name}] select_and_filter row 1 p tw={tw}"
+        );
+        assert_eq!(
+            sel_a, sel_s,
+            "[{tier_name}] select_and_filter row 1 out tw={tw}"
+        );
 
         // Sub1 & Up on alpha plane
         let (mut af_s, mut af_a) = (vec![0u8; tw], vec![0u8; tw]);
@@ -523,13 +558,144 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
         assert_eq!(bgr_noa, bgr_s, "[{tier_name}] adv subgreen<false> tw={tw}");
     }
 
-    // `i8::MIN` (`0x80` = `-128`) unsigned abs must equal `128` across all backends.
+    // Exhaustive width sweep (`0..=256`, covering every SIMD main-loop,
+    // 16B/8px/4px tail, and scalar-tail boundary) for `bgra_to_subgreen_bgr3`
+    // and the fused 4-predictor selector/filter, plus `i8::MIN` (`0x80`) and
+    // exact tie-breaking parity checks.
+    let sweep_widths: Vec<usize> = if cfg!(miri) {
+        vec![
+            0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 24, 31, 32, 33, 64, 65,
+        ]
+    } else {
+        (0..=256usize).collect()
+    };
+    for tw in sweep_widths {
+        let row_b = tw * 3;
+        let raw0: Vec<Vec4u8> = (0..tw)
+            .map(|i| {
+                let k = (i * 37 + tw * 13 + 1) as u32;
+                Vec4u8(
+                    ((k * 19 + 3) & 0xFF) as u8,
+                    ((k * 11 + 128) & 0xFF) as u8,
+                    ((k * 23 + 77) & 0xFF) as u8,
+                    ((k * 7 + 19) & 0xFF) as u8,
+                )
+            })
+            .collect();
+        let raw1: Vec<Vec4u8> = (0..tw)
+            .map(|i| {
+                let k = (i * 41 + tw * 5 + 9) as u32;
+                Vec4u8(
+                    ((k * 13 + 128) & 0xFF) as u8,
+                    ((k * 29 + 7) & 0xFF) as u8,
+                    ((k * 17 + 211) & 0xFF) as u8,
+                    ((k * 31 + 55) & 0xFF) as u8,
+                )
+            })
+            .collect();
+        let p0 = raw0.as_ptr();
+        let p1 = raw1.as_ptr();
+        // SAFETY: `raw0` outlives `bp0`.
+        let bp0 = unsafe { BufferPointer::new(&p0, tw) };
+        // SAFETY: `raw1` outlives `bp1`.
+        let bp1 = unsafe { BufferPointer::new(&p1, tw) };
+
+        let (mut bgr0_s, mut bgr0_a) = (vec![0xCCu8; row_b], vec![0xCCu8; row_b]);
+        let (mut bgr1_s, mut bgr1_a) = (vec![0xCCu8; row_b], vec![0xCCu8; row_b]);
+        let (mut alp0_s, mut alp0_a) = (vec![0xCCu8; tw], vec![0xCCu8; tw]);
+        ScalarKernel.bgra_to_subgreen_bgr3::<true>(bp0, &mut bgr0_s, &mut alp0_s);
+        kernel.bgra_to_subgreen_bgr3::<true>(bp0, &mut bgr0_a, &mut alp0_a);
+        assert_eq!(bgr0_a, bgr0_s, "[{tier_name}] sweep subgreen<true> tw={tw}");
+        assert_eq!(alp0_a, alp0_s, "[{tier_name}] sweep alpha tw={tw}");
+
+        let mut bgr0_noa = vec![0xCCu8; row_b];
+        kernel.bgra_to_subgreen_bgr3::<false>(bp0, &mut bgr0_noa, &mut []);
+        assert_eq!(
+            bgr0_noa, bgr0_s,
+            "[{tier_name}] sweep subgreen<false> tw={tw}"
+        );
+
+        ScalarKernel.bgra_to_subgreen_bgr3::<false>(bp1, &mut bgr1_s, &mut []);
+        kernel.bgra_to_subgreen_bgr3::<false>(bp1, &mut bgr1_a, &mut []);
+        assert_eq!(bgr1_a, bgr1_s, "[{tier_name}] sweep subgreen row1 tw={tw}");
+
+        let (mut up_s, mut up_a) = (vec![0xBBu8; row_b], vec![0xBBu8; row_b]);
+        assert_eq!(
+            kernel.row_up_forward_and_sads_all4(&bgr1_a, &bgr0_a, &mut up_a),
+            ScalarKernel.row_up_forward_and_sads_all4(&bgr1_s, &bgr0_s, &mut up_s),
+            "[{tier_name}] sweep row_up_forward_and_sads_all4 tw={tw}"
+        );
+        assert_eq!(up_a, up_s, "[{tier_name}] sweep up_out tw={tw}");
+
+        let (mut ip_s, mut ip_a) = (up_s.clone(), up_a.clone());
+        kernel.row_sub3_forward_in_place(&mut ip_a);
+        ScalarKernel.row_sub3_forward_in_place(&mut ip_s);
+        assert_eq!(
+            ip_a, ip_s,
+            "[{tier_name}] sweep row_sub3_forward_in_place tw={tw}"
+        );
+
+        let (mut o_s, mut o_a) = (vec![0xAAu8; row_b], vec![0xAAu8; row_b]);
+        let m0_s = select_and_filter_row(ScalarKernel, 0, &bgr0_s, &[], &mut o_s);
+        let m0_a = select_and_filter_row(kernel, 0, &bgr0_a, &[], &mut o_a);
+        assert_eq!(m0_a, m0_s, "[{tier_name}] sweep sel r0 mode tw={tw}");
+        assert_eq!(o_a, o_s, "[{tier_name}] sweep sel r0 out tw={tw}");
+
+        let m1_s = select_and_filter_row(ScalarKernel, 1, &bgr1_s, &bgr0_s, &mut o_s);
+        let m1_a = select_and_filter_row(kernel, 1, &bgr1_a, &bgr0_a, &mut o_a);
+        assert_eq!(m1_a, m1_s, "[{tier_name}] sweep sel r1 mode tw={tw}");
+        assert_eq!(o_a, o_s, "[{tier_name}] sweep sel r1 out tw={tw}");
+
+        // Force each predictor (`0=None`, `1=Sub`, `2=Up`, `3=SubUp`) and
+        // exact ties at 0 (`zeros`) to verify strict `<` tie-breaking.
+        let zeros = vec![0u8; row_b];
+        let (mut z_s, mut z_a) = (vec![0xEEu8; row_b], vec![0xEEu8; row_b]);
+        assert_eq!(select_and_filter_row(kernel, 0, &zeros, &[], &mut z_a), 0);
+        assert_eq!(z_a, zeros);
+        assert_eq!(
+            select_and_filter_row(kernel, 1, &zeros, &zeros, &mut z_a),
+            0
+        );
+        assert_eq!(z_a, zeros);
+
+        // Constant non-zero row over zero prev -> Sub wins (`cost_sub = 3*v < cost_none = row_b*v`)
+        // and equals SubUp (`Sub == SubUp`), so strict `<` must pick `1` (`Sub`).
+        let const_row = vec![5u8; row_b];
+        let p_cs = select_and_filter_row(ScalarKernel, 1, &const_row, &zeros, &mut z_s);
+        let p_ca = select_and_filter_row(kernel, 1, &const_row, &zeros, &mut z_a);
+        assert_eq!(p_ca, p_cs, "[{tier_name}] tie Sub==SubUp tw={tw}");
+        assert_eq!(z_a, z_s, "[{tier_name}] tie Sub==SubUp out tw={tw}");
+
+        // Identical cur == prev -> Up == SubUp == 0 < None/Sub, strict `<` picks `2` (`Up`).
+        let p_us = select_and_filter_row(ScalarKernel, 1, &bgr0_s, &bgr0_s, &mut z_s);
+        let p_ua = select_and_filter_row(kernel, 1, &bgr0_a, &bgr0_a, &mut z_a);
+        assert_eq!(p_ua, p_us, "[{tier_name}] tie Up==SubUp==0 tw={tw}");
+        assert_eq!(z_a, z_s, "[{tier_name}] tie Up==SubUp==0 out tw={tw}");
+
+        // Linear ramp shifted by constant delta from prev -> `Up` is constant,
+        // so `SubUp` wins (`3`) for `tw >= 2`.
+        let ramp_prev: Vec<u8> = (0..row_b).map(|j| ((j * 7) & 0xFF) as u8).collect();
+        let ramp_cur: Vec<u8> = ramp_prev.iter().map(|&b| b.wrapping_add(11)).collect();
+        let p_sus = select_and_filter_row(ScalarKernel, 1, &ramp_cur, &ramp_prev, &mut z_s);
+        let p_sua = select_and_filter_row(kernel, 1, &ramp_cur, &ramp_prev, &mut z_a);
+        assert_eq!(p_sua, p_sus, "[{tier_name}] SubUp winner tw={tw}");
+        assert_eq!(z_a, z_s, "[{tier_name}] SubUp winner out tw={tw}");
+    }
+
+    // `i8::MIN` (`0x80` = `-128`) unsigned abs must equal `128` across all backends
+    // (covers 16B, 32B, and 64B SIMD loops plus scalar tails).
     let min_bytes = [0x80u8; 73];
+    let zero_bytes = [0u8; 73];
+    let mut min_dst = [0u8; 73];
+    let (min_none, min_sub) = kernel.row_sub3_forward_and_sads(&min_bytes, &mut min_dst);
+    assert_eq!(min_none, 73 * 128, "[{tier_name}] i8::MIN row0 none sad");
+    assert_eq!(min_sub, 3 * 128, "[{tier_name}] i8::MIN row0 sub sad");
     assert_eq!(
-        kernel.sad_signed_bytes(&min_bytes),
-        73 * 128,
-        "[{tier_name}] i8::MIN sad"
+        kernel.row_up_forward_and_sads_all4(&min_bytes, &zero_bytes, &mut min_dst),
+        [73 * 128, 3 * 128, 73 * 128, 3 * 128],
+        "[{tier_name}] i8::MIN all4 sads"
     );
+    assert_eq!(min_dst, min_bytes, "[{tier_name}] i8::MIN up out");
     assert_eq!(
         kernel.is_constant_plane(&[]),
         None,

@@ -170,58 +170,65 @@ impl AosKernel for ScalarKernel {
     }
 
     #[inline(always)]
-    fn sad_signed_bytes(self, data: &[u8]) -> u64 {
-        data.iter()
-            .map(|&b| u64::from((b as i8).unsigned_abs()))
-            .sum()
+    fn row_sub3_forward_and_sads(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
+        let len = cur.len();
+        assert_eq!(dst.len(), len);
+        let mut s_none = 0u64;
+        let mut s_sub = 0u64;
+        for j in 0..len {
+            let c = cur[j];
+            let p = if j >= 3 { cur[j - 3] } else { 0 };
+            let sub = c.wrapping_sub(p);
+            dst[j] = sub;
+            s_none += u64::from((c as i8).unsigned_abs());
+            s_sub += u64::from((sub as i8).unsigned_abs());
+        }
+        (s_none, s_sub)
     }
 
     #[inline(always)]
-    fn row_sub3_forward_sad(self, src: &[u8], dst: &mut [u8]) -> u64 {
+    fn row_up_forward_and_sads_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
+        let len = cur.len();
+        assert_eq!(prev.len(), len);
+        assert_eq!(dst_up.len(), len);
+        let mut s_none = 0u64;
+        let mut s_sub = 0u64;
+        let mut s_up = 0u64;
+        let mut s_su = 0u64;
+        for j in 0..len {
+            let c = cur[j];
+            let up = c.wrapping_sub(prev[j]);
+            dst_up[j] = up;
+            let (pc, pu) = if j >= 3 {
+                (cur[j - 3], cur[j - 3].wrapping_sub(prev[j - 3]))
+            } else {
+                (0, 0)
+            };
+            let sub = c.wrapping_sub(pc);
+            let su = up.wrapping_sub(pu);
+            s_none += u64::from((c as i8).unsigned_abs());
+            s_sub += u64::from((sub as i8).unsigned_abs());
+            s_up += u64::from((up as i8).unsigned_abs());
+            s_su += u64::from((su as i8).unsigned_abs());
+        }
+        [s_none, s_sub, s_up, s_su]
+    }
+
+    #[inline(always)]
+    fn row_sub3_forward(self, src: &[u8], dst: &mut [u8]) {
         let len = src.len();
         assert_eq!(dst.len(), len);
-        let mut sum = 0u64;
         for j in 0..len {
             let p = if j >= 3 { src[j - 3] } else { 0 };
-            let d = src[j].wrapping_sub(p);
-            dst[j] = d;
-            sum += u64::from((d as i8).unsigned_abs());
+            dst[j] = src[j].wrapping_sub(p);
         }
-        sum
     }
 
     #[inline(always)]
-    fn row_up_forward_sad(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
-        let len = cur.len();
-        assert_eq!(prev.len(), len);
-        assert_eq!(dst.len(), len);
-        let mut sum = 0u64;
-        for j in 0..len {
-            let d = cur[j].wrapping_sub(prev[j]);
-            dst[j] = d;
-            sum += u64::from((d as i8).unsigned_abs());
+    fn row_sub3_forward_in_place(self, buf: &mut [u8]) {
+        for j in (3..buf.len()).rev() {
+            buf[j] = buf[j].wrapping_sub(buf[j - 3]);
         }
-        sum
-    }
-
-    #[inline(always)]
-    fn row_subup3_forward_sad(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
-        let len = cur.len();
-        assert_eq!(prev.len(), len);
-        assert_eq!(dst.len(), len);
-        let mut sum = 0u64;
-        for j in 0..len {
-            let up = cur[j].wrapping_sub(prev[j]);
-            let prev_u = if j >= 3 {
-                cur[j - 3].wrapping_sub(prev[j - 3])
-            } else {
-                0
-            };
-            let d = up.wrapping_sub(prev_u);
-            dst[j] = d;
-            sum += u64::from((d as i8).unsigned_abs());
-        }
-        sum
     }
 
     #[inline(always)]

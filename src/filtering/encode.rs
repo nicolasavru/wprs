@@ -96,49 +96,43 @@ pub(crate) const MIN_JPEG_DIM: usize = 16;
 /// `cur_raw` (using `prev_raw` when `ry > 0`), writes the winning filtered
 /// bytes into `filt_row`, and returns the chosen 2-bit predictor tag.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn select_and_filter_row<K: AosKernel>(
     kernel: K,
     ry: usize,
     cur_raw: &[u8],
     prev_raw: &[u8],
     filt_row: &mut [u8],
-    cand_sub: &mut [u8],
-    cand_up: &mut [u8],
-    cand_su: &mut [u8],
 ) -> u8 {
-    let mut best_p = 0u8;
-    let mut best_cost = kernel.sad_signed_bytes(cur_raw);
-    if best_cost == 0 {
+    if ry == 0 {
+        let (cost_none, cost_sub) = kernel.row_sub3_forward_and_sads(cur_raw, filt_row);
+        if cost_sub < cost_none {
+            return 1;
+        }
         filt_row.copy_from_slice(cur_raw);
         return 0;
     }
 
-    let cost_sub = kernel.row_sub3_forward_sad(cur_raw, cand_sub);
+    let [cost_none, cost_sub, cost_up, cost_su] =
+        kernel.row_up_forward_and_sads_all4(cur_raw, prev_raw, filt_row);
+    let mut best_p = 0u8;
+    let mut best_cost = cost_none;
     if cost_sub < best_cost {
         best_cost = cost_sub;
         best_p = 1;
     }
-    if ry > 0 && best_cost > 0 {
-        let cost_up = kernel.row_up_forward_sad(cur_raw, prev_raw, cand_up);
-        if cost_up < best_cost {
-            best_cost = cost_up;
-            best_p = 2;
-        }
-        if best_cost > 0 {
-            let cost_su = kernel.row_subup3_forward_sad(cur_raw, prev_raw, cand_su);
-            if cost_su < best_cost {
-                best_p = 3;
-            }
-        }
+    if cost_up < best_cost {
+        best_cost = cost_up;
+        best_p = 2;
     }
-    let chosen: &[u8] = match best_p {
-        0 => cur_raw,
-        1 => cand_sub,
-        2 => cand_up,
-        _ => cand_su,
-    };
-    filt_row.copy_from_slice(chosen);
+    if cost_su < best_cost {
+        best_p = 3;
+    }
+    match best_p {
+        0 => filt_row.copy_from_slice(cur_raw),
+        1 => kernel.row_sub3_forward(cur_raw, filt_row),
+        2 => {},
+        _ => kernel.row_sub3_forward_in_place(filt_row),
+    }
     best_p
 }
 
@@ -258,11 +252,8 @@ fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
     let row_b = tw * 3;
     let total_b = row_b * th;
     ensure_len(&mut state.raw_row_a, row_b);
-    ensure_len(&mut state.cand_sub, row_b);
     if th > 1 {
         ensure_len(&mut state.raw_row_b, row_b);
-        ensure_len(&mut state.cand_up, row_b);
-        ensure_len(&mut state.cand_su, row_b);
     }
     if HAS_ALPHA {
         ensure_len(&mut state.raw_alpha, TILE_PIXELS);
@@ -271,9 +262,6 @@ fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
     let raw_row_a = &mut state.raw_row_a[..row_b];
     let raw_row_b = &mut state.raw_row_b[..if th > 1 { row_b } else { 0 }];
     let filt_bgr = &mut state.filt_bgr[..total_b];
-    let cand_sub = &mut state.cand_sub[..row_b];
-    let cand_up = &mut state.cand_up[..if th > 1 { row_b } else { 0 }];
-    let cand_su = &mut state.cand_su[..if th > 1 { row_b } else { 0 }];
     let raw_alpha = &mut state.raw_alpha[..if HAS_ALPHA { tw * th } else { 0 }];
 
     let mut predictors = vec![0u8; th.div_ceil(4)];
@@ -297,9 +285,7 @@ fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
             kernel.bgra_to_subgreen_bgr3::<false>(row_ptr, cur_raw, &mut []);
         }
 
-        let best_p = select_and_filter_row(
-            kernel, ry, cur_raw, prev_raw, filt_row, cand_sub, cand_up, cand_su,
-        );
+        let best_p = select_and_filter_row(kernel, ry, cur_raw, prev_raw, filt_row);
         predictors[ry >> 2] |= best_p << ((ry & 3) * 2);
         use_a = !use_a;
     }

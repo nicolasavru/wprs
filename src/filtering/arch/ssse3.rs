@@ -24,6 +24,7 @@ use std::arch::x86_64::_mm_and_si128;
 use std::arch::x86_64::_mm_cmpeq_epi32;
 use std::arch::x86_64::_mm_cvtsi32_si128;
 use std::arch::x86_64::_mm_cvtsi128_si32;
+use std::arch::x86_64::_mm_cvtsi128_si64;
 use std::arch::x86_64::_mm_loadl_epi64;
 use std::arch::x86_64::_mm_loadu_si128;
 use std::arch::x86_64::_mm_madd_epi16;
@@ -46,13 +47,16 @@ use std::arch::x86_64::_mm_slli_epi16;
 use std::arch::x86_64::_mm_slli_si128;
 use std::arch::x86_64::_mm_srli_epi16;
 use std::arch::x86_64::_mm_srli_si128;
+use std::arch::x86_64::_mm_storel_epi64;
 use std::arch::x86_64::_mm_storeu_si128;
 use std::arch::x86_64::_mm_stream_si128;
 use std::arch::x86_64::_mm_sub_epi8;
 use std::arch::x86_64::_mm_unpackhi_epi8;
 use std::arch::x86_64::_mm_unpackhi_epi16;
+use std::arch::x86_64::_mm_unpackhi_epi64;
 use std::arch::x86_64::_mm_unpacklo_epi8;
 use std::arch::x86_64::_mm_unpacklo_epi16;
+use std::arch::x86_64::_mm_unpacklo_epi64;
 use std::arch::x86_64::_mm_xor_si128;
 use std::mem::MaybeUninit;
 
@@ -74,13 +78,20 @@ use crate::vec4u8::Vec4u8;
 
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn hsum_epi64_128(acc: __m128i) -> u64 {
-    let mut tmp = [0u64; 2];
-    // SAFETY: `tmp` is 16 bytes and SSE2 is baseline on x86_64.
-    unsafe {
-        _mm_storeu_si128(tmp.as_mut_ptr().cast::<__m128i>(), acc);
-    }
-    tmp[0] + tmp[1]
+fn hsum2_epi64_128(a0: __m128i, a1: __m128i) -> (u64, u64) {
+    let s01 = _mm_add_epi64(_mm_unpacklo_epi64(a0, a1), _mm_unpackhi_epi64(a0, a1));
+    (
+        _mm_cvtsi128_si64(s01) as u64,
+        _mm_cvtsi128_si64(_mm_srli_si128::<8>(s01)) as u64,
+    )
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+fn hsum4_epi64_128(a0: __m128i, a1: __m128i, a2: __m128i, a3: __m128i) -> [u64; 4] {
+    let (s0, s1) = hsum2_epi64_128(a0, a1);
+    let (s2, s3) = hsum2_epi64_128(a2, a3);
+    [s0, s1, s2, s3]
 }
 
 #[target_feature(enable = "ssse3")]
@@ -94,177 +105,226 @@ unsafe fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool>(
     assert_eq!(dst_bgr.len(), tw * 3);
     assert!(!HAS_ALPHA || dst_alpha.len() == tw);
 
-    // Each 4-pixel iteration stores 16 bytes at `di = x * 3`, reaching `di + 16`.
-    // Stopping at `lim <= tw - 2` ensures `di + 16 <= tw * 3`.
+    // Main 4-pixel loop stores 16 B (`di + 16 <= tw * 3` for `x < lim`), and
+    // any trailing full 4-pixel block (`x < full4`) writes strictly in-bounds
+    // 8 B + 4 B, leaving at most `0..=3` scalar tail pixels.
+    let full4 = tw & !3;
     let lim = if tw >= 6 { ((tw - 2) / 4) * 4 } else { 0 };
     let mut x = 0usize;
     let mut di = 0usize;
 
-    // SAFETY: Caller guarantees SSSE3; `x + 4 <= tw` and `di + 16 <= dst_bgr.len()`.
+    // SAFETY: Caller guarantees SSSE3; `di + 16 <= dst_bgr.len()` for `x < lim`,
+    // `di + 12 <= dst_bgr.len()` for `x < full4`, `di + 3 <= dst_bgr.len()`
+    // in the `tw & 3` tail, and `dst_alpha.len() == tw` when `HAS_ALPHA`.
     unsafe {
         let shuf_g = _mm_set_epi8(-1, 13, -1, 13, -1, 9, -1, 9, -1, 5, -1, 5, -1, 1, -1, 1);
         let pack12 = _mm_set_epi8(-1, -1, -1, -1, 14, 13, 12, 10, 9, 8, 6, 5, 4, 2, 1, 0);
         let shuf_a = _mm_set_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 15, 11, 7, 3);
+        let dst_p = dst_bgr.as_mut_ptr();
+        let alpha_p = dst_alpha.as_mut_ptr();
 
         while x < lim {
             let v = _mm_loadu_si128(src.ptr().add(x).cast::<__m128i>());
             let g = _mm_shuffle_epi8(v, shuf_g);
             let sg = _mm_sub_epi8(v, g);
             let pk = _mm_shuffle_epi8(sg, pack12);
-            _mm_storeu_si128(dst_bgr.as_mut_ptr().add(di).cast::<__m128i>(), pk);
+            _mm_storeu_si128(dst_p.add(di).cast::<__m128i>(), pk);
             if HAS_ALPHA {
                 let a = _mm_cvtsi128_si32(_mm_shuffle_epi8(v, shuf_a)) as u32;
-                dst_alpha[x..x + 4].copy_from_slice(&a.to_le_bytes());
+                alpha_p.add(x).cast::<u32>().write_unaligned(a.to_le());
             }
             x += 4;
             di += 12;
         }
-    }
-
-    for (off, bgr) in dst_bgr[lim * 3..]
-        .as_chunks_mut::<3>()
-        .0
-        .iter_mut()
-        .enumerate()
-    {
-        let i = lim + off;
-        // SAFETY: `i < tw == src.len()`.
-        let px = unsafe { src.ptr().add(i).read() };
-        bgr[0] = px.0.wrapping_sub(px.1);
-        bgr[1] = px.1;
-        bgr[2] = px.2.wrapping_sub(px.1);
-        if HAS_ALPHA {
-            dst_alpha[i] = px.3;
+        if x < full4 {
+            let v = _mm_loadu_si128(src.ptr().add(x).cast::<__m128i>());
+            let g = _mm_shuffle_epi8(v, shuf_g);
+            let sg = _mm_sub_epi8(v, g);
+            let pk = _mm_shuffle_epi8(sg, pack12);
+            _mm_storel_epi64(dst_p.add(di).cast::<__m128i>(), pk);
+            let last4 = _mm_cvtsi128_si32(_mm_srli_si128::<8>(pk)) as u32;
+            dst_p
+                .add(di + 8)
+                .cast::<u32>()
+                .write_unaligned(last4.to_le());
+            if HAS_ALPHA {
+                let a = _mm_cvtsi128_si32(_mm_shuffle_epi8(v, shuf_a)) as u32;
+                alpha_p.add(x).cast::<u32>().write_unaligned(a.to_le());
+            }
+            x += 4;
+            di += 12;
+        }
+        for _ in 0..(tw & 3) {
+            let px = src.ptr().add(x).read();
+            let out = dst_p.add(di);
+            out.write(px.0.wrapping_sub(px.1));
+            out.add(1).write(px.1);
+            out.add(2).write(px.2.wrapping_sub(px.1));
+            if HAS_ALPHA {
+                alpha_p.add(x).write(px.3);
+            }
+            x += 1;
+            di += 3;
         }
     }
 }
 
 #[target_feature(enable = "ssse3")]
 #[inline]
-unsafe fn sad_signed_bytes_impl(data: &[u8]) -> u64 {
-    let lim = (data.len() / 16) * 16;
-    let mut sum = 0u64;
-    // SAFETY: Caller guarantees SSSE3 and `i + 16 <= data.len()`.
+unsafe fn row_sub3_forward_and_sads_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
+    let len = cur.len().min(dst.len());
+    debug_assert_eq!(cur.len(), dst.len());
+    let lim = (len / 16) * 16;
+    // SAFETY: Caller guarantees SSSE3, `i + 16 <= len` in loop, and `j < len` in tail.
     unsafe {
         let zero = _mm_setzero_si128();
-        let mut acc = _mm_setzero_si128();
+        let mut acc_none = zero;
+        let mut acc_sub = zero;
+        let mut prev = zero;
+        let cur_p = cur.as_ptr();
+        let dst_p = dst.as_mut_ptr();
         let mut i = 0usize;
         while i < lim {
-            let v = _mm_loadu_si128(data.as_ptr().add(i).cast::<__m128i>());
-            acc = _mm_add_epi64(acc, _mm_sad_epu8(_mm_abs_epi8(v), zero));
+            let c = _mm_loadu_si128(cur_p.add(i).cast::<__m128i>());
+            let sub = _mm_sub_epi8(c, _mm_alignr_epi8::<13>(c, prev));
+            prev = c;
+            _mm_storeu_si128(dst_p.add(i).cast::<__m128i>(), sub);
+            acc_none = _mm_add_epi64(acc_none, _mm_sad_epu8(_mm_abs_epi8(c), zero));
+            acc_sub = _mm_add_epi64(acc_sub, _mm_sad_epu8(_mm_abs_epi8(sub), zero));
             i += 16;
         }
-        sum += hsum_epi64_128(acc);
+        let (mut s_none, mut s_sub) = hsum2_epi64_128(acc_none, acc_sub);
+        for j in lim..len {
+            let c = *cur_p.add(j);
+            let p = if j >= 3 { *cur_p.add(j - 3) } else { 0 };
+            let sub = c.wrapping_sub(p);
+            *dst_p.add(j) = sub;
+            s_none += u64::from((c as i8).unsigned_abs());
+            s_sub += u64::from((sub as i8).unsigned_abs());
+        }
+        (s_none, s_sub)
     }
-    for &b in &data[lim..] {
-        sum += u64::from((b as i8).unsigned_abs());
-    }
-    sum
 }
 
 #[target_feature(enable = "ssse3")]
 #[inline]
-unsafe fn row_sub3_forward_sad_impl(src: &[u8], dst: &mut [u8]) -> u64 {
-    let len = src.len();
-    assert_eq!(dst.len(), len);
+unsafe fn row_up_forward_and_sads_all4_impl(
+    cur: &[u8],
+    prev: &[u8],
+    dst_up: &mut [u8],
+) -> [u64; 4] {
+    let len = cur.len().min(prev.len()).min(dst_up.len());
+    debug_assert_eq!(prev.len(), cur.len());
+    debug_assert_eq!(dst_up.len(), cur.len());
     let lim = (len / 16) * 16;
-    let mut sum = 0u64;
+    // SAFETY: Caller guarantees SSSE3, `i + 16 <= len` in loop, and `j < len` in tail.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let mut acc0 = zero;
+        let mut acc1 = zero;
+        let mut acc2 = zero;
+        let mut acc3 = zero;
+        let mut prev_c = zero;
+        let mut prev_up = zero;
+        let cur_p = cur.as_ptr();
+        let prev_p = prev.as_ptr();
+        let dst_p = dst_up.as_mut_ptr();
+        let mut i = 0usize;
+        while i < lim {
+            let c = _mm_loadu_si128(cur_p.add(i).cast::<__m128i>());
+            let u = _mm_loadu_si128(prev_p.add(i).cast::<__m128i>());
+            let up = _mm_sub_epi8(c, u);
+            _mm_storeu_si128(dst_p.add(i).cast::<__m128i>(), up);
+            let sub = _mm_sub_epi8(c, _mm_alignr_epi8::<13>(c, prev_c));
+            let su = _mm_sub_epi8(up, _mm_alignr_epi8::<13>(up, prev_up));
+            prev_c = c;
+            prev_up = up;
+            acc0 = _mm_add_epi64(acc0, _mm_sad_epu8(_mm_abs_epi8(c), zero));
+            acc1 = _mm_add_epi64(acc1, _mm_sad_epu8(_mm_abs_epi8(sub), zero));
+            acc2 = _mm_add_epi64(acc2, _mm_sad_epu8(_mm_abs_epi8(up), zero));
+            acc3 = _mm_add_epi64(acc3, _mm_sad_epu8(_mm_abs_epi8(su), zero));
+            i += 16;
+        }
+        let mut sums = hsum4_epi64_128(acc0, acc1, acc2, acc3);
+        for j in lim..len {
+            let c = *cur_p.add(j);
+            let up = c.wrapping_sub(*prev_p.add(j));
+            *dst_p.add(j) = up;
+            let (pc, pu) = if j >= 3 {
+                let cp = *cur_p.add(j - 3);
+                (cp, cp.wrapping_sub(*prev_p.add(j - 3)))
+            } else {
+                (0, 0)
+            };
+            let sub = c.wrapping_sub(pc);
+            let su = up.wrapping_sub(pu);
+            sums[0] += u64::from((c as i8).unsigned_abs());
+            sums[1] += u64::from((sub as i8).unsigned_abs());
+            sums[2] += u64::from((up as i8).unsigned_abs());
+            sums[3] += u64::from((su as i8).unsigned_abs());
+        }
+        sums
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn row_sub3_forward_impl(src: &[u8], dst: &mut [u8]) {
+    let len = src.len().min(dst.len());
+    debug_assert_eq!(src.len(), dst.len());
+    let lim = (len / 16) * 16;
     // SAFETY: Caller guarantees SSSE3 and `i + 16 <= len`.
     unsafe {
-        let zero = _mm_setzero_si128();
-        let mut acc = _mm_setzero_si128();
         let mut prev = _mm_setzero_si128();
+        let src_p = src.as_ptr();
+        let dst_p = dst.as_mut_ptr();
         let mut i = 0usize;
         while i < lim {
-            let v = _mm_loadu_si128(src.as_ptr().add(i).cast::<__m128i>());
+            let v = _mm_loadu_si128(src_p.add(i).cast::<__m128i>());
             let shifted = _mm_alignr_epi8::<13>(v, prev);
-            let diff = _mm_sub_epi8(v, shifted);
+            _mm_storeu_si128(dst_p.add(i).cast::<__m128i>(), _mm_sub_epi8(v, shifted));
             prev = v;
-            _mm_storeu_si128(dst.as_mut_ptr().add(i).cast::<__m128i>(), diff);
-            acc = _mm_add_epi64(acc, _mm_sad_epu8(_mm_abs_epi8(diff), zero));
             i += 16;
         }
-        sum += hsum_epi64_128(acc);
     }
     for j in lim..len {
         let p = if j >= 3 { src[j - 3] } else { 0 };
-        let d = src[j].wrapping_sub(p);
-        dst[j] = d;
-        sum += u64::from((d as i8).unsigned_abs());
+        dst[j] = src[j].wrapping_sub(p);
     }
-    sum
 }
 
 #[target_feature(enable = "ssse3")]
 #[inline]
-unsafe fn row_up_forward_sad_impl(cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
-    let len = cur.len();
-    assert_eq!(prev.len(), len);
-    assert_eq!(dst.len(), len);
-    let lim = (len / 16) * 16;
-    let mut sum = 0u64;
-    // SAFETY: Caller guarantees SSSE3 and `i + 16 <= len`.
+unsafe fn row_sub3_forward_in_place_impl(buf: &mut [u8]) {
+    let len = buf.len();
+    let mut i = len;
+    // SAFETY: Caller guarantees SSSE3; backwards 16-byte steps write
+    // `i..i + 16` strictly above all subsequent reads `..i` with `i >= 3`,
+    // and `0..16` stays in bounds when `i >= 16`.
     unsafe {
-        let zero = _mm_setzero_si128();
-        let mut acc = _mm_setzero_si128();
-        let mut i = 0usize;
-        while i < lim {
-            let c = _mm_loadu_si128(cur.as_ptr().add(i).cast::<__m128i>());
-            let u = _mm_loadu_si128(prev.as_ptr().add(i).cast::<__m128i>());
-            let diff = _mm_sub_epi8(c, u);
-            _mm_storeu_si128(dst.as_mut_ptr().add(i).cast::<__m128i>(), diff);
-            acc = _mm_add_epi64(acc, _mm_sad_epu8(_mm_abs_epi8(diff), zero));
-            i += 16;
+        let p = buf.as_mut_ptr();
+        while i >= 19 {
+            i -= 16;
+            let v = _mm_loadu_si128(p.add(i).cast::<__m128i>());
+            let sh = _mm_loadu_si128(p.add(i - 3).cast::<__m128i>());
+            _mm_storeu_si128(p.add(i).cast::<__m128i>(), _mm_sub_epi8(v, sh));
         }
-        sum += hsum_epi64_128(acc);
-    }
-    for j in lim..len {
-        let d = cur[j].wrapping_sub(prev[j]);
-        dst[j] = d;
-        sum += u64::from((d as i8).unsigned_abs());
-    }
-    sum
-}
-
-#[target_feature(enable = "ssse3")]
-#[inline]
-unsafe fn row_subup3_forward_sad_impl(cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
-    let len = cur.len();
-    assert_eq!(prev.len(), len);
-    assert_eq!(dst.len(), len);
-    let lim = (len / 16) * 16;
-    let mut sum = 0u64;
-    // SAFETY: Caller guarantees SSSE3 and `i + 16 <= len`.
-    unsafe {
-        let zero = _mm_setzero_si128();
-        let mut acc = _mm_setzero_si128();
-        let mut prev_up = _mm_setzero_si128();
-        let mut i = 0usize;
-        while i < lim {
-            let c = _mm_loadu_si128(cur.as_ptr().add(i).cast::<__m128i>());
-            let u = _mm_loadu_si128(prev.as_ptr().add(i).cast::<__m128i>());
-            let up = _mm_sub_epi8(c, u);
-            let shifted = _mm_alignr_epi8::<13>(up, prev_up);
-            let diff = _mm_sub_epi8(up, shifted);
-            prev_up = up;
-            _mm_storeu_si128(dst.as_mut_ptr().add(i).cast::<__m128i>(), diff);
-            acc = _mm_add_epi64(acc, _mm_sad_epu8(_mm_abs_epi8(diff), zero));
-            i += 16;
+        if i >= 16 {
+            if i == 18 {
+                *p.add(17) = (*p.add(17)).wrapping_sub(*p.add(14));
+            }
+            if i >= 17 {
+                *p.add(16) = (*p.add(16)).wrapping_sub(*p.add(13));
+            }
+            let v0 = _mm_loadu_si128(p.cast::<__m128i>());
+            let sh0 = _mm_slli_si128::<3>(v0);
+            _mm_storeu_si128(p.cast::<__m128i>(), _mm_sub_epi8(v0, sh0));
+            return;
         }
-        sum += hsum_epi64_128(acc);
+        for j in (3..i).rev() {
+            *p.add(j) = (*p.add(j)).wrapping_sub(*p.add(j - 3));
+        }
     }
-    for j in lim..len {
-        let up = cur[j].wrapping_sub(prev[j]);
-        let prev_u = if j >= 3 {
-            cur[j - 3].wrapping_sub(prev[j - 3])
-        } else {
-            0
-        };
-        let d = up.wrapping_sub(prev_u);
-        dst[j] = d;
-        sum += u64::from((d as i8).unsigned_abs());
-    }
-    sum
 }
 
 #[target_feature(enable = "ssse3")]
@@ -580,27 +640,27 @@ impl AosKernel for Kernel {
     }
 
     #[inline(always)]
-    fn sad_signed_bytes(self, data: &[u8]) -> u64 {
+    fn row_sub3_forward_and_sads(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
         // SAFETY: `Kernel` witnesses SSSE3 support.
-        unsafe { sad_signed_bytes_impl(data) }
+        unsafe { row_sub3_forward_and_sads_impl(cur, dst) }
     }
 
     #[inline(always)]
-    fn row_sub3_forward_sad(self, src: &[u8], dst: &mut [u8]) -> u64 {
+    fn row_up_forward_and_sads_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
         // SAFETY: `Kernel` witnesses SSSE3 support.
-        unsafe { row_sub3_forward_sad_impl(src, dst) }
+        unsafe { row_up_forward_and_sads_all4_impl(cur, prev, dst_up) }
     }
 
     #[inline(always)]
-    fn row_up_forward_sad(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
+    fn row_sub3_forward(self, src: &[u8], dst: &mut [u8]) {
         // SAFETY: `Kernel` witnesses SSSE3 support.
-        unsafe { row_up_forward_sad_impl(cur, prev, dst) }
+        unsafe { row_sub3_forward_impl(src, dst) };
     }
 
     #[inline(always)]
-    fn row_subup3_forward_sad(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
+    fn row_sub3_forward_in_place(self, buf: &mut [u8]) {
         // SAFETY: `Kernel` witnesses SSSE3 support.
-        unsafe { row_subup3_forward_sad_impl(cur, prev, dst) }
+        unsafe { row_sub3_forward_in_place_impl(buf) };
     }
 
     #[inline(always)]

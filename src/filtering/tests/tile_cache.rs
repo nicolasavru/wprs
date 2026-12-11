@@ -33,7 +33,6 @@ use crate::filtering::apply_copy_rects_in_place_parallel;
 use crate::filtering::decompress_and_unfilter_streaming;
 use crate::filtering::decompress_cache_puts_only;
 use crate::filtering::encode::select_and_filter_row;
-use crate::filtering::ensure_len;
 use crate::filtering::filter_and_compress_full_streaming;
 use crate::filtering::filter_and_compress_incremental_streaming;
 use crate::filtering::phase_a::BaseScanEntry;
@@ -2701,7 +2700,6 @@ fn test_tight_bbox_scroll_exposed_strip_and_overlay_scrollbar() {
 
 #[test]
 fn test_uninit_shadow_slot_and_row_scratch_miri_safe() {
-    use crate::serialization::framing::TILE_W;
     use crate::vec4u8::Vec4u8;
 
     // 1. Uninitialized shadow spare-capacity population across packed and
@@ -2824,16 +2822,10 @@ fn test_uninit_shadow_slot_and_row_scratch_miri_safe() {
     cli.finalize_step2_promotions(&plan.l1_promote_jobs);
     assert_eq!(cli.l1_occupied_slots(), 1);
 
-    // 3. `select_and_filter_row` with reusable candidate scratch across
-    //    short cropped (`tw < 256`), full `256`, and wide 1D strip (`tw > 256`).
-    let mut cand_sub = vec![0u8; TILE_W * 3];
-    let mut cand_up = vec![0u8; TILE_W * 3];
-    let mut cand_su = vec![0u8; TILE_W * 3];
+    // 3. `select_and_filter_row` across short cropped (`tw < 256`),
+    //    full `256`, and wide 1D strip (`tw > 256`).
     for tw in [1usize, 7, 16, 128, 256, 300] {
         let row_b = tw * 3;
-        ensure_len(&mut cand_sub, row_b);
-        ensure_len(&mut cand_up, row_b);
-        ensure_len(&mut cand_su, row_b);
         let row0 = test_vec(row_b);
         let row1: Vec<u8> = row0
             .iter()
@@ -2842,27 +2834,9 @@ fn test_uninit_shadow_slot_and_row_scratch_miri_safe() {
             .collect();
         let mut filt0 = vec![0u8; row_b];
         let mut filt1 = vec![0u8; row_b];
-        let p0 = select_and_filter_row(
-            ScalarKernel,
-            0,
-            &row0,
-            &[],
-            &mut filt0,
-            &mut cand_sub[..row_b],
-            &mut [],
-            &mut [],
-        );
+        let p0 = select_and_filter_row(ScalarKernel, 0, &row0, &[], &mut filt0);
         assert!(p0 < 2, "row 0 predictor must be None or Sub, got {p0}");
-        let p1 = select_and_filter_row(
-            ScalarKernel,
-            1,
-            &row1,
-            &row0,
-            &mut filt1,
-            &mut cand_sub[..row_b],
-            &mut cand_up[..row_b],
-            &mut cand_su[..row_b],
-        );
+        let p1 = select_and_filter_row(ScalarKernel, 1, &row1, &row0, &mut filt1);
 
         let mut dec0 = vec![0u8; row_b];
         match p0 {

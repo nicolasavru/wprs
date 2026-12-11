@@ -167,13 +167,21 @@ pub(crate) trait AosKernel: Copy {
         dst_alpha: &mut [u8],
     );
 
-    fn sad_signed_bytes(self, data: &[u8]) -> u64;
+    /// Computes `(sad(cur), sad(Sub3(cur)))` in one read pass while writing
+    /// `Sub3(cur)` into `dst` (for row 0, where only `None` and `Sub` are valid).
+    fn row_sub3_forward_and_sads(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64);
 
-    fn row_sub3_forward_sad(self, src: &[u8], dst: &mut [u8]) -> u64;
+    /// Computes `[sad(None), sad(Sub), sad(Up), sad(SubUp)]` in a single read
+    /// pass over `(cur, prev)` while speculatively writing `Up(cur, prev)` into
+    /// `dst_up` (skipping a second pass whenever `Up` wins).
+    fn row_up_forward_and_sads_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4];
 
-    fn row_up_forward_sad(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64;
+    fn row_sub3_forward(self, src: &[u8], dst: &mut [u8]);
 
-    fn row_subup3_forward_sad(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64;
+    /// Applies `Sub3` (`buf[j] -= buf[j - 3]`) in place; applied to `dst_up`
+    /// from [`Self::row_up_forward_and_sads_all4`] to materialize `SubUp`
+    /// without re-reading `cur` or `prev`.
+    fn row_sub3_forward_in_place(self, buf: &mut [u8]);
 
     fn row_sub3_inverse(self, src: &[u8], dst: &mut [u8]);
 
