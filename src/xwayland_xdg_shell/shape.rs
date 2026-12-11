@@ -58,91 +58,15 @@ use x11rb::protocol::xproto::ConnectionExt;
 use x11rb::protocol::xproto::Rectangle as X11Rectangle;
 use x11rb::rust_connection::RustConnection;
 
-use crate::buffer_pointer::BufferPointer;
 use crate::prelude::*;
 use crate::serialization::geometry::Rectangle as SerRectangle;
-#[cfg(test)]
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::RectangleKind;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::RegionRect;
 use crate::xwayland_xdg_shell::WprsState;
-
-/// Snapshot of an `XWaylandSurface`'s latest committed unmasked pixels held
-/// while an X11 `SK::BOUNDING` shape is active so dynamic reshapes or unshapes
-/// update outer pixels without requiring an X11 repaint.
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub(crate) struct RetainedBuffer {
-    pub(crate) metadata: BufferMetadata,
-    pub(crate) pixels: Vec<u8>,
-}
-
-impl RetainedBuffer {
-    /// Returns `stride * height` in bytes for `metadata`, or `None` if any
-    /// dimension is non-positive or overflows `usize`.
-    pub(crate) fn byte_len(metadata: BufferMetadata) -> Option<usize> {
-        let _width = usize::try_from(metadata.width).ok().filter(|&w| w > 0)?;
-        let stride = usize::try_from(metadata.stride).ok().filter(|&s| s > 0)?;
-        let height = usize::try_from(metadata.height).ok().filter(|&h| h > 0)?;
-        stride.checked_mul(height)
-    }
-
-    /// Copies the first `stride * height` bytes from `raw` into a
-    /// [`RetainedBuffer`], returning `None` if `raw` is shorter or empty.
-    pub(crate) fn from_slice(metadata: BufferMetadata, raw: &[u8]) -> Option<Self> {
-        let len = Self::byte_len(metadata)?;
-        if len == 0 || raw.len() < len {
-            return None;
-        }
-        Some(Self {
-            metadata,
-            pixels: raw[..len].to_vec(),
-        })
-    }
-
-    /// Copies a full frame from `data` into a newly allocated
-    /// [`RetainedBuffer`].
-    pub(crate) fn from_buffer_pointer(
-        metadata: BufferMetadata,
-        data: BufferPointer<u8>,
-    ) -> Result<Self> {
-        metadata.validate().location(loc!())?;
-        let len = Self::byte_len(metadata).context(loc!(), "Retained buffer size overflow.")?;
-        if data.len() < len {
-            bail!(
-                "Buffer data shorter than metadata ({} < {len}).",
-                data.len()
-            );
-        }
-        let mut pixels = vec![0u8; len];
-        let (src, _) = data.split_at(len);
-        src.copy_to_nonoverlapping(&mut pixels);
-        Ok(Self { metadata, pixels })
-    }
-
-    /// Updates `self` in place from `data`, reallocating if dimensions, stride,
-    /// or format changed.
-    pub(crate) fn update_from_buffer_pointer(
-        &mut self,
-        metadata: BufferMetadata,
-        data: BufferPointer<u8>,
-    ) -> Result<()> {
-        metadata.validate().location(loc!())?;
-        let len = Self::byte_len(metadata).context(loc!(), "Retained buffer size overflow.")?;
-        if data.len() < len {
-            bail!(
-                "Buffer data shorter than metadata ({} < {len}).",
-                data.len()
-            );
-        }
-        let (src, _) = data.split_at(len);
-        self.metadata = metadata;
-        self.pixels.resize(len, 0);
-        src.copy_to_nonoverlapping(&mut self.pixels);
-        Ok(())
-    }
-}
+use crate::xwayland_xdg_shell::reconnect::RetainedBuffer;
 
 /// Action to synchronize a reparented frame window's `SK::INPUT` mask with its
 /// client window's effective X11 shape (`SK::BOUNDING ∩ SK::INPUT`).
@@ -289,8 +213,7 @@ pub(crate) fn apply_bounding_shape_mask(
 }
 
 /// Builds a masked `ARGB8888` [`RetainedBuffer`] from `unmasked` and
-/// `bounding_rects`.
-#[cfg(test)]
+/// `bounding_rects` (used while detached from the outer Wayland compositor).
 pub(crate) fn masked_retained_buffer(
     unmasked: &RetainedBuffer,
     bounding_rects: &[X11Rectangle],

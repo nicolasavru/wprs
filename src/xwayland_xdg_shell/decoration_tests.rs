@@ -1445,7 +1445,9 @@ mod wire {
                 harness.wait_until(Duration::from_secs(8), |h| {
                     ready_display.lock().unwrap().is_some()
                         && !h.state.compositor_state.outputs.is_empty()
-                        && !h.state.client_state.seat_objects.is_empty()
+                        && h.state
+                            .client_state()
+                            .is_some_and(|cs| !cs.seat_objects.is_empty())
                 }),
                 "Xwayland and outer seat/output did not become ready"
             );
@@ -2566,7 +2568,9 @@ mod wire {
             h.wait_until(Duration::from_secs(5), |h| {
                 h.outer_host.dialog_manager_destroyed == 1
                     && h.outer_host.xdg_dialogs.is_empty()
-                    && h.state.client_state.xdg_dialog_manager.is_none()
+                    && h.state
+                        .client_state()
+                        .is_some_and(|cs| cs.xdg_dialog_manager.is_none())
             }),
             "removing xdg_wm_dialog_v1 global must destroy dialogs and manager"
         );

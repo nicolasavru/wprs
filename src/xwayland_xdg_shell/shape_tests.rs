@@ -323,7 +323,6 @@ mod wire_tests {
     use std::fs::File;
     use std::os::unix::fs::FileExt;
     use std::os::unix::net::UnixListener;
-    use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::path::PathBuf;
     use std::process::Child;
@@ -392,9 +391,6 @@ mod wire_tests {
     use smithay::xwayland::X11Wm;
     use smithay::xwayland::XWayland;
     use smithay::xwayland::XWaylandEvent;
-    use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
-    use smithay_client_toolkit::reexports::client::Connection as WaylandClientConnection;
-    use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
     use x11rb::connection::Connection;
     use x11rb::protocol::shape;
     use x11rb::protocol::shape::SK;
@@ -417,6 +413,7 @@ mod wire_tests {
     use crate::xwayland_xdg_shell::Role;
     use crate::xwayland_xdg_shell::WprsState;
     use crate::xwayland_xdg_shell::compositor::DecorationBehavior;
+    use crate::xwayland_xdg_shell::reconnect::OuterReconnectConfig;
 
     #[derive(Debug, Clone, Eq, PartialEq)]
     enum RegionOp {
@@ -1219,7 +1216,6 @@ mod wire_tests {
                 .dispatch(Some(Duration::from_millis(10)), state)
                 .unwrap();
             let _ = state.dh.flush_clients();
-            let _ = state.client_state.conn.flush();
             if pred(state) {
                 return true;
             }
@@ -1298,24 +1294,12 @@ mod wire_tests {
             Err(err) => panic!("Failed to spawn Xwayland: {err}"),
         };
 
-        let outer_stream = UnixStream::connect(&sock_path).unwrap();
-        let outer_conn = WaylandClientConnection::from_socket(outer_stream).unwrap();
-        let (globals, event_queue) = registry_queue_init::<WprsState>(&outer_conn).unwrap();
-        let qh = event_queue.handle();
-
-        let mut state = WprsState::new_for_test(
+        let mut state = WprsState::new_detached_for_test(
             inner_display.handle(),
-            globals,
-            qh,
-            outer_conn.clone(),
             event_loop.handle(),
             DecorationBehavior::AlwaysDisabled,
         )
         .unwrap();
-        let outer_token = WaylandSource::new(outer_conn, event_queue)
-            .insert(event_loop.handle())
-            .unwrap();
-        state.registration_tokens.push(outer_token);
 
         let ready_display: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
         let ready_cb = Arc::clone(&ready_display);
@@ -1364,9 +1348,15 @@ mod wire_tests {
             .unwrap();
         state.registration_tokens.push(inner_token);
 
+        let mut cfg = OuterReconnectConfig::for_socket_path(sock_path, false);
+        cfg.initial_backoff = Duration::from_millis(20);
+        cfg.max_backoff = Duration::from_millis(100);
+        state.start_outer_wayland_reconnect(cfg, Some(event_loop.get_signal()));
+
         assert!(
             pump_until(&mut event_loop, &mut state, Duration::from_secs(8), |s| {
                 ready_display.lock().unwrap().is_some()
+                    && s.outer.is_some()
                     && !s.compositor_state.outputs.is_empty()
                     && s.compositor_state.x11_shape_mirror.is_some()
             }),

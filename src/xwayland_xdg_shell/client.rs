@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -30,7 +31,6 @@ use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::z
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::Resource;
-use smithay_client_toolkit::reexports::client::backend::ObjectId as ClientObjectId;
 use smithay::utils::Logical;
 use smithay::utils::Point as SmithayPoint;
 use smithay::utils::Rectangle;
@@ -59,6 +59,9 @@ use smithay_client_toolkit::primary_selection::PrimarySelectionManagerState;
 use smithay_client_toolkit::primary_selection::device::PrimarySelectionDeviceHandler;
 use smithay_client_toolkit::primary_selection::offer::PrimarySelectionOffer;
 use smithay_client_toolkit::primary_selection::selection::PrimarySelectionSourceHandler;
+use smithay_client_toolkit::reexports::client::Connection;
+use smithay_client_toolkit::reexports::client::Proxy;
+use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::globals::GlobalList;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataDevice;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction;
@@ -69,9 +72,6 @@ use smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
-use smithay_client_toolkit::reexports::client::Connection;
-use smithay_client_toolkit::reexports::client::Proxy;
-use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::csd_frame::CursorIcon;
 use smithay_client_toolkit::reexports::csd_frame::DecorationsFrame;
 use smithay_client_toolkit::reexports::csd_frame::WindowManagerCapabilities;
@@ -154,10 +154,12 @@ use crate::serialization::xdg_shell::DialogHint;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::TryFromSmithay;
+use crate::xwayland_xdg_shell::WprsState;
+use crate::xwayland_xdg_shell::XWaylandSurface;
 use crate::xwayland_xdg_shell::compositor::DecorationBehavior;
-use crate::xwayland_xdg_shell::compositor::X11ParentForPopup;
 use crate::xwayland_xdg_shell::compositor::clear_seat_focus_and_selection;
 use crate::xwayland_xdg_shell::compositor::focus_seat_with_selection;
+use crate::xwayland_xdg_shell::compositor::X11ParentForPopup;
 use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
 use crate::xwayland_xdg_shell::decoration::MotifDecorationPolicy;
 use crate::xwayland_xdg_shell::decoration::handle_window_frame_pointer_event;
@@ -167,14 +169,10 @@ use crate::xwayland_xdg_shell::dnd::XWaylandPointerFocus;
 use crate::xwayland_xdg_shell::dnd::should_suppress_leave_button_release;
 use crate::xwayland_xdg_shell::dnd::x11_surface_accepts_input;
 use crate::xwayland_xdg_shell::keyboard_grab::OuterKeyboardShortcutsInhibitManager;
-use crate::xwayland_xdg_shell::keyboard_grab::OuterKeyboardShortcutsInhibitor;
-use crate::xwayland_xdg_shell::keyboard_grab::XWaylandKeyboardGrabBridge;
-use crate::xwayland_xdg_shell::shape::RetainedBuffer;
+use crate::xwayland_xdg_shell::reconnect::RetainedBuffer;
 use crate::xwayland_xdg_shell::shape::apply_bounding_shape_mask;
 use crate::xwayland_xdg_shell::x11_surface_dialog_hint;
 use crate::xwayland_xdg_shell::xsurface_from_client_surface;
-use crate::xwayland_xdg_shell::WprsState;
-use crate::xwayland_xdg_shell::XWaylandSurface;
 
 const DEFAULT_WINDOW_SIZE: (NonZeroU32, NonZeroU32) = (
     NonZeroU32::new(512).expect("default window width must be non-zero"),
@@ -409,12 +407,14 @@ pub struct XwaylandClientState {
 
     // Declared ahead of `keyboard_shortcuts_inhibit_manager`,
     // `data_device_manager_state`, `seat_state`, and `seat_objects` so outer
-    // DnD (`wl_data_source` / `wl_data_offer`) and
-    // `zwp_keyboard_shortcuts_inhibitor_v1` proxies drop strictly before outer
-    // manager `destroy()`, `wl_data_device.release()`, and `wl_seat.release()`.
+    // DnD and selection (`wl_data_source` / `wl_data_offer`) proxies drop
+    // strictly before outer manager `destroy()`, `wl_data_device.release()`,
+    // and `wl_seat.release()`.
     pub(crate) dnd: XWaylandDndState,
-    pub(crate) keyboard_shortcuts_inhibit_bridge:
-        XWaylandKeyboardGrabBridge<ObjectId, ClientObjectId, OuterKeyboardShortcutsInhibitor>,
+    pub(crate) selection_offer: Option<SelectionOffer>,
+    pub(crate) selection_source: Option<CopyPasteSource>,
+    pub(crate) primary_selection_offer: Option<PrimarySelectionOffer>,
+    pub(crate) primary_selection_source: Option<PrimarySelectionSource>,
     pub(crate) keyboard_shortcuts_inhibit_manager: Option<OuterKeyboardShortcutsInhibitManager>,
     pub(crate) xdg_dialog_manager: Option<HostXdgWmDialog>,
     pub registry_state: RegistryState,
@@ -442,10 +442,6 @@ pub struct XwaylandClientState {
 
     pub(crate) seat_objects: Vec<SeatObject<ThemedPointer>>,
     pub(crate) cursor_icon: Option<CursorIcon>,
-    pub(crate) selection_offer: Option<SelectionOffer>,
-    pub(crate) selection_source: Option<CopyPasteSource>,
-    pub(crate) primary_selection_offer: Option<PrimarySelectionOffer>,
-    pub(crate) primary_selection_source: Option<PrimarySelectionSource>,
 }
 
 impl XwaylandClientState {
@@ -467,7 +463,6 @@ impl XwaylandClientState {
             SubcompositorState::bind(compositor_state.wl_compositor().clone(), globals, &qh)
                 .context(loc!(), "wl_subcompositor is not available")?,
         );
-        let dnd = XWaylandDndState::new(event_loop_handle, registration_tokens).location(loc!())?;
         let xdg_shell_state =
             XdgShell::bind(globals, &qh).context(loc!(), "xdg shell is not available")?;
         let xdg_dialog_manager = HostXdgWmDialog::bind(globals, &xdg_shell_state, &qh);
@@ -478,34 +473,45 @@ impl XwaylandClientState {
         let frame_theme = ColorTheme::auto();
         #[cfg(test)]
         let frame_theme = ColorTheme::light();
+        let data_device_manager_state = DataDeviceManagerState::bind(globals, &qh)
+            .context(loc!(), "data device manager is not available")?;
+        let primary_selection_manager_state = match PrimarySelectionManagerState::bind(globals, &qh)
+        {
+            Ok(state) => Some(state),
+            Err(err) => {
+                info!("Primary selection manager is not available: {err}.");
+                None
+            },
+        };
+        let keyboard_shortcuts_inhibit_manager =
+            OuterKeyboardShortcutsInhibitManager::bind(globals, &qh);
+        let registry_state = RegistryState::new(globals);
+        let seat_state = SeatState::new(globals, &qh);
+        let output_state = OutputState::new(globals, &qh);
+        // Register the DnD calloop source last so any earlier global bind
+        // failure returns without leaving registered tokens behind.
+        let dnd = XWaylandDndState::new(event_loop_handle, registration_tokens).location(loc!())?;
 
         Ok(Self {
-            qh: qh.clone(),
+            qh,
             conn,
             dnd,
-            keyboard_shortcuts_inhibit_bridge: XWaylandKeyboardGrabBridge::new(),
-            keyboard_shortcuts_inhibit_manager: OuterKeyboardShortcutsInhibitManager::bind(
-                globals, &qh,
-            ),
+            selection_offer: None,
+            selection_source: None,
+            primary_selection_offer: None,
+            primary_selection_source: None,
+            keyboard_shortcuts_inhibit_manager,
             xdg_dialog_manager,
-            registry_state: RegistryState::new(globals),
-            seat_state: SeatState::new(globals, &qh),
-            output_state: OutputState::new(globals, &qh),
+            registry_state,
+            seat_state,
+            output_state,
             compositor_state,
             subcompositor_state,
             shm_state,
             xdg_shell_state,
             frame_theme,
-            data_device_manager_state: DataDeviceManagerState::bind(globals, &qh)
-                .context(loc!(), "data device manager is not available")?,
-            primary_selection_manager_state: match PrimarySelectionManagerState::bind(globals, &qh)
-            {
-                Ok(state) => Some(state),
-                Err(err) => {
-                    info!("Primary selection manager is not available: {err}.");
-                    None
-                },
-            },
+            data_device_manager_state,
+            primary_selection_manager_state,
 
             exit: false,
             pool,
@@ -520,10 +526,6 @@ impl XwaylandClientState {
 
             seat_objects: Vec::new(),
             cursor_icon: None,
-            selection_offer: None,
-            selection_source: None,
-            primary_selection_offer: None,
-            primary_selection_source: None,
         })
     }
 
@@ -555,8 +557,8 @@ impl CompositorHandler for WprsState {
             return;
         };
         let scale = new_factor.max(1) as f64;
-        let committed_size = xwayland_surface
-            .buffer_attached
+        let buffer_attached = xwayland_surface.buffer_attached;
+        let committed_size = buffer_attached
             .then(|| {
                 xwayland_surface
                     .buffer
@@ -649,17 +651,23 @@ impl CompositorHandler for WprsState {
 
 impl OutputHandler for WprsState {
     fn output_state(&mut self) -> &mut OutputState {
-        &mut self.client_state.output_state
+        &mut self.expect_client_state_mut().output_state
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
     fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: WlOutput) {
         let output_info = self.output_state().info(&output).unwrap();
         let output_id = output_info.id;
+        self.stale_cached_output_ids.remove(&output_id);
         let local_output = self
             .compositor_state
             .new_output(OutputInfo::from_sctk(output_info));
         self.enter_surfaces_on_output(output_id, &local_output);
+        if self.outer.as_ref().is_some_and(|o| o.initial_sync_done)
+            && !self.stale_cached_output_ids.is_empty()
+        {
+            self.prune_stale_cached_outputs(&HashSet::from([output_id]));
+        }
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
@@ -709,7 +717,11 @@ impl WindowHandler for WprsState {
 
         let output_rects = self.compositor_state.output_logical_rects();
         let maximized_or_fullscreen = configure.is_maximized() || configure.is_fullscreen();
-        let client_state = &self.client_state;
+        let client_state = &self
+            .outer
+            .as_ref()
+            .expect("Outer Wayland callback invoked while detached.")
+            .client_state;
         let xwayland_surface = self.surfaces.get_mut(compositor_surface_id).unwrap();
         let surface_output_ids = &xwayland_surface.output_ids;
         let committed_size = xwayland_surface
@@ -790,7 +802,6 @@ impl WindowHandler for WprsState {
         }
 
         xdg_toplevel.configured = true;
-
         xwayland_surface.commit_buffer(&client_state.qh);
     }
 }
@@ -868,7 +879,14 @@ impl PopupHandler for WprsState {
 
         xdg_popup.configured = true;
 
-        xwayland_surface.commit_buffer(&self.client_state.qh);
+        let qh = self
+            .outer
+            .as_ref()
+            .expect("Outer Wayland callback invoked while detached.")
+            .client_state
+            .qh
+            .clone();
+        xwayland_surface.commit_buffer(&qh);
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
@@ -894,7 +912,7 @@ impl PopupHandler for WprsState {
 
 impl SeatHandler for WprsState {
     fn seat_state(&mut self) -> &mut SeatState {
-        &mut self.client_state.seat_state
+        &mut self.expect_client_state_mut().seat_state
     }
 
     fn new_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: WlSeat) {
@@ -908,8 +926,8 @@ impl SeatHandler for WprsState {
         seat: WlSeat,
         capability: Capability,
     ) {
-        let seat_obj = if let Some(seat_obj) = self
-            .client_state
+        let client_state = self.expect_client_state_mut();
+        let seat_obj = if let Some(seat_obj) = client_state
             .seat_objects
             .iter_mut()
             .find(|s| s.seat == seat)
@@ -917,16 +935,15 @@ impl SeatHandler for WprsState {
             seat_obj
         } else {
             // create the data device here for this seat
-            let data_device_manager = &self.client_state.data_device_manager_state;
+            let data_device_manager = &client_state.data_device_manager_state;
             let data_device = data_device_manager.get_data_device(qh, &seat);
 
-            let primary_selection_device = self
-                .client_state
+            let primary_selection_device = client_state
                 .primary_selection_manager_state
                 .as_ref()
                 .map(|x| x.get_selection_device(qh, &seat));
 
-            self.client_state.seat_objects.push(SeatObject {
+            client_state.seat_objects.push(SeatObject {
                 keyboard: None,
                 pointer: None,
                 touch: None,
@@ -936,13 +953,12 @@ impl SeatHandler for WprsState {
                 text_input: None,
                 seat: seat.clone(),
             });
-            self.client_state.seat_objects.last_mut().unwrap()
+            client_state.seat_objects.last_mut().unwrap()
         };
 
         if capability == Capability::Keyboard && seat_obj.keyboard.is_none() {
             println!("Set keyboard capability");
-            let keyboard = self
-                .client_state
+            let keyboard = client_state
                 .seat_state
                 .get_keyboard(qh, &seat, None)
                 .expect("Failed to create keyboard");
@@ -951,14 +967,13 @@ impl SeatHandler for WprsState {
 
         if capability == Capability::Pointer && seat_obj.pointer.is_none() {
             println!("Set pointer capability");
-            let themed_pointer = self
-                .client_state
+            let themed_pointer = client_state
                 .seat_state
                 .get_pointer_with_theme::<_, ()>(
                     qh,
                     &seat,
-                    self.client_state.shm_state.wl_shm(),
-                    self.client_state.compositor_state.create_surface(qh),
+                    client_state.shm_state.wl_shm(),
+                    client_state.compositor_state.create_surface(qh),
                     ThemeSpec::default(),
                 )
                 .expect("Failed to create pointer");
@@ -974,7 +989,7 @@ impl SeatHandler for WprsState {
         capability: Capability,
     ) {
         if let Some(seat_obj) = self
-            .client_state
+            .expect_client_state_mut()
             .seat_objects
             .iter_mut()
             .find(|s| s.seat == seat)
@@ -996,21 +1011,21 @@ impl SeatHandler for WprsState {
         // proxies strictly before releasing `wl_data_device` / `wl_seat`.
         self.on_dnd_seat_removed(&seat);
         self.on_outer_seat_removed_keyboard_shortcuts_inhibit(&seat.id());
-        self.client_state.seat_objects.retain(|s| s.seat != seat);
+        let client_state = self.expect_client_state_mut();
+        client_state.seat_objects.retain(|s| s.seat != seat);
         if seat.version() >= 5 && seat.is_alive() {
             seat.release();
         }
-        if self
-            .client_state
+        if client_state
             .last_pointer_press
             .as_ref()
             .is_some_and(|(s, _)| *s == seat)
         {
-            self.client_state.last_pointer_press = None;
-            self.client_state.last_pointer_press_surface = None;
+            client_state.last_pointer_press = None;
+            client_state.last_pointer_press_surface = None;
         }
-        if self.client_state.last_implicit_grab_seat.as_ref() == Some(&seat) {
-            self.client_state.last_implicit_grab_seat = None;
+        if client_state.last_implicit_grab_seat.as_ref() == Some(&seat) {
+            client_state.last_implicit_grab_seat = None;
         }
     }
 }
@@ -1045,7 +1060,7 @@ impl KeyboardHandler for WprsState {
         let Some(client) = x11_surface.wl_surface().and_then(|s| s.client()) else {
             return;
         };
-        self.client_state.last_keyboard_surface = Some(compositor_surface_id);
+        self.expect_client_state_mut().last_keyboard_surface = Some(compositor_surface_id);
 
         // Clear any stale focus and pressed keys, simulate held keys while
         // unfocused (modifiers first), and deliver selection offers immediately
@@ -1133,17 +1148,20 @@ impl KeyboardHandler for WprsState {
         if args::get_log_priv_data() {
             Span::current().record("event", field::debug(&event));
         }
-        self.client_state.last_implicit_grab_serial = serial;
-        if let Some(seat_obj) = self
-            .client_state
+        let client_state = self.expect_client_state_mut();
+        client_state.last_implicit_grab_serial = serial;
+        if let Some(seat_obj) = client_state
             .seat_objects
             .iter()
             .find(|s| s.keyboard.as_ref() == Some(keyboard))
         {
-            self.client_state.last_implicit_grab_seat = Some(seat_obj.seat.clone());
+            client_state.last_implicit_grab_seat = Some(seat_obj.seat.clone());
         }
-        let serial = SERIAL_COUNTER.next_serial();
-        log_and_return!(self.set_key_state(event.raw_code, KeyState::Pressed, serial));
+        log_and_return!(self.set_key_state(
+            event.raw_code,
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+        ));
     }
 
     // INTENTIONALLY NOT LOGGING KEY EVENTS
@@ -1163,17 +1181,20 @@ impl KeyboardHandler for WprsState {
         if args::get_log_priv_data() {
             Span::current().record("event", field::debug(&event));
         }
-        self.client_state.last_implicit_grab_serial = serial;
-        if let Some(seat_obj) = self
-            .client_state
+        let client_state = self.expect_client_state_mut();
+        client_state.last_implicit_grab_serial = serial;
+        if let Some(seat_obj) = client_state
             .seat_objects
             .iter()
             .find(|s| s.keyboard.as_ref() == Some(keyboard))
         {
-            self.client_state.last_implicit_grab_seat = Some(seat_obj.seat.clone());
+            client_state.last_implicit_grab_seat = Some(seat_obj.seat.clone());
         }
-        let serial = SERIAL_COUNTER.next_serial();
-        log_and_return!(self.set_key_state(event.raw_code, KeyState::Repeated, serial));
+        log_and_return!(self.set_key_state(
+            event.raw_code,
+            KeyState::Repeated,
+            SERIAL_COUNTER.next_serial(),
+        ));
     }
 
     // INTENTIONALLY NOT LOGGING KEY EVENTS
@@ -1193,9 +1214,11 @@ impl KeyboardHandler for WprsState {
         if args::get_log_priv_data() {
             Span::current().record("event", field::debug(&event));
         }
-        let serial = SERIAL_COUNTER.next_serial();
-
-        log_and_return!(self.set_key_state(event.raw_code, KeyState::Released, serial));
+        log_and_return!(self.set_key_state(
+            event.raw_code,
+            KeyState::Released,
+            SERIAL_COUNTER.next_serial(),
+        ));
     }
 
     fn update_repeat_info(
@@ -1300,9 +1323,12 @@ impl PointerHandler for WprsState {
                     if !x11_surface_accepts_input(&x11_surface, event.position) {
                         continue;
                     }
-                    self.client_state.last_enter_serial = serial;
-                    self.client_state.last_pointer_surface = Some(compositor_surface_id);
-                    self.client_state.dnd.last_global_pointer_loc = global_loc;
+                    {
+                        let client_state = self.expect_client_state_mut();
+                        client_state.last_enter_serial = serial;
+                        client_state.last_pointer_surface = Some(compositor_surface_id);
+                        client_state.dnd.last_global_pointer_loc = global_loc;
+                    }
                     if should_raise_window_on_enter(
                         x11_surface.is_override_redirect(),
                         has_mapped_popup_children,
@@ -1310,19 +1336,17 @@ impl PointerHandler for WprsState {
                     {
                         xwm.raise_window(&x11_surface).log_and_ignore(loc!());
                     }
-                    let serial = SERIAL_COUNTER.next_serial();
                     compositor_pointer.motion(
                         self,
                         Some((XWaylandPointerFocus::X11(x11_surface), surface_loc.to_f64())),
                         &MotionEvent {
                             location: global_loc,
-                            serial,
+                            serial: SERIAL_COUNTER.next_serial(),
                             time: InputTime::from_millis(0), // unused
                         },
                     );
                 },
                 PointerEventKind::Leave { serial: _ } => {
-                    let serial = SERIAL_COUNTER.next_serial();
                     if self.is_inner_x11_dnd_grab_active() && !self.has_active_outer_drag() {
                         let _ = self.try_flush_pending_outgoing_drag(true);
                     }
@@ -1332,6 +1356,7 @@ impl PointerHandler for WprsState {
                         // pressed buttons and the inner XWM `DnDGrab` intact.
                         continue;
                     }
+                    let serial = SERIAL_COUNTER.next_serial();
                     if !has_xwayland_enter && !self.compositor_state.pressed_buttons.is_empty() {
                         let time = InputTime::from_millis(
                             self.compositor_state.start_time.elapsed().as_millis() as u32,
@@ -1361,7 +1386,7 @@ impl PointerHandler for WprsState {
                     );
                 },
                 PointerEventKind::Motion { time } => {
-                    self.client_state.dnd.last_global_pointer_loc = global_loc;
+                    self.expect_client_state_mut().dnd.last_global_pointer_loc = global_loc;
                     if self.on_inner_dnd_probe_motion(
                         global_loc,
                         0.into(),
@@ -1387,22 +1412,24 @@ impl PointerHandler for WprsState {
                     button,
                     serial,
                 } => {
-                    self.client_state.last_implicit_grab_serial = serial;
-                    self.client_state.dnd.last_global_pointer_loc = global_loc;
-                    if let Some(pointer_data) = pointer.data::<PointerData<()>>() {
-                        let seat = pointer_data.seat().clone();
-                        self.client_state.last_implicit_grab_seat = Some(seat.clone());
-                        self.client_state.last_pointer_press = Some((seat, serial));
-                        self.client_state.last_pointer_press_surface = Some(compositor_surface_id);
+                    {
+                        let client_state = self.expect_client_state_mut();
+                        client_state.last_implicit_grab_serial = serial;
+                        client_state.dnd.last_global_pointer_loc = global_loc;
+                        if let Some(pointer_data) = pointer.data::<PointerData<()>>() {
+                            let seat = pointer_data.seat().clone();
+                            client_state.last_implicit_grab_seat = Some(seat.clone());
+                            client_state.last_pointer_press = Some((seat, serial));
+                            client_state.last_pointer_press_surface = Some(compositor_surface_id);
+                        }
                     }
                     self.compositor_state.pressed_buttons.insert(button);
-                    let serial = SERIAL_COUNTER.next_serial();
                     compositor_pointer.button(
                         self,
                         &ButtonEvent {
                             time: InputTime::from_millis(time),
                             button,
-                            serial,
+                            serial: SERIAL_COUNTER.next_serial(),
                             state: ButtonState::Pressed,
                         },
                     );
@@ -1412,12 +1439,13 @@ impl PointerHandler for WprsState {
                     button,
                     serial: _,
                 } => {
+                    let time = InputTime::from_millis(time);
                     self.compositor_state.pressed_buttons.remove(&button);
                     let serial = SERIAL_COUNTER.next_serial();
                     compositor_pointer.button(
                         self,
                         &ButtonEvent {
-                            time: InputTime::from_millis(time),
+                            time,
                             button,
                             serial,
                             state: ButtonState::Released,
@@ -1434,7 +1462,7 @@ impl PointerHandler for WprsState {
                             &MotionEvent {
                                 location: global_loc,
                                 serial,
-                                time: InputTime::from_millis(time),
+                                time,
                             },
                         );
                     }
@@ -1464,11 +1492,11 @@ impl PointerHandler for WprsState {
 
 impl ShmHandler for WprsState {
     fn shm_state(&mut self) -> &mut Shm {
-        &mut self.client_state.shm_state
+        &mut self.expect_client_state_mut().shm_state
     }
 }
 
-fn copy_row_bands_or_full(
+pub(crate) fn copy_row_bands_or_full(
     data: BufferPointer<u8>,
     bands: Option<&[RowBand]>,
     stride: usize,
@@ -1487,7 +1515,6 @@ fn copy_row_bands_or_full(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_xwayland_swapchain<P, B>(
     pool: &mut P,
     active_buffer: &mut B,
@@ -1589,6 +1616,38 @@ impl XWaylandBuffer {
     }
 
     #[instrument(skip_all, level = "debug")]
+    pub fn from_slice(
+        metadata: BufferMetadata,
+        pixels: &[u8],
+        pool: &mut SlotPool,
+    ) -> Result<Self> {
+        let (active_buffer, canvas) = pool
+            .create_buffer(
+                metadata.width,
+                metadata.height,
+                metadata.stride,
+                metadata.format.into_sctk(),
+            )
+            .location(loc!())?;
+        let byte_len =
+            RetainedBuffer::byte_len(metadata).context(loc!(), "Buffer byte size overflow.")?;
+        if pixels.len() < byte_len || canvas.len() < byte_len {
+            bail!(
+                "Buffer slice mismatch: pixels={}, canvas={}, expected={byte_len}.",
+                pixels.len(),
+                canvas.len()
+            );
+        }
+        canvas[..byte_len].copy_from_slice(&pixels[..byte_len]);
+
+        Ok(Self {
+            metadata,
+            active_buffer,
+            back_buffer: None,
+        })
+    }
+
+    #[instrument(skip_all, level = "debug")]
     pub fn write_data(
         &mut self,
         data: BufferPointer<u8>,
@@ -1615,28 +1674,6 @@ impl XWaylandBuffer {
                 create_buffer_with_data(metadata, data, pool)
             },
         )
-    }
-
-    pub(crate) fn from_slice(
-        metadata: BufferMetadata,
-        src: &[u8],
-        pool: &mut SlotPool,
-    ) -> Result<Self> {
-        let (active_buffer, canvas) = pool
-            .create_buffer(
-                metadata.width,
-                metadata.height,
-                metadata.stride,
-                metadata.format.into_sctk(),
-            )
-            .location(loc!())?;
-        let copy_len = canvas.len().min(src.len());
-        canvas[..copy_len].copy_from_slice(&src[..copy_len]);
-        Ok(Self {
-            metadata,
-            active_buffer,
-            back_buffer: None,
-        })
     }
 
     pub(crate) fn new_shaped(
@@ -1729,9 +1766,9 @@ impl XWaylandSurface {
             );
             self.damage = FrameDamage::Full;
         }
+        self.retained_buffer = None;
         Ok(())
     }
-
     #[instrument(skip(data, damage, pool), level = "debug")]
     pub fn update_buffer(
         &mut self,
@@ -1756,6 +1793,7 @@ impl XWaylandSurface {
             self.buffer = Some(XWaylandBuffer::new(metadata, data, pool).location(loc!())?);
             self.damage = FrameDamage::Full;
         }
+        self.retained_buffer = None;
 
         Ok(())
     }
@@ -1764,15 +1802,35 @@ impl XWaylandSurface {
         &mut self,
         metadata: &BufferData,
         data: BufferPointer<u8>,
+        damage: &[SerRectangle<i32>],
     ) -> Result<()> {
         let metadata =
             serialization::wayland::BufferMetadata::try_from_smithay(metadata).location(loc!())?;
         if let Some(unmasked) = &mut self.unmasked_buffer {
             unmasked
-                .update_from_buffer_pointer(metadata, data)
+                .update_from_buffer_pointer(metadata, data, damage)
                 .location(loc!())?;
         } else {
             self.unmasked_buffer =
+                Some(RetainedBuffer::from_buffer_pointer(metadata, data).location(loc!())?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn update_retained_buffer(
+        &mut self,
+        metadata: &BufferData,
+        data: BufferPointer<u8>,
+        damage: &[SerRectangle<i32>],
+    ) -> Result<()> {
+        let metadata =
+            serialization::wayland::BufferMetadata::try_from_smithay(metadata).location(loc!())?;
+        if let Some(retained) = &mut self.retained_buffer {
+            retained
+                .update_from_buffer_pointer(metadata, data, damage)
+                .location(loc!())?;
+        } else {
+            self.retained_buffer =
                 Some(RetainedBuffer::from_buffer_pointer(metadata, data).location(loc!())?);
         }
         Ok(())
@@ -1882,6 +1940,7 @@ impl XWaylandXdgToplevel {
         client_state: &XwaylandClientState,
         x11_location: impl FnOnce(i32, i32) -> Point<i32>,
     ) -> Result<(i32, i32)> {
+        let motif_policy = MotifDecorationPolicy::for_x11_surface(x11_surface);
         let was_hidden = self
             .window_frame
             .as_ref()
@@ -1892,7 +1951,6 @@ impl XWaylandXdgToplevel {
                     .location(loc!())?,
             );
         }
-        let motif_policy = MotifDecorationPolicy::for_x11_surface(x11_surface);
         let window_frame = self
             .window_frame
             .as_mut()
@@ -2371,16 +2429,19 @@ impl DataDeviceHandler for WprsState {
         _qh: &QueueHandle<Self>,
         data_device: &WlDataDevice,
     ) {
-        let Some(seat_obj) = self
-            .client_state
-            .seat_objects
-            .iter()
-            .find(|seat| seat.data_device.inner() == data_device)
-        else {
-            return;
+        let offer = {
+            let client_state = self.expect_client_state_mut();
+            let Some(seat_obj) = client_state
+                .seat_objects
+                .iter()
+                .find(|seat| seat.data_device.inner() == data_device)
+            else {
+                return;
+            };
+            seat_obj.data_device.data().selection_offer()
         };
-        let Some(offer) = seat_obj.data_device.data().selection_offer() else {
-            self.client_state.selection_offer = None;
+        let Some(offer) = offer else {
+            self.expect_client_state_mut().selection_offer = None;
             if let Some(xwm) = &mut self.compositor_state.xwm {
                 xwm.new_selection(SelectionTarget::Clipboard, None)
                     .log_and_ignore(loc!());
@@ -2391,7 +2452,7 @@ impl DataDeviceHandler for WprsState {
         if mime_types.iter().any(|m| m == "_xwayland_xdg_shell_marker") {
             return;
         }
-        self.client_state.selection_offer = Some(offer);
+        self.expect_client_state_mut().selection_offer = Some(offer);
         if let Some(xwm) = &mut self.compositor_state.xwm {
             xwm.new_selection(SelectionTarget::Clipboard, Some(mime_types))
                 .log_and_ignore(loc!());
@@ -2462,7 +2523,7 @@ impl DataSourceHandler for WprsState {
             return;
         };
         if !is_active_source(
-            self.client_state.selection_source.as_ref(),
+            self.expect_client_state().selection_source.as_ref(),
             source,
             CopyPasteSource::inner,
         ) {
@@ -2481,7 +2542,7 @@ impl DataSourceHandler for WprsState {
             return;
         }
         clear_if_active_source(
-            &mut self.client_state.selection_source,
+            &mut self.expect_client_state_mut().selection_source,
             source,
             CopyPasteSource::inner,
         );
@@ -2517,20 +2578,23 @@ impl PrimarySelectionDeviceHandler for WprsState {
         _qh: &QueueHandle<Self>,
         primary_selection_device: &ZwpPrimarySelectionDeviceV1,
     ) {
-        if self.client_state.primary_selection_manager_state.is_none() {
-            return;
-        }
-        let Some(primary_selection_device) = self
-            .client_state
-            .seat_objects
-            .iter()
-            .filter_map(|seat| seat.primary_selection_device.as_ref())
-            .find(|device| device.inner() == primary_selection_device)
-        else {
-            return;
+        let offer = {
+            let client_state = self.expect_client_state();
+            if client_state.primary_selection_manager_state.is_none() {
+                return;
+            }
+            let Some(primary_selection_device) = client_state
+                .seat_objects
+                .iter()
+                .filter_map(|seat| seat.primary_selection_device.as_ref())
+                .find(|device| device.inner() == primary_selection_device)
+            else {
+                return;
+            };
+            primary_selection_device.data().selection_offer()
         };
-        let Some(offer) = primary_selection_device.data().selection_offer() else {
-            self.client_state.primary_selection_offer = None;
+        let Some(offer) = offer else {
+            self.expect_client_state_mut().primary_selection_offer = None;
             if let Some(xwm) = &mut self.compositor_state.xwm {
                 xwm.new_selection(SelectionTarget::Primary, None)
                     .log_and_ignore(loc!());
@@ -2541,7 +2605,7 @@ impl PrimarySelectionDeviceHandler for WprsState {
         if mime_types.iter().any(|m| m == "_xwayland_xdg_shell_marker") {
             return;
         }
-        self.client_state.primary_selection_offer = Some(offer);
+        self.expect_client_state_mut().primary_selection_offer = Some(offer);
         if let Some(xwm) = &mut self.compositor_state.xwm {
             xwm.new_selection(SelectionTarget::Primary, Some(mime_types))
                 .log_and_ignore(loc!());
@@ -2560,7 +2624,7 @@ impl PrimarySelectionSourceHandler for WprsState {
         write_pipe: WritePipe,
     ) {
         if !is_active_source(
-            self.client_state.primary_selection_source.as_ref(),
+            self.expect_client_state().primary_selection_source.as_ref(),
             source,
             PrimarySelectionSource::inner,
         ) {
@@ -2581,7 +2645,7 @@ impl PrimarySelectionSourceHandler for WprsState {
         source: &ZwpPrimarySelectionSourceV1,
     ) {
         clear_if_active_source(
-            &mut self.client_state.primary_selection_source,
+            &mut self.expect_client_state_mut().primary_selection_source,
             source,
             PrimarySelectionSource::inner,
         );
@@ -2590,17 +2654,22 @@ impl PrimarySelectionSourceHandler for WprsState {
 
 impl WprsState {
     pub(crate) fn on_xdg_dialog_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
-        if self.client_state.xdg_dialog_manager.is_some() {
+        let Some(client_state) = self.client_state_mut() else {
+            return;
+        };
+        if client_state.xdg_dialog_manager.is_some() {
             return;
         }
-        let Some(manager) =
-            HostXdgWmDialog::bind_runtime(&self.client_state.registry_state, qh, name)
+        let Some(manager) = HostXdgWmDialog::bind_runtime(&client_state.registry_state, qh, name)
         else {
             return;
         };
-        self.client_state.xdg_dialog_manager = Some(manager);
-        let manager = self.client_state.xdg_dialog_manager.as_ref();
-        let qh = &self.client_state.qh;
+        client_state.xdg_dialog_manager = Some(manager);
+        let Some(outer) = self.outer.as_ref() else {
+            return;
+        };
+        let manager = outer.client_state.xdg_dialog_manager.as_ref();
+        let qh = &outer.client_state.qh;
         let mut changed = false;
         for surface in self.surfaces.values_mut() {
             if let Some(x11_surface) = surface.x11_surface.as_ref()
@@ -2611,15 +2680,14 @@ impl WprsState {
             }
         }
         if changed {
-            let _ = self.client_state.conn.flush();
+            let _ = outer.client_state.conn.flush();
         }
     }
 
     pub(crate) fn on_xdg_dialog_global_removed(&mut self, name: u32) {
         let matches = self
-            .client_state
-            .xdg_dialog_manager
-            .as_ref()
+            .client_state()
+            .and_then(|cs| cs.xdg_dialog_manager.as_ref())
             .is_some_and(|mgr| mgr.global_name() == name);
         if !matches {
             return;
@@ -2632,8 +2700,10 @@ impl WprsState {
                 toplevel.clear_host_dialog();
             }
         }
-        self.client_state.xdg_dialog_manager = None;
-        let _ = self.client_state.conn.flush();
+        if let Some(outer) = self.outer.as_mut() {
+            outer.client_state.xdg_dialog_manager = None;
+            let _ = outer.client_state.conn.flush();
+        }
     }
 }
 
@@ -2670,7 +2740,7 @@ smithay_client_toolkit::delegate_registry!(WprsState);
 
 impl ProvidesRegistryState for WprsState {
     fn registry(&mut self) -> &mut RegistryState {
-        &mut self.client_state.registry_state
+        &mut self.expect_client_state_mut().registry_state
     }
     registry_handlers![
         OutputState,

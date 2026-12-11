@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2024 Google LLC
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -776,45 +776,9 @@ fn test_would_create_parent_cycle() {
 #[cfg(not(miri))]
 #[test]
 fn test_xwayland_compositor_initial_keyboard_repeat_info_wire() {
-    use smithay::input::SeatHandler;
-    use smithay::input::SeatState;
-    use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerWlSurface;
+    use calloop::EventLoop;
     use smithay_client_toolkit::reexports::client::protocol::wl_keyboard;
     use smithay_client_toolkit::reexports::client::protocol::wl_seat;
-
-    struct SeatTestServer {
-        compositor_state: CompositorState,
-        seat_state: SeatState<Self>,
-    }
-
-    impl CompositorHandler for SeatTestServer {
-        fn compositor_state(&mut self) -> &mut CompositorState {
-            &mut self.compositor_state
-        }
-
-        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-            &client
-                .get_data::<TestClientState>()
-                .unwrap()
-                .compositor_state
-        }
-
-        fn commit(&mut self, _surface: &WlSurface) {}
-    }
-
-    impl PointerConstraintsHandler for SeatTestServer {}
-
-    impl SeatHandler for SeatTestServer {
-        type KeyboardFocus = ServerWlSurface;
-        type PointerFocus = ServerWlSurface;
-        type TouchFocus = ServerWlSurface;
-
-        fn seat_state(&mut self) -> &mut SeatState<Self> {
-            &mut self.seat_state
-        }
-    }
-
-    smithay::delegate_dispatch2!(SeatTestServer);
 
     #[derive(Default)]
     struct RepeatInfoClient {
@@ -895,8 +859,8 @@ fn test_xwayland_compositor_initial_keyboard_repeat_info_wire() {
         }
     }
 
-    let do_roundtrip = |display: &mut Display<SeatTestServer>,
-                        state: &mut SeatTestServer,
+    let do_roundtrip = |display: &mut Display<WprsState>,
+                        state: &mut WprsState,
                         conn: &Connection,
                         queue: &mut EventQueue<RepeatInfoClient>,
                         client: &mut RepeatInfoClient| {
@@ -910,18 +874,19 @@ fn test_xwayland_compositor_initial_keyboard_repeat_info_wire() {
         }
     };
 
-    let mut display: Display<SeatTestServer> = Display::new().unwrap();
-    let compositor_state = CompositorState::new::<SeatTestServer>(&display.handle());
-    let (seat_state, _seat) = init_default_seat::<SeatTestServer>(&display.handle()).unwrap();
-    let mut state = SeatTestServer {
-        compositor_state,
-        seat_state,
-    };
+    let mut display: Display<WprsState> = Display::new().unwrap();
+    let event_loop: EventLoop<'static, WprsState> = EventLoop::try_new().unwrap();
+    let mut state = WprsState::new_detached_for_test(
+        display.handle(),
+        event_loop.handle(),
+        DecorationBehavior::Auto,
+    )
+    .unwrap();
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
         .handle()
-        .insert_client(server_sock, Arc::new(TestClientState::default()))
+        .insert_client(server_sock, Arc::new(TestXWaylandClientData::default()))
         .unwrap();
 
     let conn = Connection::from_socket(client_sock).unwrap();
@@ -1014,105 +979,7 @@ fn test_resolve_surface_input_region_and_normalize_opaque_region() {
 #[test]
 fn test_commit_inner_tracks_input_and_opaque_regions_wire() {
     use calloop::EventLoop;
-    use smithay::input::SeatHandler;
-    use smithay::input::SeatState;
-    use smithay::input::dnd::DndGrabHandler;
-    use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerWlSurface;
-    use smithay::wayland::selection::SelectionHandler;
-    use smithay::wayland::selection::data_device::DataDeviceHandler;
-    use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
-    use smithay::wayland::shell::xdg::PopupSurface;
-    use smithay::wayland::shell::xdg::PositionerState;
-    use smithay::wayland::shell::xdg::ToplevelSurface;
-    use smithay::wayland::shell::xdg::XdgShellHandler;
-    use smithay::wayland::shell::xdg::XdgShellState;
-    use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
     use smithay_client_toolkit::reexports::client::protocol::wl_region::WlRegion as ClientWlRegion;
-
-    struct MinimalOuterHost {
-        compositor_state: CompositorState,
-        shm_state: ShmState,
-        seat_state: SeatState<Self>,
-        xdg_shell_state: XdgShellState,
-        data_device_state: DataDeviceState,
-    }
-
-    impl CompositorHandler for MinimalOuterHost {
-        fn compositor_state(&mut self) -> &mut CompositorState {
-            &mut self.compositor_state
-        }
-
-        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-            &client
-                .get_data::<TestClientState>()
-                .unwrap()
-                .compositor_state
-        }
-
-        fn commit(&mut self, _surface: &WlSurface) {}
-    }
-
-    impl BufferHandler for MinimalOuterHost {
-        fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
-    }
-
-    impl ShmHandler for MinimalOuterHost {
-        fn shm_state(&self) -> &ShmState {
-            &self.shm_state
-        }
-    }
-
-    impl SeatHandler for MinimalOuterHost {
-        type KeyboardFocus = ServerWlSurface;
-        type PointerFocus = ServerWlSurface;
-        type TouchFocus = ServerWlSurface;
-
-        fn seat_state(&mut self) -> &mut SeatState<Self> {
-            &mut self.seat_state
-        }
-    }
-
-    impl XdgShellHandler for MinimalOuterHost {
-        fn xdg_shell_state(&mut self) -> &mut XdgShellState {
-            &mut self.xdg_shell_state
-        }
-
-        fn new_toplevel(&mut self, _surface: ToplevelSurface) {}
-
-        fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {}
-
-        fn grab(
-            &mut self,
-            _surface: PopupSurface,
-            _seat: smithay::reexports::wayland_server::protocol::wl_seat::WlSeat,
-            _serial: smithay::utils::Serial,
-        ) {
-        }
-
-        fn reposition_request(
-            &mut self,
-            _surface: PopupSurface,
-            _positioner: PositionerState,
-            _token: u32,
-        ) {
-        }
-    }
-
-    impl SelectionHandler for MinimalOuterHost {
-        type SelectionUserData = ();
-    }
-
-    impl DndGrabHandler for MinimalOuterHost {}
-    impl WaylandDndGrabHandler for MinimalOuterHost {}
-
-    impl DataDeviceHandler for MinimalOuterHost {
-        fn data_device_state(&mut self) -> &mut DataDeviceState {
-            &mut self.data_device_state
-        }
-    }
-
-    impl PointerConstraintsHandler for MinimalOuterHost {}
-    smithay::delegate_dispatch2!(MinimalOuterHost);
 
     #[derive(Default)]
     struct RegionClient {
@@ -1207,37 +1074,10 @@ fn test_commit_inner_tracks_input_and_opaque_regions_wire() {
         }
     };
 
-    let (outer_server_sock, outer_client_sock) = UnixStream::pair().unwrap();
-    let stop_outer = Arc::new(AtomicBool::new(false));
-    let stop_outer_thread = Arc::clone(&stop_outer);
-    let outer_thread = std::thread::spawn(move || {
-        let mut outer_display: Display<MinimalOuterHost> = Display::new().unwrap();
-        let mut dh = outer_display.handle();
-        let mut host = MinimalOuterHost {
-            compositor_state: CompositorState::new::<MinimalOuterHost>(&dh),
-            shm_state: ShmState::new::<MinimalOuterHost>(&dh, Vec::new()),
-            seat_state: SeatState::new(),
-            xdg_shell_state: XdgShellState::new::<MinimalOuterHost>(&dh),
-            data_device_state: DataDeviceState::new::<MinimalOuterHost>(&dh),
-        };
-        dh.insert_client(outer_server_sock, Arc::new(TestClientState::default()))
-            .unwrap();
-        while !stop_outer_thread.load(Ordering::Acquire) {
-            let _ = outer_display.dispatch_clients(&mut host);
-            let _ = outer_display.flush_clients();
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-    });
-
-    let outer_conn = Connection::from_socket(outer_client_sock).unwrap();
-    let (globals, event_queue) = registry_queue_init::<WprsState>(&outer_conn).unwrap();
     let mut display: Display<WprsState> = Display::new().unwrap();
     let event_loop: EventLoop<'static, WprsState> = EventLoop::try_new().unwrap();
-    let mut state = WprsState::new_for_test(
+    let mut state = WprsState::new_detached_for_test(
         display.handle(),
-        globals,
-        event_queue.handle(),
-        outer_conn,
         event_loop.handle(),
         DecorationBehavior::Auto,
     )
@@ -1318,8 +1158,4 @@ fn test_commit_inner_tracks_input_and_opaque_regions_wire() {
     let tracked = state.surfaces.values().next().unwrap();
     assert_eq!(tracked.input_region, None);
     assert_eq!(tracked.opaque_region, None);
-
-    drop(state);
-    stop_outer.store(true, Ordering::Release);
-    outer_thread.join().unwrap();
 }

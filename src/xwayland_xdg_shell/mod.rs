@@ -61,6 +61,7 @@ use crate::serialization::wayland::KeyState;
 use crate::serialization::wayland::Region;
 use crate::serialization::xdg_shell::DialogHint;
 use crate::server::proto_conv::IntoSmithay;
+use crate::systemd::SystemdNotifier;
 
 pub mod client;
 pub mod compositor;
@@ -70,7 +71,11 @@ pub mod dnd;
 #[path = "fixes_tests.rs"]
 mod fixes_tests;
 pub(crate) mod keyboard_grab;
+pub mod reconnect;
 pub(crate) mod shape;
+#[cfg(test)]
+#[path = "mod_tests.rs"]
+mod tests;
 pub mod wmname;
 pub mod xwayland;
 
@@ -83,8 +88,12 @@ use compositor::DecorationBehavior;
 use compositor::WprsCompositorState;
 use compositor::X11RoleTarget;
 use compositor::XwaylandOptions;
-use shape::RetainedBuffer;
+use keyboard_grab::OuterKeyboardShortcutsInhibitor;
+use keyboard_grab::XWaylandKeyboardGrabBridge;
+use reconnect::OuterReconnectDriver;
+use reconnect::RetainedBuffer;
 use shape::X11ShapeMirror;
+use shape::masked_retained_buffer;
 use shape::x11_shape_input_region;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -210,6 +219,7 @@ pub(crate) fn normalize_surface_opaque_region(
 pub struct XWaylandSurface {
     pub(crate) x11_surface: Option<X11Surface>,
     pub(crate) buffer: Option<XWaylandBuffer>,
+    pub(crate) retained_buffer: Option<RetainedBuffer>,
     /// Latest unmasked inner pixels retained ONLY while an X11 `SK::BOUNDING`
     /// shape is active so dynamic reshapes or unshapes update outer pixels even
     /// if the X11 client does not repaint.
@@ -235,6 +245,7 @@ impl Default for XWaylandSurface {
         Self {
             x11_surface: None,
             buffer: None,
+            retained_buffer: None,
             unmasked_buffer: None,
             buffer_attached: false,
             buffer_scale: 1,
@@ -425,6 +436,9 @@ impl XWaylandSurface {
     }
 
     fn ready(&self) -> bool {
+        if !self.has_client_surface() {
+            return false;
+        }
         match &self.role {
             Some(Role::XdgToplevel(toplevel)) if !toplevel.configured => false,
             Some(Role::XdgPopup(popup)) if !popup.configured => false,
@@ -449,7 +463,6 @@ impl XWaylandSurface {
     fn commit_buffer(&mut self, qh: &QueueHandle<WprsState>) {
         if !self.buffer_attached && self.buffer.is_some() {
             self.try_draw_buffer();
-
             self.frame(qh);
             self.commit();
         }
@@ -476,7 +489,7 @@ impl XWaylandSurface {
         self.sync_effective_regions(
             shape_input_region,
             has_bounding_shape,
-            Some(&*client_state.compositor_state),
+            Some(client_state.compositor_state.as_ref()),
         )
         .log_and_ignore(loc!());
 
@@ -521,21 +534,45 @@ impl WaylandSurface for XWaylandSurface {
     }
 }
 
+/// Ephemeral outer Wayland connection state torn down on outer compositor
+/// disconnect and recreated on reconnect while inner `Xwayland` state persists.
+#[derive(Debug)]
+pub struct OuterWaylandSession {
+    pub client_state: XwaylandClientState,
+    pub(crate) session_id: u64,
+    pub(crate) initial_sync_done: bool,
+    pub(crate) session_tokens: Vec<RegistrationToken>,
+    // Declared LAST so outer `wl_fixes.destroy_registry`, `wl_fixes.destroy`,
+    // and the final `Connection::flush` run strictly after every outer proxy,
+    // manager global, seat, buffer, and surface in `client_state` has dropped.
+    _outer_registry_teardown: HostRegistryTeardown,
+}
+
 #[derive(Debug)]
 pub struct WprsState {
     pub dh: DisplayHandle,
     pub event_loop_handle: LoopHandle<'static, Self>,
     pub registration_tokens: Vec<RegistrationToken>,
-    pub client_state: XwaylandClientState,
     pub compositor_state: WprsCompositorState,
     pub pipe_pump: PipePump<Self>,
     pub surface_bimap: BiMap<CompositorObjectId, ClientObjectId>,
+    // Declared ahead of `surfaces` and `outer` so outer
+    // `zwp_keyboard_shortcuts_inhibitor_v1` proxies drop strictly before outer
+    // `wl_surface`s, `XwaylandClientState`, and `HostRegistryTeardown`.
+    pub(crate) keyboard_shortcuts_inhibit_bridge: XWaylandKeyboardGrabBridge<
+        CompositorObjectId,
+        ClientObjectId,
+        OuterKeyboardShortcutsInhibitor,
+    >,
+    // Declared ahead of `outer` so outer roles, `wl_surface`s, and `wl_buffer`s
+    // drop strictly before `XwaylandClientState` (`SlotPool`, seats, managers) and
+    // `HostRegistryTeardown`.
     pub surfaces: HashMap<CompositorObjectId, XWaylandSurface>,
-    // Declared LAST so outer `wl_fixes.destroy_registry`, `wl_fixes.destroy`,
-    // and the final `Connection::flush` run strictly after every outer proxy,
-    // manager global, seat, buffer, and surface in `client_state` and
-    // `surfaces` has dropped.
-    _outer_registry_teardown: HostRegistryTeardown,
+    pub outer: Option<OuterWaylandSession>,
+    pub(crate) outer_reconnect_driver: Option<OuterReconnectDriver>,
+    pub(crate) stale_cached_output_ids: HashSet<u32>,
+    systemd_notifier: SystemdNotifier,
+    notified_ready: bool,
 }
 
 impl PipePumpHost for WprsState {
@@ -546,6 +583,30 @@ impl PipePumpHost for WprsState {
 
 impl WprsState {
     #[cfg(all(test, not(miri)))]
+    pub(crate) fn new_detached_for_test(
+        dh: DisplayHandle,
+        event_loop_handle: LoopHandle<'static, Self>,
+        decoration_behavior: DecorationBehavior,
+    ) -> Result<Self> {
+        Ok(Self {
+            dh: dh.clone(),
+            event_loop_handle: event_loop_handle.clone(),
+            registration_tokens: Vec::new(),
+            compositor_state: WprsCompositorState::new_for_test(dh, decoration_behavior)
+                .location(loc!())?,
+            pipe_pump: PipePump::new(event_loop_handle),
+            surface_bimap: BiMap::new(),
+            keyboard_shortcuts_inhibit_bridge: XWaylandKeyboardGrabBridge::new(),
+            surfaces: HashMap::new(),
+            outer: None,
+            outer_reconnect_driver: None,
+            stale_cached_output_ids: HashSet::new(),
+            systemd_notifier: SystemdNotifier::default(),
+            notified_ready: false,
+        })
+    }
+
+    #[cfg(all(test, not(miri)))]
     pub(crate) fn new_for_test(
         dh: DisplayHandle,
         globals: GlobalList,
@@ -554,27 +615,50 @@ impl WprsState {
         event_loop_handle: LoopHandle<'static, Self>,
         decoration_behavior: DecorationBehavior,
     ) -> Result<Self> {
-        let outer_registry_teardown = HostRegistryTeardown::new(globals, conn.clone());
+        let mut state = Self::new_detached_for_test(dh, event_loop_handle, decoration_behavior)
+            .location(loc!())?;
+        state
+            .attach_outer_session_without_source(globals, qh, conn, 1)
+            .location(loc!())?;
+        Ok(state)
+    }
+
+    /// Creates a `WprsState` with persistent inner `Xwayland` state and no
+    /// outer Wayland connection yet (for standalone reconnectable startup).
+    pub fn new_detached<K, V, I>(
+        dh: DisplayHandle,
+        event_loop_handle: LoopHandle<'static, Self>,
+        decoration_behavior: DecorationBehavior,
+        xwayland_options: XwaylandOptions<K, V, I>,
+    ) -> Result<Self>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
         let mut registration_tokens = Vec::new();
-        let client_state = XwaylandClientState::new(
-            outer_registry_teardown.globals(),
-            qh,
-            conn,
+        let compositor_state = WprsCompositorState::new(
+            dh.clone(),
             &event_loop_handle,
+            decoration_behavior,
+            xwayland_options,
             &mut registration_tokens,
         )
         .location(loc!())?;
         Ok(Self {
-            dh: dh.clone(),
+            dh,
             event_loop_handle: event_loop_handle.clone(),
             registration_tokens,
-            client_state,
-            compositor_state: WprsCompositorState::new_for_test(dh, decoration_behavior)
-                .location(loc!())?,
+            compositor_state,
             pipe_pump: PipePump::new(event_loop_handle),
             surface_bimap: BiMap::new(),
+            keyboard_shortcuts_inhibit_bridge: XWaylandKeyboardGrabBridge::new(),
             surfaces: HashMap::new(),
-            _outer_registry_teardown: outer_registry_teardown,
+            outer: None,
+            outer_reconnect_driver: None,
+            stale_cached_output_ids: HashSet::new(),
+            systemd_notifier: SystemdNotifier::default(),
+            notified_ready: false,
         })
     }
 
@@ -592,108 +676,63 @@ impl WprsState {
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
-        let outer_registry_teardown = HostRegistryTeardown::new(globals, conn.clone());
-        let mut registration_tokens = vec![];
-        let client_state = XwaylandClientState::new(
-            outer_registry_teardown.globals(),
-            qh,
-            conn,
-            &event_loop_handle,
-            &mut registration_tokens,
-        )
-        .location(loc!())?;
-        let compositor_state = WprsCompositorState::new(
-            dh.clone(),
-            &event_loop_handle,
-            decoration_behavior,
-            xwayland_options,
-            &mut registration_tokens,
-        )
-        .location(loc!())?;
-        Ok(Self {
-            dh,
-            event_loop_handle: event_loop_handle.clone(),
-            registration_tokens,
-            client_state,
-            compositor_state,
-            pipe_pump: PipePump::new(event_loop_handle),
-            surface_bimap: BiMap::new(),
-            surfaces: HashMap::new(),
-            _outer_registry_teardown: outer_registry_teardown,
-        })
+        let mut state =
+            Self::new_detached(dh, event_loop_handle, decoration_behavior, xwayland_options)
+                .location(loc!())?;
+        state
+            .attach_outer_session_without_source(globals, qh, conn, 1)
+            .location(loc!())?;
+        Ok(state)
     }
 
-    pub(crate) fn has_mapped_popup_children(&self, surface_id: &CompositorObjectId) -> bool {
-        self.surfaces.get(surface_id).is_some_and(|xws| {
-            xws.children.iter().any(|child_id| {
-                self.surfaces
-                    .get(child_id)
-                    .is_some_and(|child| matches!(child.role, Some(Role::XdgPopup(_))))
-            })
-        })
+    pub fn client_state(&self) -> Option<&XwaylandClientState> {
+        self.outer.as_ref().map(|outer| &outer.client_state)
     }
 
-    #[instrument(skip(self), level = "debug")]
-    pub fn remove_surface(&mut self, surface_id: &CompositorObjectId) {
-        let children: Vec<CompositorObjectId> = self
-            .surfaces
-            .get(surface_id)
-            .map(|surface| surface.children.iter().cloned().collect())
+    pub fn client_state_mut(&mut self) -> Option<&mut XwaylandClientState> {
+        self.outer.as_mut().map(|outer| &mut outer.client_state)
+    }
+
+    pub(crate) fn expect_client_state(&self) -> &XwaylandClientState {
+        &self
+            .outer
+            .as_ref()
+            .expect("Outer Wayland callback invoked while detached.")
+            .client_state
+    }
+
+    pub(crate) fn expect_client_state_mut(&mut self) -> &mut XwaylandClientState {
+        &mut self
+            .outer
+            .as_mut()
+            .expect("Outer Wayland callback invoked while detached.")
+            .client_state
+    }
+
+    pub fn set_systemd_notifier(&mut self, notifier: SystemdNotifier) {
+        self.systemd_notifier = notifier;
+    }
+
+    pub(crate) fn format_systemd_status(&self) -> String {
+        let display_suffix = self
+            .compositor_state
+            .x11_display_number
+            .map(|num| format!(" (X11 :{num})"))
             .unwrap_or_default();
-
-        // Destroy child `xdg_popup`s recursively before this surface drops,
-        // while detaching surviving transient `xdg_toplevel` children so
-        // closing a parent window never closes its open dialogs.
-        for child_id in children {
-            let is_popup = self
-                .surfaces
-                .get(&child_id)
-                .is_some_and(|child| matches!(child.role, Some(Role::XdgPopup(_))));
-            if is_popup {
-                self.remove_surface(&child_id);
-            } else if let Some(child) = self.surfaces.get_mut(&child_id) {
-                child.parent_id = None;
-                if let Some(Role::XdgToplevel(toplevel)) = &child.role {
-                    toplevel.local_window.set_parent(None);
-                }
-            }
+        if self.outer.is_some() {
+            format!("Connected{display_suffix}")
+        } else if self.connected_outer_sessions() > 0 {
+            format!("Reconnecting to Wayland compositor{display_suffix}...")
+        } else {
+            format!("Waiting for Wayland compositor{display_suffix}...")
         }
+    }
 
-        // Tear down any active outer DnD state and
-        // `zwp_keyboard_shortcuts_inhibitor_v1` proxies strictly BEFORE
-        // dropping `XWaylandSurface` (which destroys the outer `wl_surface`).
-        self.on_dnd_surface_removed(surface_id);
-        self.drop_outer_keyboard_shortcuts_inhibitors_for_surface(surface_id);
-
-        let removed_parent_id = self
-            .surfaces
-            .remove(surface_id)
-            .and_then(|xwayland_surface| xwayland_surface.parent_id);
-
-        if let Some(parent_id) = &removed_parent_id
-            && let Some(parent_xwayland_surface) = self.surfaces.get_mut(parent_id)
-        {
-            parent_xwayland_surface
-                .children
-                .retain(|child_surface_id| child_surface_id != surface_id);
+    pub(crate) fn update_systemd_status(&self) {
+        if self.notified_ready {
+            self.systemd_notifier
+                .notify_status(&self.format_systemd_status());
         }
-
-        let fallback_focus = removed_parent_id.filter(|id| self.surfaces.contains_key(id));
-        if self.client_state.last_pointer_surface.as_ref() == Some(surface_id) {
-            self.client_state.last_pointer_surface = fallback_focus.clone();
-        }
-        if self.client_state.last_pointer_press_surface.as_ref() == Some(surface_id) {
-            self.client_state.last_pointer_press_surface = None;
-        }
-        if self.client_state.last_keyboard_surface.as_ref() == Some(surface_id) {
-            self.client_state.last_keyboard_surface = fallback_focus;
-        }
-
-        // this MUST come after removing xwayland_surface, because xwayland_surface's role needs
-        // to be destroyed before it's client wl_surface.
-        // ultimately, the wayland object should be destroyed in order from:
-        // xdg_popup/xdg_toplevel -> xdg_surface -> wl_surface
-        self.surface_bimap.remove_by_left(surface_id);
     }
 
     pub(crate) fn stop_x11_shape_mirror(&mut self) {
@@ -709,6 +748,13 @@ impl WprsState {
         self.stop_x11_shape_mirror();
         self.compositor_state.x11_shape_mirror =
             X11ShapeMirror::connect_and_register(display_number, &self.event_loop_handle);
+        let status = self.format_systemd_status();
+        if !self.notified_ready {
+            self.notified_ready = true;
+            self.systemd_notifier.notify_ready(&status);
+        } else {
+            self.systemd_notifier.notify_status(&status);
+        }
     }
 
     pub(crate) fn on_xwayland_error(&mut self) {
@@ -742,7 +788,9 @@ impl WprsState {
             .sync_effective_regions(
                 shape_input_region,
                 bounding_rects.is_some(),
-                Some(&*self.client_state.compositor_state),
+                self.outer
+                    .as_ref()
+                    .map(|outer| outer.client_state.compositor_state.as_ref()),
             )
             .unwrap_or_else(|err| {
                 warn!("Failed to sync outer regions after X11 SHAPE update: {err:#}");
@@ -751,7 +799,9 @@ impl WprsState {
 
         let mut buffer_changed = false;
         if let Some(bounding_rects) = bounding_rects {
-            if let Some(pool) = self.client_state.pool.as_mut() {
+            if let Some(outer) = self.outer.as_mut()
+                && let Some(pool) = outer.client_state.pool.as_mut()
+            {
                 if xwayland_surface.unmasked_buffer.is_none()
                     && let Some(buffer) = &xwayland_surface.buffer
                 {
@@ -772,29 +822,46 @@ impl WprsState {
                     }
                     xwayland_surface.unmasked_buffer = Some(unmasked);
                 }
+            } else {
+                if xwayland_surface.unmasked_buffer.is_none()
+                    && let Some(retained) = xwayland_surface.retained_buffer.clone()
+                {
+                    xwayland_surface.unmasked_buffer = Some(retained);
+                }
+                if let Some(unmasked) = &xwayland_surface.unmasked_buffer {
+                    xwayland_surface.retained_buffer =
+                        masked_retained_buffer(unmasked, bounding_rects);
+                }
             }
-        } else if let Some(unmasked) = xwayland_surface.unmasked_buffer.take()
-            && let Some(pool) = self.client_state.pool.as_mut()
-        {
-            match XWaylandBuffer::from_slice(unmasked.metadata, &unmasked.pixels, pool) {
-                Ok(buffer) => {
-                    xwayland_surface.buffer = Some(buffer);
-                    xwayland_surface.damage = FrameDamage::Full;
-                    xwayland_surface.buffer_attached = false;
-                    buffer_changed = true;
-                },
-                Err(err) => {
-                    warn!("Failed to restore unmasked buffer on X11 SHAPE clear: {err:#}");
-                },
+        } else if let Some(unmasked) = xwayland_surface.unmasked_buffer.take() {
+            if let Some(outer) = self.outer.as_mut()
+                && let Some(pool) = outer.client_state.pool.as_mut()
+            {
+                match XWaylandBuffer::from_slice(unmasked.metadata, &unmasked.pixels, pool) {
+                    Ok(buffer) => {
+                        xwayland_surface.buffer = Some(buffer);
+                        xwayland_surface.damage = FrameDamage::Full;
+                        xwayland_surface.buffer_attached = false;
+                        buffer_changed = true;
+                    },
+                    Err(err) => {
+                        warn!("Failed to restore unmasked buffer on X11 SHAPE clear: {err:#}");
+                    },
+                }
+            } else {
+                xwayland_surface.retained_buffer = Some(unmasked);
             }
         }
 
-        if (regions_changed || buffer_changed) && xwayland_surface.ready() {
+        if (regions_changed || buffer_changed)
+            && xwayland_surface.ready()
+            && let Some(outer) = self.outer.as_ref()
+        {
             if buffer_changed {
                 xwayland_surface.try_draw_buffer();
             }
             xwayland_surface.commit();
-            let _ = self.client_state.conn.flush();
+            let _ = outer.client_state.conn.flush();
         }
     }
 
@@ -878,6 +945,106 @@ impl WprsState {
         for win_id in changed {
             self.apply_x11_shape_to_surface(win_id);
         }
+    }
+
+    fn teardown_outer_session_for_drop(&mut self) {
+        // Destroy all outer DnD (`wl_data_source` / `wl_data_offer`) and
+        // `zwp_keyboard_shortcuts_inhibitor_v1` proxies strictly BEFORE outer
+        // surfaces, manager `destroy()`, outer `wl_data_device.release()`,
+        // outer `wl_seat.release()`, and `HostRegistryTeardown`.
+        self.teardown_dnd();
+        self.clear_all_outer_keyboard_shortcuts_inhibitors();
+        // Destroy child `xdg_popup`s strictly before their parent `xdg_surface`s
+        // (and every toplevel's `HostXdgDialog` drops strictly before its
+        // `local_window` and `HostXdgWmDialog`).
+        for surface in self.surfaces.values_mut() {
+            if matches!(surface.role, Some(Role::XdgPopup(_))) {
+                surface.role = None;
+            }
+        }
+        self.surfaces.clear();
+        self.surface_bimap.clear();
+        if let Some(mut outer) = self.outer.take() {
+            for token in outer.session_tokens.drain(..) {
+                self.event_loop_handle.remove(token);
+            }
+            drop(outer);
+        }
+    }
+
+    pub(crate) fn has_mapped_popup_children(&self, surface_id: &CompositorObjectId) -> bool {
+        self.surfaces.get(surface_id).is_some_and(|xws| {
+            xws.children.iter().any(|child_id| {
+                self.surfaces
+                    .get(child_id)
+                    .is_some_and(|child| matches!(child.role, Some(Role::XdgPopup(_))))
+            })
+        })
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub fn remove_surface(&mut self, surface_id: &CompositorObjectId) {
+        let children: Vec<CompositorObjectId> = self
+            .surfaces
+            .get(surface_id)
+            .map(|surface| surface.children.iter().cloned().collect())
+            .unwrap_or_default();
+
+        // Destroy child `xdg_popup`s recursively before this surface drops,
+        // while detaching surviving transient `xdg_toplevel` children so
+        // closing a parent window never closes its open dialogs.
+        for child_id in children {
+            let is_popup = self
+                .surfaces
+                .get(&child_id)
+                .is_some_and(|child| matches!(child.role, Some(Role::XdgPopup(_))));
+            if is_popup {
+                self.remove_surface(&child_id);
+            } else if let Some(child) = self.surfaces.get_mut(&child_id) {
+                child.parent_id = None;
+                if let Some(Role::XdgToplevel(toplevel)) = &child.role {
+                    toplevel.local_window.set_parent(None);
+                }
+            }
+        }
+
+        // Tear down any active outer DnD state and `zwp_keyboard_shortcuts_inhibitor_v1`
+        // proxies strictly BEFORE dropping `XWaylandSurface` (which destroys the
+        // outer `wl_surface`).
+        self.on_dnd_surface_removed(surface_id);
+        self.drop_outer_keyboard_shortcuts_inhibitors_for_surface(surface_id);
+
+        let removed_parent_id = self
+            .surfaces
+            .remove(surface_id)
+            .and_then(|xwayland_surface| xwayland_surface.parent_id);
+
+        if let Some(parent_id) = &removed_parent_id
+            && let Some(parent_xwayland_surface) = self.surfaces.get_mut(parent_id)
+        {
+            parent_xwayland_surface
+                .children
+                .retain(|child_surface_id| child_surface_id != surface_id);
+        }
+
+        let fallback_focus = removed_parent_id.filter(|id| self.surfaces.contains_key(id));
+        if let Some(client_state) = self.client_state_mut() {
+            if client_state.last_pointer_surface.as_ref() == Some(surface_id) {
+                client_state.last_pointer_surface = fallback_focus.clone();
+            }
+            if client_state.last_pointer_press_surface.as_ref() == Some(surface_id) {
+                client_state.last_pointer_press_surface = None;
+            }
+            if client_state.last_keyboard_surface.as_ref() == Some(surface_id) {
+                client_state.last_keyboard_surface = fallback_focus;
+            }
+        }
+
+        // this MUST come after removing xwayland_surface, because xwayland_surface's role needs
+        // to be destroyed before it's client wl_surface.
+        // ultimately, the wayland object should be destroyed in order from:
+        // xdg_popup/xdg_toplevel -> xdg_surface -> wl_surface
+        self.surface_bimap.remove_by_left(surface_id);
     }
 
     #[instrument(
@@ -1093,25 +1260,9 @@ impl WprsState {
 
 impl Drop for WprsState {
     fn drop(&mut self) {
+        self.stop_outer_reconnect_driver();
         self.stop_x11_shape_mirror();
-        // Destroy all outer DnD (`wl_data_source` / `wl_data_offer`) and
-        // `zwp_keyboard_shortcuts_inhibitor_v1` proxies strictly BEFORE outer
-        // manager `destroy()`, outer `wl_data_device.release()`, outer
-        // `wl_seat.release()`, outer `wl_surface.destroy()`, and
-        // `HostRegistryTeardown`.
-        self.teardown_dnd();
-        self.clear_all_outer_keyboard_shortcuts_inhibitors();
-        // Destroy child `xdg_popup`s strictly before their parent `xdg_surface`s,
-        // and drop all surfaces (including every toplevel's `HostXdgDialog` and
-        // `local_window`) strictly before `client_state` destroys outer manager
-        // globals such as `HostXdgWmDialog`.
-        for surface in self.surfaces.values_mut() {
-            if matches!(surface.role, Some(Role::XdgPopup(_))) {
-                surface.role = None;
-            }
-        }
-        self.surfaces.clear();
-        self.surface_bimap.clear();
+        self.teardown_outer_session_for_drop();
         for token in self.registration_tokens.drain(..) {
             self.event_loop_handle.remove(token);
         }
@@ -1143,7 +1294,3 @@ pub fn xsurface_from_x11_surface<'a>(
             .unwrap_or(false)
     })
 }
-
-#[cfg(test)]
-#[path = "mod_tests.rs"]
-mod tests;
