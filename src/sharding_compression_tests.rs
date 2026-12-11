@@ -559,3 +559,155 @@ fn test_compress_aos_bgr_literal_only_roundtrip_and_edges() {
     };
     assert_eq!(recovered, van_scratch[..van_n]);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_compress_aos_bgr_level_neg2_and_class_switching() {
+    let max_len = TILE_PIXELS * 3;
+    let mut prng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut aos_buf = vec![0u8; max_len];
+    for b in &mut aos_buf {
+        prng = prng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let r = (prng >> 56) as u8;
+        *b = if r < 160 {
+            0
+        } else if r < 210 {
+            1
+        } else if r < 245 {
+            255
+        } else {
+            r & 15
+        };
+    }
+    let pal_buf: Vec<u8> = (0..TILE_PIXELS)
+        .map(|i| ((i / 13) ^ (i % 7)) as u8)
+        .collect();
+
+    // Reference L1 + MinMatch(7) (Palette / Alpha / Dormant).
+    let mut ref_l1 = zstd::bulk::Compressor::new(1).unwrap();
+    ref_l1
+        .set_parameter(zstd_safe::CParameter::MinMatch(7))
+        .unwrap();
+    let mut ref_scratch = Vec::with_capacity(zstd_safe::compress_bound(max_len));
+    let ref_l1_pal_n = ref_l1
+        .compress_to_buffer(&pal_buf, &mut ref_scratch)
+        .unwrap();
+    let ref_l1_pal = ref_scratch[..ref_l1_pal_n].to_vec();
+
+    // Reference L-2 + ZSTD_lcm_huffman + MinMatch(7) (AoS BGR).
+    let ref_neg2_cctx = unsafe { zstd_sys::ZSTD_createCCtx() };
+    assert!(!ref_neg2_cctx.is_null());
+    let mut ref_neg2 = vec![0u8; zstd_safe::compress_bound(max_len)];
+    let ref_neg2_n = unsafe {
+        assert_eq!(
+            zstd_sys::ZSTD_isError(zstd_sys::ZSTD_CCtx_setParameter(
+                ref_neg2_cctx,
+                zstd_sys::ZSTD_cParameter::ZSTD_c_compressionLevel,
+                -2,
+            )),
+            0
+        );
+        assert_eq!(
+            zstd_sys::ZSTD_isError(zstd_sys::ZSTD_CCtx_setParameter(
+                ref_neg2_cctx,
+                zstd_sys::ZSTD_cParameter::ZSTD_c_minMatch,
+                7,
+            )),
+            0
+        );
+        assert_eq!(
+            zstd_sys::ZSTD_isError(zstd_sys::ZSTD_CCtx_setParameter(
+                ref_neg2_cctx,
+                zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5,
+                1,
+            )),
+            0
+        );
+        let n = zstd_sys::ZSTD_compress2(
+            ref_neg2_cctx,
+            ref_neg2.as_mut_ptr().cast::<c_void>(),
+            ref_neg2.len(),
+            aos_buf.as_ptr().cast::<c_void>(),
+            aos_buf.len(),
+        );
+        assert_eq!(zstd_sys::ZSTD_isError(n), 0);
+        zstd_sys::ZSTD_freeCCtx(ref_neg2_cctx);
+        n
+    };
+    ref_neg2.truncate(ref_neg2_n);
+
+    // Interleave AoS LZ77 (L-2), AoS literal-only, and Palette/Alpha (L1) on one CCtx.
+    let mut state = CompressorWorkerState::new(0, 1).unwrap();
+    assert!(state.compressor.literal_only_enabled);
+    assert!(!state.compressor.aos_fast_active);
+
+    state.filt_bgr[..max_len].copy_from_slice(&aos_buf);
+    let EncodedBytes::Zstd(aos_first) = state.compress_aos_bgr(max_len, false) else {
+        panic!("expected Zstd for AoS BGR");
+    };
+    assert!(state.compressor.aos_fast_active);
+    assert_eq!(aos_first, ref_neg2);
+    assert_eq!(
+        zstd::bulk::decompress(&aos_first, max_len).unwrap(),
+        aos_buf
+    );
+
+    // Switching back to Palette/Alpha restores level 1 bit-for-bit.
+    let EncodedBytes::Zstd(pal_mid) =
+        compress_bytes(&mut state.compressor, &mut state.zstd_scratch, &pal_buf)
+    else {
+        panic!("expected Zstd for palette");
+    };
+    assert!(!state.compressor.aos_fast_active);
+    assert_eq!(pal_mid, ref_l1_pal);
+    assert_eq!(
+        zstd::bulk::decompress(&pal_mid, pal_buf.len()).unwrap(),
+        pal_buf
+    );
+
+    // Literal-only AoS keeps CCtx on level -2 (saving 32 KiB workspace) and roundtrips.
+    let EncodedBytes::Zstd(lit_only) = state.compress_aos_bgr(max_len, true) else {
+        panic!("expected Zstd for literal-only AoS");
+    };
+    assert!(state.compressor.aos_fast_active);
+    assert_eq!(zstd::bulk::decompress(&lit_only, max_len).unwrap(), aos_buf);
+    let worker_cctx_sz = unsafe { zstd_sys::ZSTD_sizeof_CCtx(state.compressor.cctx) };
+    let l1_cctx_sz = {
+        let mut l1_only = WorkerZstdCompressor::new(1).unwrap();
+        let mut sc = Vec::with_capacity(zstd_safe::compress_bound(max_len));
+        l1_only.compress_to_buffer(&aos_buf, &mut sc).unwrap();
+        unsafe { zstd_sys::ZSTD_sizeof_CCtx(l1_only.cctx) }
+    };
+    assert!(
+        worker_cctx_sz < l1_cctx_sz,
+        "expected AoS level -2 CCtx ({worker_cctx_sz} B) < vanilla L1 CCtx ({l1_cctx_sz} B)"
+    );
+
+    // Subsequent AoS LZ77 and Palette calls stay bit-for-bit exact.
+    let EncodedBytes::Zstd(aos_again) = state.compress_aos_bgr(max_len, false) else {
+        panic!("expected Zstd for AoS BGR after literal-only");
+    };
+    assert_eq!(aos_again, ref_neg2);
+    let EncodedBytes::Zstd(pal_again) =
+        compress_bytes(&mut state.compressor, &mut state.zstd_scratch, &pal_buf)
+    else {
+        panic!("expected Zstd for palette after AoS");
+    };
+    assert_eq!(pal_again, ref_l1_pal);
+
+    // Non-level-1 user compression levels are preserved verbatim.
+    let mut state_l3 = CompressorWorkerState::new(0, 3).unwrap();
+    assert!(!state_l3.compressor.literal_only_enabled);
+    let mut ref_l3 = zstd::bulk::Compressor::new(3).unwrap();
+    ref_scratch.clear();
+    let ref_l3_n = ref_l3
+        .compress_to_buffer(&aos_buf, &mut ref_scratch)
+        .unwrap();
+    state_l3.filt_bgr[..max_len].copy_from_slice(&aos_buf);
+    let EncodedBytes::Zstd(aos_l3) = state_l3.compress_aos_bgr(max_len, false) else {
+        panic!("expected Zstd for L3 AoS");
+    };
+    assert_eq!(aos_l3, ref_scratch[..ref_l3_n]);
+}

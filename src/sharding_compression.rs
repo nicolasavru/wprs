@@ -954,19 +954,23 @@ pub(crate) const LITERAL_ONLY_ZSTD_PAD_BYTES: usize = 8;
 /// `cannotProduce_uncompressedBlock`.
 const LITERAL_ONLY_SINGLE_BLOCK_MAX: usize = 128 * 1024 - 16;
 
-/// Single per-worker `ZSTD_CCtx` supporting both standard `ZSTD_compress2` and
+/// Single per-worker `ZSTD_CCtx` supporting level-1 compression for palette,
+/// alpha, and dormant-shadow payloads, level `-2` with Huffman literals for
+/// 3-byte AoS BGR tiles (`stepSize = 3`, L1d-resident hash table), and
 /// zero-LZ77 literal-only 4-way Huffman compression via
 /// `ZSTD_compressSequencesAndLiterals` (`Nb_Sequences = 0`).
 ///
-/// Sharing one `ZSTD_CCtx` adds zero extra workspace memory per worker:
-/// `ZSTD_c_stableInBuffer`/`ZSTD_c_stableOutBuffer` avoid streaming buffer
-/// allocation, while `ZSTD_c_blockDelimiters`, `ZSTD_c_validateSequences`, and
+/// Sharing one `ZSTD_CCtx` saves 32 KiB of workspace memory per worker on
+/// active 256x256 tiles (`hashLog` 13 vs 14): `ZSTD_c_stableInBuffer` /
+/// `ZSTD_c_stableOutBuffer` avoid streaming buffer allocation, while
+/// `ZSTD_c_blockDelimiters`, `ZSTD_c_validateSequences`, and
 /// `ZSTD_c_repcodeResolution` are read exclusively by the external-sequences
-/// API and ignored by `ZSTD_compress2`. Both paths emit standard RFC 8878 Zstd
+/// API and ignored by `ZSTD_compress2`. All paths emit standard RFC 8878 Zstd
 /// frames decoded verbatim by `ZSTD_decompressDCtx`.
 pub(crate) struct WorkerZstdCompressor {
     cctx: *mut zstd_sys::ZSTD_CCtx,
     literal_only_enabled: bool,
+    aos_fast_active: bool,
 }
 
 // SAFETY: Each `ZSTD_CCtx` owns independent compression state and is moved
@@ -991,6 +995,7 @@ impl WorkerZstdCompressor {
         let mut this = Self {
             cctx,
             literal_only_enabled,
+            aos_fast_active: false,
         };
         this.set_param(
             zstd_sys::ZSTD_cParameter::ZSTD_c_compressionLevel,
@@ -1000,6 +1005,11 @@ impl WorkerZstdCompressor {
             // Raising minMatch from Zstd L1's default 6 to 7 avoids short hash
             // collisions on peaked image residuals, improving both ratio and speed.
             this.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_minMatch, 7)?;
+            // Enable explicit Huffman literal coding (`ZSTD_c_literalCompressionMode =
+            // ZSTD_lcm_huffman`) so 3-byte AoS BGR tiles can switch to level -2
+            // (`stepSize = 3`, half-size hash table) without disabling Huffman.
+            // Palette, alpha, and dormant-shadow payloads remain on level 1.
+            this.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5, 1)?;
             // Configure external-sequence parameters on the statically linked
             // `zstd-sys` CCtx for zero-LZ77 literal-only 4-way Huffman framing:
             // `ZSTD_c_stableInBuffer = 1` (skip 256 KiB streaming inBuff)
@@ -1027,13 +1037,31 @@ impl WorkerZstdCompressor {
     }
 
     #[inline]
+    fn set_aos_fast(&mut self, aos_fast: bool) {
+        if !self.literal_only_enabled || self.aos_fast_active == aos_fast {
+            return;
+        }
+        let level = if aos_fast { -2 } else { 1 };
+        self.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_compressionLevel, level)
+            .expect("bundled zstd accepts level -2 and 1");
+        self.aos_fast_active = aos_fast;
+    }
+
+    #[inline]
     pub(crate) fn literal_only_enabled(&self) -> bool {
         self.literal_only_enabled
     }
 
-    /// Compresses `src` into `dst`'s spare capacity via `ZSTD_compress2`,
-    /// advancing `dst.len()` by the written byte count.
+    /// Compresses `src` into `dst`'s spare capacity via `ZSTD_compress2` at
+    /// the standard per-worker level (ensuring non-AoS payloads such as
+    /// palette, alpha, and dormant shadow stay on level 1), advancing
+    /// `dst.len()` by the written byte count.
     pub(crate) fn compress_to_buffer(&mut self, src: &[u8], dst: &mut Vec<u8>) -> Result<usize> {
+        self.set_aos_fast(false);
+        self.compress_to_buffer_raw(src, dst)
+    }
+
+    fn compress_to_buffer_raw(&mut self, src: &[u8], dst: &mut Vec<u8>) -> Result<usize> {
         let start = dst.len();
         let spare = dst.capacity() - start;
         // SAFETY: `self.cctx` is valid, `src` is readable for `src.len()`, and
@@ -1191,12 +1219,15 @@ impl CompressorWorkerState {
 
     /// Compresses `self.filt_bgr[..len]` using either literal-only 4-way
     /// Huffman Zstd framing (when `literal_only` is requested at level 1) or
-    /// the standard Zstd compressor, falling back transparently on error or
-    /// incompressible tiles.
+    /// level `-2` with Huffman literals and `MinMatch(7)` (at level 1),
+    /// falling back transparently on error or incompressible tiles.
     pub(crate) fn compress_aos_bgr(&mut self, len: usize, literal_only: bool) -> EncodedBytes {
+        if len <= MIN_SIZE_TO_COMPRESS {
+            return EncodedBytes::Uncompressed(self.filt_bgr[..len].to_vec());
+        }
+        self.compressor.set_aos_fast(true);
         if literal_only
             && self.compressor.literal_only_enabled()
-            && len > MIN_SIZE_TO_COMPRESS
             && let Some(encoded) = self.compressor.compress_literal_only(
                 &self.filt_bgr[..len + LITERAL_ONLY_ZSTD_PAD_BYTES],
                 len,
@@ -1205,11 +1236,19 @@ impl CompressorWorkerState {
         {
             return encoded;
         }
-        compress_bytes(
-            &mut self.compressor,
-            &mut self.zstd_scratch,
-            &self.filt_bgr[..len],
-        )
+        let data = &self.filt_bgr[..len];
+        let bound = zstd_safe::compress_bound(len);
+        self.zstd_scratch.clear();
+        self.zstd_scratch.reserve(bound);
+        let n = self
+            .compressor
+            .compress_to_buffer_raw(data, &mut self.zstd_scratch)
+            .expect("dst reserved to compress_bound");
+        if n < len {
+            EncodedBytes::Zstd(self.zstd_scratch[..n].to_vec())
+        } else {
+            EncodedBytes::Uncompressed(data.to_vec())
+        }
     }
 
     /// Returns this worker's lazily allocated Zstd decompressor for waking
