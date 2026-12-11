@@ -3537,11 +3537,12 @@ pub struct RemoteBuffer {
 impl RemoteBuffer {
     pub fn new(metadata: BufferMetadata, pool: &mut ShmSlotPool) -> Result<Self> {
         metadata.validate().location(loc!())?;
+        let local_stride = filtering::padded_shm_stride(metadata);
         let active_buffer = pool
             .create_buffer(
                 metadata.width,
                 metadata.height,
-                metadata.stride,
+                local_stride,
                 metadata.format.into_sctk(),
             )
             .location(loc!())?;
@@ -3561,9 +3562,10 @@ impl RemoteBuffer {
         copy_rects: &[CopyRect],
         pool: &'a mut ShmSlotPool,
         decompressor: &mut ShardingDecompressor,
-    ) -> Result<&'a mut [u8]> {
+    ) -> Result<(&'a mut [u8], usize)> {
         let metadata = self.metadata;
-        let stride = metadata.stride as usize;
+        let local_stride = self.active_buffer.stride();
+        let stride = local_stride as usize;
         let byte_len = metadata.height as usize * stride;
         let reused_active = prepare_remote_swapchain(
             pool,
@@ -3581,12 +3583,13 @@ impl RemoteBuffer {
                     tiles = incremental_rects.map_or(0, <[_]>::len),
                     width = metadata.width,
                     height = metadata.height,
+                    local_stride,
                     "creating new buffer",
                 );
                 pool.create_buffer(
                     metadata.width,
                     metadata.height,
-                    metadata.stride,
+                    local_stride,
                     metadata.format.into_sctk(),
                 )
                 .location(loc!())
@@ -3608,7 +3611,7 @@ impl RemoteBuffer {
         if reused_active && !copy_rects.is_empty() {
             filtering::apply_copy_rects_in_place_parallel(canvas, stride, copy_rects, decompressor);
         }
-        Ok(canvas)
+        Ok((canvas, stride))
     }
 }
 
@@ -3919,7 +3922,7 @@ impl RemoteSurface {
         copy_rects: &[CopyRect],
         pool: &'a mut ShmSlotPool,
         decompressor: &mut ShardingDecompressor,
-    ) -> Result<&'a mut [u8]> {
+    ) -> Result<(&'a mut [u8], usize)> {
         metadata.validate().location(loc!())?;
         let buffer = match &mut self.buffer {
             Some(buffer) if buffer.metadata == metadata => {
@@ -3938,13 +3941,13 @@ impl RemoteSurface {
                 self.buffer.as_mut().unwrap()
             },
         };
-        let canvas = buffer
+        let (canvas, stride) = buffer
             .canvas(incremental_rects, copy_rects, pool, decompressor)
             .location(loc!())?;
         self.pending_copy_damage.clear();
         self.pending_copy_damage
             .extend(copy_rects.iter().map(|cr| cr.dst_damage_rect()));
-        Ok(canvas)
+        Ok((canvas, stride))
     }
 
     #[instrument(skip(self), level = "debug")]

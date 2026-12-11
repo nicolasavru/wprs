@@ -1662,6 +1662,41 @@ unsafe fn run_step2_hits(
     Ok(())
 }
 
+/// Returns a 64-byte-aligned row stride (in bytes) for `width_px` 4-byte
+/// pixels so odd window widths (e.g., `1366`/`1921`/`3839` px) satisfy
+/// non-temporal `vmovntdq` row alignment on `wprsc` `ShmSlotPool` canvases.
+///
+/// Widths whose packed row width is already a multiple of 64 bytes (such as
+/// `1024`, `1920`, `2048`, `2560`, `3072`, `3840`, and `4096` px) return their
+/// exact packed stride unchanged.
+#[inline]
+pub fn padded_stride_bytes(width_px: usize) -> Option<usize> {
+    width_px.checked_mul(4)?.checked_next_multiple_of(64)
+}
+
+/// Returns the local `wl_shm` row stride (bytes) for a validated
+/// [`BufferMetadata`], preferring [`padded_stride_bytes`] whenever
+/// `height * padded_stride` fits within the signed 32-bit `wl_shm` buffer limit
+/// (`i32::MAX - 63`), and falling back to `metadata.stride` otherwise.
+#[inline]
+pub fn padded_shm_stride(metadata: BufferMetadata) -> i32 {
+    const MAX_SHM_BUFFER_BYTES: usize = (i32::MAX - 63) as usize;
+    if metadata.width <= 0 || metadata.height <= 0 {
+        return metadata.stride;
+    }
+    let width = metadata.width as usize;
+    let height = metadata.height as usize;
+    if let Some(padded) = padded_stride_bytes(width)
+        && let Ok(padded_i32) = i32::try_from(padded)
+        && let Some(bytes) = height.checked_mul(padded)
+        && bytes <= MAX_SHM_BUFFER_BYTES
+    {
+        padded_i32
+    } else {
+        metadata.stride
+    }
+}
+
 /// Decodes a validated set of pairwise-disjoint `tile_rects` in parallel using
 /// the specified SIMD `tier`. When `output_buf` is `None`, runs in puts-only
 /// lockstep mode applying cache resets, `CacheHit` frequency bumps, and
@@ -1669,14 +1704,14 @@ unsafe fn run_step2_hits(
 /// buffer.
 ///
 /// # Safety
-/// Caller must have validated `metadata` (`byte_len = total_pixels * 4`) and
-/// verified every rect in `tile_rects` via [`validate_tile_rects`].
+/// Caller must have validated `metadata` and verified every rect in
+/// `tile_rects` via [`validate_tile_rects`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
     tier: arch::Tier,
     decompressor: &mut ShardingDecompressor,
     metadata: BufferMetadata,
-    byte_len: usize,
+    output_stride: usize,
     reset_tile_cache: Option<TileCacheConfig>,
     tile_rects: &[TileRect],
     output_buf: Option<&mut [u8]>,
@@ -1695,11 +1730,23 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
 
     let frame = match output_buf {
         Some(buf) => {
-            if buf.len() < byte_len {
-                bail!("output_buf len {} < {byte_len}", buf.len());
+            let min_stride = (metadata.width as usize)
+                .checked_mul(4)
+                .context(loc!(), "output row width overflow")?;
+            if !output_stride.is_multiple_of(4) || output_stride < min_stride {
+                bail!(
+                    "invalid output_stride {output_stride} for width {}",
+                    metadata.width
+                );
             }
-            let stride_px = (metadata.stride as usize) / 4;
-            let aos: &mut [Vec4u8] = bytemuck::cast_slice_mut(&mut buf[..byte_len]);
+            let output_byte_len = (metadata.height as usize)
+                .checked_mul(output_stride)
+                .context(loc!(), "output buffer size overflow")?;
+            if buf.len() < output_byte_len {
+                bail!("output_buf len {} < {output_byte_len}", buf.len());
+            }
+            let stride_px = output_stride / 4;
+            let aos: &mut [Vec4u8] = bytemuck::cast_slice_mut(&mut buf[..output_byte_len]);
             // SAFETY: Every decode path writes initialized `Vec4u8` pixels only.
             unsafe { DisjointImageMut::from_slice(aos, stride_px).as_uninit() }
         },
@@ -1854,13 +1901,13 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
 /// Decodes a validated set of pairwise-disjoint `tile_rects` in parallel.
 ///
 /// # Safety
-/// Caller must have validated `metadata` (`byte_len = total_pixels * 4`) and
-/// verified every rect in `tile_rects` via [`validate_tile_rects`].
+/// Caller must have validated `metadata` and verified every rect in
+/// `tile_rects` via [`validate_tile_rects`].
 #[allow(clippy::too_many_arguments)]
 unsafe fn unfilter_tiles_parallel<'a>(
     decompressor: &mut ShardingDecompressor,
     metadata: BufferMetadata,
-    byte_len: usize,
+    output_stride: usize,
     reset_tile_cache: Option<TileCacheConfig>,
     tile_rects: &[TileRect],
     output_buf: Option<&mut [u8]>,
@@ -1873,7 +1920,7 @@ unsafe fn unfilter_tiles_parallel<'a>(
             arch::Tier::detect(),
             decompressor,
             metadata,
-            byte_len,
+            output_stride,
             reset_tile_cache,
             tile_rects,
             output_buf,
@@ -1885,14 +1932,13 @@ unsafe fn unfilter_tiles_parallel<'a>(
 
 pub struct ValidatedTileStream {
     stream: CompressedTileStream,
-    byte_len: usize,
 }
 
 impl ValidatedTileStream {
     pub fn new(stream: CompressedTileStream) -> Result<Self> {
         let header = &stream.header;
         let total_pixels = header.metadata.validate().location(loc!())?;
-        let byte_len = total_pixels
+        total_pixels
             .checked_mul(4)
             .context(loc!(), "pixel count overflow")?;
         let width = header.metadata.width as u32;
@@ -1920,7 +1966,7 @@ impl ValidatedTileStream {
                 "non-incremental frame covers {covered_pixels} pixels, expected {width}x{height}",
             );
         }
-        Ok(Self { stream, byte_len })
+        Ok(Self { stream })
     }
 
     pub fn metadata(&self) -> BufferMetadata {
@@ -1940,10 +1986,11 @@ impl ValidatedTileStream {
 }
 
 #[instrument(skip_all, level = "debug")]
-pub fn decompress_and_unfilter_streaming(
+pub fn decompress_and_unfilter_streaming_with_stride(
     validated: ValidatedTileStream,
     decompressor: &mut ShardingDecompressor,
     output_buf: &mut [u8],
+    output_stride: usize,
     tile_cache: Option<&mut ClientTileCache>,
 ) -> Result<()> {
     let header = &validated.stream.header;
@@ -1953,7 +2000,7 @@ pub fn decompress_and_unfilter_streaming(
         unfilter_tiles_parallel(
             decompressor,
             header.metadata,
-            validated.byte_len,
+            output_stride,
             header.reset_tile_cache,
             &header.tile_rects,
             Some(output_buf),
@@ -1961,6 +2008,23 @@ pub fn decompress_and_unfilter_streaming(
             || tiles_rx.recv().ok().map(|r| r.map(Cow::Owned)),
         )
     }
+}
+
+#[instrument(skip_all, level = "debug")]
+pub fn decompress_and_unfilter_streaming(
+    validated: ValidatedTileStream,
+    decompressor: &mut ShardingDecompressor,
+    output_buf: &mut [u8],
+    tile_cache: Option<&mut ClientTileCache>,
+) -> Result<()> {
+    let output_stride = validated.stream.header.metadata.stride as usize;
+    decompress_and_unfilter_streaming_with_stride(
+        validated,
+        decompressor,
+        output_buf,
+        output_stride,
+        tile_cache,
+    )
 }
 
 /// Applies header cache resets, validates `CacheHit` references, and commits
@@ -1981,7 +2045,7 @@ pub fn decompress_cache_puts_only(
         unfilter_tiles_parallel(
             decompressor,
             header.metadata,
-            validated.byte_len,
+            header.metadata.stride as usize,
             header.reset_tile_cache,
             &header.tile_rects,
             None,
@@ -1998,7 +2062,7 @@ pub fn decompress_and_unfilter(
     output_buf: &mut [u8],
 ) -> Result<()> {
     let total_pixels = tiles.metadata.validate().location(loc!())?;
-    let byte_len = total_pixels
+    total_pixels
         .checked_mul(4)
         .context(loc!(), "pixel count overflow")?;
     let width = tiles.metadata.width as u32;
@@ -2019,7 +2083,7 @@ pub fn decompress_and_unfilter(
         unfilter_tiles_parallel(
             decompressor,
             tiles.metadata,
-            byte_len,
+            tiles.metadata.stride as usize,
             None,
             &tiles.tile_rects,
             Some(output_buf),
