@@ -37,6 +37,7 @@ use crate::sharding_compression::ShardingDecompressor;
 mod decode;
 mod encode;
 mod phase_a;
+mod scroll;
 
 thread_local! {
     static TEST_CODEC: RefCell<Option<(ShardingCompressor, ShardingDecompressor)>> =

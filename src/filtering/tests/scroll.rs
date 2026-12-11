@@ -1,0 +1,519 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+use crate::serialization::framing::CopyRect;
+use crate::serialization::framing::RowBand;
+use crate::serialization::framing::validate_copy_rects;
+
+fn make_textured_doc(doc_w: usize, doc_h: usize, seed: u64, has_alpha: bool) -> Vec<u8> {
+    let mut d = vec![0u8; doc_w * doc_h * 4];
+    for y in 0..doc_h {
+        for x in 0..doc_w {
+            let off = (y * doc_w + x) * 4;
+            let mut z = (x as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add((y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                .wrapping_add(seed);
+            z = (z ^ (z >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 27;
+            if ((z >> 40) & 3) == 0 {
+                d[off] = (z & 0xFF) as u8;
+                d[off + 1] = ((z >> 8) & 0xFF) as u8;
+                d[off + 2] = ((z >> 16) & 0xFF) as u8;
+            } else {
+                d[off] = 232u8.wrapping_sub(((x / 40 + y / 24) & 31) as u8);
+                d[off + 1] = 236u8.wrapping_sub(((x / 24 + y / 32) & 31) as u8);
+                d[off + 2] = 242;
+            }
+            d[off + 3] = if has_alpha {
+                0x80 | ((z >> 24) as u8 & 0x7F)
+            } else {
+                0xFF
+            };
+        }
+    }
+    d
+}
+
+fn blit_doc_sub(
+    dst: &mut [u8],
+    dst_stride: usize,
+    doc: &[u8],
+    doc_w: usize,
+    dst_origin: (usize, usize),
+    size: (usize, usize),
+    doc_origin: (usize, usize),
+) {
+    let (dx0, dy0) = dst_origin;
+    let (w, h) = size;
+    let (sx0, sy0) = doc_origin;
+    let doc_stride = doc_w * 4;
+    for ry in 0..h {
+        let s = (sy0 + ry) * doc_stride + sx0 * 4;
+        let d = (dy0 + ry) * dst_stride + dx0 * 4;
+        dst[d..d + w * 4].copy_from_slice(&doc[s..s + w * 4]);
+    }
+}
+
+fn focus_only_hint(x: u32, y: u32) -> FrameHints {
+    FrameHints {
+        translation: Some(TranslationHint {
+            focus_px: Some((x, y)),
+            delta_px: None,
+        }),
+    }
+}
+
+fn verify_copy_rects_match_pixels(
+    prev: &[u8],
+    curr: &[u8],
+    stride: usize,
+    width: u32,
+    height: u32,
+    copy_rects: &[CopyRect],
+    has_alpha: bool,
+) {
+    validate_copy_rects(copy_rects, width, height).unwrap();
+    let mut replayed = prev.to_vec();
+    apply_copy_rects_in_place(&mut replayed, stride, copy_rects);
+    for &cr in copy_rects {
+        let mut matched = 0usize;
+        let total = cr.w as usize * cr.h as usize;
+        for ry in 0..cr.h as usize {
+            let row_off = (cr.dst_y as usize + ry) * stride + cr.dst_x as usize * 4;
+            for rx in 0..cr.w as usize {
+                let o = row_off + rx * 4;
+                let eq = if has_alpha {
+                    replayed[o..o + 4] == curr[o..o + 4]
+                } else {
+                    replayed[o..o + 3] == curr[o..o + 3]
+                };
+                matched += usize::from(eq);
+            }
+        }
+        assert!(
+            matched * 100 >= total * 90,
+            "replayed CopyRect {cr:?} matched only {matched}/{total} pixels"
+        );
+    }
+}
+
+#[test]
+fn test_copy_rects_2d_zero_false_positives_and_miri_safe_blits() {
+    // 1. Miri-safe in-place 2D CopyRect blit tests (horizontal same-row
+    //    overlapping both signs, diagonal overlapping all 4 quadrants,
+    //    disjoint drag, multi-pane list, padded stride).
+    let w = if cfg!(miri) { 64usize } else { 256usize };
+    let h = if cfg!(miri) { 48usize } else { 192usize };
+    let stride = w * 4 + 12;
+    let base: Vec<u8> = (0..h * stride)
+        .map(|i| ((i * 29 + (i >> 5) * 13 + 7) & 0xFF) as u8)
+        .collect();
+    let ref_apply = |buf: &mut [u8], cr: CopyRect| {
+        let snap = buf.to_vec();
+        for r in 0..cr.h as usize {
+            let s = (cr.src_y as usize + r) * stride + cr.src_x as usize * 4;
+            let d = (cr.dst_y as usize + r) * stride + cr.dst_x as usize * 4;
+            let n = cr.w as usize * 4;
+            buf[d..d + n].copy_from_slice(&snap[s..s + n]);
+        }
+    };
+    let cases = [
+        CopyRect {
+            src_x: 12,
+            src_y: 4,
+            dst_x: 4,
+            dst_y: 4,
+            w: 36,
+            h: 24,
+        },
+        CopyRect {
+            src_x: 4,
+            src_y: 4,
+            dst_x: 15,
+            dst_y: 4,
+            w: 36,
+            h: 24,
+        },
+        CopyRect {
+            src_x: 10,
+            src_y: 12,
+            dst_x: 3,
+            dst_y: 5,
+            w: 32,
+            h: 24,
+        },
+        CopyRect {
+            src_x: 3,
+            src_y: 5,
+            dst_x: 11,
+            dst_y: 13,
+            w: 32,
+            h: 24,
+        },
+        CopyRect {
+            src_x: 12,
+            src_y: 4,
+            dst_x: 4,
+            dst_y: 12,
+            w: 32,
+            h: 24,
+        },
+        CopyRect {
+            src_x: 4,
+            src_y: 12,
+            dst_x: 12,
+            dst_y: 4,
+            w: 32,
+            h: 24,
+        },
+        CopyRect {
+            src_x: 2,
+            src_y: 2,
+            dst_x: 34,
+            dst_y: 22,
+            w: 20,
+            h: 18,
+        },
+    ];
+    for cr in cases {
+        let mut got = base.clone();
+        let mut exp = base.clone();
+        apply_copy_rect_in_place(&mut got, stride, cr);
+        ref_apply(&mut exp, cr);
+        assert_eq!(got, exp, "in-place 2D CopyRect mismatch for {cr:?}");
+    }
+
+    // Disjoint multi-pane apply_copy_rects_in_place parity.
+    let multi = [
+        CopyRect {
+            src_x: 0,
+            src_y: 8,
+            dst_x: 0,
+            dst_y: 0,
+            w: 24,
+            h: 16,
+        },
+        CopyRect {
+            src_x: 36,
+            src_y: 20,
+            dst_x: 28,
+            dst_y: 20,
+            w: 24,
+            h: 16,
+        },
+    ];
+    let mut got = base.clone();
+    let mut exp = base;
+    apply_copy_rects_in_place(&mut got, stride, &multi);
+    for cr in multi {
+        ref_apply(&mut exp, cr);
+    }
+    assert_eq!(got, exp, "multi-pane apply_copy_rects_in_place mismatch");
+
+    #[cfg(not(miri))]
+    {
+        // 2. Zero false positives (both stateless and with focus-only hint) on
+        //    solid popup, checkerboard flip, stripe recolor, and unrelated photo switch.
+        let (width, height) = (768usize, 512usize);
+        let st = width * 4;
+        let len = height * st;
+        let meta = BufferMetadata {
+            width: width as i32,
+            height: height as i32,
+            stride: st as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+        let solid_a = [20u8, 30, 40, 0xFF].repeat(width * height);
+        let mut solid_popup = solid_a.clone();
+        for y in 60..420 {
+            for x in 100..640 {
+                solid_popup[y * st + x * 4..y * st + x * 4 + 4]
+                    .copy_from_slice(&[200, 180, 160, 0xFF]);
+            }
+        }
+        let (mut checker_a, mut checker_b) = (vec![0u8; len], vec![0u8; len]);
+        for y in 0..height {
+            for x in 0..width {
+                let o = y * st + x * 4;
+                let even = ((x / 8) ^ (y / 8)) & 1 == 0;
+                let (a, b) = if even { (240, 20) } else { (20, 240) };
+                checker_a[o..o + 4].copy_from_slice(&[a, a, a, 0xFF]);
+                checker_b[o..o + 4].copy_from_slice(&[b, b, b, 0xFF]);
+            }
+        }
+        let (mut stripes_a, mut stripes_b) = (vec![0u8; len], vec![0u8; len]);
+        for y in 0..height {
+            let ca = if (y / 4) & 1 == 0 {
+                [250, 250, 250, 0xFF]
+            } else {
+                [30, 30, 30, 0xFF]
+            };
+            let cb = if (y / 4) & 1 == 0 {
+                [40, 60, 220, 0xFF]
+            } else {
+                [220, 180, 40, 0xFF]
+            };
+            for x in 0..width {
+                let o = y * st + x * 4;
+                stripes_a[o..o + 4].copy_from_slice(&ca);
+                stripes_b[o..o + 4].copy_from_slice(&cb);
+            }
+        }
+        let (mut photo_a, mut photo_b) = (vec![0u8; len], vec![0u8; len]);
+        for y in 0..height {
+            for x in 0..width {
+                let o = y * st + x * 4;
+                photo_a[o] = ((x * 2 + y) & 0xFF) as u8;
+                photo_a[o + 1] = ((x + y * 3) & 0xFF) as u8;
+                photo_a[o + 2] = ((x * 5 + y * 2) & 0xFF) as u8;
+                photo_a[o + 3] = 0xFF;
+                photo_b[o] = ((x * 3 + y * 5) & 0xFF) as u8;
+                photo_b[o + 1] = ((x * 7 + y * 2 + 120) & 0xFF) as u8;
+                photo_b[o + 2] = (255 - ((x + y) & 0xFF)) as u8;
+                photo_b[o + 3] = 0xFF;
+            }
+        }
+        let hint_mid = focus_only_hint(384, 256);
+        let bogus_hint = FrameHints {
+            translation: Some(TranslationHint {
+                focus_px: Some((384, 256)),
+                delta_px: Some((0, -48)),
+            }),
+        };
+        for (name, prev, curr) in [
+            ("solid_popup", &solid_a, &solid_popup),
+            ("checker_flip", &checker_a, &checker_b),
+            ("stripes_recolor", &stripes_a, &stripes_b),
+            ("photo_switch", &photo_a, &photo_b),
+        ] {
+            let p = curr.as_ptr();
+            // SAFETY: `curr` stays live for the duration of the loop.
+            let bp = unsafe { BufferPointer::new(&p, len) };
+            for hints in [FrameHints::default(), hint_mid, bogus_hint] {
+                let got = detect_copy_rects_with_hints(bp, prev, meta, None, hints);
+                assert!(
+                    got.is_empty(),
+                    "FP CopyRect on {name} (hints={hints:?}): {got:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_detect_copy_rects_vertical_horizontal_diagonal_and_multipane() {
+    let (width, height) = (1024usize, 768usize);
+    let stride = width * 4;
+    let byte_len = height * stride;
+    let meta = BufferMetadata {
+        width: width as i32,
+        height: height as i32,
+        stride: stride as i32,
+        format: BufferFormat::Xrgb8888,
+    };
+    let doc = make_textured_doc(width + 400, height + 400, 0x1357_9BDF, false);
+    let crop = |ox: usize, oy: usize| -> Vec<u8> {
+        let mut out = vec![0u8; byte_len];
+        blit_doc_sub(
+            &mut out,
+            stride,
+            &doc,
+            width + 400,
+            (0, 0),
+            (width, height),
+            (ox, oy),
+        );
+        out
+    };
+
+    let f0 = crop(200, 200);
+    // 1. Vertical scroll up & down, horizontal scroll left & right, hinted &
+    //    focus-only diagonal pan, and bogus-delta recovery.
+    for (name, dx, dy, hints) in [
+        ("vert_up", 0i32, -48i32, FrameHints::default()),
+        ("vert_down", 0, 96, FrameHints::default()),
+        ("horiz_left", -80, 0, FrameHints::default()),
+        ("horiz_right", 64, 0, FrameHints::default()),
+        (
+            "diag_exact_hint",
+            -40,
+            -32,
+            FrameHints {
+                translation: Some(TranslationHint {
+                    focus_px: Some((512, 384)),
+                    delta_px: Some((-40, -32)),
+                }),
+            },
+        ),
+        ("diag_focus_only", 52, -36, focus_only_hint(512, 384)),
+        (
+            "diag_bogus_hint",
+            28,
+            24,
+            FrameHints {
+                translation: Some(TranslationHint {
+                    focus_px: Some((99999, 99999)),
+                    delta_px: Some((-17, 93)),
+                }),
+            },
+        ),
+    ] {
+        let next = crop(
+            (200isize - dx as isize) as usize,
+            (200isize - dy as isize) as usize,
+        );
+        let p = next.as_ptr();
+        // SAFETY: `next` stays live for `detect_copy_rects_with_hints`.
+        let bp = unsafe { BufferPointer::new(&p, byte_len) };
+        let crs = detect_copy_rects_with_hints(bp, &f0, meta, None, hints);
+        assert_eq!(crs.len(), 1, "{name}: expected 1 CopyRect, got {crs:?}");
+        assert_eq!(
+            (crs[0].dx(), crs[0].dy()),
+            (i64::from(dx), i64::from(dy)),
+            "{name}"
+        );
+        verify_copy_rects_match_pixels(
+            &f0,
+            &next,
+            stride,
+            width as u32,
+            height as u32,
+            &crs,
+            false,
+        );
+    }
+
+    // 2. Disjoint multi-pane: left pane scrolls vertically while right pane
+    //    scrolls horizontally, separated by a static divider and top bar.
+    let doc_left = make_textured_doc(600, 900, 0xABCD_0001, false);
+    let doc_right = make_textured_doc(700, 900, 0xABCD_0002, false);
+    let mut prev = vec![0xE0u8; byte_len];
+    let mut curr = vec![0xE0u8; byte_len];
+    // Top bar [0, 64), left pane [16..480, 64..752), right pane [544..1008, 64..752).
+    blit_doc_sub(
+        &mut prev,
+        stride,
+        &doc_left,
+        600,
+        (16, 64),
+        (464, 688),
+        (20, 100),
+    );
+    blit_doc_sub(
+        &mut curr,
+        stride,
+        &doc_left,
+        600,
+        (16, 64),
+        (464, 688),
+        (20, 148),
+    );
+    blit_doc_sub(
+        &mut prev,
+        stride,
+        &doc_right,
+        700,
+        (544, 64),
+        (464, 688),
+        (120, 40),
+    );
+    blit_doc_sub(
+        &mut curr,
+        stride,
+        &doc_right,
+        700,
+        (544, 64),
+        (464, 688),
+        (60, 40),
+    );
+
+    let p = curr.as_ptr();
+    // SAFETY: `curr` stays live for `detect_copy_rects`.
+    let bp = unsafe { BufferPointer::new(&p, byte_len) };
+    let bands = [RowBand { y0: 64, y1: 752 }];
+    let crs = detect_copy_rects(bp, &prev, meta, Some(&bands));
+    assert_eq!(
+        crs.len(),
+        2,
+        "expected 2 disjoint CopyRects (V+H), got {crs:?}"
+    );
+    assert!(
+        crs.iter().any(|c| c.dx() == 0 && c.dy() == -48),
+        "missing vertical pane in {crs:?}"
+    );
+    assert!(
+        crs.iter().any(|c| c.dx() == 60 && c.dy() == 0),
+        "missing horizontal pane in {crs:?}"
+    );
+    verify_copy_rects_match_pixels(
+        &prev,
+        &curr,
+        stride,
+        width as u32,
+        height as u32,
+        &crs,
+        false,
+    );
+
+    // 3. Static frame returns empty immediately.
+    let p0 = f0.as_ptr();
+    // SAFETY: `f0` stays live for `detect_copy_rects`.
+    let bp0 = unsafe { BufferPointer::new(&p0, byte_len) };
+    assert!(detect_copy_rects(bp0, &f0, meta, None).is_empty());
+
+    // 4. Argb8888 respects alpha channel differences while Xrgb8888 ignores byte 3.
+    let argb_doc = make_textured_doc(width + 100, height + 100, 0x5555_AAAA, true);
+    let mut prev_a = vec![0u8; byte_len];
+    let mut curr_a = vec![0u8; byte_len];
+    blit_doc_sub(
+        &mut prev_a,
+        stride,
+        &argb_doc,
+        width + 100,
+        (0, 0),
+        (width, height),
+        (0, 0),
+    );
+    blit_doc_sub(
+        &mut curr_a,
+        stride,
+        &argb_doc,
+        width + 100,
+        (0, 0),
+        (width, height),
+        (0, 40),
+    );
+    let meta_argb = BufferMetadata {
+        format: BufferFormat::Argb8888,
+        ..meta
+    };
+    let pa = curr_a.as_ptr();
+    // SAFETY: `curr_a` stays live for `detect_copy_rects`.
+    let bpa = unsafe { BufferPointer::new(&pa, byte_len) };
+    let crs_a = detect_copy_rects(bpa, &prev_a, meta_argb, None);
+    assert_eq!(crs_a.len(), 1);
+    assert_eq!((crs_a[0].dx(), crs_a[0].dy()), (0, -40));
+    verify_copy_rects_match_pixels(
+        &prev_a,
+        &curr_a,
+        stride,
+        width as u32,
+        height as u32,
+        &crs_a,
+        true,
+    );
+}
