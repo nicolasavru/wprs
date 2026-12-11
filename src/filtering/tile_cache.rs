@@ -63,8 +63,10 @@ use crate::filtering::phase_a::SlotDirty;
 use crate::filtering::phase_a::merge_cropped_quad_slots;
 use crate::filtering::phase_a::quad_grid_slot;
 use crate::filtering::phase_a::tile_quadrants;
+use crate::filtering::tile_hash::RectScanMeta;
 use crate::filtering::tile_hash::TileHash;
 use crate::filtering::tile_hash::TileHashKey;
+use crate::filtering::tile_hash::TileHashResult;
 use crate::filtering::tile_hash::combine_quad_hashes;
 use crate::filtering::view::TileViewMut;
 use crate::prelude::*;
@@ -802,23 +804,56 @@ impl GhostDir {
     }
 }
 
+/// Phase-A pixel metadata carried into Phase-B encoding for a single tile.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct TileEncodeMeta {
+    /// Whole-tile pixel uniformity and opacity metadata.
+    pub tile: RectScanMeta,
+    /// Per-quadrant metadata for splittable `> 128`px tiles (in
+    /// `tile_quadrants(rect)` raster order), allowing Hybrid `Split` encoding
+    /// to emit solid quadrants directly and skip alpha extraction on opaque
+    /// quadrants. Non-splittable tiles leave entries [`RectScanMeta::UNKNOWN`].
+    pub quads: [RectScanMeta; 4],
+}
+
+impl TileEncodeMeta {
+    pub const UNKNOWN: Self = Self {
+        tile: RectScanMeta::UNKNOWN,
+        quads: [RectScanMeta::UNKNOWN; 4],
+    };
+
+    #[inline]
+    pub const fn from_rect(tile: RectScanMeta) -> Self {
+        Self {
+            tile,
+            quads: [RectScanMeta::UNKNOWN; 4],
+        }
+    }
+}
+
 /// Action chosen by [`ServerTileCache::plan_frame`] for each transmitted tile.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum TileCacheAction {
     /// Tile pixels match an already-cached (or intra-frame `Put`) slot.
     Hit(CacheHitRef),
+    /// Entire tile is uniform `px`; emitted directly as `LeafPayload::Solid`
+    /// without polluting any cache slot or reading `shadow` in Phase B.
+    Solid([u8; 4]),
     /// Tile must be encoded and admitted by `wprsc` into `put.slot_id`.
     Put(CachePut),
     /// Tile must be encoded without populating any cache slot (for example,
-    /// when the per-frame `max_frame_puts` cap is reached).
+    /// cropped dirty patch or when the per-frame `max_frame_puts` cap is
+    /// reached).
     Uncached,
 }
 
-/// Compact per-quadrant hashes for a splittable `> 128`px tile (quadrant
-/// rectangles are reconstructed on demand via [`tile_quadrants`]).
+/// Compact per-quadrant hashes and scan metadata for a splittable `> 128`px
+/// tile (quadrant rectangles are reconstructed on demand via
+/// [`tile_quadrants`]).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct ColdSubQuads {
     pub hashes: [TileHash; 4],
+    pub metas: [RectScanMeta; 4],
     pub n_quads: u8,
 }
 
@@ -837,6 +872,7 @@ pub struct PlannedPut {
 pub struct FrameCachePlan {
     pub tile_rects: Vec<TileRect>,
     pub actions: Vec<TileCacheAction>,
+    pub metas: Vec<TileEncodeMeta>,
     pub reset_tile_cache: Option<TileCacheConfig>,
     pub planned_puts: Vec<PlannedPut>,
 }
@@ -846,12 +882,21 @@ impl FrameCachePlan {
     fn push_hit(&mut self, rect: TileRect, hit_ref: CacheHitRef) {
         self.tile_rects.push(rect);
         self.actions.push(TileCacheAction::Hit(hit_ref));
+        self.metas.push(TileEncodeMeta::UNKNOWN);
     }
 
     #[inline]
-    fn push_uncached(&mut self, rect: TileRect) {
+    fn push_solid(&mut self, rect: TileRect, px: [u8; 4]) {
+        self.tile_rects.push(rect);
+        self.actions.push(TileCacheAction::Solid(px));
+        self.metas.push(TileEncodeMeta::UNKNOWN);
+    }
+
+    #[inline]
+    fn push_uncached(&mut self, rect: TileRect, meta: TileEncodeMeta) {
         self.tile_rects.push(rect);
         self.actions.push(TileCacheAction::Uncached);
+        self.metas.push(meta);
     }
 }
 
@@ -863,6 +908,9 @@ fn build_sub_quad_block(rect: TileRect, sub_quads: Option<ColdSubQuads>) -> ([Ti
     let mut block = [[0u8; 16]; 4];
     let mut sub_mask = 0u8;
     for q in 0..usize::from(sq.n_quads) {
+        if sq.metas[q].solid_px.is_some() {
+            continue;
+        }
         let region = quad_index_to_region(rect.w, q);
         let r_idx = (region as usize) - 1;
         block[r_idx] = sq.hashes[q];
@@ -887,22 +935,25 @@ fn planned_put_entry_key(pp: &PlannedPut, q_slot: usize) -> (TileHash, u32, u32)
     }
 }
 
-/// Disjoint per-slot 128-bit digest table populated lock-free by parallel
-/// Phase-A workers and read sequentially during [`ServerTileCache::plan_frame`].
-pub(crate) struct SlotHashes {
+/// Disjoint per-slot 128-bit digest and scan-metadata table populated lock-free
+/// by parallel Phase-A workers and read sequentially during
+/// [`ServerTileCache::plan_frame`].
+pub(crate) struct SlotScans {
     key: TileHashKey,
-    slots: Vec<UnsafeCell<TileHash>>,
+    slots: Vec<UnsafeCell<TileHashResult>>,
 }
 
 // SAFETY: Phase A assigns strictly disjoint slot indices to each parallel
 // worker, and callers read `as_slice(&mut self)` only after workers join.
-unsafe impl Sync for SlotHashes {}
+unsafe impl Sync for SlotScans {}
 
-impl SlotHashes {
+impl SlotScans {
     pub(crate) fn new(len: usize, key: TileHashKey) -> Self {
         Self {
             key,
-            slots: (0..len).map(|_| UnsafeCell::new([0u8; 16])).collect(),
+            slots: (0..len)
+                .map(|_| UnsafeCell::new(TileHashResult::EMPTY))
+                .collect(),
         }
     }
 
@@ -917,22 +968,25 @@ impl SlotHashes {
     /// # Panics
     /// Panics if `slot_idx >= self.slots.len()`.
     #[inline]
-    pub(crate) unsafe fn write(&self, slot_idx: usize, hash: TileHash) {
+    pub(crate) unsafe fn write(&self, slot_idx: usize, scan: TileHashResult) {
         assert!(
             slot_idx < self.slots.len(),
-            "SlotHashes index {slot_idx} out of bounds for len {}.",
+            "SlotScans index {slot_idx} out of bounds for len {}.",
             self.slots.len()
         );
         // SAFETY: Bounds checked above; caller guarantees exclusive ownership of `slot_idx`.
-        unsafe { self.slots[slot_idx].get().write(hash) };
+        unsafe { self.slots[slot_idx].get().write(scan) };
     }
 
     #[inline]
-    pub(crate) fn as_slice(&mut self) -> &[TileHash] {
+    pub(crate) fn as_slice(&mut self) -> &[TileHashResult] {
         // SAFETY: `&mut self` guarantees exclusive access after workers join,
-        // and `UnsafeCell<TileHash>` has identical layout to `TileHash`.
+        // and `UnsafeCell<TileHashResult>` has identical layout to `TileHashResult`.
         unsafe {
-            std::slice::from_raw_parts(self.slots.as_ptr().cast::<TileHash>(), self.slots.len())
+            std::slice::from_raw_parts(
+                self.slots.as_ptr().cast::<TileHashResult>(),
+                self.slots.len(),
+            )
         }
     }
 }
@@ -1561,23 +1615,33 @@ impl ServerTileCache {
         &self,
         quads: &[TileRect; 4],
         quad_hashes: &[TileHash; 4],
+        quad_metas: &[RectScanMeta; 4],
         n_quads: usize,
         has_alpha: bool,
         plan: &mut FrameCachePlan,
     ) -> bool {
         let mut all_quads_lossless = [None; 4];
+        let mut any_cached_lossless = false;
         let all_lossless = (0..n_quads).all(|q| {
+            if quad_metas[q].solid_px.is_some() {
+                return true;
+            }
             let qrect = quads[q];
             if let Some(qhit) = self.lookup_lossless(quad_hashes[q], qrect.w, qrect.h, has_alpha) {
                 all_quads_lossless[q] = Some(qhit);
+                any_cached_lossless = true;
                 true
             } else {
                 false
             }
         });
-        if all_lossless {
+        if all_lossless && any_cached_lossless {
             for q in 0..n_quads {
-                plan.push_hit(quads[q], all_quads_lossless[q].unwrap());
+                if let Some(px) = quad_metas[q].solid_px {
+                    plan.push_solid(quads[q], px);
+                } else {
+                    plan.push_hit(quads[q], all_quads_lossless[q].unwrap());
+                }
             }
             true
         } else {
@@ -1589,11 +1653,13 @@ impl ServerTileCache {
     /// checks `self.ghost` for `admit_main`, and allocates a fresh headroom
     /// `slot_id` without touching any live slot or `self.index`.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn plan_miss(
         &mut self,
         plan: &mut FrameCachePlan,
         rect: TileRect,
         hash: TileHash,
+        meta: TileEncodeMeta,
         sub_quads: Option<ColdSubQuads>,
         has_alpha: bool,
         has_ghost: bool,
@@ -1654,6 +1720,9 @@ impl ServerTileCache {
             let planned_puts = &plan.planned_puts;
             if let Some(sq) = sub_quads {
                 for q in 0..usize::from(sq.n_quads) {
+                    if sq.metas[q].solid_px.is_some() {
+                        continue;
+                    }
                     let region = quad_index_to_region(rect.w, q);
                     let (qw, qh) = region_dims(rect.w, rect.h, region);
                     let qhash = sq.hashes[q];
@@ -1689,14 +1758,16 @@ impl ServerTileCache {
 
             plan.tile_rects.push(rect);
             plan.actions.push(TileCacheAction::Put(put));
+            plan.metas.push(meta);
         } else {
-            plan.push_uncached(rect);
+            plan.push_uncached(rect, meta);
         }
     }
 
     /// Attempts to satisfy a `> 128`px tile from already-cached parent or
     /// all-lossless quadrant entries (preferring lossless hits in Hybrid mode).
-    /// Returns `true` and appends hits to `plan` when fully satisfied.
+    /// Returns `true` and appends `Hit` / `Solid` entries to `plan` when fully
+    /// satisfied.
     #[allow(clippy::too_many_arguments)]
     fn try_hit_splittable_parent(
         &self,
@@ -1704,6 +1775,7 @@ impl ServerTileCache {
         parent_hash: TileHash,
         quads: &[TileRect; 4],
         quad_hashes: &[TileHash; 4],
+        quad_metas: &[RectScanMeta; 4],
         n_quads: usize,
         has_alpha: bool,
         mode: CompressionMode,
@@ -1716,7 +1788,14 @@ impl ServerTileCache {
         let CompressionMode::Hybrid { quality, subsamp } = mode else {
             return false;
         };
-        if self.try_push_all_quads_lossless(quads, quad_hashes, n_quads, has_alpha, plan) {
+        if self.try_push_all_quads_lossless(
+            quads,
+            quad_hashes,
+            quad_metas,
+            n_quads,
+            has_alpha,
+            plan,
+        ) {
             return true;
         }
         if let Some(hit_ref) = self.lookup_with_quality(
@@ -1745,7 +1824,7 @@ impl ServerTileCache {
         &mut self,
         base_entries: &[BaseScanEntry],
         dirty_slots: Option<&[AtomicU32]>,
-        slot_hashes: &[TileHash],
+        slot_scans: &[TileHashResult],
         has_alpha: bool,
         mode: CompressionMode,
     ) -> FrameCachePlan {
@@ -1754,9 +1833,14 @@ impl ServerTileCache {
                 rect: TileRect,
                 hit_ref: CacheHitRef,
             },
+            Solid {
+                rect: TileRect,
+                px: [u8; 4],
+            },
             Miss {
                 rect: TileRect,
                 hash: TileHash,
+                meta: TileEncodeMeta,
             },
         }
 
@@ -1771,6 +1855,7 @@ impl ServerTileCache {
         let mut plan = FrameCachePlan {
             tile_rects: Vec::with_capacity(init_cap),
             actions: Vec::with_capacity(init_cap),
+            metas: Vec::with_capacity(init_cap),
             reset_tile_cache: None,
             planned_puts: Vec::new(),
         };
@@ -1786,14 +1871,19 @@ impl ServerTileCache {
                     if !is_dirty {
                         continue;
                     }
-                    let hash = slot_hashes[slot_idx];
-                    if let Some(hit_ref) = self.lookup(hash, rect.w, rect.h, has_alpha, mode) {
+                    let scan = slot_scans[slot_idx];
+                    if let Some(px) = scan.meta.solid_px {
+                        plan.push_solid(rect, px);
+                    } else if let Some(hit_ref) =
+                        self.lookup(scan.hash, rect.w, rect.h, has_alpha, mode)
+                    {
                         plan.push_hit(rect, hit_ref);
                     } else {
                         self.plan_miss(
                             &mut plan,
                             rect,
-                            hash,
+                            scan.hash,
+                            TileEncodeMeta::from_rect(scan.meta),
                             None,
                             has_alpha,
                             has_ghost,
@@ -1831,16 +1921,19 @@ impl ServerTileCache {
                     }
                     if full_count == n_quads {
                         if n_quads == 1 {
-                            let hash = slot_hashes[quad_slots[0]];
-                            if let Some(hit_ref) =
-                                self.lookup(hash, rect.w, rect.h, has_alpha, mode)
+                            let scan = slot_scans[quad_slots[0]];
+                            if let Some(px) = scan.meta.solid_px {
+                                plan.push_solid(rect, px);
+                            } else if let Some(hit_ref) =
+                                self.lookup(scan.hash, rect.w, rect.h, has_alpha, mode)
                             {
                                 plan.push_hit(rect, hit_ref);
                             } else {
                                 self.plan_miss(
                                     &mut plan,
                                     rect,
-                                    hash,
+                                    scan.hash,
+                                    TileEncodeMeta::from_rect(scan.meta),
                                     None,
                                     has_alpha,
                                     has_ghost,
@@ -1852,8 +1945,16 @@ impl ServerTileCache {
 
                         let (quads, _) = tile_quadrants(rect);
                         let mut quad_hashes = [[0u8; 16]; 4];
+                        let mut quad_metas = [RectScanMeta::UNKNOWN; 4];
                         for (q, &slot) in quad_slots[..n_quads].iter().enumerate() {
-                            quad_hashes[q] = slot_hashes[slot];
+                            let scan = slot_scans[slot];
+                            quad_hashes[q] = scan.hash;
+                            quad_metas[q] = scan.meta;
+                        }
+                        let parent_meta = RectScanMeta::combine(&quad_metas[..n_quads]);
+                        if let Some(px) = parent_meta.solid_px {
+                            plan.push_solid(rect, px);
+                            continue;
                         }
                         let parent_hash = combine_quad_hashes(
                             &self.hash_key,
@@ -1866,6 +1967,7 @@ impl ServerTileCache {
                             parent_hash,
                             &quads,
                             &quad_hashes,
+                            &quad_metas,
                             n_quads,
                             has_alpha,
                             mode,
@@ -1877,6 +1979,9 @@ impl ServerTileCache {
                         let mut quad_hits = [None; 4];
                         let mut any_quad_hit = false;
                         for q in 0..n_quads {
+                            if quad_metas[q].solid_px.is_some() {
+                                continue;
+                            }
                             let qrect = quads[q];
                             if let Some(qhit) =
                                 self.lookup(quad_hashes[q], qrect.w, qrect.h, has_alpha, mode)
@@ -1887,13 +1992,16 @@ impl ServerTileCache {
                         }
                         if any_quad_hit {
                             for q in 0..n_quads {
-                                if let Some(hit_ref) = quad_hits[q] {
+                                if let Some(px) = quad_metas[q].solid_px {
+                                    plan.push_solid(quads[q], px);
+                                } else if let Some(hit_ref) = quad_hits[q] {
                                     plan.push_hit(quads[q], hit_ref);
                                 } else {
                                     self.plan_miss(
                                         &mut plan,
                                         quads[q],
                                         quad_hashes[q],
+                                        TileEncodeMeta::from_rect(quad_metas[q]),
                                         None,
                                         has_alpha,
                                         has_ghost,
@@ -1906,8 +2014,13 @@ impl ServerTileCache {
                                 &mut plan,
                                 rect,
                                 parent_hash,
+                                TileEncodeMeta {
+                                    tile: parent_meta,
+                                    quads: quad_metas,
+                                },
                                 Some(ColdSubQuads {
                                     hashes: quad_hashes,
+                                    metas: quad_metas,
                                     n_quads: n_quads as u8,
                                 }),
                                 has_alpha,
@@ -1918,6 +2031,7 @@ impl ServerTileCache {
                     } else {
                         let (quads, _) = tile_quadrants(rect);
                         let mut quad_hashes = [[0u8; 16]; 4];
+                        let mut quad_metas = [RectScanMeta::UNKNOWN; 4];
                         let mut all_hashed = dirty_count == n_quads && n_quads > 1;
                         for (q, &slot) in quad_slots[..n_quads].iter().enumerate() {
                             if matches!(
@@ -1928,25 +2042,31 @@ impl ServerTileCache {
                                         ..
                                     }
                             ) {
-                                quad_hashes[q] = slot_hashes[slot];
+                                let scan = slot_scans[slot];
+                                quad_hashes[q] = scan.hash;
+                                quad_metas[q] = scan.meta;
                             } else {
                                 all_hashed = false;
                             }
                         }
-                        let parent_hash = all_hashed.then(|| {
-                            combine_quad_hashes(
-                                &self.hash_key,
-                                rect.w,
-                                rect.h,
-                                &quad_hashes[..n_quads],
-                            )
-                        });
+                        let parent_hash = all_hashed
+                            .then(|| RectScanMeta::combine(&quad_metas[..n_quads]))
+                            .filter(|pm| pm.solid_px.is_none())
+                            .map(|_| {
+                                combine_quad_hashes(
+                                    &self.hash_key,
+                                    rect.w,
+                                    rect.h,
+                                    &quad_hashes[..n_quads],
+                                )
+                            });
                         if let Some(ph) = parent_hash
                             && self.try_hit_splittable_parent(
                                 rect,
                                 ph,
                                 &quads,
                                 &quad_hashes,
+                                &quad_metas,
                                 n_quads,
                                 has_alpha,
                                 mode,
@@ -1957,24 +2077,33 @@ impl ServerTileCache {
                         }
 
                         let mut resolved_grid: [Option<QuadGridItem>; 4] = [None, None, None, None];
-                        let mut crop_miss_grid: [Option<TileRect>; 4] = [None; 4];
+                        let mut crop_miss_grid: [Option<(TileRect, RectScanMeta)>; 4] = [None; 4];
                         for q in 0..n_quads {
                             let qrect = quads[q];
+                            let qmeta = quad_metas[q];
                             let grid_slot = quad_grid_slot(rect, qrect);
                             match states[q] {
                                 SlotDirty::Clean => {},
                                 SlotDirty::Full => {
-                                    let hash = quad_hashes[q];
-                                    if let Some(hit_ref) =
-                                        self.lookup(hash, qrect.w, qrect.h, has_alpha, mode)
-                                    {
-                                        resolved_grid[grid_slot] = Some(QuadGridItem::Hit {
-                                            rect: qrect,
-                                            hit_ref,
-                                        });
-                                    } else {
+                                    if let Some(px) = qmeta.solid_px {
                                         resolved_grid[grid_slot] =
-                                            Some(QuadGridItem::Miss { rect: qrect, hash });
+                                            Some(QuadGridItem::Solid { rect: qrect, px });
+                                    } else {
+                                        let hash = quad_hashes[q];
+                                        if let Some(hit_ref) =
+                                            self.lookup(hash, qrect.w, qrect.h, has_alpha, mode)
+                                        {
+                                            resolved_grid[grid_slot] = Some(QuadGridItem::Hit {
+                                                rect: qrect,
+                                                hit_ref,
+                                            });
+                                        } else {
+                                            resolved_grid[grid_slot] = Some(QuadGridItem::Miss {
+                                                rect: qrect,
+                                                hash,
+                                                meta: TileEncodeMeta::from_rect(qmeta),
+                                            });
+                                        }
                                     }
                                 },
                                 SlotDirty::Cropped {
@@ -1985,6 +2114,7 @@ impl ServerTileCache {
                                     has_quad_hash,
                                 } => {
                                     if has_quad_hash
+                                        && qmeta.solid_px.is_none()
                                         && let Some(hit_ref) = self.lookup(
                                             quad_hashes[q],
                                             qrect.w,
@@ -1998,9 +2128,15 @@ impl ServerTileCache {
                                             hit_ref,
                                         });
                                     } else {
-                                        crop_miss_grid[grid_slot] = Some(SlotDirty::cropped_rect(
+                                        let crect = SlotDirty::cropped_rect(
                                             qrect, min_x, max_x, min_y, max_y,
-                                        ));
+                                        );
+                                        let cmeta = if has_quad_hash {
+                                            qmeta
+                                        } else {
+                                            RectScanMeta::UNKNOWN
+                                        };
+                                        crop_miss_grid[grid_slot] = Some((crect, cmeta));
                                     }
                                 },
                             }
@@ -2012,11 +2148,15 @@ impl ServerTileCache {
                                     QuadGridItem::Hit { rect, hit_ref } => {
                                         plan.push_hit(rect, hit_ref);
                                     },
-                                    QuadGridItem::Miss { rect, hash } => {
+                                    QuadGridItem::Solid { rect, px } => {
+                                        plan.push_solid(rect, px);
+                                    },
+                                    QuadGridItem::Miss { rect, hash, meta } => {
                                         self.plan_miss(
                                             &mut plan,
                                             rect,
                                             hash,
+                                            meta,
                                             None,
                                             has_alpha,
                                             has_ghost,
@@ -2024,8 +2164,12 @@ impl ServerTileCache {
                                         );
                                     },
                                 }
-                            } else if let Some(crect) = crop_miss_grid[s] {
-                                plan.push_uncached(crect);
+                            } else if let Some((crect, cmeta)) = crop_miss_grid[s] {
+                                if let Some(px) = cmeta.solid_px {
+                                    plan.push_solid(crect, px);
+                                } else {
+                                    plan.push_uncached(crect, TileEncodeMeta::from_rect(cmeta));
+                                }
                             }
                         }
                     }

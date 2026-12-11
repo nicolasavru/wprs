@@ -26,6 +26,7 @@ use crate::filtering::AosKernel;
 use crate::filtering::RowDiffKernel;
 #[cfg(doc)]
 use crate::filtering::RowKernel;
+use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
 use crate::vec4u8::Vec4u8;
 
 #[cfg_attr(
@@ -95,6 +96,41 @@ impl RowDiffKernel for ScalarKernel {
             }
         }
         (first != usize::MAX).then_some((first, last_end))
+    }
+
+    #[inline(always)]
+    unsafe fn copy_and_scan_row<const HAS_ALPHA: bool>(
+        self,
+        src: *const u8,
+        dst: *mut u8,
+        n_px: usize,
+        first_word: u32,
+    ) -> (bool, bool) {
+        let mut diff = 0u32;
+        let mut alpha_and = u32::MAX;
+        for j in 0..n_px {
+            let off = j * 4;
+            // SAFETY: Caller guarantees `src` readable and `dst` writable for
+            // `n_px * 4` bytes and non-overlapping.
+            let raw = unsafe {
+                let w = src.add(off).cast::<u32>().read_unaligned();
+                dst.add(off).cast::<u32>().write_unaligned(w);
+                w
+            };
+            let canon = if HAS_ALPHA {
+                raw
+            } else {
+                raw | XRGB_ALPHA_MASK_U32
+            };
+            diff |= canon ^ first_word;
+            if HAS_ALPHA {
+                alpha_and &= canon;
+            }
+        }
+        (
+            diff == 0,
+            !HAS_ALPHA || (alpha_and & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32,
+        )
     }
 
     #[inline(always)]

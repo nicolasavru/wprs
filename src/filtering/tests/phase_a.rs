@@ -17,16 +17,20 @@ use std::sync::atomic::Ordering;
 
 use super::test_vec;
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::ScalarKernel;
 use crate::filtering::arch;
 use crate::filtering::compute_partial_row_bands;
 use crate::filtering::phase_a::BaseScanEntry;
 use crate::filtering::phase_a::SlotDirty;
+use crate::filtering::phase_a::copy_and_scan_rect_to_shadow_with;
 use crate::filtering::phase_a::copy_rect_to_shadow;
 use crate::filtering::phase_a::diff_and_update_row_band_2d_with_tier;
 use crate::filtering::phase_a::diff_and_update_strip_with_tier;
 use crate::filtering::phase_a::merge_cropped_quad_slots;
 use crate::filtering::phase_a::plan_incremental_scan;
 use crate::filtering::phase_a::tile_quadrants;
+use crate::filtering::phase_a::zero_shadow_row_padding;
+use crate::filtering::tile_hash::RectScanMeta;
 use crate::filtering::validate_tile_rects;
 use crate::filtering::view::DisjointImageMut;
 use crate::filtering::view::ImagePointer;
@@ -571,67 +575,81 @@ fn test_compute_partial_row_bands() {
 #[test]
 fn test_merge_cropped_quad_slots_seams_and_disjoint_safety() {
     let tr = |x, y, w, h| TileRect { x, y, w, h };
+    let unk = |x, y, w, h| (tr(x, y, w, h), RectScanMeta::UNKNOWN);
+    let solid_a = RectScanMeta {
+        solid_px: Some([10, 20, 30, 0xFF]),
+        all_opaque: true,
+    };
+    let solid_b = RectScanMeta {
+        solid_px: Some([40, 50, 60, 0xFF]),
+        all_opaque: true,
+    };
+    let opaque = RectScanMeta {
+        solid_px: None,
+        all_opaque: true,
+    };
 
-    // Horizontal seam merge (`128x12 + 128x12 -> 256x12`).
+    // Horizontal seam merge (`128x12 + 128x12 -> 256x12`), combining matching solid metadata.
     let mut g = [
         None,
         None,
-        Some(tr(0, 244, 128, 12)),
-        Some(tr(128, 244, 128, 12)),
+        Some((tr(0, 244, 128, 12), solid_a)),
+        Some((tr(128, 244, 128, 12), solid_a)),
     ];
     merge_cropped_quad_slots(&mut g);
-    assert_eq!(g, [None, None, Some(tr(0, 244, 256, 12)), None]);
+    assert_eq!(g, [None, None, Some((tr(0, 244, 256, 12), solid_a)), None]);
 
-    // Vertical seam merge (`12x128 + 12x128 -> 12x256`).
+    // Vertical seam merge (`12x128 + 12x128 -> 12x256`), different solids drop solid_px but keep all_opaque.
     let mut g = [
         None,
-        Some(tr(244, 0, 12, 128)),
+        Some((tr(244, 0, 12, 128), solid_a)),
         None,
-        Some(tr(244, 128, 12, 128)),
+        Some((tr(244, 128, 12, 128), solid_b)),
     ];
     merge_cropped_quad_slots(&mut g);
-    assert_eq!(g, [None, Some(tr(244, 0, 12, 256)), None, None]);
+    assert_eq!(g, [None, Some((tr(244, 0, 12, 256), opaque)), None, None]);
 
-    // 4-quadrant seam merge across both horizontal and vertical seams.
+    // 4-quadrant seam merge across both horizontal and vertical seams; any UNKNOWN degrades conservatively.
     let mut g = [
-        Some(tr(0, 118, 128, 10)),
-        Some(tr(128, 118, 128, 10)),
-        Some(tr(0, 128, 128, 10)),
-        Some(tr(128, 128, 128, 10)),
+        Some((tr(0, 118, 128, 10), opaque)),
+        Some((tr(128, 118, 128, 10), solid_a)),
+        Some((tr(0, 128, 128, 10), solid_a)),
+        Some(unk(128, 128, 128, 10)),
     ];
     merge_cropped_quad_slots(&mut g);
-    assert_eq!(g, [Some(tr(0, 118, 256, 20)), None, None, None]);
+    assert_eq!(g, [Some(unk(0, 118, 256, 20)), None, None, None]);
 
     // Safety invariant: when `TL+TR` merge horizontally and `BL` is cropped
     // while `BR` is `None` (clean / Full / CacheHit), vertical merge MUST
     // NOT fire because merging `TL+TR` with `BL` would overlap `BR`.
     let mut g = [
-        Some(tr(0, 118, 128, 10)),
-        Some(tr(128, 118, 128, 10)),
-        Some(tr(0, 128, 128, 10)),
+        Some(unk(0, 118, 128, 10)),
+        Some(unk(128, 118, 128, 10)),
+        Some(unk(0, 128, 128, 10)),
         None,
     ];
     merge_cropped_quad_slots(&mut g);
     assert_eq!(
         g,
         [
-            Some(tr(0, 118, 256, 10)),
+            Some(unk(0, 118, 256, 10)),
             None,
-            Some(tr(0, 128, 128, 10)),
+            Some(unk(0, 128, 128, 10)),
             None,
         ]
     );
     let rects: Vec<TileRect> = g
         .into_iter()
         .flatten()
+        .map(|(r, _)| r)
         .chain([tr(128, 128, 128, 128)])
         .collect();
     validate_tile_rects(&rects, 256, 256).unwrap();
 
     // Non-touching gap (`x=124` vs `x=130`) must NOT merge.
     let mut g = [
-        Some(tr(0, 10, 124, 12)),
-        Some(tr(130, 10, 126, 12)),
+        Some(unk(0, 10, 124, 12)),
+        Some(unk(130, 10, 126, 12)),
         None,
         None,
     ];
@@ -639,8 +657,8 @@ fn test_merge_cropped_quad_slots_seams_and_disjoint_safety() {
     assert_eq!(
         g,
         [
-            Some(tr(0, 10, 124, 12)),
-            Some(tr(130, 10, 126, 12)),
+            Some(unk(0, 10, 124, 12)),
+            Some(unk(130, 10, 126, 12)),
             None,
             None,
         ]
@@ -649,8 +667,8 @@ fn test_merge_cropped_quad_slots_seams_and_disjoint_safety() {
     // Excess bounding-box slack (`128x2 + 128x40` -> union `256x40 = 10240`,
     // sum = `5376`, slack = `4864` >> cap) must NOT merge.
     let mut g = [
-        Some(tr(0, 10, 128, 2)),
-        Some(tr(128, 10, 128, 40)),
+        Some(unk(0, 10, 128, 2)),
+        Some(unk(128, 10, 128, 40)),
         None,
         None,
     ];
@@ -658,10 +676,193 @@ fn test_merge_cropped_quad_slots_seams_and_disjoint_safety() {
     assert_eq!(
         g,
         [
-            Some(tr(0, 10, 128, 2)),
-            Some(tr(128, 10, 128, 40)),
+            Some(unk(0, 10, 128, 2)),
+            Some(unk(128, 10, 128, 40)),
             None,
             None,
         ]
     );
+}
+
+#[test]
+fn test_miri_copy_and_scan_rect_to_shadow_uninit() {
+    for (width, height) in [(1usize, 1usize), (17, 5), (33, 9)] {
+        for pad_bytes in [0usize, 12usize] {
+            let stride = width * 4 + pad_bytes;
+            let byte_len = height * stride;
+            let width_bytes = width * 4;
+            let rect = TileRect {
+                x: 0,
+                y: 0,
+                w: width as u32,
+                h: height as u32,
+            };
+
+            // 1. Solid Xrgb with varying garbage byte 3.
+            let mut src = vec![0x55u8; byte_len];
+            for y in 0..height {
+                for x in 0..width {
+                    let off = y * stride + x * 4;
+                    src[off] = 0x10;
+                    src[off + 1] = 0x20;
+                    src[off + 2] = 0x30;
+                    src[off + 3] = ((y * 13 + x * 7) & 0xFF) as u8;
+                }
+            }
+            let mut shadow: Vec<u8> = Vec::with_capacity(byte_len);
+            let p = src.as_ptr();
+            let bp = unsafe { BufferPointer::new(&p, byte_len) };
+            let meta = {
+                let sr = DisjointImageMut::from_uninit_slice(
+                    &mut shadow.spare_capacity_mut()[..byte_len],
+                    stride,
+                );
+                unsafe {
+                    let m = copy_and_scan_rect_to_shadow_with::<ScalarKernel, false>(
+                        ScalarKernel,
+                        bp,
+                        sr,
+                        rect,
+                    );
+                    zero_shadow_row_padding(sr, width_bytes, rect);
+                    m
+                }
+            };
+            unsafe { shadow.set_len(byte_len) };
+            assert_eq!(
+                meta,
+                RectScanMeta {
+                    solid_px: Some([0x10, 0x20, 0x30, 0xFF]),
+                    all_opaque: true,
+                }
+            );
+            for y in 0..height {
+                let row = y * stride;
+                assert_eq!(
+                    &shadow[row..row + width_bytes],
+                    &src[row..row + width_bytes]
+                );
+            }
+
+            // 2. Non-solid Argb opaque, then single pixel alpha = 0xFE at end.
+            for y in 0..height {
+                for x in 0..width {
+                    let off = y * stride + x * 4;
+                    src[off] = (x & 0xFF) as u8;
+                    src[off + 1] = (y & 0xFF) as u8;
+                    src[off + 2] = 0x77;
+                    src[off + 3] = 0xFF;
+                }
+            }
+            let mut shadow2: Vec<u8> = Vec::with_capacity(byte_len);
+            let p2 = src.as_ptr();
+            let bp2 = unsafe { BufferPointer::new(&p2, byte_len) };
+            let meta2 = {
+                let sr2 = DisjointImageMut::from_uninit_slice(
+                    &mut shadow2.spare_capacity_mut()[..byte_len],
+                    stride,
+                );
+                unsafe {
+                    let m = copy_and_scan_rect_to_shadow_with::<ScalarKernel, true>(
+                        ScalarKernel,
+                        bp2,
+                        sr2,
+                        rect,
+                    );
+                    zero_shadow_row_padding(sr2, width_bytes, rect);
+                    m
+                }
+            };
+            unsafe { shadow2.set_len(byte_len) };
+            assert!(meta2.all_opaque);
+            assert_eq!(meta2.solid_px.is_some(), width == 1 && height == 1);
+
+            src[(height - 1) * stride + (width - 1) * 4 + 3] = 0xFE;
+            let mut shadow3: Vec<u8> = Vec::with_capacity(byte_len);
+            let p3 = src.as_ptr();
+            let bp3 = unsafe { BufferPointer::new(&p3, byte_len) };
+            let meta3 = {
+                let sr3 = DisjointImageMut::from_uninit_slice(
+                    &mut shadow3.spare_capacity_mut()[..byte_len],
+                    stride,
+                );
+                unsafe {
+                    let m = copy_and_scan_rect_to_shadow_with::<ScalarKernel, true>(
+                        ScalarKernel,
+                        bp3,
+                        sr3,
+                        rect,
+                    );
+                    zero_shadow_row_padding(sr3, width_bytes, rect);
+                    m
+                }
+            };
+            unsafe { shadow3.set_len(byte_len) };
+            assert!(!meta3.all_opaque);
+            assert_eq!(meta3.solid_px.is_some(), width == 1 && height == 1);
+
+            // 3. Matching 3-point pre-probe pixels `(0,0)`, `(w/2,h/2)`, `(w-1,h-1)`
+            //    with a differing 4th non-probe pixel must still report non-solid / non-opaque.
+            if width > 1 && height > 1 {
+                for y in 0..height {
+                    for x in 0..width {
+                        let off = y * stride + x * 4;
+                        src[off..off + 4].copy_from_slice(&[0x10, 0x20, 0x30, 0xFF]);
+                    }
+                }
+                // Perturb top-right `(width - 1, 0)` (not one of the 3 probe points).
+                let fourth_off = (width - 1) * 4;
+                src[fourth_off] ^= 0x01;
+                let mut shadow4: Vec<u8> = Vec::with_capacity(byte_len);
+                let p4 = src.as_ptr();
+                let bp4 = unsafe { BufferPointer::new(&p4, byte_len) };
+                let meta4_xrgb = {
+                    let sr4 = DisjointImageMut::from_uninit_slice(
+                        &mut shadow4.spare_capacity_mut()[..byte_len],
+                        stride,
+                    );
+                    unsafe {
+                        copy_and_scan_rect_to_shadow_with::<ScalarKernel, false>(
+                            ScalarKernel,
+                            bp4,
+                            sr4,
+                            rect,
+                        )
+                    }
+                };
+                assert_eq!(
+                    meta4_xrgb,
+                    RectScanMeta {
+                        solid_px: None,
+                        all_opaque: true,
+                    }
+                );
+                src[fourth_off] ^= 0x01;
+                src[fourth_off + 3] = 0xFE;
+                let p5 = src.as_ptr();
+                let bp5 = unsafe { BufferPointer::new(&p5, byte_len) };
+                let meta4_argb = {
+                    let sr4 = DisjointImageMut::from_uninit_slice(
+                        &mut shadow4.spare_capacity_mut()[..byte_len],
+                        stride,
+                    );
+                    unsafe {
+                        copy_and_scan_rect_to_shadow_with::<ScalarKernel, true>(
+                            ScalarKernel,
+                            bp5,
+                            sr4,
+                            rect,
+                        )
+                    }
+                };
+                assert_eq!(
+                    meta4_argb,
+                    RectScanMeta {
+                        solid_px: None,
+                        all_opaque: false,
+                    }
+                );
+            }
+        }
+    }
 }

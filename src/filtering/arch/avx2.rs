@@ -582,6 +582,19 @@ impl RowDiffKernel for Kernel {
     }
 
     #[inline(always)]
+    unsafe fn copy_and_scan_row<const HAS_ALPHA: bool>(
+        self,
+        src: *const u8,
+        dst: *mut u8,
+        n_px: usize,
+        first_word: u32,
+    ) -> (bool, bool) {
+        // SAFETY: `Kernel` witnesses `avx2` support, and caller upholds pointer
+        // bounds and non-overlapping invariants.
+        unsafe { simd_bytes::copy_and_scan_row::<Avx2Bytes, HAS_ALPHA>(src, dst, n_px, first_word) }
+    }
+
+    #[inline(always)]
     fn fence_stream(self) {
         // SAFETY: `_mm_sfence` is baseline SSE (mandatory on all x86_64 CPUs).
         unsafe { _mm_sfence() };

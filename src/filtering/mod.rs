@@ -133,6 +133,24 @@ pub(crate) trait RowDiffKernel: Copy {
         shadow: &mut [Vec4u8],
     ) -> Option<(usize, usize)>;
 
+    /// Copies `n_px` 4-byte pixels from `src` into (possibly uninitialized)
+    /// `dst`, checking in-register whether every canonical pixel equals
+    /// `first_word` (with byte 3 normalized to `0xFF` when `!HAS_ALPHA`) and
+    /// (when `HAS_ALPHA`) whether every pixel has alpha byte `0xFF`.
+    ///
+    /// Returns `(row_matches_first, row_all_opaque)`.
+    ///
+    /// # Safety
+    /// `src` must be readable for `n_px * 4` bytes, `dst` must be writable for
+    /// `n_px * 4` bytes, and `src` and `dst` must not overlap.
+    unsafe fn copy_and_scan_row<const HAS_ALPHA: bool>(
+        self,
+        src: *const u8,
+        dst: *mut u8,
+        n_px: usize,
+        first_word: u32,
+    ) -> (bool, bool);
+
     fn fence_stream(self);
 }
 

@@ -595,6 +595,103 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
                 assert_eq!(a_xrgb, s_xrgb);
             }
         }
+
+        // `copy_and_scan_row` parity with `ScalarKernel` across solid,
+        // garbage-X, translucent, and single-pixel diff inputs.
+        let first_opq = u32::from_ne_bytes([0x12, 0x34, 0x56, 0xFF]);
+        let first_tr = u32::from_ne_bytes([0x12, 0x34, 0x56, 0x80]);
+        let mut row_xrgb = vec![0u8; tw * 4];
+        for (i, px) in row_xrgb.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = [0x12, 0x34, 0x56, (i.wrapping_mul(29) & 0xFF) as u8];
+        }
+        let (mut dst_s, mut dst_k) = (vec![0xAAu8; tw * 4], vec![0xAAu8; tw * 4]);
+        let r_s = unsafe {
+            ScalarKernel.copy_and_scan_row::<false>(
+                row_xrgb.as_ptr(),
+                dst_s.as_mut_ptr(),
+                tw,
+                first_opq,
+            )
+        };
+        let r_k = unsafe {
+            kernel.copy_and_scan_row::<false>(row_xrgb.as_ptr(), dst_k.as_mut_ptr(), tw, first_opq)
+        };
+        assert_eq!(r_s, (true, true));
+        assert_eq!(
+            r_k, r_s,
+            "[{tier_name}] copy_and_scan_row xrgb solid tw={tw}"
+        );
+        assert_eq!(
+            dst_k, row_xrgb,
+            "[{tier_name}] copy_and_scan_row raw X bytes tw={tw}"
+        );
+
+        let mut row_argb = vec![0u8; tw * 4];
+        for px in row_argb.as_chunks_mut::<4>().0 {
+            *px = [0x12, 0x34, 0x56, 0xFF];
+        }
+        for pos in [0, tw / 2, tw - 1] {
+            let mut alt = row_argb.clone();
+            alt[pos * 4 + 3] = 0xFE;
+            let r_s = unsafe {
+                ScalarKernel.copy_and_scan_row::<true>(
+                    alt.as_ptr(),
+                    dst_s.as_mut_ptr(),
+                    tw,
+                    first_opq,
+                )
+            };
+            let r_k = unsafe {
+                kernel.copy_and_scan_row::<true>(alt.as_ptr(), dst_k.as_mut_ptr(), tw, first_opq)
+            };
+            assert_eq!(r_s, (false, false));
+            assert_eq!(
+                r_k, r_s,
+                "[{tier_name}] copy_and_scan_row argb fe tw={tw} pos={pos}"
+            );
+            assert_eq!(dst_k, alt);
+
+            alt[pos * 4 + 3] = 0xFF;
+            alt[pos * 4] ^= 0x01;
+            let r_s = unsafe {
+                ScalarKernel.copy_and_scan_row::<true>(
+                    alt.as_ptr(),
+                    dst_s.as_mut_ptr(),
+                    tw,
+                    first_opq,
+                )
+            };
+            let r_k = unsafe {
+                kernel.copy_and_scan_row::<true>(alt.as_ptr(), dst_k.as_mut_ptr(), tw, first_opq)
+            };
+            assert_eq!(r_s, (false, true));
+            assert_eq!(
+                r_k, r_s,
+                "[{tier_name}] copy_and_scan_row argb rgb diff tw={tw} pos={pos}"
+            );
+            assert_eq!(dst_k, alt);
+        }
+        let mut row_tr = vec![0u8; tw * 4];
+        for px in row_tr.as_chunks_mut::<4>().0 {
+            *px = [0x12, 0x34, 0x56, 0x80];
+        }
+        let r_s = unsafe {
+            ScalarKernel.copy_and_scan_row::<true>(
+                row_tr.as_ptr(),
+                dst_s.as_mut_ptr(),
+                tw,
+                first_tr,
+            )
+        };
+        let r_k = unsafe {
+            kernel.copy_and_scan_row::<true>(row_tr.as_ptr(), dst_k.as_mut_ptr(), tw, first_tr)
+        };
+        assert_eq!(r_s, (true, false));
+        assert_eq!(
+            r_k, r_s,
+            "[{tier_name}] copy_and_scan_row argb solid tr tw={tw}"
+        );
+        assert_eq!(dst_k, row_tr);
     }
 }
 

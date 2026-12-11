@@ -43,6 +43,8 @@ use crate::filtering::phase_a::zero_shadow_row_padding;
 use crate::filtering::tile_cache;
 use crate::filtering::tile_cache::TileCacheAction;
 use crate::filtering::tile_cache::TileQuality;
+use crate::filtering::tile_hash;
+use crate::filtering::tile_hash::RectScanMeta;
 use crate::filtering::view::DisjointImageMut;
 use crate::prelude::*;
 use crate::serialization::ClientId;
@@ -874,7 +876,7 @@ fn test_tile_cache_intraframe_dedup_pinning_eviction_and_byte_cap() {
         let mut srv_overflow = ServerTileCache::with_config(small_cfg);
         let max_puts = small_cfg.max_frame_puts();
         let mut entries = Vec::with_capacity(max_puts + 6);
-        let mut hashes = Vec::with_capacity(max_puts + 6);
+        let mut scans = Vec::with_capacity(max_puts + 6);
         for i in 0..(max_puts + 6) {
             entries.push(BaseScanEntry::Strip1D {
                 rect: TileRect {
@@ -887,10 +889,13 @@ fn test_tile_cache_intraframe_dedup_pinning_eviction_and_byte_cap() {
             });
             let mut h = [0u8; 16];
             h[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
-            hashes.push(h);
+            scans.push(tile_hash::TileHashResult {
+                hash: h,
+                meta: RectScanMeta::UNKNOWN,
+            });
         }
         let plan =
-            srv_overflow.plan_frame(&entries, None, &hashes, false, CompressionMode::Lossless);
+            srv_overflow.plan_frame(&entries, None, &scans, false, CompressionMode::Lossless);
         assert_eq!(plan.actions.len(), max_puts + 6);
         let n_put = plan
             .actions
@@ -1879,10 +1884,10 @@ fn test_direct_cold_fill_concurrent_dedup_hybrid_disconnect_and_overflow() {
             compressor,
             decompressor,
         );
-        // 6 base tiles: 2 identical text (1 slot + 1 hit), 1 solid, 1 photo,
-        // 1 split, 1 unique text -> exactly 5 unique slots.
-        assert_eq!(srv.occupied_slots(), 5);
-        assert_eq!(cli.occupied_slots(), 5);
+        // 6 base tiles: 1 solid (0 slots), 2 identical text (1 slot + 1 hit),
+        // 1 photo, 1 split, 1 unique text -> exactly 4 unique slots.
+        assert_eq!(srv.occupied_slots(), 4);
+        assert_eq!(cli.occupied_slots(), 4);
         assert_eq!(
             tiles_cold
                 .iter()
@@ -1898,9 +1903,10 @@ fn test_direct_cold_fill_concurrent_dedup_hybrid_disconnect_and_overflow() {
             1
         );
 
-        // Switch away, then return in Lossless mode: promoted text tiles,
-        // solid tile, and promoted Split TL quadrant hit, while JPEG photo
-        // tile misses and decodes bit-exact.
+        // Switch to solid screen (no cache pollution), then return in
+        // Lossless mode: promoted text tiles & promoted Split TL quadrant
+        // hit, while the solid tile emits Solid and JPEG photo tile misses
+        // and decodes bit-exact.
         let solid_bg = [0x10u8, 0x10, 0x10, 0xFF].repeat(width * height);
         send_recv(
             &solid_bg,
@@ -1931,7 +1937,6 @@ fn test_direct_cold_fill_concurrent_dedup_hybrid_disconnect_and_overflow() {
             .collect();
         assert!(hit_rects.contains(&tr(0, 0, 256, 256)));
         assert!(hit_rects.contains(&tr(256, 0, 256, 256)));
-        assert!(hit_rects.contains(&tr(512, 0, 256, 256)));
         assert!(hit_rects.contains(&tr(512, 256, 256, 256)));
         assert!(hit_rects.contains(&tr(256, 256, 128, 128)));
         assert!(!hit_rects.contains(&tr(0, 256, 256, 256)));
@@ -3210,5 +3215,495 @@ fn test_uninit_shadow_full_frame_and_puts_only_soundness() {
         assert_eq!(cli.used_bytes(), used_before);
         assert!(cli.l2_slot_state(empty_slot).is_none());
         assert!(cli.l2_slot_state(occupied_slot).is_some());
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_in_register_solid_cache_non_pollution_and_argb_opaque_roundtrip() {
+    with_test_codec(|compressor, decompressor| {
+        let tr = |x, y, w, h| TileRect { x, y, w, h };
+
+        let run_full = |frame: &[u8],
+                        meta: BufferMetadata,
+                        mode: CompressionMode,
+                        shadow: Option<&mut Vec<u8>>,
+                        srv: Option<&mut ServerTileCache>,
+                        cli: Option<&mut ClientTileCache>,
+                        comp: &mut ShardingCompressor,
+                        decomp: &mut ShardingDecompressor|
+         -> (Vec<CompressedTile>, Vec<u8>) {
+            let p = frame.as_ptr();
+            let bp = unsafe { BufferPointer::new(&p, frame.len()) };
+            let mut st = None;
+            filter_and_compress_full_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(7),
+                meta,
+                mode,
+                shadow,
+                srv,
+                comp,
+                |s| st = Some(s),
+            );
+            let mut wire = Vec::new();
+            st.unwrap().framed_write(&mut wire).unwrap();
+            let mut rx_opt = None;
+            CompressedTileStream::read_from_stream(&mut wire.as_slice(), |s| {
+                rx_opt = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let stream = rx_opt.unwrap();
+            let header = stream.header.clone();
+            let tiles: Vec<CompressedTile> = stream
+                .tiles
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            let (tx, rx) = crossbeam_channel::unbounded();
+            for t in &tiles {
+                tx.send(Ok(t.clone())).unwrap();
+            }
+            drop(tx);
+            let validated =
+                ValidatedTileStream::new(CompressedTileStream { header, tiles: rx }).unwrap();
+            let mut out = vec![0xA5u8; frame.len()];
+            decompress_and_unfilter_streaming(validated, decomp, &mut out, cli).unwrap();
+            (tiles, out)
+        };
+
+        let run_inc = |frame: &[u8],
+                       meta: BufferMetadata,
+                       mode: CompressionMode,
+                       shadow: &mut [u8],
+                       srv: Option<&mut ServerTileCache>,
+                       cli: Option<&mut ClientTileCache>,
+                       canvas: &mut [u8],
+                       comp: &mut ShardingCompressor,
+                       decomp: &mut ShardingDecompressor|
+         -> Vec<CompressedTile> {
+            let p = frame.as_ptr();
+            let bp = unsafe { BufferPointer::new(&p, frame.len()) };
+            let mut st = None;
+            let res = filter_and_compress_incremental_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(7),
+                meta,
+                mode,
+                None,
+                shadow,
+                srv,
+                comp,
+                |s| st = Some(s),
+            );
+            if res.is_unchanged() {
+                return Vec::new();
+            }
+            let mut wire = Vec::new();
+            st.unwrap().framed_write(&mut wire).unwrap();
+            let mut rx_opt = None;
+            CompressedTileStream::read_from_stream(&mut wire.as_slice(), |s| {
+                rx_opt = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let stream = rx_opt.unwrap();
+            let header = stream.header.clone();
+            let tiles: Vec<CompressedTile> = stream
+                .tiles
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            let (tx, rx) = crossbeam_channel::unbounded();
+            for t in &tiles {
+                tx.send(Ok(t.clone())).unwrap();
+            }
+            drop(tx);
+            let validated =
+                ValidatedTileStream::new(CompressedTileStream { header, tiles: rx }).unwrap();
+            if !validated.copy_rects().is_empty() {
+                apply_copy_rects_in_place(canvas, meta.stride as usize, validated.copy_rects());
+            }
+            decompress_and_unfilter_streaming(validated, decomp, canvas, cli).unwrap();
+            tiles
+        };
+
+        // 1. All-solid frames (Xrgb with garbage X bytes, Argb opaque, Argb translucent):
+        //    MUST allocate 0 ServerTileCache and 0 ClientTileCache slots!
+        let width = 512usize;
+        let height = 512usize;
+        let stride = width * 4;
+        let len = height * stride;
+        let mut srv = ServerTileCache::new();
+        let mut cli = ClientTileCache::new();
+        let mut shadow = Vec::new();
+
+        for (fmt, px, garbage_x) in [
+            (BufferFormat::Xrgb8888, [0x11, 0x22, 0x33, 0xFF], true),
+            (BufferFormat::Argb8888, [0x44, 0x55, 0x66, 0xFF], false),
+            (BufferFormat::Argb8888, [0x77, 0x88, 0x99, 0x80], false),
+        ] {
+            let meta = BufferMetadata {
+                width: width as i32,
+                height: height as i32,
+                stride: stride as i32,
+                format: fmt,
+            };
+            let mut frame = vec![0u8; len];
+            for (i, dst) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *dst = [
+                    px[0],
+                    px[1],
+                    px[2],
+                    if garbage_x { (i * 19) as u8 } else { px[3] },
+                ];
+            }
+            let (tiles, out) = run_full(
+                &frame,
+                meta,
+                CompressionMode::Lossless,
+                Some(&mut shadow),
+                Some(&mut srv),
+                Some(&mut cli),
+                compressor,
+                decompressor,
+            );
+            assert_eq!(srv.occupied_slots(), 0, "solid frame polluted server cache");
+            assert_eq!(cli.occupied_slots(), 0, "solid frame polluted client cache");
+            assert_eq!(tiles.len(), 4);
+            for t in &tiles {
+                assert!(t.cache_put.is_none());
+                assert_eq!(t.payload, TilePayload::Leaf(LeafPayload::Solid(px)));
+            }
+            assert_canvas_matches_frame(&out, &frame, meta, 0xA5);
+        }
+
+        // 2. Mixed 512x512 frame:
+        //    - (0,0) 256x256: wholly solid -> 0 cache slots
+        //    - (256,0) 256x256: 2 solid quadrants + 2 complex quadrants -> 1 cache slot, hits on return
+        //    - (0,256) 256x256: all 4 complex quadrants -> 1 cache slot, hits on return
+        //    - (256,256) 256x256: wholly solid -> 0 cache slots
+        let meta_xrgb = BufferMetadata {
+            width: 512,
+            height: 512,
+            stride: 512 * 4,
+            format: BufferFormat::Xrgb8888,
+        };
+        let mut mixed = vec![0u8; len];
+        for px in mixed.as_chunks_mut::<4>().0 {
+            *px = [0x10, 0x20, 0x30, 0xFF];
+        }
+        fill_ui_text(&mut mixed, 512, tr(256, 0, 128, 128), false);
+        fill_smooth_photo(&mut mixed, 512, tr(384, 128, 128, 128), 0xFF);
+        fill_ui_text(&mut mixed, 512, tr(0, 256, 256, 256), false);
+
+        let (tiles_m1, mut canvas) = run_full(
+            &mixed,
+            meta_xrgb,
+            CompressionMode::Lossless,
+            Some(&mut shadow),
+            Some(&mut srv),
+            Some(&mut cli),
+            compressor,
+            decompressor,
+        );
+        assert_eq!(
+            srv.occupied_slots(),
+            2,
+            "only the 2 non-solid tiles should cache"
+        );
+        assert_eq!(cli.occupied_slots(), 2);
+        let n_solid = tiles_m1
+            .iter()
+            .filter(|t| matches!(t.payload, TilePayload::Leaf(LeafPayload::Solid(_))))
+            .count();
+        assert_eq!(n_solid, 2);
+        assert_canvas_matches_frame(&canvas, &mixed, meta_xrgb, 0xA5);
+
+        // Switch to solid screen (0 slots added), then back to `mixed`:
+        // the 2 non-solid tiles hit, the 2 solid tiles emit Solid without touching cache!
+        let solid_b = [0xEEu8, 0xDD, 0xCC, 0xFF].repeat(512 * 512);
+        let tiles_b = run_inc(
+            &solid_b,
+            meta_xrgb,
+            CompressionMode::Lossless,
+            &mut shadow,
+            Some(&mut srv),
+            Some(&mut cli),
+            &mut canvas,
+            compressor,
+            decompressor,
+        );
+        assert!(tiles_b.iter().all(|t| t.cache_put.is_none()
+            && matches!(t.payload, TilePayload::Leaf(LeafPayload::Solid(_)))));
+        assert_eq!(srv.occupied_slots(), 2);
+        assert_canvas_matches_frame(&canvas, &solid_b, meta_xrgb, 0xA5);
+
+        let tiles_ret = run_inc(
+            &mixed,
+            meta_xrgb,
+            CompressionMode::Lossless,
+            &mut shadow,
+            Some(&mut srv),
+            Some(&mut cli),
+            &mut canvas,
+            compressor,
+            decompressor,
+        );
+        let ret_hits = tiles_ret
+            .iter()
+            .filter(|t| matches!(t.payload, TilePayload::CacheHit(_)))
+            .count();
+        let ret_solids = tiles_ret
+            .iter()
+            .filter(|t| matches!(t.payload, TilePayload::Leaf(LeafPayload::Solid(_))))
+            .count();
+        assert_eq!(ret_hits, 2, "both complex + mixed 256x256 tiles must hit");
+        assert_eq!(ret_solids, 2, "both solid 256x256 tiles must emit Solid");
+        assert_eq!(srv.occupied_slots(), 2);
+        assert_canvas_matches_frame(&canvas, &mixed, meta_xrgb, 0xA5);
+
+        // Partial incremental update turning one quadrant of (0,256) solid:
+        // emits Solid with cache_put = None and does not allocate a cache slot.
+        let mut partial = mixed.clone();
+        for y in 256..384 {
+            for x in 0..128 {
+                let off = (y * 512 + x) * 4;
+                partial[off..off + 4].copy_from_slice(&[0x55, 0x66, 0x77, 0xFF]);
+            }
+        }
+        let tiles_part = run_inc(
+            &partial,
+            meta_xrgb,
+            CompressionMode::Lossless,
+            &mut shadow,
+            Some(&mut srv),
+            Some(&mut cli),
+            &mut canvas,
+            compressor,
+            decompressor,
+        );
+        assert_eq!(tiles_part.len(), 1);
+        assert!(tiles_part[0].cache_put.is_none());
+        assert_eq!(
+            tiles_part[0].payload,
+            TilePayload::Leaf(LeafPayload::Solid([0x55, 0x66, 0x77, 0xFF]))
+        );
+        assert_eq!(srv.occupied_slots(), 2);
+        assert_canvas_matches_frame(&canvas, &partial, meta_xrgb, 0xA5);
+
+        // 3. Argb8888 all-opaque & mixed opaque/translucent bit-exact roundtrips
+        //    across Lossless & Hybrid, full-frame (cold-fill, warm 2-pass,
+        //    no-cache w/ shadow, no-cache w/o shadow), and incremental.
+        let meta_argb = BufferMetadata {
+            width: 512,
+            height: 512,
+            stride: 512 * 4,
+            format: BufferFormat::Argb8888,
+        };
+        let mut argb_opaque = vec![0u8; len];
+        fill_ui_text(&mut argb_opaque, 512, tr(0, 0, 256, 256), false);
+        fill_smooth_photo(&mut argb_opaque, 512, tr(256, 0, 256, 256), 0xFF);
+        fill_ui_text(&mut argb_opaque, 512, tr(0, 256, 128, 128), false);
+        fill_smooth_photo(&mut argb_opaque, 512, tr(128, 256, 128, 128), 0xFF);
+        fill_smooth_photo(&mut argb_opaque, 512, tr(0, 384, 256, 128), 0xFF);
+        for y in 256..512 {
+            for x in 256..512 {
+                let off = (y * 512 + x) * 4;
+                argb_opaque[off..off + 4].copy_from_slice(&[0x22, 0x33, 0x44, 0xFF]);
+            }
+        }
+        for px in argb_opaque.as_chunks_mut::<4>().0 {
+            px[3] = 0xFF;
+        }
+
+        // Mixed translucent Argb8888: solid translucent, single alpha=0xFE pixel,
+        // translucent gradient photo, and opaque text quadrants in the same frame!
+        let mut argb_mixed = argb_opaque.clone();
+        argb_mixed[(127 * 512 + 127) * 4 + 3] = 0xFE;
+        fill_smooth_photo(&mut argb_mixed, 512, tr(256, 0, 128, 128), 0xA0);
+        for y in 256..384 {
+            for x in 0..128 {
+                let off = (y * 512 + x) * 4;
+                argb_mixed[off..off + 4].copy_from_slice(&[0x12, 0x34, 0x56, 0x80]);
+            }
+        }
+        for y in 256..512 {
+            for x in 256..512 {
+                let off = (y * 512 + x) * 4;
+                argb_mixed[off..off + 4].copy_from_slice(&[0x99, 0xAA, 0xBB, 0x80]);
+            }
+        }
+
+        let hybrid = CompressionMode::Hybrid {
+            quality: 85,
+            subsamp: JpegSubsamp::Sub420,
+        };
+
+        for mode in [CompressionMode::Lossless, hybrid] {
+            let mut srv_a = ServerTileCache::new();
+            let mut cli_a = ClientTileCache::new();
+            let mut sh_a = Vec::new();
+
+            // (a) Cold-fill opaque Argb8888: verify omitted alpha on wire + exact alpha=0xFF decode.
+            let (t_opq, out_opq) = run_full(
+                &argb_opaque,
+                meta_argb,
+                mode,
+                Some(&mut sh_a),
+                Some(&mut srv_a),
+                Some(&mut cli_a),
+                compressor,
+                decompressor,
+            );
+            for t in &t_opq {
+                let check_leaf = |leaf: &LeafPayload| match leaf {
+                    LeafPayload::Solid(px) => assert_eq!(px[3], 0xFF),
+                    LeafPayload::Palette { has_alpha, .. } => assert!(!has_alpha),
+                    LeafPayload::AosZstd { alpha, .. } | LeafPayload::Jpeg { alpha, .. } => {
+                        assert_eq!(*alpha, AlphaChannel::Omitted);
+                    },
+                };
+                match &t.payload {
+                    TilePayload::Leaf(l) => check_leaf(l),
+                    TilePayload::Split(subs) => {
+                        for s in subs {
+                            check_leaf(&s.payload);
+                        }
+                    },
+                    TilePayload::CacheHit(_) => {},
+                }
+            }
+            if mode == CompressionMode::Lossless {
+                assert_eq!(out_opq, argb_opaque);
+            } else {
+                assert!(out_opq.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF));
+            }
+
+            // (b) Warm 2-pass mixed translucent Argb8888.
+            let (_, out_mix) = run_full(
+                &argb_mixed,
+                meta_argb,
+                mode,
+                Some(&mut sh_a),
+                Some(&mut srv_a),
+                Some(&mut cli_a),
+                compressor,
+                decompressor,
+            );
+            if mode == CompressionMode::Lossless {
+                assert_eq!(out_mix, argb_mixed);
+            } else {
+                for (got, exp) in out_mix
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(argb_mixed.as_chunks::<4>().0.iter())
+                {
+                    assert_eq!(got[3], exp[3], "Hybrid Argb alpha mismatch");
+                }
+            }
+
+            // (c) Incremental transition mixed -> opaque -> mixed.
+            let mut canv_a = out_mix;
+            run_inc(
+                &argb_opaque,
+                meta_argb,
+                mode,
+                &mut sh_a,
+                Some(&mut srv_a),
+                Some(&mut cli_a),
+                &mut canv_a,
+                compressor,
+                decompressor,
+            );
+            if mode == CompressionMode::Lossless {
+                assert_eq!(canv_a, argb_opaque);
+            } else {
+                assert!(canv_a.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF));
+            }
+            run_inc(
+                &argb_mixed,
+                meta_argb,
+                mode,
+                &mut sh_a,
+                Some(&mut srv_a),
+                Some(&mut cli_a),
+                &mut canv_a,
+                compressor,
+                decompressor,
+            );
+            if mode == CompressionMode::Lossless {
+                assert_eq!(canv_a, argb_mixed);
+            } else {
+                for (got, exp) in canv_a
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(argb_mixed.as_chunks::<4>().0.iter())
+                {
+                    assert_eq!(got[3], exp[3]);
+                }
+            }
+
+            // (d) No-cache with shadow (`copy_and_scan_rect_to_shadow`) and without shadow.
+            let mut sh_nc = Vec::new();
+            let (_, out_nc_sh) = run_full(
+                &argb_opaque,
+                meta_argb,
+                mode,
+                Some(&mut sh_nc),
+                None,
+                None,
+                compressor,
+                decompressor,
+            );
+            let (_, out_nc_mix) = run_full(
+                &argb_mixed,
+                meta_argb,
+                mode,
+                Some(&mut sh_nc),
+                None,
+                None,
+                compressor,
+                decompressor,
+            );
+            let (_, out_nc_nosh) = run_full(
+                &argb_mixed,
+                meta_argb,
+                mode,
+                None,
+                None,
+                None,
+                compressor,
+                decompressor,
+            );
+            if mode == CompressionMode::Lossless {
+                assert_eq!(out_nc_sh, argb_opaque);
+                assert_eq!(out_nc_mix, argb_mixed);
+                assert_eq!(out_nc_nosh, argb_mixed);
+            } else {
+                assert!(out_nc_sh.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF));
+                for (got, exp) in out_nc_mix
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(argb_mixed.as_chunks::<4>().0.iter())
+                {
+                    assert_eq!(got[3], exp[3]);
+                }
+                for (got, exp) in out_nc_nosh
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(argb_mixed.as_chunks::<4>().0.iter())
+                {
+                    assert_eq!(got[3], exp[3]);
+                }
+            }
+        }
     });
 }

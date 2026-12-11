@@ -108,6 +108,19 @@ impl RowDiffKernel for Kernel {
     }
 
     #[inline(always)]
+    unsafe fn copy_and_scan_row<const HAS_ALPHA: bool>(
+        self,
+        src: *const u8,
+        dst: *mut u8,
+        n_px: usize,
+        first_word: u32,
+    ) -> (bool, bool) {
+        // SAFETY: NEON is architecturally mandatory on AArch64 and caller upholds
+        // `src`/`dst` non-overlapping bounds.
+        unsafe { simd_bytes::copy_and_scan_row::<NeonBytes, HAS_ALPHA>(src, dst, n_px, first_word) }
+    }
+
+    #[inline(always)]
     fn fence_stream(self) {}
 }
 
