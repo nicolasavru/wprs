@@ -561,8 +561,18 @@ fn read_exact_vec_with_cap<R: Read>(
     Ok(buf)
 }
 
+/// Reads an exact known `len` bytes from `stream` into an exact-capacity
+/// `Vec<u8>` without zero-filling or reallocating.
+///
+/// Callers must enforce a tight per-tile upper bound on `len` before calling
+/// (for unbounded lengths from untrusted streams, use `read_exact_vec_capped`).
+fn read_exact_vec<R: Read>(stream: &mut R, len: usize) -> Result<Vec<u8>> {
+    read_exact_vec_with_cap(stream, len, len)
+}
+
 /// Reads an exact known `len` bytes from `stream`, capping initial capacity so
-/// truncated streams cannot trigger oversized pre-allocations.
+/// truncated streams with unbounded length headers cannot trigger oversized
+/// pre-allocations.
 fn read_exact_vec_capped<R: Read>(stream: &mut R, len: usize) -> Result<Vec<u8>> {
     read_exact_vec_with_cap(stream, len, len.min(TILE_PIXELS))
 }
@@ -574,7 +584,7 @@ fn read_bounded_vec<R: Read>(stream: &mut R, max_len: usize) -> Result<Vec<u8>> 
     if len > max_len {
         bail!("framed payload length {len} exceeds maximum {max_len}");
     }
-    read_exact_vec_capped(stream, len)
+    read_exact_vec(stream, len)
 }
 
 /// Reads a `u32`-length-prefixed byte vector requiring `len == expected_len`
@@ -588,7 +598,7 @@ fn read_exact_len_vec<R: Read>(
     if len != expected_len {
         bail!("{label} len {len} != expected {expected_len}");
     }
-    read_exact_vec_capped(stream, len)
+    read_exact_vec(stream, len)
 }
 
 pub trait Framed: Sized {
@@ -1847,8 +1857,7 @@ impl LeafPayload {
                 }
                 let n_colors = usize::from(n_colors_minus_2) + 2;
                 let entry_bytes = if pal_alpha { 4 } else { 3 };
-                let palette =
-                    read_exact_vec_capped(stream, n_colors * entry_bytes).location(loc!())?;
+                let palette = read_exact_vec(stream, n_colors * entry_bytes).location(loc!())?;
                 let expected_len = packed_palette_indices_len(pixels, n_colors);
                 let data = EncodedBytes::read_framed(expected_len, stream).location(loc!())?;
                 Ok(Self::Palette {
@@ -1859,7 +1868,7 @@ impl LeafPayload {
             },
             PayloadTag::AosOpaque | PayloadTag::AosAlpha => {
                 let pred_len = (rect.h as usize).div_ceil(4);
-                let predictors = read_exact_vec_capped(stream, pred_len).location(loc!())?;
+                let predictors = read_exact_vec(stream, pred_len).location(loc!())?;
                 let color = EncodedBytes::read_framed(pixels * 3, stream).location(loc!())?;
                 let alpha = if tag.has_alpha() {
                     AlphaChannel::read_framed(pixels, stream).location(loc!())?

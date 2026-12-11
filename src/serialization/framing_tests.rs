@@ -1864,3 +1864,290 @@ fn test_streaming_compressed_tiles_interleave_and_invalid_marker() {
     assert_eq!(bad_items[0].as_ref().unwrap(), &tile0);
     assert!(bad_items[1].is_err());
 }
+
+fn assert_tile_exact_capacity(tile: &CompressedTile) {
+    match &tile.payload {
+        TilePayload::Leaf(LeafPayload::AosZstd {
+            predictors,
+            color,
+            alpha,
+        }) => {
+            assert_eq!(predictors.capacity(), predictors.len());
+            match color {
+                EncodedBytes::Zstd(v) | EncodedBytes::Uncompressed(v) => {
+                    assert_eq!(v.capacity(), v.len());
+                },
+            }
+            match alpha {
+                AlphaChannel::Omitted | AlphaChannel::Constant(_) => {},
+                AlphaChannel::Zstd(v) | AlphaChannel::Uncompressed(v) => {
+                    assert_eq!(v.capacity(), v.len());
+                },
+            }
+        },
+        TilePayload::Leaf(LeafPayload::Jpeg { data, alpha }) => {
+            assert_eq!(data.capacity(), data.len());
+            match alpha {
+                AlphaChannel::Omitted | AlphaChannel::Constant(_) => {},
+                AlphaChannel::Zstd(v) | AlphaChannel::Uncompressed(v) => {
+                    assert_eq!(v.capacity(), v.len());
+                },
+            }
+        },
+        TilePayload::Leaf(LeafPayload::Palette { palette, data, .. }) => {
+            assert_eq!(palette.capacity(), palette.len());
+            match data {
+                EncodedBytes::Zstd(v) | EncodedBytes::Uncompressed(v) => {
+                    assert_eq!(v.capacity(), v.len());
+                },
+            }
+        },
+        other => panic!("unexpected payload in exact-capacity test: {other:?}"),
+    }
+}
+
+fn exact_capacity_test_tiles() -> (TileRect, Vec<(CompressedTile, bool)>) {
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 256,
+        h: 256,
+    };
+    let tiles = vec![
+        (
+            CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::Leaf(LeafPayload::AosZstd {
+                    predictors: vec![3; 64],
+                    color: EncodedBytes::Zstd(vec![0x11; 65_537]),
+                    alpha: AlphaChannel::Omitted,
+                }),
+            },
+            false,
+        ),
+        (
+            CompressedTile {
+                tile_idx: 0,
+                cache_put: Some(CachePut::small(7)),
+                payload: TilePayload::Leaf(LeafPayload::AosZstd {
+                    predictors: vec![1; 64],
+                    color: EncodedBytes::Zstd(vec![0x44; 160_000]),
+                    alpha: AlphaChannel::Zstd(vec![0x55; 65_600]),
+                }),
+            },
+            true,
+        ),
+        (
+            CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::Leaf(LeafPayload::AosZstd {
+                    predictors: vec![2; 64],
+                    color: EncodedBytes::Uncompressed(vec![0x22; TILE_PIXELS * 3]),
+                    alpha: AlphaChannel::Uncompressed(vec![0x66; TILE_PIXELS]),
+                }),
+            },
+            true,
+        ),
+        (
+            CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                    data: vec![0x33; 180_000],
+                    alpha: AlphaChannel::Omitted,
+                }),
+            },
+            false,
+        ),
+        (
+            CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::Leaf(LeafPayload::Palette {
+                    has_alpha: false,
+                    palette: vec![0x77; 256 * 3],
+                    data: EncodedBytes::Uncompressed(vec![0x88; TILE_PIXELS]),
+                }),
+            },
+            false,
+        ),
+    ];
+    (rect, tiles)
+}
+
+#[test]
+fn test_read_exact_bounded_capacity_and_untrusted_cap() {
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        max_chunk: usize,
+    }
+
+    impl Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let rem = self.data.len() - self.pos;
+            if rem == 0 {
+                return Ok(0);
+            }
+            let n = rem.min(buf.len()).min(self.max_chunk);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    let lengths = [
+        0usize,
+        1,
+        100,
+        TILE_PIXELS,
+        TILE_PIXELS + 1,
+        131_073,
+        TILE_PIXELS * 3,
+    ];
+    for len in lengths {
+        let payload: Vec<u8> = (0..len)
+            .map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8)
+            .collect();
+        let max_chunk = if len <= 100 { 13 } else { 1000 };
+
+        let mut reader = ChunkedReader {
+            data: &payload,
+            pos: 0,
+            max_chunk,
+        };
+        let decoded = read_exact_vec(&mut reader, len).unwrap();
+        assert_eq!(decoded, payload);
+        assert_eq!(
+            decoded.capacity(),
+            decoded.len(),
+            "expected exact capacity for len={len}"
+        );
+
+        // Exact-slice fast path also preserves exact capacity.
+        let mut slice = payload.as_slice();
+        let decoded_slice = read_exact_vec(&mut slice, len).unwrap();
+        assert_eq!(decoded_slice, payload);
+        assert_eq!(decoded_slice.capacity(), decoded_slice.len());
+
+        if len > 0 {
+            let mut short_bounded = ChunkedReader {
+                data: &payload[..len - 1],
+                pos: 0,
+                max_chunk,
+            };
+            assert!(read_exact_vec(&mut short_bounded, len).is_err());
+
+            let mut short_capped = ChunkedReader {
+                data: &payload[..len - 1],
+                pos: 0,
+                max_chunk,
+            };
+            assert!(read_exact_vec_capped(&mut short_capped, len).is_err());
+        }
+    }
+
+    let (rect, tiles) = exact_capacity_test_tiles();
+    for (tile, has_alpha) in &tiles {
+        let mut wire = Vec::new();
+        tile.write_framed(rect, *has_alpha, &mut wire).unwrap();
+
+        // Multi-chunk reader (1000 B chunks) exercises repeated `read_to_end`
+        // reads without over-allocating or doubling capacity beyond `len`.
+        let mut reader = ChunkedReader {
+            data: &wire,
+            pos: 0,
+            max_chunk: 1000,
+        };
+        let decoded = CompressedTile::read_framed(&[rect], *has_alpha, &mut reader).unwrap();
+        assert_eq!(decoded, *tile);
+        assert_tile_exact_capacity(&decoded);
+
+        // Truncated stream (1 byte short) must return an error.
+        let mut short_reader = ChunkedReader {
+            data: &wire[..wire.len() - 1],
+            pos: 0,
+            max_chunk: 1000,
+        };
+        assert!(CompressedTile::read_framed(&[rect], *has_alpha, &mut short_reader).is_err());
+    }
+
+    // Unbounded `Vec::<u8>::framed_read` keeps `TILE_PIXELS` initial-cap
+    // protection against huge forged lengths on truncated streams.
+    for forged_len in [0x4000_0000u32, u32::MAX] {
+        let mut forged = Vec::new();
+        forged_len.framed_write(&mut forged).unwrap();
+        forged.extend_from_slice(&[1, 2, 3, 4]);
+        assert!(Vec::<u8>::framed_read(&mut forged.as_slice()).is_err());
+    }
+
+    // Valid > TILE_PIXELS payloads still round-trip through `Vec::<u8>::framed_read`.
+    let large = vec![0xA5u8; TILE_PIXELS + 4096];
+    let mut wire = Vec::new();
+    large.framed_write(&mut wire).unwrap();
+    let mut reader = ChunkedReader {
+        data: &wire,
+        pos: 0,
+        max_chunk: 1000,
+    };
+    assert_eq!(Vec::<u8>::framed_read(&mut reader).unwrap(), large);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_read_exact_bounded_capacity_unix_stream() {
+    use std::io::BufReader;
+    use std::os::unix::net::UnixStream;
+    use std::thread;
+
+    let lengths = [
+        0usize,
+        1,
+        100,
+        TILE_PIXELS,
+        TILE_PIXELS + 1,
+        131_073,
+        TILE_PIXELS * 3,
+    ];
+    let (rect, tiles) = exact_capacity_test_tiles();
+    let expected_payloads: Vec<Vec<u8>> = lengths
+        .iter()
+        .map(|&len| {
+            (0..len)
+                .map(|i| (i.wrapping_mul(17) ^ (i >> 7)) as u8)
+                .collect()
+        })
+        .collect();
+    let writer_payloads = expected_payloads.clone();
+    let writer_tiles = tiles.clone();
+
+    let (mut tx, rx) = UnixStream::pair().unwrap();
+    let writer = thread::spawn(move || {
+        for payload in &writer_payloads {
+            tx.write_all(payload).unwrap();
+        }
+        for (tile, has_alpha) in &writer_tiles {
+            tile.write_framed(rect, *has_alpha, &mut tx).unwrap();
+        }
+    });
+
+    let mut reader = BufReader::with_capacity(256 * 1024, rx);
+    for expected in &expected_payloads {
+        let decoded = read_exact_vec(&mut reader, expected.len()).unwrap();
+        assert_eq!(decoded, *expected);
+        assert_eq!(
+            decoded.capacity(),
+            decoded.len(),
+            "expected exact capacity over BufReader<UnixStream> for len={}",
+            expected.len()
+        );
+    }
+    for (tile, has_alpha) in &tiles {
+        let decoded = CompressedTile::read_framed(&[rect], *has_alpha, &mut reader).unwrap();
+        assert_eq!(decoded, *tile);
+        assert_tile_exact_capacity(&decoded);
+    }
+    writer.join().unwrap();
+}
