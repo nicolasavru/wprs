@@ -640,10 +640,11 @@ impl WprsServerState {
         &mut self,
         event: KeyboardShortcutsInhibitEvent,
     ) {
+        let session_locked = self.is_session_locked();
         if let Some((resource, active)) = self
             .keyboard_shortcuts_inhibit_state
             .registry
-            .on_host_event(event, false)
+            .on_host_event(event, session_locked)
             && resource.is_alive()
         {
             if active {
@@ -749,10 +750,16 @@ impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for WprsServerState {
                     .allocate_inhibitor_handle();
                 let resource =
                     data_init.init(id, KeyboardShortcutsInhibitorResourceData::live(handle));
+                let session_locked = state.is_session_locked();
                 let outcome = state
                     .keyboard_shortcuts_inhibit_state
                     .registry
-                    .insert_allocated_inhibitor(handle, client_surface, resource.clone(), false)
+                    .insert_allocated_inhibitor(
+                        handle,
+                        client_surface,
+                        resource.clone(),
+                        session_locked,
+                    )
                     .expect("Surface shortcut inhibitor availability was just verified.");
                 if outcome.send_inhibit {
                     state.send_keyboard_shortcuts_inhibit(client_surface, true);

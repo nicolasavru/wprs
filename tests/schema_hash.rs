@@ -675,4 +675,97 @@ pub struct ObjectCompressor {
 
         _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn live_serialization_tree_has_zero_feature_cfg_gates() {
+        use quote::ToTokens;
+        use syn::Attribute;
+        use syn::Fields;
+        use syn::Item;
+
+        fn assert_no_feature_cfg(attrs: &[Attribute], context: &str) {
+            for attr in attrs {
+                let path = attr.path();
+                if path.is_ident("cfg") || path.is_ident("cfg_attr") {
+                    let tokens = attr.meta.to_token_stream().to_string();
+                    assert!(
+                        !tokens.contains("feature"),
+                        "{context} must not carry feature-gated attribute `{tokens}` so SERIALIZATION_TREE_HASH stays identical across all Cargo feature combinations"
+                    );
+                }
+            }
+        }
+
+        fn check_fields(fields: &Fields, context: &str) {
+            match fields {
+                Fields::Named(named) => {
+                    for f in &named.named {
+                        let name = f
+                            .ident
+                            .as_ref()
+                            .map_or_else(|| "_".to_string(), ToString::to_string);
+                        assert_no_feature_cfg(&f.attrs, &format!("{context}::{name}"));
+                    }
+                },
+                Fields::Unnamed(unnamed) => {
+                    for (idx, f) in unnamed.unnamed.iter().enumerate() {
+                        assert_no_feature_cfg(&f.attrs, &format!("{context}::{idx}"));
+                    }
+                },
+                Fields::Unit => {},
+            }
+        }
+
+        fn check_items(items: &[Item], rel_path: &str) {
+            for item in items {
+                match item {
+                    Item::Struct(s) => {
+                        let ctx = format!("src/serialization/{rel_path}::{}", s.ident);
+                        assert_no_feature_cfg(&s.attrs, &ctx);
+                        check_fields(&s.fields, &ctx);
+                    },
+                    Item::Enum(e) => {
+                        let ctx = format!("src/serialization/{rel_path}::{}", e.ident);
+                        assert_no_feature_cfg(&e.attrs, &ctx);
+                        for v in &e.variants {
+                            let vctx = format!("{ctx}::{}", v.ident);
+                            assert_no_feature_cfg(&v.attrs, &vctx);
+                            check_fields(&v.fields, &vctx);
+                        }
+                    },
+                    Item::Type(t) => {
+                        let ctx = format!("src/serialization/{rel_path}::{}", t.ident);
+                        assert_no_feature_cfg(&t.attrs, &ctx);
+                    },
+                    Item::Const(c) => {
+                        let ctx = format!("src/serialization/{rel_path}::{}", c.ident);
+                        assert_no_feature_cfg(&c.attrs, &ctx);
+                    },
+                    Item::Mod(m) => {
+                        if let Some((_, inner)) = &m.content {
+                            let child = format!("{rel_path}::{}", m.ident);
+                            check_items(inner, &child);
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let files =
+            schema_hash::collect_serialization_files(&manifest_dir.join("src/serialization"))
+                .expect("production serialization files must be discoverable");
+        for (rel_path, full_path) in files {
+            let source = fs::read_to_string(&full_path)
+                .unwrap_or_else(|err| panic!("failed to read {}: {err}", full_path.display()));
+            assert!(
+                !source.contains("\"dbus\""),
+                "src/serialization/{rel_path} must not reference feature \"dbus\""
+            );
+            let parsed = syn::parse_file(&source)
+                .unwrap_or_else(|err| panic!("failed to parse {rel_path}: {err}"));
+            check_items(&parsed.items, &rel_path);
+        }
+    }
 }

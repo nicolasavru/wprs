@@ -24,6 +24,10 @@ use crate::serialization::wayland::SystemBellRequest;
 impl WprsClientState {
     #[instrument(skip_all, level = "debug")]
     pub(super) fn handle_system_bell(&mut self, request: SystemBellRequest) -> Result<()> {
+        if self.is_session_locked() {
+            debug!("Suppressing xdg_system_bell_v1.ring while session-locked.");
+            return Ok(());
+        }
         let Some(system_bell) = self.globals.system_bell.as_ref() else {
             return Ok(());
         };

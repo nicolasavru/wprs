@@ -33,6 +33,10 @@ impl XdgSystemBellHandler for WprsServerState {
             debug!("Suppressing xdg_system_bell_v1.ring while detached.");
             return;
         };
+        if session.session_locked {
+            debug!("Suppressing xdg_system_bell_v1.ring while session-locked.");
+            return;
+        }
         let client_surface = match surface {
             None => None,
             Some(wl_surface) => {

@@ -430,6 +430,9 @@ impl WprsServerState {
             warn!("Ignoring relative pointer motion event with non-finite floats.");
             return Ok(());
         }
+        if self.session_ref().session_locked {
+            return Ok(());
+        }
         let pointer = self.seat.get_pointer().location(loc!())?;
         let Some(focused) = pointer.current_focus().filter(Resource::is_alive) else {
             return Ok(());
@@ -541,6 +544,9 @@ impl WprsServerState {
             PointerGestureEventKind::SwipeBegin { serial, fingers }
             | PointerGestureEventKind::PinchBegin { serial, fingers }
             | PointerGestureEventKind::HoldBegin { serial, fingers } => {
+                if self.session_ref().session_locked {
+                    return Ok(());
+                }
                 let res = self
                     .object_client_surface_from_id(&event.surface_id)
                     .map_err(|err| match err {
@@ -1895,7 +1901,7 @@ impl WprsServerState {
         mime_type: String,
         fd: OwnedFd,
     ) {
-        if !self.is_connected() {
+        if !self.is_connected() || self.session_ref().session_locked {
             return;
         }
         if !self.data_device_state.selection.matches_peer_read(
@@ -1926,7 +1932,7 @@ impl WprsServerState {
         mime_type: String,
         fd: OwnedFd,
     ) {
-        if !self.is_connected() {
+        if !self.is_connected() || self.session_ref().session_locked {
             return;
         }
         let transfer_id = self.data_device_state.selection.allocate_transfer_id();
@@ -1960,10 +1966,11 @@ impl WprsServerState {
                 mime_type,
             } => {
                 let writer = self.serializer.writer().into_inner();
+                let locked = self.session_ref().session_locked;
                 let source = self
                     .data_device_state
                     .selection
-                    .local_handle_for_read(kind, selection_id, &mime_type, false)
+                    .local_handle_for_read(kind, selection_id, &mime_type, locked)
                     .filter(|source| source.is_alive())
                     .cloned();
                 let Some(source) = source else {
@@ -2008,6 +2015,9 @@ impl WprsServerState {
                     });
             },
             SelectionMessage::Data { transfer_id, chunk } => {
+                if self.session_ref().session_locked {
+                    return Ok(());
+                }
                 self.pipe_pump.push_chunk(transfer_id, chunk);
             },
         }
@@ -2029,6 +2039,13 @@ impl WprsServerState {
                 transfer_id,
             }) => {
                 let writer = self.serializer.writer().into_inner();
+                if self.session_ref().session_locked {
+                    _ = writer.send(SendType::Object(Request::Data(DataRequest::TransferData(
+                        transfer_id,
+                        DataToTransfer::empty_eof(),
+                    ))));
+                    return Ok(());
+                }
                 let (recv_fd, send_fd) = match pipe_pump::create_nonblocking_read_pipe() {
                     Ok(fds) => fds,
                     Err(err) => {
@@ -2126,11 +2143,46 @@ impl WprsServerState {
                 self.handle_dnd_drop(offer_id);
             },
             DataEvent::TransferData(transfer_id, data) => {
+                if self.session_ref().session_locked {
+                    return Ok(());
+                }
                 self.pipe_pump.push_chunk(transfer_id, data);
             },
         }
 
         Ok(())
+    }
+
+    fn surface_needs_resume_flush(&self, surface_id: WlSurfaceId) -> bool {
+        self.object_client_surface_from_id(&surface_id)
+            .ok()
+            .is_some_and(|(_, _, surface)| {
+                surface.is_alive()
+                    && compositor::with_states(&surface, |surface_data| {
+                        surface_data
+                            .data_map
+                            .get::<LockedSurfaceState>()
+                            .is_some_and(|locked| {
+                                let tracked = locked.0.lock().unwrap();
+                                tracked.has_committed
+                                    && tracked.dirty
+                                    && tracked.state.buffer.is_some()
+                            })
+                    })
+            })
+    }
+
+    fn resume_surface_if_unpaused(&mut self, surface_id: WlSurfaceId) -> bool {
+        if self.session_ref().is_surface_paused(surface_id) {
+            return false;
+        }
+        if self.surface_needs_resume_flush(surface_id) {
+            self.session_mut().frame_backpressure.defer(surface_id);
+            true
+        } else {
+            self.release_held_frame_callbacks(surface_id);
+            false
+        }
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -2177,30 +2229,8 @@ impl WprsServerState {
             SurfaceEventPayload::Paused(paused) => {
                 let surface_id = surface_event.surface_id;
                 let was_paused = self.session_mut().set_surface_paused(surface_id, paused);
-                if !paused && was_paused {
-                    let needs_flush = self
-                        .object_client_surface_from_id(&surface_id)
-                        .ok()
-                        .is_some_and(|(_, _, surface)| {
-                            surface.is_alive()
-                                && compositor::with_states(&surface, |surface_data| {
-                                    surface_data
-                                        .data_map
-                                        .get::<LockedSurfaceState>()
-                                        .is_some_and(|locked| {
-                                            let tracked = locked.0.lock().unwrap();
-                                            tracked.has_committed
-                                                && tracked.dirty
-                                                && tracked.state.buffer.is_some()
-                                        })
-                                })
-                        });
-                    if needs_flush {
-                        self.session_mut().frame_backpressure.defer(surface_id);
-                        self.flush_deferred_surfaces();
-                    } else {
-                        self.release_held_frame_callbacks(surface_id);
-                    }
+                if !paused && was_paused && self.resume_surface_if_unpaused(surface_id) {
+                    self.flush_deferred_surfaces();
                 }
                 return Ok(());
             },
@@ -2285,6 +2315,37 @@ impl WprsServerState {
     }
 
     #[instrument(skip(self), level = "debug")]
+    fn handle_session_locked(&mut self, locked: bool) -> Result<()> {
+        let was_locked = mem::replace(&mut self.session_mut().session_locked, locked);
+        if locked == was_locked {
+            return Ok(());
+        }
+        info!(locked, "Client session lock state changed.");
+        if locked {
+            self.cancel_active_pointer_gesture();
+            self.cancel_all_touches();
+            self.on_tablet_session_locked();
+            self.pipe_pump.cancel_all(false);
+            self.clear_host_selections();
+            self.cancel_undropped_dnd_source_for_lock();
+            self.activation_manager_state
+                .complete_all_pending_with_fallback();
+            self.deactivate_all_pointer_constraints();
+            self.deactivate_all_keyboard_shortcuts_inhibitors();
+            self.clear_text_input_focus();
+        } else {
+            let mut surface_ids: Vec<WlSurfaceId> = self.object_map.keys().copied().collect();
+            surface_ids.sort_unstable_by_key(|id| id.0);
+            for surface_id in surface_ids {
+                self.resume_surface_if_unpaused(surface_id);
+            }
+            self.flush_deferred_surfaces();
+            self.resync_pointer_constraints();
+        }
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug")]
     pub fn handle_event(&mut self, event: RecvType<Event>) {
         if matches!(event, RecvType::Disconnected) {
             self.end_session();
@@ -2340,6 +2401,7 @@ impl WprsServerState {
             },
             RecvType::Object(Event::FrameAck { seq }) => self.handle_frame_ack(seq),
             RecvType::Object(Event::Heartbeat { seq }) => self.handle_heartbeat(seq),
+            RecvType::Object(Event::SessionLocked(locked)) => self.handle_session_locked(locked),
             RecvType::RawBuffer { .. } => unreachable!(),
         }
         .log_and_ignore(loc!());

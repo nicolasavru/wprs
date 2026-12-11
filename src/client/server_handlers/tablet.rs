@@ -30,6 +30,9 @@ impl WprsClientState {
             warn!("Ignoring invalid TabletRequest from wprsd.");
             return Ok(());
         }
+        if self.is_session_locked() {
+            return Ok(());
+        }
         match request {
             TabletRequest::SetCursor {
                 tool,

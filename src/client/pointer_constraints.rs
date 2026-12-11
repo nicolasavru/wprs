@@ -565,11 +565,11 @@ fn handle_host_constraint_event(
     };
 
     if active {
-        if !state
-            .input
-            .pointer_constraints
-            .on_host_active(data.id, data.pointer_id.clone(), false)
-        {
+        if !state.input.pointer_constraints.on_host_active(
+            data.id,
+            data.pointer_id.clone(),
+            state.is_session_locked(),
+        ) {
             return;
         }
         let event = PointerConstraintEvent::Active { id: data.id };

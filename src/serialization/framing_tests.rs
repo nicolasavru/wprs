@@ -53,7 +53,7 @@ fn test_fixed_width_helpers_roundtrip_and_short_read() {
     assert_eq!(decoded, (0xAA, 0x1234, 0xDEAD_BEEF));
 
     assert!(
-        read_fixed::<7, _, _>(&mut wire[..6].as_ref(), |cur| {
+        read_fixed::<7, _, _>(&mut &wire[..6], |cur| {
             Ok((cur.get_u8(), cur.get_u16(), cur.get_u32()))
         })
         .is_err()

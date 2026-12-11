@@ -3280,3 +3280,133 @@ fn test_wprsd_selection_before_keyboard_enter_missed_leave_and_surface_destructi
         client.data.events,
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_session_locked_clears_host_clipboard_without_clobbering_client_clipboard() {
+    let mut h = DndHarness::new(true);
+    let mut client = h.add_client();
+
+    // Focus client so it receives clipboard and primary selection offers.
+    h.send_event(Event::KeyboardEvent(KeyboardEvent::Enter {
+        serial: 1,
+        surface_id: client.surface_id,
+        keycodes: Vec::new(),
+        keysyms: Vec::new(),
+    }));
+    h.roundtrip(&mut client);
+    h.drain_requests();
+
+    // 1. Host clipboard & primary active -> `SessionLocked(true)` clears both
+    //    and cancels any active pipes.
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Clipboard,
+        selection_id: SelectionId(30),
+        serial: None,
+        mime_types: vec!["text/plain".to_string()],
+    }));
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Primary,
+        selection_id: SelectionId(31),
+        serial: None,
+        mime_types: vec!["text/plain".to_string()],
+    }));
+    h.roundtrip(&mut client);
+    assert!(client.data.last_offer.is_some());
+    assert!(client.data.last_primary_offer.is_some());
+
+    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    h.state.pipe_pump.start_write(TransferId(42), w_fd);
+    assert!(!h.state.pipe_pump.is_empty());
+
+    h.send_event(Event::SessionLocked(true));
+    h.roundtrip(&mut client);
+    assert!(h.state.pipe_pump.is_empty());
+    let mut got = Vec::new();
+    assert_eq!(File::from(r_fd).read_to_end(&mut got).unwrap(), 0);
+    assert!(
+        client
+            .data
+            .events
+            .contains(&RecordedEvent::DeviceSelection(false)),
+        "Host clipboard offer must be cleared on SessionLocked(true).",
+    );
+    assert!(
+        client
+            .data
+            .events
+            .contains(&RecordedEvent::PrimarySelection(false)),
+        "Host primary offer must be cleared on SessionLocked(true).",
+    );
+    client.data.events.clear();
+
+    // Offer arriving while locked is ignored as defense-in-depth.
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Clipboard,
+        selection_id: SelectionId(32),
+        serial: None,
+        mime_types: vec!["text/plain".to_string()],
+    }));
+    h.roundtrip(&mut client);
+    assert!(
+        !client
+            .data
+            .events
+            .contains(&RecordedEvent::DeviceSelection(true)),
+        "Selection Offer arriving while locked must not advertise a host offer.",
+    );
+
+    // 2. Unlock, let the remote client own both clipboard and primary, then
+    //    lock again: client-owned selections must NOT be clobbered or cancelled.
+    h.send_event(Event::SessionLocked(false));
+    h.roundtrip(&mut client);
+
+    let source = client
+        .data
+        .data_device_manager
+        .as_ref()
+        .unwrap()
+        .create_data_source(&client.qh, ());
+    source.offer("text/plain".to_string());
+    client.data_device.set_selection(Some(&source), 1);
+    let primary_source = client
+        .data
+        .primary_manager
+        .as_ref()
+        .unwrap()
+        .create_source(&client.qh, ());
+    primary_source.offer("text/plain".to_string());
+    client
+        .primary_device
+        .set_selection(Some(&primary_source), 1);
+    h.roundtrip(&mut client);
+    client.data.events.clear();
+
+    h.send_event(Event::SessionLocked(true));
+    h.roundtrip(&mut client);
+    assert!(
+        !client.data.events.contains(&RecordedEvent::SourceCancelled),
+        "SessionLocked(true) must not cancel a remote-app-owned clipboard selection.",
+    );
+    assert!(
+        !client
+            .data
+            .events
+            .contains(&RecordedEvent::PrimarySourceCancelled),
+        "SessionLocked(true) must not cancel a remote-app-owned primary selection.",
+    );
+    assert!(
+        !client
+            .data
+            .events
+            .contains(&RecordedEvent::DeviceSelection(false)),
+        "Remote-app-owned clipboard offer must remain intact on SessionLocked(true).",
+    );
+    assert!(
+        !client
+            .data
+            .events
+            .contains(&RecordedEvent::PrimarySelection(false)),
+        "Remote-app-owned primary offer must remain intact on SessionLocked(true).",
+    );
+}

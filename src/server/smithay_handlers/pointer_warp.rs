@@ -46,6 +46,10 @@ impl PointerWarpHandler for WprsServerState {
             debug!("Suppressing wp_pointer_warp_v1.warp_pointer while detached.");
             return;
         };
+        if session.session_locked {
+            debug!("Suppressing wp_pointer_warp_v1.warp_pointer while session-locked.");
+            return;
+        }
         let position = WirePoint::from_smithay(pos);
         if !position.x.is_finite() || !position.y.is_finite() {
             warn!(

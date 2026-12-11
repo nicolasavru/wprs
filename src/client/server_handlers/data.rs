@@ -61,12 +61,13 @@ impl WprsClientState {
                 serial,
                 mime_types,
             } => {
+                let locked = self.is_session_locked();
                 let resolved_serial = self.input.selection_serial(kind, serial);
                 let outcome = self.selection.coordinator.apply_peer_offer(
                     kind,
                     selection_id,
                     mime_types,
-                    false,
+                    locked,
                     |clean_mimes| {
                         let seat_obj = self.input.seat_objects.last()?;
                         let marked = selection::with_echo_marker(clean_mimes);
@@ -160,7 +161,7 @@ impl WprsClientState {
                 let read_fd = self
                     .selection
                     .coordinator
-                    .local_handle_for_read(kind, selection_id, &mime_type, false)
+                    .local_handle_for_read(kind, selection_id, &mime_type, self.is_session_locked())
                     .and_then(|offer| offer.receive(mime_type.clone()));
                 if let Some(read_fd) = read_fd {
                     debug!(
@@ -194,6 +195,7 @@ impl WprsClientState {
                         ?kind,
                         selection_id = selection_id.0,
                         transfer_id = transfer_id.0,
+                        locked = self.is_session_locked(),
                         "Rejecting selection read with immediate EOF."
                     );
                     _ = writer.send(SendType::Object(Event::Selection(SelectionMessage::Data {
@@ -203,6 +205,9 @@ impl WprsClientState {
                 }
             },
             SelectionMessage::Data { transfer_id, chunk } => {
+                if self.is_session_locked() {
+                    return Ok(());
+                }
                 debug!(
                     transfer_id = transfer_id.0,
                     len = chunk.data.len(),
@@ -219,9 +224,10 @@ impl WprsClientState {
     pub(super) fn handle_data(&mut self, data: DataRequest) -> Result<()> {
         match data {
             DataRequest::SourceRequest(DataSourceRequest::StartDrag(start_drag)) => {
-                if self.input.pressed_buttons.is_empty()
-                    && !self.input.touch.has_active_slots()
-                    && !self.tablet.has_active_tool_grab()
+                if self.is_session_locked()
+                    || (self.input.pressed_buttons.is_empty()
+                        && !self.input.touch.has_active_slots()
+                        && !self.tablet.has_active_tool_grab())
                 {
                     debug!(
                         "Cancelling StartDrag {} because no pointer button or touch point is active on host.",
@@ -346,6 +352,9 @@ impl WprsClientState {
                 source_id,
                 attach,
             }) => {
+                if self.is_session_locked() {
+                    return Ok(());
+                }
                 let remote_display = &self.remote_display;
                 self.selection.attach_or_defer_toplevel_drag(
                     source_id,
@@ -376,9 +385,9 @@ impl WprsClientState {
                 transfer_id,
             }) => {
                 let writer = self.serializer.writer().into_inner();
-                let read_fd = self
-                    .selection
-                    .dnd_offer_by_id(offer_id)
+                let read_fd = (!self.is_session_locked())
+                    .then(|| self.selection.dnd_offer_by_id(offer_id))
+                    .flatten()
                     .and_then(|offer| data_offer::receive(offer.inner(), mime_type.clone()).ok())
                     .map(OwnedFd::from);
                 if let Some(read_fd) = read_fd {
@@ -411,6 +420,7 @@ impl WprsClientState {
                     debug!(
                         offer_id,
                         transfer_id = transfer_id.0,
+                        locked = self.is_session_locked(),
                         "Rejecting DnD read with immediate EOF."
                     );
                     _ = writer.send(SendType::Object(Event::Data(DataEvent::TransferData(
@@ -450,6 +460,9 @@ impl WprsClientState {
                 }
             },
             DataRequest::TransferData(transfer_id, data) => {
+                if self.is_session_locked() {
+                    return Ok(());
+                }
                 debug!(
                     transfer_id = transfer_id.0,
                     len = data.data.len(),

@@ -1568,7 +1568,7 @@ impl WprsServerState {
         kind: SelectionKind,
         source: &ClientSelectionSource,
     ) {
-        let suppressed = !self.is_connected();
+        let suppressed = !self.is_connected() || self.is_session_locked();
         if let ClearOutcome::Cleared { outbound_offer, .. } = self
             .data_device_state
             .selection
@@ -1625,7 +1625,7 @@ impl WprsServerState {
             self.active_session()
                 .and_then(|session| session.serial_map.get(serial))
         });
-        let suppressed = !self.is_connected();
+        let suppressed = !self.is_connected() || self.is_session_locked();
 
         match new_source {
             Some(source) => {
@@ -1686,11 +1686,12 @@ impl WprsServerState {
         selection_id: SelectionId,
         mime_types: Vec<String>,
     ) {
+        let locked = self.is_session_locked();
         match self.data_device_state.selection.apply_peer_offer(
             kind,
             selection_id,
             mime_types,
-            false,
+            locked,
             |_| Some(()),
         ) {
             ApplyPeerOutcome::Applied { previous } => {
@@ -1782,17 +1783,21 @@ impl WprsServerState {
             return;
         };
 
-        if !self.is_connected() {
+        let Some(session) = self.active_session() else {
             debug!("denying drag while disconnected from wprsc");
+            self.on_xdg_toplevel_drag_ended(&source);
+            source.cancelled();
+            return;
+        };
+
+        if session.session_locked {
+            debug!("denying drag while session is locked");
             self.on_xdg_toplevel_drag_ended(&source);
             source.cancelled();
             return;
         }
 
-        let Some(host_serial) = self
-            .active_session()
-            .and_then(|session| session.serial_map.get(serial))
-        else {
+        let Some(host_serial) = session.serial_map.get(serial) else {
             warn!("denying drag with unknown serial {serial:?}");
             self.on_xdg_toplevel_drag_ended(&source);
             source.cancelled();
@@ -2132,6 +2137,22 @@ impl WprsServerState {
                 }
             }
             self.on_xdg_toplevel_drag_ended_by_source_id(source_id);
+            if self.data_device_state.active_incoming_dnd.is_none() {
+                self.release_pressed_buttons_and_unset_dnd_grab();
+            }
+        }
+    }
+
+    pub(crate) fn cancel_undropped_dnd_source_for_lock(&mut self) {
+        if let Some(active) = self
+            .data_device_state
+            .active_dnd_source
+            .take_if(|active| !active.dropped)
+        {
+            if source_is_alive(&active.source) {
+                active.source.cancelled();
+            }
+            self.on_xdg_toplevel_drag_ended_by_source_id(active.id);
             if self.data_device_state.active_incoming_dnd.is_none() {
                 self.release_pressed_buttons_and_unset_dnd_grab();
             }

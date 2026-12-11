@@ -124,6 +124,9 @@ use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
 use crate::serialization::wayland::CursorShape;
+use crate::serialization::wayland::DataDestinationEvent;
+use crate::serialization::wayland::DataEvent;
+use crate::serialization::wayland::DataSourceEvent;
 use crate::serialization::wayland::IdleNotifyEvent;
 use crate::serialization::wayland::IdleNotifyKey;
 use crate::serialization::wayland::KeyboardShortcutsInhibitEvent;
@@ -163,6 +166,7 @@ mod pointer_warp;
 pub mod proto_conv;
 mod relative_pointer;
 pub mod server_handlers;
+pub mod session_lock;
 pub mod smithay_handlers;
 mod subsurface;
 mod system_bell;
@@ -211,6 +215,7 @@ use proto_conv::RegionExt;
 use relative_pointer::HostRelativePointer;
 use relative_pointer::HostRelativePointerManager;
 use relative_pointer::RelativePointerFrameState;
+pub use session_lock::SessionLockMonitor;
 use smithay_handlers::FractionalScaleData;
 use smithay_handlers::SubCompositorData;
 use subsurface::RemoteSubSurface;
@@ -462,6 +467,16 @@ impl HostXdgActivation {
         };
         token.destroy();
         true
+    }
+
+    pub(crate) fn cancel_all_pending(&mut self) -> Vec<u64> {
+        let mut cancelled = Vec::with_capacity(self.pending_tokens.len());
+        for (request_id, token) in self.pending_tokens.drain() {
+            token.destroy();
+            cancelled.push(request_id);
+        }
+        cancelled.sort_unstable();
+        cancelled
     }
 
     pub(crate) fn activate(&self, token: String, surface: &WlSurface) {
@@ -1306,6 +1321,7 @@ pub struct WprsClientState {
     buffer_cache: Option<UncompressedBufferData>,
     pub(crate) heartbeat: ClientHeartbeatState,
     timed_out: bool,
+    session_locked: bool,
 
     // Declared LAST so `wl_fixes.destroy_registry`, `wl_fixes.destroy`, and
     // the final `Connection::flush` run strictly after every child proxy,
@@ -1360,6 +1376,7 @@ impl WprsClientState {
                 constants::STALL_TIMEOUT,
             ),
             timed_out: false,
+            session_locked: false,
             _host_registry_teardown: host_registry_teardown,
         };
         let initial_seats: Vec<WlSeat> = state.globals.seat_state.seats().collect();
@@ -1378,7 +1395,66 @@ impl WprsClientState {
     }
 
     pub(crate) fn is_input_suppressed(&mut self, now: Instant) -> bool {
-        self.is_input_stalled(now)
+        self.is_session_locked() || self.is_input_stalled(now)
+    }
+
+    /// Returns whether the host desktop session is currently locked.
+    pub fn is_session_locked(&self) -> bool {
+        self.session_locked
+    }
+
+    /// Updates host lock-screen state, notifying `wprsd` and immediately
+    /// cutting off clipboard/input exposure while locked.
+    pub fn set_session_locked(&mut self, locked: bool) {
+        if self.session_locked == locked {
+            return;
+        }
+        self.session_locked = locked;
+        info!(locked, "Session lock state changed.");
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::SessionLocked(locked)));
+        if locked {
+            self.cancel_all_pointer_gestures();
+            self.cancel_all_touches();
+            self.cancel_all_tablet_focus();
+            self.clear_pending_relative_motion();
+            self.deactivate_pointer_constraints_for_lock();
+            self.on_text_input_session_locked();
+            self.clear_all_host_idle_inhibitors();
+            self.deactivate_keyboard_shortcuts_inhibitors_for_lock();
+            self.pipe_pump.cancel_all(true);
+            if let Some(source_id) = self.selection.take_undropped_dnd_source() {
+                self.input.pressed_buttons.clear();
+                self.serializer.writer().send(SendType::Object(Event::Data(
+                    DataEvent::SourceEvent(DataSourceEvent::DnDCancelled { source_id }),
+                )));
+            }
+            if let Some((offer_id, _)) = self.selection.active_dnd_offer.take() {
+                self.serializer.writer().send(SendType::Object(Event::Data(
+                    DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave { offer_id }),
+                )));
+            }
+            self.selection.dropped_dnd_offers.clear();
+            if let Some(activation) = self.globals.xdg_activation.as_mut() {
+                for request_id in activation.cancel_all_pending() {
+                    self.serializer
+                        .writer()
+                        .send(SendType::Object(Event::ActivationTokenDone {
+                            request_id,
+                            token: None,
+                        }));
+                }
+            }
+        } else {
+            for offer in self.selection.coordinator.resync_local_offers() {
+                self.send_selection_message(offer);
+            }
+            self.materialize_all_pointer_constraints();
+            self.on_text_input_session_unlocked();
+            self.materialize_all_idle_inhibitors();
+            self.materialize_all_keyboard_shortcuts_inhibitors();
+        }
     }
 
     pub(crate) fn send_surface_paused(&self, surface_id: WlSurfaceId, paused: bool) {
@@ -1526,12 +1602,13 @@ impl WprsClientState {
         kind: SelectionKind,
         offer: Option<(HostSelectionOffer, Vec<String>)>,
     ) {
+        let suppressed = self.is_session_locked();
         match offer {
             Some((host_offer, mime_types)) => {
                 match self
                     .selection
                     .coordinator
-                    .set_local(kind, mime_types, None, host_offer, false)
+                    .set_local(kind, mime_types, None, host_offer, suppressed)
                 {
                     SetLocalOutcome::IgnoredEcho => {},
                     SetLocalOutcome::Updated {
@@ -1548,7 +1625,10 @@ impl WprsClientState {
                 if let ClearOutcome::Cleared {
                     previous: _,
                     outbound_offer: Some(msg),
-                } = self.selection.coordinator.clear_local_if_owned(kind, false)
+                } = self
+                    .selection
+                    .coordinator
+                    .clear_local_if_owned(kind, suppressed)
                 {
                     self.send_selection_message(msg);
                 }
@@ -1578,7 +1658,7 @@ impl WprsClientState {
         if let Some(selection_id) = self.selection.coordinator.peer_read_selection_id(
             kind,
             &mime_type,
-            false,
+            self.is_session_locked(),
             matches_source,
         ) {
             let transfer_id = self.selection.coordinator.allocate_transfer_id();
@@ -1670,6 +1750,7 @@ impl WprsClientState {
             "Host data-control device finished; falling back to wl_data_device / primary selection.",
         );
 
+        let suppressed = self.is_session_locked();
         for kind in SelectionKind::ALL {
             if !protocol.handles(kind) {
                 continue;
@@ -1711,7 +1792,7 @@ impl WprsClientState {
                     outbound_offer: Some(msg),
                 } = self.selection.coordinator.clear_local_if(
                     kind,
-                    false,
+                    suppressed,
                     HostSelectionOffer::is_data_control,
                 ) {
                     self.send_selection_message(msg);
@@ -2053,6 +2134,9 @@ impl WprsClientState {
     }
 
     pub(crate) fn materialize_pointer_constraint(&mut self, id: PointerConstraintId) -> Result<()> {
+        if self.is_session_locked() {
+            return Ok(());
+        }
         let Some(manager) = self.globals.pointer_constraints_manager.as_ref() else {
             return Ok(());
         };
@@ -2135,7 +2219,8 @@ impl WprsClientState {
     }
 
     pub(crate) fn materialize_all_pointer_constraints(&mut self) {
-        if self.globals.pointer_constraints_manager.is_none()
+        if self.is_session_locked()
+            || self.globals.pointer_constraints_manager.is_none()
             || self.input.pointer_constraints.is_empty()
         {
             return;
@@ -2143,6 +2228,17 @@ impl WprsClientState {
         for id in self.input.pointer_constraints.live_ids_sorted() {
             self.materialize_pointer_constraint(id)
                 .log_and_ignore(loc!());
+        }
+    }
+
+    pub(crate) fn deactivate_pointer_constraints_for_lock(&mut self) {
+        self.clear_all_host_constraint_proxies();
+        let deactivated = self
+            .input
+            .pointer_constraints
+            .deactivate_all_for_lock_or_global_removal();
+        for id in deactivated {
+            self.send_pointer_constraint_event(PointerConstraintEvent::Inactive { id });
         }
     }
 
@@ -2302,6 +2398,30 @@ impl WprsClientState {
         }
     }
 
+    pub(crate) fn on_text_input_session_locked(&mut self) {
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_ti) = seat_obj.text_input.as_mut() {
+                host_ti.on_session_locked();
+            }
+        }
+    }
+
+    pub(crate) fn on_text_input_session_unlocked(&mut self) {
+        let mut enters = Vec::new();
+        let object_bimap = &self.object_bimap;
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_ti) = seat_obj.text_input.as_mut()
+                && let Some(enter) =
+                    host_ti.on_session_unlocked(|surface| object_bimap.contains_left(&surface))
+            {
+                enters.push(enter);
+            }
+        }
+        for enter in enters {
+            self.send_text_input_event(enter);
+        }
+    }
+
     /// Returns the number of materialized host `zwp_idle_inhibitor_v1` proxies
     /// currently held by `wprsc`.
     pub fn active_idle_inhibitor_count(&self) -> usize {
@@ -2309,7 +2429,10 @@ impl WprsClientState {
     }
 
     pub(crate) fn materialize_idle_inhibitor_for_surface(&mut self, surface: ClientSurface) {
-        if !self.idle_inhibit.is_desired(surface) || self.idle_inhibit.is_materialized(surface) {
+        if self.is_session_locked()
+            || !self.idle_inhibit.is_desired(surface)
+            || self.idle_inhibit.is_materialized(surface)
+        {
             return;
         }
         let Some(manager) = self.globals.idle_inhibit_manager.as_ref() else {
@@ -2330,7 +2453,10 @@ impl WprsClientState {
     }
 
     pub(crate) fn materialize_all_idle_inhibitors(&mut self) {
-        if self.globals.idle_inhibit_manager.is_none() || self.idle_inhibit.is_empty() {
+        if self.is_session_locked()
+            || self.globals.idle_inhibit_manager.is_none()
+            || self.idle_inhibit.is_empty()
+        {
             return;
         }
         for surface in self.idle_inhibit.unmaterialized_surfaces_sorted() {
@@ -2493,7 +2619,7 @@ impl WprsClientState {
         &mut self,
         surface: ClientSurface,
     ) {
-        if !self.keyboard_shortcuts_inhibit.is_desired(surface) {
+        if self.is_session_locked() || !self.keyboard_shortcuts_inhibit.is_desired(surface) {
             return;
         }
         let Some(manager) = self.globals.keyboard_shortcuts_inhibit_manager.as_ref() else {
@@ -2525,7 +2651,8 @@ impl WprsClientState {
     }
 
     pub(crate) fn materialize_all_keyboard_shortcuts_inhibitors(&mut self) {
-        if self.globals.keyboard_shortcuts_inhibit_manager.is_none()
+        if self.is_session_locked()
+            || self.globals.keyboard_shortcuts_inhibit_manager.is_none()
             || self.keyboard_shortcuts_inhibit.is_empty()
         {
             return;
@@ -2537,6 +2664,16 @@ impl WprsClientState {
 
     pub(crate) fn clear_all_host_keyboard_shortcuts_inhibitors(&mut self) {
         let _ = self.keyboard_shortcuts_inhibit.clear_all_proxies();
+    }
+
+    pub(crate) fn deactivate_keyboard_shortcuts_inhibitors_for_lock(&mut self) {
+        let deactivated = self.keyboard_shortcuts_inhibit.clear_all_proxies();
+        for surface in deactivated {
+            self.send_keyboard_shortcuts_inhibit_event(KeyboardShortcutsInhibitEvent {
+                surface,
+                active: false,
+            });
+        }
     }
 
     pub(crate) fn remove_keyboard_shortcuts_inhibit_for_surface(

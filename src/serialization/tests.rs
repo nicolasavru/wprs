@@ -128,3 +128,13 @@ fn test_frame_ack_and_heartbeat_wire_roundtrip() {
     let decoded_evs = rkyv::from_bytes::<Vec<Event>, RancorError>(&ev_bytes).unwrap();
     assert_eq!(decoded_evs, events);
 }
+
+#[test]
+fn test_event_session_locked_wire_roundtrip() {
+    for locked in [true, false] {
+        let event = Event::SessionLocked(locked);
+        let bytes = rkyv::to_bytes::<RancorError>(&event).unwrap();
+        let decoded = rkyv::from_bytes::<Event, RancorError>(&bytes).unwrap();
+        assert_eq!(decoded, event);
+    }
+}

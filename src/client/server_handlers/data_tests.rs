@@ -14921,3 +14921,139 @@ fn test_wprsc_heartbeat_stale_input_suppression_and_timeout_wire() {
     assert!(h.client.timed_out());
     assert!(!h.client.serializer.other_end_connected());
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_session_locked_rejects_transfer_clears_pipes_and_resyncs_on_unlock() {
+    let mut h = ClientDndHarness::new();
+    let dd = h.host.data_device.clone().unwrap();
+    let pd = h.host.primary_device.clone().unwrap();
+
+    // Advertise initial host clipboard & primary and register an in-flight write pipe.
+    let offer1 = h.create_host_offer();
+    offer1.offer("text/plain".to_string());
+    dd.selection(Some(&offer1));
+    let poff1 = h.create_host_primary_offer();
+    poff1.offer("text/plain".to_string());
+    pd.selection(Some(&poff1));
+    h.sync();
+    let pre_lock_events = h.drain_events();
+    let pre_lock_clip_id = pre_lock_events
+        .iter()
+        .find_map(|e| match *e {
+            Event::Selection(SelectionMessage::Offer {
+                kind: SelectionKind::Clipboard,
+                selection_id,
+                ..
+            }) => Some(selection_id),
+            _ => None,
+        })
+        .unwrap();
+
+    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    let in_flight_tid = h.client.selection.coordinator.allocate_transfer_id();
+    h.client.pipe_pump.start_write(in_flight_tid, w_fd);
+    assert!(!h.client.pipe_pump.is_empty());
+
+    // Locking emits `Event::SessionLocked(true)` once and closes pipes.
+    h.client.set_session_locked(true);
+    h.client.set_session_locked(true);
+    assert_eq!(h.drain_events(), vec![Event::SessionLocked(true)]);
+    assert!(h.client.pipe_pump.is_empty());
+    let mut buf = Vec::new();
+    assert_eq!(File::from(r_fd).read_to_end(&mut buf).unwrap(), 0);
+
+    // Direct `SelectionMessage::Read` while locked immediately replies `empty_eof`
+    // without touching the host `wl_data_offer`.
+    h.client.handle_request(RecvType::Object(Request::Selection(
+        SelectionMessage::Read {
+            kind: SelectionKind::Clipboard,
+            selection_id: pre_lock_clip_id,
+            transfer_id: TransferId(777),
+            mime_type: "text/plain".to_string(),
+        },
+    )));
+    h.sync();
+    assert!(
+        h.host.receive_fds.is_empty(),
+        "wprsc must not call wl_data_offer.receive while locked",
+    );
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::Selection(SelectionMessage::Data {
+            transfer_id: TransferId(777),
+            chunk: DataToTransfer::empty_eof(),
+        })],
+    );
+
+    // Host updates clipboard & primary while locked: stored locally, not forwarded.
+    let offer2 = h.create_host_offer();
+    offer2.offer("text/html".to_string());
+    dd.selection(Some(&offer2));
+    let poff2 = h.create_host_primary_offer();
+    poff2.offer("text/x-primary".to_string());
+    pd.selection(Some(&poff2));
+    h.sync();
+    assert!(
+        h.drain_events().is_empty(),
+        "wprsc must suppress SelectionMessage::Offer while locked",
+    );
+
+    // Unlock emits `Event::SessionLocked(false)` followed by fresh monotonic
+    // offers for both Clipboard and Primary.
+    h.client.set_session_locked(false);
+    h.client.set_session_locked(false);
+    let unlock_events = h.drain_events();
+    assert_eq!(unlock_events.len(), 3);
+    assert_eq!(unlock_events[0], Event::SessionLocked(false));
+    let post_unlock_clip_id = match &unlock_events[1] {
+        Event::Selection(SelectionMessage::Offer {
+            kind: SelectionKind::Clipboard,
+            selection_id,
+            serial: None,
+            mime_types,
+        }) => {
+            assert_eq!(mime_types, &vec!["text/html".to_string()]);
+            assert!(selection_id.0 > pre_lock_clip_id.0);
+            *selection_id
+        },
+        other => panic!("expected Clipboard resync Offer, got {other:?}"),
+    };
+    assert!(matches!(
+        &unlock_events[2],
+        Event::Selection(SelectionMessage::Offer {
+            kind: SelectionKind::Primary,
+            serial: None,
+            mime_types,
+            ..
+        }) if mime_types == &vec!["text/x-primary".to_string()]
+    ));
+
+    // Pre-lock selection_id stays stale after unlock; post-unlock ID succeeds.
+    h.client.handle_request(RecvType::Object(Request::Selection(
+        SelectionMessage::Read {
+            kind: SelectionKind::Clipboard,
+            selection_id: pre_lock_clip_id,
+            transfer_id: TransferId(778),
+            mime_type: "text/html".to_string(),
+        },
+    )));
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::Selection(SelectionMessage::Data {
+            transfer_id: TransferId(778),
+            chunk: DataToTransfer::empty_eof(),
+        })]
+    );
+
+    h.client.handle_request(RecvType::Object(Request::Selection(
+        SelectionMessage::Read {
+            kind: SelectionKind::Clipboard,
+            selection_id: post_unlock_clip_id,
+            transfer_id: TransferId(779),
+            mime_type: "text/html".to_string(),
+        },
+    )));
+    h.sync();
+    assert_eq!(h.host.receive_fds.len(), 1);
+}

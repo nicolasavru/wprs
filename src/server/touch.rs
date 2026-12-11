@@ -293,6 +293,9 @@ impl WprsServerState {
                 id,
                 position,
             } => {
+                if self.session_ref().session_locked {
+                    return Ok(());
+                }
                 let Some(touch_handle) = self.seat.get_touch() else {
                     return Ok(());
                 };
@@ -352,6 +355,9 @@ impl WprsServerState {
                 }
             },
             TouchEvent::Motion { time, id, position } => {
+                if self.session_ref().session_locked {
+                    return Ok(());
+                }
                 let Some(touch_handle) = self.seat.get_touch() else {
                     return Ok(());
                 };
@@ -374,6 +380,9 @@ impl WprsServerState {
                 }
             },
             TouchEvent::Shape { id, major, minor } => {
+                if self.session_ref().session_locked {
+                    return Ok(());
+                }
                 let Some(touch_handle) = self.seat.get_touch() else {
                     return Ok(());
                 };
@@ -398,6 +407,9 @@ impl WprsServerState {
                 }
             },
             TouchEvent::Orientation { id, orientation } => {
+                if self.session_ref().session_locked {
+                    return Ok(());
+                }
                 let Some(touch_handle) = self.seat.get_touch() else {
                     return Ok(());
                 };

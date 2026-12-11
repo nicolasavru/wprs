@@ -412,6 +412,10 @@ pub(crate) struct ClientSession {
     pub(crate) serial_map: SerialMap,
     pub(crate) pressed_keys: HashSet<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,
+    /// Whether the active `wprsc` host session is currently locked
+    /// (`Event::SessionLocked(true)`), pausing all surfaces and blocking
+    /// clipboard/input exposure until unlocked.
+    pub(crate) session_locked: bool,
 }
 
 impl ClientSession {
@@ -428,6 +432,7 @@ impl ClientSession {
             serial_map: SerialMap::new(),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
+            session_locked: false,
         }
     }
 
@@ -567,7 +572,7 @@ impl ClientSession {
 
     #[inline]
     pub(crate) fn is_surface_paused(&self, surface_id: WlSurfaceId) -> bool {
-        self.surfaces.get(&surface_id).is_some_and(|s| s.paused)
+        self.session_locked || self.surfaces.get(&surface_id).is_some_and(|s| s.paused)
     }
 
     pub(crate) fn set_surface_paused(&mut self, surface_id: WlSurfaceId, paused: bool) -> bool {
@@ -953,6 +958,13 @@ impl WprsServerState {
         self.session.as_ref().map_or(0, |session| {
             session.surfaces.values().filter(|s| s.paused).count()
         })
+    }
+
+    /// Returns whether the active `wprsc` session has reported the host screen
+    /// as locked.
+    pub fn is_session_locked(&self) -> bool {
+        self.active_session()
+            .is_some_and(|session| session.session_locked)
     }
 
     /// Returns the latest host `wp_fractional_scale_v1` numerator

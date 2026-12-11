@@ -419,7 +419,6 @@ impl<S> HostTextInputTracker<S> {
     ///
     /// Retains `host_entered_surface` so unlock can re-emit `Enter` if the host
     /// compositor never sent `leave` during the lock transition.
-    #[cfg(test)]
     pub(crate) fn on_session_locked(&mut self) -> bool {
         self.forwarded_enter = None;
         self.disable_if_enabled()
@@ -427,7 +426,6 @@ impl<S> HostTextInputTracker<S> {
 
     /// Re-emits `Enter` on `SessionLocked(false)` if the host still considers a
     /// live remote surface entered.
-    #[cfg(test)]
     pub(crate) fn on_session_unlocked(
         &mut self,
         is_surface_alive: impl FnOnce(ClientSurface) -> bool,
@@ -557,6 +555,19 @@ impl HostTextInput {
         if self.tracker.on_client_disconnected(client) {
             self.send_disable_and_commit();
         }
+    }
+
+    pub(crate) fn on_session_locked(&mut self) {
+        if self.tracker.on_session_locked() {
+            self.send_disable_and_commit();
+        }
+    }
+
+    pub(crate) fn on_session_unlocked(
+        &mut self,
+        is_surface_alive: impl FnOnce(ClientSurface) -> bool,
+    ) -> Option<TextInputEvent> {
+        self.tracker.on_session_unlocked(is_surface_alive)
     }
 
     pub(crate) fn on_proxy_removed(&mut self) -> Option<TextInputEvent> {
@@ -690,6 +701,7 @@ impl Dispatch<ZwpTextInputV3, HostTextInputProxyData> for WprsClientState {
                     .get_by_right(&surface_oid)
                     .copied()
                     .map(|surface| (surface, surface_oid));
+                let locked = state.is_session_locked();
                 let Some(host_ti) = state
                     .input
                     .host_text_input_for_mut(&data.seat_id)
@@ -697,7 +709,7 @@ impl Dispatch<ZwpTextInputV3, HostTextInputProxyData> for WprsClientState {
                 else {
                     return;
                 };
-                let events = host_ti.tracker.on_host_enter(remote_surface, false);
+                let events = host_ti.tracker.on_host_enter(remote_surface, locked);
                 for ev in events {
                     state.send_text_input_event(ev);
                 }

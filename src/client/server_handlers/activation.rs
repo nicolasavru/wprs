@@ -36,6 +36,15 @@ impl WprsClientState {
                 surface,
                 app_id,
             } => {
+                if self.is_session_locked() {
+                    self.serializer
+                        .writer()
+                        .send(SendType::Object(Event::ActivationTokenDone {
+                            request_id,
+                            token: None,
+                        }));
+                    return Ok(());
+                }
                 let host_seat = serial.and_then(|s| self.primary_seat().map(|seat| (s, seat)));
                 let host_surface = surface.and_then(|cs| {
                     self.remote_display
@@ -66,6 +75,9 @@ impl WprsClientState {
                 }
             },
             ActivationRequest::Activate { token, surface } => {
+                if self.is_session_locked() {
+                    return Ok(());
+                }
                 let Some(token) = sanitize_activation_token(token) else {
                     warn!(
                         limit = MAX_ACTIVATION_TOKEN_LEN,

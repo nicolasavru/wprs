@@ -596,7 +596,10 @@ impl WprsServerState {
     }
 
     fn send_pointer_constraint_request(&self, request: PointerConstraintRequest) {
-        if self.is_connected() {
+        if self
+            .active_session()
+            .is_some_and(|session| !session.session_locked)
+        {
             self.serializer
                 .writer()
                 .send(SendType::Object(Request::PointerConstraint(request)));
@@ -655,10 +658,11 @@ impl WprsServerState {
 
     /// Handles a host `Active`/`Inactive` transition received from `wprsc`.
     pub(crate) fn handle_pointer_constraint_event(&mut self, event: PointerConstraintEvent) {
+        let session_locked = self.is_session_locked();
         if let Some((resource, active)) = self
             .pointer_constraints_state
             .registry
-            .on_host_event(event, false)
+            .on_host_event(event, session_locked)
         {
             if active {
                 resource.send_active();
