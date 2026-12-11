@@ -1313,6 +1313,10 @@ impl WprsServerState {
         self.pipe_pump.cancel_all(false);
         self.clear_host_selections();
         self.reset_dnd_state();
+        if let Some(in_flight) = &mut self.encode_in_flight {
+            in_flight.discard_shadow = true;
+        }
+        self.clear_tile_cache();
         let Some(mut session) = self.session.take() else {
             return;
         };
@@ -1440,7 +1444,7 @@ impl WprsServerState {
                             surface_id
                         );
                         tracked.state.buffer = None;
-                        self.session_mut().clear_synced_buffer(surface_id);
+                        self.invalidate_surface_shadow(surface_id);
                         return Ok(false);
                     };
                     let scan_damage = match &pending_damage_rects {
@@ -1454,19 +1458,13 @@ impl WprsServerState {
                             has_buffer_to_send = true;
                         },
                         EncodeBufferOutcome::Unchanged => {},
-                        EncodeBufferOutcome::FaultedAfterSend => {
-                            tracked.state.buffer = None;
-                            surface_state_to_send.buffer = Some(BufferAssignment::Removed);
-                            surface_state_to_send.damage = None;
-                            has_buffer_to_send = true;
-                        },
                         EncodeBufferOutcome::Failed(err) => {
                             return Err(err).location(loc!());
                         },
                     }
                 },
                 Some(BufferAssignment::SinglePixel(spb)) => {
-                    self.session_mut().clear_synced_buffer(surface_id);
+                    self.invalidate_surface_shadow(surface_id);
                     surface_state_to_send.buffer = Some(BufferAssignment::SinglePixel(*spb));
                     surface_state_to_send.damage = None;
                     has_buffer_to_send = true;
@@ -1589,8 +1587,8 @@ impl WprsServerState {
     }
 
     #[instrument(skip_all, level = "debug")]
-    fn flush_deferred_surfaces(&mut self) {
-        while self.is_connected() && self.session_ref().frame_backpressure.has_credit() {
+    pub(crate) fn flush_deferred_surfaces(&mut self) {
+        while self.is_connected() && self.can_start_encode() {
             let Some(surface_id) = self.session_mut().frame_backpressure.pop_deferred() else {
                 break;
             };
@@ -1677,7 +1675,7 @@ impl WprsServerState {
 
                 match &surface_state.buffer {
                     Some(BufferAssignment::New(_)) => {
-                        if !self.session_ref().frame_backpressure.has_credit() {
+                        if !self.can_start_encode() {
                             tracked.pending_damage.mark_full();
                             tracked.dirty = true;
                             self.session_mut().frame_backpressure.defer(surface_id);
@@ -1696,11 +1694,6 @@ impl WprsServerState {
                                     },
                                     EncodeBufferOutcome::Unchanged => {
                                         surface_state_to_send.buffer = None;
-                                    },
-                                    EncodeBufferOutcome::FaultedAfterSend => {
-                                        tracked.state.buffer = None;
-                                        surface_state_to_send.buffer =
-                                            Some(BufferAssignment::Removed);
                                     },
                                     EncodeBufferOutcome::Failed(err) => {
                                         warn!(
@@ -1785,6 +1778,8 @@ impl WprsServerState {
         }
         self.reset_dnd_state();
         self.session = Some(ClientSession::new(conn_id));
+        self.invalidate_all_shadows();
+        self.reconfigure_tile_cache(TileCacheConfig::DISABLED);
 
         self.serializer
             .writer()
@@ -1893,8 +1888,13 @@ impl WprsServerState {
 
     pub(crate) fn sync_surface_if_unsynced(&mut self, surface: &WlSurface) {
         let surface_id = WlSurfaceId::from_surface(surface);
+        let encoding_live = self
+            .encode_in_flight
+            .as_ref()
+            .is_some_and(|e| e.surface_id == surface_id && !e.discard_shadow);
         if self.active_session().is_some_and(|session| {
             !session.is_surface_committed(surface_id)
+                && !encoding_live
                 && !session.frame_backpressure.is_deferred(surface_id)
         }) {
             self.sync_surface_tree(surface);
@@ -2213,9 +2213,8 @@ impl WprsServerState {
                 // `/dev/shm` is full. Also reset the connection-wide tile cache
                 // in band so any client decode failure cannot leave slot state
                 // diverged across subsequent frames.
-                let session = self.session_mut();
-                session.clear_synced_buffer(surface_event.surface_id);
-                session.tile_cache.reset_for_peer();
+                self.invalidate_surface_shadow(surface_event.surface_id);
+                self.reset_tile_cache_for_peer();
                 return Ok(());
             },
             SurfaceEventPayload::PreferredFractionalScale(scale120) => {
@@ -2387,9 +2386,8 @@ impl WprsServerState {
     fn handle_set_tile_cache_config(&mut self, config: TileCacheConfig) -> Result<()> {
         let clamped = config.clamped();
         info!("Client set tile cache config: {clamped:?} (requested {config:?}).");
-        let cache = &mut self.session_mut().tile_cache;
-        if clamped != cache.config() {
-            cache.reconfigure(clamped);
+        if clamped != self.current_tile_cache_config() {
+            self.reconfigure_tile_cache(clamped);
         }
         Ok(())
     }

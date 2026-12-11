@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::num::NonZeroUsize;
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -61,6 +60,7 @@ use crate::filtering::phase_a::diff_and_update_worker;
 use crate::filtering::phase_a::merge_cropped_quad_slots;
 use crate::filtering::phase_a::parallel_compress_chunks_with;
 use crate::filtering::phase_a::parallel_decompress_chunks_uninit_with;
+use crate::filtering::phase_a::phase_b_owner_full_entry;
 use crate::filtering::phase_a::phase_b_owner_non_scroll;
 use crate::filtering::phase_a::plan_incremental_scan;
 use crate::filtering::phase_a::sub_band_idx_for_rect;
@@ -1571,7 +1571,7 @@ fn test_phase_b_owner_non_scroll_full_partial_and_clamping() {
     };
     let (sub_bands, _, _) = plan_incremental_scan(&meta, None).unwrap();
     assert_eq!(sub_bands.len(), 4);
-    let owners: Vec<AtomicU8> = [0u8, 1, 2, 99].into_iter().map(AtomicU8::new).collect();
+    let owners = [0u8, 1, 2, 99];
     // `256`-tall tiles alternate top/bottom sub-band across odd/even `x / TILE_W`.
     let r_even = TileRect {
         x: 0,
@@ -1605,12 +1605,35 @@ fn test_phase_b_owner_non_scroll_full_partial_and_clamping() {
         3
     );
 
+    // Full-frame 2D entry owners map both `256x256` parents and split `128x128`
+    // quadrants back to the enclosing Phase-A entry owner.
+    assert_eq!(phase_b_owner_full_entry(&owners, 0, r_even, 2, true, 4), 0);
+    assert_eq!(phase_b_owner_full_entry(&owners, 1, r_odd, 2, true, 4), 1);
+    assert_eq!(
+        phase_b_owner_full_entry(
+            &owners,
+            99,
+            TileRect {
+                x: 384,
+                y: 384,
+                w: 128,
+                h: 128,
+            },
+            2,
+            true,
+            4,
+        ),
+        3
+    );
+    assert_eq!(
+        phase_b_owner_full_entry(&owners, 2, r_bottom, 2, false, 4),
+        2
+    );
+
     // Partial `RowBand`s mixing `Strip1D` and `RowBand2D`.
     let bands = [RowBand { y0: 4, y1: 6 }, RowBand { y0: 128, y1: 260 }];
     let (p_subs, _, _) = plan_incremental_scan(&meta, Some(&bands)).unwrap();
-    let p_owners: Vec<AtomicU8> = (0..p_subs.len())
-        .map(|i| AtomicU8::new((i % 4) as u8))
-        .collect();
+    let p_owners: Vec<u8> = (0..p_subs.len()).map(|i| (i % 4) as u8).collect();
     assert_eq!(
         sub_band_idx_for_rect(
             &p_subs,

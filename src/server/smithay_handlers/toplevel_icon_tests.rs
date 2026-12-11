@@ -182,7 +182,7 @@ delegate_noop!(IconWireClient: ignore XdgToplevelIconV1);
 
 struct IconTestHarness {
     display: Display<WprsServerState>,
-    _event_loop: EventLoop<'static, WprsServerState>,
+    event_loop: EventLoop<'static, WprsServerState>,
     state: WprsServerState,
     conn: Connection,
     event_queue: EventQueue<IconWireClient>,
@@ -229,7 +229,7 @@ impl IconTestHarness {
 
         let mut harness = Self {
             display,
-            _event_loop: event_loop,
+            event_loop,
             state,
             conn,
             event_queue,
@@ -252,6 +252,8 @@ impl IconTestHarness {
         self.conn_id = conn_id;
         self.rx = rx;
         self.state.handle_event(conn_id, RecvType::Connected);
+        self.state.drain_pending_encode(&mut self.event_loop);
+        self.display.flush_clients().unwrap();
     }
 
     fn disconnect_wprsc(&mut self) {
@@ -264,6 +266,8 @@ impl IconTestHarness {
         if let Some(err) = self.try_roundtrip() {
             panic!("Wayland protocol error during roundtrip: {err:?}");
         }
+        self.state.drain_pending_encode(&mut self.event_loop);
+        self.display.flush_clients().unwrap();
     }
 
     fn try_roundtrip(&mut self) -> Option<ProtocolError> {

@@ -250,17 +250,14 @@ fn test_set_compression_mode_and_connect_reset() {
         state.session_ref().compression_mode,
         CompressionMode::Lossless
     );
-    assert_eq!(
-        state.session_ref().tile_cache.config(),
-        TileCacheConfig::DISABLED
-    );
+    assert_eq!(state.current_tile_cache_config(), TileCacheConfig::DISABLED);
 
     let custom_tc = TileCacheConfig::new(64 * 1024 * 1024, 32_768).unwrap();
     state.handle_event(
         conn1,
         RecvType::Object(Event::SetTileCacheConfig(custom_tc)),
     );
-    assert_eq!(state.session_ref().tile_cache.config(), custom_tc);
+    assert_eq!(state.current_tile_cache_config(), custom_tc);
 
     // Oversized untrusted client tile cache values are clamped safely.
     let oversized_tc = TileCacheConfig {
@@ -271,21 +268,15 @@ fn test_set_compression_mode_and_connect_reset() {
         conn1,
         RecvType::Object(Event::SetTileCacheConfig(oversized_tc)),
     );
-    assert_eq!(
-        state.session_ref().tile_cache.config(),
-        oversized_tc.clamped()
-    );
+    assert_eq!(state.current_tile_cache_config(), oversized_tc.clamped());
 
     // Zero budget disables tile cache cleanly.
     state.handle_event(
         conn1,
         RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DISABLED)),
     );
-    assert!(!state.session_ref().tile_cache.is_enabled());
-    assert_eq!(
-        state.session_ref().tile_cache.config(),
-        TileCacheConfig::DISABLED
-    );
+    assert!(!state.tile_cache.as_ref().unwrap().is_enabled());
+    assert_eq!(state.current_tile_cache_config(), TileCacheConfig::DISABLED);
 
     let hybrid = CompressionMode::Hybrid {
         quality: 85,
@@ -312,10 +303,7 @@ fn test_set_compression_mode_and_connect_reset() {
         state.session_ref().compression_mode,
         CompressionMode::Lossless
     );
-    assert_eq!(
-        state.session_ref().tile_cache.config(),
-        TileCacheConfig::DISABLED
-    );
+    assert_eq!(state.current_tile_cache_config(), TileCacheConfig::DISABLED);
 
     // Stale events from Client 1 are ignored.
     state.handle_event(conn1, RecvType::Object(Event::SetCompressionMode(hybrid)));
@@ -327,10 +315,7 @@ fn test_set_compression_mode_and_connect_reset() {
         state.session_ref().compression_mode,
         CompressionMode::Lossless
     );
-    assert_eq!(
-        state.session_ref().tile_cache.config(),
-        TileCacheConfig::DISABLED
-    );
+    assert_eq!(state.current_tile_cache_config(), TileCacheConfig::DISABLED);
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]

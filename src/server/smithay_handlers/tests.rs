@@ -827,7 +827,7 @@ fn test_subsurface_reparent_and_detach_wire() {
     }
 
     let mut display: Display<WprsServerState> = Display::new().unwrap();
-    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
     let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
@@ -856,11 +856,11 @@ fn test_subsurface_reparent_and_detach_wire() {
     let mut client_data = WireClientData::default();
     let _registry = conn.display().get_registry(&qh, ());
 
-    let roundtrip = |display: &mut Display<WprsServerState>,
-                     state: &mut WprsServerState,
-                     conn: &Connection,
-                     event_queue: &mut EventQueue<WireClientData>,
-                     client_data: &mut WireClientData| {
+    let mut roundtrip = |display: &mut Display<WprsServerState>,
+                         state: &mut WprsServerState,
+                         conn: &Connection,
+                         event_queue: &mut EventQueue<WireClientData>,
+                         client_data: &mut WireClientData| {
         let done = Arc::new(AtomicBool::new(false));
         let _cb = conn
             .display()
@@ -876,6 +876,8 @@ fn test_subsurface_reparent_and_detach_wire() {
             display.dispatch_clients(state).unwrap();
             display.flush_clients().unwrap();
         }
+        state.drain_pending_encode(&mut event_loop);
+        display.flush_clients().unwrap();
     };
     let drain_requests = || -> Vec<Request> {
         let mut out = Vec::new();
@@ -1211,7 +1213,7 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
     }
 
     let mut display: Display<WprsServerState> = Display::new().unwrap();
-    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
     let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
@@ -1240,11 +1242,11 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
     let mut client_data = WireClientData::default();
     let _registry = conn.display().get_registry(&qh, ());
 
-    let roundtrip = |display: &mut Display<WprsServerState>,
-                     state: &mut WprsServerState,
-                     conn: &Connection,
-                     event_queue: &mut EventQueue<WireClientData>,
-                     client_data: &mut WireClientData| {
+    let mut roundtrip = |display: &mut Display<WprsServerState>,
+                         state: &mut WprsServerState,
+                         conn: &Connection,
+                         event_queue: &mut EventQueue<WireClientData>,
+                         client_data: &mut WireClientData| {
         let done = Arc::new(AtomicBool::new(false));
         let _cb = conn
             .display()
@@ -1260,6 +1262,8 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
             display.dispatch_clients(state).unwrap();
             display.flush_clients().unwrap();
         }
+        state.drain_pending_encode(&mut event_loop);
+        display.flush_clients().unwrap();
     };
     let drain_requests = || -> Vec<Request> {
         let mut out = Vec::new();
@@ -1755,7 +1759,7 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
     }
 
     let mut display: Display<WprsServerState> = Display::new().unwrap();
-    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
     let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
@@ -1784,11 +1788,11 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
     let mut client_data = WireClientData::default();
     let _registry = conn.display().get_registry(&qh, ());
 
-    let roundtrip = |display: &mut Display<WprsServerState>,
-                     state: &mut WprsServerState,
-                     conn: &Connection,
-                     event_queue: &mut EventQueue<WireClientData>,
-                     client_data: &mut WireClientData| {
+    let mut roundtrip = |display: &mut Display<WprsServerState>,
+                         state: &mut WprsServerState,
+                         conn: &Connection,
+                         event_queue: &mut EventQueue<WireClientData>,
+                         client_data: &mut WireClientData| {
         let done = Arc::new(AtomicBool::new(false));
         let _cb = conn
             .display()
@@ -1804,6 +1808,8 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
             display.dispatch_clients(state).unwrap();
             display.flush_clients().unwrap();
         }
+        state.drain_pending_encode(&mut event_loop);
+        display.flush_clients().unwrap();
     };
     let drain_requests = || -> Vec<Request> {
         let mut out = Vec::new();
@@ -5014,7 +5020,7 @@ fn test_buffer_delta_forwarded_once_and_not_replayed_wire() {
     }
 
     let mut display: Display<WprsServerState> = Display::new().unwrap();
-    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
     let serializer = Serializer::new_test_server();
     let mut state = WprsServerState::new(
         display.handle(),
@@ -5043,11 +5049,11 @@ fn test_buffer_delta_forwarded_once_and_not_replayed_wire() {
     let mut cd = DeltaClientData::default();
     let _reg = conn.display().get_registry(&qh, ());
 
-    let roundtrip = |display: &mut Display<WprsServerState>,
-                     state: &mut WprsServerState,
-                     conn: &Connection,
-                     eq: &mut EventQueue<DeltaClientData>,
-                     cd: &mut DeltaClientData| {
+    let mut roundtrip = |display: &mut Display<WprsServerState>,
+                         state: &mut WprsServerState,
+                         conn: &Connection,
+                         eq: &mut EventQueue<DeltaClientData>,
+                         cd: &mut DeltaClientData| {
         let done = Arc::new(AtomicBool::new(false));
         let _cb = conn.display().sync(&eq.handle(), Arc::clone(&done));
         conn.flush().unwrap();
@@ -5061,6 +5067,8 @@ fn test_buffer_delta_forwarded_once_and_not_replayed_wire() {
             display.dispatch_clients(state).unwrap();
             display.flush_clients().unwrap();
         }
+        state.drain_pending_encode(&mut event_loop);
+        display.flush_clients().unwrap();
     };
     let drain_requests = || {
         let mut out = Vec::new();
@@ -5714,13 +5722,24 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
     delegate_noop!(SpbClientData: ignore WpViewporter);
     delegate_noop!(SpbClientData: ignore WpViewport);
 
-    fn roundtrip(
-        display: &mut Display<WprsServerState>,
-        state: &mut WprsServerState,
-        conn: &Connection,
-        eq: &mut EventQueue<SpbClientData>,
-        cd: &mut SpbClientData,
-    ) {
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let mut dh = display.handle();
+    let mut event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let serializer = Serializer::new_test_server();
+    let mut state = WprsServerState::new(
+        dh.clone(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::ZERO,
+        false,
+    )
+    .unwrap();
+    let mut roundtrip = |display: &mut Display<WprsServerState>,
+                         state: &mut WprsServerState,
+                         conn: &Connection,
+                         eq: &mut EventQueue<SpbClientData>,
+                         cd: &mut SpbClientData| {
         let done = Arc::new(AtomicBool::new(false));
         let _cb = conn.display().sync(&eq.handle(), Arc::clone(&done));
         conn.flush().unwrap();
@@ -5737,21 +5756,9 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
             display.dispatch_clients(state).unwrap();
             display.flush_clients().unwrap();
         }
-    }
-
-    let mut display: Display<WprsServerState> = Display::new().unwrap();
-    let mut dh = display.handle();
-    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-    let serializer = Serializer::new_test_server();
-    let mut state = WprsServerState::new(
-        dh.clone(),
-        event_loop.handle(),
-        serializer,
-        false,
-        Duration::ZERO,
-        false,
-    )
-    .unwrap();
+        state.drain_pending_encode(&mut event_loop);
+        display.flush_clients().unwrap();
+    };
     let (conn_id, rx) = state.serializer.connect_test_client();
     state.handle_event(conn_id, RecvType::Connected);
 
@@ -5988,6 +5995,12 @@ struct AlphaWireClientData {
         smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
     >,
     background_effect_capabilities: Vec<u32>,
+    seat: Option<smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat>,
+    pointer: Option<smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer>,
+    keyboard: Option<smithay_client_toolkit::reexports::client::protocol::wl_keyboard::WlKeyboard>,
+    last_button_serial: Option<u32>,
+    pointer_motions: Vec<(f64, f64)>,
+    key_events: Vec<(u32, bool)>,
     frame_callbacks_done: Vec<u32>,
 }
 
@@ -6017,6 +6030,9 @@ impl
                 },
                 "wl_shm" => {
                     state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "wl_seat" => {
+                    state.seat = Some(registry.bind(name, version.min(9), qh, ()));
                 },
                 "wl_subcompositor" => {
                     state.subcompositor = Some(registry.bind(name, version.min(1), qh, ()));
@@ -6124,6 +6140,98 @@ delegate_noop!(AlphaWireClientData: ignore smithay_client_toolkit::reexports::pr
 
 impl
     smithay_client_toolkit::reexports::client::Dispatch<
+        smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat,
+        (),
+    > for AlphaWireClientData
+{
+    fn event(
+        state: &mut Self,
+        seat: &smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat,
+        event: smithay_client_toolkit::reexports::client::protocol::wl_seat::Event,
+        _data: &(),
+        _conn: &smithay_client_toolkit::reexports::client::Connection,
+        qh: &smithay_client_toolkit::reexports::client::QueueHandle<Self>,
+    ) {
+        use smithay_client_toolkit::reexports::client::WEnum;
+        use smithay_client_toolkit::reexports::client::protocol::wl_seat;
+
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+        }
+    }
+}
+
+impl
+    smithay_client_toolkit::reexports::client::Dispatch<
+        smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer,
+        (),
+    > for AlphaWireClientData
+{
+    fn event(
+        state: &mut Self,
+        _proxy: &smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer,
+        event: smithay_client_toolkit::reexports::client::protocol::wl_pointer::Event,
+        _data: &(),
+        _conn: &smithay_client_toolkit::reexports::client::Connection,
+        _qh: &smithay_client_toolkit::reexports::client::QueueHandle<Self>,
+    ) {
+        use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
+
+        match event {
+            wl_pointer::Event::Button { serial, .. } => {
+                state.last_button_serial = Some(serial);
+            },
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_motions.push((surface_x, surface_y));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl
+    smithay_client_toolkit::reexports::client::Dispatch<
+        smithay_client_toolkit::reexports::client::protocol::wl_keyboard::WlKeyboard,
+        (),
+    > for AlphaWireClientData
+{
+    fn event(
+        state: &mut Self,
+        _proxy: &smithay_client_toolkit::reexports::client::protocol::wl_keyboard::WlKeyboard,
+        event: smithay_client_toolkit::reexports::client::protocol::wl_keyboard::Event,
+        _data: &(),
+        _conn: &smithay_client_toolkit::reexports::client::Connection,
+        _qh: &smithay_client_toolkit::reexports::client::QueueHandle<Self>,
+    ) {
+        use smithay_client_toolkit::reexports::client::WEnum;
+        use smithay_client_toolkit::reexports::client::protocol::wl_keyboard;
+
+        if let wl_keyboard::Event::Key {
+            key,
+            state: key_state,
+            ..
+        } = event
+        {
+            let pressed = matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed));
+            state.key_events.push((key, pressed));
+        }
+    }
+}
+
+impl
+    smithay_client_toolkit::reexports::client::Dispatch<
         smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
         (),
     > for AlphaWireClientData
@@ -6215,9 +6323,19 @@ impl AlphaWireHarness {
         harness
     }
 
-    fn roundtrip(&mut self) {
+    fn roundtrip_async(&mut self) {
         let err = self.try_roundtrip();
         assert!(err.is_none(), "unexpected protocol error: {err:?}");
+    }
+
+    fn roundtrip(&mut self) {
+        self.roundtrip_async();
+        self.drain_pending_encode();
+    }
+
+    fn drain_pending_encode(&mut self) {
+        self.state.drain_pending_encode(&mut self.event_loop);
+        self.display.flush_clients().unwrap();
     }
 
     fn try_roundtrip(
@@ -6261,11 +6379,16 @@ impl AlphaWireHarness {
             .collect()
     }
 
-    fn ack_frame(&mut self, seq: u64) {
+    fn ack_frame_async(&mut self, seq: u64) {
         self.state.handle_event(
             self.conn_id,
             crate::serialization::RecvType::Object(crate::serialization::Event::FrameAck { seq }),
         );
+    }
+
+    fn ack_frame(&mut self, seq: u64) {
+        self.ack_frame_async(seq);
+        self.drain_pending_encode();
     }
 
     fn pump_timers(&mut self, duration: Duration) {
@@ -6299,12 +6422,23 @@ impl AlphaWireHarness {
             .handle_event(conn_id, crate::serialization::RecvType::Disconnected);
     }
 
-    fn connect_wprsc(&mut self) {
+    fn connect_wprsc_async(&mut self) {
+        if self.state.session.is_some() {
+            let old_conn_id = self.conn_id;
+            self.state.serializer.disconnect_test_client(old_conn_id);
+            self.state
+                .handle_event(old_conn_id, crate::serialization::RecvType::Disconnected);
+        }
         let (conn_id, rx) = self.state.serializer.connect_test_client();
         self.conn_id = conn_id;
         self.rx = rx;
         self.state
             .handle_event(conn_id, crate::serialization::RecvType::Connected);
+    }
+
+    fn connect_wprsc(&mut self) {
+        self.connect_wprsc_async();
+        self.drain_pending_encode();
     }
 }
 
@@ -7526,10 +7660,22 @@ fn test_wprsd_commit_truncated_shm_worker_sigbus_posts_invalid_fd_without_crash(
     );
     let surface = compositor.create_surface(&h.qh, ());
 
-    // 1. Valid initial commit succeeds.
+    // 0. Enable tile cache so we can verify a Phase-A SIGBUS fails cleanly
+    //    before mutating `tile_cache`, allocating a frame credit, or sending
+    //    any `RawBuffer`.
+    let conn_id = h.conn_id;
+    h.state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::SetTileCacheConfig(
+            crate::serialization::TileCacheConfig::DEFAULT,
+        )),
+    );
+
+    // 1. Valid initial commit succeeds and populates `synced_buffer` and `tile_cache`.
     surface.attach(Some(&buf), 0, 0);
     surface.commit();
     h.roundtrip();
+    let sid = h.server_surface_id(&surface);
     let mut frame_seq = None;
     for msg in h.drain_messages() {
         if let SendType::RawBuffer(tiles) = msg {
@@ -7537,9 +7683,19 @@ fn test_wprsd_commit_truncated_shm_worker_sigbus_posts_invalid_fd_without_crash(
         }
     }
     h.ack_frame(frame_seq.expect("initial valid frame sent"));
+    assert!(
+        h.state
+            .session_ref()
+            .surfaces
+            .get(&sid)
+            .and_then(|s| s.synced_buffer.as_ref())
+            .is_some()
+    );
+    let slots_before_fault = h.state.tile_cache.as_ref().unwrap().occupied_slots();
+    assert!(slots_before_fault > 0);
 
-    // 2. Truncate the backing shm file before a second commit so worker
-    //    threads fault with `SIGBUS` during parallel filtering/compression.
+    // 2. Truncate the backing shm file before an incremental commit so worker
+    //    threads fault with `SIGBUS` during Phase A.
     file.set_len(4096).unwrap();
     surface.attach(Some(&buf), 0, 0);
     surface.damage_buffer(0, 0, width as i32, height as i32);
@@ -7552,6 +7708,32 @@ fn test_wprsd_commit_truncated_shm_worker_sigbus_posts_invalid_fd_without_crash(
     }
     let _ = h.queue.dispatch_pending(&mut h.client_data);
 
+    // Server stays alive, drops the corrupted shadow, fails cleanly before
+    // sending any `RawBuffer` or `Commit` (zero leaked credit, untouched
+    // `tile_cache`), and posts `wl_shm::Error::InvalidFd`.
+    assert!(
+        h.state.encode_in_flight.is_none(),
+        "faulted Phase A must never launch Phase B"
+    );
+    assert!(
+        h.state
+            .session_ref()
+            .surfaces
+            .get(&sid)
+            .and_then(|s| s.synced_buffer.as_ref())
+            .is_none(),
+        "faulted commit must not retain a corrupted shadow buffer"
+    );
+    assert_eq!(
+        h.state.session_ref().frame_backpressure.in_flight_count(),
+        0,
+        "faulted Phase A must not allocate or leak a frame credit"
+    );
+    assert_eq!(
+        h.state.tile_cache.as_ref().unwrap().occupied_slots(),
+        slots_before_fault,
+        "faulted Phase A must not mutate or reset tile_cache"
+    );
     let err = h
         .conn
         .protocol_error()
@@ -7562,25 +7744,117 @@ fn test_wprsd_commit_truncated_shm_worker_sigbus_posts_invalid_fd_without_crash(
     );
     let msgs = h.drain_messages();
     assert!(
-        msgs.iter().any(|m| matches!(m, SendType::RawBuffer(_))),
-        "streaming commit queues RawBuffer before worker SIGBUS; got: {msgs:?}"
+        !msgs.iter().any(|m| matches!(m, SendType::RawBuffer(_))),
+        "Phase-A SIGBUS must fail pre-send without emitting a corrupt RawBuffer; got: {msgs:?}"
     );
     assert!(
-        msgs.iter().any(|m| matches!(
+        !msgs.iter().any(|m| matches!(
             m,
             SendType::Object(Request::Surface(
                 crate::serialization::wayland::SurfaceRequest {
-                    payload: crate::serialization::wayland::SurfaceRequestPayload::Commit(
-                        crate::serialization::wayland::SurfaceState {
-                            buffer: Some(crate::serialization::wayland::BufferAssignment::Removed),
-                            ..
-                        }
-                    ),
+                    payload: crate::serialization::wayland::SurfaceRequestPayload::Commit(_),
                     ..
                 }
             ))
         )),
-        "faulted streaming commit must detach remote surface buffer; got: {msgs:?}"
+        "Phase-A SIGBUS must fail pre-send without emitting Surface(Commit); got: {msgs:?}"
+    );
+}
+
+#[test]
+#[cfg(all(unix, not(miri)))]
+fn test_wprsd_commit_truncated_shm_worker_sigbus_full_frame_fails_pre_send() {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+
+    let mut h = AlphaWireHarness::new(true);
+    let conn_id = h.conn_id;
+    h.state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::SetTileCacheConfig(
+            crate::serialization::TileCacheConfig::DEFAULT,
+        )),
+    );
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let shm = h.client_data.shm.clone().unwrap();
+
+    let width = 512usize;
+    let height = 512usize;
+    let stride = width * 4;
+    let byte_len = height * stride;
+    let pixels = vec![0x5Au8; byte_len];
+
+    let path = std::env::temp_dir().join(format!(
+        "wprs_sigbus_full_commit_test_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(&pixels).unwrap();
+    _ = std::fs::remove_file(&path);
+
+    let pool = shm.create_pool(file.as_fd(), byte_len as i32, &h.qh, ());
+    let buf = pool.create_buffer(
+        0,
+        width as i32,
+        height as i32,
+        stride as i32,
+        wl_shm::Format::Xrgb8888,
+        &h.qh,
+        (),
+    );
+    let surface = compositor.create_surface(&h.qh, ());
+    h.roundtrip();
+    h.drain_messages();
+
+    // Truncate before the very first (full-frame) commit so Phase-A full
+    // snapshot hits SIGBUS on WorkerPool threads.
+    file.set_len(4096).unwrap();
+    surface.attach(Some(&buf), 0, 0);
+    surface.commit();
+    let _ = h.conn.flush();
+    let _ = h.display.dispatch_clients(&mut h.state);
+    let _ = h.display.flush_clients();
+    if let Some(guard) = h.conn.prepare_read() {
+        let _ = guard.read();
+    }
+    let _ = h.queue.dispatch_pending(&mut h.client_data);
+
+    assert!(h.state.encode_in_flight.is_none());
+    assert!(
+        h.state
+            .session_ref()
+            .surfaces
+            .values()
+            .all(|s| s.synced_buffer.is_none())
+    );
+    assert_eq!(
+        h.state.session_ref().frame_backpressure.in_flight_count(),
+        0
+    );
+    assert_eq!(h.state.tile_cache.as_ref().unwrap().occupied_slots(), 0);
+    let err = h
+        .conn
+        .protocol_error()
+        .expect("client must receive InvalidFd protocol error");
+    assert_eq!(
+        err.code,
+        smithay::reexports::wayland_server::protocol::wl_shm::Error::InvalidFd as u32
+    );
+    let msgs = h.drain_messages();
+    assert!(
+        !msgs.iter().any(|m| matches!(m, SendType::RawBuffer(_))),
+        "full-frame Phase-A SIGBUS must fail pre-send without emitting RawBuffer"
     );
 }
 
@@ -7729,7 +8003,7 @@ fn test_wprsd_tile_cache_aba_resync_disconnect_and_reconnect_wire() {
     let (hdr_pre, hits_pre) = got_pre.expect("expected pre-negotiation RawBuffer");
     assert_eq!(hdr_pre.reset_tile_cache, Some(TileCacheConfig::DISABLED));
     assert_eq!(hits_pre, 0);
-    assert_eq!(h.state.session_ref().tile_cache.occupied_slots(), 0);
+    assert_eq!(h.state.tile_cache.as_ref().unwrap().occupied_slots(), 0);
     assert_eq!(canvas, frame_b);
 
     // 1. Client negotiates `DEFAULT` -> Frame A emits `reset_tile_cache = Some(DEFAULT)`.
@@ -7787,7 +8061,7 @@ fn test_wprsd_tile_cache_aba_resync_disconnect_and_reconnect_wire() {
             payload: SurfaceEventPayload::BufferResyncRequested,
         })),
     );
-    assert_eq!(h.state.session_ref().tile_cache.occupied_slots(), 0);
+    assert_eq!(h.state.tile_cache.as_ref().unwrap().occupied_slots(), 0);
     commit_frame(&mut h, &frame_b);
     let mut got_resync = None;
     for msg in h.drain_messages() {
@@ -7821,15 +8095,17 @@ fn test_wprsd_tile_cache_aba_resync_disconnect_and_reconnect_wire() {
     let (hdr_dis, hits_dis) = got_disabled.expect("expected RawBuffer after disable");
     assert_eq!(hdr_dis.reset_tile_cache, Some(TileCacheConfig::DISABLED));
     assert_eq!(hits_dis, 0);
-    assert_eq!(h.state.session_ref().tile_cache.occupied_slots(), 0);
+    assert_eq!(h.state.tile_cache.as_ref().unwrap().occupied_slots(), 0);
     assert_eq!(client_cache.occupied_slots(), 0);
     assert_eq!(canvas, frame_a);
 
-    // 5. Disconnect drops the active `ClientSession` (and its tile cache);
+    // 5. Disconnect drops the active `ClientSession` and clears the tile cache;
     //    reconnect starts conservative (`reset_tile_cache = Some(DISABLED)`)
     //    until the new client negotiates `SetTileCacheConfig`.
     h.disconnect_wprsc();
     assert!(h.state.session.is_none());
+    assert_eq!(h.state.tile_cache.as_ref().unwrap().occupied_slots(), 0);
+    assert_eq!(h.state.tile_cache.as_ref().unwrap().used_bytes(), 0);
 
     h.connect_wprsc();
     client_cache.clear();
@@ -8103,4 +8379,999 @@ fn test_dormant_shadow_compression_lifecycle_unchanged_wake_and_resize() {
     assert_eq!(resized_canvas, frame[..new_len]);
     assert!(!synced(&h, sid).shadow.is_compressed());
     assert_eq!(synced(&h, sid).shadow.len(), new_len);
+}
+
+fn make_async_test_shm_surface(
+    tag: &str,
+    width: usize,
+    height: usize,
+    h: &mut AlphaWireHarness,
+) -> (
+    wl_surface::WlSurface,
+    smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool,
+    smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer,
+    std::fs::File,
+    Vec<u8>,
+) {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+
+    let stride = width * 4;
+    let byte_len = height * stride;
+    let path = std::env::temp_dir().join(format!(
+        "wprs_async_enc_{tag}_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let pixels = vec![0x20u8; byte_len];
+    file.write_all(&pixels).unwrap();
+    _ = std::fs::remove_file(&path);
+    let shm = h.client_data.shm.clone().unwrap();
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let pool = shm.create_pool(file.as_fd(), byte_len as i32, &h.qh, ());
+    let buf = pool.create_buffer(
+        0,
+        width as i32,
+        height as i32,
+        stride as i32,
+        wl_shm::Format::Xrgb8888,
+        &h.qh,
+        (),
+    );
+    let surface = compositor.create_surface(&h.qh, ());
+    (surface, pool, buf, file, pixels)
+}
+
+fn install_encode_pause_gate(
+    state: &mut WprsServerState,
+) -> (
+    crossbeam_channel::Receiver<()>,
+    crossbeam_channel::Sender<()>,
+) {
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    state.next_encode_hook = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }));
+    (entered_rx, release_tx)
+}
+
+fn decode_wire_raw_buffer(
+    rb: crate::serialization::framing::StreamingCompressedTiles,
+    canvas: &mut [u8],
+    stride: usize,
+    decompressor: &mut crate::sharding_compression::ShardingDecompressor,
+    client_cache: &mut crate::filtering::ClientTileCache,
+) -> (crate::serialization::framing::RawBufferHeader, usize) {
+    use crate::filtering;
+    use crate::filtering::ValidatedTileStream;
+    use crate::serialization::framing::CompressedTileStream;
+
+    let mut wire = Vec::new();
+    rb.framed_write(&mut wire).unwrap();
+    let mut cursor = wire.as_slice();
+    let mut parsed = None;
+    CompressedTileStream::read_from_stream(&mut cursor, |s| {
+        parsed = Some(s);
+        Ok(())
+    })
+    .unwrap();
+    let stream = parsed.unwrap();
+    let hdr = stream.header.clone();
+    if let Some(cfg) = hdr.reset_tile_cache {
+        client_cache.reset_in_band(cfg).unwrap();
+    }
+    let mut hits = 0usize;
+    let (tx, rx) = crossbeam_channel::unbounded();
+    for tile in stream.tiles {
+        let tile = tile.unwrap();
+        if matches!(
+            tile.payload,
+            crate::serialization::framing::TilePayload::CacheHit(_)
+        ) {
+            hits += 1;
+        }
+        tx.send(Ok(tile)).unwrap();
+    }
+    drop(tx);
+    let val = ValidatedTileStream::new(CompressedTileStream {
+        header: hdr.clone(),
+        tiles: rx,
+    })
+    .unwrap();
+    if !val.copy_rects().is_empty() {
+        filtering::apply_copy_rects_in_place(canvas, stride, val.copy_rects());
+    }
+    filtering::decompress_and_unfilter_streaming(val, decompressor, canvas, Some(client_cache))
+        .unwrap();
+    (hdr, hits)
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_async_encode_keeps_calloop_responsive_to_input_heartbeat_and_ack() {
+    use std::io::Seek;
+    use std::io::Write;
+    use std::num::NonZeroUsize;
+    use std::time::Instant;
+
+    use crate::filtering;
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::wayland::KeyInner;
+    use crate::serialization::wayland::KeyState;
+    use crate::serialization::wayland::KeyboardEvent;
+    use crate::serialization::wayland::PointerEvent;
+    use crate::serialization::wayland::PointerEventKind;
+
+    let mut h = AlphaWireHarness::new(true);
+    let conn_id = h.conn_id;
+    let (width, height) = (512usize, 512usize);
+    let stride = width * 4;
+    let (surface, _pool, buf, mut file, mut pixels) =
+        make_async_test_shm_surface("resp", width, height, &mut h);
+    let mut decomp =
+        crate::sharding_compression::ShardingDecompressor::new(NonZeroUsize::new(2).unwrap())
+            .unwrap();
+    let mut cli_cache = filtering::ClientTileCache::new();
+    let mut canvas = vec![0u8; pixels.len()];
+
+    // 1. Initial frame completes and leaves credit `seq0` in flight.
+    for (i, b) in pixels.iter_mut().enumerate() {
+        *b = if i % 4 == 3 { 0xFF } else { (i * 11) as u8 };
+    }
+    file.rewind().unwrap();
+    file.write_all(&pixels).unwrap();
+    surface.attach(Some(&buf), 0, 0);
+    surface.commit();
+    h.roundtrip();
+    let sid = h.server_surface_id(&surface);
+    let mut seq0 = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, _) =
+                decode_wire_raw_buffer(rb, &mut canvas, stride, &mut decomp, &mut cli_cache);
+            seq0 = Some(hdr.frame_seq);
+        }
+    }
+    let seq0 = seq0.expect("frame 0 RawBuffer");
+    assert_eq!(canvas, pixels);
+    assert_eq!(
+        h.state.session_ref().frame_backpressure.in_flight_count(),
+        1
+    );
+
+    // 2. Commit frame 1 with a pause gate on `"wprsd-encode"` so Phase B
+    //    stays actively in flight while we exercise the main thread.
+    let (entered_rx, release_tx) = install_encode_pause_gate(&mut h.state);
+    for y in 0..128 {
+        for x in 0..128 {
+            let off = y * stride + x * 4;
+            pixels[off] = 0xEE;
+            pixels[off + 1] = 0x22;
+            pixels[off + 2] = 0x77;
+            pixels[off + 3] = 0xFF;
+        }
+    }
+    file.rewind().unwrap();
+    file.write_all(&pixels).unwrap();
+    surface.attach(Some(&buf), 0, 0);
+    surface.damage_buffer(0, 0, 128, 128);
+    surface.commit();
+    h.roundtrip_async();
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("wprsd-encode must enter Phase B");
+
+    assert!(h.state.encode_in_flight.is_some());
+    assert!(h.state.compressor.is_none());
+    assert!(h.state.tile_cache.is_none());
+    assert_eq!(
+        h.state.session_ref().frame_backpressure.in_flight_count(),
+        2
+    );
+
+    // 3. While Phase B is blocked: Heartbeat, PointerFrame, KeyboardEvent,
+    //    FrameAck, dormant sweep, and unsynced-surface check ALL complete
+    //    immediately on the main thread without blocking.
+    let t_hb = Instant::now();
+    h.state
+        .handle_event(conn_id, RecvType::Object(Event::Heartbeat { seq: 77 }));
+    let hb_elapsed = t_hb.elapsed();
+    assert!(
+        hb_elapsed < Duration::from_millis(50),
+        "Heartbeat must not block on Phase B (took {hb_elapsed:?})"
+    );
+    // High-priority HeartbeatAck preempts queued Normal messages.
+    let first_msg = h.rx.try_recv().unwrap();
+    assert!(
+        matches!(
+            first_msg,
+            SendType::Object(Request::HeartbeatAck { seq: 77 })
+        ),
+        "expected High-priority HeartbeatAck immediately, got {first_msg:?}"
+    );
+
+    let t_input = Instant::now();
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerFrame(vec![
+            PointerEvent {
+                surface_id: sid,
+                position: (10.0, 20.0).into(),
+                kind: PointerEventKind::Enter { serial: 10 },
+            },
+            PointerEvent {
+                surface_id: sid,
+                position: (123.0, 45.0).into(),
+                kind: PointerEventKind::Motion,
+            },
+            PointerEvent {
+                surface_id: sid,
+                position: (123.0, 45.0).into(),
+                kind: PointerEventKind::Press {
+                    serial: 11,
+                    button: 0x110,
+                },
+            },
+        ])),
+    );
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Enter {
+            serial: 12,
+            surface_id: sid,
+            keycodes: Vec::new(),
+            keysyms: Vec::new(),
+        })),
+    );
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            serial: 13,
+            raw_code: 30,
+            state: KeyState::Pressed,
+        }))),
+    );
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            serial: 14,
+            raw_code: 30,
+            state: KeyState::Released,
+        }))),
+    );
+    h.roundtrip_async();
+    assert!(
+        t_input.elapsed() < Duration::from_millis(50),
+        "input dispatch must stay responsive while Phase B is blocked"
+    );
+    assert!(h.client_data.pointer_motions.contains(&(123.0, 45.0)));
+    assert!(h.client_data.last_button_serial.is_some());
+    assert_eq!(h.client_data.key_events, vec![(30, true), (30, false)]);
+
+    // FrameAck for seq0 frees its credit immediately without blocking.
+    h.ack_frame_async(seq0);
+    assert_eq!(
+        h.state.session_ref().frame_backpressure.in_flight_count(),
+        1
+    );
+
+    // Dormant sweep skips immediately while compressor is checked out.
+    assert_eq!(
+        h.state
+            .compress_dormant_shadows(Instant::now() + Duration::from_secs(3600)),
+        0
+    );
+
+    // `sync_surface_if_unsynced` recognizes the in-flight live shadow and
+    // does not redundantly re-sync the surface.
+    let srv_surface = {
+        let oid = h.state.object_map[&sid].clone();
+        let cli = h.state.dh.get_client(oid.clone()).unwrap();
+        cli.object_from_protocol_id::<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>(
+            &h.state.dh,
+            oid.protocol_id(),
+        )
+        .unwrap()
+    };
+    h.state.sync_surface_if_unsynced(&srv_surface);
+    assert!(!h.state.session_ref().frame_backpressure.is_deferred(sid));
+
+    // 4. Release Phase-B gate -> EncodeJobDone restores state and streams
+    //    bit-exact frame 1 pixels.
+    let _ = release_tx.send(());
+    h.drain_pending_encode();
+    assert!(h.state.encode_in_flight.is_none());
+    assert!(h.state.compressor.is_some());
+    assert!(h.state.tile_cache.is_some());
+    assert!(
+        h.state
+            .session_ref()
+            .surfaces
+            .get(&sid)
+            .and_then(|s| s.synced_buffer.as_ref())
+            .is_some()
+    );
+
+    let mut got_frame1 = false;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, _) =
+                decode_wire_raw_buffer(rb, &mut canvas, stride, &mut decomp, &mut cli_cache);
+            assert!(hdr.incremental);
+            h.ack_frame(hdr.frame_seq);
+            got_frame1 = true;
+        }
+    }
+    assert!(got_frame1);
+    assert_eq!(canvas, pixels);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_async_encode_defers_coalesces_pipelines_3_frames_and_unchanged_skips_worker() {
+    use std::io::Seek;
+    use std::io::Write;
+    use std::num::NonZeroUsize;
+
+    use crate::constants;
+    use crate::filtering;
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+
+    let mut h = AlphaWireHarness::new(true);
+    h.state.frame_interval = Duration::ZERO;
+    let conn_id = h.conn_id;
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::SetTileCacheConfig(
+            crate::serialization::TileCacheConfig::DEFAULT,
+        )),
+    );
+
+    let (width, height) = (512usize, 512usize);
+    let stride = width * 4;
+    let (sa, _pa, ba, mut fa, mut pxa) =
+        make_async_test_shm_surface("pipe_a", width, height, &mut h);
+    let (sb, _pb, bb, mut fb, mut pxb) =
+        make_async_test_shm_surface("pipe_b", width, height, &mut h);
+    let mut decomp =
+        crate::sharding_compression::ShardingDecompressor::new(NonZeroUsize::new(2).unwrap())
+            .unwrap();
+    let mut cli_cache = filtering::ClientTileCache::new();
+    let mut canvas_a = vec![0u8; pxa.len()];
+    let mut canvas_b = vec![0u8; pxb.len()];
+
+    let paint = |buf: &mut [u8], rx: usize, ry: usize, rw: usize, rh: usize, c: [u8; 4]| {
+        for y in ry..(ry + rh) {
+            for x in rx..(rx + rw) {
+                let off = y * stride + x * 4;
+                buf[off..off + 4].copy_from_slice(&c);
+            }
+        }
+    };
+
+    // Initial commit for A (acked so 0 credits in flight).
+    paint(&mut pxa, 0, 0, width, height, [0x10, 0x20, 0x30, 0xFF]);
+    fa.rewind().unwrap();
+    fa.write_all(&pxa).unwrap();
+    sa.attach(Some(&ba), 0, 0);
+    sa.commit();
+    h.roundtrip();
+    let sid_a = h.server_surface_id(&sa);
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, _) =
+                decode_wire_raw_buffer(rb, &mut canvas_a, stride, &mut decomp, &mut cli_cache);
+            h.ack_frame(hdr.frame_seq);
+        }
+    }
+    assert_eq!(canvas_a, pxa);
+
+    // 1. Start A frame 1 paused in Phase B (`in_flight == 1`).
+    let (entered_rx, release_tx) = install_encode_pause_gate(&mut h.state);
+    paint(&mut pxa, 0, 0, 128, 128, [0x44, 0x55, 0x66, 0xFF]);
+    fa.rewind().unwrap();
+    fa.write_all(&pxa).unwrap();
+    sa.attach(Some(&ba), 0, 0);
+    sa.damage_buffer(0, 0, 128, 128);
+    sa.commit();
+    h.roundtrip_async();
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // 2. While A1 is in Phase B: commit B1 (cb=101), A2 (cb=102, rect 1),
+    //    and A3 (cb=103, rect 2) -> B defers first, A coalesces A2+A3
+    //    second; frame callbacks stay held until each surface flushes.
+    paint(&mut pxb, 0, 0, width, height, [0x99, 0x22, 0x11, 0xFF]);
+    fb.rewind().unwrap();
+    fb.write_all(&pxb).unwrap();
+    let _cb_b1 = sb.frame(&h.qh, 101);
+    sb.attach(Some(&bb), 0, 0);
+    sb.commit();
+
+    paint(&mut pxa, 128, 0, 128, 128, [0xAA, 0xBB, 0xCC, 0xFF]);
+    fa.rewind().unwrap();
+    fa.write_all(&pxa).unwrap();
+    let _cb_a2 = sa.frame(&h.qh, 102);
+    sa.attach(Some(&ba), 0, 0);
+    sa.damage_buffer(128, 0, 128, 128);
+    sa.commit();
+
+    paint(&mut pxa, 256, 256, 128, 128, [0x12, 0x34, 0x56, 0xFF]);
+    fa.rewind().unwrap();
+    fa.write_all(&pxa).unwrap();
+    let _cb_a3 = sa.frame(&h.qh, 103);
+    sa.attach(Some(&ba), 0, 0);
+    sa.damage_buffer(256, 256, 128, 128);
+    sa.commit();
+    h.roundtrip_async();
+
+    let sid_b = h.server_surface_id(&sb);
+    assert!(h.state.session_ref().frame_backpressure.is_deferred(sid_b));
+    assert!(h.state.session_ref().frame_backpressure.is_deferred(sid_a));
+    assert_eq!(h.state.session_ref().frame_backpressure.deferred_len(), 2);
+    assert!(
+        h.client_data.frame_callbacks_done.is_empty(),
+        "deferred frame callbacks must stay held until flush"
+    );
+
+    // 3. Release gate with ZERO FrameAcks: all 3 frames (`A1`, `B1`,
+    //    coalesced `A2+3`) pipeline up to `MAX_IN_FLIGHT_FRAMES == 3`.
+    let _ = release_tx.send(());
+    h.drain_pending_encode();
+    h.roundtrip_async();
+
+    assert_eq!(
+        h.state.session_ref().frame_backpressure.in_flight_count(),
+        constants::MAX_IN_FLIGHT_FRAMES
+    );
+    assert_eq!(h.state.session_ref().frame_backpressure.deferred_len(), 0);
+    assert_eq!(h.client_data.frame_callbacks_done, vec![101, 102, 103]);
+
+    let mut seqs = Vec::new();
+    let mut rbs = Vec::new();
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            rbs.push(rb);
+        }
+    }
+    assert_eq!(rbs.len(), 3);
+    assert_eq!(rbs[0].header.surface, sid_a);
+    assert!(rbs[0].header.incremental);
+    assert_eq!(rbs[1].header.surface, sid_b);
+    assert!(!rbs[1].header.incremental);
+    assert_eq!(rbs[2].header.surface, sid_a);
+    assert!(
+        rbs[2].header.incremental,
+        "coalesced A2+3 must diff incrementally against A1's returned shadow"
+    );
+    for rb in rbs {
+        let dst = if rb.header.surface == sid_a {
+            &mut canvas_a
+        } else {
+            &mut canvas_b
+        };
+        let (hdr, _) = decode_wire_raw_buffer(rb, dst, stride, &mut decomp, &mut cli_cache);
+        seqs.push(hdr.frame_seq);
+    }
+    assert_eq!(canvas_a, pxa);
+    assert_eq!(canvas_b, pxb);
+
+    // 4. With all 3 credits full, a 4th commit defers until FrameAck arrives.
+    paint(&mut pxb, 0, 0, 128, 128, [0xFE, 0xDC, 0xBA, 0xFF]);
+    fb.rewind().unwrap();
+    fb.write_all(&pxb).unwrap();
+    sb.attach(Some(&bb), 0, 0);
+    sb.damage_buffer(0, 0, 128, 128);
+    sb.commit();
+    h.roundtrip();
+    assert!(h.state.session_ref().frame_backpressure.is_deferred(sid_b));
+    assert!(h.drain_messages().is_empty());
+
+    h.ack_frame(seqs.remove(0));
+    assert!(!h.state.session_ref().frame_backpressure.is_deferred(sid_b));
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, _) =
+                decode_wire_raw_buffer(rb, &mut canvas_b, stride, &mut decomp, &mut cli_cache);
+            seqs.push(hdr.frame_seq);
+        }
+    }
+    assert_eq!(canvas_b, pxb);
+    for seq in seqs {
+        h.ack_frame(seq);
+    }
+
+    // 5. Unchanged incremental commit never dispatches `"wprsd-encode"`.
+    h.state.next_encode_hook = Some(Box::new(|| {
+        panic!("unchanged frame must never dispatch Phase B to wprsd-encode");
+    }));
+    sa.attach(Some(&ba), 0, 0);
+    sa.damage_buffer(0, 0, width as i32, height as i32);
+    sa.commit();
+    h.roundtrip();
+    assert!(
+        h.state.next_encode_hook.is_some(),
+        "unchanged frame must leave next_encode_hook untouched"
+    );
+    assert!(
+        h.drain_messages()
+            .into_iter()
+            .all(|m| !matches!(m, SendType::RawBuffer(_)))
+    );
+    h.state.next_encode_hook = None;
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_async_encode_mid_flight_invalidations_config_and_reconnect_lockstep() {
+    use std::io::Seek;
+    use std::io::Write;
+    use std::num::NonZeroUsize;
+
+    use crate::filtering;
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::TileCacheConfig;
+    use crate::serialization::wayland::SurfaceEvent;
+    use crate::serialization::wayland::SurfaceEventPayload;
+
+    let mut h = AlphaWireHarness::new(true);
+    let conn_id = h.conn_id;
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DEFAULT)),
+    );
+
+    let (width, height) = (512usize, 512usize);
+    let stride = width * 4;
+    let mut decomp =
+        crate::sharding_compression::ShardingDecompressor::new(NonZeroUsize::new(2).unwrap())
+            .unwrap();
+    let mut cli_cache = filtering::ClientTileCache::new();
+
+    // (a) `attach(NULL)` mid-Phase-B discards returned shadow so next
+    //     same-sized commit transmits a full frame.
+    let (sa, _pa, ba, mut fa, mut pxa) =
+        make_async_test_shm_surface("inv_a", width, height, &mut h);
+    for (i, b) in pxa.iter_mut().enumerate() {
+        *b = if i % 4 == 3 { 0xFF } else { (i * 7) as u8 };
+    }
+    fa.rewind().unwrap();
+    fa.write_all(&pxa).unwrap();
+    let (entered_rx, release_tx) = install_encode_pause_gate(&mut h.state);
+    sa.attach(Some(&ba), 0, 0);
+    sa.commit();
+    h.roundtrip_async();
+    let sid_a = h.server_surface_id(&sa);
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    sa.attach(None, 0, 0);
+    sa.commit();
+    h.roundtrip_async();
+    let _ = release_tx.send(());
+    h.drain_pending_encode();
+    assert!(
+        h.state
+            .session_ref()
+            .surfaces
+            .get(&sid_a)
+            .and_then(|s| s.synced_buffer.as_ref())
+            .is_none(),
+        "attach(NULL) mid-Phase-B must discard the returned shadow"
+    );
+    let mut tmp_canvas = vec![0u8; pxa.len()];
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, _) =
+                decode_wire_raw_buffer(rb, &mut tmp_canvas, stride, &mut decomp, &mut cli_cache);
+            h.ack_frame(hdr.frame_seq);
+        }
+    }
+
+    // Next commit on A (same size) must send a full frame (`!incremental`).
+    sa.attach(Some(&ba), 0, 0);
+    sa.commit();
+    h.roundtrip();
+    let mut saw_full = false;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            assert!(!rb.header.incremental);
+            let (hdr, _) =
+                decode_wire_raw_buffer(rb, &mut tmp_canvas, stride, &mut decomp, &mut cli_cache);
+            h.ack_frame(hdr.frame_seq);
+            saw_full = true;
+        }
+    }
+    assert!(saw_full);
+    assert_eq!(tmp_canvas, pxa);
+
+    // (b) `Surface(Destroyed)` mid-Phase-B discards returned shadow cleanly.
+    let (sb, _pb, bb, mut fb, mut pxb) =
+        make_async_test_shm_surface("inv_b", width, height, &mut h);
+    for (i, b) in pxb.iter_mut().enumerate() {
+        *b = if i % 4 == 3 { 0xFF } else { (i * 13) as u8 };
+    }
+    fb.rewind().unwrap();
+    fb.write_all(&pxb).unwrap();
+    let (entered_rx, release_tx) = install_encode_pause_gate(&mut h.state);
+    sb.attach(Some(&bb), 0, 0);
+    sb.commit();
+    h.roundtrip_async();
+    let sid_b = h.server_surface_id(&sb);
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    sb.destroy();
+    h.roundtrip_async();
+    let _ = release_tx.send(());
+    h.drain_pending_encode();
+    assert!(
+        h.state
+            .session_ref()
+            .surfaces
+            .get(&sid_b)
+            .and_then(|s| s.synced_buffer.as_ref())
+            .is_none()
+    );
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, _) =
+                decode_wire_raw_buffer(rb, &mut tmp_canvas, stride, &mut decomp, &mut cli_cache);
+            h.ack_frame(hdr.frame_seq);
+        }
+    }
+
+    // (c) `BufferResyncRequested` mid-Phase-B discards shadow and arms
+    //     `PendingTileCacheOp::ResetForPeer`, self-healing on next frame.
+    let wm_base = h.client_data.xdg_wm_base.clone().unwrap();
+    let (sc, _pc, bc, mut fc, mut pxc) =
+        make_async_test_shm_surface("inv_c", width, height, &mut h);
+    let xdg_c = wm_base.get_xdg_surface(&sc, &h.qh, ());
+    let _tl_c = xdg_c.get_toplevel(&h.qh, ());
+    sc.commit();
+    h.roundtrip();
+    let sid_c = h.server_surface_id(&sc);
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Toplevel(
+            crate::serialization::xdg_shell::ToplevelEvent::Configure(
+                crate::serialization::xdg_shell::ToplevelConfigure {
+                    surface_id: sid_c,
+                    new_size: (None, None).into(),
+                    suggested_bounds: None,
+                    decoration_mode: crate::serialization::xdg_shell::DecorationMode::Client,
+                    state: crate::serialization::xdg_shell::WindowState::ACTIVATED,
+                },
+            ),
+        )),
+    );
+    h.roundtrip();
+    h.drain_messages();
+
+    for (i, b) in pxc.iter_mut().enumerate() {
+        *b = if i % 4 == 3 {
+            0xFF
+        } else {
+            ((i * 19) ^ (i >> 10) ^ (i >> 17)).wrapping_add(3) as u8
+        };
+    }
+    fc.rewind().unwrap();
+    fc.write_all(&pxc).unwrap();
+    let (entered_rx, release_tx) = install_encode_pause_gate(&mut h.state);
+    sc.attach(Some(&bc), 0, 0);
+    sc.commit();
+    h.roundtrip_async();
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: sid_c,
+            payload: SurfaceEventPayload::BufferResyncRequested,
+        })),
+    );
+    let _ = release_tx.send(());
+    h.drain_pending_encode();
+    assert!(
+        h.state
+            .session_ref()
+            .surfaces
+            .get(&sid_c)
+            .and_then(|s| s.synced_buffer.as_ref())
+            .is_none()
+    );
+    assert_eq!(h.state.tile_cache.as_ref().unwrap().occupied_slots(), 0);
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, _) =
+                decode_wire_raw_buffer(rb, &mut tmp_canvas, stride, &mut decomp, &mut cli_cache);
+            h.ack_frame(hdr.frame_seq);
+        }
+    }
+
+    sc.attach(Some(&bc), 0, 0);
+    sc.commit();
+    h.roundtrip();
+    let mut resync_hdr = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, hits) =
+                decode_wire_raw_buffer(rb, &mut tmp_canvas, stride, &mut decomp, &mut cli_cache);
+            assert_eq!(hits, 0);
+            h.ack_frame(hdr.frame_seq);
+            resync_hdr = Some(hdr);
+        }
+    }
+    let resync_hdr = resync_hdr.expect("expected full frame after mid-encode resync");
+    assert!(!resync_hdr.incremental);
+    assert_eq!(resync_hdr.reset_tile_cache, Some(TileCacheConfig::DEFAULT));
+    assert_eq!(tmp_canvas, pxc);
+
+    // (d) `SetTileCacheConfig` mid-Phase-B updates logical config
+    //     immediately and applies the latest reconfiguration on completion.
+    pxc[0] ^= 0xFF;
+    fc.rewind().unwrap();
+    fc.write_all(&pxc).unwrap();
+    let (entered_rx, release_tx) = install_encode_pause_gate(&mut h.state);
+    sc.attach(Some(&bc), 0, 0);
+    sc.damage_buffer(0, 0, 64, 64);
+    sc.commit();
+    h.roundtrip_async();
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let custom_cfg = TileCacheConfig::new(32 * 1024 * 1024, 4096).unwrap();
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::SetTileCacheConfig(custom_cfg)),
+    );
+    assert_eq!(h.state.current_tile_cache_config(), custom_cfg);
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DISABLED)),
+    );
+    assert_eq!(
+        h.state.current_tile_cache_config(),
+        TileCacheConfig::DISABLED
+    );
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DEFAULT)),
+    );
+    assert_eq!(
+        h.state.current_tile_cache_config(),
+        TileCacheConfig::DEFAULT
+    );
+
+    let _ = release_tx.send(());
+    h.drain_pending_encode();
+    assert_eq!(h.state.tile_cache.as_ref().unwrap().occupied_slots(), 0);
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, _) =
+                decode_wire_raw_buffer(rb, &mut tmp_canvas, stride, &mut decomp, &mut cli_cache);
+            h.ack_frame(hdr.frame_seq);
+        }
+    }
+
+    pxc[4] ^= 0xAA;
+    fc.rewind().unwrap();
+    fc.write_all(&pxc).unwrap();
+    sc.attach(Some(&bc), 0, 0);
+    sc.damage_buffer(0, 0, 64, 64);
+    sc.commit();
+    h.roundtrip();
+    let mut reconf_hdr = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, _) =
+                decode_wire_raw_buffer(rb, &mut tmp_canvas, stride, &mut decomp, &mut cli_cache);
+            h.ack_frame(hdr.frame_seq);
+            reconf_hdr = Some(hdr);
+        }
+    }
+    assert_eq!(
+        reconf_hdr.unwrap().reset_tile_cache,
+        Some(TileCacheConfig::DEFAULT)
+    );
+    assert_eq!(tmp_canvas, pxc);
+
+    // (e) `Disconnected` -> `Connected` mid-Phase-B: Client 2's initial
+    //     sync defers until Client 1's Phase B finishes, then reconfigures
+    //     to `DISABLED` and flushes Client 2's full frame cleanly.
+    pxc[8] ^= 0x55;
+    fc.rewind().unwrap();
+    fc.write_all(&pxc).unwrap();
+    let (entered_rx, release_tx) = install_encode_pause_gate(&mut h.state);
+    sc.attach(Some(&bc), 0, 0);
+    sc.damage_buffer(0, 0, 64, 64);
+    sc.commit();
+    h.roundtrip_async();
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // Client 1 disconnects and Client 2 connects BEFORE Phase B returns.
+    h.connect_wprsc_async();
+    assert_eq!(
+        h.state.current_tile_cache_config(),
+        TileCacheConfig::DISABLED
+    );
+    assert!(h.state.session_ref().frame_backpressure.is_deferred(sid_c));
+
+    let _ = release_tx.send(());
+    h.drain_pending_encode();
+    assert_eq!(h.state.tile_cache.as_ref().unwrap().occupied_slots(), 0);
+
+    let mut cli2_cache = filtering::ClientTileCache::new();
+    let mut cli2_canvas = vec![0u8; pxc.len()];
+    let mut reconn_hdr = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, hits) =
+                decode_wire_raw_buffer(rb, &mut cli2_canvas, stride, &mut decomp, &mut cli2_cache);
+            assert_eq!(hits, 0);
+            h.ack_frame(hdr.frame_seq);
+            reconn_hdr = Some(hdr);
+        }
+    }
+    let reconn_hdr = reconn_hdr.expect("Client 2 must receive full initial sync frame");
+    assert!(!reconn_hdr.incremental);
+    assert_eq!(reconn_hdr.reset_tile_cache, Some(TileCacheConfig::DISABLED));
+    assert_eq!(cli2_canvas, pxc);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_async_encode_sync_subsurface_atomic_commit_order() {
+    use std::io::Seek;
+    use std::io::Write;
+
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+
+    let mut h = AlphaWireHarness::new(true);
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let subcompositor = h.client_data.subcompositor.clone().unwrap();
+    let (width, height) = (256usize, 256usize);
+
+    // Case 1: Two sync children (`c1`, `c2`) + bufferless `parent`.
+    // `c1` pauses in Phase B -> `c2` defers -> `parent` records itself as a
+    // deferred sync ancestor -> releasing Phase B flushes `c2` then emits
+    // `Commit(parent)` strictly after `[RawBuffer(c2), Commit(c2)]`.
+    let parent = compositor.create_surface(&h.qh, ());
+    let (c1, _p1, b1, mut f1, mut px1) =
+        make_async_test_shm_surface("sub_c1", width, height, &mut h);
+    let (c2, _p2, b2, mut f2, mut px2) =
+        make_async_test_shm_surface("sub_c2", width, height, &mut h);
+    let _sub1 = subcompositor.get_subsurface(&c1, &parent, &h.qh, ());
+    let _sub2 = subcompositor.get_subsurface(&c2, &parent, &h.qh, ());
+
+    px1.fill(0x33);
+    f1.rewind().unwrap();
+    f1.write_all(&px1).unwrap();
+    px2.fill(0x66);
+    f2.rewind().unwrap();
+    f2.write_all(&px2).unwrap();
+
+    let (entered_rx, release_tx) = install_encode_pause_gate(&mut h.state);
+    c1.attach(Some(&b1), 0, 0);
+    c1.commit();
+    c2.attach(Some(&b2), 0, 0);
+    c2.commit();
+    parent.commit();
+    h.roundtrip_async();
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let pid = h.server_surface_id(&parent);
+    let c1_id = h.server_surface_id(&c1);
+    let c2_id = h.server_surface_id(&c2);
+    assert!(h.state.session_ref().frame_backpressure.is_deferred(c2_id));
+    assert!(h.state.session_ref().sync_tree.is_deferred_ancestor(pid));
+
+    let _ = release_tx.send(());
+    h.drain_pending_encode();
+    assert!(!h.state.session_ref().sync_tree.is_deferred_ancestor(pid));
+
+    let mut tags = Vec::new();
+    let mut seqs = Vec::new();
+    for msg in h.drain_messages() {
+        match msg {
+            SendType::RawBuffer(rb) => {
+                seqs.push(rb.header.frame_seq);
+                tags.push(("rb", rb.header.surface));
+            },
+            SendType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(_),
+            })) => {
+                tags.push(("commit", surface.surface));
+            },
+            _ => {},
+        }
+    }
+    assert_eq!(
+        tags.last().copied(),
+        Some(("commit", pid)),
+        "final parent commit must arrive strictly after both sync children: {tags:?}"
+    );
+    let pos_c1_rb = tags.iter().position(|&t| t == ("rb", c1_id)).unwrap();
+    let pos_c1_commit = tags.iter().position(|&t| t == ("commit", c1_id)).unwrap();
+    let pos_c2_rb = tags.iter().position(|&t| t == ("rb", c2_id)).unwrap();
+    let pos_c2_commit = tags.iter().position(|&t| t == ("commit", c2_id)).unwrap();
+    assert!(pos_c1_rb < pos_c1_commit);
+    assert!(pos_c1_commit < pos_c2_rb);
+    assert!(pos_c2_rb < pos_c2_commit);
+    assert!(pos_c2_commit < tags.len() - 1);
+    for seq in seqs {
+        h.ack_frame(seq);
+    }
+
+    // Case 2: Sync child `c3` paused in Phase B + buffered `parent`
+    // committing in the same batch -> `parent` defers behind `c3`, then
+    // flushes `[RawBuffer(c3), Commit(c3), RawBuffer(parent), Commit(parent)]`.
+    let (pbuf_surf, _pp, bp, mut fp, mut pxp) =
+        make_async_test_shm_surface("sub_pbuf", width, height, &mut h);
+    let (c3, _p3, b3, mut f3, mut px3) =
+        make_async_test_shm_surface("sub_c3", width, height, &mut h);
+    let _sub3 = subcompositor.get_subsurface(&c3, &pbuf_surf, &h.qh, ());
+    px3.fill(0x77);
+    f3.rewind().unwrap();
+    f3.write_all(&px3).unwrap();
+    pxp.fill(0x88);
+    fp.rewind().unwrap();
+    fp.write_all(&pxp).unwrap();
+
+    let (entered_rx, release_tx) = install_encode_pause_gate(&mut h.state);
+    c3.attach(Some(&b3), 0, 0);
+    c3.commit();
+    pbuf_surf.attach(Some(&bp), 0, 0);
+    pbuf_surf.commit();
+    h.roundtrip_async();
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let pbuf_id = h.server_surface_id(&pbuf_surf);
+    let c3_id = h.server_surface_id(&c3);
+    assert!(
+        h.state
+            .session_ref()
+            .frame_backpressure
+            .is_deferred(pbuf_id)
+    );
+
+    let _ = release_tx.send(());
+    h.drain_pending_encode();
+
+    let tags2: Vec<(&str, WlSurfaceId)> = h
+        .drain_messages()
+        .into_iter()
+        .filter_map(|msg| match msg {
+            SendType::RawBuffer(rb) => Some(("rb", rb.header.surface)),
+            SendType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(_),
+            })) => Some(("commit", surface.surface)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tags2,
+        vec![
+            ("rb", c3_id),
+            ("commit", c3_id),
+            ("rb", pbuf_id),
+            ("commit", pbuf_id),
+        ],
+        "buffered parent must flush atomically right after sync child"
+    );
 }

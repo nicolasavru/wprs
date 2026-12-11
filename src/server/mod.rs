@@ -28,6 +28,7 @@ use smithay::input::SeatState;
 use smithay::input::pointer::CursorImageStatus as SmithayCursorImageStatus;
 use smithay::output::Output;
 use smithay::reexports::calloop::LoopHandle;
+use smithay::reexports::calloop::channel as calloop_channel;
 use smithay::reexports::calloop::timer::TimeoutAction;
 use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeDecorationMode;
@@ -90,6 +91,7 @@ use crate::utils::SerialMap;
 
 pub mod client_handlers;
 pub mod data_device;
+mod encode_worker;
 pub mod proto_conv;
 pub mod smithay_handlers;
 mod sync_tree;
@@ -98,6 +100,8 @@ mod tests;
 mod touch;
 
 use data_device::WprsDataDeviceState;
+use encode_worker::EncodeJobDone;
+use encode_worker::EncodePipeline;
 use smithay_handlers::IdleInhibitManagerState;
 use smithay_handlers::IdleNotifyManagerState;
 use smithay_handlers::KeyboardShortcutsInhibitManagerState;
@@ -477,16 +481,10 @@ pub(crate) struct ClientSession {
     /// [`Event::SetCompressionMode`]; resets to [`CompressionMode::Lossless`]
     /// on every new client session.
     pub(crate) compression_mode: CompressionMode,
-    /// Connection-wide inter-frame tile cache directory negotiated via
-    /// [`Event::SetTileCacheConfig`]; starts disabled and resets cleanly on
-    /// every new client session.
-    pub(crate) tile_cache: ServerTileCache,
 }
 
 impl ClientSession {
     pub(crate) fn new(conn_id: u64) -> Self {
-        let mut tile_cache = ServerTileCache::with_config(TileCacheConfig::DISABLED);
-        tile_cache.mark_reset_pending();
         Self {
             conn_id,
             surfaces: HashMap::new(),
@@ -502,7 +500,6 @@ impl ClientSession {
             pressed_buttons: HashSet::new(),
             session_locked: false,
             compression_mode: CompressionMode::Lossless,
-            tile_cache,
         }
     }
 
@@ -753,6 +750,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
             .session
             .as_mut()
             .is_some_and(|session| session.remove_surface(surface_state.id).was_deferred);
+        state.discard_in_flight_shadow_for(surface_state.id);
         (surface_state.id, was_deferred)
     });
     if was_deferred {
@@ -769,6 +767,40 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
     }) {
         state.data_device_state.set_selection_focus(&state.dh, None);
     }
+}
+
+/// Tile-cache mutation requested while [`ServerTileCache`] is checked out to
+/// `"wprsd-encode"`, ordered in a 3-level subsumption lattice
+/// (`Clear < ResetForPeer < Reconfigure`).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum PendingTileCacheOp {
+    Clear,
+    ResetForPeer,
+    Reconfigure(TileCacheConfig),
+}
+
+impl PendingTileCacheOp {
+    fn merge(slot: &mut Option<Self>, next: Self) {
+        match (*slot, next) {
+            (None, op) => *slot = Some(op),
+            (Some(Self::Clear), Self::Clear) => {},
+            (Some(Self::Clear), Self::ResetForPeer) => *slot = Some(Self::ResetForPeer),
+            (Some(Self::ResetForPeer), Self::Clear | Self::ResetForPeer) => {},
+            (Some(Self::Reconfigure(_)), Self::Clear | Self::ResetForPeer) => {},
+            (_, Self::Reconfigure(cfg)) => *slot = Some(Self::Reconfigure(cfg)),
+        }
+    }
+}
+
+/// Tracking state for a single Phase-B frame encode currently running on
+/// `"wprsd-encode"`.
+#[derive(Debug)]
+pub(crate) struct InFlightEncode {
+    pub(crate) conn_id: u64,
+    pub(crate) surface_id: WlSurfaceId,
+    pub(crate) generation: u64,
+    pub(crate) discard_shadow: bool,
+    pub(crate) pending_cache_op: Option<PendingTileCacheOp>,
 }
 
 pub struct WprsServerState {
@@ -819,7 +851,26 @@ pub struct WprsServerState {
     next_cursor_seq: u64,
 
     pub serializer: Serializer<Request, Event>,
-    pub compressor: ShardingCompressor,
+    /// Owned directly while idle; temporarily moved to `"wprsd-encode"` while
+    /// `encode_in_flight` is `Some`.
+    pub compressor: Option<ShardingCompressor>,
+    /// Metadata-only connection-wide inter-frame tile cache directory tracking
+    /// which content hashes live in `wprsc`'s bounded decoded pixel slots.
+    /// Owned directly while idle; temporarily moved to `"wprsd-encode"` while
+    /// `encode_in_flight` is `Some`.
+    pub tile_cache: Option<ServerTileCache>,
+    /// Logical negotiated tile cache config (remains up to date even while
+    /// `tile_cache` is checked out to `"wprsd-encode"`).
+    tile_cache_config: TileCacheConfig,
+    /// Active off-main-thread Phase-B encode job, if any.
+    pub(crate) encode_in_flight: Option<InFlightEncode>,
+    pub(crate) next_encode_generation: u64,
+    #[cfg(test)]
+    pub(crate) next_encode_hook: Option<Box<dyn FnOnce() + Send>>,
+    /// Dedicated `"wprsd-encode"` coordinator thread. Declared after
+    /// `serializer` so teardown closes any active tile stream before joining
+    /// the worker.
+    pub(crate) encode_pipeline: EncodePipeline,
     /// Reverse map from monotonic `WlSurfaceId` back to its local Wayland
     /// `ObjectId`, used to look up the local surface for incoming remote
     /// pointer, keyboard, and drag-and-drop events.
@@ -832,6 +883,12 @@ pub struct WprsServerState {
     pub(crate) popup_surfaces: HashMap<ObjectId, PopupSurface>,
     pub outputs: HashMap<u32, (Output, GlobalId)>,
     pub(crate) session: Option<ClientSession>,
+}
+
+impl Drop for WprsServerState {
+    fn drop(&mut self) {
+        self.serializer.disconnect_active_connection();
+    }
 }
 
 impl PipePumpHost for WprsServerState {
@@ -866,6 +923,15 @@ impl WprsServerState {
         };
 
         let pipe_pump = PipePump::new(lh.clone());
+
+        let (encode_pipeline, encode_done_rx) =
+            EncodePipeline::new().expect("wprsd-encode worker spawn should never fail");
+        lh.insert_source(encode_done_rx, |event, _, state| {
+            if let calloop_channel::Event::Msg(done) = event {
+                state.handle_encode_done(done);
+            }
+        })
+        .expect("encode result channel registration should never fail");
 
         lh.insert_source(
             Timer::from_duration(constants::HEARTBEAT_INTERVAL),
@@ -929,7 +995,18 @@ impl WprsServerState {
             next_cursor_seq: 1,
             serializer,
             // TODO: try tuning this based on the number of cpus the machine has.
-            compressor: ShardingCompressor::new(NonZeroUsize::new(16).unwrap(), 1).unwrap(),
+            compressor: Some(ShardingCompressor::new(NonZeroUsize::new(16).unwrap(), 1).unwrap()),
+            tile_cache: Some({
+                let mut tile_cache = ServerTileCache::with_config(TileCacheConfig::DISABLED);
+                tile_cache.mark_reset_pending();
+                tile_cache
+            }),
+            tile_cache_config: TileCacheConfig::DISABLED,
+            encode_in_flight: None,
+            next_encode_generation: 0,
+            #[cfg(test)]
+            next_encode_hook: None,
+            encode_pipeline,
             object_map: HashMap::new(),
             toplevel_surfaces: HashMap::new(),
             popup_surfaces: HashMap::new(),
@@ -986,6 +1063,140 @@ impl WprsServerState {
     #[inline]
     pub(crate) fn is_connected(&self) -> bool {
         self.active_session().is_some()
+    }
+
+    #[inline]
+    pub(crate) fn can_start_encode(&self) -> bool {
+        self.encode_in_flight.is_none()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.frame_backpressure.has_credit())
+    }
+
+    /// Returns the logical negotiated [`TileCacheConfig`], even while
+    /// `self.tile_cache` is checked out to `"wprsd-encode"`.
+    #[inline]
+    pub fn current_tile_cache_config(&self) -> TileCacheConfig {
+        self.tile_cache_config
+    }
+
+    pub(crate) fn discard_in_flight_shadow_for(&mut self, surface_id: WlSurfaceId) {
+        if let Some(in_flight) = &mut self.encode_in_flight
+            && in_flight.surface_id == surface_id
+        {
+            in_flight.discard_shadow = true;
+        }
+    }
+
+    /// Removes `surface_id`'s cached shadow buffer and marks any active
+    /// in-flight encode for `surface_id` to discard its returned shadow.
+    pub(crate) fn invalidate_surface_shadow(&mut self, surface_id: WlSurfaceId) {
+        if let Some(session) = self.session.as_mut() {
+            session.clear_synced_buffer(surface_id);
+        }
+        self.discard_in_flight_shadow_for(surface_id);
+    }
+
+    /// Clears all cached shadow buffers and marks any active in-flight encode
+    /// to discard its returned shadow.
+    pub(crate) fn invalidate_all_shadows(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            for surface_state in session.surfaces.values_mut() {
+                surface_state.synced_buffer = None;
+                surface_state.pending_pointer_hint = None;
+            }
+            session.surfaces.retain(|_, state| !state.is_empty());
+        }
+        if let Some(in_flight) = &mut self.encode_in_flight {
+            in_flight.discard_shadow = true;
+        }
+    }
+
+    pub(crate) fn clear_tile_cache(&mut self) {
+        if let Some(tile_cache) = self.tile_cache.as_mut() {
+            tile_cache.clear();
+        } else if let Some(in_flight) = &mut self.encode_in_flight {
+            PendingTileCacheOp::merge(&mut in_flight.pending_cache_op, PendingTileCacheOp::Clear);
+        }
+    }
+
+    pub(crate) fn reset_tile_cache_for_peer(&mut self) {
+        if let Some(tile_cache) = self.tile_cache.as_mut() {
+            tile_cache.reset_for_peer();
+        } else if let Some(in_flight) = &mut self.encode_in_flight {
+            PendingTileCacheOp::merge(
+                &mut in_flight.pending_cache_op,
+                PendingTileCacheOp::ResetForPeer,
+            );
+        }
+    }
+
+    pub(crate) fn reconfigure_tile_cache(&mut self, config: TileCacheConfig) {
+        let clamped = config.clamped();
+        self.tile_cache_config = clamped;
+        if let Some(tile_cache) = self.tile_cache.as_mut() {
+            tile_cache.reconfigure(clamped);
+        } else if let Some(in_flight) = &mut self.encode_in_flight {
+            PendingTileCacheOp::merge(
+                &mut in_flight.pending_cache_op,
+                PendingTileCacheOp::Reconfigure(clamped),
+            );
+        }
+    }
+
+    #[instrument(
+        skip_all,
+        fields(surface = done.surface_id.0, generation = done.generation),
+        level = "debug"
+    )]
+    pub(crate) fn handle_encode_done(&mut self, mut done: EncodeJobDone) {
+        let in_flight = self
+            .encode_in_flight
+            .take()
+            .expect("EncodeJobDone arrived without active InFlightEncode");
+        debug_assert_eq!(in_flight.surface_id, done.surface_id);
+        debug_assert_eq!(in_flight.generation, done.generation);
+
+        self.compressor = Some(done.compressor);
+        let mut tile_cache = done.tile_cache;
+        if let Some(op) = in_flight.pending_cache_op {
+            match op {
+                PendingTileCacheOp::Clear => tile_cache.clear(),
+                PendingTileCacheOp::ResetForPeer => tile_cache.reset_for_peer(),
+                PendingTileCacheOp::Reconfigure(cfg) => tile_cache.reconfigure(cfg),
+            }
+        }
+        self.tile_cache = Some(tile_cache);
+
+        if !in_flight.discard_shadow
+            && let Some(session) = self
+                .session
+                .as_mut()
+                .filter(|session| session.conn_id == in_flight.conn_id)
+        {
+            if !done.synced.shadow.is_compressed() {
+                done.synced.last_active = Instant::now();
+            }
+            session.set_synced_buffer(done.surface_id, done.synced);
+        }
+
+        self.flush_deferred_surfaces();
+    }
+
+    /// Pumps `event_loop` until any active off-main-thread Phase-B encode (and
+    /// any immediately chained deferred flushes that fit in frame credits)
+    /// completes.
+    #[cfg(test)]
+    pub fn drain_pending_encode(
+        &mut self,
+        event_loop: &mut smithay::reexports::calloop::EventLoop<'_, Self>,
+    ) {
+        while self.encode_in_flight.is_some() {
+            event_loop
+                .dispatch(Some(Duration::from_millis(50)), self)
+                .expect("event_loop dispatch failed while draining pending encode");
+        }
     }
 
     pub(crate) fn frame_callback_ready_at(&self, now: Instant) -> Instant {
@@ -1181,6 +1392,10 @@ impl WprsServerState {
     /// compressed on this tick.
     #[instrument(skip(self), level = "debug")]
     pub(crate) fn compress_dormant_shadows(&mut self, now: Instant) -> usize {
+        if self.compressor.is_none() {
+            // Phase B currently owns `compressor`; retry on the next sweep tick.
+            return 0;
+        }
         let Some(session) = self.session.as_mut() else {
             return 0;
         };
@@ -1201,6 +1416,10 @@ impl WprsServerState {
         // Compress the oldest dormant surfaces first; break ties deterministically.
         candidates.sort_unstable_by_key(|&(last_active, id)| (last_active, id.0));
 
+        let compressor = self
+            .compressor
+            .as_mut()
+            .expect("compressor availability checked above");
         let mut attempts = 0usize;
         let mut compressed = 0usize;
         for (_, id) in candidates {
@@ -1213,7 +1432,7 @@ impl WprsServerState {
                 .and_then(|s| s.synced_buffer.as_mut())
             {
                 attempts += 1;
-                if synced.shadow.compress_dormant(&mut self.compressor) {
+                if synced.shadow.compress_dormant(compressor) {
                     compressed += 1;
                 }
             }

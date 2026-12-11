@@ -48,9 +48,13 @@ use super::xdg_shell::set_xdg_toplevel_attributes;
 use crate::compositor_utils;
 use crate::constants;
 use crate::filtering;
+use crate::filtering::IncrementalSnapshotOutcome;
+use crate::filtering::PreparedFrame;
 use crate::prelude::*;
 use crate::serialization::Request;
 use crate::serialization::SendType;
+use crate::serialization::framing::RawBufferHeader;
+use crate::serialization::framing::StreamingCompressedTiles;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferAssignment;
@@ -71,15 +75,18 @@ use crate::serialization::wayland::fractional_scale_to_f64;
 use crate::serialization::wayland::normalize_alpha_multiplier;
 use crate::serialization::wayland::normalize_blur_region;
 use crate::server::DrainedDirtySync;
+use crate::server::InFlightEncode;
 use crate::server::LockedSurfaceState;
 use crate::server::PendingDamage;
 use crate::server::SyncedSurfaceBuffer;
 use crate::server::TrackedSurfaceState;
 use crate::server::WprsServerState;
+use crate::server::encode_worker::EncodeJob;
 use crate::server::fallback_fractional_scale;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::SurfaceStateExt;
+use crate::server::proto_conv::TryFromSmithay;
 use crate::server::proto_conv::WlSurfaceIdExt;
 
 impl CompositorHandler for WprsServerState {
@@ -390,27 +397,85 @@ pub(crate) enum EncodeBufferOutcome {
         damage: Option<Vec<Rectangle<i32>>>,
     },
     Unchanged,
-    FaultedAfterSend,
     Failed(anyhow::Error),
 }
 
 impl WprsServerState {
+    fn dispatch_prepared_frame(
+        &mut self,
+        mut header: RawBufferHeader,
+        prepared: PreparedFrame,
+        synced: SyncedSurfaceBuffer,
+    ) {
+        let surface_id = header.surface;
+        let conn_id = self.session_ref().conn_id;
+        header.frame_seq = self.session_mut().frame_backpressure.allocate_seq();
+        let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+        self.serializer
+            .writer()
+            .send(SendType::RawBuffer(StreamingCompressedTiles {
+                header,
+                tiles: tiles_rx,
+            }));
+
+        self.next_encode_generation += 1;
+        let generation = self.next_encode_generation;
+        let compressor = self
+            .compressor
+            .take()
+            .expect("compressor must be owned before starting Phase B");
+        let tile_cache = self
+            .tile_cache
+            .take()
+            .expect("tile_cache must be owned before starting Phase B");
+        #[cfg(test)]
+        let test_hook = self.next_encode_hook.take();
+        self.encode_in_flight = Some(InFlightEncode {
+            conn_id,
+            surface_id,
+            generation,
+            discard_shadow: false,
+            pending_cache_op: None,
+        });
+        self.encode_pipeline
+            .enqueue(EncodeJob {
+                surface_id,
+                generation,
+                compressor,
+                tile_cache,
+                synced,
+                prepared,
+                tiles_tx,
+                #[cfg(test)]
+                test_hook,
+            })
+            .expect("wprsd-encode worker must remain alive while WprsServerState exists");
+    }
+
     pub(crate) fn encode_and_send_buffer(
         &mut self,
         wl_buffer: &wl_buffer::WlBuffer,
         surface_state: &mut SurfaceState,
         scan_damage: ScanDamage<'_>,
     ) -> EncodeBufferOutcome {
-        enum InnerOutcome {
+        enum SnapshotOutcome {
             Unchanged {
                 synced: SyncedSurfaceBuffer,
+                metadata: BufferMetadata,
             },
-            Sent {
+            Incremental {
                 synced: SyncedSurfaceBuffer,
                 metadata: BufferMetadata,
-                damage: Option<Vec<Rectangle<i32>>>,
+                snapshot: filtering::IncrementalSnapshot,
+            },
+            Full {
+                synced: SyncedSurfaceBuffer,
+                metadata: BufferMetadata,
+                snapshot: filtering::FullSnapshot,
             },
         }
+
+        debug_assert!(self.can_start_encode());
 
         // Remove the existing shadow buffer before reading `wl_shm` so a
         // `BadMap` or validation failure never leaves a half-updated shadow
@@ -419,18 +484,22 @@ impl WprsServerState {
         let surface_id = surface_state.id;
         let (prev_synced, pending_hint) = self.session_mut().take_buffer_encode_inputs(surface_id);
         let compression_mode = self.session_ref().compression_mode;
-        let mut raw_buffer_sent = false;
-        let writer = self.serializer.writer();
-        let session = self.session.as_mut().unwrap();
-        let frame_backpressure = &mut session.frame_backpressure;
-        let tile_cache = &mut session.tile_cache;
-        let compressor = &mut self.compressor;
+        let compressor = self
+            .compressor
+            .as_mut()
+            .expect("compressor must be owned before starting Phase A");
+        let tile_cache_ref = self
+            .tile_cache
+            .as_ref()
+            .expect("tile_cache must be owned before starting Phase A");
 
-        let commit_buf_res =
+        // Phase A runs inside `with_buffer_contents` without mutating
+        // `tile_cache`, allocating a `frame_seq`, or sending on `writer`, so
+        // any `SIGBUS` (`Err(BadMap)`) fails cleanly before anything hits the
+        // wire.
+        let snapshot_res =
             compositor_utils::with_buffer_contents(wl_buffer, |data, spec| -> Result<_> {
-                let metadata = surface_state
-                    .set_smithay_external_buffer(&spec)
-                    .location(loc!())?;
+                let metadata = BufferMetadata::try_from_smithay(&spec).location(loc!())?;
                 match prev_synced {
                     Some(mut synced) if synced.metadata == metadata => {
                         // Use partial row-bands when `< 75%` of height is
@@ -480,66 +549,41 @@ impl WprsServerState {
                                 )
                             }),
                         };
-                        let diff = filtering::filter_and_compress_incremental_streaming_with_hints(
+                        match filtering::snapshot_incremental_frame(
                             data,
-                            surface_state.client,
-                            surface_id,
                             metadata,
                             compression_mode,
                             scan_bands.as_deref(),
                             &mut synced.shadow,
                             Some(&mut synced.last_copy_rects),
                             frame_hints,
-                            Some(tile_cache),
+                            Some(tile_cache_ref),
                             compressor,
-                            |mut raw_buffer_to_send| {
-                                raw_buffer_to_send.header.frame_seq =
-                                    frame_backpressure.allocate_seq();
-                                raw_buffer_sent = true;
-                                writer.send(SendType::RawBuffer(raw_buffer_to_send));
+                        ) {
+                            IncrementalSnapshotOutcome::Unchanged => {
+                                Ok(SnapshotOutcome::Unchanged { synced, metadata })
                             },
-                        );
-                        if !synced.shadow.is_compressed() {
-                            synced.last_active = Instant::now();
+                            IncrementalSnapshotOutcome::Changed(snapshot) => {
+                                Ok(SnapshotOutcome::Incremental {
+                                    synced,
+                                    metadata,
+                                    snapshot,
+                                })
+                            },
                         }
-                        if diff.is_unchanged() {
-                            return Ok(InnerOutcome::Unchanged { synced });
-                        }
-                        let total_damage = diff.copy_rects.len() + diff.dirty_tiles.len();
-                        let damage = (total_damage < constants::SENT_DAMAGE_LIMIT).then(|| {
-                            let mut rects = Vec::with_capacity(total_damage);
-                            rects.extend(diff.copy_rects.iter().map(|cr| cr.dst_damage_rect()));
-                            rects.extend(diff.dirty_tiles.into_iter().map(|r| {
-                                Rectangle::new(r.x as i32, r.y as i32, r.w as i32, r.h as i32)
-                            }));
-                            rects
-                        });
-                        Ok(InnerOutcome::Sent {
-                            synced,
-                            metadata,
-                            damage,
-                        })
                     },
                     other => {
                         let mut shadow =
                             other.map_or_else(filtering::ShadowBuffer::new, |old| old.shadow);
-                        filtering::filter_and_compress_full_streaming(
+                        let snapshot = filtering::snapshot_full_frame(
                             data,
-                            surface_state.client,
-                            surface_id,
                             metadata,
                             compression_mode,
-                            Some(&mut shadow),
-                            Some(tile_cache),
+                            &mut shadow,
+                            Some(tile_cache_ref),
                             compressor,
-                            |mut raw_buffer_to_send| {
-                                raw_buffer_to_send.header.frame_seq =
-                                    frame_backpressure.allocate_seq();
-                                raw_buffer_sent = true;
-                                writer.send(SendType::RawBuffer(raw_buffer_to_send));
-                            },
                         );
-                        Ok(InnerOutcome::Sent {
+                        Ok(SnapshotOutcome::Full {
                             synced: SyncedSurfaceBuffer {
                                 metadata,
                                 shadow,
@@ -547,40 +591,78 @@ impl WprsServerState {
                                 last_active: Instant::now(),
                             },
                             metadata,
-                            damage: None,
+                            snapshot,
                         })
                     },
                 }
             });
 
-        match commit_buf_res {
-            Ok(Ok(InnerOutcome::Sent {
-                synced,
+        match snapshot_res {
+            Ok(Ok(SnapshotOutcome::Unchanged {
+                mut synced,
                 metadata,
-                damage,
             })) => {
-                self.session_mut().set_synced_buffer(surface_id, synced);
-                EncodeBufferOutcome::Sent { metadata, damage }
-            },
-            Ok(Ok(InnerOutcome::Unchanged { synced })) => {
+                surface_state.buffer = Some(BufferAssignment::New(metadata));
+                if !synced.shadow.is_compressed() {
+                    synced.last_active = Instant::now();
+                }
                 self.session_mut().set_synced_buffer(surface_id, synced);
                 EncodeBufferOutcome::Unchanged
             },
-            Ok(Err(err)) => EncodeBufferOutcome::Failed(err),
-            Err(err) => {
-                // `with_buffer_contents` reports SIGBUS as `Err(BadMap)` after
-                // the closure returns, so `raw_buffer_sent` may already be
-                // `true`.
-                if raw_buffer_sent {
-                    warn!(
-                        "shm buffer faulted during commit ({err:?}); detaching remote surface buffer"
-                    );
-                    self.session_mut().tile_cache.reset_for_peer();
-                    EncodeBufferOutcome::FaultedAfterSend
-                } else {
-                    EncodeBufferOutcome::Failed(err.into())
+            Ok(Ok(SnapshotOutcome::Incremental {
+                mut synced,
+                metadata,
+                snapshot,
+            })) => {
+                surface_state.buffer = Some(BufferAssignment::New(metadata));
+                let tile_cache = self
+                    .tile_cache
+                    .as_mut()
+                    .expect("tile_cache must be owned before finalizing Phase A");
+                let (header, prepared) = filtering::finalize_incremental_frame(
+                    snapshot,
+                    surface_state.client,
+                    surface_id,
+                    &mut synced.shadow,
+                    Some(tile_cache),
+                );
+                let total_damage = header.copy_rects.len() + header.tile_rects.len();
+                let damage =
+                    (total_damage < constants::SENT_DAMAGE_LIMIT).then(|| {
+                        let mut rects = Vec::with_capacity(total_damage);
+                        rects.extend(header.copy_rects.iter().map(|cr| cr.dst_damage_rect()));
+                        rects.extend(header.tile_rects.iter().map(|r| {
+                            Rectangle::new(r.x as i32, r.y as i32, r.w as i32, r.h as i32)
+                        }));
+                        rects
+                    });
+                self.dispatch_prepared_frame(header, prepared, synced);
+                EncodeBufferOutcome::Sent { metadata, damage }
+            },
+            Ok(Ok(SnapshotOutcome::Full {
+                synced,
+                metadata,
+                snapshot,
+            })) => {
+                surface_state.buffer = Some(BufferAssignment::New(metadata));
+                let tile_cache = self
+                    .tile_cache
+                    .as_mut()
+                    .expect("tile_cache must be owned before finalizing Phase A");
+                let (header, prepared) = filtering::finalize_full_frame(
+                    snapshot,
+                    surface_state.client,
+                    surface_id,
+                    Some(tile_cache),
+                );
+                self.dispatch_prepared_frame(header, prepared, synced);
+                EncodeBufferOutcome::Sent {
+                    metadata,
+                    damage: None,
                 }
             },
+            Ok(Err(err)) => EncodeBufferOutcome::Failed(err),
+            Err(err) => EncodeBufferOutcome::Failed(err.into()),
         }
     }
 }
@@ -617,9 +699,7 @@ fn commit_single_pixel_buffer(
     surface_attributes.damage.clear();
     tracked.pending_damage = PendingDamage::None;
     tracked.state.buffer = Some(BufferAssignment::SinglePixel(spb));
-    if let Some(session) = state.session.as_mut() {
-        session.clear_synced_buffer(surface_id);
-    }
+    state.invalidate_surface_shadow(surface_id);
 
     if !connected {
         state.schedule_or_fire_frame_callbacks(
@@ -808,7 +888,7 @@ pub fn commit_impl(
                     res.location(loc!())?.location(loc!())?;
                     has_new_buffer = true;
                 } else if is_paused
-                    || !state.session_ref().frame_backpressure.has_credit()
+                    || !state.can_start_encode()
                     || state
                         .session_ref()
                         .frame_backpressure
@@ -892,12 +972,6 @@ pub fn commit_impl(
                             surface_attributes.damage.clear();
                             encoded_damage = Some(None);
                         },
-                        EncodeBufferOutcome::FaultedAfterSend => {
-                            surface_attributes.damage.clear();
-                            tracked.state.buffer = None;
-                            raw_buffer_sent = true;
-                            buffer_removed = true;
-                        },
                         EncodeBufferOutcome::Failed(err) => {
                             return Err(err).location(loc!());
                         },
@@ -914,6 +988,7 @@ pub fn commit_impl(
                     session.frame_backpressure.remove_deferred(surface_id);
                     session.take_held_frame_callbacks(surface_id)
                 });
+                state.discard_in_flight_shadow_for(surface_id);
                 if is_paused {
                     if let Some(held) = released {
                         state.fire_frame_callbacks(&held.surface, held.callbacks);
