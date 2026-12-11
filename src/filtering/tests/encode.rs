@@ -29,9 +29,11 @@ use super::with_test_codec;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::ClientTileCache;
 use crate::filtering::FrameHints;
+use crate::filtering::IncrementalSnapshotOutcome;
 use crate::filtering::ServerTileCache;
 use crate::filtering::ShadowBuffer;
 use crate::filtering::ValidatedTileStream;
+use crate::filtering::apply_copy_rects_in_place;
 use crate::filtering::arch;
 use crate::filtering::decompress_and_unfilter;
 use crate::filtering::decompress_and_unfilter_streaming;
@@ -45,10 +47,15 @@ use crate::filtering::encode::filter_hybrid_tile;
 use crate::filtering::encode::filter_lossless_leaf;
 use crate::filtering::encode::probe_literal_only_huffman;
 use crate::filtering::encode::try_encode_palette_leaf;
+use crate::filtering::encode_prepared_frame;
 use crate::filtering::filter_and_compress;
 use crate::filtering::filter_and_compress_full_streaming;
 use crate::filtering::filter_and_compress_incremental_streaming;
+use crate::filtering::finalize_full_frame;
+use crate::filtering::finalize_incremental_frame;
 use crate::filtering::phase_a::tile_quadrants;
+use crate::filtering::snapshot_full_frame;
+use crate::filtering::snapshot_incremental_frame;
 use crate::filtering::tile_cache::TileEncodeMeta;
 use crate::filtering::tile_hash::RectScanMeta;
 use crate::filtering::view::ImagePointer;
@@ -2361,4 +2368,337 @@ fn test_aos_zstd_literal_only_photo_roundtrip_and_ratio() {
     let mut out = vec![0u8; frame.len()];
     decompress_and_unfilter_streaming(validated, &mut decomp, &mut out, None).unwrap();
     assert_eq!(out, frame);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_split_phase_ab_full_and_incremental_wire_and_pixel_parity() {
+    use crate::serialization::TileCacheConfig;
+    use crate::serialization::framing::JpegSubsamp;
+    use crate::serialization::framing::RawBufferHeader;
+    use crate::serialization::framing::StreamingCompressedTiles;
+
+    with_test_codec(|compressor, decomp| {
+        let mut decode_wire = |stream: StreamingCompressedTiles,
+                               canvas: &mut [u8],
+                               stride: usize,
+                               cache: &mut ClientTileCache|
+         -> (usize, RawBufferHeader) {
+            let mut wire = Vec::new();
+            stream.framed_write(&mut wire).unwrap();
+            let wire_len = wire.len();
+            let mut cursor = wire.as_slice();
+            let mut parsed = None;
+            CompressedTileStream::read_from_stream(&mut cursor, |s| {
+                parsed = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let s = parsed.unwrap();
+            let hdr = s.header.clone();
+            if let Some(cfg) = hdr.reset_tile_cache {
+                cache.reset_in_band(cfg).unwrap();
+            }
+            let val = ValidatedTileStream::new(s).unwrap();
+            if !val.copy_rects().is_empty() {
+                apply_copy_rects_in_place(canvas, stride, val.copy_rects());
+            }
+            decompress_and_unfilter_streaming(val, decomp, canvas, Some(cache)).unwrap();
+            (wire_len, hdr)
+        };
+        // 1. Odd-sized 2D frame across Lossless + Hybrid and Enabled + Disabled cache.
+        let w = 640usize;
+        let h = 512usize;
+        let stride = w * 4;
+        let byte_len = h * stride;
+        let make_frame = |seed: u8| -> Vec<u8> {
+            let mut out = vec![0u8; byte_len];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = y * stride + x * 4;
+                    if x < 256 && y < 256 {
+                        // Solid top-left tile.
+                        out[off] = 40u8.wrapping_add(seed);
+                        out[off + 1] = 80;
+                        out[off + 2] = 120;
+                    } else if x < 512 {
+                        // Textured UI tile.
+                        out[off] = ((x * 7 + y * 13) ^ usize::from(seed)) as u8;
+                        out[off + 1] = ((x * 3 + y * 5) as u8).wrapping_add(seed);
+                        out[off + 2] = ((x ^ y) as u8).wrapping_add(seed.wrapping_mul(3));
+                    } else {
+                        // Smooth gradient edge strip.
+                        out[off] = ((x * 255) / w) as u8;
+                        out[off + 1] = ((y * 255) / h) as u8;
+                        out[off + 2] = seed.wrapping_add(((x + y) / 4) as u8);
+                    }
+                    out[off + 3] = 0xFF;
+                }
+            }
+            out
+        };
+
+        let meta_2d = BufferMetadata {
+            width: w as i32,
+            height: h as i32,
+            stride: stride as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+        let f0 = make_frame(0);
+        let mut f1 = f0.clone();
+        // Edit a 200x160 region across tile boundaries.
+        for y in 100..260 {
+            for x in 200..400 {
+                let off = y * stride + x * 4;
+                f1[off] ^= 0x5A;
+                f1[off + 1] = f1[off + 1].wrapping_add(37);
+            }
+        }
+
+        let modes = [
+            CompressionMode::Lossless,
+            CompressionMode::Hybrid {
+                quality: 90,
+                subsamp: JpegSubsamp::Sub444,
+            },
+        ];
+        let cfgs = [TileCacheConfig::DEFAULT, TileCacheConfig::DISABLED];
+
+        for mode in modes {
+            for cfg in cfgs {
+                // Reference synchronous path.
+                let mut sh_ref = ShadowBuffer::new();
+                let mut srv_ref = ServerTileCache::with_config(cfg);
+                srv_ref.reconfigure(cfg);
+                let mut cli_ref = ClientTileCache::new();
+                let mut canvas_ref = vec![0u8; byte_len];
+
+                // Split Phase-A + Stage-A2 + Phase-B path.
+                let mut sh_split = ShadowBuffer::new();
+                let mut srv_split = ServerTileCache::with_config(cfg);
+                srv_split.reconfigure(cfg);
+                let mut cli_split = ClientTileCache::new();
+                let mut canvas_split = vec![0u8; byte_len];
+
+                // Frame 0 (cold full).
+                let p0 = f0.as_ptr();
+                // SAFETY: `f0` is live for `byte_len` bytes.
+                let bp0 = unsafe { BufferPointer::new(&p0, byte_len) };
+                let mut s_ref0 = None;
+                filter_and_compress_full_streaming(
+                    bp0,
+                    ClientId(1),
+                    WlSurfaceId(10),
+                    meta_2d,
+                    mode,
+                    Some(&mut sh_ref),
+                    Some(&mut srv_ref),
+                    compressor,
+                    |s| s_ref0 = Some(s),
+                );
+                let (wire_ref0, _) =
+                    decode_wire(s_ref0.unwrap(), &mut canvas_ref, stride, &mut cli_ref);
+
+                let snap0 = snapshot_full_frame(
+                    bp0,
+                    meta_2d,
+                    mode,
+                    &mut sh_split,
+                    Some(&srv_split),
+                    compressor,
+                );
+                let (hdr0, prep0) =
+                    finalize_full_frame(snap0, ClientId(1), WlSurfaceId(10), Some(&mut srv_split));
+                assert!(!prep0.is_incremental());
+                assert_eq!(prep0.tile_count(), hdr0.tile_rects.len());
+                let (tx0, rx0) = crossbeam_channel::unbounded();
+                encode_prepared_frame(prep0, &mut sh_split, Some(&mut srv_split), compressor, tx0);
+                let (wire_split0, _) = decode_wire(
+                    StreamingCompressedTiles {
+                        header: hdr0,
+                        tiles: rx0,
+                    },
+                    &mut canvas_split,
+                    stride,
+                    &mut cli_split,
+                );
+                assert_eq!(wire_split0, wire_ref0, "full wire parity {mode:?} {cfg:?}");
+                assert_eq!(
+                    canvas_split, canvas_ref,
+                    "full pixel parity {mode:?} {cfg:?}"
+                );
+                if matches!(mode, CompressionMode::Lossless) {
+                    assert_eq!(canvas_split, f0);
+                }
+
+                // Unchanged incremental frame must return `Unchanged` with zero Phase B.
+                assert!(matches!(
+                    snapshot_incremental_frame(
+                        bp0,
+                        meta_2d,
+                        mode,
+                        None,
+                        &mut sh_split,
+                        None,
+                        FrameHints::default(),
+                        Some(&srv_split),
+                        compressor,
+                    ),
+                    IncrementalSnapshotOutcome::Unchanged
+                ));
+
+                // Frame 1 (incremental edit).
+                let p1 = f1.as_ptr();
+                // SAFETY: `f1` is live for `byte_len` bytes.
+                let bp1 = unsafe { BufferPointer::new(&p1, byte_len) };
+                let mut s_ref1 = None;
+                filter_and_compress_incremental_streaming(
+                    bp1,
+                    ClientId(1),
+                    WlSurfaceId(10),
+                    meta_2d,
+                    mode,
+                    None,
+                    &mut sh_ref,
+                    Some(&mut srv_ref),
+                    compressor,
+                    |s| s_ref1 = Some(s),
+                );
+                let (wire_ref1, _) =
+                    decode_wire(s_ref1.unwrap(), &mut canvas_ref, stride, &mut cli_ref);
+
+                let snap1 = match snapshot_incremental_frame(
+                    bp1,
+                    meta_2d,
+                    mode,
+                    None,
+                    &mut sh_split,
+                    None,
+                    FrameHints::default(),
+                    Some(&srv_split),
+                    compressor,
+                ) {
+                    IncrementalSnapshotOutcome::Changed(s) => s,
+                    IncrementalSnapshotOutcome::Unchanged => panic!("expected Changed"),
+                };
+                let (hdr1, prep1) = finalize_incremental_frame(
+                    snap1,
+                    ClientId(1),
+                    WlSurfaceId(10),
+                    &mut sh_split,
+                    Some(&mut srv_split),
+                );
+                assert!(prep1.is_incremental());
+                let (tx1, rx1) = crossbeam_channel::unbounded();
+                encode_prepared_frame(prep1, &mut sh_split, Some(&mut srv_split), compressor, tx1);
+                let (wire_split1, _) = decode_wire(
+                    StreamingCompressedTiles {
+                        header: hdr1,
+                        tiles: rx1,
+                    },
+                    &mut canvas_split,
+                    stride,
+                    &mut cli_split,
+                );
+                assert_eq!(wire_split1, wire_ref1, "inc wire parity {mode:?} {cfg:?}");
+                assert_eq!(
+                    canvas_split, canvas_ref,
+                    "inc pixel parity {mode:?} {cfg:?}"
+                );
+
+                // Warm full frame (new surface / resize while cache is warm) must hit cache
+                // and match reference lockstep.
+                let mut sh_warm = ShadowBuffer::new();
+                let snap_w = snapshot_full_frame(
+                    bp0,
+                    meta_2d,
+                    mode,
+                    &mut sh_warm,
+                    Some(&srv_split),
+                    compressor,
+                );
+                let (hdr_w, prep_w) =
+                    finalize_full_frame(snap_w, ClientId(1), WlSurfaceId(11), Some(&mut srv_split));
+                let (tx_w, rx_w) = crossbeam_channel::unbounded();
+                encode_prepared_frame(prep_w, &mut sh_warm, Some(&mut srv_split), compressor, tx_w);
+                let mut warm_canvas = vec![0u8; byte_len];
+                decode_wire(
+                    StreamingCompressedTiles {
+                        header: hdr_w,
+                        tiles: rx_w,
+                    },
+                    &mut warm_canvas,
+                    stride,
+                    &mut cli_split,
+                );
+                if matches!(mode, CompressionMode::Lossless) {
+                    assert_eq!(warm_canvas, f0);
+                }
+                assert_eq!(srv_split.occupied_slots(), cli_split.occupied_slots());
+            }
+        }
+
+        // 2. Thin 1D strip (`512x4`) full frame + disconnected `tiles_rx` resets cache cleanly.
+        let meta_1d = BufferMetadata {
+            width: 512,
+            height: 4,
+            stride: 512 * 4,
+            format: BufferFormat::Xrgb8888,
+        };
+        let strip: Vec<u8> = (0..512 * 4 * 4)
+            .map(|i| if i % 4 == 3 { 0xFF } else { (i * 13) as u8 })
+            .collect();
+        let ps = strip.as_ptr();
+        // SAFETY: `strip` is live for `strip.len()` bytes.
+        let bps = unsafe { BufferPointer::new(&ps, strip.len()) };
+        let mut sh_1d = ShadowBuffer::new();
+        let mut srv_1d = ServerTileCache::with_config(TileCacheConfig::DEFAULT);
+        let mut cli_1d = ClientTileCache::new();
+        let snap_1d = snapshot_full_frame(
+            bps,
+            meta_1d,
+            CompressionMode::Lossless,
+            &mut sh_1d,
+            Some(&srv_1d),
+            compressor,
+        );
+        let (hdr_1d, prep_1d) =
+            finalize_full_frame(snap_1d, ClientId(1), WlSurfaceId(20), Some(&mut srv_1d));
+        let (tx_1d, rx_1d) = crossbeam_channel::unbounded();
+        encode_prepared_frame(prep_1d, &mut sh_1d, Some(&mut srv_1d), compressor, tx_1d);
+        let mut canvas_1d = vec![0u8; strip.len()];
+        decode_wire(
+            StreamingCompressedTiles {
+                header: hdr_1d,
+                tiles: rx_1d,
+            },
+            &mut canvas_1d,
+            512 * 4,
+            &mut cli_1d,
+        );
+        assert_eq!(canvas_1d, strip);
+        assert!(srv_1d.occupied_slots() > 0);
+
+        // Disconnected `tiles_rx` resets server tile cache cleanly.
+        let snap_disc = snapshot_full_frame(
+            bps,
+            meta_1d,
+            CompressionMode::Lossless,
+            &mut sh_1d,
+            Some(&srv_1d),
+            compressor,
+        );
+        let (_hdr_disc, prep_disc) =
+            finalize_full_frame(snap_disc, ClientId(1), WlSurfaceId(20), Some(&mut srv_1d));
+        let (tx_disc, rx_disc) = crossbeam_channel::unbounded();
+        drop(rx_disc);
+        encode_prepared_frame(
+            prep_disc,
+            &mut sh_1d,
+            Some(&mut srv_1d),
+            compressor,
+            tx_disc,
+        );
+        assert_eq!(srv_1d.occupied_slots(), 0);
+    });
 }

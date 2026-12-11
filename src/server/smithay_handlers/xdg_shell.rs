@@ -382,6 +382,7 @@ impl WprsServerState {
             .session
             .as_mut()
             .map(|session| session.remove_surface(surface_id));
+        self.discard_in_flight_shadow_for(surface_id);
         compositor::with_states(surface, |surface_data| {
             let mut tracked = surface_data
                 .data_map
