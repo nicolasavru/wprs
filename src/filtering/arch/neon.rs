@@ -102,7 +102,7 @@ impl RowDiffKernel for Kernel {
         self,
         src: BufferPointer<Vec4u8>,
         shadow: &mut [Vec4u8],
-    ) -> bool {
+    ) -> Option<(usize, usize)> {
         // SAFETY: NEON is architecturally mandatory on AArch64.
         unsafe { simd_bytes::diff_and_update_row::<NeonBytes, HAS_ALPHA>(src, shadow) }
     }

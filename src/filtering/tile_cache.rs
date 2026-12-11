@@ -49,7 +49,6 @@ use std::hash::Hasher;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -60,6 +59,9 @@ use hashbrown::hash_table::Entry as TableEntry;
 use tracing::instrument;
 
 use crate::filtering::phase_a::BaseScanEntry;
+use crate::filtering::phase_a::SlotDirty;
+use crate::filtering::phase_a::merge_cropped_quad_slots;
+use crate::filtering::phase_a::quad_grid_slot;
 use crate::filtering::phase_a::tile_quadrants;
 use crate::filtering::tile_hash::TileHash;
 use crate::filtering::tile_hash::TileHashKey;
@@ -1692,6 +1694,44 @@ impl ServerTileCache {
         }
     }
 
+    /// Attempts to satisfy a `> 128`px tile from already-cached parent or
+    /// all-lossless quadrant entries (preferring lossless hits in Hybrid mode).
+    /// Returns `true` and appends hits to `plan` when fully satisfied.
+    #[allow(clippy::too_many_arguments)]
+    fn try_hit_splittable_parent(
+        &self,
+        rect: TileRect,
+        parent_hash: TileHash,
+        quads: &[TileRect; 4],
+        quad_hashes: &[TileHash; 4],
+        n_quads: usize,
+        has_alpha: bool,
+        mode: CompressionMode,
+        plan: &mut FrameCachePlan,
+    ) -> bool {
+        if let Some(hit_ref) = self.lookup_lossless(parent_hash, rect.w, rect.h, has_alpha) {
+            plan.push_hit(rect, hit_ref);
+            return true;
+        }
+        let CompressionMode::Hybrid { quality, subsamp } = mode else {
+            return false;
+        };
+        if self.try_push_all_quads_lossless(quads, quad_hashes, n_quads, has_alpha, plan) {
+            return true;
+        }
+        if let Some(hit_ref) = self.lookup_with_quality(
+            parent_hash,
+            rect.w,
+            rect.h,
+            has_alpha,
+            TileQuality::Lossy { quality, subsamp },
+        ) {
+            plan.push_hit(rect, hit_ref);
+            return true;
+        }
+        false
+    }
+
     /// Resolves inter-frame lookups, intra-frame miss deduplication, headroom
     /// `slot_id` allocation, and `Ghost` admission planning in a single
     /// deterministic raster-order pass over all dirty entries.
@@ -1704,11 +1744,22 @@ impl ServerTileCache {
     pub fn plan_frame(
         &mut self,
         base_entries: &[BaseScanEntry],
-        dirty_slots: Option<&[AtomicBool]>,
+        dirty_slots: Option<&[AtomicU32]>,
         slot_hashes: &[TileHash],
         has_alpha: bool,
         mode: CompressionMode,
     ) -> FrameCachePlan {
+        enum QuadGridItem {
+            Hit {
+                rect: TileRect,
+                hit_ref: CacheHitRef,
+            },
+            Miss {
+                rect: TileRect,
+                hash: TileHash,
+            },
+        }
+
         assert!(self.is_enabled());
         assert!(self.frame_dedup.is_empty());
 
@@ -1729,8 +1780,9 @@ impl ServerTileCache {
         for entry in base_entries {
             match *entry {
                 BaseScanEntry::Strip1D { rect, slot_idx } => {
-                    let is_dirty =
-                        dirty_slots.is_none_or(|slots| slots[slot_idx].load(Ordering::Relaxed));
+                    let is_dirty = dirty_slots.is_none_or(|slots| {
+                        slots[slot_idx].load(Ordering::Relaxed) != SlotDirty::CLEAN_RAW
+                    });
                     if !is_dirty {
                         continue;
                     }
@@ -1754,20 +1806,30 @@ impl ServerTileCache {
                     quad_slots,
                     n_quads,
                 } => {
-                    let mut dirty = [false; 4];
+                    let mut states = [SlotDirty::Clean; 4];
+                    let mut full_count = 0usize;
                     let mut dirty_count = 0usize;
                     for (q, &slot) in quad_slots[..n_quads].iter().enumerate() {
-                        let is_dirty =
-                            dirty_slots.is_none_or(|slots| slots[slot].load(Ordering::Relaxed));
-                        dirty[q] = is_dirty;
-                        if is_dirty {
-                            dirty_count += 1;
+                        let st = match dirty_slots {
+                            None => SlotDirty::Full,
+                            Some(slots) => SlotDirty::decode(slots[slot].load(Ordering::Relaxed)),
+                        };
+                        states[q] = st;
+                        match st {
+                            SlotDirty::Clean => {},
+                            SlotDirty::Full => {
+                                full_count += 1;
+                                dirty_count += 1;
+                            },
+                            SlotDirty::Cropped { .. } => {
+                                dirty_count += 1;
+                            },
                         }
                     }
                     if dirty_count == 0 {
                         continue;
                     }
-                    if dirty_count == n_quads {
+                    if full_count == n_quads {
                         if n_quads == 1 {
                             let hash = slot_hashes[quad_slots[0]];
                             if let Some(hit_ref) =
@@ -1799,30 +1861,16 @@ impl ServerTileCache {
                             rect.h,
                             &quad_hashes[..n_quads],
                         );
-                        if let Some(hit_ref) =
-                            self.lookup_lossless(parent_hash, rect.w, rect.h, has_alpha)
-                        {
-                            plan.push_hit(rect, hit_ref);
-                            continue;
-                        }
-                        if let CompressionMode::Hybrid { quality, subsamp } = mode
-                            && let Some(lossy_hit) = self.lookup_with_quality(
-                                parent_hash,
-                                rect.w,
-                                rect.h,
-                                has_alpha,
-                                TileQuality::Lossy { quality, subsamp },
-                            )
-                        {
-                            if !self.try_push_all_quads_lossless(
-                                &quads,
-                                &quad_hashes,
-                                n_quads,
-                                has_alpha,
-                                &mut plan,
-                            ) {
-                                plan.push_hit(rect, lossy_hit);
-                            }
+                        if self.try_hit_splittable_parent(
+                            rect,
+                            parent_hash,
+                            &quads,
+                            &quad_hashes,
+                            n_quads,
+                            has_alpha,
+                            mode,
+                            &mut plan,
+                        ) {
                             continue;
                         }
 
@@ -1869,26 +1917,115 @@ impl ServerTileCache {
                         }
                     } else {
                         let (quads, _) = tile_quadrants(rect);
-                        for q in 0..n_quads {
-                            if !dirty[q] {
-                                continue;
-                            }
-                            let qrect = quads[q];
-                            let qhash = slot_hashes[quad_slots[q]];
-                            if let Some(hit_ref) =
-                                self.lookup(qhash, qrect.w, qrect.h, has_alpha, mode)
-                            {
-                                plan.push_hit(qrect, hit_ref);
+                        let mut quad_hashes = [[0u8; 16]; 4];
+                        let mut all_hashed = dirty_count == n_quads && n_quads > 1;
+                        for (q, &slot) in quad_slots[..n_quads].iter().enumerate() {
+                            if matches!(
+                                states[q],
+                                SlotDirty::Full
+                                    | SlotDirty::Cropped {
+                                        has_quad_hash: true,
+                                        ..
+                                    }
+                            ) {
+                                quad_hashes[q] = slot_hashes[slot];
                             } else {
-                                self.plan_miss(
-                                    &mut plan,
-                                    qrect,
-                                    qhash,
-                                    None,
-                                    has_alpha,
-                                    has_ghost,
-                                    max_frame_puts,
-                                );
+                                all_hashed = false;
+                            }
+                        }
+                        let parent_hash = all_hashed.then(|| {
+                            combine_quad_hashes(
+                                &self.hash_key,
+                                rect.w,
+                                rect.h,
+                                &quad_hashes[..n_quads],
+                            )
+                        });
+                        if let Some(ph) = parent_hash
+                            && self.try_hit_splittable_parent(
+                                rect,
+                                ph,
+                                &quads,
+                                &quad_hashes,
+                                n_quads,
+                                has_alpha,
+                                mode,
+                                &mut plan,
+                            )
+                        {
+                            continue;
+                        }
+
+                        let mut resolved_grid: [Option<QuadGridItem>; 4] = [None, None, None, None];
+                        let mut crop_miss_grid: [Option<TileRect>; 4] = [None; 4];
+                        for q in 0..n_quads {
+                            let qrect = quads[q];
+                            let grid_slot = quad_grid_slot(rect, qrect);
+                            match states[q] {
+                                SlotDirty::Clean => {},
+                                SlotDirty::Full => {
+                                    let hash = quad_hashes[q];
+                                    if let Some(hit_ref) =
+                                        self.lookup(hash, qrect.w, qrect.h, has_alpha, mode)
+                                    {
+                                        resolved_grid[grid_slot] = Some(QuadGridItem::Hit {
+                                            rect: qrect,
+                                            hit_ref,
+                                        });
+                                    } else {
+                                        resolved_grid[grid_slot] =
+                                            Some(QuadGridItem::Miss { rect: qrect, hash });
+                                    }
+                                },
+                                SlotDirty::Cropped {
+                                    min_x,
+                                    max_x,
+                                    min_y,
+                                    max_y,
+                                    has_quad_hash,
+                                } => {
+                                    if has_quad_hash
+                                        && let Some(hit_ref) = self.lookup(
+                                            quad_hashes[q],
+                                            qrect.w,
+                                            qrect.h,
+                                            has_alpha,
+                                            mode,
+                                        )
+                                    {
+                                        resolved_grid[grid_slot] = Some(QuadGridItem::Hit {
+                                            rect: qrect,
+                                            hit_ref,
+                                        });
+                                    } else {
+                                        crop_miss_grid[grid_slot] = Some(SlotDirty::cropped_rect(
+                                            qrect, min_x, max_x, min_y, max_y,
+                                        ));
+                                    }
+                                },
+                            }
+                        }
+                        merge_cropped_quad_slots(&mut crop_miss_grid);
+                        for s in 0..4 {
+                            if let Some(item) = resolved_grid[s].take() {
+                                match item {
+                                    QuadGridItem::Hit { rect, hit_ref } => {
+                                        plan.push_hit(rect, hit_ref);
+                                    },
+                                    QuadGridItem::Miss { rect, hash } => {
+                                        self.plan_miss(
+                                            &mut plan,
+                                            rect,
+                                            hash,
+                                            None,
+                                            has_alpha,
+                                            has_ghost,
+                                            max_frame_puts,
+                                        );
+                                    },
+                                }
+                            } else if let Some(crect) = crop_miss_grid[s] {
+                                plan.push_uncached(crect);
                             }
                         }
                     }

@@ -16,6 +16,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -28,10 +29,13 @@ use crate::filtering::arch::WithRowKernel;
 use crate::filtering::ensure_len;
 use crate::filtering::palette::TextSafeClass;
 use crate::filtering::phase_a::BaseScanEntry;
+use crate::filtering::phase_a::SlotDirty;
 use crate::filtering::phase_a::copy_rect_to_shadow;
 use crate::filtering::phase_a::diff_and_update_scroll_worker;
 use crate::filtering::phase_a::diff_and_update_worker;
+use crate::filtering::phase_a::merge_cropped_quad_slots;
 use crate::filtering::phase_a::plan_incremental_scan;
+use crate::filtering::phase_a::quad_grid_slot;
 use crate::filtering::phase_a::scroll_sub_band_range_if_2d;
 use crate::filtering::phase_a::tile_quadrants;
 use crate::filtering::scroll;
@@ -1230,7 +1234,9 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
     let has_alpha = metadata.format == BufferFormat::Argb8888;
     let n_qx = width.div_ceil(SUBTILE_W);
     let n_sub = sub_bands.len();
-    let dirty_flags: Vec<AtomicBool> = (0..total_slots).map(|_| AtomicBool::new(false)).collect();
+    let dirty_slots: Vec<AtomicU32> = (0..total_slots)
+        .map(|_| AtomicU32::new(SlotDirty::CLEAN_RAW))
+        .collect();
     // Do not consume `reset_pending` before the unchanged-frame check so an
     // unchanged incremental frame never swallows an in-band cache reset.
     let (active_tile_cache, disabled_cache) = match tile_cache {
@@ -1241,6 +1247,9 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
     let slot_hashes = active_tile_cache
         .as_ref()
         .map(|cache| SlotHashes::new(total_slots, *cache.hash_key()));
+    let cache_non_empty = active_tile_cache
+        .as_deref()
+        .is_some_and(|c| c.occupied_slots() > 0);
     // SAFETY: Vec4u8 is a repr(C, packed) wrapper around [u8; 4].
     let aos = unsafe { data.cast::<Vec4u8>() };
     let src_img = ImagePointer::new(aos, width, height, stride_px);
@@ -1272,8 +1281,9 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
                     n_qx,
                     &sub_bands,
                     sr,
-                    &dirty_flags,
+                    &dirty_slots,
                     slot_hashes.as_ref(),
+                    cache_non_empty,
                     &next_task,
                 );
             }
@@ -1300,15 +1310,18 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
                     shadow_rows,
                     n_qx,
                     &sub_bands,
-                    &dirty_flags,
+                    &dirty_slots,
                     slot_hashes.as_ref(),
+                    cache_non_empty,
                     &next_sub,
                 );
             }
         });
     }
 
-    let any_dirty = dirty_flags.iter().any(|f| f.load(Ordering::Relaxed));
+    let any_dirty = dirty_slots
+        .iter()
+        .any(|f| f.load(Ordering::Relaxed) != SlotDirty::CLEAN_RAW);
 
     if let Some(last) = last_copy_rects {
         if !copy_rects.is_empty() {
@@ -1329,7 +1342,7 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
         let mut slot_hashes = slot_hashes.unwrap();
         let plan = cache.plan_frame(
             &base_entries,
-            Some(&dirty_flags),
+            Some(&dirty_slots),
             slot_hashes.as_slice(),
             has_alpha,
             mode,
@@ -1407,7 +1420,7 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
     for entry in &base_entries {
         match *entry {
             BaseScanEntry::Strip1D { rect, slot_idx } => {
-                if dirty_flags[slot_idx].load(Ordering::Relaxed) {
+                if dirty_slots[slot_idx].load(Ordering::Relaxed) != SlotDirty::CLEAN_RAW {
                     dirty_tiles.push(rect);
                 }
             },
@@ -1416,23 +1429,55 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
                 quad_slots,
                 n_quads,
             } => {
-                let mut mask = 0u8;
+                let mut states = [SlotDirty::Clean; 4];
+                let mut full_count = 0usize;
+                let mut dirty_count = 0usize;
                 for (q, &slot) in quad_slots[..n_quads].iter().enumerate() {
-                    if dirty_flags[slot].load(Ordering::Relaxed) {
-                        mask |= 1u8 << q;
+                    let st = SlotDirty::decode(dirty_slots[slot].load(Ordering::Relaxed));
+                    states[q] = st;
+                    match st {
+                        SlotDirty::Clean => {},
+                        SlotDirty::Full => {
+                            full_count += 1;
+                            dirty_count += 1;
+                        },
+                        SlotDirty::Cropped { .. } => {
+                            dirty_count += 1;
+                        },
                     }
                 }
-                if mask == 0 {
+                if dirty_count == 0 {
                     continue;
                 }
-                let all_mask = (1u8 << n_quads) - 1;
-                if mask == all_mask {
+                if full_count == n_quads {
                     dirty_tiles.push(rect);
                 } else {
                     let (quads, _) = tile_quadrants(rect);
-                    for (q, &quad) in quads[..n_quads].iter().enumerate() {
-                        if (mask & (1u8 << q)) != 0 {
-                            dirty_tiles.push(quad);
+                    let mut full_grid = [None; 4];
+                    let mut crop_grid = [None; 4];
+                    for q in 0..n_quads {
+                        let qrect = quads[q];
+                        let slot = quad_grid_slot(rect, qrect);
+                        match states[q] {
+                            SlotDirty::Clean => {},
+                            SlotDirty::Full => full_grid[slot] = Some(qrect),
+                            SlotDirty::Cropped {
+                                min_x,
+                                max_x,
+                                min_y,
+                                max_y,
+                                ..
+                            } => {
+                                crop_grid[slot] = Some(SlotDirty::cropped_rect(
+                                    qrect, min_x, max_x, min_y, max_y,
+                                ));
+                            },
+                        }
+                    }
+                    merge_cropped_quad_slots(&mut crop_grid);
+                    for s in 0..4 {
+                        if let Some(r) = full_grid[s].or(crop_grid[s]) {
+                            dirty_tiles.push(r);
                         }
                     }
                 }

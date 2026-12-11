@@ -17,7 +17,13 @@
 //!
 //! Pixel buffers are partitioned into self-describing 2D `256x256` tiles (with
 //! a full-width 1D strip fallback for thin `< 8`-row partial bands so 1-row
-//! updates avoid tile-header fragmentation). Each dirty tile is encoded on a
+//! updates avoid tile-header fragmentation). On incremental commits against a
+//! per-surface shadow buffer, a parallel linear horizontal-band SIMD pass skips
+//! unchanged `128x128` quadrants, crops small dirty changes (`<= 45%` of
+//! quadrant area) to their tight pixel bounding box (with safe intra-tile seam
+//! merging and without polluting the tile cache), and coalesces all-full-dirty
+//! quadrants back into a `256x256` tile while omitting empty commits
+//! completely. Each dirty tile is encoded on a
 //! worker thread inside L1/L2 scratch memory as either a single
 //! [`crate::serialization::framing::TilePayload::Leaf`] or (in
 //! [`crate::serialization::framing::CompressionMode::Hybrid`] when a splittable
@@ -117,14 +123,15 @@ pub(crate) trait RowDiffKernel: Copy {
     unsafe fn copy_row_stream(self, src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]);
 
     /// Compares `src` against `shadow` (`HAS_ALPHA == false` ignores byte 3).
-    /// Returns `false` without writing to `shadow` when all compared pixels
-    /// match; on the first difference, updates `shadow` from that pixel onward
-    /// and returns `true`.
+    /// Returns `None` without writing to `shadow` when all compared pixels
+    /// match; otherwise updates every differing pixel in `shadow` from `src`
+    /// and returns `Some((first_diff_x, last_diff_x_exclusive))` spanning all
+    /// differing pixel indices in `0..src.len()`.
     fn diff_and_update_row<const HAS_ALPHA: bool>(
         self,
         src: BufferPointer<Vec4u8>,
         shadow: &mut [Vec4u8],
-    ) -> bool;
+    ) -> Option<(usize, usize)>;
 
     fn fence_stream(self);
 }

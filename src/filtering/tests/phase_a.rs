@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
 use super::test_vec;
@@ -20,9 +20,11 @@ use crate::buffer_pointer::BufferPointer;
 use crate::filtering::arch;
 use crate::filtering::compute_partial_row_bands;
 use crate::filtering::phase_a::BaseScanEntry;
+use crate::filtering::phase_a::SlotDirty;
 use crate::filtering::phase_a::copy_rect_to_shadow;
 use crate::filtering::phase_a::diff_and_update_row_band_2d_with_tier;
 use crate::filtering::phase_a::diff_and_update_strip_with_tier;
+use crate::filtering::phase_a::merge_cropped_quad_slots;
 use crate::filtering::phase_a::plan_incremental_scan;
 use crate::filtering::phase_a::tile_quadrants;
 use crate::filtering::validate_tile_rects;
@@ -342,7 +344,7 @@ fn test_shadow_diff_and_copy_miri_safe() {
             }
 
             // Flip only byte 3 (X/alpha) in quadrant 0 of `[0..12)` -> ignored
-            // on Xrgb, caught on Argb.
+            // on Xrgb, caught as tight `1x1` crop on Argb.
             let a_off = 5 * stride + 10 * 4 + 3;
             src[a_off] ^= 0xFF;
             let src_ptr = src.as_ptr();
@@ -351,7 +353,10 @@ fn test_shadow_diff_and_copy_miri_safe() {
             // SAFETY: `Vec4u8` is `repr(C, packed)` wrapping `[u8; 4]`.
             let aos = unsafe { bp.cast::<Vec4u8>() };
             let src_img = ImagePointer::new(aos, width, height, stride_px);
-            let slots_xrgb = [AtomicBool::new(false), AtomicBool::new(false)];
+            let slots_xrgb = [
+                AtomicU32::new(SlotDirty::CLEAN_RAW),
+                AtomicU32::new(SlotDirty::CLEAN_RAW),
+            ];
             {
                 let shadow_rows = DisjointImageMut::from_slice(&mut shadow, stride);
                 // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
@@ -367,11 +372,20 @@ fn test_shadow_diff_and_copy_miri_safe() {
                     );
                 }
             }
-            assert!(!slots_xrgb[0].load(Ordering::Relaxed));
-            assert!(!slots_xrgb[1].load(Ordering::Relaxed));
+            assert_eq!(
+                SlotDirty::decode(slots_xrgb[0].load(Ordering::Relaxed)),
+                SlotDirty::Clean
+            );
+            assert_eq!(
+                SlotDirty::decode(slots_xrgb[1].load(Ordering::Relaxed)),
+                SlotDirty::Clean
+            );
             assert_ne!(shadow[a_off], src[a_off]);
 
-            let slots_argb = [AtomicBool::new(false), AtomicBool::new(false)];
+            let slots_argb = [
+                AtomicU32::new(SlotDirty::CLEAN_RAW),
+                AtomicU32::new(SlotDirty::CLEAN_RAW),
+            ];
             {
                 let shadow_rows = DisjointImageMut::from_slice(&mut shadow, stride);
                 // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
@@ -387,17 +401,34 @@ fn test_shadow_diff_and_copy_miri_safe() {
                     );
                 }
             }
-            assert!(slots_argb[0].load(Ordering::Relaxed));
-            assert!(!slots_argb[1].load(Ordering::Relaxed));
+            assert_eq!(
+                SlotDirty::decode(slots_argb[0].load(Ordering::Relaxed)),
+                SlotDirty::Cropped {
+                    min_x: 10,
+                    max_x: 11,
+                    min_y: 5,
+                    max_y: 6,
+                    has_quad_hash: false,
+                }
+            );
+            assert_eq!(
+                SlotDirty::decode(slots_argb[1].load(Ordering::Relaxed)),
+                SlotDirty::Clean
+            );
             assert_eq!(shadow[a_off], src[a_off]);
 
-            // Flip RGB in BOTH quadrants on row 0 AND another pixel on row 11
-            // to exercise the all-quadrants-dirty bulk copy fast path.
+            // Flip RGB across wide spans in BOTH quadrants (`> 45%` of each
+            // quadrant's `12`-row height) to exercise the all-quadrants-full
+            // bulk copy fast path.
+            for y in 0..8usize {
+                src[y * stride + 2 * 4] ^= 0x11;
+                src[y * stride + 120 * 4] ^= 0x11;
+                src[y * stride + 130 * 4] ^= 0x22;
+                src[y * stride + 158 * 4] ^= 0x22;
+            }
             let q0_off = 2 * 4;
-            let q1_off = 140 * 4;
+            let q1_off = 130 * 4;
             let last_off = 11 * stride + 150 * 4;
-            src[q0_off] ^= 0x11;
-            src[q1_off] ^= 0x22;
             src[last_off] ^= 0x33;
             let src_ptr = src.as_ptr();
             // SAFETY: `src` outlives `bp` and `aos`.
@@ -405,7 +436,10 @@ fn test_shadow_diff_and_copy_miri_safe() {
             // SAFETY: `Vec4u8` is `repr(C, packed)` wrapping `[u8; 4]`.
             let aos = unsafe { bp.cast::<Vec4u8>() };
             let src_img = ImagePointer::new(aos, width, height, stride_px);
-            let slots_all = [AtomicBool::new(false), AtomicBool::new(false)];
+            let slots_all = [
+                AtomicU32::new(SlotDirty::CLEAN_RAW),
+                AtomicU32::new(SlotDirty::CLEAN_RAW),
+            ];
             {
                 let shadow_rows = DisjointImageMut::from_slice(&mut shadow, stride);
                 // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
@@ -421,8 +455,14 @@ fn test_shadow_diff_and_copy_miri_safe() {
                     );
                 }
             }
-            assert!(slots_all[0].load(Ordering::Relaxed));
-            assert!(slots_all[1].load(Ordering::Relaxed));
+            assert_eq!(
+                SlotDirty::decode(slots_all[0].load(Ordering::Relaxed)),
+                SlotDirty::Full
+            );
+            assert_eq!(
+                SlotDirty::decode(slots_all[1].load(Ordering::Relaxed)),
+                SlotDirty::Full
+            );
             assert_eq!(shadow[q0_off], src[q0_off]);
             assert_eq!(shadow[q1_off], src[q1_off]);
             assert_eq!(shadow[last_off], src[last_off]);
@@ -526,4 +566,102 @@ fn test_compute_partial_row_bands() {
             "expected empty bands for {rect:?}"
         );
     }
+}
+
+#[test]
+fn test_merge_cropped_quad_slots_seams_and_disjoint_safety() {
+    let tr = |x, y, w, h| TileRect { x, y, w, h };
+
+    // Horizontal seam merge (`128x12 + 128x12 -> 256x12`).
+    let mut g = [
+        None,
+        None,
+        Some(tr(0, 244, 128, 12)),
+        Some(tr(128, 244, 128, 12)),
+    ];
+    merge_cropped_quad_slots(&mut g);
+    assert_eq!(g, [None, None, Some(tr(0, 244, 256, 12)), None]);
+
+    // Vertical seam merge (`12x128 + 12x128 -> 12x256`).
+    let mut g = [
+        None,
+        Some(tr(244, 0, 12, 128)),
+        None,
+        Some(tr(244, 128, 12, 128)),
+    ];
+    merge_cropped_quad_slots(&mut g);
+    assert_eq!(g, [None, Some(tr(244, 0, 12, 256)), None, None]);
+
+    // 4-quadrant seam merge across both horizontal and vertical seams.
+    let mut g = [
+        Some(tr(0, 118, 128, 10)),
+        Some(tr(128, 118, 128, 10)),
+        Some(tr(0, 128, 128, 10)),
+        Some(tr(128, 128, 128, 10)),
+    ];
+    merge_cropped_quad_slots(&mut g);
+    assert_eq!(g, [Some(tr(0, 118, 256, 20)), None, None, None]);
+
+    // Safety invariant: when `TL+TR` merge horizontally and `BL` is cropped
+    // while `BR` is `None` (clean / Full / CacheHit), vertical merge MUST
+    // NOT fire because merging `TL+TR` with `BL` would overlap `BR`.
+    let mut g = [
+        Some(tr(0, 118, 128, 10)),
+        Some(tr(128, 118, 128, 10)),
+        Some(tr(0, 128, 128, 10)),
+        None,
+    ];
+    merge_cropped_quad_slots(&mut g);
+    assert_eq!(
+        g,
+        [
+            Some(tr(0, 118, 256, 10)),
+            None,
+            Some(tr(0, 128, 128, 10)),
+            None,
+        ]
+    );
+    let rects: Vec<TileRect> = g
+        .into_iter()
+        .flatten()
+        .chain([tr(128, 128, 128, 128)])
+        .collect();
+    validate_tile_rects(&rects, 256, 256).unwrap();
+
+    // Non-touching gap (`x=124` vs `x=130`) must NOT merge.
+    let mut g = [
+        Some(tr(0, 10, 124, 12)),
+        Some(tr(130, 10, 126, 12)),
+        None,
+        None,
+    ];
+    merge_cropped_quad_slots(&mut g);
+    assert_eq!(
+        g,
+        [
+            Some(tr(0, 10, 124, 12)),
+            Some(tr(130, 10, 126, 12)),
+            None,
+            None,
+        ]
+    );
+
+    // Excess bounding-box slack (`128x2 + 128x40` -> union `256x40 = 10240`,
+    // sum = `5376`, slack = `4864` >> cap) must NOT merge.
+    let mut g = [
+        Some(tr(0, 10, 128, 2)),
+        Some(tr(128, 10, 128, 40)),
+        None,
+        None,
+    ];
+    merge_cropped_quad_slots(&mut g);
+    assert_eq!(
+        g,
+        [
+            Some(tr(0, 10, 128, 2)),
+            Some(tr(128, 10, 128, 40)),
+            None,
+            None,
+        ]
+    );
 }

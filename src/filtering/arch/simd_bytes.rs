@@ -101,18 +101,14 @@ pub(super) unsafe trait SimdBytes: Copy {
     /// # Safety
     /// Caller must run under the implementor's required target features.
     unsafe fn any_px_nonzero<const HAS_ALPHA: bool>(self) -> bool;
-}
 
-/// Cold helper copying the remaining pixels of a dirty row from `wl_shm` into
-/// `shadow` after the first differing pixel/vector. Keeping this out-of-line
-/// prevents `BufferPointer` overlap checks from bloating the hot scan loop so
-/// LLVM inlines `diff_and_update_row` cleanly into every worker wrapper.
-#[cold]
-#[inline(never)]
-fn copy_dirty_tail(src: BufferPointer<Vec4u8>, shadow: &mut [Vec4u8], start: usize) {
-    src.split_at(start)
-        .1
-        .copy_to_nonoverlapping(&mut shadow[start..]);
+    /// Returns a bitmask in bits `0..Self::PIXELS` where bit `k` is `1` iff
+    /// 4-byte pixel lane `k` of `self` is non-zero (ignoring byte 3 when
+    /// `!HAS_ALPHA`).
+    ///
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn px_neq_mask<const HAS_ALPHA: bool>(self) -> u64;
 }
 
 /// Shared elementwise `Up` forward filter (`dst[i] = cur[i].wrapping_sub(prev[i])`).
@@ -307,11 +303,13 @@ pub(super) unsafe fn copy_row_stream<V: SimdBytes>(
     }
 }
 
-/// Shared TOCTOU-safe row diff and shadow update.
+/// Shared TOCTOU-safe row diff and shadow update with tight horizontal span
+/// extraction.
 ///
 /// Keeps the loaded source vector `s` in a register so a mismatch commits that
 /// exact single read into `shadow` without re-reading `src` (`wl_shm`), and
-/// delegates the trailing copy to cold out-of-line [`copy_dirty_tail`].
+/// returns `Some((first_diff_x, last_diff_x_exclusive))` across all differing
+/// pixel indices in `0..src.len()`.
 ///
 /// # Safety
 /// Caller must run under `V`'s required target features.
@@ -319,12 +317,14 @@ pub(super) unsafe fn copy_row_stream<V: SimdBytes>(
 pub(super) unsafe fn diff_and_update_row<V: SimdBytes, const HAS_ALPHA: bool>(
     src: BufferPointer<Vec4u8>,
     shadow: &mut [Vec4u8],
-) -> bool {
+) -> Option<(usize, usize)> {
     let n = src.len();
     assert_eq!(shadow.len(), n);
     let src_p = src.ptr();
     let dst_p = shadow.as_mut_ptr();
     let lim = n & !(V::PIXELS - 1);
+    let mut first = usize::MAX;
+    let mut last_end = 0usize;
     // SAFETY: Caller runs under `V`'s required target features; `src_p` and
     // `dst_p` are valid for `n` `Vec4u8` pixels (`n * 4` bytes) and
     // non-overlapping (`shadow` is exclusively borrowed), and `lim <= n` keeps
@@ -334,12 +334,15 @@ pub(super) unsafe fn diff_and_update_row<V: SimdBytes, const HAS_ALPHA: bool>(
         while i < lim {
             let s = V::loadu(src_p.add(i).cast::<u8>());
             let d = V::loadu(dst_p.add(i).cast::<u8>());
-            if s.xor(d).any_px_nonzero::<HAS_ALPHA>() {
+            let diff = s.xor(d);
+            if diff.any_px_nonzero::<HAS_ALPHA>() {
                 s.storeu(dst_p.add(i).cast::<u8>());
-                if i + V::PIXELS < n {
-                    copy_dirty_tail(src, shadow, i + V::PIXELS);
+                let neq = diff.px_neq_mask::<HAS_ALPHA>();
+                debug_assert_ne!(neq, 0);
+                if first == usize::MAX {
+                    first = i + neq.trailing_zeros() as usize;
                 }
-                return true;
+                last_end = i + (64 - neq.leading_zeros() as usize);
             }
             i += V::PIXELS;
         }
@@ -353,14 +356,14 @@ pub(super) unsafe fn diff_and_update_row<V: SimdBytes, const HAS_ALPHA: bool>(
             };
             if differs {
                 dst_p.add(j).write(s);
-                if j + 1 < n {
-                    copy_dirty_tail(src, shadow, j + 1);
+                if first == usize::MAX {
+                    first = j;
                 }
-                return true;
+                last_end = j + 1;
             }
         }
     }
-    false
+    (first != usize::MAX).then_some((first, last_end))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -483,6 +486,17 @@ mod x86_avx512 {
             };
             mask16 != 0
         }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn px_neq_mask<const HAS_ALPHA: bool>(self) -> u64 {
+            let mask16 = if HAS_ALPHA {
+                _mm512_test_epi32_mask(self.0, self.0)
+            } else {
+                _mm512_test_epi32_mask(self.0, _mm512_set1_epi32(0x00FF_FFFFu32.cast_signed()))
+            };
+            u64::from(mask16)
+        }
     }
 }
 
@@ -501,7 +515,11 @@ mod x86_avx2 {
     use std::arch::x86_64::__m256i;
     use std::arch::x86_64::_mm256_add_epi8;
     use std::arch::x86_64::_mm256_alignr_epi8;
+    use std::arch::x86_64::_mm256_and_si256;
+    use std::arch::x86_64::_mm256_castsi256_ps;
+    use std::arch::x86_64::_mm256_cmpeq_epi32;
     use std::arch::x86_64::_mm256_loadu_si256;
+    use std::arch::x86_64::_mm256_movemask_ps;
     use std::arch::x86_64::_mm256_permute2x128_si256;
     use std::arch::x86_64::_mm256_set1_epi8;
     use std::arch::x86_64::_mm256_set1_epi32;
@@ -604,6 +622,22 @@ mod x86_avx2 {
                 _mm256_testz_si256(self.0, _mm256_set1_epi32(0x00FF_FFFFu32.cast_signed())) == 0
             }
         }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn px_neq_mask<const HAS_ALPHA: bool>(self) -> u64 {
+            let masked = if HAS_ALPHA {
+                self.0
+            } else {
+                _mm256_and_si256(self.0, _mm256_set1_epi32(0x00FF_FFFFu32.cast_signed()))
+            };
+            let eq = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+                masked,
+                _mm256_setzero_si256(),
+            )))
+            .cast_unsigned();
+            u64::from((!eq) & 0xFF)
+        }
     }
 }
 
@@ -631,9 +665,12 @@ mod x86_ssse3 {
     use std::arch::x86_64::_mm_add_epi8;
     use std::arch::x86_64::_mm_alignr_epi8;
     use std::arch::x86_64::_mm_and_si128;
+    use std::arch::x86_64::_mm_castsi128_ps;
     use std::arch::x86_64::_mm_cmpeq_epi8;
+    use std::arch::x86_64::_mm_cmpeq_epi32;
     use std::arch::x86_64::_mm_loadu_si128;
     use std::arch::x86_64::_mm_movemask_epi8;
+    use std::arch::x86_64::_mm_movemask_ps;
     use std::arch::x86_64::_mm_set1_epi8;
     use std::arch::x86_64::_mm_set1_epi32;
     use std::arch::x86_64::_mm_setzero_si128;
@@ -733,6 +770,22 @@ mod x86_ssse3 {
             };
             _mm_movemask_epi8(_mm_cmpeq_epi8(masked, _mm_setzero_si128())) != 0xFFFF
         }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn px_neq_mask<const HAS_ALPHA: bool>(self) -> u64 {
+            let masked = if HAS_ALPHA {
+                self.0
+            } else {
+                _mm_and_si128(self.0, _mm_set1_epi32(0x00FF_FFFFu32.cast_signed()))
+            };
+            let eq = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
+                masked,
+                _mm_setzero_si128(),
+            )))
+            .cast_unsigned();
+            u64::from((!eq) & 0xF)
+        }
     }
 }
 
@@ -751,18 +804,22 @@ pub(super) use x86_ssse3::Ssse3Bytes;
 mod aarch64_neon {
     use std::arch::aarch64::uint8x16_t;
     use std::arch::aarch64::vaddq_u8;
+    use std::arch::aarch64::vaddvq_u32;
     use std::arch::aarch64::vandq_u8;
+    use std::arch::aarch64::vandq_u32;
     use std::arch::aarch64::vdupq_n_u8;
     use std::arch::aarch64::vdupq_n_u32;
     use std::arch::aarch64::veorq_u8;
     use std::arch::aarch64::vextq_u8;
     use std::arch::aarch64::vld1q_u8;
+    use std::arch::aarch64::vld1q_u32;
     use std::arch::aarch64::vmaxvq_u8;
     use std::arch::aarch64::vmaxvq_u32;
     use std::arch::aarch64::vreinterpretq_u8_u32;
     use std::arch::aarch64::vreinterpretq_u32_u8;
     use std::arch::aarch64::vst1q_u8;
     use std::arch::aarch64::vsubq_u8;
+    use std::arch::aarch64::vtstq_u32;
 
     use super::SimdBytes;
 
@@ -852,6 +909,21 @@ mod aarch64_neon {
                     vandq_u8(self.0, vreinterpretq_u8_u32(vdupq_n_u32(0x00FF_FFFF)))
                 };
                 vmaxvq_u32(vreinterpretq_u32_u8(m)) != 0
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn px_neq_mask<const HAS_ALPHA: bool>(self) -> u64 {
+            const LANE_WEIGHTS: [u32; 4] = [1, 2, 4, 8];
+            // SAFETY: NEON is mandatory on AArch64 and `LANE_WEIGHTS` has 4 initialized `u32`s.
+            unsafe {
+                let m = vreinterpretq_u32_u8(if HAS_ALPHA {
+                    self.0
+                } else {
+                    vandq_u8(self.0, vreinterpretq_u8_u32(vdupq_n_u32(0x00FF_FFFF)))
+                });
+                let weights = vld1q_u32(LANE_WEIGHTS.as_ptr());
+                u64::from(vaddvq_u32(vandq_u32(vtstq_u32(m, m), weights)))
             }
         }
     }

@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::collections::BinaryHeap;
 use std::ptr;
 use std::slice;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -45,6 +45,253 @@ use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferMetadata;
 use crate::vec4u8::Vec4u8;
+
+/// Maximum tight dirty bounding-box area share (`%` of a `<= 128x128`
+/// quadrant's pixel area) that emits a cropped [`TileRect`] instead of the
+/// full grid-aligned quadrant.
+///
+/// At `45%` (`7,372` px on `128x128`, ~57 full-width rows), two-line editor
+/// highlights (`128x40..52`), wheel-scroll exposed strips (`128x36..48`),
+/// smooth scrolls (`128x6..12`), overlay scrollbars (`12x128`), popup borders,
+/// and cursors (`20x20`) all crop tightly, while half/full-quadrant redraws,
+/// tab switches, and popup bodies stay grid-aligned `128x128` / coalesced
+/// `256x256` for the inter-frame tile cache.
+pub(crate) const CROP_MAX_AREA_PCT: usize = 45;
+
+/// Minimum cropped pixel area inside a quadrant before computing a lookup-only
+/// full-quadrant keyed 128-bit hash against a non-empty `ServerTileCache`. Tiny
+/// transient edits (`< 1,024` px: cursors, status digits, single-character
+/// typing) skip hashing completely, while larger cropped strips (such as a
+/// popup border returning on close) still hit cached full quadrants without
+/// polluting the cache on misses.
+pub(crate) const CROP_CACHE_LOOKUP_MIN_PIXELS: usize = 1024;
+
+/// Maximum horizontal quadrants tracked on the stack inside a single
+/// `RowBand2D` (`64 * 128 = 8192` px 8K width without heap allocation).
+const STACK_QX_CAP: usize = 64;
+
+/// Packed per-quadrant / per-strip dirty state written by Phase A into
+/// `dirty_slots: &[AtomicU32]`.
+///
+/// Encoding:
+/// - `0`: clean ([`SlotDirty::Clean`])
+/// - `u32::MAX`: full quadrant or 1D strip dirty ([`SlotDirty::Full`])
+/// - Otherwise: cropped tight bounding box relative to the quadrant origin:
+///   - bits `0..7`: `min_x` (`0..128`)
+///   - bit `7`: `has_quad_hash` (lookup-only full-quadrant hash written to
+///     [`SlotHashes`])
+///   - bits `8..16`: `max_x` (`1..=128`, exclusive)
+///   - bits `16..24`: `min_y` (`0..128`)
+///   - bits `24..32`: `max_y` (`1..=128`, exclusive)
+///
+/// Because `1 <= max_x <= 128` and `1 <= max_y <= 128`, a cropped value can
+/// never equal `0` or `u32::MAX`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum SlotDirty {
+    Clean,
+    Full,
+    Cropped {
+        min_x: u8,
+        max_x: u8,
+        min_y: u8,
+        max_y: u8,
+        has_quad_hash: bool,
+    },
+}
+
+impl SlotDirty {
+    pub(crate) const CLEAN_RAW: u32 = 0;
+    pub(crate) const FULL_RAW: u32 = u32::MAX;
+
+    #[inline]
+    pub(crate) fn encode_cropped(
+        min_x: u8,
+        max_x: u8,
+        min_y: u8,
+        max_y: u8,
+        has_quad_hash: bool,
+    ) -> u32 {
+        debug_assert!(min_x < max_x && max_x as usize <= SUBTILE_W);
+        debug_assert!(min_y < max_y && max_y as usize <= SUBTILE_H);
+        let raw = u32::from(min_x)
+            | (u32::from(has_quad_hash) << 7)
+            | (u32::from(max_x) << 8)
+            | (u32::from(min_y) << 16)
+            | (u32::from(max_y) << 24);
+        debug_assert!(raw != Self::CLEAN_RAW && raw != Self::FULL_RAW);
+        raw
+    }
+
+    #[inline]
+    pub(crate) fn decode(raw: u32) -> Self {
+        match raw {
+            Self::CLEAN_RAW => Self::Clean,
+            Self::FULL_RAW => Self::Full,
+            v => Self::Cropped {
+                min_x: (v & 0x7F) as u8,
+                max_x: ((v >> 8) & 0xFF) as u8,
+                min_y: ((v >> 16) & 0xFF) as u8,
+                max_y: ((v >> 24) & 0xFF) as u8,
+                has_quad_hash: (v & 0x80) != 0,
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cropped_rect(
+        quad: TileRect,
+        min_x: u8,
+        max_x: u8,
+        min_y: u8,
+        max_y: u8,
+    ) -> TileRect {
+        TileRect {
+            x: quad.x + u32::from(min_x),
+            y: quad.y + u32::from(min_y),
+            w: u32::from(max_x - min_x),
+            h: u32::from(max_y - min_y),
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct QuadBbox {
+    min_x: u8,
+    max_x: u8,
+    min_y: u8,
+    max_y: u8,
+    full: bool,
+}
+
+impl QuadBbox {
+    const CLEAN: Self = Self {
+        min_x: u8::MAX,
+        max_x: 0,
+        min_y: u8::MAX,
+        max_y: 0,
+        full: false,
+    };
+
+    #[inline(always)]
+    fn is_dirty(self) -> bool {
+        self.full || self.max_x != 0
+    }
+
+    /// Expands the tight bounding box with a dirty row span `[first_x, last_x_end)`
+    /// at quadrant-local row `ry`, escalating to `full = true` (and returning
+    /// `true`) if the expanded area exceeds `max_crop_area`.
+    #[inline(always)]
+    fn record_row(
+        &mut self,
+        ry: usize,
+        first_x: usize,
+        last_x_end: usize,
+        max_crop_area: usize,
+    ) -> bool {
+        let fx = first_x as u8;
+        let lx = last_x_end as u8;
+        let ry_u8 = ry as u8;
+        if self.max_x == 0 {
+            self.min_x = fx;
+            self.max_x = lx;
+            self.min_y = ry_u8;
+            self.max_y = ry_u8 + 1;
+        } else {
+            self.min_x = self.min_x.min(fx);
+            self.max_x = self.max_x.max(lx);
+            self.min_y = self.min_y.min(ry_u8);
+            self.max_y = self.max_y.max(ry_u8 + 1);
+        }
+        let area = usize::from(self.max_x - self.min_x) * usize::from(self.max_y - self.min_y);
+        if area > max_crop_area {
+            self.full = true;
+            return true;
+        }
+        false
+    }
+}
+
+/// Maps a quadrant `quad` inside `parent` (`<= 256x256`) to its 2x2 grid slot:
+/// `0 = TL, 1 = TR, 2 = BL, 3 = BR`.
+#[inline]
+pub(crate) fn quad_grid_slot(parent: TileRect, quad: TileRect) -> usize {
+    let col = usize::from(quad.x > parent.x);
+    let row = usize::from(quad.y > parent.y);
+    row * 2 + col
+}
+
+#[inline]
+fn try_merge_adjacent(a: TileRect, b: TileRect, horizontal: bool) -> Option<TileRect> {
+    let touches = if horizontal {
+        a.x + a.w == b.x && a.y < b.y + b.h && b.y < a.y + a.h
+    } else {
+        a.y + a.h == b.y && a.x < b.x + b.w && b.x < a.x + a.w
+    };
+    if !touches {
+        return None;
+    }
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.w).max(b.x + b.w);
+    let y1 = (a.y + a.h).max(b.y + b.h);
+    let merged = TileRect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    };
+    let merged_area = u64::from(merged.w) * u64::from(merged.h);
+    let sum_area = u64::from(a.w) * u64::from(a.h) + u64::from(b.w) * u64::from(b.h);
+    if merged_area <= TILE_PIXELS as u64
+        && (merged_area <= sum_area + 256 || merged_area * 8 <= sum_area * 9)
+    {
+        Some(merged)
+    } else {
+        None
+    }
+}
+
+/// Merges touching cropped-miss bounding boxes across internal quadrant seams
+/// of a single `<= 256x256` tile (`[TL, TR, BL, BR]`) without ever overlapping
+/// any `None` (clean, full, or cache-hit) sibling quadrant.
+#[inline]
+pub(crate) fn merge_cropped_quad_slots(grid: &mut [Option<TileRect>; 4]) {
+    let mut merged_top = false;
+    if let (Some(a), Some(b)) = (grid[0], grid[1])
+        && let Some(m) = try_merge_adjacent(a, b, true)
+    {
+        grid[0] = Some(m);
+        grid[1] = None;
+        merged_top = true;
+    }
+
+    let mut merged_bot = false;
+    if let (Some(a), Some(b)) = (grid[2], grid[3])
+        && let Some(m) = try_merge_adjacent(a, b, true)
+    {
+        grid[2] = Some(m);
+        grid[3] = None;
+        merged_bot = true;
+    }
+
+    // Only attempt vertical merges when both rows merged horizontally (all 4
+    // quadrants were cropped misses) or neither did (each rect remains inside
+    // its own column), preventing a wide `TL+TR` merge from overlapping `BR`.
+    if merged_top == merged_bot {
+        if let (Some(a), Some(b)) = (grid[0], grid[2])
+            && let Some(m) = try_merge_adjacent(a, b, false)
+        {
+            grid[0] = Some(m);
+            grid[2] = None;
+        }
+        if let (Some(a), Some(b)) = (grid[1], grid[3])
+            && let Some(m) = try_merge_adjacent(a, b, false)
+        {
+            grid[1] = Some(m);
+            grid[3] = None;
+        }
+    }
+}
 
 /// Sorts, merges overlapping/adjacent `[y0, y1)` intervals, and returns `None`
 /// if merged damaged rows cover `>= 75%` of `height`.
@@ -336,7 +583,10 @@ unsafe fn diff_and_update_strip_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
         let dst_row = unsafe {
             slice::from_raw_parts_mut(shadow.row_ptr(y0 + ry, x_bytes).cast::<Vec4u8>(), w)
         };
-        if kernel.diff_and_update_row::<HAS_ALPHA>(src_row, dst_row) {
+        if kernel
+            .diff_and_update_row::<HAS_ALPHA>(src_row, dst_row)
+            .is_some()
+        {
             for rem_ry in (ry + 1)..h {
                 let rem_src = src_img.sub_row(y0 + rem_ry, x0, w);
                 // SAFETY: Caller guarantees `rect` is in-bounds and disjoint across workers.
@@ -355,9 +605,9 @@ unsafe fn diff_and_update_strip_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
 }
 
 /// Scans a horizontal `<= 128`-row 2D sub-band linearly row-by-row across all
-/// `n_qx` horizontal quadrants, updating `shadow` for dirty quadrants and
-/// falling back to bulk contiguous `memcpy` once all quadrants in the band are
-/// dirty.
+/// `n_qx` horizontal quadrants, tracking tight dirty bounding boxes per
+/// quadrant and falling back to bulk contiguous `memcpy` / fused copy+hash once
+/// all quadrants in the band exceed the crop area threshold.
 ///
 /// # Safety
 /// Rows `[y0, y1)` must be strictly in-bounds within `shadow` and disjoint from
@@ -372,32 +622,39 @@ unsafe fn diff_and_update_row_band_2d_with<K: RowDiffKernel, const HAS_ALPHA: bo
     y0: usize,
     y1: usize,
     slot_base: usize,
-    dirty_slots: &[AtomicBool],
+    dirty_slots: &[AtomicU32],
     slot_hashes: Option<&SlotHashes>,
+    cache_non_empty: bool,
 ) {
     let width = src_img.width();
     let stride = shadow.stride();
     assert_eq!(src_img.stride() * 4, stride);
+    let ch = y1 - y0;
     let n_qx = dirty_slots.len();
-    let mut qx_dirty = vec![false; n_qx];
-    let mut dirty_count = 0usize;
-    let mut hashed_all = false;
+    let mut stack_bboxes = [QuadBbox::CLEAN; STACK_QX_CAP];
+    let mut heap_bboxes;
+    let qx_bboxes: &mut [QuadBbox] = if n_qx <= STACK_QX_CAP {
+        &mut stack_bboxes[..n_qx]
+    } else {
+        heap_bboxes = vec![QuadBbox::CLEAN; n_qx];
+        &mut heap_bboxes
+    };
+    let mut full_count = 0usize;
 
     for y in y0..y1 {
-        if dirty_count == n_qx {
+        if full_count == n_qx {
             if let Some(hashes) = slot_hashes {
                 // Fuse remaining shadow copy + full-quadrant keyed 128-bit
                 // hashing per quadrant while rows `[y0..y)` stay L2-hot.
                 let copy_from_ry = y - y0;
-                let qh = (y1 - y0) as u32;
                 let mut qx_x = 0usize;
-                for qx in 0..n_qx {
+                for (qx, slot) in dirty_slots.iter().enumerate() {
                     let qw = (width - qx_x).min(SUBTILE_W);
                     let qrect = TileRect {
                         x: qx_x as u32,
                         y: y0 as u32,
                         w: qw as u32,
-                        h: qh,
+                        h: ch as u32,
                     };
                     // SAFETY: `[y0, y1)` is strictly disjoint across workers,
                     // rows `[y0..y)` are initialized in `shadow`, and
@@ -414,65 +671,69 @@ unsafe fn diff_and_update_row_band_2d_with<K: RowDiffKernel, const HAS_ALPHA: bo
                     };
                     // SAFETY: `slot_base + qx` is exclusively owned by this sub-band.
                     unsafe { hashes.write(slot_base + qx, h) };
+                    slot.store(SlotDirty::FULL_RAW, Ordering::Relaxed);
                     qx_x += qw;
                 }
-                hashed_all = true;
+                return;
+            }
+            let vis_bytes = width * 4;
+            if stride == vis_bytes {
+                let off = y * stride;
+                let bytes = (y1 - y) * stride;
+                let (_, after) = data.split_at(off);
+                let (chunk, _) = after.split_at(bytes);
+                // SAFETY: `[y0, y1)` is strictly disjoint across workers.
+                let dst = unsafe { shadow.row_mut(y, 0, bytes) };
+                chunk.copy_to_nonoverlapping(dst);
             } else {
-                let vis_bytes = width * 4;
-                if stride == vis_bytes {
-                    let off = y * stride;
-                    let bytes = (y1 - y) * stride;
+                for ry in y..y1 {
+                    let off = ry * stride;
                     let (_, after) = data.split_at(off);
-                    let (chunk, _) = after.split_at(bytes);
+                    let (chunk, _) = after.split_at(vis_bytes);
                     // SAFETY: `[y0, y1)` is strictly disjoint across workers.
-                    let dst = unsafe { shadow.row_mut(y, 0, bytes) };
+                    let dst = unsafe { shadow.row_mut(ry, 0, vis_bytes) };
                     chunk.copy_to_nonoverlapping(dst);
-                } else {
-                    for ry in y..y1 {
-                        let off = ry * stride;
-                        let (_, after) = data.split_at(off);
-                        let (chunk, _) = after.split_at(vis_bytes);
-                        // SAFETY: `[y0, y1)` is strictly disjoint across workers.
-                        let dst = unsafe { shadow.row_mut(ry, 0, vis_bytes) };
-                        chunk.copy_to_nonoverlapping(dst);
-                    }
                 }
             }
             break;
         }
 
+        let ry = y - y0;
         let row_aos = src_img.row(y);
         // SAFETY: `[y0, y1)` is strictly disjoint across workers and `Vec4u8` has alignment 1.
         let dst_row =
             unsafe { slice::from_raw_parts_mut(shadow.row_ptr(y, 0).cast::<Vec4u8>(), width) };
 
         let mut x = 0usize;
-        for is_dirty in &mut qx_dirty {
+        for bbox in qx_bboxes.iter_mut() {
             let cw = (width - x).min(SUBTILE_W);
             let (_, after_x) = row_aos.split_at(x);
             let (src_chunk, _) = after_x.split_at(cw);
             let dst_chunk = &mut dst_row[x..x + cw];
-            if *is_dirty {
+            if bbox.full {
                 src_chunk.copy_to_nonoverlapping(dst_chunk);
-            } else if kernel.diff_and_update_row::<HAS_ALPHA>(src_chunk, dst_chunk) {
-                *is_dirty = true;
-                dirty_count += 1;
+            } else if let Some((fx, lx)) =
+                kernel.diff_and_update_row::<HAS_ALPHA>(src_chunk, dst_chunk)
+            {
+                let max_crop_area = (cw * ch * CROP_MAX_AREA_PCT) / 100;
+                if bbox.record_row(ry, fx, lx, max_crop_area) {
+                    full_count += 1;
+                }
             }
             x += cw;
         }
     }
 
-    if !hashed_all && let Some(hashes) = slot_hashes {
-        let qh = (y1 - y0) as u32;
-        let mut qx_x = 0usize;
-        for (qx, &dirty) in qx_dirty.iter().enumerate() {
-            let qw = (width - qx_x).min(SUBTILE_W);
-            if dirty {
+    let mut qx_x = 0usize;
+    for (qx, (slot, bbox)) in dirty_slots.iter().zip(qx_bboxes.iter()).enumerate() {
+        let qw = (width - qx_x).min(SUBTILE_W);
+        if bbox.full {
+            if let Some(hashes) = slot_hashes {
                 let qrect = TileRect {
                     x: qx_x as u32,
                     y: y0 as u32,
                     w: qw as u32,
-                    h: qh,
+                    h: ch as u32,
                 };
                 // SAFETY: `[y0, y1)` is strictly disjoint across workers and finalized in `shadow`.
                 let h = unsafe {
@@ -486,14 +747,44 @@ unsafe fn diff_and_update_row_band_2d_with<K: RowDiffKernel, const HAS_ALPHA: bo
                 // SAFETY: `slot_base + qx` is exclusively owned by this sub-band.
                 unsafe { hashes.write(slot_base + qx, h) };
             }
-            qx_x += qw;
+            slot.store(SlotDirty::FULL_RAW, Ordering::Relaxed);
+        } else if bbox.is_dirty() {
+            let crop_area =
+                usize::from(bbox.max_x - bbox.min_x) * usize::from(bbox.max_y - bbox.min_y);
+            let has_quad_hash = cache_non_empty
+                && slot_hashes.is_some()
+                && crop_area >= CROP_CACHE_LOOKUP_MIN_PIXELS;
+            if has_quad_hash && let Some(hashes) = slot_hashes {
+                let qrect = TileRect {
+                    x: qx_x as u32,
+                    y: y0 as u32,
+                    w: qw as u32,
+                    h: ch as u32,
+                };
+                // SAFETY: `[y0, y1)` is strictly disjoint across workers and finalized in `shadow`.
+                let h = unsafe {
+                    tile_hash::hash_rect_from_shadow::<HAS_ALPHA>(
+                        hashes.key(),
+                        shadow.as_ptr(),
+                        stride,
+                        qrect,
+                    )
+                };
+                // SAFETY: `slot_base + qx` is exclusively owned by this sub-band.
+                unsafe { hashes.write(slot_base + qx, h) };
+            }
+            slot.store(
+                SlotDirty::encode_cropped(
+                    bbox.min_x,
+                    bbox.max_x,
+                    bbox.min_y,
+                    bbox.max_y,
+                    has_quad_hash,
+                ),
+                Ordering::Relaxed,
+            );
         }
-    }
-
-    for (slot, &dirty) in dirty_slots.iter().zip(&qx_dirty) {
-        if dirty {
-            slot.store(true, Ordering::Relaxed);
-        }
+        qx_x += qw;
     }
 }
 
@@ -512,8 +803,9 @@ unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     shadow: DisjointImageMut<'_, u8>,
     n_qx: usize,
     sub_bands: &[ScanSubBand],
-    dirty_flags: &[AtomicBool],
+    dirty_slots: &[AtomicU32],
     slot_hashes: Option<&SlotHashes>,
+    cache_non_empty: bool,
     next_sub: &AtomicUsize,
 ) {
     let n_sub = sub_bands.len();
@@ -541,11 +833,11 @@ unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
                         // SAFETY: `slot_idx` is exclusively owned by this sub-band.
                         unsafe { hashes.write(slot_idx, h) };
                     }
-                    dirty_flags[slot_idx].store(true, Ordering::Relaxed);
+                    dirty_slots[slot_idx].store(SlotDirty::FULL_RAW, Ordering::Relaxed);
                 }
             },
             ScanSubBand::RowBand2D { y0, y1, slot_base } => {
-                let slots = &dirty_flags[slot_base..slot_base + n_qx];
+                let slots = &dirty_slots[slot_base..slot_base + n_qx];
                 // SAFETY: `sub_bands` cover disjoint row ranges in `shadow`.
                 unsafe {
                     diff_and_update_row_band_2d_with::<K, HAS_ALPHA>(
@@ -558,6 +850,7 @@ unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
                         slot_base,
                         slots,
                         slot_hashes,
+                        cache_non_empty,
                     );
                 }
             },
@@ -571,8 +864,9 @@ struct DiffAndUpdateWorker<'a, 'b, 's, const HAS_ALPHA: bool> {
     shadow: DisjointImageMut<'s, u8>,
     n_qx: usize,
     sub_bands: &'a [ScanSubBand],
-    dirty_flags: &'a [AtomicBool],
+    dirty_slots: &'a [AtomicU32],
     slot_hashes: Option<&'a SlotHashes>,
+    cache_non_empty: bool,
     next_sub: &'a AtomicUsize,
 }
 
@@ -591,8 +885,9 @@ impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for DiffAndUpdateWorker<'_, '_, 
                 self.shadow,
                 self.n_qx,
                 self.sub_bands,
-                self.dirty_flags,
+                self.dirty_slots,
                 self.slot_hashes,
+                self.cache_non_empty,
                 self.next_sub,
             );
         }
@@ -655,76 +950,71 @@ unsafe fn diff_and_update_scroll_band_with<K: RowDiffKernel, const HAS_ALPHA: bo
     ov_bytes: usize,
     qx: usize,
     band: &ScanSubBand,
-    dirty_flags: &[AtomicBool],
+    dirty_slots: &[AtomicU32],
     slot_hashes: Option<&SlotHashes>,
+    cache_non_empty: bool,
 ) {
     let ScanSubBand::RowBand2D { y0, y1, slot_base } = *band else {
         unreachable!("scroll bands must be RowBand2D");
     };
     let y0 = y0 as usize;
     let y1 = y1 as usize;
+    let ch = y1 - y0;
     assert!(y1 <= src.height());
     let cx0_bytes = cx0 * 4;
+    let max_crop_area = (cw * ch * CROP_MAX_AREA_PCT) / 100;
     let band_overlaps_dst = ov_bytes > 0 && y1 > sr_dst_y0 && y0 < sr_dst_y1;
-    let mut dirty = false;
+    let mut bbox = QuadBbox::CLEAN;
+
+    let mut process_row = |y: usize| {
+        let src_chunk = src.sub_row(y, cx0, cw);
+        if bbox.full {
+            // SAFETY: Exclusive column stripe; `Vec4u8` has alignment 1.
+            let dst_chunk = unsafe {
+                slice::from_raw_parts_mut(shadow.row_ptr(y, cx0_bytes).cast::<Vec4u8>(), cw)
+            };
+            src_chunk.copy_to_nonoverlapping(dst_chunk);
+        } else {
+            if band_overlaps_dst && y >= sr_dst_y0 && y < sr_dst_y1 {
+                let src_y = (y as isize - sr_dy) as usize;
+                // SAFETY: Overlap-safe traversal order (`move_up`: `src_y > y`,
+                // `!move_up`: `src_y < y`), and `[ov_x_bytes..ov_x_bytes + ov_bytes)`
+                // lies inside this worker's exclusive column stripe.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        shadow.row_ptr(src_y, ov_x_bytes),
+                        shadow.row_ptr(y, ov_x_bytes),
+                        ov_bytes,
+                    );
+                }
+            }
+            // SAFETY: Created after `ptr::copy_nonoverlapping`; exclusive column stripe.
+            let dst_chunk = unsafe {
+                slice::from_raw_parts_mut(shadow.row_ptr(y, cx0_bytes).cast::<Vec4u8>(), cw)
+            };
+            if let Some((fx, lx)) = kernel.diff_and_update_row::<HAS_ALPHA>(src_chunk, dst_chunk) {
+                bbox.record_row(y - y0, fx, lx, max_crop_area);
+            }
+        }
+    };
 
     if move_up {
         for y in y0..y1 {
-            if band_overlaps_dst && y >= sr_dst_y0 && y < sr_dst_y1 {
-                let src_y = (y as isize - sr_dy) as usize;
-                // SAFETY: `src_y > y`, `[ov_start, ov_end)` lies inside this
-                // worker's exclusive column stripe, and top-to-bottom traversal
-                // guarantees `shadow[src_y]` has not yet been overwritten.
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        shadow.row_ptr(src_y, ov_x_bytes),
-                        shadow.row_ptr(y, ov_x_bytes),
-                        ov_bytes,
-                    );
-                }
-            }
-            let src_chunk = src.sub_row(y, cx0, cw);
-            // SAFETY: Created after `ptr::copy_nonoverlapping`; exclusive column stripe.
-            let dst_chunk = unsafe {
-                slice::from_raw_parts_mut(shadow.row_ptr(y, cx0_bytes).cast::<Vec4u8>(), cw)
-            };
-            if kernel.diff_and_update_row::<HAS_ALPHA>(src_chunk, dst_chunk) {
-                dirty = true;
-            }
+            process_row(y);
         }
     } else {
         for y in (y0..y1).rev() {
-            if band_overlaps_dst && y >= sr_dst_y0 && y < sr_dst_y1 {
-                let src_y = (y as isize - sr_dy) as usize;
-                // SAFETY: `src_y < y`, `[ov_start, ov_end)` lies inside this
-                // worker's exclusive column stripe, and bottom-to-top traversal
-                // guarantees `shadow[src_y]` has not yet been overwritten.
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        shadow.row_ptr(src_y, ov_x_bytes),
-                        shadow.row_ptr(y, ov_x_bytes),
-                        ov_bytes,
-                    );
-                }
-            }
-            let src_chunk = src.sub_row(y, cx0, cw);
-            // SAFETY: Created after `ptr::copy_nonoverlapping`; exclusive column stripe.
-            let dst_chunk = unsafe {
-                slice::from_raw_parts_mut(shadow.row_ptr(y, cx0_bytes).cast::<Vec4u8>(), cw)
-            };
-            if kernel.diff_and_update_row::<HAS_ALPHA>(src_chunk, dst_chunk) {
-                dirty = true;
-            }
+            process_row(y);
         }
     }
 
-    if dirty {
+    if bbox.full {
         if let Some(hashes) = slot_hashes {
             let qrect = TileRect {
                 x: cx0 as u32,
                 y: y0 as u32,
                 w: cw as u32,
-                h: (y1 - y0) as u32,
+                h: ch as u32,
             };
             // SAFETY: Column `qx` across `[y0, y1)` is exclusively owned and finalized in `shadow`.
             let h = unsafe {
@@ -738,7 +1028,40 @@ unsafe fn diff_and_update_scroll_band_with<K: RowDiffKernel, const HAS_ALPHA: bo
             // SAFETY: `slot_base + qx` is exclusively owned by this column worker.
             unsafe { hashes.write(slot_base + qx, h) };
         }
-        dirty_flags[slot_base + qx].store(true, Ordering::Relaxed);
+        dirty_slots[slot_base + qx].store(SlotDirty::FULL_RAW, Ordering::Relaxed);
+    } else if bbox.is_dirty() {
+        let crop_area = usize::from(bbox.max_x - bbox.min_x) * usize::from(bbox.max_y - bbox.min_y);
+        let has_quad_hash =
+            cache_non_empty && slot_hashes.is_some() && crop_area >= CROP_CACHE_LOOKUP_MIN_PIXELS;
+        if has_quad_hash && let Some(hashes) = slot_hashes {
+            let qrect = TileRect {
+                x: cx0 as u32,
+                y: y0 as u32,
+                w: cw as u32,
+                h: ch as u32,
+            };
+            // SAFETY: Column `qx` across `[y0, y1)` is exclusively owned and finalized in `shadow`.
+            let h = unsafe {
+                tile_hash::hash_rect_from_shadow::<HAS_ALPHA>(
+                    hashes.key(),
+                    shadow.as_ptr(),
+                    shadow.stride(),
+                    qrect,
+                )
+            };
+            // SAFETY: `slot_base + qx` is exclusively owned by this column worker.
+            unsafe { hashes.write(slot_base + qx, h) };
+        }
+        dirty_slots[slot_base + qx].store(
+            SlotDirty::encode_cropped(
+                bbox.min_x,
+                bbox.max_x,
+                bbox.min_y,
+                bbox.max_y,
+                has_quad_hash,
+            ),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -758,8 +1081,9 @@ unsafe fn diff_and_update_scroll_column_with<K: RowDiffKernel, const HAS_ALPHA: 
     scroll_bands: &[ScanSubBand],
     sr: CopyRect,
     qx: usize,
-    dirty_flags: &[AtomicBool],
+    dirty_slots: &[AtomicU32],
     slot_hashes: Option<&SlotHashes>,
+    cache_non_empty: bool,
 ) {
     assert!(sr.is_pure_vertical());
     let width = src.width();
@@ -796,8 +1120,9 @@ unsafe fn diff_and_update_scroll_column_with<K: RowDiffKernel, const HAS_ALPHA: 
                     ov_bytes,
                     qx,
                     band,
-                    dirty_flags,
+                    dirty_slots,
                     slot_hashes,
+                    cache_non_empty,
                 );
             }
         }
@@ -819,8 +1144,9 @@ unsafe fn diff_and_update_scroll_column_with<K: RowDiffKernel, const HAS_ALPHA: 
                     ov_bytes,
                     qx,
                     band,
-                    dirty_flags,
+                    dirty_slots,
                     slot_hashes,
+                    cache_non_empty,
                 );
             }
         }
@@ -845,8 +1171,9 @@ unsafe fn diff_and_update_scroll_worker_with<K: RowDiffKernel, const HAS_ALPHA: 
     n_qx: usize,
     sub_bands: &[ScanSubBand],
     sr: CopyRect,
-    dirty_flags: &[AtomicBool],
+    dirty_slots: &[AtomicU32],
     slot_hashes: Option<&SlotHashes>,
+    cache_non_empty: bool,
     next_task: &AtomicUsize,
 ) {
     let (sb_start, sb_end) = scroll_sub_band_range_if_2d(sub_bands, sr).unwrap_or((0, 0));
@@ -871,8 +1198,9 @@ unsafe fn diff_and_update_scroll_worker_with<K: RowDiffKernel, const HAS_ALPHA: 
                     scroll_bands,
                     sr,
                     task,
-                    dirty_flags,
+                    dirty_slots,
                     slot_hashes,
+                    cache_non_empty,
                 );
             }
         } else {
@@ -901,11 +1229,11 @@ unsafe fn diff_and_update_scroll_worker_with<K: RowDiffKernel, const HAS_ALPHA: 
                             // SAFETY: `slot_idx` is exclusively owned by this sub-band.
                             unsafe { hashes.write(slot_idx, h) };
                         }
-                        dirty_flags[slot_idx].store(true, Ordering::Relaxed);
+                        dirty_slots[slot_idx].store(SlotDirty::FULL_RAW, Ordering::Relaxed);
                     }
                 },
                 ScanSubBand::RowBand2D { y0, y1, slot_base } => {
-                    let slots = &dirty_flags[slot_base..slot_base + n_qx];
+                    let slots = &dirty_slots[slot_base..slot_base + n_qx];
                     // SAFETY: Non-scroll sub-bands are disjoint from `scroll_bands` and each other.
                     unsafe {
                         diff_and_update_row_band_2d_with::<K, HAS_ALPHA>(
@@ -918,6 +1246,7 @@ unsafe fn diff_and_update_scroll_worker_with<K: RowDiffKernel, const HAS_ALPHA: 
                             slot_base,
                             slots,
                             slot_hashes,
+                            cache_non_empty,
                         );
                     }
                 },
@@ -933,8 +1262,9 @@ struct DiffAndUpdateScrollWorker<'a, 'b, 's, const HAS_ALPHA: bool> {
     n_qx: usize,
     sub_bands: &'a [ScanSubBand],
     sr: CopyRect,
-    dirty_flags: &'a [AtomicBool],
+    dirty_slots: &'a [AtomicU32],
     slot_hashes: Option<&'a SlotHashes>,
+    cache_non_empty: bool,
     next_task: &'a AtomicUsize,
 }
 
@@ -956,8 +1286,9 @@ impl<const HAS_ALPHA: bool> UnsafeWithRowKernel
                 self.n_qx,
                 self.sub_bands,
                 self.sr,
-                self.dirty_flags,
+                self.dirty_slots,
                 self.slot_hashes,
+                self.cache_non_empty,
                 self.next_task,
             );
         }
@@ -978,8 +1309,9 @@ pub(crate) unsafe fn diff_and_update_scroll_worker(
     n_qx: usize,
     sub_bands: &[ScanSubBand],
     sr: CopyRect,
-    dirty_flags: &[AtomicBool],
+    dirty_slots: &[AtomicU32],
     slot_hashes: Option<&SlotHashes>,
+    cache_non_empty: bool,
     next_task: &AtomicUsize,
 ) {
     // SAFETY: Caller upholds `diff_and_update_scroll_worker_with` invariants.
@@ -992,8 +1324,9 @@ pub(crate) unsafe fn diff_and_update_scroll_worker(
                 n_qx,
                 sub_bands,
                 sr,
-                dirty_flags,
+                dirty_slots,
                 slot_hashes,
+                cache_non_empty,
                 next_task,
             });
         } else {
@@ -1004,8 +1337,9 @@ pub(crate) unsafe fn diff_and_update_scroll_worker(
                 n_qx,
                 sub_bands,
                 sr,
-                dirty_flags,
+                dirty_slots,
                 slot_hashes,
+                cache_non_empty,
                 next_task,
             });
         }
@@ -1026,8 +1360,9 @@ pub(crate) unsafe fn diff_and_update_worker(
     shadow: DisjointImageMut<'_, u8>,
     n_qx: usize,
     sub_bands: &[ScanSubBand],
-    dirty_flags: &[AtomicBool],
+    dirty_slots: &[AtomicU32],
     slot_hashes: Option<&SlotHashes>,
+    cache_non_empty: bool,
     next_sub: &AtomicUsize,
 ) {
     // SAFETY: Caller upholds `diff_and_update_worker_with` invariants.
@@ -1039,8 +1374,9 @@ pub(crate) unsafe fn diff_and_update_worker(
                 shadow,
                 n_qx,
                 sub_bands,
-                dirty_flags,
+                dirty_slots,
                 slot_hashes,
+                cache_non_empty,
                 next_sub,
             });
         } else {
@@ -1050,8 +1386,9 @@ pub(crate) unsafe fn diff_and_update_worker(
                 shadow,
                 n_qx,
                 sub_bands,
-                dirty_flags,
+                dirty_slots,
                 slot_hashes,
+                cache_non_empty,
                 next_sub,
             });
         }
@@ -1106,7 +1443,7 @@ pub(crate) unsafe fn diff_and_update_row_band_2d_with_tier<const HAS_ALPHA: bool
     shadow: DisjointImageMut<'_, u8>,
     y0: usize,
     y1: usize,
-    dirty_slots: &[AtomicBool],
+    dirty_slots: &[AtomicU32],
 ) {
     struct Visitor<'a, 'b, 's, const HAS_ALPHA: bool> {
         data: BufferPointer<'b, u8>,
@@ -1114,7 +1451,7 @@ pub(crate) unsafe fn diff_and_update_row_band_2d_with_tier<const HAS_ALPHA: bool
         shadow: DisjointImageMut<'s, u8>,
         y0: usize,
         y1: usize,
-        dirty_slots: &'a [AtomicBool],
+        dirty_slots: &'a [AtomicU32],
     }
 
     impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for Visitor<'_, '_, '_, HAS_ALPHA> {
@@ -1134,6 +1471,7 @@ pub(crate) unsafe fn diff_and_update_row_band_2d_with_tier<const HAS_ALPHA: bool
                     0,
                     self.dirty_slots,
                     None,
+                    false,
                 );
             }
         }

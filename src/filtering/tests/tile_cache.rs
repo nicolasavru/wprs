@@ -19,6 +19,7 @@ use super::assert_canvas_matches_frame;
 use super::fill_smooth_photo;
 use super::fill_ui_text;
 use super::make_textured_document;
+use super::test_vec;
 use super::with_test_codec;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::ClientTileCache;
@@ -27,6 +28,7 @@ use crate::filtering::ScalarKernel;
 use crate::filtering::ServerTileCache;
 use crate::filtering::ValidatedTileStream;
 use crate::filtering::apply_copy_rects_in_place;
+use crate::filtering::apply_copy_rects_in_place_parallel;
 use crate::filtering::decompress_and_unfilter_streaming;
 use crate::filtering::filter_and_compress_full_streaming;
 use crate::filtering::filter_and_compress_incremental_streaming;
@@ -2270,4 +2272,416 @@ fn test_s3fifo_step2_l1_zero_and_deferred_hits_miri_safe() {
     assert_eq!(&out[0..4], &px_leaf);
     let q3_off = (128 * 256 + 128) * 4;
     assert_eq!(&out[q3_off..q3_off + 4], &px_leaf);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_tight_bbox_threshold_gating_and_tile_cache_isolation() {
+    with_test_codec(|compressor, decompressor| {
+        let tr = |x, y, w, h| TileRect { x, y, w, h };
+        let width = 512usize;
+        let height = 256usize;
+        let stride = width * 4;
+        let len = stride * height;
+        let meta = BufferMetadata {
+            width: width as i32,
+            height: height as i32,
+            stride: stride as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+
+        let base = test_vec(len);
+        let mut srv = ServerTileCache::new();
+        let mut cli = ClientTileCache::new();
+        let mut shadow = Vec::new();
+        let mut canvas = vec![0u8; len];
+
+        let apply = |st: StreamingCompressedTiles,
+                     decomp: &mut ShardingDecompressor,
+                     canvas: &mut [u8],
+                     cli: &mut ClientTileCache|
+         -> (Vec<TileRect>, Vec<CompressedTile>) {
+            let mut wire = Vec::new();
+            st.framed_write(&mut wire).unwrap();
+            let mut rx = None;
+            CompressedTileStream::read_from_stream(&mut wire.as_slice(), |s| {
+                rx = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let stream = rx.unwrap();
+            let rects = stream.header.tile_rects.clone();
+            let mut tiles: Vec<CompressedTile> =
+                stream.tiles.into_iter().map(Result::unwrap).collect();
+            tiles.sort_by_key(|t| t.tile_idx);
+            let (tx, ch_rx) = crossbeam_channel::unbounded();
+            for t in &tiles {
+                tx.send(Ok(t.clone())).unwrap();
+            }
+            drop(tx);
+            let validated = ValidatedTileStream::new(CompressedTileStream {
+                header: stream.header,
+                tiles: ch_rx,
+            })
+            .unwrap();
+            decompress_and_unfilter_streaming(validated, decomp, canvas, Some(cli)).unwrap();
+            (rects, tiles)
+        };
+
+        // 1. Initial full frame seeds the tile cache with 2 `256x256` tiles.
+        {
+            let p = base.as_ptr();
+            // SAFETY: `base` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&p, len) };
+            let mut st = None;
+            filter_and_compress_full_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(20),
+                meta,
+                CompressionMode::Lossless,
+                Some(&mut shadow),
+                Some(&mut srv),
+                compressor,
+                |s| st = Some(s),
+            );
+            apply(st.unwrap(), decompressor, &mut canvas, &mut cli);
+            assert_canvas_matches_frame(&canvas, &base, meta, 0);
+        }
+        let initial_slots = srv.occupied_slots();
+        let initial_bytes = srv.used_bytes();
+        assert_eq!(initial_slots, 2);
+
+        // 2. Repeated tiny transient edits (`<= 45%`, e.g. `16x20` cursor blinks)
+        //    crop tightly and NEVER pollute or evict tile cache slots.
+        for step in 1u8..=8 {
+            let mut frame = base.clone();
+            let cx = 20 + (step as usize) * 8;
+            for y in 30..50 {
+                for x in cx..cx + 16 {
+                    frame[y * stride + x * 4] ^= step.wrapping_mul(17);
+                }
+            }
+            let p = frame.as_ptr();
+            // SAFETY: `frame` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&p, len) };
+            let mut st = None;
+            filter_and_compress_incremental_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(20),
+                meta,
+                CompressionMode::Lossless,
+                None,
+                &mut shadow,
+                Some(&mut srv),
+                compressor,
+                |s| st = Some(s),
+            );
+            let (rects, tiles) = apply(st.unwrap(), decompressor, &mut canvas, &mut cli);
+            assert_eq!(rects.len(), 1);
+            assert!(
+                rects[0].w <= 24 && rects[0].h == 20,
+                "expected tight crop: {rects:?}"
+            );
+            assert!(tiles.iter().all(|t| t.cache_put.is_none()));
+            assert_eq!(srv.occupied_slots(), initial_slots);
+            assert_eq!(srv.used_bytes(), initial_bytes);
+            assert_canvas_matches_frame(&canvas, &frame, meta, 0);
+        }
+
+        // Reset back to `base`.
+        {
+            let p = base.as_ptr();
+            // SAFETY: `base` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&p, len) };
+            let mut st = None;
+            filter_and_compress_incremental_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(20),
+                meta,
+                CompressionMode::Lossless,
+                None,
+                &mut shadow,
+                Some(&mut srv),
+                compressor,
+                |s| st = Some(s),
+            );
+            apply(st.unwrap(), decompressor, &mut canvas, &mut cli);
+            assert_canvas_matches_frame(&canvas, &base, meta, 0);
+        }
+
+        // 3. Popup-like overlay on tile `(0, 0, 256, 256)`: top half (`y=0..128`)
+        //    is `100%` dirty (`Full` -> `CachePut`), while bottom quadrants only
+        //    change `28` rows (`21.9% <= 45%`, `3584 px >= 1024` -> cropped
+        //    `Uncached` merged to `256x28`, zero cache pollution).
+        let mut popup = base.clone();
+        for y in 0..156 {
+            for x in 0..256 {
+                let off = y * stride + x * 4;
+                popup[off] ^= 0x6B ^ ((x >> 4) as u8);
+                popup[off + 1] ^= 0x3D ^ ((y >> 3) as u8);
+            }
+        }
+        {
+            let p = popup.as_ptr();
+            // SAFETY: `popup` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&p, len) };
+            let mut st = None;
+            filter_and_compress_incremental_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(20),
+                meta,
+                CompressionMode::Lossless,
+                None,
+                &mut shadow,
+                Some(&mut srv),
+                compressor,
+                |s| st = Some(s),
+            );
+            let (rects, tiles) = apply(st.unwrap(), decompressor, &mut canvas, &mut cli);
+            assert_eq!(
+                rects,
+                vec![
+                    tr(0, 0, 128, 128),
+                    tr(128, 0, 128, 128),
+                    tr(0, 128, 256, 28)
+                ]
+            );
+            assert!(tiles[0].cache_put.is_some());
+            assert!(tiles[1].cache_put.is_some());
+            assert!(
+                tiles[2].cache_put.is_none(),
+                "cropped bottom strip must not CachePut"
+            );
+            assert_canvas_matches_frame(&canvas, &popup, meta, 0);
+        }
+
+        // 4. Closing the popup reverts `(0, 0, 256, 256)` back to `base`: all 4
+        //    quadrants carry hashes (`2 Full + 2 lookup-hashed Cropped`), so
+        //    `plan_frame` coalesces them into ONE `256x256` parent `CacheHit`!
+        {
+            let p = base.as_ptr();
+            // SAFETY: `base` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&p, len) };
+            let mut st = None;
+            filter_and_compress_incremental_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(20),
+                meta,
+                CompressionMode::Lossless,
+                None,
+                &mut shadow,
+                Some(&mut srv),
+                compressor,
+                |s| st = Some(s),
+            );
+            let (rects, tiles) = apply(st.unwrap(), decompressor, &mut canvas, &mut cli);
+            assert_eq!(rects, vec![tr(0, 0, 256, 256)]);
+            assert_eq!(tiles.len(), 1);
+            assert!(matches!(tiles[0].payload, TilePayload::CacheHit(_)));
+            assert_canvas_matches_frame(&canvas, &base, meta, 0);
+        }
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_tight_bbox_scroll_exposed_strip_and_overlay_scrollbar() {
+    use rkyv::util::AlignedVec;
+
+    use crate::serialization::framing::CopyRect;
+
+    with_test_codec(|compressor, decompressor| {
+        let tr = |x, y, w, h| TileRect { x, y, w, h };
+        let width = 512usize;
+        let height = 512usize;
+        let sb_w = 12usize;
+
+        for format in [BufferFormat::Xrgb8888, BufferFormat::Argb8888] {
+            let pad = 16usize;
+            let stride = width * 4 + pad;
+            let len = stride * height;
+            let meta = BufferMetadata {
+                width: width as i32,
+                height: height as i32,
+                stride: stride as i32,
+                format,
+            };
+
+            // Build a textured scrollable document with a moving 12px right-edge
+            // overlay scrollbar thumb.
+            let mut doc = vec![0u8; (height + 200) * stride];
+            for y in 0..(height + 200) {
+                for x in 0..width {
+                    let off = y * stride + x * 4;
+                    let v = ((x * 13 + y * 29 + (x ^ y) * 7) & 0xFF) as u8;
+                    doc[off] = v;
+                    doc[off + 1] = v.wrapping_add((y & 0x7F) as u8);
+                    doc[off + 2] = v.wrapping_mul(3);
+                    doc[off + 3] = if format == BufferFormat::Argb8888 {
+                        0xE0 | ((x + y) & 0x1F) as u8
+                    } else {
+                        0xFF
+                    };
+                }
+            }
+            let make_frame = |scroll_y: usize, thumb_y: usize| -> Vec<u8> {
+                let mut f = doc[scroll_y * stride..scroll_y * stride + len].to_vec();
+                for y in 0..height {
+                    let in_thumb = y >= thumb_y && y < thumb_y + 96;
+                    for x in (width - sb_w)..width {
+                        let off = y * stride + x * 4;
+                        f[off..off + 4].copy_from_slice(if in_thumb {
+                            &[120, 120, 125, 0xFF]
+                        } else {
+                            &[230, 230, 232, 0xFF]
+                        });
+                    }
+                }
+                f
+            };
+
+            let f0 = make_frame(64, 40);
+            let f1 = make_frame(88, 64); // dy = -24 exposed strip at bottom + scrollbar moved
+            let f2 = make_frame(64, 40); // dy = +24 exposed strip at top + scrollbar restored
+
+            let mut srv = ServerTileCache::new();
+            let mut cli = ClientTileCache::new();
+            let mut shadow = Vec::new();
+            let mut canvas = AlignedVec::<64>::with_capacity(len);
+            canvas.resize(len, 0xCC);
+
+            let apply = |st: StreamingCompressedTiles,
+                         decomp: &mut ShardingDecompressor,
+                         canvas: &mut [u8],
+                         cli: &mut ClientTileCache|
+             -> (Vec<CopyRect>, Vec<TileRect>, Vec<CompressedTile>) {
+                let mut wire = Vec::new();
+                st.framed_write(&mut wire).unwrap();
+                let mut rx = None;
+                CompressedTileStream::read_from_stream(&mut wire.as_slice(), |s| {
+                    rx = Some(s);
+                    Ok(())
+                })
+                .unwrap();
+                let stream = rx.unwrap();
+                let crs = stream.header.copy_rects.clone();
+                let rects = stream.header.tile_rects.clone();
+                let tiles: Vec<CompressedTile> =
+                    stream.tiles.into_iter().map(Result::unwrap).collect();
+                let (tx, ch_rx) = crossbeam_channel::unbounded();
+                for t in &tiles {
+                    tx.send(Ok(t.clone())).unwrap();
+                }
+                drop(tx);
+                let validated = ValidatedTileStream::new(CompressedTileStream {
+                    header: stream.header,
+                    tiles: ch_rx,
+                })
+                .unwrap();
+                if !validated.copy_rects().is_empty() {
+                    apply_copy_rects_in_place_parallel(
+                        canvas,
+                        stride,
+                        validated.copy_rects(),
+                        decomp,
+                    );
+                }
+                decompress_and_unfilter_streaming(validated, decomp, canvas, Some(cli)).unwrap();
+                (crs, rects, tiles)
+            };
+
+            {
+                let p = f0.as_ptr();
+                // SAFETY: `f0` outlives `bp`.
+                let bp = unsafe { BufferPointer::new(&p, len) };
+                let mut st = None;
+                filter_and_compress_full_streaming(
+                    bp,
+                    ClientId(1),
+                    WlSurfaceId(21),
+                    meta,
+                    CompressionMode::Lossless,
+                    Some(&mut shadow),
+                    Some(&mut srv),
+                    compressor,
+                    |s| st = Some(s),
+                );
+                apply(st.unwrap(), decompressor, &mut canvas, &mut cli);
+                assert_canvas_matches_frame(&canvas, &f0, meta, 0xCC);
+            }
+            let slots_after_f0 = srv.occupied_slots();
+
+            // Forward scroll (`dy = -24`) exposes a tight `24`-row bottom strip
+            // (merged to `256x24` across horizontal seam) + tight `12`-px
+            // scrollbar column without polluting the tile cache.
+            {
+                let p = f1.as_ptr();
+                // SAFETY: `f1` outlives `bp`.
+                let bp = unsafe { BufferPointer::new(&p, len) };
+                let mut st = None;
+                filter_and_compress_incremental_streaming(
+                    bp,
+                    ClientId(1),
+                    WlSurfaceId(21),
+                    meta,
+                    CompressionMode::Lossless,
+                    None,
+                    &mut shadow,
+                    Some(&mut srv),
+                    compressor,
+                    |s| st = Some(s),
+                );
+                let (crs, rects, tiles) = apply(st.unwrap(), decompressor, &mut canvas, &mut cli);
+                assert_eq!(crs.len(), 1);
+                assert_eq!(crs[0].dy(), -24);
+                assert!(
+                    rects.contains(&tr(0, 488, 256, 24)),
+                    "expected merged 256x24 bottom strip in {rects:?}"
+                );
+                assert!(
+                    rects
+                        .iter()
+                        .any(|r| r.x == (width - sb_w) as u32 && r.w == sb_w as u32),
+                    "expected tight 12px scrollbar crop in {rects:?}"
+                );
+                assert!(
+                    tiles.iter().all(|t| t.cache_put.is_none()),
+                    "cropped scroll strip/scrollbar must not pollute tile cache"
+                );
+                assert_eq!(srv.occupied_slots(), slots_after_f0);
+                assert_canvas_matches_frame(&canvas, &f1, meta, 0xCC);
+            }
+
+            // Reverse scroll (`dy = +24`) restores `f0` bit-exact.
+            {
+                let p = f2.as_ptr();
+                // SAFETY: `f2` outlives `bp`.
+                let bp = unsafe { BufferPointer::new(&p, len) };
+                let mut st = None;
+                filter_and_compress_incremental_streaming(
+                    bp,
+                    ClientId(1),
+                    WlSurfaceId(21),
+                    meta,
+                    CompressionMode::Lossless,
+                    None,
+                    &mut shadow,
+                    Some(&mut srv),
+                    compressor,
+                    |s| st = Some(s),
+                );
+                let (crs, rects, _) = apply(st.unwrap(), decompressor, &mut canvas, &mut cli);
+                assert_eq!(crs.len(), 1);
+                assert_eq!(crs[0].dy(), 24);
+                crate::filtering::validate_tile_rects(&rects, width as u32, height as u32).unwrap();
+                assert_eq!(srv.occupied_slots(), slots_after_f0);
+                assert_canvas_matches_frame(&canvas, &f2, meta, 0xCC);
+            }
+        }
+    });
 }

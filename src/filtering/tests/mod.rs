@@ -573,6 +573,28 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
                 assert_eq!(a_argb, s_argb, "[{tier_name}] argb shadow tw={tw}");
             }
         }
+        if tw >= 20 {
+            // Interior scattered diffs crossing 4-, 8-, and 16-pixel SIMD
+            // boundaries with unchanged prefix and suffix pixels.
+            for (p0, p1) in [(1, 1), (3, 17), (5, tw - 4), (15, 16)] {
+                let mut mutated = base.clone();
+                mutated[p0].0 ^= 0x21;
+                mutated[p1].2 ^= 0x42;
+                let p = mutated.as_ptr();
+                // SAFETY: `mutated` outlives `bp`.
+                let bp = unsafe { BufferPointer::new(&p, tw) };
+                let mut s_xrgb = base.clone();
+                let mut a_xrgb = base.clone();
+                let exp_span = ScalarKernel.diff_and_update_row::<false>(bp, &mut s_xrgb);
+                let got_span = kernel.diff_and_update_row::<false>(bp, &mut a_xrgb);
+                assert_eq!(exp_span, Some((p0, p1 + 1)));
+                assert_eq!(
+                    got_span, exp_span,
+                    "[{tier_name}] interior span tw={tw} ({p0}..={p1})"
+                );
+                assert_eq!(a_xrgb, s_xrgb);
+            }
+        }
     }
 }
 

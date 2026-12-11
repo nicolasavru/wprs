@@ -71,30 +71,30 @@ impl RowDiffKernel for ScalarKernel {
         self,
         src: BufferPointer<Vec4u8>,
         shadow: &mut [Vec4u8],
-    ) -> bool {
+    ) -> Option<(usize, usize)> {
         let n = src.len();
         assert_eq!(shadow.len(), n);
         let src_p = src.ptr();
-        for j in 0..n {
-            // SAFETY: `j < n == src.len()`.
+        let mut first = usize::MAX;
+        let mut last_end = 0usize;
+        for (j, dst) in shadow.iter_mut().enumerate() {
+            // SAFETY: `j < shadow.len() == src.len()`.
             let s = unsafe { src_p.add(j).read() };
-            let d = shadow[j];
+            let d = *dst;
             let differs = if HAS_ALPHA {
                 s != d
             } else {
                 s.0 != d.0 || s.1 != d.1 || s.2 != d.2
             };
             if differs {
-                shadow[j] = s;
-                if j + 1 < n {
-                    src.split_at(j + 1)
-                        .1
-                        .copy_to_nonoverlapping(&mut shadow[j + 1..]);
+                *dst = s;
+                if first == usize::MAX {
+                    first = j;
                 }
-                return true;
+                last_end = j + 1;
             }
         }
-        false
+        (first != usize::MAX).then_some((first, last_end))
     }
 
     #[inline(always)]

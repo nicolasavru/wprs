@@ -15,6 +15,7 @@
 use proptest::prelude::*;
 use rkyv::util::AlignedVec;
 
+use super::assert_canvas_matches_frame;
 use super::assert_decodes_at_both_alignments;
 use super::fill_smooth_photo;
 use super::fill_ui_text;
@@ -23,9 +24,13 @@ use super::test_roundtrip_2d;
 use super::test_vec;
 use super::with_test_codec;
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::FrameHints;
 use crate::filtering::ValidatedTileStream;
+use crate::filtering::arch;
 use crate::filtering::decompress_and_unfilter;
 use crate::filtering::decompress_and_unfilter_streaming;
+use crate::filtering::encode::filter_and_compress_full_streaming_with_tier;
+use crate::filtering::encode::filter_and_compress_incremental_streaming_with_tier;
 use crate::filtering::filter_and_compress;
 use crate::filtering::filter_and_compress_full_streaming;
 use crate::filtering::filter_and_compress_incremental_streaming;
@@ -410,7 +415,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                 }
 
                 // Step 2: Perturbing ONLY the alpha/X byte -> skipped on Xrgb8888,
-                // caught on Argb8888!
+                // caught as a tight `1x1` crop on Argb8888!
                 set_px(&mut frame, 10, 20, 0, 0x55);
                 {
                     let ptr = frame.as_ptr();
@@ -433,14 +438,14 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         assert!(diff.is_unchanged());
                         assert!(streaming.is_none());
                     } else {
-                        assert_eq!(diff.dirty_tiles, vec![tr(0, 0, 128, 128)]);
+                        assert_eq!(diff.dirty_tiles, vec![tr(10, 20, 1, 1)]);
                         apply_stream(streaming.unwrap(), decompressor, &mut client_canvas);
                     }
                 }
                 check_canvas(&client_canvas, &frame);
 
-                // Step 3: 1 dirty quadrant in (0,0,256,256) + 2 dirty quadrants in clipped
-                // right edge (256,0,144,256) + 1 dirty quadrant in bottom edge (0,256,256,104).
+                // Step 3: Scattered single-pixel edits across 4 distinct quadrants
+                // emit tight `1x1` cropped rects in raster order.
                 set_px(&mut frame, 150, 10, 0x33, 0);
                 set_px(&mut frame, 390, 5, 0x44, 0);
                 set_px(&mut frame, 260, 200, 0x55, 0);
@@ -465,25 +470,30 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                     assert_eq!(
                         diff.dirty_tiles,
                         vec![
-                            tr(128, 0, 128, 128),
-                            tr(384, 0, 16, 128),
-                            tr(256, 128, 128, 128),
-                            tr(128, 256, 128, 104),
+                            tr(150, 10, 1, 1),
+                            tr(390, 5, 1, 1),
+                            tr(260, 200, 1, 1),
+                            tr(200, 300, 1, 1),
                         ]
                     );
                     apply_stream(streaming.unwrap(), decompressor, &mut client_canvas);
                 }
                 check_canvas(&client_canvas, &frame);
 
-                // Step 4: All 4 quadrants dirty in (0,0,256,256) -> coalesces to ONE `256x256`
-                // tile! Also all 2 quadrants dirty in bottom-right (256,256,144,104) -> ONE
-                // `144x104` tile!
-                set_px(&mut frame, 1, 1, 0x11, 0);
-                set_px(&mut frame, 130, 1, 0x11, 0);
-                set_px(&mut frame, 1, 130, 0x11, 0);
-                set_px(&mut frame, 130, 130, 0x11, 0);
-                set_px(&mut frame, 260, 260, 0x22, 0);
-                set_px(&mut frame, 395, 355, 0x22, 0);
+                // Step 4: All 4 quadrants exceed the crop threshold in (0,0,256,256)
+                // -> coalesces to ONE `256x256` tile! Same for all 2 quadrants in
+                // bottom-right (256,256,144,104) -> ONE `144x104` tile!
+                for (qx0, qy0, qw, qh) in [
+                    (0usize, 0usize, 128usize, 128usize),
+                    (128, 0, 128, 128),
+                    (0, 128, 128, 128),
+                    (128, 128, 128, 128),
+                    (256, 256, 128, 104),
+                    (384, 256, 16, 104),
+                ] {
+                    set_px(&mut frame, qx0 + 1, qy0 + 1, 0x11, 0);
+                    set_px(&mut frame, qx0 + qw - 2, qy0 + qh - 2, 0x22, 0);
+                }
                 {
                     let ptr = frame.as_ptr();
                     // SAFETY: `frame` outlives `bp`.
@@ -979,6 +989,225 @@ fn test_hybrid_incremental_skip_zero_generation_loss() {
                     let off = (y * 256 + x) * 4;
                     assert_eq!(&canvas[off..off + 4], &canvas_after_f1[off..off + 4]);
                 }
+            }
+        }
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_tight_bbox_crop_odd_shapes_alpha_hybrid_and_cross_tier_parity() {
+    with_test_codec(|compressor, decompressor| {
+        let tr = |x, y, w, h| TileRect { x, y, w, h };
+        let tiers = arch::Tier::supported_tiers();
+        let width = 300usize;
+        let height = 280usize;
+
+        for format in [BufferFormat::Xrgb8888, BufferFormat::Argb8888] {
+            for pad_bytes in [0usize, 16usize] {
+                let stride = width * 4 + pad_bytes;
+                let len = stride * height;
+                let meta = BufferMetadata {
+                    width: width as i32,
+                    height: height as i32,
+                    stride: stride as i32,
+                    format,
+                };
+                let base = test_vec(len);
+
+                // Construct an incremental frame exercising:
+                // - Q(0,0): scattered interior multi-pixel edit (`13..=29, 7..=25` -> `17x19` odd bbox)
+                // - Q(1,0): single-pixel `1x1` edit at `(191, 43)`
+                // - Q(0,1): alpha-only edit at `(55, 177)` (ignored on Xrgb, `1x1` on Argb)
+                // - Q(2,1): odd clipped right-edge edit (`259..=298, 140..=145` -> `40x6`)
+                let mut edited = base.clone();
+                edited[7 * stride + 13 * 4] ^= 0x55;
+                edited[25 * stride + 29 * 4 + 2] ^= 0x33;
+                edited[43 * stride + 191 * 4 + 1] ^= 0x77;
+                edited[177 * stride + 55 * 4 + 3] ^= 0x40;
+                edited[140 * stride + 259 * 4] ^= 0x19;
+                edited[145 * stride + 298 * 4 + 1] ^= 0x2A;
+
+                let mut expected_rects = vec![tr(13, 7, 17, 19), tr(191, 43, 1, 1)];
+                if format == BufferFormat::Argb8888 {
+                    expected_rects.push(tr(55, 177, 1, 1));
+                }
+                expected_rects.push(tr(259, 140, 40, 6));
+
+                let mut ref_shadow = None;
+                for &tier in &tiers {
+                    let mut shadow = Vec::new();
+                    let mut canvas = AlignedVec::<64>::with_capacity(len);
+                    canvas.resize(len, 0xCC);
+                    {
+                        let p = base.as_ptr();
+                        // SAFETY: `base` outlives `bp`.
+                        let bp = unsafe { BufferPointer::new(&p, len) };
+                        let mut st = None;
+                        filter_and_compress_full_streaming_with_tier(
+                            tier,
+                            bp,
+                            ClientId(1),
+                            WlSurfaceId(10),
+                            meta,
+                            CompressionMode::Lossless,
+                            Some(&mut shadow),
+                            None,
+                            compressor,
+                            |s| st = Some(s),
+                        );
+                        let mut wire = Vec::new();
+                        st.unwrap().framed_write(&mut wire).unwrap();
+                        let mut rx = None;
+                        CompressedTileStream::read_from_stream(&mut wire.as_slice(), |s| {
+                            rx = Some(s);
+                            Ok(())
+                        })
+                        .unwrap();
+                        let validated = ValidatedTileStream::new(rx.unwrap()).unwrap();
+                        decompress_and_unfilter_streaming(
+                            validated,
+                            decompressor,
+                            &mut canvas,
+                            None,
+                        )
+                        .unwrap();
+                    }
+
+                    let p = edited.as_ptr();
+                    // SAFETY: `edited` outlives `bp`.
+                    let bp = unsafe { BufferPointer::new(&p, len) };
+                    let mut st = None;
+                    let diff = filter_and_compress_incremental_streaming_with_tier(
+                        tier,
+                        bp,
+                        ClientId(1),
+                        WlSurfaceId(10),
+                        meta,
+                        CompressionMode::Lossless,
+                        None,
+                        &mut shadow,
+                        None,
+                        FrameHints::default(),
+                        None,
+                        compressor,
+                        |s| st = Some(s),
+                    );
+                    assert_eq!(
+                        diff.dirty_tiles, expected_rects,
+                        "cropped rects mismatch tier={tier:?} format={format:?} pad={pad_bytes}"
+                    );
+                    let mut wire = Vec::new();
+                    st.unwrap().framed_write(&mut wire).unwrap();
+                    let mut rx = None;
+                    CompressedTileStream::read_from_stream(&mut wire.as_slice(), |s| {
+                        rx = Some(s);
+                        Ok(())
+                    })
+                    .unwrap();
+                    let validated = ValidatedTileStream::new(rx.unwrap()).unwrap();
+                    decompress_and_unfilter_streaming(validated, decompressor, &mut canvas, None)
+                        .unwrap();
+                    assert_canvas_matches_frame(&canvas, &edited, meta, 0xCC);
+                    if let Some(prev) = &ref_shadow {
+                        assert_eq!(
+                            &shadow, prev,
+                            "shadow mismatch across tiers ({tier:?}, {format:?})"
+                        );
+                    } else {
+                        ref_shadow = Some(shadow);
+                    }
+                }
+            }
+        }
+
+        // Hybrid mode on odd-sized cropped patches (`17x19` photo -> JPEG,
+        // `11x13` photo -> lossless fallback because `< MIN_JPEG_DIM`).
+        let h_meta = BufferMetadata {
+            width: 256,
+            height: 256,
+            stride: 256 * 4,
+            format: BufferFormat::Argb8888,
+        };
+        let h_len = 256 * 256 * 4;
+        let mut f0 = vec![0xFFu8; h_len];
+        fill_ui_text(&mut f0, 256, tr(0, 0, 256, 256), true);
+        let mut f1 = f0.clone();
+        fill_smooth_photo(&mut f1, 256, tr(13, 11, 17, 19), 0x80);
+        fill_smooth_photo(&mut f1, 256, tr(141, 17, 11, 13), 0xC0);
+
+        let mut shadow = Vec::new();
+        let mut canvas = vec![0u8; h_len];
+        {
+            let p = f0.as_ptr();
+            // SAFETY: `f0` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&p, h_len) };
+            let mut st = None;
+            filter_and_compress_full_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(11),
+                h_meta,
+                CompressionMode::hybrid_default(),
+                Some(&mut shadow),
+                None,
+                compressor,
+                |s| st = Some(s),
+            );
+            let mut wire = Vec::new();
+            st.unwrap().framed_write(&mut wire).unwrap();
+            let mut rx = None;
+            CompressedTileStream::read_from_stream(&mut wire.as_slice(), |s| {
+                rx = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let validated = ValidatedTileStream::new(rx.unwrap()).unwrap();
+            decompress_and_unfilter_streaming(validated, decompressor, &mut canvas, None).unwrap();
+        }
+        {
+            let p = f1.as_ptr();
+            // SAFETY: `f1` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&p, h_len) };
+            let mut st = None;
+            let diff = filter_and_compress_incremental_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(11),
+                h_meta,
+                CompressionMode::hybrid_default(),
+                None,
+                &mut shadow,
+                None,
+                compressor,
+                |s| st = Some(s),
+            );
+            assert_eq!(
+                diff.dirty_tiles,
+                vec![tr(13, 11, 17, 19), tr(141, 17, 11, 13)]
+            );
+            let mut wire = Vec::new();
+            st.unwrap().framed_write(&mut wire).unwrap();
+            let mut rx = None;
+            CompressedTileStream::read_from_stream(&mut wire.as_slice(), |s| {
+                rx = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let validated = ValidatedTileStream::new(rx.unwrap()).unwrap();
+            decompress_and_unfilter_streaming(validated, decompressor, &mut canvas, None).unwrap();
+            // `< MIN_JPEG_DIM` patch (`11x13`) stays strictly lossless, and alpha is
+            // bit-exact everywhere including inside the `17x19` JPEG patch.
+            assert!(rect_psnr_rgb(&f1, &canvas, 256, tr(141, 17, 11, 13)).is_infinite());
+            assert!(rect_psnr_rgb(&f1, &canvas, 256, tr(13, 11, 17, 19)) > 30.0);
+            for (i, (got, exp)) in canvas
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(f1.as_chunks::<4>().0.iter())
+                .enumerate()
+            {
+                assert_eq!(got[3], exp[3], "hybrid cropped alpha mismatch at px {i}");
             }
         }
     });
