@@ -200,6 +200,28 @@ pub(crate) trait AosKernel: Copy {
         dst: &mut [MaybeUninit<Vec4u8>],
     );
 
+    /// Fuses `Up` inverse prediction (`dec = filt_bgr + prev_bgr`) with
+    /// `SubGreen` BGR3 -> BGRA unpacking in a single register pass. When
+    /// `WRITE_DEC` is `true`, stores `dec` into `cur_dec` for subsequent rows;
+    /// when `false`, skips writing `cur_dec` completely.
+    ///
+    /// # Safety
+    /// When `STREAM` is `true`, `dst.as_mut_ptr()` must be aligned to
+    /// [`RowDiffKernel::STREAM_ALIGN`].
+    unsafe fn row_up_subgreen_bgr3_to_bgra<
+        const STREAM: bool,
+        const CONST_ALPHA: bool,
+        const WRITE_DEC: bool,
+    >(
+        self,
+        filt_bgr: &[u8],
+        prev_bgr: &[u8],
+        cur_dec: &mut [u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    );
+
     fn is_constant_plane(self, data: &[u8]) -> Option<u8>;
 
     fn row_sub1_forward(self, src: &[u8], dst: &mut [u8]);

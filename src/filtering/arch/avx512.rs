@@ -25,12 +25,14 @@
 use std::arch::x86_64::__m128i;
 use std::arch::x86_64::__m256i;
 use std::arch::x86_64::__m512i;
+use std::arch::x86_64::_mm_add_epi8;
 use std::arch::x86_64::_mm_loadl_epi64;
 use std::arch::x86_64::_mm_loadu_si128;
 use std::arch::x86_64::_mm_sfence;
 use std::arch::x86_64::_mm_srli_epi16;
 use std::arch::x86_64::_mm_storeu_si128;
 use std::arch::x86_64::_mm_unpacklo_epi8;
+use std::arch::x86_64::_mm256_add_epi8;
 use std::arch::x86_64::_mm256_loadu_si256;
 use std::arch::x86_64::_mm256_setr_epi32;
 use std::arch::x86_64::_mm256_storeu_si256;
@@ -643,8 +645,8 @@ unsafe fn row_sub3_forward_in_place_impl(buf: &mut [u8]) {
 #[inline]
 unsafe fn row_sub3_inverse_impl(src: &[u8], dst: &mut [u8]) {
     let len = src.len().min(dst.len());
-    assert_eq!(src.len(), len);
-    assert_eq!(dst.len(), len);
+    debug_assert_eq!(src.len(), len);
+    debug_assert_eq!(dst.len(), len);
     let lim192 = (len / 192) * 192;
     let lim48 = (len / 48) * 48;
     // SAFETY: Caller guarantees AVX-512BW/VL/VBMI; `192 B` iterations access
@@ -702,10 +704,10 @@ unsafe fn row_up_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
 #[inline]
 unsafe fn row_subup3_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
     let len = src.len().min(prev.len()).min(dst.len());
-    assert_eq!(src.len(), len);
-    assert_eq!(prev.len(), len);
-    assert_eq!(dst.len(), len);
-    assert!(len.is_multiple_of(3));
+    debug_assert_eq!(src.len(), len);
+    debug_assert_eq!(prev.len(), len);
+    debug_assert_eq!(dst.len(), len);
+    debug_assert!(len.is_multiple_of(3));
     let lim192 = (len / 192) * 192;
     let lim48 = (len / 48) * 48;
     // SAFETY: Caller guarantees AVX-512BW/VL/VBMI; `192 B` iterations access
@@ -806,9 +808,9 @@ unsafe fn subgreen_bgr3_to_bgra_impl<const STREAM: bool, const CONST_ALPHA: bool
     dst: &mut [MaybeUninit<Vec4u8>],
 ) {
     let tw = dst.len();
-    assert_eq!(src_bgr.len(), tw * 3);
-    assert!(CONST_ALPHA || alpha_row.len() == tw);
-    assert!(!STREAM || (dst.as_mut_ptr() as usize).is_multiple_of(64));
+    debug_assert_eq!(src_bgr.len(), tw * 3);
+    debug_assert!(CONST_ALPHA || alpha_row.len() == tw);
+    debug_assert!(!STREAM || (dst.as_mut_ptr() as usize).is_multiple_of(64));
 
     // Main `64 px` (`192 B` = `3 x 64 B` unmasked loads) loop matches the 64 B
     // store geometry of `row_sub3_inverse`, `row_up_inverse`, and
@@ -916,6 +918,176 @@ unsafe fn subgreen_bgr3_to_bgra_impl<const STREAM: bool, const CONST_ALPHA: bool
                 let alpha_mask = (1u64 << rem) - 1;
                 let a = _mm512_maskz_loadu_epi8(alpha_mask, alpha_p.add(lim16).cast());
                 let sg = _mm512_permutex2var_epi8(bgr, unpack_bgra, a);
+                let g = _mm512_shuffle_epi8(sg, shuf_g);
+                _mm512_add_epi8(sg, g)
+            };
+            _mm512_mask_storeu_epi8(dst_p.add(lim16).cast(), dst_mask, bgra);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn row_up_subgreen_bgr3_to_bgra_impl<
+    const STREAM: bool,
+    const CONST_ALPHA: bool,
+    const WRITE_DEC: bool,
+>(
+    filt_bgr: &[u8],
+    prev_bgr: &[u8],
+    cur_dec: &mut [u8],
+    alpha_row: &[u8],
+    const_alpha: u8,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    let row_b = tw * 3;
+    debug_assert_eq!(filt_bgr.len(), row_b);
+    debug_assert_eq!(prev_bgr.len(), row_b);
+    debug_assert!(!WRITE_DEC || cur_dec.len() == row_b);
+    debug_assert!(CONST_ALPHA || alpha_row.len() == tw);
+    debug_assert!(!STREAM || (dst.as_mut_ptr() as usize).is_multiple_of(64));
+
+    // Main `64 px` (`192 B` = `3 x 64 B` unmasked `vmovdqu64`) loop avoids
+    // microcoded 48 B masked byte loads/stores into `cur_dec`, preserving
+    // exact 64B-to-64B store-to-load forwarding across consecutive `Up`
+    // rows. Unmasked `32 B + 16 B` handles `16..=48 px` remainders and
+    // masked byte ops run strictly on the `< 16 px` end-of-row tail.
+    let lim64 = tw & !63;
+    let lim16 = tw & !15;
+    let mut x = 0usize;
+    let mut si = 0usize;
+
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI; `si + 192 <= row_b` and
+    // `x + 64 <= tw` in the main loop, `si + 48 <= row_b` and `x + 16 <= tw`
+    // in the 48 B loop, `cur_dec.len() == row_b` when `WRITE_DEC`,
+    // `alpha_row.len() == tw` when `!CONST_ALPHA`, caller upholds 64-byte
+    // alignment on `dst` when `STREAM` is `true`, and the masked tail
+    // accesses strictly `lim16..tw` (`rem <= 15`).
+    unsafe {
+        let shuf_g = load_table(&SHUF_G);
+        let unpack_bgr = load_table(&UNPACK_BGR_IDX);
+        let unpack_bgra = load_table(&UNPACK_BGRA_IDX);
+        let rgb_mask = _mm512_set1_epi32(0x00FF_FFFFu32.cast_signed());
+        let const_alpha_vec = _mm512_set1_epi32((u32::from(const_alpha) << 24).cast_signed());
+        let filt_p = filt_bgr.as_ptr();
+        let prev_p = prev_bgr.as_ptr();
+        let dec_p = cur_dec.as_mut_ptr();
+        let alpha_p = alpha_row.as_ptr();
+        let dst_p = dst.as_mut_ptr().cast::<Vec4u8>();
+
+        while x < lim64 {
+            let d0 = _mm512_add_epi8(
+                _mm512_loadu_si512(filt_p.add(si).cast()),
+                _mm512_loadu_si512(prev_p.add(si).cast()),
+            );
+            let d1 = _mm512_add_epi8(
+                _mm512_loadu_si512(filt_p.add(si + 64).cast()),
+                _mm512_loadu_si512(prev_p.add(si + 64).cast()),
+            );
+            let d2 = _mm512_add_epi8(
+                _mm512_loadu_si512(filt_p.add(si + 128).cast()),
+                _mm512_loadu_si512(prev_p.add(si + 128).cast()),
+            );
+            if WRITE_DEC {
+                _mm512_storeu_si512(dec_p.add(si).cast(), d0);
+                _mm512_storeu_si512(dec_p.add(si + 64).cast(), d1);
+                _mm512_storeu_si512(dec_p.add(si + 128).cast(), d2);
+            }
+            let [c0, c1, c2, c3] = split_192_to_4x48(d0, d1, d2);
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+                c0,
+                shuf_g,
+                unpack_bgr,
+                unpack_bgra,
+                rgb_mask,
+                const_alpha_vec,
+                alpha_p,
+                dst_p,
+                x,
+            );
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+                c1,
+                shuf_g,
+                unpack_bgr,
+                unpack_bgra,
+                rgb_mask,
+                const_alpha_vec,
+                alpha_p,
+                dst_p,
+                x + 16,
+            );
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+                c2,
+                shuf_g,
+                unpack_bgr,
+                unpack_bgra,
+                rgb_mask,
+                const_alpha_vec,
+                alpha_p,
+                dst_p,
+                x + 32,
+            );
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+                c3,
+                shuf_g,
+                unpack_bgr,
+                unpack_bgra,
+                rgb_mask,
+                const_alpha_vec,
+                alpha_p,
+                dst_p,
+                x + 48,
+            );
+            x += 64;
+            si += 192;
+        }
+        while x < lim16 {
+            let d_lo = _mm256_add_epi8(
+                _mm256_loadu_si256(filt_p.add(si).cast::<__m256i>()),
+                _mm256_loadu_si256(prev_p.add(si).cast::<__m256i>()),
+            );
+            let d_hi = _mm_add_epi8(
+                _mm_loadu_si128(filt_p.add(si + 32).cast::<__m128i>()),
+                _mm_loadu_si128(prev_p.add(si + 32).cast::<__m128i>()),
+            );
+            if WRITE_DEC {
+                _mm256_storeu_si256(dec_p.add(si).cast::<__m256i>(), d_lo);
+                _mm_storeu_si128(dec_p.add(si + 32).cast::<__m128i>(), d_hi);
+            }
+            let dec = _mm512_inserti32x4::<2>(_mm512_zextsi256_si512(d_lo), d_hi);
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+                dec,
+                shuf_g,
+                unpack_bgr,
+                unpack_bgra,
+                rgb_mask,
+                const_alpha_vec,
+                alpha_p,
+                dst_p,
+                x,
+            );
+            x += 16;
+            si += 48;
+        }
+        let rem = tw - lim16;
+        if rem != 0 {
+            let bgr_mask = (1u64 << (rem * 3)) - 1;
+            let dst_mask = (1u64 << (rem * 4)) - 1;
+            let f = _mm512_maskz_loadu_epi8(bgr_mask, filt_p.add(si).cast());
+            let u = _mm512_maskz_loadu_epi8(bgr_mask, prev_p.add(si).cast());
+            let dec = _mm512_add_epi8(f, u);
+            if WRITE_DEC {
+                _mm512_mask_storeu_epi8(dec_p.add(si).cast(), bgr_mask, dec);
+            }
+            let bgra = if CONST_ALPHA {
+                let sg = _mm512_permutexvar_epi8(unpack_bgr, dec);
+                let g = _mm512_shuffle_epi8(sg, shuf_g);
+                _mm512_ternarylogic_epi32::<0xEA>(_mm512_add_epi8(sg, g), rgb_mask, const_alpha_vec)
+            } else {
+                let alpha_mask = (1u64 << rem) - 1;
+                let a = _mm512_maskz_loadu_epi8(alpha_mask, alpha_p.add(lim16).cast());
+                let sg = _mm512_permutex2var_epi8(dec, unpack_bgra, a);
                 let g = _mm512_shuffle_epi8(sg, shuf_g);
                 _mm512_add_epi8(sg, g)
             };
@@ -1144,6 +1316,33 @@ impl AosKernel for Kernel {
         unsafe {
             subgreen_bgr3_to_bgra_impl::<STREAM, CONST_ALPHA>(src_bgr, alpha_row, const_alpha, dst)
         };
+    }
+
+    #[inline(always)]
+    unsafe fn row_up_subgreen_bgr3_to_bgra<
+        const STREAM: bool,
+        const CONST_ALPHA: bool,
+        const WRITE_DEC: bool,
+    >(
+        self,
+        filt_bgr: &[u8],
+        prev_bgr: &[u8],
+        cur_dec: &mut [u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `Kernel` witnesses AVX-512 support and caller upholds alignment.
+        unsafe {
+            row_up_subgreen_bgr3_to_bgra_impl::<STREAM, CONST_ALPHA, WRITE_DEC>(
+                filt_bgr,
+                prev_bgr,
+                cur_dec,
+                alpha_row,
+                const_alpha,
+                dst,
+            );
+        }
     }
 
     #[inline(always)]

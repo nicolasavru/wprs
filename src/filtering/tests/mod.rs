@@ -558,16 +558,20 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
         assert_eq!(bgr_noa, bgr_s, "[{tier_name}] adv subgreen<false> tw={tw}");
     }
 
-    // Exhaustive width sweep (`0..=256`, covering every SIMD main-loop,
-    // 16B/8px/4px tail, and scalar-tail boundary) for `bgra_to_subgreen_bgr3`
-    // and the fused 4-predictor selector/filter, plus `i8::MIN` (`0x80`) and
-    // exact tie-breaking parity checks.
+    // Exhaustive width sweep (`0..=256` and `300`, covering every SIMD
+    // main-loop, 48B/24B/12B/8px/4px tail, and scalar-tail boundary) for
+    // `bgra_to_subgreen_bgr3`, the fused 4-predictor selector/filter,
+    // `row_sub3_inverse`, `row_subup3_inverse`, `subgreen_bgr3_to_bgra`, and
+    // fused `row_up_subgreen_bgr3_to_bgra` (all `STREAM`/`CONST_ALPHA`/
+    // `WRITE_DEC` combinations + aligned/unaligned `dst`).
+    let mut sweep_dst_bytes = vec![0xAAu8; (300 + 17) * 4];
+    let sweep_aligned_off = (64 - (sweep_dst_bytes.as_ptr() as usize & 63)) & 63;
     let sweep_widths: Vec<usize> = if cfg!(miri) {
         vec![
             0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 24, 31, 32, 33, 64, 65,
         ]
     } else {
-        (0..=256usize).collect()
+        (0..=256usize).chain([300]).collect()
     };
     for tw in sweep_widths {
         let row_b = tw * 3;
@@ -603,6 +607,7 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
         let (mut bgr0_s, mut bgr0_a) = (vec![0xCCu8; row_b], vec![0xCCu8; row_b]);
         let (mut bgr1_s, mut bgr1_a) = (vec![0xCCu8; row_b], vec![0xCCu8; row_b]);
         let (mut alp0_s, mut alp0_a) = (vec![0xCCu8; tw], vec![0xCCu8; tw]);
+        let (mut alp1_s, mut alp1_a) = (vec![0xCCu8; tw], vec![0xCCu8; tw]);
         ScalarKernel.bgra_to_subgreen_bgr3::<true>(bp0, &mut bgr0_s, &mut alp0_s);
         kernel.bgra_to_subgreen_bgr3::<true>(bp0, &mut bgr0_a, &mut alp0_a);
         assert_eq!(bgr0_a, bgr0_s, "[{tier_name}] sweep subgreen<true> tw={tw}");
@@ -615,9 +620,10 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
             "[{tier_name}] sweep subgreen<false> tw={tw}"
         );
 
-        ScalarKernel.bgra_to_subgreen_bgr3::<false>(bp1, &mut bgr1_s, &mut []);
-        kernel.bgra_to_subgreen_bgr3::<false>(bp1, &mut bgr1_a, &mut []);
+        ScalarKernel.bgra_to_subgreen_bgr3::<true>(bp1, &mut bgr1_s, &mut alp1_s);
+        kernel.bgra_to_subgreen_bgr3::<true>(bp1, &mut bgr1_a, &mut alp1_a);
         assert_eq!(bgr1_a, bgr1_s, "[{tier_name}] sweep subgreen row1 tw={tw}");
+        assert_eq!(alp1_a, alp1_s, "[{tier_name}] sweep alpha row1 tw={tw}");
 
         let (mut up_s, mut up_a) = (vec![0xBBu8; row_b], vec![0xBBu8; row_b]);
         assert_eq!(
@@ -627,6 +633,15 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
         );
         assert_eq!(up_a, up_s, "[{tier_name}] sweep up_out tw={tw}");
 
+        // Inverse `Sub3` and `SubUp3` parity across every width `0..=256, 300`.
+        let (mut sub_f, mut inv_a) = (vec![0xAAu8; row_b], vec![0x55u8; row_b]);
+        ScalarKernel.row_sub3_forward(&bgr0_s, &mut sub_f);
+        kernel.row_sub3_inverse(&sub_f, &mut inv_a);
+        assert_eq!(
+            inv_a, bgr0_s,
+            "[{tier_name}] sweep row_sub3_inverse tw={tw}"
+        );
+
         let (mut ip_s, mut ip_a) = (up_s.clone(), up_a.clone());
         kernel.row_sub3_forward_in_place(&mut ip_a);
         ScalarKernel.row_sub3_forward_in_place(&mut ip_s);
@@ -634,6 +649,187 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
             ip_a, ip_s,
             "[{tier_name}] sweep row_sub3_forward_in_place tw={tw}"
         );
+        inv_a.fill(0x55);
+        kernel.row_subup3_inverse(&ip_a, &bgr0_s, &mut inv_a);
+        assert_eq!(
+            inv_a, bgr1_s,
+            "[{tier_name}] sweep row_subup3_inverse tw={tw}"
+        );
+
+        // `subgreen_bgr3_to_bgra` and fused `row_up_subgreen_bgr3_to_bgra`
+        // across all `STREAM`/`CONST_ALPHA`/`WRITE_DEC` combinations and both
+        // aligned and unaligned destinations.
+        let mut dec_buf = vec![0x77u8; row_b];
+        for (stream, byte_off) in [(true, sweep_aligned_off), (false, sweep_aligned_off + 4)] {
+            let dst: &mut [Vec4u8] =
+                bytemuck::cast_slice_mut(&mut sweep_dst_bytes[byte_off..byte_off + tw * 4]);
+            let do_stream = stream && K::STREAM_ALIGN > 1;
+
+            // 1. `subgreen_bgr3_to_bgra` varying alpha & const alpha
+            dst.fill(Vec4u8(0, 0, 0, 0));
+            // SAFETY: `dst` is valid for `tw` `Vec4u8` values.
+            let dst_u: &mut [MaybeUninit<Vec4u8>] =
+                unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), tw) };
+            // SAFETY: `sweep_aligned_off` aligns `dst_u` to 64 bytes >= `STREAM_ALIGN`.
+            unsafe {
+                if do_stream {
+                    kernel.subgreen_bgr3_to_bgra::<true, false>(&bgr1_s, &alp1_s, 0, dst_u);
+                } else {
+                    kernel.subgreen_bgr3_to_bgra::<false, false>(&bgr1_s, &alp1_s, 0, dst_u);
+                }
+            }
+            assert_eq!(
+                dst,
+                &raw1[..],
+                "[{tier_name}] sweep subgreen_bgr3_to_bgra var tw={tw} stream={stream}"
+            );
+
+            // Alternate `const_alpha` between `0x00` (even `tw`, catching any
+            // leaked non-zero alpha byte from unmasked 64 B loads) and `0xC3`.
+            let ca_unpack = if tw.is_multiple_of(2) { 0x00u8 } else { 0xC3u8 };
+            dst.fill(Vec4u8(0, 0, 0, 0));
+            // SAFETY: `dst` is valid for `tw` `Vec4u8` values.
+            let dst_u: &mut [MaybeUninit<Vec4u8>] =
+                unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), tw) };
+            // SAFETY: `sweep_aligned_off` aligns `dst_u` to 64 bytes >= `STREAM_ALIGN`.
+            unsafe {
+                if do_stream {
+                    kernel.subgreen_bgr3_to_bgra::<true, true>(&bgr1_s, &[], ca_unpack, dst_u);
+                } else {
+                    kernel.subgreen_bgr3_to_bgra::<false, true>(&bgr1_s, &[], ca_unpack, dst_u);
+                }
+            }
+            for (got, exp) in dst.iter().zip(&raw1) {
+                assert_eq!(
+                    *got,
+                    Vec4u8(exp.0, exp.1, exp.2, ca_unpack),
+                    "[{tier_name}] sweep subgreen_bgr3_to_bgra const tw={tw} stream={stream}"
+                );
+            }
+
+            // 2. Fused `row_up_subgreen_bgr3_to_bgra` (`WRITE_DEC = true/false`,
+            //    `CONST_ALPHA = true/false`, `STREAM = true/false`).
+            for write_dec in [true, false] {
+                dec_buf.fill(0x77);
+                dst.fill(Vec4u8(0, 0, 0, 0));
+                // SAFETY: `dst` is valid for `tw` `Vec4u8` values.
+                let dst_u: &mut [MaybeUninit<Vec4u8>] =
+                    unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), tw) };
+                // SAFETY: `sweep_aligned_off` aligns `dst_u` to 64 bytes >= `STREAM_ALIGN`.
+                unsafe {
+                    match (do_stream, write_dec) {
+                        (true, true) => kernel.row_up_subgreen_bgr3_to_bgra::<true, false, true>(
+                            &up_s,
+                            &bgr0_s,
+                            &mut dec_buf,
+                            &alp1_s,
+                            0,
+                            dst_u,
+                        ),
+                        (true, false) => kernel.row_up_subgreen_bgr3_to_bgra::<true, false, false>(
+                            &up_s,
+                            &bgr0_s,
+                            &mut [],
+                            &alp1_s,
+                            0,
+                            dst_u,
+                        ),
+                        (false, true) => kernel.row_up_subgreen_bgr3_to_bgra::<false, false, true>(
+                            &up_s,
+                            &bgr0_s,
+                            &mut dec_buf,
+                            &alp1_s,
+                            0,
+                            dst_u,
+                        ),
+                        (false, false) => kernel
+                            .row_up_subgreen_bgr3_to_bgra::<false, false, false>(
+                                &up_s,
+                                &bgr0_s,
+                                &mut [],
+                                &alp1_s,
+                                0,
+                                dst_u,
+                            ),
+                    }
+                }
+                assert_eq!(
+                    dst,
+                    &raw1[..],
+                    "[{tier_name}] sweep fused up var tw={tw} stream={stream} wd={write_dec}"
+                );
+                if write_dec {
+                    assert_eq!(
+                        dec_buf, bgr1_s,
+                        "[{tier_name}] sweep fused up var cur_dec tw={tw} stream={stream}"
+                    );
+                } else {
+                    assert!(
+                        dec_buf.iter().all(|&b| b == 0x77),
+                        "[{tier_name}] sweep fused up var touched cur_dec when wd=false tw={tw}"
+                    );
+                }
+
+                let ca_up = if tw.is_multiple_of(2) { 0x00u8 } else { 0x9Du8 };
+                dec_buf.fill(0x77);
+                dst.fill(Vec4u8(0, 0, 0, 0));
+                // SAFETY: `dst` is valid for `tw` `Vec4u8` values.
+                let dst_u: &mut [MaybeUninit<Vec4u8>] =
+                    unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), tw) };
+                // SAFETY: `sweep_aligned_off` aligns `dst_u` to 64 bytes >= `STREAM_ALIGN`.
+                unsafe {
+                    match (do_stream, write_dec) {
+                        (true, true) => kernel.row_up_subgreen_bgr3_to_bgra::<true, true, true>(
+                            &up_s,
+                            &bgr0_s,
+                            &mut dec_buf,
+                            &[],
+                            ca_up,
+                            dst_u,
+                        ),
+                        (true, false) => kernel.row_up_subgreen_bgr3_to_bgra::<true, true, false>(
+                            &up_s,
+                            &bgr0_s,
+                            &mut [],
+                            &[],
+                            ca_up,
+                            dst_u,
+                        ),
+                        (false, true) => kernel.row_up_subgreen_bgr3_to_bgra::<false, true, true>(
+                            &up_s,
+                            &bgr0_s,
+                            &mut dec_buf,
+                            &[],
+                            ca_up,
+                            dst_u,
+                        ),
+                        (false, false) => kernel
+                            .row_up_subgreen_bgr3_to_bgra::<false, true, false>(
+                                &up_s,
+                                &bgr0_s,
+                                &mut [],
+                                &[],
+                                ca_up,
+                                dst_u,
+                            ),
+                    }
+                }
+                for (got, exp) in dst.iter().zip(&raw1) {
+                    assert_eq!(
+                        *got,
+                        Vec4u8(exp.0, exp.1, exp.2, ca_up),
+                        "[{tier_name}] sweep fused up const tw={tw} stream={stream} wd={write_dec}"
+                    );
+                }
+                if write_dec {
+                    assert_eq!(
+                        dec_buf, bgr1_s,
+                        "[{tier_name}] sweep fused up const cur_dec tw={tw} stream={stream}"
+                    );
+                }
+            }
+        }
+        kernel.fence_stream();
 
         let (mut o_s, mut o_a) = (vec![0xAAu8; row_b], vec![0xAAu8; row_b]);
         let m0_s = select_and_filter_row(ScalarKernel, 0, &bgr0_s, &[], &mut o_s);

@@ -29,6 +29,7 @@
 //! - `aarch64` (non-Miri): AArch64 NEON backend in `neon`.
 //! - Fallback / Miri: portable scalar backend in `scalar`.
 
+use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
 
 mod scalar;
@@ -352,6 +353,40 @@ impl X86Tier {
                 target_feature = "avx512vbmi",
             ) => Self::Avx512,
             _ => detect::detect_tier(),
+        }
+    }
+
+    /// Returns the streaming-store alignment requirement (`STREAM_ALIGN`) in
+    /// bytes for this tier (`1` when non-temporal stores are unavailable).
+    #[inline(always)]
+    pub(super) const fn stream_align(self) -> usize {
+        match self {
+            #[cfg(all(
+                not(target_feature = "ssse3"),
+                not(target_feature = "avx2"),
+                not(all(
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vl",
+                    target_feature = "avx512vbmi",
+                )),
+            ))]
+            Self::Scalar => ScalarKernel::STREAM_ALIGN,
+            #[cfg(all(
+                not(target_feature = "avx2"),
+                not(all(
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vl",
+                    target_feature = "avx512vbmi",
+                )),
+            ))]
+            Self::Ssse3 => ssse3::Kernel::STREAM_ALIGN,
+            #[cfg(not(all(
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+                target_feature = "avx512vbmi",
+            )))]
+            Self::Avx2 => avx2::Kernel::STREAM_ALIGN,
+            Self::Avx512 => avx512::Kernel::STREAM_ALIGN,
         }
     }
 

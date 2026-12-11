@@ -263,6 +263,302 @@ fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     Ok(false)
 }
 
+/// # Safety
+/// When `STREAM` is `true`, every row pointer in `dst` must be aligned to
+/// `K::STREAM_ALIGN` and `dst.width().is_multiple_of(16)` must hold.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn unfilter_aos_zstd_rows_with<
+    K: AosKernel,
+    const STREAM: bool,
+    const CONST_ALPHA: bool,
+>(
+    kernel: K,
+    predictors: &[u8],
+    filt_bgr: &[u8],
+    alpha_filt: &[u8],
+    const_alpha: u8,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
+    dec_row_a: &mut [u8],
+    dec_row_b: &mut [u8],
+    alpha_row_a: &mut [u8],
+    alpha_row_b: &mut [u8],
+) {
+    let tw = dst.width();
+    let th = dst.height();
+    let row_b = tw * 3;
+    let mut use_a = true;
+    for ry in 0..th {
+        let c = ry * row_b;
+        let filt_row = &filt_bgr[c..c + row_b];
+        let p_mode = predictor_at(predictors, ry);
+        let next_needs_prev = ry + 1 < th && predictor_at(predictors, ry + 1) >= 2;
+
+        let (cur_dec, prev_dec): (&mut [u8], &[u8]) = if use_a {
+            (dec_row_a, if ry > 0 { dec_row_b } else { &[] })
+        } else {
+            (dec_row_b, dec_row_a)
+        };
+
+        let dst_row = dst.row_mut(ry);
+
+        let alpha_row: &[u8] = if CONST_ALPHA {
+            &[]
+        } else {
+            let (a_cur, a_prev): (&mut [u8], &[u8]) = if use_a {
+                (alpha_row_a, if ry > 0 { alpha_row_b } else { &[] })
+            } else {
+                (alpha_row_b, alpha_row_a)
+            };
+            if ry == 0 {
+                kernel.row_sub1_inverse(&alpha_filt[..tw], a_cur);
+            } else {
+                kernel.row_up_inverse(&alpha_filt[ry * tw..(ry + 1) * tw], a_prev, a_cur);
+            }
+            a_cur
+        };
+
+        if p_mode == 2 {
+            // SAFETY: Caller verified `dst_row` alignment matches `K::STREAM_ALIGN`
+            // when `STREAM` is `true`, and row 0 rejects `p_mode >= 2` so
+            // `prev_dec.len() == row_b` whenever `p_mode >= 2`.
+            unsafe {
+                if next_needs_prev {
+                    kernel.row_up_subgreen_bgr3_to_bgra::<STREAM, CONST_ALPHA, true>(
+                        filt_row,
+                        prev_dec,
+                        cur_dec,
+                        alpha_row,
+                        const_alpha,
+                        dst_row,
+                    );
+                } else {
+                    kernel.row_up_subgreen_bgr3_to_bgra::<STREAM, CONST_ALPHA, false>(
+                        filt_row,
+                        prev_dec,
+                        &mut [],
+                        alpha_row,
+                        const_alpha,
+                        dst_row,
+                    );
+                }
+            }
+        } else {
+            let decoded_bgr: &[u8] = match p_mode {
+                0 => {
+                    if next_needs_prev {
+                        cur_dec.copy_from_slice(filt_row);
+                    }
+                    filt_row
+                },
+                1 => {
+                    kernel.row_sub3_inverse(filt_row, cur_dec);
+                    cur_dec
+                },
+                _ => {
+                    kernel.row_subup3_inverse(filt_row, prev_dec, cur_dec);
+                    cur_dec
+                },
+            };
+            // SAFETY: Caller verified `dst_row` alignment matches `K::STREAM_ALIGN`
+            // when `STREAM` is `true`.
+            unsafe {
+                kernel.subgreen_bgr3_to_bgra::<STREAM, CONST_ALPHA>(
+                    decoded_bgr,
+                    alpha_row,
+                    const_alpha,
+                    dst_row,
+                );
+            }
+        }
+        use_a = !use_a;
+    }
+}
+
+struct UnfilterAosZstdRows<'a, const STREAM: bool, const CONST_ALPHA: bool> {
+    predictors: &'a [u8],
+    filt_bgr: &'a [u8],
+    alpha_filt: &'a [u8],
+    const_alpha: u8,
+    dst: TileViewMut<'a, MaybeUninit<Vec4u8>>,
+    dec_row_a: &'a mut [u8],
+    dec_row_b: &'a mut [u8],
+    alpha_row_a: &'a mut [u8],
+    alpha_row_b: &'a mut [u8],
+}
+
+impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
+    for UnfilterAosZstdRows<'_, STREAM, CONST_ALPHA>
+{
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        if STREAM && K::STREAM_ALIGN == 1 {
+            // SAFETY: `STREAM = false` requires no extra alignment.
+            unsafe {
+                unfilter_aos_zstd_rows_with::<K, false, CONST_ALPHA>(
+                    kernel,
+                    self.predictors,
+                    self.filt_bgr,
+                    self.alpha_filt,
+                    self.const_alpha,
+                    self.dst,
+                    self.dec_row_a,
+                    self.dec_row_b,
+                    self.alpha_row_a,
+                    self.alpha_row_b,
+                );
+            }
+        } else {
+            // SAFETY: Caller upholds `unfilter_aos_zstd_rows_with` alignment invariants.
+            unsafe {
+                unfilter_aos_zstd_rows_with::<K, STREAM, CONST_ALPHA>(
+                    kernel,
+                    self.predictors,
+                    self.filt_bgr,
+                    self.alpha_filt,
+                    self.const_alpha,
+                    self.dst,
+                    self.dec_row_a,
+                    self.dec_row_b,
+                    self.alpha_row_a,
+                    self.alpha_row_b,
+                );
+            }
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn unfilter_aos_zstd_leaf<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    allow_stream: bool,
+    predictors: &[u8],
+    color: &EncodedBytes,
+    alpha: &AlphaChannel,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
+    state: &mut DecompressorWorkerState,
+) -> Result<bool> {
+    let tw = dst.width();
+    let th = dst.height();
+    let n_px = tw * th;
+
+    let expected_pred_len = th.div_ceil(4);
+    if predictors.len() != expected_pred_len {
+        bail!(
+            "predictors len {} != expected {expected_pred_len}",
+            predictors.len()
+        );
+    }
+    let rem_bits = th & 3;
+    if rem_bits != 0 && (predictors[th >> 2] >> (rem_bits * 2)) != 0 {
+        bail!("non-zero padding bits in row predictors");
+    }
+    if predictor_at(predictors, 0) >= 2 {
+        bail!("invalid row-0 predictor {}", predictor_at(predictors, 0));
+    }
+
+    let row_b = tw * 3;
+    let total_b = row_b * th;
+    let filt_bgr =
+        decode_encoded_bytes(color, total_b, &mut state.filt_bgr, &mut state.decompressor)
+            .location(loc!())?;
+
+    let (const_alpha, alpha_filt_slice) = prepare_alpha_decode::<HAS_ALPHA>(
+        alpha,
+        n_px,
+        &mut state.alpha_filt,
+        &mut state.decompressor,
+    )
+    .location(loc!())?;
+
+    ensure_len(&mut state.dec_row_a, row_b);
+    if th > 1 {
+        ensure_len(&mut state.dec_row_b, row_b);
+    }
+    if alpha_filt_slice.is_some() {
+        ensure_len(&mut state.alpha_row_a, tw);
+        if th > 1 {
+            ensure_len(&mut state.alpha_row_b, tw);
+        }
+    }
+
+    let dec_row_a = &mut state.dec_row_a[..row_b];
+    let dec_row_b = &mut state.dec_row_b[..if th > 1 { row_b } else { 0 }];
+
+    let stream_align = tier.stream_align();
+    let stream_rows = allow_stream
+        && stream_align > 1
+        && tw.is_multiple_of(16)
+        && (dst.as_mut_ptr() as usize).is_multiple_of(stream_align)
+        && (dst.stride() * 4).is_multiple_of(stream_align);
+
+    // SAFETY: `stream_rows` verified row alignment matches `stream_align` and `tw % 16 == 0`.
+    unsafe {
+        if let Some(a) = const_alpha {
+            if stream_rows {
+                tier.dispatch_unsafe_out_of_line(UnfilterAosZstdRows::<true, true> {
+                    predictors,
+                    filt_bgr,
+                    alpha_filt: &[],
+                    const_alpha: a,
+                    dst,
+                    dec_row_a,
+                    dec_row_b,
+                    alpha_row_a: &mut [],
+                    alpha_row_b: &mut [],
+                });
+            } else {
+                tier.dispatch_unsafe_out_of_line(UnfilterAosZstdRows::<false, true> {
+                    predictors,
+                    filt_bgr,
+                    alpha_filt: &[],
+                    const_alpha: a,
+                    dst,
+                    dec_row_a,
+                    dec_row_b,
+                    alpha_row_a: &mut [],
+                    alpha_row_b: &mut [],
+                });
+            }
+        } else if HAS_ALPHA {
+            let a_filt = alpha_filt_slice.unwrap();
+            let alpha_row_a = &mut state.alpha_row_a[..tw];
+            let alpha_row_b = &mut state.alpha_row_b[..if th > 1 { tw } else { 0 }];
+            if stream_rows {
+                tier.dispatch_unsafe_out_of_line(UnfilterAosZstdRows::<true, false> {
+                    predictors,
+                    filt_bgr,
+                    alpha_filt: a_filt,
+                    const_alpha: 0,
+                    dst,
+                    dec_row_a,
+                    dec_row_b,
+                    alpha_row_a,
+                    alpha_row_b,
+                });
+            } else {
+                tier.dispatch_unsafe_out_of_line(UnfilterAosZstdRows::<false, false> {
+                    predictors,
+                    filt_bgr,
+                    alpha_filt: a_filt,
+                    const_alpha: 0,
+                    dst,
+                    dec_row_a,
+                    dec_row_b,
+                    alpha_row_a,
+                    alpha_row_b,
+                });
+            }
+        } else {
+            unreachable!("prepare_alpha_decode::<false> always returns Some(0xFF)");
+        }
+    }
+
+    Ok(stream_rows)
+}
+
 #[inline(always)]
 fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
@@ -336,151 +632,15 @@ fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
             predictors,
             color,
             alpha,
-        } => {
-            let expected_pred_len = th.div_ceil(4);
-            if predictors.len() != expected_pred_len {
-                bail!(
-                    "predictors len {} != expected {expected_pred_len}",
-                    predictors.len()
-                );
-            }
-            let rem_bits = th & 3;
-            if rem_bits != 0 && (predictors[th >> 2] >> (rem_bits * 2)) != 0 {
-                bail!("non-zero padding bits in row predictors");
-            }
-            if predictor_at(predictors, 0) >= 2 {
-                bail!("invalid row-0 predictor {}", predictor_at(predictors, 0));
-            }
-
-            let row_b = tw * 3;
-            let total_b = row_b * th;
-            let filt_bgr =
-                decode_encoded_bytes(color, total_b, &mut state.filt_bgr, &mut state.decompressor)
-                    .location(loc!())?;
-
-            let (const_alpha, alpha_filt_slice) = prepare_alpha_decode::<HAS_ALPHA>(
-                alpha,
-                n_px,
-                &mut state.alpha_filt,
-                &mut state.decompressor,
-            )
-            .location(loc!())?;
-
-            ensure_len(&mut state.dec_row_a, row_b);
-            if th > 1 {
-                ensure_len(&mut state.dec_row_b, row_b);
-            }
-            if alpha_filt_slice.is_some() {
-                ensure_len(&mut state.alpha_row_a, tw);
-                if th > 1 {
-                    ensure_len(&mut state.alpha_row_b, tw);
-                }
-            }
-
-            let stream_rows = allow_stream
-                && K::STREAM_ALIGN > 1
-                && tw.is_multiple_of(16)
-                && (dst.as_mut_ptr() as usize).is_multiple_of(K::STREAM_ALIGN)
-                && (dst.stride() * 4).is_multiple_of(K::STREAM_ALIGN);
-            let mut use_a = true;
-            for ry in 0..th {
-                let c = ry * row_b;
-                let filt_row = &filt_bgr[c..c + row_b];
-                let p_mode = predictor_at(predictors, ry);
-
-                let (cur_dec, prev_dec): (&mut [u8], &[u8]) = if use_a {
-                    (
-                        &mut state.dec_row_a[..row_b],
-                        &state.dec_row_b[..if ry > 0 { row_b } else { 0 }],
-                    )
-                } else {
-                    (&mut state.dec_row_b[..row_b], &state.dec_row_a[..row_b])
-                };
-
-                let decoded_bgr: &[u8] = match p_mode {
-                    0 => {
-                        let next_needs_prev = ry + 1 < th && predictor_at(predictors, ry + 1) >= 2;
-                        if next_needs_prev {
-                            cur_dec.copy_from_slice(filt_row);
-                        }
-                        filt_row
-                    },
-                    1 => {
-                        kernel.row_sub3_inverse(filt_row, cur_dec);
-                        cur_dec
-                    },
-                    2 => {
-                        kernel.row_up_inverse(filt_row, prev_dec, cur_dec);
-                        cur_dec
-                    },
-                    _ => {
-                        kernel.row_subup3_inverse(filt_row, prev_dec, cur_dec);
-                        cur_dec
-                    },
-                };
-
-                let dst_row = dst.row_mut(ry);
-                if let Some(a) = const_alpha {
-                    if stream_rows {
-                        // SAFETY: `stream_rows` verified `dst` base and row byte stride
-                        // are both multiples of `K::STREAM_ALIGN`.
-                        unsafe {
-                            kernel.subgreen_bgr3_to_bgra::<true, true>(decoded_bgr, &[], a, dst_row)
-                        };
-                    } else {
-                        // SAFETY: `STREAM = false` imposes no extra alignment requirement.
-                        unsafe {
-                            kernel.subgreen_bgr3_to_bgra::<false, true>(
-                                decoded_bgr,
-                                &[],
-                                a,
-                                dst_row,
-                            );
-                        }
-                    }
-                } else {
-                    let a_filt = alpha_filt_slice.unwrap();
-                    let (a_cur, a_prev): (&mut [u8], &[u8]) = if use_a {
-                        (
-                            &mut state.alpha_row_a[..tw],
-                            &state.alpha_row_b[..if ry > 0 { tw } else { 0 }],
-                        )
-                    } else {
-                        (&mut state.alpha_row_b[..tw], &state.alpha_row_a[..tw])
-                    };
-                    if ry == 0 {
-                        kernel.row_sub1_inverse(&a_filt[..tw], a_cur);
-                    } else {
-                        kernel.row_up_inverse(&a_filt[ry * tw..(ry + 1) * tw], a_prev, a_cur);
-                    }
-                    if stream_rows {
-                        // SAFETY: `stream_rows` verified `dst` base and row byte stride
-                        // are both multiples of `K::STREAM_ALIGN`.
-                        unsafe {
-                            kernel.subgreen_bgr3_to_bgra::<true, false>(
-                                decoded_bgr,
-                                a_cur,
-                                0,
-                                dst_row,
-                            );
-                        }
-                    } else {
-                        // SAFETY: `STREAM = false` imposes no extra alignment requirement.
-                        unsafe {
-                            kernel.subgreen_bgr3_to_bgra::<false, false>(
-                                decoded_bgr,
-                                a_cur,
-                                0,
-                                dst_row,
-                            );
-                        }
-                    }
-                }
-                use_a = !use_a;
-            }
-
-            Ok(stream_rows)
-        },
+        } => unfilter_aos_zstd_leaf::<HAS_ALPHA>(
+            tier,
+            allow_stream,
+            predictors,
+            color,
+            alpha,
+            dst,
+            state,
+        ),
         LeafPayload::Jpeg { data, alpha } => {
             unfilter_jpeg_leaf::<HAS_ALPHA>(tier, data, alpha, dst, state)
         },

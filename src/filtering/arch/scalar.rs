@@ -294,6 +294,45 @@ impl AosKernel for ScalarKernel {
     }
 
     #[inline(always)]
+    unsafe fn row_up_subgreen_bgr3_to_bgra<
+        const STREAM: bool,
+        const CONST_ALPHA: bool,
+        const WRITE_DEC: bool,
+    >(
+        self,
+        filt_bgr: &[u8],
+        prev_bgr: &[u8],
+        cur_dec: &mut [u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        let tw = dst.len();
+        let row_b = tw * 3;
+        debug_assert_eq!(filt_bgr.len(), row_b);
+        debug_assert_eq!(prev_bgr.len(), row_b);
+        debug_assert!(!WRITE_DEC || cur_dec.len() == row_b);
+        debug_assert!(CONST_ALPHA || alpha_row.len() == tw);
+        for (i, out) in dst.iter_mut().enumerate() {
+            let s = i * 3;
+            let db = filt_bgr[s].wrapping_add(prev_bgr[s]);
+            let dg = filt_bgr[s + 1].wrapping_add(prev_bgr[s + 1]);
+            let dr = filt_bgr[s + 2].wrapping_add(prev_bgr[s + 2]);
+            if WRITE_DEC {
+                cur_dec[s] = db;
+                cur_dec[s + 1] = dg;
+                cur_dec[s + 2] = dr;
+            }
+            let a = if CONST_ALPHA {
+                const_alpha
+            } else {
+                alpha_row[i]
+            };
+            out.write(Vec4u8(db.wrapping_add(dg), dg, dr.wrapping_add(dg), a));
+        }
+    }
+
+    #[inline(always)]
     fn is_constant_plane(self, data: &[u8]) -> Option<u8> {
         let first = *data.first()?;
         data[1..].iter().all(|&b| b == first).then_some(first)
@@ -392,6 +431,7 @@ impl PaletteKernel for ScalarKernel {
 #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 mod tier {
     use super::ScalarKernel;
+    use crate::filtering::RowDiffKernel;
     use crate::filtering::arch::UnsafeWithRowKernel;
     use crate::filtering::arch::WithRowKernel;
 
@@ -402,6 +442,11 @@ mod tier {
         #[inline(always)]
         pub(in crate::filtering) fn detect() -> Self {
             Self
+        }
+
+        #[inline(always)]
+        pub(in crate::filtering) const fn stream_align(self) -> usize {
+            ScalarKernel::STREAM_ALIGN
         }
 
         #[inline(always)]
