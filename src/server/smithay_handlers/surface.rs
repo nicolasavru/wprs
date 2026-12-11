@@ -489,6 +489,13 @@ impl WprsServerState {
             )
         };
         header.frame_seq = frame_seq;
+        let cache_seq = if prepared.has_tile_cache_plan() {
+            self.allocate_tile_cache_seq()
+        } else {
+            0
+        };
+        header.cache_seq = cache_seq;
+        let cache_session_id = self.tile_cache_session_id;
         let header_wire_bytes = filtering::header_wire_bytes(&header);
         let is_hybrid = matches!(tier0_mode, CompressionMode::Hybrid { .. });
         let track_lossy = is_hybrid && tier_idx > 0;
@@ -535,6 +542,8 @@ impl WprsServerState {
             conn_id,
             surface_id,
             generation,
+            cache_session_id,
+            cache_seq,
             discard_shadow: false,
             #[cfg(feature = "av1")]
             discard_video_encoder: false,
@@ -615,12 +624,15 @@ impl WprsServerState {
         let max_encoder_threads = (self.video_mode.max_encoder_threads as usize)
             .min(self.worker_count)
             .max(1);
+        let cache_session_id = self.tile_cache_session_id;
         #[cfg(test)]
         let test_hook = self.next_encode_hook.take();
         self.encode_in_flight = Some(InFlightEncode {
             conn_id,
             surface_id,
             generation,
+            cache_session_id,
+            cache_seq: 0,
             discard_shadow: false,
             discard_video_encoder: false,
             clear_degraded_on_return: false,

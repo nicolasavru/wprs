@@ -28,12 +28,26 @@ use num_enum::IntoPrimitive;
 use num_enum::TryFromPrimitive;
 
 use crate::prelude::*;
+use crate::serialization::framing::TileCacheConfig;
+use crate::serialization::wayland::VideoCodec;
 
 pub(crate) const HANDSHAKE_MAGIC: [u8; 4] = *b"WPRS";
-pub(crate) const HANDSHAKE_PROTOCOL_VERSION: u8 = 1;
+pub(crate) const HANDSHAKE_PROTOCOL_VERSION: u8 = 2;
 pub(crate) const HANDSHAKE_FLAG_FORCE: u8 = 0x01;
 pub(crate) const HANDSHAKE_FLAGS_VALID: u8 = HANDSHAKE_FLAG_FORCE;
 const HANDSHAKE_HEADER_LEN: usize = 8;
+
+/// Maximum number of video codec identifiers carried in [`ClientHandshake`].
+pub(crate) const MAX_HANDSHAKE_VIDEO_CODECS: usize = 16;
+
+/// Wire size of [`TileCacheResumeToken`]: 16-byte session ID + 8-byte
+/// big-endian `last_applied_seq`.
+pub const TILE_CACHE_RESUME_TOKEN_LEN: usize = 24;
+const TILE_CACHE_CONFIG_WIRE_LEN: usize = TileCacheConfig::WIRE_LEN;
+const CLIENT_HANDSHAKE_FIXED_TRAILER_LEN: usize =
+    TILE_CACHE_RESUME_TOKEN_LEN + TILE_CACHE_CONFIG_WIRE_LEN + 1;
+const MAX_CLIENT_HANDSHAKE_TRAILER_LEN: usize =
+    CLIENT_HANDSHAKE_FIXED_TRAILER_LEN + MAX_HANDSHAKE_VIDEO_CODECS;
 
 /// Maximum accepted length of a handshake schema version string in bytes.
 /// Actual `SERIALIZATION_TREE_HASH` values are 64 ASCII hex bytes.
@@ -70,17 +84,111 @@ impl Default for ServerOptions {
     }
 }
 
+/// 24-byte reconnect resume token sent in the wire handshake so a reconnecting
+/// `wprsc` and running `wprsd` can verify bit-for-bit RAM tile-cache lockstep
+/// before reusing cached tiles.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Default)]
+pub struct TileCacheResumeToken {
+    /// Server-minted 128-bit tile-cache session identifier (`[0; 16]` when none).
+    pub session_id: [u8; 16],
+    /// Monotonic cache sequence number last cleanly applied by `wprsc`.
+    pub last_applied_seq: u64,
+}
+
+impl TileCacheResumeToken {
+    /// Empty resume token indicating no reusable client tile cache.
+    pub const NONE: Self = Self {
+        session_id: [0u8; 16],
+        last_applied_seq: 0,
+    };
+
+    /// Returns `true` when this token carries no session ID or sequence number.
+    #[inline]
+    pub const fn is_none(self) -> bool {
+        u128::from_ne_bytes(self.session_id) == 0 && self.last_applied_seq == 0
+    }
+
+    /// Serializes the token into its exact 24-byte wire representation.
+    #[inline]
+    pub fn to_bytes(self) -> [u8; TILE_CACHE_RESUME_TOKEN_LEN] {
+        let mut bytes = [0u8; TILE_CACHE_RESUME_TOKEN_LEN];
+        let mut cur = bytes.as_mut_slice();
+        cur.put_slice(&self.session_id);
+        cur.put_u64(self.last_applied_seq);
+        assert_eq!(
+            cur.remaining_mut(),
+            0,
+            "TileCacheResumeToken wire size mismatch"
+        );
+        bytes
+    }
+
+    /// Decodes a token from its exact 24-byte wire representation.
+    #[inline]
+    pub fn from_bytes(bytes: [u8; TILE_CACHE_RESUME_TOKEN_LEN]) -> Self {
+        let mut cur = bytes.as_slice();
+        let mut session_id = [0u8; 16];
+        cur.copy_to_slice(&mut session_id);
+        let last_applied_seq = cur.get_u64();
+        assert_eq!(
+            cur.remaining(),
+            0,
+            "TileCacheResumeToken wire size mismatch"
+        );
+        Self {
+            session_id,
+            last_applied_seq,
+        }
+    }
+}
+
+/// Validated client attachment parameters extracted from the wire handshake
+/// and delivered to `wprsd` via [`crate::serialization::RecvType::Connected`].
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ClientAttachInfo {
+    /// 24-byte reconnect tile-cache resume token from the previous session.
+    pub cache_resume: TileCacheResumeToken,
+    /// Client's negotiated L2 RAM tile-cache budget.
+    pub tile_cache_l2: TileCacheConfig,
+    /// Video codecs the connected client advertised as decodable.
+    pub supported_video_codecs: Vec<VideoCodec>,
+}
+
+impl Default for ClientAttachInfo {
+    fn default() -> Self {
+        Self {
+            cache_resume: TileCacheResumeToken::NONE,
+            tile_cache_l2: TileCacheConfig::DISABLED,
+            supported_video_codecs: Vec::new(),
+        }
+    }
+}
+
 /// Client-side connection options for [`crate::serialization::Serializer`].
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ClientConnectOptions {
     /// Whether to displace an already-connected `wprsc` peer on `wprsd`
     /// (default: `true`; cleared by `--no-force`).
     pub force: bool,
+    /// Client's desired L2 RAM tile-cache budget negotiated upfront in the
+    /// handshake so `wprsd` validates and uses (or resumes) the cache on the
+    /// very first initial-sync frame.
+    pub tile_cache_l2: TileCacheConfig,
+    /// Optional 24-byte reconnect resume token from the previous session.
+    pub cache_resume: TileCacheResumeToken,
+    /// Video codecs the client supports decoding (advertised to `wprsd` during
+    /// handshake so `wprsd` never encodes unsupported codecs).
+    pub supported_video_codecs: Vec<VideoCodec>,
 }
 
 impl Default for ClientConnectOptions {
     fn default() -> Self {
-        Self { force: true }
+        Self {
+            force: true,
+            tile_cache_l2: TileCacheConfig::DISABLED,
+            cache_resume: TileCacheResumeToken::NONE,
+            supported_video_codecs: Vec::new(),
+        }
     }
 }
 
@@ -165,6 +273,9 @@ pub(crate) enum HandshakeStatus {
 pub(crate) struct ClientHandshake {
     pub(crate) force: bool,
     pub(crate) version: String,
+    pub(crate) cache_resume: TileCacheResumeToken,
+    pub(crate) tile_cache_l2: TileCacheConfig,
+    pub(crate) supported_video_codecs: Vec<VideoCodec>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -173,7 +284,12 @@ pub(crate) struct ServerHandshake {
     pub(crate) server_version: String,
 }
 
-fn write_handshake_frame<W: Write>(byte5: u8, version: &str, stream: &mut W) -> Result<()> {
+fn write_handshake_frame_with_trailer<W: Write>(
+    byte5: u8,
+    version: &str,
+    trailer: &[u8],
+    stream: &mut W,
+) -> Result<()> {
     let ver_bytes = version.as_bytes();
     if ver_bytes.is_empty() || ver_bytes.len() > MAX_HANDSHAKE_VERSION_BYTES {
         bail!(
@@ -181,16 +297,28 @@ fn write_handshake_frame<W: Write>(byte5: u8, version: &str, stream: &mut W) -> 
             ver_bytes.len()
         );
     }
-    let mut buf = [0u8; HANDSHAKE_HEADER_LEN + MAX_HANDSHAKE_VERSION_BYTES];
+    assert!(
+        trailer.len() <= MAX_CLIENT_HANDSHAKE_TRAILER_LEN,
+        "Handshake trailer length {} exceeds maximum {MAX_CLIENT_HANDSHAKE_TRAILER_LEN}.",
+        trailer.len(),
+    );
+    let mut buf = [0u8; HANDSHAKE_HEADER_LEN
+        + MAX_HANDSHAKE_VERSION_BYTES
+        + MAX_CLIENT_HANDSHAKE_TRAILER_LEN];
     let mut cur = buf.as_mut_slice();
     cur.put_slice(&HANDSHAKE_MAGIC);
     cur.put_u8(HANDSHAKE_PROTOCOL_VERSION);
     cur.put_u8(byte5);
     cur.put_u16(ver_bytes.len() as u16);
     cur.put_slice(ver_bytes);
+    cur.put_slice(trailer);
     let remaining = cur.remaining_mut();
     let total_len = buf.len() - remaining;
     stream.write_all(&buf[..total_len]).location(loc!())
+}
+
+fn write_handshake_frame<W: Write>(byte5: u8, version: &str, stream: &mut W) -> Result<()> {
+    write_handshake_frame_with_trailer(byte5, version, &[], stream)
 }
 
 fn read_handshake_frame<R: Read>(stream: &mut R) -> Result<(u8, String)> {
@@ -226,17 +354,57 @@ fn read_handshake_frame<R: Read>(stream: &mut R) -> Result<(u8, String)> {
     Ok((byte5, version))
 }
 
+fn validate_handshake_video_codecs(codecs: &[VideoCodec]) -> Result<()> {
+    if codecs.len() > MAX_HANDSHAKE_VIDEO_CODECS {
+        bail!(
+            "Invalid handshake video codec count {}: expected 0..={MAX_HANDSHAKE_VIDEO_CODECS}.",
+            codecs.len()
+        );
+    }
+    for (idx, &codec) in codecs.iter().enumerate() {
+        if codecs[idx + 1..].contains(&codec) {
+            bail!("Duplicate video codec in client handshake: {codec:?}.");
+        }
+    }
+    Ok(())
+}
+
 impl ClientHandshake {
-    pub(crate) fn new(force: bool, version: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        force: bool,
+        version: impl Into<String>,
+        cache_resume: TileCacheResumeToken,
+        tile_cache_l2: TileCacheConfig,
+        supported_video_codecs: Vec<VideoCodec>,
+    ) -> Self {
         Self {
             force,
             version: version.into(),
+            cache_resume,
+            tile_cache_l2,
+            supported_video_codecs,
         }
     }
 
     pub(crate) fn write_to<W: Write>(&self, stream: &mut W) -> Result<()> {
+        self.tile_cache_l2.validate().location(loc!())?;
+        validate_handshake_video_codecs(&self.supported_video_codecs).location(loc!())?;
         let flags = if self.force { HANDSHAKE_FLAG_FORCE } else { 0 };
-        write_handshake_frame(flags, &self.version, stream)
+        let trailer_len = CLIENT_HANDSHAKE_FIXED_TRAILER_LEN + self.supported_video_codecs.len();
+        let mut trailer = [0u8; MAX_CLIENT_HANDSHAKE_TRAILER_LEN];
+        let mut cur = &mut trailer[..trailer_len];
+        cur.put_slice(&self.cache_resume.to_bytes());
+        self.tile_cache_l2.put_to(&mut cur);
+        cur.put_u8(self.supported_video_codecs.len() as u8);
+        for &codec in &self.supported_video_codecs {
+            cur.put_u8(codec.into());
+        }
+        assert_eq!(
+            cur.remaining_mut(),
+            0,
+            "ClientHandshake trailer size mismatch"
+        );
+        write_handshake_frame_with_trailer(flags, &self.version, &trailer[..trailer_len], stream)
     }
 
     pub(crate) fn read_from<R: Read>(stream: &mut R) -> Result<Self> {
@@ -244,9 +412,44 @@ impl ClientHandshake {
         if (flags & !HANDSHAKE_FLAGS_VALID) != 0 {
             bail!("Invalid client handshake flags: 0x{flags:02x}.");
         }
+        let mut fixed_trailer = [0u8; CLIENT_HANDSHAKE_FIXED_TRAILER_LEN];
+        stream.read_exact(&mut fixed_trailer).location(loc!())?;
+        let mut cur = fixed_trailer.as_slice();
+        let mut token_bytes = [0u8; TILE_CACHE_RESUME_TOKEN_LEN];
+        cur.copy_to_slice(&mut token_bytes);
+        let cache_resume = TileCacheResumeToken::from_bytes(token_bytes);
+        let tile_cache_l2 = TileCacheConfig::get_from(&mut cur).location(loc!())?;
+        let codec_count = usize::from(cur.get_u8());
+        assert_eq!(
+            cur.remaining(),
+            0,
+            "ClientHandshake fixed trailer size mismatch"
+        );
+        if codec_count > MAX_HANDSHAKE_VIDEO_CODECS {
+            bail!(
+                "Invalid client handshake video codec count {codec_count}: expected 0..={MAX_HANDSHAKE_VIDEO_CODECS}."
+            );
+        }
+        let mut codec_bytes = [0u8; MAX_HANDSHAKE_VIDEO_CODECS];
+        stream
+            .read_exact(&mut codec_bytes[..codec_count])
+            .location(loc!())?;
+        let mut supported_video_codecs = Vec::with_capacity(codec_count);
+        for &tag in &codec_bytes[..codec_count] {
+            let codec = VideoCodec::try_from(tag).with_context(loc!(), || {
+                format!("Invalid client handshake video codec tag: {tag}.")
+            })?;
+            if supported_video_codecs.contains(&codec) {
+                bail!("Duplicate video codec in client handshake: {codec:?}.");
+            }
+            supported_video_codecs.push(codec);
+        }
         Ok(Self {
             force: (flags & HANDSHAKE_FLAG_FORCE) != 0,
             version,
+            cache_resume,
+            tile_cache_l2,
+            supported_video_codecs,
         })
     }
 }
@@ -325,6 +528,38 @@ pub(crate) fn decide_handshake(
     } else {
         HandshakeDecision::RejectAlreadyConnected
     }
+}
+
+/// Pure lockstep decision for whether `wprsd` may preserve and resume its
+/// warm RAM tile cache for a reconnecting `wprsc` peer.
+///
+/// Returns `true` only when every invariant proving bit-for-bit S3-FIFO state
+/// equivalence holds:
+/// 1. `has_live_cache` is `true` (server owns a quiescent, enabled
+///    `ServerTileCache` with no pending in-band reset and no in-flight Phase-B
+///    encode whose commit outcome is unresolved).
+/// 2. The client's clamped L2 config is enabled and matches the server's active
+///    clamped L2 config.
+/// 3. `server_session_id` is non-zero and equals `resume.session_id`.
+/// 4. `server_committed_seq > 0` and equals `resume.last_applied_seq`.
+#[inline]
+pub(crate) fn decide_tile_cache_resume(
+    has_live_cache: bool,
+    server_config: TileCacheConfig,
+    client_config: TileCacheConfig,
+    server_session_id: [u8; 16],
+    server_committed_seq: u64,
+    resume: TileCacheResumeToken,
+) -> bool {
+    let client_clamped = client_config.clamped();
+    let server_clamped = server_config.clamped();
+    has_live_cache
+        && client_clamped.is_enabled()
+        && client_clamped == server_clamped
+        && server_session_id != [0u8; 16]
+        && resume.session_id == server_session_id
+        && server_committed_seq > 0
+        && resume.last_applied_seq == server_committed_seq
 }
 
 #[cfg(test)]

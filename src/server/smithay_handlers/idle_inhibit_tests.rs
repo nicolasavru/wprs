@@ -291,7 +291,10 @@ impl IiWireHarness {
         .unwrap();
         let (conn_id, rx) = if connected {
             let (conn_id, rx) = state.serializer.connect_test_client();
-            state.handle_event(conn_id, RecvType::Connected);
+            state.handle_event(
+                conn_id,
+                RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+            );
             (conn_id, rx)
         } else {
             (0, crate::serialization::PriorityReceiver::empty())
@@ -363,8 +366,12 @@ impl IiWireHarness {
         let (conn_id, rx) = self.state.serializer.connect_test_client();
         self.conn_id = conn_id;
         self.rx = rx;
-        self.state
-            .handle_event(conn_id, crate::serialization::RecvType::Connected);
+        self.state.handle_event(
+            conn_id,
+            crate::serialization::RecvType::Connected(
+                crate::serialization::ClientAttachInfo::default(),
+            ),
+        );
     }
 
     fn disconnect_wprsc(&mut self) {

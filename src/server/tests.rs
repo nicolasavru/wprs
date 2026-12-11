@@ -56,6 +56,7 @@ use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::cli
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 
 use super::*;
+use crate::serialization::ClientAttachInfo;
 use crate::serialization::JpegSubsamp;
 use crate::serialization::RecvType;
 use crate::serialization::wayland::KeyInner;
@@ -71,7 +72,7 @@ use crate::server::smithay_handlers::ClientState;
 fn test_client_session_remove_surface_and_state_isolation() {
     let mut session = ClientSession::new(
         1,
-        Instant::now(),
+        BootTime::from_duration(Duration::from_secs(10)),
         AdaptiveHybridConfig::default(),
         CompressionMode::Lossless,
         4,
@@ -126,7 +127,7 @@ fn test_client_session_remove_surface_and_state_isolation() {
 
     let fresh = ClientSession::new(
         2,
-        Instant::now(),
+        BootTime::from_duration(Duration::from_secs(10)),
         AdaptiveHybridConfig::default(),
         CompressionMode::Lossless,
         4,
@@ -142,7 +143,7 @@ fn test_client_session_remove_surface_and_state_isolation() {
 fn test_client_session_is_surface_paused_combines_session_locked_and_surface_paused() {
     let mut session = ClientSession::new(
         1,
-        Instant::now(),
+        BootTime::from_duration(Duration::from_secs(10)),
         AdaptiveHybridConfig::default(),
         CompressionMode::Lossless,
         4,
@@ -204,7 +205,7 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
 
     // Connecting installs a fresh ClientSession and emits Capabilities.
     let (c1, rx1) = state.serializer.connect_test_client();
-    state.handle_event(c1, RecvType::Connected);
+    state.handle_event(c1, RecvType::Connected(ClientAttachInfo::default()));
     assert!(state.is_connected());
     assert!(matches!(
         rx1.try_recv().unwrap(),
@@ -223,7 +224,7 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
 
     // Reconnect tears down the previous session atomically before creating a new one.
     let (c2, rx2) = state.serializer.connect_test_client();
-    state.handle_event(c2, RecvType::Connected);
+    state.handle_event(c2, RecvType::Connected(ClientAttachInfo::default()));
     assert!(state.is_connected());
     assert!(matches!(
         rx2.try_recv().unwrap(),
@@ -269,7 +270,7 @@ fn test_set_compression_mode_and_connect_reset() {
     // Client 1 connects -> starts Lossless and tile cache DISABLED -> sets
     // Hybrid mode and negotiates custom/clamped/disabled tile cache configs.
     let (conn1, _rx1) = state.serializer.connect_test_client();
-    state.handle_event(conn1, RecvType::Connected);
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
     assert_eq!(
         state.session_ref().compression_mode,
         CompressionMode::Lossless
@@ -322,7 +323,7 @@ fn test_set_compression_mode_and_connect_reset() {
     // Client 2 connects -> fresh `ClientSession` resets compression_mode to
     // Lossless and tile_cache to DISABLED until Client 2 negotiates its own config.
     let (conn2, _rx2) = state.serializer.connect_test_client();
-    state.handle_event(conn2, RecvType::Connected);
+    state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
     assert_eq!(
         state.session_ref().compression_mode,
         CompressionMode::Lossless
@@ -1000,7 +1001,7 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
     let mut wprsc1 = UnixStream::connect(&sock_path).unwrap();
     crate::serialization::test_client_handshake(&mut wprsc1, true).unwrap();
     let (c1, msg1) = reader.recv().unwrap();
-    assert!(matches!(msg1, RecvType::Connected));
+    assert!(matches!(msg1, RecvType::Connected(_)));
     state.handle_event(c1, msg1);
 
     // Compile a 2-layout keymap where evdev keycode 58 (CapsLock) is remapped
@@ -1292,7 +1293,7 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
     let mut wprsc2 = UnixStream::connect(&sock_path).unwrap();
     crate::serialization::test_client_handshake(&mut wprsc2, true).unwrap();
     let (c2, msg2) = reader.recv().unwrap();
-    assert!(matches!(msg2, RecvType::Connected));
+    assert!(matches!(msg2, RecvType::Connected(_)));
     state.handle_event(c2, msg2);
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
 
@@ -1428,7 +1429,7 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     )
     .unwrap();
     let (conn_id, _rx) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     let client_state = Arc::new(ClientState::new(state.serializer.writer()));
@@ -1577,7 +1578,7 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     assert!(state.active_session().is_none());
 
     let (conn_id2, _rx2) = state.serializer.connect_test_client();
-    state.handle_event(conn_id2, RecvType::Connected);
+    state.handle_event(conn_id2, RecvType::Connected(ClientAttachInfo::default()));
     assert_eq!(
         state
             .active_session()
@@ -1629,7 +1630,7 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     let client_state = Arc::new(ClientState::new(state.serializer.writer()));
@@ -1719,7 +1720,7 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
     state.serializer.disconnect_test_client(conn_id);
     state.end_session();
     let (conn_id2, rx2) = state.serializer.connect_test_client();
-    state.handle_event(conn_id2, RecvType::Connected);
+    state.handle_event(conn_id2, RecvType::Connected(ClientAttachInfo::default()));
     let reconnect_cursors = drain_cursors(&rx2);
     assert_eq!(reconnect_cursors.len(), 1);
     assert_eq!(reconnect_cursors[0].serial, None);
@@ -1751,7 +1752,7 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
     )
     .unwrap();
     let (conn_id, _rx) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
@@ -2122,7 +2123,7 @@ fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
     )
     .unwrap();
     let (conn_id, _rx) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
 
     // Connect two independent remote Wayland apps to verify client focus isolation.
     let (server_sock_a, client_sock_a) = UnixStream::pair().unwrap();
@@ -2712,7 +2713,7 @@ fn test_pending_damage_merge_cap_and_full() {
 #[test]
 fn test_server_heartbeat_state() {
     let timeout = Duration::from_secs(20);
-    let t0 = Instant::now();
+    let t0 = BootTime::from_duration(Duration::from_secs(100));
     let mut hb = ServerHeartbeatState::new(timeout, t0);
     assert!(!hb.is_stalled(t0 + timeout - Duration::from_millis(1)));
     assert!(hb.is_stalled(t0 + timeout));
@@ -2721,6 +2722,10 @@ fn test_server_heartbeat_state() {
     hb.on_activity(t1);
     assert!(!hb.is_stalled(t0 + timeout));
     assert!(hb.is_stalled(t1 + timeout));
+
+    // Multi-hour suspend jump on `CLOCK_BOOTTIME` immediately marks peer stalled.
+    hb.on_activity(t1);
+    assert!(hb.is_stalled(t1 + Duration::from_secs(3600)));
 }
 
 #[test]
@@ -2789,7 +2794,7 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
     )
     .unwrap();
     let (test_cid, test_rx) = test_state.serializer.connect_test_client();
-    test_state.handle_event(test_cid, RecvType::Connected);
+    test_state.handle_event(test_cid, RecvType::Connected(ClientAttachInfo::default()));
     while test_rx.try_recv().is_ok() {}
     test_state.handle_event(test_cid, RecvType::Object(Event::Heartbeat { seq: 42 }));
     let ack = test_rx.try_recv().unwrap();
@@ -2804,7 +2809,7 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
     let mut wprsc1 = UnixStream::connect(&sock_path).unwrap();
     crate::serialization::test_client_handshake(&mut wprsc1, true).unwrap();
     let (c1, msg1) = reader.recv().unwrap();
-    assert!(matches!(msg1, RecvType::Connected));
+    assert!(matches!(msg1, RecvType::Connected(_)));
     state.handle_event(c1, msg1);
 
     state.handle_event(
@@ -2849,7 +2854,7 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
 
     // Heartbeat refreshes activity timestamp; before timeout no disconnect.
     state.handle_event(c1, RecvType::Object(Event::Heartbeat { seq: 1 }));
-    let now = Instant::now();
+    let now = BootTime::now();
     assert!(!state.check_client_stall(now + constants::STALL_TIMEOUT - Duration::from_secs(1)));
     assert!(state.serializer.other_end_connected());
 
@@ -2878,7 +2883,7 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
     let mut wprsc2 = UnixStream::connect(&sock_path).unwrap();
     crate::serialization::test_client_handshake(&mut wprsc2, true).unwrap();
     let (c2, msg2) = reader.recv().unwrap();
-    assert!(matches!(msg2, RecvType::Connected));
+    assert!(matches!(msg2, RecvType::Connected(_)));
     state.handle_event(c2, msg2);
     assert!(state.serializer.other_end_connected());
 
@@ -2908,7 +2913,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
     .unwrap();
     state.session = Some(ClientSession::new(
         1,
-        Instant::now(),
+        BootTime::from_duration(Duration::from_secs(10)),
         AdaptiveHybridConfig::default(),
         CompressionMode::Lossless,
         4,
@@ -3069,10 +3074,15 @@ fn test_server_negotiates_supported_video_codecs_across_reconnects() {
     )
     .unwrap();
 
-    // 1. Fresh connect emits server Capabilities and starts fail-closed (`!peer_supports_av1`),
-    //    then client advertising AV1 negotiates AV1 iff the server has the `av1` feature.
+    // 1. Client advertising AV1 negotiates AV1 iff the server has the `av1` feature.
     let (conn1, rx1) = state.serializer.connect_test_client();
-    state.handle_event(conn1, RecvType::Connected);
+    state.handle_event(
+        conn1,
+        RecvType::Connected(ClientAttachInfo {
+            supported_video_codecs: vec![VideoCodec::Av1],
+            ..ClientAttachInfo::default()
+        }),
+    );
     let mut caps1 = None;
     while let Ok(msg) = rx1.try_recv() {
         if let SendType::Object(Request::Capabilities(c)) = msg {
@@ -3080,24 +3090,18 @@ fn test_server_negotiates_supported_video_codecs_across_reconnects() {
         }
     }
     let caps1 = caps1.expect("Connect must emit Capabilities");
+    assert_eq!(state.peer_supports_av1(), cfg!(feature = "av1"));
     assert_eq!(
         caps1.supported_video_codecs,
         crate::video::supported_video_codecs()
     );
-    assert!(!state.peer_supports_av1());
-
-    state.handle_event(
-        conn1,
-        RecvType::Object(Event::SetSupportedVideoCodecs(vec![VideoCodec::Av1])),
-    );
-    assert_eq!(state.peer_supports_av1(), cfg!(feature = "av1"));
 
     // 2. Disconnect clears session state; reconnect with empty codecs disables AV1.
     state.handle_event(conn1, RecvType::Disconnected);
     assert!(!state.peer_supports_av1());
 
     let (conn2, rx2) = state.serializer.connect_test_client();
-    state.handle_event(conn2, RecvType::Connected);
+    state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
     let mut caps2 = None;
     while let Ok(msg) = rx2.try_recv() {
         if let SendType::Object(Request::Capabilities(c)) = msg {
@@ -3105,17 +3109,8 @@ fn test_server_negotiates_supported_video_codecs_across_reconnects() {
         }
     }
     let caps2 = caps2.expect("Reconnect must emit Capabilities");
-    assert_eq!(
-        caps2.supported_video_codecs,
-        crate::video::supported_video_codecs()
-    );
     assert!(!state.peer_supports_av1());
-
-    state.handle_event(
-        conn2,
-        RecvType::Object(Event::SetSupportedVideoCodecs(Vec::new())),
-    );
-    assert!(!state.peer_supports_av1());
+    assert!(caps2.supported_video_codecs.is_empty());
 }
 
 #[test]
@@ -3164,7 +3159,7 @@ fn test_server_emits_systemd_status_on_connect_disconnect_and_stall() {
     state.set_systemd_notifier(notifier);
 
     // Connect emits attached status without a spurious detached message.
-    state.handle_event(conn1, RecvType::Connected);
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
     assert_eq!(
         recv_status(),
         format!("STATUS={}", systemd::STATUS_ATTACHED)
@@ -3180,14 +3175,15 @@ fn test_server_emits_systemd_status_on_connect_disconnect_and_stall() {
 
     // Stall timeout also emits detached status.
     let (conn2, _rx2) = state.serializer.connect_test_client();
-    state.handle_event(conn2, RecvType::Connected);
+    state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
     assert_eq!(
         recv_status(),
         format!("STATUS={}", systemd::STATUS_ATTACHED)
     );
     assert!(
-        state
-            .check_client_stall(Instant::now() + constants::STALL_TIMEOUT + Duration::from_secs(1))
+        state.check_client_stall(
+            BootTime::now() + constants::STALL_TIMEOUT + Duration::from_secs(1)
+        )
     );
     assert_eq!(
         recv_status(),

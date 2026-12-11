@@ -131,17 +131,27 @@ pub(crate) struct EncodeJob {
 }
 
 /// Codec-specific completion payload returned in [`EncodeJobDone`].
-#[cfg(feature = "av1")]
 pub(crate) enum EncodeJobOutcome {
     Tiles {
+        #[cfg(feature = "av1")]
         is_hybrid_frame: bool,
+        #[cfg(feature = "av1")]
         dirty_pixels: u64,
+        #[cfg(feature = "av1")]
         photo_pixels: u64,
+        #[cfg(feature = "av1")]
         dirty_photo_tiles: Vec<(u16, u16)>,
+        #[cfg(feature = "av1")]
         had_copy_rects: bool,
+        #[cfg(feature = "av1")]
         has_translucent_alpha: bool,
+        #[cfg(feature = "av1")]
         content_type: ContentType,
+        disconnected: bool,
+        cache_hits: u32,
+        cache_puts: u32,
     },
+    #[cfg(feature = "av1")]
     Video {
         dst_rect: VideoRect,
         encoder: Option<Av1Encoder>,
@@ -161,7 +171,6 @@ pub(crate) struct EncodeJobDone {
     pub(crate) compressor: ShardingCompressor,
     pub(crate) tile_cache: ServerTileCache,
     pub(crate) synced: SyncedSurfaceBuffer,
-    #[cfg(feature = "av1")]
     pub(crate) outcome: EncodeJobOutcome,
 }
 
@@ -261,15 +270,24 @@ fn run_encode_job(
                 compressor: job.compressor,
                 tile_cache: job.tile_cache,
                 synced: job.synced,
-                #[cfg(feature = "av1")]
                 outcome: EncodeJobOutcome::Tiles {
+                    #[cfg(feature = "av1")]
                     is_hybrid_frame,
+                    #[cfg(feature = "av1")]
                     dirty_pixels: stats.dirty_pixels,
+                    #[cfg(feature = "av1")]
                     photo_pixels: stats.photo_pixels,
+                    #[cfg(feature = "av1")]
                     dirty_photo_tiles,
+                    #[cfg(feature = "av1")]
                     had_copy_rects,
+                    #[cfg(feature = "av1")]
                     has_translucent_alpha: stats.has_translucent_alpha,
+                    #[cfg(feature = "av1")]
                     content_type,
+                    disconnected: stats.disconnected,
+                    cache_hits: stats.cache_hits,
+                    cache_puts: stats.cache_puts,
                 },
             }
         },

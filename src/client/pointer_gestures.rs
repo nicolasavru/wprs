@@ -15,8 +15,6 @@
 //! Host `zwp_pointer_gestures_v1` client wrappers, active-gesture state
 //! tracker, and Wayland dispatch handlers for `wprsc`.
 
-use std::time::Instant;
-
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::Proxy;
@@ -42,6 +40,7 @@ use crate::serialization::wayland::PointerGestureEvent;
 use crate::serialization::wayland::PointerGestureEventKind;
 use crate::serialization::wayland::PointerGestureKind;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::time::BootTime;
 
 /// Returns whether a bound `zwp_pointer_gestures_v1` at `version` supports the
 /// v2 `release` destructor request.
@@ -454,7 +453,7 @@ impl Dispatch<ZwpPointerGestureSwipeV1, PointerGestureProxyData> for WprsClientS
         if !state.matches_live_swipe_gesture(&data.pointer_id, proxy) {
             return;
         }
-        let suppressed = state.is_input_suppressed(Instant::now());
+        let suppressed = state.is_input_suppressed(BootTime::now());
         let events = match event {
             zwp_pointer_gesture_swipe_v1::Event::Begin {
                 serial,
@@ -511,7 +510,7 @@ impl Dispatch<ZwpPointerGesturePinchV1, PointerGestureProxyData> for WprsClientS
         if !state.matches_live_pinch_gesture(&data.pointer_id, proxy) {
             return;
         }
-        let suppressed = state.is_input_suppressed(Instant::now());
+        let suppressed = state.is_input_suppressed(BootTime::now());
         let events = match event {
             zwp_pointer_gesture_pinch_v1::Event::Begin {
                 serial,
@@ -579,7 +578,7 @@ impl Dispatch<ZwpPointerGestureHoldV1, PointerGestureProxyData> for WprsClientSt
         if !state.matches_live_hold_gesture(&data.pointer_id, proxy) {
             return;
         }
-        let suppressed = state.is_input_suppressed(Instant::now());
+        let suppressed = state.is_input_suppressed(BootTime::now());
         let events = match event {
             zwp_pointer_gesture_hold_v1::Event::Begin {
                 serial,

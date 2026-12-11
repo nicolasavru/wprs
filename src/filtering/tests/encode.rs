@@ -3353,6 +3353,7 @@ fn test_wire_byte_accounting_matches_framed_write_exactly() {
             h: 64,
         }],
         reset_tile_cache: Some(TileCacheConfig::DEFAULT),
+        cache_seq: 7,
         tile_rects: rects,
     };
 

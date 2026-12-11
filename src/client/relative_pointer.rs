@@ -16,7 +16,6 @@
 //! state, and Wayland dispatch handlers for `wprsc`.
 
 use std::mem;
-use std::time::Instant;
 
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Dispatch;
@@ -36,6 +35,7 @@ use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::wayland::PointerRelativeMotionEvent;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::time::BootTime;
 
 /// Upper bound on `zwp_relative_pointer_v1.relative_motion` events buffered
 /// while waiting for an in-progress `wl_pointer` enter/button frame to close.
@@ -322,7 +322,7 @@ impl Dispatch<ZwpRelativePointerV1, RelativePointerProxyData> for WprsClientStat
             return;
         };
 
-        let suppressed = state.is_input_suppressed(Instant::now());
+        let suppressed = state.is_input_suppressed(BootTime::now());
         let Some(host_pointer) = state
             .input
             .host_pointer_for_mut(&data.pointer_id)

@@ -75,6 +75,7 @@ use crate::filtering;
 use crate::pipe_pump;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
+use crate::serialization::ClientAttachInfo;
 use crate::serialization::CompressionMode;
 use crate::serialization::Event;
 use crate::serialization::RecvType;
@@ -82,6 +83,7 @@ use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::TileCacheConfig;
 use crate::serialization::VideoCodec;
+use crate::serialization::decide_tile_cache_resume;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle as WprsRectangle;
 use crate::serialization::wayland::BufferAssignment;
@@ -147,6 +149,7 @@ use crate::server::smithay_handlers::get_surface_z_order;
 use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::touch::ServerTouchState;
 use crate::systemd;
+use crate::time::BootTime;
 #[cfg(feature = "av1")]
 use crate::video::tracker::PendingVideoRefresh;
 
@@ -1420,7 +1423,6 @@ impl WprsServerState {
         if let Some(in_flight) = &mut self.encode_in_flight {
             in_flight.discard_shadow = true;
         }
-        self.clear_tile_cache();
         let Some(mut session) = self.session.take() else {
             return;
         };
@@ -1462,7 +1464,7 @@ impl WprsServerState {
     }
 
     #[instrument(skip_all, level = "debug")]
-    pub(crate) fn check_client_stall(&mut self, now: Instant) -> bool {
+    pub(crate) fn check_client_stall(&mut self, now: BootTime) -> bool {
         let Some(session) = self.active_session() else {
             return false;
         };
@@ -2392,8 +2394,8 @@ impl WprsServerState {
         }
     }
 
-    #[instrument(skip_all, level = "debug")]
-    fn handle_connect(&mut self, conn_id: u64) -> Result<()> {
+    #[instrument(skip(self), level = "debug")]
+    fn handle_connect(&mut self, conn_id: u64, attach_info: ClientAttachInfo) -> Result<()> {
         let old_outputs: Vec<_> = self.outputs.drain().collect();
         // Clear all previous-session `output_ids` unconditionally (including IDs
         // recorded by `OutputsChanged` before `OutputEvent::New` arrived), and
@@ -2429,24 +2431,71 @@ impl WprsServerState {
             self.reset_input_state(Vec::new(), Vec::new(), None, ServerTouchState::default());
         }
         self.reset_dnd_state();
+        let server_codecs = crate::video::supported_video_codecs();
+        let negotiated_video_codecs: Vec<VideoCodec> = attach_info
+            .supported_video_codecs
+            .iter()
+            .copied()
+            .filter(|codec| server_codecs.contains(codec))
+            .collect();
+        let peer_supports_av1 = negotiated_video_codecs.contains(&VideoCodec::Av1);
         self.session = Some(ClientSession::new(
             conn_id,
-            Instant::now(),
+            BootTime::now(),
             self.adaptive_hybrid.clone(),
             CompressionMode::Lossless,
             self.worker_count,
             self.resolve_base_framerate_hz(),
-            false,
+            peer_supports_av1,
         ));
         self.notify_systemd_status(systemd::STATUS_ATTACHED);
-        self.invalidate_all_shadows();
-        self.reconfigure_tile_cache(TileCacheConfig::DISABLED);
+        if let Some(in_flight) = &mut self.encode_in_flight {
+            in_flight.discard_shadow = true;
+        }
+
+        let target_tile_cache = attach_info.tile_cache_l2.clamped();
+        let has_live_cache = self.encode_in_flight.is_none()
+            && self
+                .tile_cache
+                .as_ref()
+                .is_some_and(|c| c.is_enabled() && !c.is_reset_pending());
+        let tile_cache_resumed = decide_tile_cache_resume(
+            has_live_cache,
+            self.tile_cache_config,
+            target_tile_cache,
+            self.tile_cache_session_id,
+            self.tile_cache_committed_seq,
+            attach_info.cache_resume,
+        );
+        if tile_cache_resumed {
+            self.tile_cache_last_connect_resumed = true;
+            let occupied_slots = self
+                .tile_cache
+                .as_ref()
+                .map_or(0, filtering::ServerTileCache::occupied_slots);
+            info!(
+                conn_id,
+                committed_seq = self.tile_cache_committed_seq,
+                occupied_slots,
+                "Resumed warm RAM tile cache on client reconnect.",
+            );
+        } else {
+            self.reset_tile_cache_session_for_cold_connect(target_tile_cache);
+            debug!(
+                conn_id,
+                ?target_tile_cache,
+                client_resume_seq = attach_info.cache_resume.last_applied_seq,
+                "Starting cold RAM tile cache session for attached client.",
+            );
+        }
 
         self.serializer
             .writer()
             .send(SendType::Object(Request::Capabilities(Capabilities {
                 xwayland: self.xwayland_enabled,
-                supported_video_codecs: crate::video::supported_video_codecs(),
+                tile_cache_session_id: self.tile_cache_session_id,
+                tile_cache_resumed,
+                supported_video_codecs: negotiated_video_codecs,
             })));
 
         let toplevel_surfaces: Vec<WlSurface> = self
@@ -3085,29 +3134,9 @@ impl WprsServerState {
     }
 
     #[instrument(skip(self), level = "debug")]
-    fn handle_set_supported_video_codecs(&mut self, codecs: Vec<VideoCodec>) -> Result<()> {
-        let server_codecs = crate::video::supported_video_codecs();
-        let peer_supports_av1 =
-            codecs.contains(&VideoCodec::Av1) && server_codecs.contains(&VideoCodec::Av1);
-        info!(
-            peer_supports_av1,
-            ?codecs,
-            "Client advertised supported video codecs."
-        );
-        self.session_mut().peer_supports_av1 = peer_supports_av1;
-        if !peer_supports_av1 {
-            self.session_mut().drop_all_video_encoders();
-            if let Some(in_flight) = &mut self.encode_in_flight {
-                in_flight.mark_discard_video_encoder();
-            }
-        }
-        Ok(())
-    }
-
-    #[instrument(skip(self), level = "debug")]
     pub fn handle_event(&mut self, conn_id: u64, event: RecvType<Event>) {
         match event {
-            RecvType::Connected => {
+            RecvType::Connected(_) => {
                 if !self.serializer.activate_connection(conn_id) {
                     debug!("ignoring Connected from already-disconnected session {conn_id}");
                     return;
@@ -3131,12 +3160,12 @@ impl WprsServerState {
                     session.conn_id, conn_id,
                     "active serializer connection ID diverged from ClientSession"
                 );
-                session.heartbeat.on_activity(Instant::now());
+                session.heartbeat.on_activity(BootTime::now());
             },
         }
 
         match event {
-            RecvType::Connected => self.handle_connect(conn_id),
+            RecvType::Connected(attach_info) => self.handle_connect(conn_id, attach_info),
             RecvType::Disconnected => unreachable!("handled above"),
             RecvType::Object(Event::Toplevel(toplevel)) => self.handle_toplevel(toplevel),
             RecvType::Object(Event::Popup(popup)) => self.handle_popup(popup),
@@ -3179,9 +3208,6 @@ impl WprsServerState {
             },
             RecvType::Object(Event::SetTileCacheConfig(config)) => {
                 self.handle_set_tile_cache_config(config)
-            },
-            RecvType::Object(Event::SetSupportedVideoCodecs(codecs)) => {
-                self.handle_set_supported_video_codecs(codecs)
             },
             RecvType::RawBuffer(_) | RecvType::VideoFrame(_) => unreachable!(),
         }

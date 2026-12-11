@@ -332,6 +332,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: two_tiles.tile_rects.clone(),
             },
             tiles: rx_short,
@@ -358,6 +359,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![],
             },
             // Non-incremental covering only half the frame.
@@ -369,6 +371,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -385,6 +388,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![
                     TileRect {
                         x: 0,
@@ -409,6 +413,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![TileRect {
                     x: 32,
                     y: 0,
@@ -432,12 +437,38 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                     h: 56,
                 }],
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
                     w: 64,
                     h: 64,
                 }],
+            },
+            // Excessive tile count (`5 > 2 * 2`).
+            RawBufferHeader {
+                frame_seq: 0,
+                client: ClientId(1),
+                surface: WlSurfaceId(1),
+                metadata: BufferMetadata {
+                    width: 2,
+                    height: 2,
+                    stride: 8,
+                    format: BufferFormat::Xrgb8888,
+                },
+                incremental: true,
+                copy_rects: Vec::new(),
+                reset_tile_cache: None,
+                cache_seq: 0,
+                tile_rects: vec![
+                    TileRect {
+                        x: 0,
+                        y: 0,
+                        w: 1,
+                        h: 1,
+                    };
+                    5
+                ],
             },
         ];
         for bad_header in bad_headers {

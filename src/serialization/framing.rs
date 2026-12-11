@@ -1184,6 +1184,10 @@ pub struct RawBufferHeader {
     /// to `cfg` (subject to `wprsc`'s configured local cap) before decoding any
     /// tiles in this frame.
     pub reset_tile_cache: Option<TileCacheConfig>,
+    /// Monotonic tile-cache sequence number assigned by `wprsd` to each frame
+    /// that participates in the active RAM tile-cache session (`0` when the
+    /// tile cache is disabled or untracked).
+    pub cache_seq: u64,
     pub tile_rects: Vec<TileRect>,
 }
 
@@ -1191,8 +1195,11 @@ const RAW_BUFFER_HEADER_LEN: usize = 42;
 const HEADER_FLAG_INCREMENTAL: u8 = 0x01;
 const HEADER_FLAG_COPY_RECTS: u8 = 0x02;
 const HEADER_FLAG_RESET_TILE_CACHE: u8 = 0x04;
-const HEADER_FLAGS_VALID: u8 =
-    HEADER_FLAG_INCREMENTAL | HEADER_FLAG_COPY_RECTS | HEADER_FLAG_RESET_TILE_CACHE;
+const HEADER_FLAG_CACHE_SEQ: u8 = 0x08;
+const HEADER_FLAGS_VALID: u8 = HEADER_FLAG_INCREMENTAL
+    | HEADER_FLAG_COPY_RECTS
+    | HEADER_FLAG_RESET_TILE_CACHE
+    | HEADER_FLAG_CACHE_SEQ;
 
 impl RawBufferHeader {
     /// Validates buffer metadata, `CopyRect` invariants, `TileCacheConfig`
@@ -1233,6 +1240,9 @@ impl Framed for RawBufferHeader {
         if self.reset_tile_cache.is_some() {
             flags |= HEADER_FLAG_RESET_TILE_CACHE;
         }
+        if self.cache_seq != 0 {
+            flags |= HEADER_FLAG_CACHE_SEQ;
+        }
         write_fixed::<RAW_BUFFER_HEADER_LEN, _>(stream, |cur| {
             FrameHeaderPrefix::put(
                 self.frame_seq,
@@ -1256,6 +1266,9 @@ impl Framed for RawBufferHeader {
         if let Some(cfg) = self.reset_tile_cache {
             write_fixed::<{ TileCacheConfig::WIRE_LEN }, _>(stream, |cur| cfg.put_to(cur))
                 .location(loc!())?;
+        }
+        if self.cache_seq != 0 {
+            write_fixed::<8, _>(stream, |cur| cur.put_u64(self.cache_seq)).location(loc!())?;
         }
         for &rect in &self.tile_rects {
             rect.write_framed(stream).location(loc!())?;
@@ -1311,6 +1324,15 @@ impl Framed for RawBufferHeader {
         } else {
             None
         };
+        let cache_seq = if (flags & HEADER_FLAG_CACHE_SEQ) != 0 {
+            let seq = read_fixed::<8, _, _>(stream, |cur| Ok(cur.get_u64())).location(loc!())?;
+            if seq == 0 {
+                bail!("invalid RawBufferHeader cache_seq: 0 with HEADER_FLAG_CACHE_SEQ set");
+            }
+            seq
+        } else {
+            0
+        };
         let mut tile_rects = Vec::with_capacity(n_tiles.min(1024));
         for _ in 0..n_tiles {
             let (rect, _) = TileRect::read_framed(stream).location(loc!())?;
@@ -1326,6 +1348,7 @@ impl Framed for RawBufferHeader {
             incremental,
             copy_rects,
             reset_tile_cache,
+            cache_seq,
             tile_rects,
         })
     }

@@ -127,7 +127,7 @@ use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
 use crate::serialization::TileCacheConfig;
-use crate::serialization::VideoCodec;
+use crate::serialization::TileCacheResumeToken;
 use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::DEFAULT_TILE_CACHE_L1_BYTES;
 use crate::serialization::framing::TileRect;
@@ -174,6 +174,7 @@ use crate::serialization::wayland::normalize_alpha_multiplier;
 use crate::serialization::wayland::normalize_blur_region;
 use crate::sharding_compression::ShardingDecompressor;
 use crate::sharding_compression::default_worker_count;
+use crate::time::BootTime;
 
 mod alpha_modifier;
 mod background_effect;
@@ -333,8 +334,6 @@ pub struct ClientOptions {
     pub compression_mode: CompressionMode,
     pub tile_cache_l1_bytes: usize,
     pub tile_cache_l2: TileCacheConfig,
-    /// Video codecs the client advertises as decodable to `wprsd`.
-    pub supported_video_codecs: Vec<VideoCodec>,
 }
 
 impl Default for ClientOptions {
@@ -344,7 +343,6 @@ impl Default for ClientOptions {
             compression_mode: CompressionMode::default(),
             tile_cache_l1_bytes: DEFAULT_TILE_CACHE_L1_BYTES,
             tile_cache_l2: TileCacheConfig::DEFAULT,
-            supported_video_codecs: crate::video::supported_video_codecs(),
         }
     }
 }
@@ -1334,22 +1332,29 @@ pub(crate) struct ClientHeartbeatState {
     stale_input_threshold: Duration,
     stall_timeout: Duration,
     next_seq: u64,
-    oldest_unacked_sent_at: Option<Instant>,
+    last_server_activity_at: BootTime,
+    oldest_unacked_sent_at: Option<BootTime>,
     input_stalled_logged: bool,
 }
 
 impl ClientHeartbeatState {
-    pub(crate) fn new(stale_input_threshold: Duration, stall_timeout: Duration) -> Self {
+    pub(crate) fn new(
+        stale_input_threshold: Duration,
+        stall_timeout: Duration,
+        now: BootTime,
+    ) -> Self {
         Self {
             stale_input_threshold,
             stall_timeout,
             next_seq: 1,
+            last_server_activity_at: now,
             oldest_unacked_sent_at: None,
             input_stalled_logged: false,
         }
     }
 
-    pub(crate) fn on_server_activity(&mut self) {
+    pub(crate) fn on_server_activity(&mut self, now: BootTime) {
+        self.last_server_activity_at = now;
         self.oldest_unacked_sent_at = None;
         if self.input_stalled_logged {
             info!("Link to wprsd recovered; resuming input forwarding.");
@@ -1357,19 +1362,24 @@ impl ClientHeartbeatState {
         }
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self, now: BootTime) {
         self.next_seq = 1;
+        self.last_server_activity_at = now;
         self.oldest_unacked_sent_at = None;
         self.input_stalled_logged = false;
     }
 
-    pub(crate) fn is_input_stalled(&mut self, now: Instant) -> bool {
-        let stalled = self.oldest_unacked_sent_at.is_some_and(|sent_at| {
+    pub(crate) fn is_input_stalled(&mut self, now: BootTime) -> bool {
+        let unacked_stalled = self.oldest_unacked_sent_at.is_some_and(|sent_at| {
             now.saturating_duration_since(sent_at) >= self.stale_input_threshold
         });
+        let silence_timed_out =
+            now.saturating_duration_since(self.last_server_activity_at) >= self.stall_timeout;
+        let stalled = unacked_stalled || silence_timed_out;
         if stalled && !self.input_stalled_logged {
             warn!(
                 unacked_for = ?self.oldest_unacked_sent_at.map(|t| now.saturating_duration_since(t)),
+                silent_for = ?now.saturating_duration_since(self.last_server_activity_at),
                 "Link to wprsd appears stalled; suppressing new keyboard and pointer input until server responds.",
             );
             self.input_stalled_logged = true;
@@ -1377,7 +1387,10 @@ impl ClientHeartbeatState {
         stalled
     }
 
-    fn on_tick(&mut self, now: Instant) -> ClientHeartbeatTick {
+    fn on_tick(&mut self, now: BootTime) -> ClientHeartbeatTick {
+        if now.saturating_duration_since(self.last_server_activity_at) >= self.stall_timeout {
+            return ClientHeartbeatTick::TimedOut;
+        }
         if let Some(sent_at) = self.oldest_unacked_sent_at
             && now.saturating_duration_since(sent_at) >= self.stall_timeout
         {
@@ -1486,7 +1499,10 @@ pub struct WprsClientState {
     pub(crate) transport_driver: Option<ClientTransportDriver>,
     pub(crate) compression_mode: CompressionMode,
     pub(crate) tile_cache_l2: TileCacheConfig,
-    pub(crate) supported_video_codecs: Vec<VideoCodec>,
+    pub(crate) tile_cache_session_id: [u8; 16],
+    pub(crate) last_applied_cache_seq: u64,
+    pub(crate) tile_cache_dirty: bool,
+    pub(crate) last_connect_tile_cache_resumed: bool,
 
     // Declared after `serializer` and `remote_display` (and ahead of
     // `_host_registry_teardown`) so the active socket shuts down and all
@@ -1555,6 +1571,7 @@ impl WprsClientState {
             heartbeat: ClientHeartbeatState::new(
                 constants::STALE_INPUT_THRESHOLD,
                 constants::STALL_TIMEOUT,
+                BootTime::now(),
             ),
             session_locked: false,
             transport_closed: !initially_connected,
@@ -1562,7 +1579,10 @@ impl WprsClientState {
             transport_driver: None,
             compression_mode: options.compression_mode,
             tile_cache_l2: options.tile_cache_l2,
-            supported_video_codecs: options.supported_video_codecs,
+            tile_cache_session_id: [0u8; 16],
+            last_applied_cache_seq: 0,
+            tile_cache_dirty: false,
+            last_connect_tile_cache_resumed: false,
             decode_pipeline,
             _host_registry_teardown: host_registry_teardown,
         };
@@ -1582,12 +1602,6 @@ impl WprsClientState {
                 .writer()
                 .send(SendType::Object(Event::SetTileCacheConfig(
                     state.tile_cache_l2,
-                )));
-            state
-                .serializer
-                .writer()
-                .send(SendType::Object(Event::SetSupportedVideoCodecs(
-                    state.supported_video_codecs.clone(),
                 )));
         }
         Ok(state)
@@ -1642,18 +1656,46 @@ impl WprsClientState {
     }
 
     pub(crate) fn record_server_activity(&mut self) {
-        self.heartbeat.on_server_activity();
+        let now = BootTime::now();
+        self.heartbeat.on_server_activity(now);
         if let Some(driver) = self.transport_driver.as_mut() {
-            driver.on_server_message(Instant::now());
+            driver.on_server_message(now);
         }
     }
 
-    pub(crate) fn is_input_stalled(&mut self, now: Instant) -> bool {
+    pub(crate) fn is_input_stalled(&mut self, now: BootTime) -> bool {
         self.heartbeat.is_input_stalled(now)
     }
 
-    pub(crate) fn is_input_suppressed(&mut self, now: Instant) -> bool {
+    pub(crate) fn is_input_suppressed(&mut self, now: BootTime) -> bool {
         self.is_session_locked() || self.is_input_stalled(now)
+    }
+
+    /// Returns the 24-byte tile-cache resume token advertising `wprsc`'s
+    /// current quiescent L2 tile-cache state, or [`TileCacheResumeToken::NONE`]
+    /// if the cache is disabled, empty, dirty, or has an in-flight decode.
+    #[inline]
+    pub fn tile_cache_resume_token(&self) -> TileCacheResumeToken {
+        if !self.decode_pipeline.is_in_flight()
+            && !self.tile_cache_dirty
+            && self.tile_cache_l2.clamped().is_enabled()
+            && self.tile_cache_session_id != [0u8; 16]
+            && self.last_applied_cache_seq > 0
+        {
+            TileCacheResumeToken {
+                session_id: self.tile_cache_session_id,
+                last_applied_seq: self.last_applied_cache_seq,
+            }
+        } else {
+            TileCacheResumeToken::NONE
+        }
+    }
+
+    /// Returns whether the most recent `Request::Capabilities` confirmed a warm
+    /// RAM tile-cache resume.
+    #[inline]
+    pub fn last_connect_tile_cache_resumed(&self) -> bool {
+        self.last_connect_tile_cache_resumed
     }
 
     /// Returns whether the host desktop session is currently locked.
@@ -1740,13 +1782,13 @@ impl WprsClientState {
     }
 
     #[instrument(skip(self), level = "debug")]
-    pub fn handle_heartbeat_tick(&mut self, now: Instant) -> HeartbeatTickAction {
+    pub fn handle_heartbeat_tick(&mut self, now: BootTime) -> HeartbeatTickAction {
         if self.transport_closed {
             return HeartbeatTickAction::Continue;
         }
         match self.heartbeat.on_tick(now) {
             ClientHeartbeatTick::SendHeartbeat(seq) => {
-                self.poll_withheld_frames(now);
+                self.poll_withheld_frames(Instant::now());
                 if self.is_input_stalled(now) {
                     self.cancel_all_pointer_gestures();
                     self.cancel_all_touches();
@@ -3425,9 +3467,6 @@ impl WprsClientState {
         writer.send(SendType::Object(Event::SetTileCacheConfig(
             self.tile_cache_l2,
         )));
-        writer.send(SendType::Object(Event::SetSupportedVideoCodecs(
-            self.supported_video_codecs.clone(),
-        )));
         if self.session_locked {
             writer.send(SendType::Object(Event::SessionLocked(true)));
         }
@@ -3509,9 +3548,22 @@ impl WprsClientState {
         self.serializer.disconnect_active_connection();
         self.serializer = Serializer::new_disconnected_client();
         self.transport_closed = true;
-        self.heartbeat.reset();
+        self.heartbeat.reset(BootTime::now());
 
-        self.decode_pipeline.reset_session().log_and_ignore(loc!());
+        let preserve_tile_cache = reason.should_reconnect()
+            && !self.decode_pipeline.is_in_flight()
+            && !self.tile_cache_dirty
+            && self.tile_cache_l2.clamped().is_enabled()
+            && self.tile_cache_session_id != [0u8; 16]
+            && self.last_applied_cache_seq > 0;
+        if !preserve_tile_cache {
+            self.tile_cache_session_id = [0u8; 16];
+            self.last_applied_cache_seq = 0;
+            self.tile_cache_dirty = true;
+        }
+        self.decode_pipeline
+            .reset_session(preserve_tile_cache)
+            .log_and_ignore(loc!());
         self.pipe_pump.cancel_all(false);
         self.capabilities.clear();
 
@@ -3562,7 +3614,7 @@ impl WprsClientState {
         self.serializer = serializer;
         self.last_disconnect_reason = None;
         self.transport_closed = false;
-        self.heartbeat.reset();
+        self.heartbeat.reset(BootTime::now());
         self.send_initial_session_state();
     }
 }
