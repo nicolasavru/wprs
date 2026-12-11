@@ -191,7 +191,9 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
     let widths: Vec<usize> = if cfg!(miri) {
         vec![1, 7, 16, 17, 33]
     } else {
-        (1..=65).chain([127, 128, 129, 255, 256, 300]).collect()
+        (1..=65)
+            .chain([127, 128, 129, 192, 205, 255, 256, 300])
+            .collect()
     };
     for tw in widths {
         let row_b = tw * 3;
@@ -325,21 +327,23 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
                 "[{tier_name}] unpack varying alpha tw={tw} stream={stream}"
             );
 
-            dst.fill(Vec4u8(0, 0, 0, 0));
-            // SAFETY: `aligned_off` aligns `dst` to 64 bytes >= `STREAM_ALIGN`.
-            unsafe {
-                if stream && K::STREAM_ALIGN > 1 {
-                    kernel.subgreen_bgr3_to_bgra::<true, true>(&bgr0_a, &[], 0x7E, dst);
-                } else {
-                    kernel.subgreen_bgr3_to_bgra::<false, true>(&bgr0_a, &[], 0x7E, dst);
+            for ca in [0x00u8, 0x7E, 0xFF] {
+                dst.fill(Vec4u8(0, 0, 0, 0));
+                // SAFETY: `aligned_off` aligns `dst` to 64 bytes >= `STREAM_ALIGN`.
+                unsafe {
+                    if stream && K::STREAM_ALIGN > 1 {
+                        kernel.subgreen_bgr3_to_bgra::<true, true>(&bgr0_a, &[], ca, dst);
+                    } else {
+                        kernel.subgreen_bgr3_to_bgra::<false, true>(&bgr0_a, &[], ca, dst);
+                    }
                 }
-            }
-            for (got, exp) in dst.iter().zip(&raw0) {
-                assert_eq!(
-                    *got,
-                    Vec4u8(exp.0, exp.1, exp.2, 0x7E),
-                    "[{tier_name}] unpack const alpha tw={tw}"
-                );
+                for (got, exp) in dst.iter().zip(&raw0) {
+                    assert_eq!(
+                        *got,
+                        Vec4u8(exp.0, exp.1, exp.2, ca),
+                        "[{tier_name}] unpack const alpha {ca:#04x} tw={tw}"
+                    );
+                }
             }
 
             // Splat row
@@ -382,6 +386,62 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
             );
         }
     }
+    // Verify `row_sub3_inverse` on arbitrary (including non-multiple-of-3) byte
+    // lengths across `0..=65` and the `192 B` / `48 B` AVX-512 loop boundaries.
+    let inv_lens: Vec<usize> = if cfg!(miri) {
+        vec![0, 1, 2, 3, 7, 15, 16, 17, 48, 65]
+    } else {
+        (0..=65usize)
+            .chain([
+                191, 192, 193, 194, 195, 239, 240, 241, 242, 383, 384, 385, 431, 432, 433,
+            ])
+            .collect()
+    };
+    for len in inv_lens {
+        let src: Vec<u8> = (0..len)
+            .map(|j| ((j * 37 + len * 13 + 7) & 0xFF) as u8)
+            .collect();
+        let (mut dst_s, mut dst_a) = (vec![0xAAu8; len], vec![0xAAu8; len]);
+        ScalarKernel.row_sub3_inverse(&src, &mut dst_s);
+        kernel.row_sub3_inverse(&src, &mut dst_a);
+        assert_eq!(dst_a, dst_s, "[{tier_name}] row_sub3_inverse len={len}");
+    }
+
+    // Adversarial `bgra_to_subgreen_bgr3` boundary cases across `64 px`
+    // (`192 B`), `16 px` (`48 B`), and `< 16 px` tails: extreme `0x00`/`0xFF`/
+    // `0x80` wraparound and zero-RGB + non-zero-alpha leak probes.
+    let adv_widths: &[usize] = if cfg!(miri) {
+        &[16, 48, 64]
+    } else {
+        &[16, 48, 64, 85, 128, 192, 205]
+    };
+    for &tw in adv_widths {
+        let row_b = tw * 3;
+        let wrap: Vec<Vec4u8> = (0..tw)
+            .map(|i| match i % 4 {
+                0 => Vec4u8(0x00, 0xFF, 0x01, 0xFE),
+                1 => Vec4u8(0xFF, 0x00, 0x80, 0x7F),
+                2 => Vec4u8(0x7F, 0x80, 0x00, 0xFF),
+                _ => Vec4u8(0x00, 0x00, 0x00, ((i * 29 + 0xA5) & 0xFF) as u8 | 1),
+            })
+            .collect();
+        let pw = wrap.as_ptr();
+        // SAFETY: `wrap` outlives `bpw`.
+        let bpw = unsafe { BufferPointer::new(&pw, tw) };
+        let (mut bgr_s, mut bgr_a, mut bgr_noa) = (
+            vec![0xCCu8; row_b],
+            vec![0xCCu8; row_b],
+            vec![0xCCu8; row_b],
+        );
+        let (mut alp_s, mut alp_a) = (vec![0xDDu8; tw], vec![0xDDu8; tw]);
+        ScalarKernel.bgra_to_subgreen_bgr3::<true>(bpw, &mut bgr_s, &mut alp_s);
+        kernel.bgra_to_subgreen_bgr3::<true>(bpw, &mut bgr_a, &mut alp_a);
+        kernel.bgra_to_subgreen_bgr3::<false>(bpw, &mut bgr_noa, &mut []);
+        assert_eq!(bgr_a, bgr_s, "[{tier_name}] adv subgreen<true> tw={tw}");
+        assert_eq!(alp_a, alp_s, "[{tier_name}] adv alpha<true> tw={tw}");
+        assert_eq!(bgr_noa, bgr_s, "[{tier_name}] adv subgreen<false> tw={tw}");
+    }
+
     // `i8::MIN` (`0x80` = `-128`) unsigned abs must equal `128` across all backends.
     let min_bytes = [0x80u8; 73];
     assert_eq!(
@@ -451,16 +511,44 @@ fn test_x86_tier_detection_and_pruning() {
     assert!(!supported.is_empty());
 
     let mut expected_labels = Vec::new();
-    #[cfg(all(not(target_feature = "ssse3"), not(target_feature = "avx2")))]
+    #[cfg(all(
+        not(target_feature = "ssse3"),
+        not(target_feature = "avx2"),
+        not(all(
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512vbmi",
+        )),
+    ))]
     expected_labels.push("scalar");
 
-    #[cfg(not(target_feature = "avx2"))]
+    #[cfg(all(
+        not(target_feature = "avx2"),
+        not(all(
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512vbmi",
+        )),
+    ))]
     if std::arch::is_x86_feature_detected!("ssse3") {
         expected_labels.push("ssse3");
     }
 
+    #[cfg(not(all(
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512vbmi",
+    )))]
     if std::arch::is_x86_feature_detected!("avx2") {
         expected_labels.push("avx2");
+    }
+
+    if std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+        && std::arch::is_x86_feature_detected!("avx512vbmi")
+    {
+        expected_labels.push("avx512");
     }
 
     let got_labels: Vec<&str> = supported.iter().map(|t| t.label()).collect();
@@ -471,7 +559,11 @@ fn test_x86_tier_detection_and_pruning() {
     // Second call exercises the relaxed-atomic cache fast path.
     assert_eq!(arch::X86Tier::detect(), detected);
 
-    #[cfg(target_feature = "avx2")]
+    #[cfg(all(
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512vbmi",
+    ))]
     assert_eq!(std::mem::size_of::<arch::X86Tier>(), 0);
 }
 
