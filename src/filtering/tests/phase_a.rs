@@ -66,6 +66,7 @@ use crate::filtering::phase_a::plan_incremental_scan;
 use crate::filtering::phase_a::sub_band_idx_for_rect;
 use crate::filtering::phase_a::tile_quadrants;
 use crate::filtering::phase_a::zero_shadow_row_padding;
+use crate::filtering::scroll;
 use crate::filtering::tile_cache;
 use crate::filtering::tile_hash;
 use crate::filtering::tile_hash::RectScanMeta;
@@ -2220,6 +2221,317 @@ fn test_half_dram_hash_screening_correctness_and_invalidation() {
     assert_eq!(res.dirty_tiles.len(), 1);
     assert_eq!(sh.valid_band_count(), 0);
     assert_eq!(sh.pixels(), f_edit.as_slice());
+}
+
+#[test]
+fn test_zero_shadow_read_full_band_overwrite() {
+    let mut comp_1t = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+    let mut comp_mt = ShardingCompressor::new(
+        NonZeroUsize::new(if cfg!(miri) { 1 } else { 4 }).unwrap(),
+        1,
+    )
+    .unwrap();
+    let mut decomp =
+        ShardingDecompressor::new(NonZeroUsize::new(if cfg!(miri) { 1 } else { 2 }).unwrap())
+            .unwrap();
+
+    // Non-multiple-of-128 width (`n_strips >= 4`) and height covering 2
+    // full 128-row bands plus a trailing short bottom band (`ch = 36 >= 32`)
+    // that exercises Tier-0 trailing-band candidate propagation.
+    let w = if cfg!(miri) { 900usize } else { 1313usize };
+    let h = 2 * SUBTILE_H + 36;
+    let stride = w * 4;
+    let len = h * stride;
+    let n_qy = h.div_ceil(SUBTILE_H);
+    assert!(scroll::strip_count(w) >= 4);
+
+    let make_frame = |seed: u32, has_alpha: bool| -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        for y in 0..h {
+            for x in 0..w {
+                let off = y * stride + x * 4;
+                let v = (x as u32)
+                    .wrapping_mul(2654435761)
+                    .wrapping_add((y as u32).wrapping_mul(2246822519))
+                    .wrapping_add(seed.wrapping_mul(3266489917));
+                buf[off] = (v & 0xFF) as u8;
+                buf[off + 1] = ((v >> 8) & 0xFF) as u8;
+                buf[off + 2] = ((v >> 16) & 0xFF) as u8;
+                buf[off + 3] = if has_alpha {
+                    if (x + y) % 13 == 0 { 0x80 } else { 0xFF }
+                } else {
+                    ((v >> 24) & 0xFF) as u8
+                };
+            }
+        }
+        buf
+    };
+
+    let decode_frame =
+        |wire: &[u8], out: &mut [u8], cli: &mut ClientTileCache, dec: &mut ShardingDecompressor| {
+            if wire.is_empty() {
+                return;
+            }
+            let mut rx = None;
+            let mut cursor = wire;
+            CompressedTileStream::read_from_stream(&mut cursor, |s| {
+                rx = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let val = ValidatedTileStream::new(rx.unwrap()).unwrap();
+            if !val.copy_rects().is_empty() {
+                apply_copy_rects_in_place(out, stride, val.copy_rects());
+            }
+            decompress_and_unfilter_streaming(val, dec, out, Some(cli)).unwrap();
+        };
+
+    let assert_pixels_equal = |got: &[u8], want: &[u8], has_alpha: bool, label: &str| {
+        if has_alpha {
+            assert_eq!(got, want, "{label}: Argb pixel mismatch");
+        } else {
+            for (i, (g, e)) in got
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(want.as_chunks::<4>().0.iter())
+                .enumerate()
+            {
+                assert_eq!(g[..3], e[..3], "{label}: Xrgb RGB mismatch at px {i}");
+            }
+        }
+    };
+
+    let tier = arch::Tier::detect();
+    let formats: &[BufferFormat] = if cfg!(miri) {
+        &[BufferFormat::Argb8888]
+    } else {
+        &[BufferFormat::Xrgb8888, BufferFormat::Argb8888]
+    };
+
+    for &format in formats {
+        let has_alpha = format == BufferFormat::Argb8888;
+        let meta = BufferMetadata {
+            width: w as i32,
+            height: h as i32,
+            stride: stride as i32,
+            format,
+        };
+
+        let f0 = make_frame(1, has_alpha);
+
+        // Step 1: full-band overwrite across `x >= SUBTILE_W` (>= 80% of
+        // strips changed) while keeping sidebar column `qx = 0` identical
+        // (with garbage byte-3 perturbation on `Xrgb8888`).
+        let mut f1 = make_frame(2, has_alpha);
+        for y in 0..h {
+            let row = y * stride;
+            f1[row..row + SUBTILE_W * 4].copy_from_slice(&f0[row..row + SUBTILE_W * 4]);
+            if !has_alpha {
+                for x in 0..SUBTILE_W {
+                    f1[row + x * 4 + 3] ^= 0x5A;
+                }
+            }
+        }
+
+        // Step 2: thin 32px banner over band 0's Tier-0 probe row (`y = 32..64`).
+        let mut f2 = f1.clone();
+        for y in 32..64 {
+            for x in 0..w {
+                let off = y * stride + x * 4;
+                f2[off] ^= 0x3C;
+            }
+        }
+
+        // Step 3: 64px full-width banner straddling band 0/1 (`y = 96..160`).
+        let mut f3 = f2.clone();
+        for y in 96..160 {
+            for x in 0..w {
+                let off = y * stride + x * 4;
+                f3[off + 1] ^= 0x69;
+            }
+        }
+
+        // Step 4: 96px full-width banner straddling band 0/1 (`y = 80..176`,
+        // 48px in band 0 + 48px in band 1 -> still below 45% crop cap).
+        let mut f4 = f3.clone();
+        for y in 80..176 {
+            for x in 0..w {
+                let off = y * stride + x * 4;
+                f4[off + 2] ^= 0xA5;
+            }
+        }
+
+        // Step 5: 100%-replaced full redraw after invalidating `band_valid`
+        // (exercises `!was_valid` 100%-strip overwrite + `band_valid` recovery).
+        let f5 = make_frame(5, has_alpha);
+
+        // Step 6: identical to Step 5 (must emit 0 dirty tiles with valid bands).
+        let f6 = f5.clone();
+
+        // Step 7: horizontal scroll (`dx = 64, dy = 0`) producing non-empty
+        // `copy_rects` on the non-vertical path, which must suppress
+        // `full_cand_bands` so scrolled interior stays clean.
+        let mut f7 = make_frame(7, has_alpha);
+        for y in 0..h {
+            let row = y * stride;
+            f7[row + 64 * 4..row + w * 4].copy_from_slice(&f6[row..row + (w - 64) * 4]);
+        }
+
+        let mut run_seq = |enable_screening: bool, comp: &mut ShardingCompressor| {
+            let mut sh = ShadowBuffer::new();
+            let mut srv = ServerTileCache::new();
+            let mut cli = ClientTileCache::new();
+            let mut out = vec![0u8; len];
+
+            // Cold-fill `f0`.
+            let p0 = f0.as_ptr();
+            // SAFETY: `p0` points to `f0.len() == len` live bytes.
+            let bp0 = unsafe { BufferPointer::new(&p0, len) };
+            let mut st0 = None;
+            filter_and_compress_full_streaming(
+                bp0,
+                ClientId(1),
+                WlSurfaceId(1),
+                meta,
+                CompressionMode::Lossless,
+                Some(&mut sh),
+                Some(&mut srv),
+                comp,
+                |s| st0 = Some(s),
+            );
+            let mut w0 = Vec::new();
+            st0.unwrap().framed_write(&mut w0).unwrap();
+            decode_frame(&w0, &mut out, &mut cli, &mut decomp);
+            assert_pixels_equal(&out, &f0, has_alpha, "step 0 cold-fill");
+            assert_eq!(sh.valid_band_count(), n_qy);
+
+            let steps: [(&[u8], bool, &str); 7] = [
+                (&f1, false, "step 1 sidebar full overwrite"),
+                (&f2, false, "step 2 32px banner"),
+                (&f3, false, "step 3 64px straddling banner"),
+                (&f4, false, "step 4 96px straddling banner"),
+                (&f5, true, "step 5 !was_valid full redraw"),
+                (&f6, false, "step 6 clean post-recovery"),
+                (&f7, false, "step 7 horizontal scroll copy_rect"),
+            ];
+            let mut results = Vec::new();
+            for (frame, invalidate_before, label) in steps {
+                if invalidate_before {
+                    sh.quad_hashes.invalidate_y_range(0, h);
+                    assert_eq!(sh.valid_band_count(), 0);
+                }
+                let p = frame.as_ptr();
+                // SAFETY: `p` points to `frame.len() == len` live bytes.
+                let bp = unsafe { BufferPointer::new(&p, len) };
+                let mut st = None;
+                let res = filter_and_compress_incremental_streaming_impl(
+                    tier,
+                    bp,
+                    ClientId(1),
+                    WlSurfaceId(1),
+                    meta,
+                    CompressionMode::Lossless,
+                    None,
+                    &mut sh,
+                    None,
+                    FrameHints::default(),
+                    Some(&mut srv),
+                    comp,
+                    enable_screening,
+                    |s| st = Some(s),
+                );
+                let mut wire = Vec::new();
+                if let Some(s) = st {
+                    s.framed_write(&mut wire).unwrap();
+                }
+                decode_frame(&wire, &mut out, &mut cli, &mut decomp);
+                assert_pixels_equal(&out, frame, has_alpha, label);
+                if has_alpha {
+                    assert_eq!(sh.pixels(), frame, "{label}: shadow mismatch");
+                }
+                results.push((res, wire.len(), sh.valid_band_count(), out.clone()));
+            }
+            results
+        };
+
+        let plain_mt = run_seq(false, &mut comp_mt);
+        let scr_mt = run_seq(true, &mut comp_mt);
+
+        // Step 1: unchanged sidebar column `x < SUBTILE_W` stayed Clean,
+        // and all bands preserved `band_valid == true`.
+        assert!(
+            scr_mt[0]
+                .0
+                .dirty_tiles
+                .iter()
+                .all(|r| r.x >= SUBTILE_W as u32),
+            "{format:?}: unchanged sidebar column was marked dirty: {:?}",
+            scr_mt[0].0.dirty_tiles
+        );
+        assert_eq!(scr_mt[0].2, n_qy, "{format:?}: band_valid lost on step 1");
+
+        // Steps 2-4: thin banners must stay tightly cropped to their exact
+        // vertical extent (`32`, `64`, `96` px, never escalated to `128`/`256`
+        // full tiles) and match baseline wire length exactly.
+        for (idx, max_h) in [(1usize, 32u32), (2, 64), (3, 96)] {
+            assert!(
+                !scr_mt[idx].0.dirty_tiles.is_empty()
+                    && scr_mt[idx].0.dirty_tiles.iter().all(|r| r.h <= max_h),
+                "{format:?}: banner step {} lost tight crop: {:?}",
+                idx + 1,
+                scr_mt[idx].0.dirty_tiles
+            );
+            assert_eq!(
+                scr_mt[idx].0,
+                plain_mt[idx].0,
+                "{format:?}: banner step {} rects diverged from baseline",
+                idx + 1
+            );
+            assert_eq!(
+                scr_mt[idx].1,
+                plain_mt[idx].1,
+                "{format:?}: banner step {} wire bytes diverged from baseline",
+                idx + 1
+            );
+        }
+
+        // Step 5: `!was_valid` 100%-strip redraw recovered `band_valid == n_qy`.
+        assert_eq!(
+            scr_mt[4].2, n_qy,
+            "{format:?}: !was_valid full redraw did not recover all bands"
+        );
+        // Step 6: clean follow-up emitted 0 dirty tiles with valid bands.
+        assert!(scr_mt[5].0.dirty_tiles.is_empty());
+        assert_eq!(scr_mt[5].2, n_qy);
+
+        // Step 7: horizontal scroll emitted a non-empty CopyRect and did
+        // NOT falsely full-overwrite scrolled interior columns.
+        assert!(
+            !scr_mt[6].0.copy_rects.is_empty(),
+            "{format:?}: expected horizontal CopyRect on step 7"
+        );
+        assert_eq!(
+            scr_mt[6].0, plain_mt[6].0,
+            "{format:?}: horizontal scroll dirty_tiles diverged from baseline"
+        );
+
+        // Every step must match `enable_screening = false` decoded pixels.
+        for (i, (s, p)) in scr_mt.iter().zip(plain_mt.iter()).enumerate() {
+            assert_eq!(
+                s.3,
+                p.3,
+                "{format:?}: step {} decoded pixels diverged from baseline",
+                i + 1
+            );
+        }
+
+        // 1T vs MT bit-exact parity (outside Miri where comp_mt is 1T).
+        if !cfg!(miri) {
+            let scr_1t = run_seq(true, &mut comp_1t);
+            assert_eq!(scr_mt, scr_1t, "{format:?}: 1T vs MT parity mismatch");
+        }
+    }
 }
 
 #[test]

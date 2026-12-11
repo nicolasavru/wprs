@@ -335,7 +335,7 @@ macro_rules! impl_finish_active_row_band_aes {
                 if full_count == n_qx {
                     // SAFETY: Bounds validated above; every hasher slot is initialized.
                     unsafe {
-                        x86_aes::copy_and_absorb_band_rows::<HAS_ALPHA>(
+                        x86_aes::copy_and_absorb_band_rows::<HAS_ALPHA, false>(
                             key,
                             src_base,
                             ctx.shadow.as_mut_ptr(),
@@ -377,6 +377,7 @@ macro_rules! impl_finish_active_row_band_aes {
                             x86_aes::x86_absorb_one_hasher_row!(
                                 HAS_ALPHA,
                                 true,
+                                false,
                                 h,
                                 src_row_base.add(x_bytes),
                                 sh_row_base.add(x_bytes),
@@ -414,6 +415,7 @@ macro_rules! impl_finish_active_row_band_aes {
                             unsafe {
                                 x86_aes::x86_absorb_one_hasher_row!(
                                     HAS_ALPHA,
+                                    false,
                                     false,
                                     h,
                                     dst_chunk.as_ptr().cast::<u8>(),

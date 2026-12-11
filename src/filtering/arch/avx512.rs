@@ -1842,7 +1842,7 @@ unsafe fn diff_and_update_active_band_vaes<const HAS_ALPHA: bool>(
         if full_count == n_qx {
             // SAFETY: Bounds validated above; every hasher slot is initialized.
             unsafe {
-                x86_vaes::copy_and_absorb_band_rows::<HAS_ALPHA>(
+                x86_vaes::copy_and_absorb_band_rows::<HAS_ALPHA, false>(
                     key,
                     src_base,
                     ctx.shadow.as_mut_ptr(),
@@ -1883,6 +1883,7 @@ unsafe fn diff_and_update_active_band_vaes<const HAS_ALPHA: bool>(
                     x86_vaes::x86_vaes_absorb_one_hasher_row!(
                         HAS_ALPHA,
                         true,
+                        false,
                         h,
                         src_row_base.add(x_bytes),
                         sh_row_base.add(x_bytes),
@@ -1916,6 +1917,7 @@ unsafe fn diff_and_update_active_band_vaes<const HAS_ALPHA: bool>(
                     unsafe {
                         x86_vaes::x86_vaes_absorb_one_hasher_row!(
                             HAS_ALPHA,
+                            false,
                             false,
                             h,
                             dst_chunk.as_ptr().cast::<u8>(),

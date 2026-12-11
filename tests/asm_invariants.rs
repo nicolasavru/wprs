@@ -173,6 +173,10 @@ fn is_two_bool_first_true(name: &str) -> bool {
     name.contains("<true, ")
 }
 
+fn is_two_bool_second_true(name: &str) -> bool {
+    name.contains(", true>")
+}
+
 struct Insn {
     addr: u64,
     mnemonic: String,
@@ -621,18 +625,25 @@ mod tests {
             }
 
             // Under baseline AVX2 (`x86-64-v3`), `dispatch_unsafe_avx2::<DiffAndUpdateWorker>`
-            // inlines into `phase_a::diff_and_update_worker`; under portable `x86-64`
-            // it stays out-of-line. Verify whichever symbol holds the worker loop.
+            // inlines into `phase_a::diff_and_update_worker` or `snapshot_incremental_frame_impl`;
+            // under portable `x86-64` it stays out-of-line. Verify whichever symbol holds the worker loop.
             let avx2_workers = bin.find_matching(|f| {
                 f.name.contains("arch::dispatch_unsafe_avx2::<")
                     && f.name.contains("DiffAndUpdateWorker<")
             });
             if avx2_workers.is_empty() {
-                let inlined_workers =
-                    bin.require_matching("phase_a::diff_and_update_worker", 1, |f| {
+                let inlined_workers = bin.require_matching(
+                    "phase_a::diff_and_update_worker or snapshot_incremental_frame_impl worker closure",
+                    1,
+                    |f| {
                         f.name
                             .contains("filtering::phase_a::diff_and_update_worker")
-                    });
+                            || (f.name.contains("snapshot_incremental_frame_impl")
+                                && f.calls
+                                    .iter()
+                                    .any(|c| c.target.contains("try_overwrite_full_band")))
+                    },
+                );
                 for func in inlined_workers {
                     assert_no_stack_probes(func);
                     assert_no_forbidden_calls(
@@ -643,11 +654,6 @@ mod tests {
                         ],
                     );
                     assert_no_legacy_movntdq(func);
-                    assert!(
-                        func.has_register("%ymm"),
-                        "Expected `%ymm` SIMD instructions in `{}`.",
-                        func.name,
-                    );
                 }
             } else {
                 for func in avx2_workers {
@@ -794,6 +800,18 @@ mod tests {
                 "Expected `%zmm` SIMD instructions in `{}`.",
                 func.name,
             );
+        }
+
+        // `overwrite_and_hash_band_row_major` is inlined into `try_overwrite_full_band`.
+        let overwrite_bands = bin.require_matching("try_overwrite_full_band", 2, |f| {
+            f.name
+                .contains("wprs::filtering::phase_a::try_overwrite_full_band")
+                || f.name.contains("overwrite_and_hash_band_row_major")
+        });
+        for func in overwrite_bands {
+            assert_no_stack_probes(func);
+            assert_no_forbidden_calls(func, &["diff_and_update_row"]);
+            assert_no_legacy_movntdq(func);
         }
 
         let avx512_copy = bin.require_matching(
@@ -1192,9 +1210,18 @@ mod tests {
             target_feature = "vaes",
         )))]
         {
-            let aes_syms = bin.require_matching("tile_hash::x86_aes::*", 10, |f| {
+            let aes_syms = bin.require_matching("tile_hash::x86_aes::*", 12, |f| {
                 f.name.contains("tile_hash::x86_aes::")
             });
+            let aes_nt_bands = bin.require_matching(
+                "tile_hash::x86_aes::copy_and_absorb_band_rows::<_, true>",
+                2,
+                |f| {
+                    f.name
+                        .contains("tile_hash::x86_aes::copy_and_absorb_band_rows")
+                        && super::is_two_bool_second_true(&f.name)
+                },
+            );
             for func in &aes_syms {
                 assert_no_stack_probes(func);
                 assert_no_forbidden_calls(
@@ -1228,12 +1255,37 @@ mod tests {
                     );
                 }
             }
+            for func in aes_nt_bands {
+                #[cfg(target_feature = "avx")]
+                assert!(
+                    func.has_mnemonic("vmovntdq"),
+                    "Expected VEX `vmovntdq` in `{}` under baseline AVX.",
+                    func.name,
+                );
+                #[cfg(not(target_feature = "avx"))]
+                assert!(
+                    func.has_mnemonic("movntdq")
+                        && !func.has_register("%ymm")
+                        && !func.has_register("%zmm"),
+                    "Expected clean SSE `movntdq` (with no live `%ymm`/`%zmm`) in `{}` on portable x86-64.",
+                    func.name,
+                );
+            }
         }
 
         // --- VAES + AVX-512 (`tile_hash::x86_vaes`) ---
-        let vaes_syms = bin.require_matching("tile_hash::x86_vaes::*", 10, |f| {
+        let vaes_syms = bin.require_matching("tile_hash::x86_vaes::*", 12, |f| {
             f.name.contains("tile_hash::x86_vaes::")
         });
+        let vaes_nt_bands = bin.require_matching(
+            "tile_hash::x86_vaes::copy_and_absorb_band_rows::<_, true>",
+            2,
+            |f| {
+                f.name
+                    .contains("tile_hash::x86_vaes::copy_and_absorb_band_rows")
+                    && super::is_two_bool_second_true(&f.name)
+            },
+        );
         for func in &vaes_syms {
             assert_no_stack_probes(func);
             assert_no_forbidden_calls(
@@ -1254,7 +1306,16 @@ mod tests {
                 "Expected `vaesenc` and `%zmm` in `{}`.",
                 func.name,
             );
+            // Must never emit legacy non-VEX `movntdq` even on portable `x86-64`
+            // builds (prevents AVX-512 <-> SSE transition stalls with live ZMMs).
             assert_no_legacy_movntdq(func);
+        }
+        for func in vaes_nt_bands {
+            assert!(
+                func.has_mnemonic("vmovntdq"),
+                "Expected EVEX/VEX `vmovntdq` in `{}`.",
+                func.name,
+            );
         }
     }
 

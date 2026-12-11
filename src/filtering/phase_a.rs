@@ -297,6 +297,7 @@ pub(crate) struct PhaseAQuadHashes<'a> {
     pub(crate) sync: SyncQuadHashes<'a>,
     pub(crate) height: usize,
     pub(crate) dense_dirty_bands: u64,
+    pub(crate) full_cand_bands: u64,
 }
 
 /// Minimum shadow buffer size (bytes) eligible for dormant Zstd compression.
@@ -1941,7 +1942,7 @@ pub(crate) unsafe fn finish_active_row_band_2d_with<K: RowDiffKernel, const HAS_
                 // SAFETY: Every quadrant reached `bbox.full` on an earlier row
                 // and transitioned its hasher to `CopyAndAbsorb`.
                 unsafe {
-                    tile_hash::copy_and_absorb_band_rows::<HAS_ALPHA>(
+                    tile_hash::copy_and_absorb_band_rows::<HAS_ALPHA, false>(
                         scans.key(),
                         ctx.data,
                         ctx.shadow.as_mut_ptr(),
@@ -2417,6 +2418,166 @@ pub(crate) unsafe fn sync_band_quad_hashes<const HAS_ALPHA: bool>(
     true
 }
 
+/// Confirms in-worker that a Tier-0 full-overwrite candidate band `[ctx.y0,
+/// ctx.y1)` has near-full vertical and horizontal replacement before bypassing
+/// old-shadow pixel diffing.
+///
+/// Probes 4 evenly spaced rows (`ch/8`, `3*ch/8`, `5*ch/8`, `7*ch/8`) across
+/// `scroll::strip_count(ctx.src.width())` strips and requires at least `3` of
+/// `4` rows to have `>= 80%` strips changed when `was_valid` (`100%` when
+/// `!was_valid`), early-exiting on 3 hits or 2 misses. Any contiguous vertical
+/// span hitting 3 of those 4 rows exceeds `50% > CROP_MAX_AREA_PCT (45%)` of
+/// band height, preventing crop-loss wire bloat on horizontal banners or
+/// partial overlays.
+///
+/// # Safety
+/// `ctx.y0 < ctx.y1`, `ctx.src.width() * 4 <= ctx.stride`,
+/// `ctx.data.len() >= (ctx.y1 - 1) * ctx.stride + ctx.src.width() * 4`, and
+/// `ctx.shadow` must be initialized and readable (with no concurrent writes)
+/// over `[ctx.y0, ctx.y1)` across `ctx.src.width() * 4` bytes per row.
+#[inline(never)]
+unsafe fn confirm_full_overwrite_band<const HAS_ALPHA: bool>(
+    ctx: &ActiveRowBandCtx<'_>,
+    was_valid: bool,
+) -> bool {
+    let width = ctx.src.width();
+    let ch = ctx.y1 - ctx.y0;
+    if ch < 32 {
+        return false;
+    }
+    let n_strips = scroll::strip_count(width);
+    if n_strips < 4 {
+        return false;
+    }
+    let min_changed = if was_valid {
+        (n_strips * 4).div_ceil(5)
+    } else {
+        n_strips
+    };
+    let mask64 = if HAS_ALPHA {
+        u64::MAX
+    } else {
+        u64::from_ne_bytes([0xFF, 0xFF, 0xFF, 0, 0xFF, 0xFF, 0xFF, 0])
+    };
+    let probe_rys = [ch / 8, (3 * ch) / 8, (5 * ch) / 8, (7 * ch) / 8];
+    let mut hits = 0usize;
+    let mut misses = 0usize;
+    for &ry in &probe_rys {
+        let y = ctx.y0 + ry;
+        let row_off = y * ctx.stride + scroll::STRIP_START_X * 4;
+        // SAFETY: `ch >= 32` implies `ry < ch`, so `y < ctx.y1`;
+        // `scroll::strip_count`'s safety-usable invariant guarantees
+        // `STRIP_START_X + (n_strips - 1) * STRIP_STEP_X + STRIP_W <= width`,
+        // and caller guarantees `ctx.data` is readable through
+        // `(ctx.y1 - 1) * ctx.stride + width * 4`.
+        let row_curr = unsafe { ctx.data.ptr().add(row_off) };
+        // SAFETY: Same row bounds on initialized, exclusively owned `ctx.shadow`.
+        let row_prev = unsafe {
+            ctx.shadow
+                .row_ptr(y, scroll::STRIP_START_X * 4)
+                .cast_const()
+        };
+        let mut changed = 0usize;
+        for si in 0..n_strips {
+            let off_b = si * scroll::STRIP_STEP_X * 4;
+            let mut diff = 0u64;
+            for k in 0..(scroll::STRIP_W / 2) {
+                // SAFETY: `STRIP_W == 16` pixels (`64` bytes = `8 * 8` bytes),
+                // so `off_b + (k + 1) * 8 <= (width - STRIP_START_X) * 4`,
+                // keeping both 8-byte unaligned reads within row bounds.
+                let (c, p) = unsafe {
+                    (
+                        row_curr.add(off_b + k * 8).cast::<u64>().read_unaligned(),
+                        row_prev.add(off_b + k * 8).cast::<u64>().read_unaligned(),
+                    )
+                };
+                diff |= (c ^ p) & mask64;
+            }
+            if diff != 0 {
+                changed += 1;
+            }
+        }
+        if changed >= min_changed {
+            hits += 1;
+            if hits >= 3 {
+                return true;
+            }
+        } else {
+            misses += 1;
+            if misses >= 2 {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Attempts zero-old-shadow-read full-band overwrite for a Tier-0 candidate
+/// band `[ctx.y0, ctx.y1)`.
+///
+/// After [`confirm_full_overwrite_band`] verifies full-band replacement,
+/// streams `ctx.data -> ctx.shadow` linearly row-major with non-temporal
+/// stores (on x86_64) while hashing all quadrants into `scans`. When
+/// `was_valid`, any unchanged column (`new_hash == prev_hashes[qx]`) remains
+/// [`SlotDirty::Clean`] (`0` wire bytes); changed quadrants (and all quadrants
+/// when `!was_valid`) update `prev_hashes` and are marked [`SlotDirty::Full`],
+/// preserving or recovering `band_valid == true`.
+///
+/// # Safety
+/// `ctx.y0 < ctx.y1`, `ctx.src.width() > 0`, `ctx.src.width() * 4 <= ctx.stride`,
+/// `ctx.shadow` must be initialized and exclusively writable over
+/// `[ctx.y0, ctx.y1)` across `ctx.src.width() * 4` bytes per row and disjoint from
+/// `ctx.data`, `prev_hashes.len() == ctx.dirty_slots.len() ==
+/// ctx.src.width().div_ceil(SUBTILE_W)`, and
+/// `ctx.slot_base..ctx.slot_base + ctx.dirty_slots.len()` in `scans` must be
+/// exclusively owned by this worker.
+#[inline(never)]
+unsafe fn try_overwrite_full_band<const HAS_ALPHA: bool>(
+    ctx: &ActiveRowBandCtx<'_>,
+    scans: &SlotScans,
+    was_valid: bool,
+    prev_hashes: &mut [tile_hash::TileHash],
+) -> bool {
+    let width = ctx.src.width();
+    assert!((ctx.y1 - 1) * ctx.stride + width * 4 <= ctx.data.len());
+    // SAFETY: `ctx.data` bounds asserted above; caller guarantees `ctx.y0 < ctx.y1`,
+    // `width * 4 <= ctx.stride`, and initialized readable `ctx.shadow`.
+    if !unsafe { confirm_full_overwrite_band::<HAS_ALPHA>(ctx, was_valid) } {
+        return false;
+    }
+    // SAFETY: Caller upholds exclusive `ctx.shadow` and `scans` slot ownership
+    // for `[ctx.y0, ctx.y1)` and disjointness from `ctx.data`.
+    unsafe {
+        tile_hash::overwrite_and_hash_band_row_major::<HAS_ALPHA>(
+            scans.key(),
+            ctx.data,
+            ctx.shadow.as_mut_ptr(),
+            ctx.stride,
+            width,
+            ctx.y0,
+            ctx.y1,
+            ctx.slot_base,
+            scans,
+        );
+    }
+    // SAFETY: `overwrite_and_hash_band_row_major` populated
+    // `scans[ctx.slot_base..+ctx.dirty_slots.len()]`, exclusively owned by this worker.
+    let band_scans = unsafe { scans.band(ctx.slot_base, ctx.dirty_slots.len()) };
+    for ((slot, prev_hash), scan) in ctx
+        .dirty_slots
+        .iter()
+        .zip(prev_hashes.iter_mut())
+        .zip(band_scans)
+    {
+        if was_valid && scan.hash == *prev_hash {
+            continue;
+        }
+        *prev_hash = scan.hash;
+        slot.store(SlotDirty::FULL_RAW, Ordering::Relaxed);
+    }
+    true
+}
+
 /// Portable implementation of [`RowDiffKernel::screen_and_diff_row_band_2d`] (also
 /// used on AArch64 with hardware ARMv8 AES and under Miri tests).
 ///
@@ -2840,7 +3001,8 @@ unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
                     let (was_valid, band_hashes) =
                         unsafe { (qh.sync.band_valid(qy), qh.sync.band_hashes_mut(qy)) };
                     let dense_hint = qy < 64 && ((qh.dense_dirty_bands >> qy) & 1) != 0;
-                    let now_valid = if was_valid && !dense_hint {
+                    let full_cand = qy < 64 && ((qh.full_cand_bands >> qy) & 1) != 0;
+                    let now_valid = if was_valid && !(dense_hint || full_cand) {
                         // SAFETY: Disjoint band `qy` is exclusively owned by this worker.
                         unsafe {
                             kernel.screen_and_diff_row_band_2d::<HAS_ALPHA>(
@@ -2849,6 +3011,14 @@ unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
                                 band_hashes,
                             )
                         }
+                    } else if full_cand
+                        // SAFETY: Disjoint band `qy` (`y0 < y1`, `width > 0`) and its
+                        // `scans` slots are exclusively owned by this worker.
+                        && unsafe {
+                            try_overwrite_full_band::<HAS_ALPHA>(&ctx, scans, was_valid, band_hashes)
+                        }
+                    {
+                        true
                     } else {
                         // SAFETY: Disjoint band `qy` is exclusively owned by this worker.
                         unsafe {
@@ -3992,6 +4162,11 @@ pub(crate) fn snapshot_incremental_frame_impl(
                 sync: quad_hashes.sync_view(),
                 height,
                 dense_dirty_bands: copy_outcome.dense_dirty_bands,
+                full_cand_bands: if copy_rects.is_empty() {
+                    copy_outcome.full_cand_bands
+                } else {
+                    0
+                },
             })
         } else {
             quad_hashes.invalidate_all();

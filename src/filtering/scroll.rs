@@ -61,8 +61,8 @@ const MIN_COPY_AREA: u64 = 256 * 256;
 
 /// Width in pixels of each cache-line-aligned horizontal probe strip (`64 B`).
 pub(crate) const STRIP_W: usize = 16;
-const STRIP_START_X: usize = 112;
-const STRIP_STEP_X: usize = 240;
+pub(crate) const STRIP_START_X: usize = 112;
+pub(crate) const STRIP_STEP_X: usize = 240;
 
 /// Maximum number of horizontal probe strips across a frame (covers up to 8K).
 const MAX_STRIPS: usize = 32;
@@ -1695,7 +1695,7 @@ fn refine_span_edges(
 /// For every `si < strip_count(width)`,
 /// `STRIP_START_X + si * STRIP_STEP_X + STRIP_W <= width`.
 #[inline(always)]
-fn strip_count(width: usize) -> usize {
+pub(crate) fn strip_count(width: usize) -> usize {
     if width < MIN_COPY_DIM as usize {
         0
     } else {
@@ -2747,6 +2747,19 @@ pub(super) fn detect_copy_rects_after_tier0_with<K: RowDiffKernel, const HAS_ALP
     }
 }
 
+/// Coarse per-band (`128`-row) Tier-0 activity bitmasks (`bit qy` for
+/// `qy in 0..64`) collected during scroll probing with zero extra reads.
+#[derive(Debug, Copy, Clone, Default)]
+pub(super) struct BandActivityMasks {
+    /// Bit `qy` is set when at least `2` Tier-0 probe strips on a probed row
+    /// inside band `qy` changed relative to `prev_shadow`.
+    pub(super) dense_dirty: u64,
+    /// Bit `qy` is set when a probed row in band `qy` had `>= 80%` of strips
+    /// changed (with `n_strips >= 4`), or when propagated to a trailing short
+    /// bottom band that received no Tier-0 probe row.
+    pub(super) full_cand: u64,
+}
+
 /// Combined outcome of 2D copy-rect detection and Tier-0 coarse dirty-band
 /// activity probing.
 #[derive(Debug, Clone, Default)]
@@ -2755,14 +2768,16 @@ pub(super) struct CopyRectDetectOutcome {
     /// Bit `qy` (`0..64`) is set when at least `2` Tier-0 probe strips on a
     /// probed row inside `128`-row grid band `qy` changed relative to `prev_shadow`.
     pub(super) dense_dirty_bands: u64,
+    /// Bit `qy` (`0..64`) is set when band `qy` is a near-full-band overwrite
+    /// candidate to verify inside the parallel Phase-A worker.
+    pub(super) full_cand_bands: u64,
 }
 
 /// Detects profitable 2D [`CopyRect`]s within `[band_y0, band_y1)`, keeping the
 /// Tier-0 clean-frame fast path compact (`272 B` grid, zero stack probes) before
 /// handing off to [`RowDiffKernel::detect_copy_rects_after_tier0`].
 ///
-/// Returns the `dense_dirty_bands` bitmask (`bit qy` set when at least `2`
-/// Tier-0 strips changed on any probed row in `128`-row grid band `qy`).
+/// Returns per-band Tier-0 activity bitmasks (`dense_dirty` and `full_cand`).
 #[inline(always)]
 fn detect_copy_rects_in_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
@@ -2772,14 +2787,14 @@ fn detect_copy_rects_in_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     band_y1: usize,
     hints: &FrameHints,
     out: &mut Vec<CopyRect>,
-) -> u64 {
+) -> BandActivityMasks {
     let width = curr.width();
     let stride_px = curr.stride();
     assert!(band_y1 <= curr.height());
     let band_h = band_y1.saturating_sub(band_y0);
     let n_strips = strip_count(width);
     if band_h < MIN_COPY_DIM as usize || n_strips == 0 {
-        return 0;
+        return BandActivityMasks::default();
     }
     assert!(
         prev.len() >= (band_y1 - 1) * stride_px + width,
@@ -2800,8 +2815,7 @@ fn detect_copy_rects_in_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
         row_changed_mask: [0; MAX_TIER0_ROWS],
         row_nu_mask: [0; MAX_TIER0_ROWS],
     };
-    let mut any_changed = false;
-    let mut dense_dirty_bands = 0u64;
+    let (mut any_changed, mut dense_dirty_bands, mut full_cand_bands) = (false, 0u64, 0u64);
     let (curr_base, prev_base) = (curr.as_ptr(), prev.as_ptr());
 
     let mut ry = band_y0 + tier0_step_y / 2;
@@ -2832,23 +2846,40 @@ fn detect_copy_rects_in_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
         }
         if row_cm != 0 {
             any_changed = true;
-            if row_cm.count_ones() >= DENSE_STRIP_THRESHOLD {
+            let ones = row_cm.count_ones();
+            if ones >= DENSE_STRIP_THRESHOLD {
                 let qy = ry / SUBTILE_H;
                 if qy < 64 {
-                    dense_dirty_bands |= 1u64 << qy;
+                    let bit = 1u64 << qy;
+                    dense_dirty_bands |= bit;
+                    if n_strips >= 4 && ones >= ((n_strips as u32) * 4).div_ceil(5) {
+                        full_cand_bands |= bit;
+                    }
                 }
             }
         }
         ry += tier0_step_y;
     }
     if !any_changed {
-        return 0;
+        return BandActivityMasks::default();
+    }
+
+    // Propagate full-overwrite candidate to a trailing short bottom band that
+    // received no Tier-0 row (e.g. `qy = 11` on 1440p, `qy = 8` on 1080p);
+    // the worker still independently confirms 3-of-4 rows inside that band.
+    let last_qy = (band_y1 - 1) / SUBTILE_H;
+    let last_probed_qy = (ry - tier0_step_y) / SUBTILE_H;
+    if last_qy > last_probed_qy && last_qy < 64 && ((full_cand_bands >> (last_qy - 1)) & 1) != 0 {
+        full_cand_bands |= 1u64 << last_qy;
     }
 
     kernel.detect_copy_rects_after_tier0::<HAS_ALPHA>(
         curr, prev, band_y0, band_y1, &grid, hints, out,
     );
-    dense_dirty_bands
+    BandActivityMasks {
+        dense_dirty: dense_dirty_bands,
+        full_cand: full_cand_bands,
+    }
 }
 
 struct DetectCopyRectsInBand<'a, const HAS_ALPHA: bool> {
@@ -2861,10 +2892,10 @@ struct DetectCopyRectsInBand<'a, const HAS_ALPHA: bool> {
 }
 
 impl<const HAS_ALPHA: bool> WithRowKernel for DetectCopyRectsInBand<'_, HAS_ALPHA> {
-    type Output = u64;
+    type Output = BandActivityMasks;
 
     #[inline(always)]
-    fn call<K: RowKernel>(self, kernel: K) -> u64 {
+    fn call<K: RowKernel>(self, kernel: K) -> BandActivityMasks {
         detect_copy_rects_in_band_with::<K, HAS_ALPHA>(
             kernel,
             self.curr,
@@ -3196,6 +3227,7 @@ pub(super) fn detect_copy_rects_outcome_with_last_hints_and_tier(
     let active_bands = bands.unwrap_or(&full_band);
     let mut copy_rects = Vec::new();
     let mut dense_dirty_bands = 0u64;
+    let mut full_cand_bands = 0u64;
 
     // Fast-path 0: zero cost on non-scroll sessions (single predictable branch).
     let remembered = last_copy_rects
@@ -3214,7 +3246,7 @@ pub(super) fn detect_copy_rects_outcome_with_last_hints_and_tier(
             if y0 >= y1 || y1 > height || y1 - y0 < MIN_COPY_DIM as usize {
                 continue;
             }
-            let mask = if has_alpha {
+            let masks = if has_alpha {
                 tier.dispatch_out_of_line(DetectCopyRectsInBand::<true> {
                     curr: curr_img,
                     prev,
@@ -3233,7 +3265,8 @@ pub(super) fn detect_copy_rects_outcome_with_last_hints_and_tier(
                     out: &mut copy_rects,
                 })
             };
-            dense_dirty_bands |= mask;
+            dense_dirty_bands |= masks.dense_dirty;
+            full_cand_bands |= masks.full_cand;
             if copy_rects.len() >= MAX_COPY_RECTS {
                 break;
             }
@@ -3247,6 +3280,7 @@ pub(super) fn detect_copy_rects_outcome_with_last_hints_and_tier(
     CopyRectDetectOutcome {
         copy_rects,
         dense_dirty_bands,
+        full_cand_bands,
     }
 }
 
