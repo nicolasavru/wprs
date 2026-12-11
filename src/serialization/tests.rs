@@ -1585,6 +1585,7 @@ fn test_capabilities_wire_roundtrip() {
         Request::Capabilities(Capabilities {
             xwayland: true,
             server_instance_id: [0xA5; 16],
+            remote_host_id: [0x3C; 16],
             tile_cache_session_id: [0xAB; 16],
             tile_cache_resumed: true,
             supported_video_codecs: vec![VideoCodec::Av1],

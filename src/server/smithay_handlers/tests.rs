@@ -408,6 +408,7 @@ fn test_indexed_xdg_shell_lookups_track_create_destroy_and_reuse() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     assert!(state.seat.get_keyboard().is_some());
@@ -585,6 +586,7 @@ fn test_move_and_resize_serial_lookup_is_nondestructive() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
@@ -839,6 +841,7 @@ fn test_subsurface_reparent_and_detach_wire() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
@@ -1231,6 +1234,7 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
@@ -1783,6 +1787,7 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
@@ -2440,6 +2445,7 @@ fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire(
             false,
             Duration::from_millis(16),
             false,
+            None,
         )
         .unwrap();
         let (conn_id, rx) = if connected {
@@ -2872,6 +2878,7 @@ fn test_toplevel_configure_forwards_suggested_bounds_wire() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (conn_id, _rx) = state.serializer.connect_test_client();
@@ -3178,6 +3185,7 @@ fn test_xdg_output_forwards_multi_monitor_and_fractional_layout() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (conn_id, _rx) = state.serializer.connect_test_client();
@@ -3514,6 +3522,7 @@ fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire()
             false,
             Duration::from_millis(16),
             false,
+            None,
         )
         .unwrap();
         let (conn_id, rx) = if connected {
@@ -3996,6 +4005,7 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
@@ -4408,6 +4418,7 @@ fn test_subsurface_parent_z_order_and_nested_subsurfaces_wire() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
@@ -4787,6 +4798,7 @@ fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
@@ -5077,6 +5089,7 @@ fn test_buffer_delta_forwarded_once_and_not_replayed_wire() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
@@ -5414,6 +5427,7 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
@@ -5790,6 +5804,7 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
         false,
         Duration::ZERO,
         false,
+        None,
     )
     .unwrap();
     let mut roundtrip = |display: &mut Display<WprsServerState>,
@@ -6342,6 +6357,7 @@ impl AlphaWireHarness {
             false,
             Duration::from_millis(16),
             false,
+            None,
         )
         .unwrap();
         let (conn_id, rx) = if connected {

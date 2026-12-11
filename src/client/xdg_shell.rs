@@ -36,6 +36,9 @@ use smithay_client_toolkit::shm::raw::RawPool;
 
 use crate::client::HostToplevelTagManager;
 use crate::client::HostXdgDialog;
+use crate::client::HostXdgSession;
+use crate::client::HostXdgToplevelSession;
+use crate::client::HostXdgToplevelSessionData;
 use crate::client::HostXdgWmDialog;
 use crate::client::IconShmBufferData;
 use crate::client::RemoteSurface;
@@ -47,7 +50,9 @@ use crate::client::toplevel_tag::ToplevelTagAction;
 use crate::client::toplevel_tag::plan_toplevel_tag_update;
 use crate::client::xdg_dialog::XdgDialogAction;
 use crate::client::xdg_dialog::plan_xdg_dialog_update;
+use crate::client::xdg_session::format_surface_session_key;
 use crate::prelude::*;
+use crate::serialization::ClientId;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::geometry::Size;
 use crate::serialization::wayland::BufferAssignment;
@@ -283,11 +288,14 @@ pub(crate) fn format_toplevel_title(
 
 #[derive(Debug)]
 pub struct RemoteXdgToplevel {
-    // Declared ahead of `local_window` so `HostXdgDialog::drop` sends
+    // Declared ahead of `local_window` so `HostXdgToplevelSession::drop` and
+    // `HostXdgDialog::drop` send `xdg_toplevel_session_v1.destroy` and
     // `xdg_dialog_v1.destroy` strictly before `Window` drops and sends
     // `xdg_toplevel.destroy` / `xdg_surface.destroy` / `wl_surface.destroy`.
+    host_toplevel_session: Option<HostXdgToplevelSession>,
     host_dialog: Option<HostXdgDialog>,
     pub local_window: Window,
+    pub(crate) session_restored: bool,
     pub configured: bool,
     pub(crate) reconnecting: bool,
     pub(crate) last_host_configure: Option<ToplevelConfigure>,
@@ -329,7 +337,8 @@ impl RemoteXdgToplevel {
         }
     }
 
-    pub fn set_role(
+    pub(crate) fn set_role(
+        client_id: ClientId,
         surface_state: &SurfaceState,
         surface_id: WlSurfaceId,
         desired_parent: Option<ClientSurface>,
@@ -337,13 +346,15 @@ impl RemoteXdgToplevel {
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
         xdg_shell_state: &XdgShell,
         output_state: &OutputState,
+        server_instance_id: Option<[u8; 16]>,
+        host_session: Option<&mut HostXdgSession>,
         qh: &QueueHandle<WprsClientState>,
         title_prefix: &str,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         {
             let surface = surfaces.get(&surface_id).location(loc!())?;
             if matches!(surface.role, Some(Role::XdgToplevel(_))) {
-                return Ok(());
+                return Ok(None);
             }
             if surface.role.is_some() {
                 bail!("surface {surface_id:?} already has a non-toplevel role");
@@ -361,6 +372,26 @@ impl RemoteXdgToplevel {
 
         let local_window =
             xdg_shell_state.create_window(local_surface, WindowDecorations::ServerDefault, qh);
+
+        let (host_toplevel_session, registered_session_key) =
+            match (host_session, server_instance_id) {
+                (Some(session), Some(inst_id)) => {
+                    let key = format_surface_session_key(inst_id, surface_id);
+                    match session.restore_toplevel(
+                        local_window.xdg_toplevel(),
+                        key.clone(),
+                        HostXdgToplevelSessionData {
+                            client_id,
+                            surface_id,
+                        },
+                        qh,
+                    ) {
+                        Some(toplevel_session) => (Some(toplevel_session), Some(key)),
+                        None => (None, None),
+                    }
+                },
+                _ => (None, None),
+            };
 
         if let Some(parent_window) = parent_window {
             local_window.set_parent(Some(parent_window));
@@ -386,8 +417,10 @@ impl RemoteXdgToplevel {
         }
 
         let new_toplevel = Self {
+            host_toplevel_session,
             host_dialog: None,
             local_window,
+            session_restored: false,
             configured: false,
             reconnecting: false,
             last_host_configure: None,
@@ -417,7 +450,19 @@ impl RemoteXdgToplevel {
 
         let surface = surfaces.get_mut(&surface_id).location(loc!())?;
         surface.role = Some(Role::XdgToplevel(new_toplevel));
-        Ok(())
+        Ok(registered_session_key)
+    }
+
+    pub(crate) fn host_toplevel_session(&self) -> Option<&HostXdgToplevelSession> {
+        self.host_toplevel_session.as_ref()
+    }
+
+    pub(crate) fn clear_host_toplevel_session(&mut self) -> Option<String> {
+        self.host_toplevel_session.take().map(|session| {
+            let name = session.name().to_owned();
+            drop(session);
+            name
+        })
     }
 
     pub(crate) fn enter_reconnecting_state(&mut self) {
@@ -737,6 +782,7 @@ impl RemoteXdgToplevel {
     }
 
     pub(crate) fn apply(
+        client_id: ClientId,
         surface_state: SurfaceState,
         surface_id: WlSurfaceId,
         desired_parent: Option<ClientSurface>,
@@ -748,11 +794,14 @@ impl RemoteXdgToplevel {
         tag_manager: Option<&HostToplevelTagManager>,
         dialog_manager: Option<&HostXdgWmDialog>,
         shm_state: &Shm,
+        server_instance_id: Option<[u8; 16]>,
+        host_session: Option<&mut HostXdgSession>,
         qh: &QueueHandle<WprsClientState>,
         title_prefix: &str,
         rebound_from_preserve: bool,
-    ) -> Result<bool> {
-        Self::set_role(
+    ) -> Result<(bool, Option<String>)> {
+        let registered_session_key = Self::set_role(
+            client_id,
             &surface_state,
             surface_id,
             desired_parent,
@@ -760,11 +809,13 @@ impl RemoteXdgToplevel {
             surfaces,
             xdg_shell_state,
             output_state,
+            server_instance_id,
+            host_session,
             qh,
             title_prefix,
         )
         .location(loc!())?;
-        Self::update(
+        let icon_updated = Self::update(
             surface_state,
             surface_id,
             desired_parent,
@@ -777,7 +828,8 @@ impl RemoteXdgToplevel {
             shm_state,
             qh,
             rebound_from_preserve,
-        )
+        )?;
+        Ok((icon_updated, registered_session_key))
     }
 }
 
@@ -834,7 +886,7 @@ impl RemoteXdgPopup {
         Ok(new_positioner)
     }
 
-    pub fn set_role(
+    pub(crate) fn set_role(
         surface_state: &SurfaceState,
         surface_id: WlSurfaceId,
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,

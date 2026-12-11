@@ -251,6 +251,12 @@ use wprs::serialization::wayland::ToplevelIconBuffer;
 use wprs::serialization::wayland::fractional_scale_to_f64;
 use wprs::server::proto_conv::FromSmithay;
 use wprs::server::proto_conv::TryFromSmithay;
+use wprs::xdg_session_protocol::server::xdg_session_manager_v1;
+use wprs::xdg_session_protocol::server::xdg_session_manager_v1::XdgSessionManagerV1;
+use wprs::xdg_session_protocol::server::xdg_session_v1;
+use wprs::xdg_session_protocol::server::xdg_session_v1::XdgSessionV1;
+use wprs::xdg_session_protocol::server::xdg_toplevel_session_v1;
+use wprs::xdg_session_protocol::server::xdg_toplevel_session_v1::XdgToplevelSessionV1;
 
 use crate::pipe_io::AsyncPipeReader;
 use crate::pipe_io::AsyncPipeWriter;
@@ -696,6 +702,38 @@ pub struct MockHostPad {
     pub groups: Vec<MockHostPadGroup>,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MockHostSavedToplevel {
+    pub restored_size: Option<(i32, i32)>,
+    pub restored_maximized: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MockHostPersistedSession {
+    toplevels: HashMap<String, MockHostSavedToplevel>,
+}
+
+struct MockHostActiveSession {
+    session_id: String,
+    client_id: ClientId,
+    resource: XdgSessionV1,
+    inert: bool,
+}
+
+struct MockHostActiveToplevelSession {
+    session_res_id: ObjectId,
+    session_id: String,
+    surface_id: ObjectId,
+    name: String,
+    resource: XdgToplevelSessionV1,
+    restored_on_initial_configure: bool,
+    inert: bool,
+}
+
+fn is_valid_mock_session_string(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 3840 && !s.contains('\0')
+}
+
 /// Inner state driven by Smithay's `Display<MockHostState>`.
 pub struct MockHostState {
     dh: DisplayHandle,
@@ -722,6 +760,7 @@ pub struct MockHostState {
     toplevel_icon_global: Option<GlobalId>,
     toplevel_tag_global: Option<GlobalId>,
     xdg_dialog_global: Option<GlobalId>,
+    xdg_session_manager_global: Option<GlobalId>,
     xdg_toplevel_drag_global: Option<GlobalId>,
     _activation_global: Option<GlobalId>,
     pointer_gestures_global: Option<GlobalId>,
@@ -825,6 +864,34 @@ pub struct MockHostState {
     pub xdg_dialog_destroyed_after_toplevel: usize,
     pub xdg_dialog_already_used_errors: usize,
     pub xdg_dialog_events: Vec<(ObjectId, wprs::serialization::xdg_shell::DialogHint)>,
+    xdg_session_manager_proxies: Vec<XdgSessionManagerV1>,
+    next_xdg_session_seq: u64,
+    xdg_sessions_persisted: HashMap<String, MockHostPersistedSession>,
+    xdg_sessions_active: HashMap<ObjectId, MockHostActiveSession>,
+    xdg_toplevel_sessions: HashMap<ObjectId, MockHostActiveToplevelSession>,
+    xdg_toplevel_session_by_surface: HashMap<ObjectId, ObjectId>,
+    pub xdg_session_manager_bind_count: usize,
+    pub xdg_session_manager_destroyed: usize,
+    pub xdg_session_created_count: usize,
+    pub xdg_session_restored_count: usize,
+    pub xdg_session_replaced_count: usize,
+    pub xdg_session_destroyed_count: usize,
+    pub xdg_session_removed_count: usize,
+    pub xdg_toplevel_session_created_count: usize,
+    pub xdg_toplevel_session_restored_event_count: usize,
+    pub xdg_toplevel_session_destroyed_count: usize,
+    pub xdg_session_get_calls: Vec<(xdg_session_manager_v1::Reason, Option<String>)>,
+    pub xdg_session_restore_toplevel_calls: Vec<(String, bool)>,
+    pub xdg_session_remove_toplevel_calls: Vec<String>,
+    pub xdg_session_in_use_errors: usize,
+    pub xdg_session_invalid_session_id_errors: usize,
+    pub xdg_session_invalid_reason_errors: usize,
+    pub xdg_session_name_in_use_errors: usize,
+    pub xdg_session_already_mapped_errors: usize,
+    pub xdg_session_invalid_name_errors: usize,
+    pub xdg_session_already_added_errors: usize,
+    pub xdg_toplevel_session_destroyed_after_toplevel: usize,
+    pub xdg_session_requests_on_inert: usize,
     xdg_toplevel_drag_proxies: Vec<XdgToplevelDragManagerV1>,
     xdg_toplevel_drags: HashMap<ObjectId, MockHostXdgToplevelDragEntry>,
     xdg_toplevel_drag_used_sources: HashSet<ObjectId>,
@@ -1049,6 +1116,33 @@ impl MockHostState {
             .cloned()
             && !toplevel.is_initial_configure_sent()
         {
+            if let Some(ts_id) = self
+                .xdg_toplevel_session_by_surface
+                .get(&surface.id())
+                .cloned()
+                && let Some(ts) = self.xdg_toplevel_sessions.get_mut(&ts_id)
+                && !ts.inert
+                && ts.restored_on_initial_configure
+            {
+                ts.restored_on_initial_configure = false;
+                if let Some(saved) = self
+                    .xdg_sessions_persisted
+                    .get(&ts.session_id)
+                    .and_then(|session| session.toplevels.get(&ts.name))
+                    .cloned()
+                {
+                    toplevel.with_pending_state(|state| {
+                        if let Some((w, h)) = saved.restored_size {
+                            state.size = Some((w, h).into());
+                        }
+                        if saved.restored_maximized {
+                            state.states.set(xdg_toplevel::State::Maximized);
+                        }
+                    });
+                }
+                ts.resource.restored();
+                self.xdg_toplevel_session_restored_event_count += 1;
+            }
             let requested = self.requested_decoration_modes.get(&surface.id()).copied();
             let initial_bounds = self.initial_toplevel_bounds;
             toplevel.with_pending_state(|state| {
@@ -1348,6 +1442,11 @@ impl XdgShellHandler for MockHostState {
         let surface_id = surface.wl_surface().id();
         if self.xdg_dialogs.contains_key(&surface_id) {
             self.xdg_dialog_destroyed_after_toplevel += 1;
+        }
+        if let Some(ts_id) = self.xdg_toplevel_session_by_surface.remove(&surface_id)
+            && self.xdg_toplevel_sessions.contains_key(&ts_id)
+        {
+            self.xdg_toplevel_session_destroyed_after_toplevel += 1;
         }
         for entry in self.xdg_toplevel_drags.values_mut() {
             if entry.attached_surface.as_ref() == Some(&surface_id) {
@@ -3197,6 +3296,365 @@ impl Dispatch<XdgDialogV1, ObjectId> for MockHostState {
     }
 }
 
+impl GlobalDispatch<XdgSessionManagerV1, ()> for MockHostState {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<XdgSessionManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        state.xdg_session_manager_bind_count += 1;
+        state.xdg_session_manager_proxies.push(mgr);
+    }
+}
+
+impl Dispatch<XdgSessionManagerV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &XdgSessionManagerV1,
+        request: xdg_session_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_session_manager_v1::Request::Destroy => {
+                state.xdg_session_manager_destroyed += 1;
+                state
+                    .xdg_session_manager_proxies
+                    .retain(|mgr| mgr != resource);
+            },
+            xdg_session_manager_v1::Request::GetSession {
+                id,
+                reason,
+                session_id,
+            } => {
+                let reason_val = match reason {
+                    WEnum::Value(val) => val,
+                    WEnum::Unknown(_) => {
+                        state.xdg_session_invalid_reason_errors += 1;
+                        resource.post_error(
+                            xdg_session_manager_v1::Error::InvalidReason,
+                            "Invalid xdg_session_manager_v1 reason.",
+                        );
+                        data_init.init(id, ());
+                        return;
+                    },
+                };
+                if let Some(sid) = session_id.as_deref()
+                    && !is_valid_mock_session_string(sid)
+                {
+                    state.xdg_session_invalid_session_id_errors += 1;
+                    resource.post_error(
+                        xdg_session_manager_v1::Error::InvalidSessionId,
+                        "Invalid xdg_session_manager_v1 session_id.",
+                    );
+                    data_init.init(id, ());
+                    return;
+                }
+                state
+                    .xdg_session_get_calls
+                    .push((reason_val, session_id.clone()));
+
+                let caller_client_id = client.id();
+                if let Some(requested_sid) = session_id.as_deref() {
+                    let conflicting_id = state.xdg_sessions_active.iter().find_map(|(oid, s)| {
+                        (!s.inert && s.session_id == requested_sid)
+                            .then_some((oid.clone(), s.client_id.clone()))
+                    });
+                    if let Some((conflict_oid, conflict_client)) = conflicting_id {
+                        if conflict_client == caller_client_id {
+                            state.xdg_session_in_use_errors += 1;
+                            resource.post_error(
+                                xdg_session_manager_v1::Error::InUse,
+                                "Session is already in use by this client.",
+                            );
+                            data_init.init(id, ());
+                            return;
+                        }
+                        if let Some(old) = state.xdg_sessions_active.get_mut(&conflict_oid) {
+                            old.inert = true;
+                            old.resource.replaced();
+                            state.xdg_session_replaced_count += 1;
+                        }
+                        for ts in state.xdg_toplevel_sessions.values_mut() {
+                            if ts.session_res_id == conflict_oid {
+                                ts.inert = true;
+                            }
+                        }
+                    }
+                }
+
+                let session_res = data_init.init(id, ());
+                let (resolved_sid, was_restored) = match session_id {
+                    Some(sid) if state.xdg_sessions_persisted.contains_key(&sid) => (sid, true),
+                    _ => {
+                        state.next_xdg_session_seq += 1;
+                        let sid = format!("mock-session-{}", state.next_xdg_session_seq);
+                        state
+                            .xdg_sessions_persisted
+                            .insert(sid.clone(), MockHostPersistedSession::default());
+                        (sid, false)
+                    },
+                };
+                if was_restored {
+                    session_res.restored();
+                    state.xdg_session_restored_count += 1;
+                } else {
+                    session_res.created(resolved_sid.clone());
+                    state.xdg_session_created_count += 1;
+                }
+                state.xdg_sessions_active.insert(
+                    session_res.id(),
+                    MockHostActiveSession {
+                        session_id: resolved_sid,
+                        client_id: caller_client_id,
+                        resource: session_res,
+                        inert: false,
+                    },
+                );
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<XdgSessionV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &XdgSessionV1,
+        request: xdg_session_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let session_res_id = resource.id();
+        let is_restore = matches!(request, xdg_session_v1::Request::RestoreToplevel { .. });
+        match request {
+            xdg_session_v1::Request::Destroy => {
+                state.xdg_session_destroyed_count += 1;
+                state.xdg_sessions_active.remove(&session_res_id);
+                for ts in state.xdg_toplevel_sessions.values_mut() {
+                    if ts.session_res_id == session_res_id {
+                        ts.inert = true;
+                    }
+                }
+            },
+            xdg_session_v1::Request::Remove => {
+                state.xdg_session_removed_count += 1;
+                if let Some(session) = state.xdg_sessions_active.remove(&session_res_id)
+                    && !session.inert
+                {
+                    state.xdg_sessions_persisted.remove(&session.session_id);
+                }
+                for ts in state.xdg_toplevel_sessions.values_mut() {
+                    if ts.session_res_id == session_res_id {
+                        ts.inert = true;
+                    }
+                }
+            },
+            xdg_session_v1::Request::AddToplevel { id, toplevel, name }
+            | xdg_session_v1::Request::RestoreToplevel { id, toplevel, name } => {
+                let Some(active_session) = state.xdg_sessions_active.get(&session_res_id) else {
+                    state.xdg_session_requests_on_inert += 1;
+                    data_init.init(id, ());
+                    return;
+                };
+                if active_session.inert {
+                    state.xdg_session_requests_on_inert += 1;
+                    data_init.init(id, ());
+                    return;
+                }
+                let session_id = active_session.session_id.clone();
+
+                if !is_valid_mock_session_string(&name) {
+                    state.xdg_session_invalid_name_errors += 1;
+                    resource.post_error(
+                        xdg_session_v1::Error::InvalidName,
+                        "Invalid toplevel session name.",
+                    );
+                    data_init.init(id, ());
+                    return;
+                }
+                let surface_id = state
+                    .xdg_shell_state
+                    .get_toplevel(&toplevel)
+                    .expect("MockHost xdg_session_v1 received unknown xdg_toplevel.")
+                    .wl_surface()
+                    .id();
+                if state
+                    .xdg_toplevel_session_by_surface
+                    .contains_key(&surface_id)
+                {
+                    state.xdg_session_already_added_errors += 1;
+                    resource.post_error(
+                        xdg_session_v1::Error::AlreadyAdded,
+                        "xdg_toplevel already added to a session.",
+                    );
+                    data_init.init(id, ());
+                    return;
+                }
+                let before_initial_commit = state
+                    .surfaces
+                    .get(&surface_id)
+                    .is_none_or(|rec| rec.total_commit_count == 0);
+                if is_restore && !before_initial_commit {
+                    state.xdg_session_already_mapped_errors += 1;
+                    resource.post_error(
+                        xdg_session_v1::Error::AlreadyMapped,
+                        "xdg_session_v1.restore_toplevel called after initial commit.",
+                    );
+                    data_init.init(id, ());
+                    return;
+                }
+                let active_name_conflict = state
+                    .xdg_toplevel_sessions
+                    .values()
+                    .any(|ts| !ts.inert && ts.session_res_id == session_res_id && ts.name == name);
+                let persisted_contains = state
+                    .xdg_sessions_persisted
+                    .get(&session_id)
+                    .is_some_and(|s| s.toplevels.contains_key(&name));
+                if active_name_conflict || (!is_restore && persisted_contains) {
+                    state.xdg_session_name_in_use_errors += 1;
+                    resource.post_error(
+                        xdg_session_v1::Error::NameInUse,
+                        "xdg_session_v1 toplevel name already in use.",
+                    );
+                    data_init.init(id, ());
+                    return;
+                }
+
+                if is_restore {
+                    state
+                        .xdg_session_restore_toplevel_calls
+                        .push((name.clone(), before_initial_commit));
+                }
+                let persisted = state
+                    .xdg_sessions_persisted
+                    .entry(session_id.clone())
+                    .or_default();
+                let restored_on_initial_configure = is_restore && persisted_contains;
+                if !persisted_contains {
+                    persisted
+                        .toplevels
+                        .insert(name.clone(), MockHostSavedToplevel::default());
+                }
+
+                let ts_res = data_init.init(id, ());
+                let ts_id = ts_res.id();
+                state.xdg_toplevel_session_created_count += 1;
+                state
+                    .xdg_toplevel_session_by_surface
+                    .insert(surface_id.clone(), ts_id.clone());
+                state.xdg_toplevel_sessions.insert(
+                    ts_id,
+                    MockHostActiveToplevelSession {
+                        session_res_id,
+                        session_id,
+                        surface_id,
+                        name,
+                        resource: ts_res,
+                        restored_on_initial_configure,
+                        inert: false,
+                    },
+                );
+            },
+            xdg_session_v1::Request::RemoveToplevel { name } => {
+                let Some(active_session) = state.xdg_sessions_active.get(&session_res_id) else {
+                    state.xdg_session_requests_on_inert += 1;
+                    return;
+                };
+                if active_session.inert {
+                    state.xdg_session_requests_on_inert += 1;
+                    return;
+                }
+                let session_id = active_session.session_id.clone();
+                state.xdg_session_remove_toplevel_calls.push(name.clone());
+                if let Some(persisted) = state.xdg_sessions_persisted.get_mut(&session_id) {
+                    persisted.toplevels.remove(&name);
+                }
+                let mut detached_surfaces = Vec::new();
+                for ts in state.xdg_toplevel_sessions.values_mut() {
+                    if ts.session_res_id == session_res_id && ts.name == name {
+                        ts.inert = true;
+                        detached_surfaces.push(ts.surface_id.clone());
+                    }
+                }
+                for sid in detached_surfaces {
+                    state.xdg_toplevel_session_by_surface.remove(&sid);
+                }
+            },
+            _ => {},
+        }
+    }
+
+    fn destroyed(state: &mut Self, _client: ClientId, resource: &XdgSessionV1, _data: &()) {
+        let session_res_id = resource.id();
+        state.xdg_sessions_active.remove(&session_res_id);
+        for ts in state.xdg_toplevel_sessions.values_mut() {
+            if ts.session_res_id == session_res_id {
+                ts.inert = true;
+            }
+        }
+    }
+}
+
+impl Dispatch<XdgToplevelSessionV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &XdgToplevelSessionV1,
+        request: xdg_toplevel_session_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        let ts_id = resource.id();
+        match request {
+            xdg_toplevel_session_v1::Request::Destroy => {
+                state.xdg_toplevel_session_destroyed_count += 1;
+                if let Some(ts) = state.xdg_toplevel_sessions.remove(&ts_id)
+                    && state.xdg_toplevel_session_by_surface.get(&ts.surface_id) == Some(&ts_id)
+                {
+                    state.xdg_toplevel_session_by_surface.remove(&ts.surface_id);
+                }
+            },
+            xdg_toplevel_session_v1::Request::Rename { name } => {
+                let Some(ts) = state.xdg_toplevel_sessions.get_mut(&ts_id) else {
+                    state.xdg_session_requests_on_inert += 1;
+                    return;
+                };
+                if ts.inert {
+                    state.xdg_session_requests_on_inert += 1;
+                    return;
+                }
+                let old_name = mem::replace(&mut ts.name, name.clone());
+                let session_id = ts.session_id.clone();
+                if let Some(persisted) = state.xdg_sessions_persisted.get_mut(&session_id) {
+                    let saved = persisted.toplevels.remove(&old_name).unwrap_or_default();
+                    persisted.toplevels.insert(name, saved);
+                }
+            },
+            _ => {},
+        }
+    }
+
+    fn destroyed(state: &mut Self, _client: ClientId, resource: &XdgToplevelSessionV1, _data: &()) {
+        let ts_id = resource.id();
+        if let Some(ts) = state.xdg_toplevel_sessions.remove(&ts_id)
+            && state.xdg_toplevel_session_by_surface.get(&ts.surface_id) == Some(&ts_id)
+        {
+            state.xdg_toplevel_session_by_surface.remove(&ts.surface_id);
+        }
+    }
+}
+
 impl GlobalDispatch<ZwpTabletManagerV2, ()> for MockHostState {
     fn bind(
         state: &mut Self,
@@ -3759,6 +4217,16 @@ impl MockHost {
         host
     }
 
+    pub fn with_xdg_session_manager(advertise_xdg_session_manager: bool) -> Self {
+        let mut host = Self::new();
+        if !advertise_xdg_session_manager
+            && let Some(global) = host.state.xdg_session_manager_global.take()
+        {
+            host.display.handle().remove_global::<MockHostState>(global);
+        }
+        host
+    }
+
     pub fn with_xdg_toplevel_drag(advertise_xdg_toplevel_drag: bool) -> Self {
         let mut host = Self::new();
         if !advertise_xdg_toplevel_drag
@@ -3940,6 +4408,9 @@ impl MockHost {
                 dh.create_global::<MockHostState, XdgToplevelTagManagerV1, _>(1, ()),
             ),
             xdg_dialog_global: Some(dh.create_global::<MockHostState, XdgWmDialogV1, _>(1, ())),
+            xdg_session_manager_global: Some(
+                dh.create_global::<MockHostState, XdgSessionManagerV1, _>(1, ()),
+            ),
             xdg_toplevel_drag_global: Some(
                 dh.create_global::<MockHostState, XdgToplevelDragManagerV1, _>(1, ()),
             ),
@@ -4060,6 +4531,34 @@ impl MockHost {
             xdg_dialog_destroyed_after_toplevel: 0,
             xdg_dialog_already_used_errors: 0,
             xdg_dialog_events: Vec::new(),
+            xdg_session_manager_proxies: Vec::new(),
+            next_xdg_session_seq: 0,
+            xdg_sessions_persisted: HashMap::new(),
+            xdg_sessions_active: HashMap::new(),
+            xdg_toplevel_sessions: HashMap::new(),
+            xdg_toplevel_session_by_surface: HashMap::new(),
+            xdg_session_manager_bind_count: 0,
+            xdg_session_manager_destroyed: 0,
+            xdg_session_created_count: 0,
+            xdg_session_restored_count: 0,
+            xdg_session_replaced_count: 0,
+            xdg_session_destroyed_count: 0,
+            xdg_session_removed_count: 0,
+            xdg_toplevel_session_created_count: 0,
+            xdg_toplevel_session_restored_event_count: 0,
+            xdg_toplevel_session_destroyed_count: 0,
+            xdg_session_get_calls: Vec::new(),
+            xdg_session_restore_toplevel_calls: Vec::new(),
+            xdg_session_remove_toplevel_calls: Vec::new(),
+            xdg_session_in_use_errors: 0,
+            xdg_session_invalid_session_id_errors: 0,
+            xdg_session_invalid_reason_errors: 0,
+            xdg_session_name_in_use_errors: 0,
+            xdg_session_already_mapped_errors: 0,
+            xdg_session_invalid_name_errors: 0,
+            xdg_session_already_added_errors: 0,
+            xdg_toplevel_session_destroyed_after_toplevel: 0,
+            xdg_session_requests_on_inert: 0,
             xdg_toplevel_drag_proxies: Vec::new(),
             xdg_toplevel_drags: HashMap::new(),
             xdg_toplevel_drag_used_sources: HashSet::new(),
@@ -5168,6 +5667,98 @@ impl MockHost {
             .xdg_dialog_proxies
             .iter()
             .any(|mgr| mgr.is_alive() && mgr.client().as_ref() == Some(client))
+    }
+
+    pub fn advertises_xdg_session_manager(&self) -> bool {
+        self.state.xdg_session_manager_global.is_some()
+    }
+
+    pub fn client_has_bound_xdg_session_manager(&self, client: &Client) -> bool {
+        if self.state.xdg_session_manager_global.is_none() {
+            return true;
+        }
+        self.state
+            .xdg_session_manager_proxies
+            .iter()
+            .any(|mgr| mgr.is_alive() && mgr.client().as_ref() == Some(client))
+    }
+
+    pub fn remove_xdg_session_manager_global(&mut self) {
+        if let Some(global) = self.state.xdg_session_manager_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.display
+                .flush_clients()
+                .expect("Mock host flush_clients failed.");
+        }
+    }
+
+    pub fn replace_active_xdg_session(&mut self, session_id: &str) -> bool {
+        let target_oid = self
+            .state
+            .xdg_sessions_active
+            .iter()
+            .find_map(|(oid, s)| (!s.inert && s.session_id == session_id).then(|| oid.clone()));
+        let Some(target_oid) = target_oid else {
+            return false;
+        };
+        if let Some(session) = self.state.xdg_sessions_active.get_mut(&target_oid) {
+            session.inert = true;
+            session.resource.replaced();
+            self.state.xdg_session_replaced_count += 1;
+        }
+        for ts in self.state.xdg_toplevel_sessions.values_mut() {
+            if ts.session_res_id == target_oid {
+                ts.inert = true;
+            }
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+        true
+    }
+
+    pub fn set_saved_toplevel_placement(
+        &mut self,
+        session_id: &str,
+        name: &str,
+        restored_size: Option<(i32, i32)>,
+        restored_maximized: bool,
+    ) {
+        let session = self
+            .state
+            .xdg_sessions_persisted
+            .entry(session_id.to_owned())
+            .or_default();
+        session.toplevels.insert(
+            name.to_owned(),
+            MockHostSavedToplevel {
+                restored_size,
+                restored_maximized,
+            },
+        );
+    }
+
+    pub fn persisted_session_toplevel_names(&self, session_id: &str) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .state
+            .xdg_sessions_persisted
+            .get(session_id)
+            .map(|s| s.toplevels.keys().cloned().collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    pub fn total_xdg_session_protocol_errors(&self) -> usize {
+        self.state.xdg_session_in_use_errors
+            + self.state.xdg_session_invalid_session_id_errors
+            + self.state.xdg_session_invalid_reason_errors
+            + self.state.xdg_session_name_in_use_errors
+            + self.state.xdg_session_already_mapped_errors
+            + self.state.xdg_session_invalid_name_errors
+            + self.state.xdg_session_already_added_errors
+            + self.state.xdg_toplevel_session_destroyed_after_toplevel
+            + self.state.xdg_session_requests_on_inert
     }
 
     pub fn advertises_xdg_toplevel_drag(&self) -> bool {

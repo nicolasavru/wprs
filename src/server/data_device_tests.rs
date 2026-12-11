@@ -757,6 +757,7 @@ impl DndHarness {
             false,
             Duration::from_millis(16),
             false,
+            None,
         )
         .unwrap();
         let rx = PriorityReceiver::empty();

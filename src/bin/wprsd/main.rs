@@ -42,6 +42,7 @@ use wprs::serialization::Serializer;
 use wprs::serialization::ServerOptions;
 use wprs::server::WprsServerState;
 use wprs::server::smithay_handlers::ClientState;
+use wprs::state_dir;
 use wprs::systemd;
 use wprs::systemd::InheritedSocketSource;
 use wprs::systemd::TerminationSignalSource;
@@ -294,6 +295,7 @@ pub fn main() -> Result<()> {
         config.xwayland.is_enabled(),
         frame_interval,
         config.kde_server_side_decorations,
+        state_dir::default_wprs_state_dir(),
     )
     .location(loc!())?;
     state.set_systemd_notifier(activation.notifier.clone());

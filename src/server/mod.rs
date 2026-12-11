@@ -16,10 +16,9 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
-use std::collections::hash_map::RandomState;
-use std::hash::BuildHasher;
 use std::mem;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
@@ -93,6 +92,7 @@ use crate::server::proto_conv::SurfaceStateExt;
 use crate::server::proto_conv::WlSurfaceIdExt;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::default_worker_count;
+use crate::state_dir;
 use crate::systemd::SystemdNotifier;
 use crate::time::BootTime;
 use crate::utils::SerialMap;
@@ -1221,21 +1221,8 @@ impl PendingTileCacheOp {
     }
 }
 
-fn mint_random_id_128(avoid: [u8; 16]) -> [u8; 16] {
-    loop {
-        let lo = RandomState::new().hash_one(0u64);
-        let hi = RandomState::new().hash_one(1u64);
-        let mut id = [0u8; 16];
-        id[0..8].copy_from_slice(&lo.to_le_bytes());
-        id[8..16].copy_from_slice(&hi.to_le_bytes());
-        if id != [0u8; 16] && id != avoid {
-            return id;
-        }
-    }
-}
-
 fn mint_tile_cache_session_id(prev: [u8; 16]) -> [u8; 16] {
-    mint_random_id_128(prev)
+    state_dir::mint_random_id_128(prev)
 }
 
 /// Observable RAM tile-cache session and hit/put counters on `wprsd`.
@@ -1293,6 +1280,7 @@ pub struct WprsServerState {
     pub(crate) idle_refresh_timer_gen: u64,
     pub xwayland_enabled: bool,
     instance_id: [u8; 16],
+    remote_host_id: [u8; 16],
     pub xdg_shell_state: XdgShellState,
     pub xdg_decoration_state: XdgDecorationState,
     // TODO(https://gitlab.gnome.org/GNOME/gtk/-/merge_requests/6398): rip this
@@ -1405,6 +1393,7 @@ impl WprsServerState {
         xwayland_enabled: bool,
         frame_interval: Duration,
         kde_server_side_decorations: bool,
+        state_dir: Option<PathBuf>,
     ) -> Result<Self> {
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "wprs");
@@ -1461,6 +1450,8 @@ impl WprsServerState {
         };
         let framerate_setting = FramerateSetting::fixed(initial_hz).unwrap_or_default();
 
+        let remote_host_id = state_dir::load_or_create_host_id(state_dir.as_deref());
+
         Ok(Self {
             dh: dh.clone(),
             lh,
@@ -1476,7 +1467,8 @@ impl WprsServerState {
             idle_refresh_timer_deadline: None,
             idle_refresh_timer_gen: 0,
             xwayland_enabled,
-            instance_id: mint_random_id_128([0u8; 16]),
+            instance_id: state_dir::mint_random_id_128([0u8; 16]),
+            remote_host_id,
             xdg_shell_state: XdgShellState::new::<Self>(&dh),
             xdg_decoration_state: XdgDecorationState::new::<Self>(&dh),
             kde_decoration_state: KdeDecorationState::new::<Self>(&dh, kde_default_decoration_mode),
@@ -1549,6 +1541,14 @@ impl WprsServerState {
     #[inline]
     pub fn instance_id(&self) -> [u8; 16] {
         self.instance_id
+    }
+
+    /// Returns the persistent 128-bit identity for this `wprsd` host/state
+    /// directory (or an ephemeral non-zero ID when no writable state directory
+    /// was configured).
+    #[inline]
+    pub fn remote_host_id(&self) -> [u8; 16] {
+        self.remote_host_id
     }
 
     pub(crate) fn maybe_emit_initial_sync_complete(&mut self) {

@@ -205,6 +205,7 @@ impl IconTestHarness {
             false,
             Duration::ZERO,
             false,
+            None,
         )
         .unwrap();
         let (conn_id, rx) = if connected {

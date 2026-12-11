@@ -137,6 +137,7 @@ impl SbWireHarness {
             false,
             Duration::from_millis(16),
             false,
+            None,
         )
         .unwrap();
         let (conn_id, rx) = if connected {
