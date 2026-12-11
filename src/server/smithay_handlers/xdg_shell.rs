@@ -493,6 +493,7 @@ impl XdgShellHandler for WprsServerState {
                 if removed.was_deferred {
                     self.flush_ready_deferred_sync_ancestors();
                 }
+                self.maybe_emit_initial_sync_complete();
             }
         }
     }
@@ -574,6 +575,7 @@ impl XdgShellHandler for WprsServerState {
                 if removed.was_deferred {
                     self.flush_ready_deferred_sync_ancestors();
                 }
+                self.maybe_emit_initial_sync_complete();
             }
         };
     }

@@ -63,6 +63,21 @@ pub const fn should_retry_disconnect(auto_reconnect: bool, reason: &DisconnectRe
     auto_reconnect && reason.should_reconnect()
 }
 
+/// Returns whether `wprsc` should keep configured host `xdg_toplevel` windows
+/// (and their live `wl_subsurface` subtrees) mapped in place across a
+/// disconnect while auto-reconnecting to the same `wprsd`.
+///
+/// Requires retryable disconnect + active auto-reconnect + a known non-zero
+/// `server_instance_id` from the disconnected session.
+#[inline]
+pub const fn should_preserve_windows_on_disconnect(
+    auto_reconnect: bool,
+    reason: &DisconnectReason,
+    server_instance_id: Option<[u8; 16]>,
+) -> bool {
+    should_retry_disconnect(auto_reconnect, reason) && server_instance_id.is_some()
+}
+
 /// Pure, deterministic exponential backoff state machine for `wprsc`
 /// reconnection.
 ///
@@ -280,6 +295,10 @@ impl ClientTransportDriver {
         if let TransportPhase::Connecting { cancelled, .. } = &self.phase {
             cancelled.store(true, Ordering::Release);
         }
+    }
+
+    pub(crate) fn auto_reconnect(&self) -> bool {
+        self.config.auto_reconnect
     }
 
     pub(crate) fn is_stopped(&self) -> bool {

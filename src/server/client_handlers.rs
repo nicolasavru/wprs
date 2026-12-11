@@ -1484,12 +1484,14 @@ impl WprsServerState {
     fn flush_deferred_surface(&mut self, surface_id: WlSurfaceId) {
         let Ok((_, _, surface)) = self.object_client_surface_from_id(&surface_id) else {
             if let Some(session) = self.session.as_mut() {
+                session.complete_initial_sync_surface(surface_id);
                 let _ = session.take_held_frame_callbacks(surface_id);
             }
             return;
         };
         if !surface.is_alive() {
             if let Some(session) = self.session.as_mut() {
+                session.complete_initial_sync_surface(surface_id);
                 let _ = session.take_held_frame_callbacks(surface_id);
             }
             return;
@@ -1620,6 +1622,9 @@ impl WprsServerState {
         match res {
             Ok(sent) => {
                 if let Some(session) = self.session.as_mut() {
+                    if !sent {
+                        session.complete_initial_sync_surface(surface_id);
+                    }
                     session.sync_tree.record_commit(
                         &surface,
                         surface_id,
@@ -1632,6 +1637,7 @@ impl WprsServerState {
             },
             Err(err) => {
                 if let Some(session) = self.session.as_mut() {
+                    session.complete_initial_sync_surface(surface_id);
                     session.sync_tree.restore_dirty(drained_dirty);
                 }
                 Err::<(), _>(err).log_and_ignore(loc!());
@@ -2229,6 +2235,7 @@ impl WprsServerState {
             self.flush_deferred_surface(surface_id);
         }
         self.flush_ready_deferred_sync_ancestors();
+        self.maybe_emit_initial_sync_complete();
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -2332,6 +2339,7 @@ impl WprsServerState {
                             tracked.dirty = true;
                             self.session_mut().frame_backpressure.defer(surface_id);
                             self.notify_backpressure_defer(Instant::now());
+                            self.session_mut().record_initial_sync_deferred(surface_id);
                             return;
                         }
                         match committed_wl_buffer(surface_data) {
@@ -2493,6 +2501,7 @@ impl WprsServerState {
             .writer()
             .send(SendType::Object(Request::Capabilities(Capabilities {
                 xwayland: self.xwayland_enabled,
+                server_instance_id: self.instance_id,
                 tile_cache_session_id: self.tile_cache_session_id,
                 tile_cache_resumed,
                 supported_video_codecs: negotiated_video_codecs,
@@ -2538,6 +2547,8 @@ impl WprsServerState {
         self.resync_idle_inhibitors();
         self.resync_idle_notifications();
         self.resync_keyboard_shortcuts_inhibitors();
+        self.session_mut().finish_initial_sync_building();
+        self.maybe_emit_initial_sync_complete();
 
         Ok(())
     }

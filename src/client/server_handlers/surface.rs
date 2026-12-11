@@ -14,6 +14,7 @@
 
 //! Surface commit and lifecycle request handlers.
 
+use std::mem;
 use std::time::Instant;
 
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -34,15 +35,138 @@ use crate::serialization::SendType;
 use crate::serialization::wayland;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
+use crate::serialization::wayland::KeyboardEvent;
+use crate::serialization::wayland::PointerEvent;
+use crate::serialization::wayland::PointerEventKind;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::serialization::xdg_shell::ToplevelClose;
 use crate::serialization::xdg_shell::ToplevelEvent;
 
+fn roles_compatible(existing: Option<&Role>, incoming: Option<&wayland::Role>) -> bool {
+    matches!(
+        (existing, incoming),
+        (None, _)
+            | (
+                Some(Role::XdgToplevel(_)),
+                Some(wayland::Role::XdgToplevel(_))
+            )
+            | (
+                Some(Role::SubSurface(_)),
+                Some(wayland::Role::SubSurface(_))
+            )
+    )
+}
+
 impl WprsClientState {
+    fn replay_rebound_surface_host_state(&mut self, target: ClientSurface) {
+        let Some((wl_surface, fractional_scale, toplevel_replay)) = self
+            .remote_display
+            .clients
+            .get_mut(&target.client)
+            .and_then(|client| client.surfaces.get_mut(&target.surface))
+            .map(|surface| {
+                let wl_surface = surface.wl_surface().clone();
+                let fractional_scale = surface.fractional_scale_tracker.last_sent_scale120();
+                let toplevel_replay = if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
+                    let last_configure = toplevel.last_host_configure;
+                    let last_suspended = toplevel.last_host_suspended;
+                    let pending_close = mem::take(&mut toplevel.pending_close);
+                    let pause_transition = surface.pause_tracker.on_suspended(last_suspended);
+                    Some((last_configure, pause_transition, pending_close))
+                } else {
+                    None
+                };
+                (wl_surface, fractional_scale, toplevel_replay)
+            })
+        else {
+            return;
+        };
+
+        self.send_surface_outputs(&wl_surface);
+
+        if let Some(scale120) = fractional_scale {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Event::Surface(SurfaceEvent {
+                    surface_id: target.surface,
+                    payload: SurfaceEventPayload::PreferredFractionalScale(scale120),
+                })));
+        }
+
+        if let Some((last_configure, pause_transition, pending_close)) = toplevel_replay {
+            if pause_transition == Some(true) {
+                self.send_surface_paused(target.surface, true);
+            }
+            if let Some(configure) = last_configure {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Event::Toplevel(ToplevelEvent::Configure(
+                        configure,
+                    ))));
+            }
+            if pending_close {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Event::Toplevel(ToplevelEvent::Close(
+                        ToplevelClose {
+                            surface_id: target.surface,
+                        },
+                    ))));
+            }
+        }
+
+        if !self.is_session_locked() {
+            if let Some((focused, serial)) = self.input.host_keyboard_focus
+                && focused == target
+            {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Event::KeyboardEvent(
+                        KeyboardEvent::Enter {
+                            serial,
+                            surface_id: target.surface,
+                            keycodes: Vec::new(),
+                            keysyms: Vec::new(),
+                        },
+                    )));
+                if let Some((mod_serial, raw_modifiers, layout_index)) = self.input.last_modifiers {
+                    self.serializer
+                        .writer()
+                        .send(SendType::Object(Event::KeyboardEvent(
+                            KeyboardEvent::Modifiers {
+                                serial: mod_serial,
+                                raw_modifiers,
+                                layout_index,
+                            },
+                        )));
+                }
+            }
+            if let Some((focused, position, serial)) = self.input.host_pointer_focus
+                && focused == target
+            {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Event::PointerFrame(vec![PointerEvent {
+                        surface_id: target.surface,
+                        position,
+                        kind: PointerEventKind::Enter { serial },
+                    }])));
+                for seat_obj in &mut self.input.seat_objects {
+                    if let Some(host_pointer) = seat_obj.pointer.as_mut() {
+                        host_pointer.restore_relative_pointer_focus_for_rebind(
+                            target.client,
+                            target.surface,
+                        );
+                    }
+                }
+            }
+        }
+    }
     #[instrument(skip(self), level = "debug")]
     fn handle_commit(
         &mut self,
@@ -50,6 +174,28 @@ impl WprsClientState {
         surface_id: WlSurfaceId,
         mut surface_state: SurfaceState,
     ) -> Result<()> {
+        let target = ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        };
+        let mut was_preserved = self.preserved_surfaces.remove(&target);
+        if was_preserved {
+            let role_conflict = self
+                .remote_display
+                .clients
+                .get(&client_id)
+                .and_then(|c| c.surfaces.get(&surface_id))
+                .is_some_and(|s| !roles_compatible(s.role.as_ref(), surface_state.role.as_ref()));
+            if role_conflict {
+                warn!(
+                    ?target,
+                    "Preserved surface role changed across disconnect; tearing down before rebind.",
+                );
+                self.handle_surface_destroy(target);
+                was_preserved = false;
+            }
+        }
+
         let buffer_assignment = surface_state.buffer.take();
         let had_new_buffer = buffer_assignment
             .as_ref()
@@ -90,6 +236,16 @@ impl WprsClientState {
             .get(&client_id)
             .and_then(|c| c.surfaces.get(&surface_id))
             .is_some_and(|s| matches!(s.role, Some(Role::XdgToplevel(_))));
+        if self.preserved_server_instance_id.is_some() {
+            for child in &surface_state.z_ordered_children {
+                if child.id != surface_id {
+                    self.preserved_live_children.insert(ClientSurface {
+                        client: client_id,
+                        surface: child.id,
+                    });
+                }
+            }
+        }
         let client = self.remote_display.client(&client_id);
         let surfaces = &mut client.surfaces;
 
@@ -140,6 +296,9 @@ impl WprsClientState {
                 &self.globals.wp_content_type_manager,
                 &self.qh,
             );
+            if was_preserved {
+                remote_surface.reconnecting_dimmed = false;
+            }
             remote_surface.set_alpha_multiplier(
                 surface_state.alpha_multiplier,
                 self.globals.alpha_modifier_manager.as_ref(),
@@ -228,6 +387,7 @@ impl WprsClientState {
                     &self.globals.shm_state,
                     &self.qh,
                     &self.title_prefix,
+                    was_preserved,
                 )
                 .location(loc!())?;
             },
@@ -341,6 +501,9 @@ impl WprsClientState {
                 self.materialize_keyboard_shortcuts_inhibitor_for_surface(child);
             }
         }
+        if was_preserved {
+            self.replay_rebound_surface_host_state(target);
+        }
         Ok(())
     }
 
@@ -359,6 +522,9 @@ impl WprsClientState {
         self.remove_keyboard_shortcuts_inhibit_for_surface(surface.client, surface.surface);
         self.input
             .clear_cursor_for_surface(surface.client, surface.surface);
+        self.preserved_surfaces.remove(&surface);
+        self.preserved_live_children.remove(&surface);
+        self.input.clear_host_focus_for_surface(surface);
         self.selection
             .clear_pending_toplevel_drag_attach_for(surface);
         self.clear_toplevel_children_of_surface(surface);

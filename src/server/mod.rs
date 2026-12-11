@@ -724,6 +724,16 @@ pub(crate) struct ActivePointerGesture {
     pub(crate) last_time: u32,
 }
 
+/// Tracks deferred surfaces from [`WprsServerState::handle_connect`] so
+/// [`Request::InitialSyncComplete`] is emitted strictly after every live
+/// surface from initial sync has committed (or been destroyed).
+#[derive(Debug)]
+enum InitialSyncState {
+    Building(HashSet<WlSurfaceId>),
+    WaitingDeferred(HashSet<WlSurfaceId>),
+    Complete,
+}
+
 /// Per-connection state for the currently active `wprsc` client session.
 ///
 /// Created on connect and dropped atomically on disconnect so no
@@ -733,6 +743,7 @@ pub(crate) struct ClientSession {
     pub(crate) conn_id: u64,
     pub(crate) surfaces: HashMap<WlSurfaceId, SessionSurfaceState>,
     pub(crate) sync_tree: SyncTreeTracker,
+    initial_sync: InitialSyncState,
     pub(crate) frame_backpressure: FrameBackpressure,
     pub(crate) link_estimator: LinkEstimator,
     pub(crate) idle_refresh_frames: u64,
@@ -774,6 +785,7 @@ impl ClientSession {
             conn_id,
             surfaces: HashMap::new(),
             sync_tree: SyncTreeTracker::default(),
+            initial_sync: InitialSyncState::Building(HashSet::new()),
             frame_backpressure: FrameBackpressure::new(constants::MAX_IN_FLIGHT_FRAMES),
             link_estimator: LinkEstimator::new(
                 adaptive_hybrid,
@@ -903,6 +915,38 @@ impl ClientSession {
         Some(value)
     }
 
+    pub(crate) fn record_initial_sync_deferred(&mut self, surface_id: WlSurfaceId) {
+        if let InitialSyncState::Building(pending) = &mut self.initial_sync {
+            pending.insert(surface_id);
+        }
+    }
+
+    pub(crate) fn finish_initial_sync_building(&mut self) {
+        if let InitialSyncState::Building(pending) =
+            mem::replace(&mut self.initial_sync, InitialSyncState::Complete)
+        {
+            self.initial_sync = InitialSyncState::WaitingDeferred(pending);
+        }
+    }
+
+    pub(crate) fn complete_initial_sync_surface(&mut self, surface_id: WlSurfaceId) {
+        match &mut self.initial_sync {
+            InitialSyncState::Building(pending) | InitialSyncState::WaitingDeferred(pending) => {
+                pending.remove(&surface_id);
+            },
+            InitialSyncState::Complete => {},
+        }
+    }
+
+    pub(crate) fn try_complete_initial_sync(&mut self) -> bool {
+        if let InitialSyncState::WaitingDeferred(pending) = &self.initial_sync
+            && pending.is_empty()
+        {
+            self.initial_sync = InitialSyncState::Complete;
+            return true;
+        }
+        false
+    }
     pub(crate) fn take_buffer_encode_inputs(
         &mut self,
         surface_id: WlSurfaceId,
@@ -950,6 +994,7 @@ impl ClientSession {
 
     pub(crate) fn mark_surface_committed(&mut self, surface_id: WlSurfaceId) {
         self.surfaces.entry(surface_id).or_default().committed = true;
+        self.complete_initial_sync_surface(surface_id);
     }
 
     pub(crate) fn clear_surface_committed(&mut self, surface_id: WlSurfaceId) -> bool {
@@ -998,6 +1043,7 @@ impl ClientSession {
     /// and returns whether it was committed/deferred along with any held frame
     /// callbacks.
     pub(crate) fn remove_surface(&mut self, surface_id: WlSurfaceId) -> RemovedSessionSurface {
+        self.complete_initial_sync_surface(surface_id);
         self.sync_tree.remove_surface(surface_id);
         let was_deferred = self.frame_backpressure.remove_deferred(surface_id);
         if self
@@ -1141,6 +1187,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
     if was_deferred {
         state.flush_ready_deferred_sync_ancestors();
     }
+    state.maybe_emit_initial_sync_complete();
     state.cancel_active_pointer_gesture_for_surface(surface_id);
     state.on_touch_surface_destroyed(surface_id);
     state.on_tablet_surface_destroyed(surface, surface_id);
@@ -1174,17 +1221,21 @@ impl PendingTileCacheOp {
     }
 }
 
-fn mint_tile_cache_session_id(prev: [u8; 16]) -> [u8; 16] {
+fn mint_random_id_128(avoid: [u8; 16]) -> [u8; 16] {
     loop {
         let lo = RandomState::new().hash_one(0u64);
         let hi = RandomState::new().hash_one(1u64);
         let mut id = [0u8; 16];
         id[0..8].copy_from_slice(&lo.to_le_bytes());
         id[8..16].copy_from_slice(&hi.to_le_bytes());
-        if id != [0u8; 16] && id != prev {
+        if id != [0u8; 16] && id != avoid {
             return id;
         }
     }
+}
+
+fn mint_tile_cache_session_id(prev: [u8; 16]) -> [u8; 16] {
+    mint_random_id_128(prev)
 }
 
 /// Observable RAM tile-cache session and hit/put counters on `wprsd`.
@@ -1241,6 +1292,7 @@ pub struct WprsServerState {
     pub(crate) idle_refresh_timer_deadline: Option<Instant>,
     pub(crate) idle_refresh_timer_gen: u64,
     pub xwayland_enabled: bool,
+    instance_id: [u8; 16],
     pub xdg_shell_state: XdgShellState,
     pub xdg_decoration_state: XdgDecorationState,
     // TODO(https://gitlab.gnome.org/GNOME/gtk/-/merge_requests/6398): rip this
@@ -1424,6 +1476,7 @@ impl WprsServerState {
             idle_refresh_timer_deadline: None,
             idle_refresh_timer_gen: 0,
             xwayland_enabled,
+            instance_id: mint_random_id_128([0u8; 16]),
             xdg_shell_state: XdgShellState::new::<Self>(&dh),
             xdg_decoration_state: XdgDecorationState::new::<Self>(&dh),
             kde_decoration_state: KdeDecorationState::new::<Self>(&dh, kde_default_decoration_mode),
@@ -1488,6 +1541,29 @@ impl WprsServerState {
             session: None,
             systemd_notifier: None,
         })
+    }
+
+    /// Returns the process-lifetime 128-bit server identity minted once in
+    /// [`WprsServerState::new`] and never rotated across reconnects or
+    /// tile-cache resets.
+    #[inline]
+    pub fn instance_id(&self) -> [u8; 16] {
+        self.instance_id
+    }
+
+    pub(crate) fn maybe_emit_initial_sync_complete(&mut self) {
+        if !self.is_connected() {
+            return;
+        }
+        let should_emit = self
+            .session
+            .as_mut()
+            .is_some_and(ClientSession::try_complete_initial_sync);
+        if should_emit {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::InitialSyncComplete));
+        }
     }
 
     /// Installs a [`SystemdNotifier`] used to emit live `STATUS=...` updates

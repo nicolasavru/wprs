@@ -1617,3 +1617,28 @@ fn test_remote_buffer_swapchain_variable_dy_scroll_no_double_copy() {
     }
     assert_eq!(byte_len, height * stride);
 }
+#[test]
+fn test_format_toplevel_title_variants() {
+    use crate::client::xdg_shell::format_toplevel_title;
+
+    assert_eq!(format_toplevel_title("", Some("Editor"), false), "Editor");
+    assert_eq!(
+        format_toplevel_title("", Some("Editor"), true),
+        "[reconnecting] Editor"
+    );
+    assert_eq!(
+        format_toplevel_title("[remote] ", Some("Editor"), false),
+        "[remote] Editor"
+    );
+    assert_eq!(
+        format_toplevel_title("[remote] ", Some("Editor"), true),
+        "[reconnecting] [remote] Editor"
+    );
+    assert_eq!(format_toplevel_title("", None, false), "");
+    assert_eq!(format_toplevel_title("", None, true), "[reconnecting] ");
+    assert_eq!(format_toplevel_title("[remote] ", None, false), "[remote] ");
+    assert_eq!(
+        format_toplevel_title("[remote] ", None, true),
+        "[reconnecting] [remote] "
+    );
+}

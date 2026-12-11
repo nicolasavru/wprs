@@ -464,6 +464,8 @@ impl Dispatch<ZwpPointerGestureSwipeV1, PointerGestureProxyData> for WprsClientS
                 let target = state
                     .object_bimap
                     .get_by_right(&surface.id())
+                    .copied()
+                    .filter(|cs| !state.is_surface_detached(cs.client, cs.surface))
                     .map(|cs| (cs.client, cs.surface));
                 state.input.pointer_gestures.on_begin(
                     PointerGestureKind::Swipe,
@@ -521,6 +523,8 @@ impl Dispatch<ZwpPointerGesturePinchV1, PointerGestureProxyData> for WprsClientS
                 let target = state
                     .object_bimap
                     .get_by_right(&surface.id())
+                    .copied()
+                    .filter(|cs| !state.is_surface_detached(cs.client, cs.surface))
                     .map(|cs| (cs.client, cs.surface));
                 state.input.pointer_gestures.on_begin(
                     PointerGestureKind::Pinch,
@@ -589,6 +593,8 @@ impl Dispatch<ZwpPointerGestureHoldV1, PointerGestureProxyData> for WprsClientSt
                 let target = state
                     .object_bimap
                     .get_by_right(&surface.id())
+                    .copied()
+                    .filter(|cs| !state.is_surface_detached(cs.client, cs.surface))
                     .map(|cs| (cs.client, cs.surface));
                 state.input.pointer_gestures.on_begin(
                     PointerGestureKind::Hold,

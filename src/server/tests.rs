@@ -27,6 +27,7 @@ use smithay_client_toolkit::reexports::client::EventQueue;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::WEnum as ClientWEnum;
+use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer as ClientWlBuffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_callback::WlCallback;
 use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_keyboard;
@@ -37,7 +38,13 @@ use smithay_client_toolkit::reexports::client::protocol::wl_registry;
 use smithay_client_toolkit::reexports::client::protocol::wl_registry::WlRegistry;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat as ClientWlSeat;
+use smithay_client_toolkit::reexports::client::protocol::wl_shm::WlShm as ClientWlShm;
+use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool as ClientWlShmPool;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface as client_xdg_surface;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface::XdgSurface as ClientXdgSurface;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::XdgToplevel as ClientXdgToplevel;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase as ClientXdgWmBase;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape as ClientCursorShape;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
@@ -211,6 +218,10 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
         rx1.try_recv().unwrap(),
         SendType::Object(Request::Capabilities(_))
     ));
+    assert!(matches!(
+        rx1.try_recv().unwrap(),
+        SendType::Object(Request::InitialSyncComplete)
+    ));
 
     let serial = {
         let session = state.session_mut();
@@ -229,6 +240,10 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
     assert!(matches!(
         rx2.try_recv().unwrap(),
         SendType::Object(Request::Capabilities(_))
+    ));
+    assert!(matches!(
+        rx2.try_recv().unwrap(),
+        SendType::Object(Request::InitialSyncComplete)
     ));
     let session = state.session_mut();
     assert_eq!(session.conn_id, c2);
@@ -430,6 +445,8 @@ struct RelativeMotionWireEvent {
 #[derive(Default)]
 struct TestWaylandApp {
     compositor: Option<WlCompositor>,
+    shm: Option<ClientWlShm>,
+    xdg_wm_base: Option<ClientXdgWmBase>,
     seat: Option<ClientWlSeat>,
     keyboard: Option<ClientWlKeyboard>,
     pointer: Option<ClientWlPointer>,
@@ -465,6 +482,14 @@ impl ClientDispatch<WlRegistry, ()> for TestWaylandApp {
                 "wl_compositor" => {
                     state.compositor =
                         Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
+                },
+                "wl_shm" => {
+                    state.shm =
+                        Some(registry.bind::<ClientWlShm, _, _>(name, version.min(1), qh, ()));
+                },
+                "xdg_wm_base" => {
+                    state.xdg_wm_base =
+                        Some(registry.bind::<ClientXdgWmBase, _, _>(name, version.min(5), qh, ()));
                 },
                 "wl_seat" => {
                     state.seat =
@@ -524,6 +549,81 @@ impl ClientDispatch<ClientWlSurface, ()> for TestWaylandApp {
         _state: &mut Self,
         _proxy: &ClientWlSurface,
         _event: <ClientWlSurface as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ClientWlShm, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientWlShm,
+        _event: <ClientWlShm as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ClientWlShmPool, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientWlShmPool,
+        _event: <ClientWlShmPool as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ClientWlBuffer, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientWlBuffer,
+        _event: <ClientWlBuffer as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ClientXdgWmBase, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientXdgWmBase,
+        _event: <ClientXdgWmBase as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ClientXdgSurface, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        proxy: &ClientXdgSurface,
+        event: client_xdg_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let client_xdg_surface::Event::Configure { serial } = event {
+            proxy.ack_configure(serial);
+        }
+    }
+}
+
+impl ClientDispatch<ClientXdgToplevel, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientXdgToplevel,
+        _event: <ClientXdgToplevel as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
@@ -3192,4 +3292,187 @@ fn test_server_emits_systemd_status_on_connect_disconnect_and_stall() {
 
     drop(receiver);
     _ = std::fs::remove_file(&notify_path);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_server_instance_id_stable_and_initial_sync_complete_after_deferred_surfaces() {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    use nix::sys::memfd::MFdFlags;
+    use nix::sys::memfd::memfd_create;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+
+    let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let mut event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    let instance_id = state.instance_id();
+    assert_ne!(instance_id, [0u8; 16]);
+
+    // A second WprsServerState instance mints a distinct process-lifetime ID.
+    let ser_other: Serializer<Request, Event> = Serializer::new_test_server();
+    let display_other: Display<WprsServerState> = Display::new().unwrap();
+    let loop_other: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let state_other = WprsServerState::new(
+        display_other.handle(),
+        loop_other.handle(),
+        ser_other,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    assert_ne!(state_other.instance_id(), [0u8; 16]);
+    assert_ne!(state_other.instance_id(), instance_id);
+
+    // Connect a Wayland app and map two buffered toplevel surfaces so surface #2
+    // is deferred behind surface #1's Phase-B encode during `handle_connect`.
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer())),
+        )
+        .unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut queue: EventQueue<TestWaylandApp> = conn.new_event_queue();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut app = TestWaylandApp::default();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let compositor = app.compositor.clone().unwrap();
+    let wm_base = app.xdg_wm_base.clone().unwrap();
+    let shm = app.shm.clone().unwrap();
+
+    let make_buf = |byte: u8| {
+        let fd = memfd_create("wprs-init-sync-test", MFdFlags::MFD_CLOEXEC).unwrap();
+        let mut file = std::fs::File::from(fd);
+        file.write_all(&vec![byte; 16 * 16 * 4]).unwrap();
+        let pool = shm.create_pool(file.as_fd(), 16 * 16 * 4, &qh, ());
+        let buf = pool.create_buffer(0, 16, 16, 16 * 4, wl_shm::Format::Xrgb8888, &qh, ());
+        (file, pool, buf)
+    };
+
+    let s1 = compositor.create_surface(&qh, ());
+    let xs1 = wm_base.get_xdg_surface(&s1, &qh, ());
+    let _tl1 = xs1.get_toplevel(&qh, ());
+    s1.commit();
+
+    let s2 = compositor.create_surface(&qh, ());
+    let xs2 = wm_base.get_xdg_surface(&s2, &qh, ());
+    let _tl2 = xs2.get_toplevel(&qh, ());
+    s2.commit();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let (_f1, _p1, b1) = make_buf(0x41);
+    s1.attach(Some(&b1), 0, 0);
+    s1.commit();
+
+    let (_f2, _p2, b2) = make_buf(0x42);
+    s2.attach(Some(&b2), 0, 0);
+    s2.commit();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let wid1 = server_surface_id(&state, &s1);
+    let wid2 = server_surface_id(&state, &s2);
+
+    // Connect client #1 -> Capabilities carries exact `instance_id`; surface #2
+    // is deferred while surface #1 encodes, so `InitialSyncComplete` must NOT
+    // be emitted before surface #2 commits!
+    let (conn1, rx1) = state.serializer.connect_test_client();
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
+
+    let mut initial_msgs = Vec::new();
+    while let Ok(msg) = rx1.try_recv() {
+        initial_msgs.push(msg);
+    }
+    let caps1 = initial_msgs
+        .iter()
+        .find_map(|m| match m {
+            SendType::Object(Request::Capabilities(c)) => Some(c.clone()),
+            _ => None,
+        })
+        .expect("Capabilities must be sent on connect");
+    assert_eq!(caps1.server_instance_id, instance_id);
+    assert!(
+        !initial_msgs
+            .iter()
+            .any(|m| matches!(m, SendType::Object(Request::InitialSyncComplete))),
+        "InitialSyncComplete must wait until deferred surface #2 commits: {initial_msgs:?}",
+    );
+
+    // Drain surface #1's encode and ack its frame so surface #2 flushes and
+    // `InitialSyncComplete` arrives strictly AFTER surface #2's Commit.
+    state.drain_pending_encode(&mut event_loop);
+    state.handle_event(conn1, RecvType::Object(Event::FrameAck { seq: 1 }));
+    state.drain_pending_encode(&mut event_loop);
+
+    let mut all_msgs = initial_msgs;
+    while let Ok(msg) = rx1.try_recv() {
+        all_msgs.push(msg);
+    }
+    let mut committed = Vec::new();
+    let mut sync_complete_idx = None;
+    for (idx, msg) in all_msgs.iter().enumerate() {
+        match msg {
+            SendType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(_),
+            })) => committed.push((idx, surface.surface)),
+            SendType::Object(Request::InitialSyncComplete) => {
+                assert!(
+                    sync_complete_idx.is_none(),
+                    "InitialSyncComplete must be emitted at most once per session",
+                );
+                sync_complete_idx = Some(idx);
+            },
+            _ => {},
+        }
+    }
+    let sync_idx = sync_complete_idx.expect("InitialSyncComplete must be emitted after flush");
+    let wid1_idx = committed
+        .iter()
+        .find_map(|&(idx, sid)| (sid == wid1).then_some(idx))
+        .expect("surface #1 must commit");
+    let wid2_idx = committed
+        .iter()
+        .find_map(|&(idx, sid)| (sid == wid2).then_some(idx))
+        .expect("surface #2 must commit");
+    assert!(wid1_idx < sync_idx);
+    assert!(wid2_idx < sync_idx);
+
+    // Rotate tile-cache config and reconnect -> `instance_id` MUST remain identical.
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DEFAULT)),
+    );
+    state.handle_event(conn1, RecvType::Disconnected);
+    let (conn2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
+    let mut caps2 = None;
+    while let Ok(msg) = rx2.try_recv() {
+        if let SendType::Object(Request::Capabilities(c)) = msg {
+            caps2 = Some(c);
+        }
+    }
+    let caps2 = caps2.expect("Reconnect must emit Capabilities");
+    assert_eq!(caps2.server_instance_id, instance_id);
+    assert_eq!(state.instance_id(), instance_id);
+    state.drain_pending_encode(&mut event_loop);
 }

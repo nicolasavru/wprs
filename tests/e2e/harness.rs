@@ -577,6 +577,34 @@ impl E2eHarness {
     /// Creates an E2E harness whose `wprsc` runs the shared production
     /// `calloop` auto-reconnect driver with short test backoff bounds.
     pub fn with_auto_reconnect(tag: &str, options: ClientOptions, auto_reconnect: bool) -> Self {
+        Self::with_auto_reconnect_mock_host(tag, options, auto_reconnect, MockHost::new())
+    }
+
+    /// Creates an auto-reconnect E2E harness using a custom [`MockHost`].
+    pub fn with_auto_reconnect_mock_host(
+        tag: &str,
+        options: ClientOptions,
+        auto_reconnect: bool,
+        host: MockHost,
+    ) -> Self {
+        Self::with_auto_reconnect_mock_host_and_backoff(
+            tag,
+            options,
+            auto_reconnect,
+            host,
+            Duration::from_millis(20),
+        )
+    }
+
+    /// Creates an auto-reconnect E2E harness using a custom [`MockHost`] and
+    /// initial reconnect backoff delay.
+    pub fn with_auto_reconnect_mock_host_and_backoff(
+        tag: &str,
+        options: ClientOptions,
+        auto_reconnect: bool,
+        mut host: MockHost,
+        initial_backoff: Duration,
+    ) -> Self {
         let expected_mode = options.compression_mode;
         let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
 
@@ -589,7 +617,6 @@ impl E2eHarness {
         server.insert_app_client(server_app_sock);
         let app = RemoteApp::from_socket(client_app_sock, temp_dir.path().to_path_buf());
 
-        let mut host = MockHost::new();
         let reconnect_config = ReconnectConfig {
             socket_path,
             connect_options: ClientConnectOptions {
@@ -599,8 +626,8 @@ impl E2eHarness {
                 ..ClientConnectOptions::default()
             },
             auto_reconnect,
-            initial_backoff: Duration::from_millis(20),
-            max_backoff: Duration::from_millis(100),
+            initial_backoff,
+            max_backoff: initial_backoff.max(Duration::from_millis(100)),
             stability_window: Duration::from_secs(5),
             heartbeat_interval: Duration::from_secs(60),
         };
@@ -837,6 +864,10 @@ impl E2eHarness {
         if let Some(client) = &mut self.client {
             client.pump();
         }
+        // Dispatch any host-bound Wayland requests flushed by the second client
+        // pump (e.g., `[reconnecting] ` title updates on EOF) before callers or
+        // `pump_until` predicates inspect `self.host`.
+        self.host.dispatch();
         if self.server.is_running() {
             self.server.pump();
             self.app.pump();

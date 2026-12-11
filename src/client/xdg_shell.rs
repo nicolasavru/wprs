@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::mem;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -260,6 +261,26 @@ impl Drop for HostToplevelIcon {
     }
 }
 
+/// Prefix prepended to preserved host toplevel titles while `wprsc` is
+/// detached and reconnecting to `wprsd`.
+pub(crate) const RECONNECTING_TITLE_PREFIX: &str = "[reconnecting] ";
+
+/// Formats the host `xdg_toplevel` window title from `title_prefix`, the
+/// remote application's `title`, and whether the surface is currently
+/// detached and reconnecting.
+pub(crate) fn format_toplevel_title(
+    title_prefix: &str,
+    title: Option<&str>,
+    reconnecting: bool,
+) -> String {
+    let base_title = title.unwrap_or("");
+    if reconnecting {
+        format!("{RECONNECTING_TITLE_PREFIX}{title_prefix}{base_title}")
+    } else {
+        format!("{title_prefix}{base_title}")
+    }
+}
+
 #[derive(Debug)]
 pub struct RemoteXdgToplevel {
     // Declared ahead of `local_window` so `HostXdgDialog::drop` sends
@@ -268,6 +289,12 @@ pub struct RemoteXdgToplevel {
     host_dialog: Option<HostXdgDialog>,
     pub local_window: Window,
     pub configured: bool,
+    pub(crate) reconnecting: bool,
+    pub(crate) last_host_configure: Option<ToplevelConfigure>,
+    pub(crate) last_host_suspended: bool,
+    pub(crate) pending_close: bool,
+    pub(crate) maximized: Option<bool>,
+    pub(crate) fullscreen: Option<FullscreenState>,
     pub(crate) resize_pacer: DragResizePacer,
     pub(crate) desired_parent: Option<ClientSurface>,
     pub(crate) applied_parent: Option<ClientSurface>,
@@ -362,6 +389,12 @@ impl RemoteXdgToplevel {
             host_dialog: None,
             local_window,
             configured: false,
+            reconnecting: false,
+            last_host_configure: None,
+            last_host_suspended: false,
+            pending_close: false,
+            maximized: toplevel_state.maximized,
+            fullscreen: toplevel_state.fullscreen,
             resize_pacer: DragResizePacer::default(),
             desired_parent,
             applied_parent,
@@ -387,12 +420,59 @@ impl RemoteXdgToplevel {
         Ok(())
     }
 
-    fn set_title(&mut self, title: Option<String>) {
-        if self.title != title {
+    pub(crate) fn enter_reconnecting_state(&mut self) {
+        self.resize_pacer = DragResizePacer::default();
+        if !self.reconnecting {
+            self.reconnecting = true;
+            self.local_window.set_title(format_toplevel_title(
+                &self.title_prefix,
+                self.title.as_deref(),
+                true,
+            ));
+        }
+    }
+
+    fn set_title(&mut self, title: Option<String>, force_update: bool) {
+        let changed = self.title != title;
+        if changed {
             self.title = title;
-            if let Some(title) = &self.title {
-                self.local_window
-                    .set_title(format!("{}{}", self.title_prefix, title));
+        }
+        if force_update || (changed && self.title.is_some()) {
+            self.local_window.set_title(format_toplevel_title(
+                &self.title_prefix,
+                self.title.as_deref(),
+                self.reconnecting,
+            ));
+        }
+    }
+
+    fn sync_maximized_and_fullscreen(
+        &mut self,
+        maximized: Option<bool>,
+        fullscreen: Option<FullscreenState>,
+        output_state: &OutputState,
+    ) {
+        if self.maximized != maximized {
+            self.maximized = maximized;
+            if let Some(is_maximized) = maximized {
+                if is_maximized {
+                    self.local_window.set_maximized();
+                } else {
+                    self.local_window.unset_maximized();
+                }
+            }
+        }
+        if self.fullscreen != fullscreen {
+            self.fullscreen = fullscreen;
+            match fullscreen {
+                Some(FullscreenState::Set(output_id)) => {
+                    let output = output_id.and_then(|id| find_output(output_state, id));
+                    self.local_window.set_fullscreen(output.as_ref());
+                },
+                Some(FullscreenState::Unset) => {
+                    self.local_window.unset_fullscreen();
+                },
+                None => {},
             }
         }
     }
@@ -596,11 +676,13 @@ impl RemoteXdgToplevel {
         desired_parent: Option<ClientSurface>,
         parent_window: Option<&Window>,
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
+        output_state: &OutputState,
         icon_manager: Option<&XdgToplevelIconManagerV1>,
         tag_manager: Option<&HostToplevelTagManager>,
         dialog_manager: Option<&HostXdgWmDialog>,
         shm_state: &Shm,
         qh: &QueueHandle<WprsClientState>,
+        rebound_from_preserve: bool,
     ) -> Result<bool> {
         let toplevel_state = surface_state
             .role
@@ -619,7 +701,15 @@ impl RemoteXdgToplevel {
             .as_xdg_toplevel_mut()
             .location(loc!())?;
 
+        let exited_reconnecting = mem::replace(&mut remote_toplevel.reconnecting, false);
         remote_toplevel.apply_parent_update(desired_parent, parent_window);
+        if rebound_from_preserve {
+            remote_toplevel.sync_maximized_and_fullscreen(
+                toplevel_state.maximized,
+                toplevel_state.fullscreen,
+                output_state,
+            );
+        }
 
         if let Some(xdg_surface_state) = &surface_state.xdg_surface_state {
             if let Some(window_geometry) = xdg_surface_state.window_geometry {
@@ -629,7 +719,10 @@ impl RemoteXdgToplevel {
             remote_toplevel.set_min_size(xdg_surface_state.min_size);
         }
 
-        remote_toplevel.set_title(toplevel_state.title);
+        remote_toplevel.set_title(
+            toplevel_state.title,
+            exited_reconnecting || rebound_from_preserve,
+        );
         remote_toplevel.set_app_id(toplevel_state.app_id);
         remote_toplevel.set_tag(toplevel_state.tag, tag_manager);
         remote_toplevel.set_description(toplevel_state.description, tag_manager);
@@ -657,6 +750,7 @@ impl RemoteXdgToplevel {
         shm_state: &Shm,
         qh: &QueueHandle<WprsClientState>,
         title_prefix: &str,
+        rebound_from_preserve: bool,
     ) -> Result<bool> {
         Self::set_role(
             &surface_state,
@@ -676,11 +770,13 @@ impl RemoteXdgToplevel {
             desired_parent,
             parent_window,
             surfaces,
+            output_state,
             icon_manager,
             tag_manager,
             dialog_manager,
             shm_state,
             qh,
+            rebound_from_preserve,
         )
     }
 }

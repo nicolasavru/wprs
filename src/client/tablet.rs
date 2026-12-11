@@ -2432,7 +2432,11 @@ impl Dispatch<ZwpTabletToolV2, ()> for WprsClientState {
                 let Some(&(_, tablet_id)) = state.tablet.tablet_by_proxy.get(&tablet.id()) else {
                     return;
                 };
-                let target = state.object_bimap.get_by_right(&surface.id()).copied();
+                let target = state
+                    .object_bimap
+                    .get_by_right(&surface.id())
+                    .copied()
+                    .filter(|cs| !state.is_surface_detached(cs.client, cs.surface));
                 let events = state
                     .tablet
                     .tracker
@@ -2624,7 +2628,11 @@ impl Dispatch<ZwpTabletPadV2, ()> for WprsClientState {
                 let Some(&(_, tablet_id)) = state.tablet.tablet_by_proxy.get(&tablet.id()) else {
                     return;
                 };
-                let target = state.object_bimap.get_by_right(&surface.id()).copied();
+                let target = state
+                    .object_bimap
+                    .get_by_right(&surface.id())
+                    .copied()
+                    .filter(|cs| !state.is_surface_detached(cs.client, cs.surface));
                 let events = state
                     .tablet
                     .tracker
