@@ -411,6 +411,25 @@ impl<'a, T> TileViewMut<'a, T> {
     }
 }
 
+impl<'a, T> TileViewMut<'a, MaybeUninit<T>> {
+    /// Reinterprets a mutable view whose elements have all been initialized as
+    /// holding initialized `T` values.
+    ///
+    /// # Safety
+    /// Every element `(x, y)` in `[0, self.width()) x [0, self.height())` must
+    /// already be initialized as a valid `T`.
+    #[inline(always)]
+    pub(crate) unsafe fn assume_init(self) -> TileViewMut<'a, T> {
+        TileViewMut {
+            base: self.base.cast::<T>(),
+            stride: self.stride,
+            width: self.width,
+            height: self.height,
+            _marker: PhantomData,
+        }
+    }
+}
+
 /// Validated 2D read-only view over a [`BufferPointer`] (such as `wl_shm`).
 ///
 /// Validates once at construction that all `height` rows of `width` elements

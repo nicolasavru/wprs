@@ -841,6 +841,55 @@ impl AosKernel for Kernel {
     }
 
     #[inline(always)]
+    unsafe fn merge_bgrx_alpha_row<const STREAM: bool, const CONST_ALPHA: bool>(
+        self,
+        src: &[Vec4u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        let tw = dst.len();
+        assert_eq!(src.len(), tw);
+        assert!(CONST_ALPHA || alpha_row.len() == tw);
+        // SAFETY: NEON is mandatory on AArch64; `src` and `dst` have `tw` pixels
+        // and `alpha_row` has `tw` bytes when `!CONST_ALPHA`.
+        unsafe {
+            merge_bgrx_alpha_row_ptr::<CONST_ALPHA>(
+                src.as_ptr(),
+                alpha_row.as_ptr(),
+                const_alpha,
+                dst.as_mut_ptr(),
+                tw,
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn merge_bgrx_alpha_row_in_place<const CONST_ALPHA: bool>(
+        self,
+        pixels: &mut [Vec4u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+    ) {
+        let tw = pixels.len();
+        assert!(CONST_ALPHA || alpha_row.len() == tw);
+        let ptr = pixels.as_mut_ptr();
+        // SAFETY: NEON is mandatory on AArch64; both `src` and `dst` derive
+        // from the single mutable pointer `ptr`, and `merge_bgrx_alpha_row_ptr`
+        // loads each chunk completely before writing back to the exact same
+        // pixels.
+        unsafe {
+            merge_bgrx_alpha_row_ptr::<CONST_ALPHA>(
+                ptr.cast_const(),
+                alpha_row.as_ptr(),
+                const_alpha,
+                ptr.cast::<MaybeUninit<Vec4u8>>(),
+                tw,
+            );
+        }
+    }
+
+    #[inline(always)]
     fn is_constant_plane(self, data: &[u8]) -> Option<u8> {
         // SAFETY: NEON is architecturally mandatory on AArch64.
         unsafe { simd_bytes::is_constant_plane::<NeonBytes>(data) }
@@ -1159,6 +1208,58 @@ impl PaletteKernel for Kernel {
         }
         if lim < tw {
             decode_palette_8bpp_scalar(lut, &packed_row[lim..], &mut dst[lim..]);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn merge_bgrx_alpha_row_ptr<const CONST_ALPHA: bool>(
+    src: *const Vec4u8,
+    alpha_p: *const u8,
+    const_alpha: u8,
+    dst: *mut MaybeUninit<Vec4u8>,
+    tw: usize,
+) {
+    let lim16 = (tw / 16) * 16;
+    let lim8 = (tw / 8) * 8;
+    // SAFETY: NEON is mandatory on AArch64; caller guarantees `src` readable and
+    // `dst` writable for `tw` pixels (identical pointers allowed) and `alpha_p`
+    // readable for `tw` bytes when `!CONST_ALPHA`.
+    unsafe {
+        let src_b = src.cast::<u8>();
+        let dst_b = dst.cast::<u8>();
+        let const_a16 = vdupq_n_u8(const_alpha);
+        let mut x = 0usize;
+        while x < lim16 {
+            let mut px = vld4q_u8(src_b.add(x * 4));
+            px.3 = if CONST_ALPHA {
+                const_a16
+            } else {
+                vld1q_u8(alpha_p.add(x))
+            };
+            vst4q_u8(dst_b.add(x * 4), px);
+            x += 16;
+        }
+        if x < lim8 {
+            let mut px = vld4_u8(src_b.add(x * 4));
+            px.3 = if CONST_ALPHA {
+                vdup_n_u8(const_alpha)
+            } else {
+                vld1_u8(alpha_p.add(x))
+            };
+            vst4_u8(dst_b.add(x * 4), px);
+            x += 8;
+        }
+        while x < tw {
+            let px = src.add(x).read();
+            let a = if CONST_ALPHA {
+                const_alpha
+            } else {
+                *alpha_p.add(x)
+            };
+            dst.add(x)
+                .write(MaybeUninit::new(Vec4u8(px.0, px.1, px.2, a)));
+            x += 1;
         }
     }
 }

@@ -15,6 +15,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::num::NonZeroUsize;
+use std::slice;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -269,6 +270,112 @@ pub(super) fn rect_psnr_rgb(orig: &[u8], dec: &[u8], stride_px: usize, rect: Til
 /// Compares `kernel` bit-for-bit against [`ScalarKernel`] across all edge
 /// widths (`1..=65`, `127..=129`, `255`, `256`, `300`) for every row primitive.
 pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str) {
+    // Exhaustive `tw = 0..=256, 300` parity for `merge_bgrx_alpha_row`
+    // (varying & constant alpha, aligned STREAM=true & unaligned STREAM=false)
+    // and `merge_bgrx_alpha_row_in_place` against `ScalarKernel`.
+    let merge_widths: Vec<usize> = if cfg!(miri) {
+        (0..=33)
+            .chain([63, 64, 65, 127, 128, 129, 255, 256, 300])
+            .collect()
+    } else {
+        (0..=256).chain([300]).collect()
+    };
+    let mut merge_dst_bytes = vec![0xAAu8; (300 + 17) * 4];
+    let merge_aligned_off = (64 - (merge_dst_bytes.as_ptr() as usize & 63)) & 63;
+    for tw in merge_widths {
+        let bgrx_src: Vec<Vec4u8> = (0..tw)
+            .map(|i| {
+                let k = (i * 19 + tw * 7) as u32;
+                Vec4u8(
+                    ((k * k + 13) & 0xFF) as u8,
+                    ((k * 31 + 5) & 0xFF) as u8,
+                    ((k * 17 + 201) & 0xFF) as u8,
+                    ((i * 13 + 7) & 0xFF) as u8,
+                )
+            })
+            .collect();
+        let merge_alpha: Vec<u8> = (0..tw).map(|i| ((i * 37 + tw * 5) & 0xFF) as u8).collect();
+        let mut ref_var = vec![Vec4u8(0, 0, 0, 0); tw];
+        let mut ref_const = vec![Vec4u8(0, 0, 0, 0); tw];
+        unsafe {
+            ScalarKernel.merge_bgrx_alpha_row::<false, false>(
+                &bgrx_src,
+                &merge_alpha,
+                0,
+                slice::from_raw_parts_mut(ref_var.as_mut_ptr().cast(), tw),
+            );
+            ScalarKernel.merge_bgrx_alpha_row::<false, true>(
+                &bgrx_src,
+                &[],
+                0x7E,
+                slice::from_raw_parts_mut(ref_const.as_mut_ptr().cast(), tw),
+            );
+        }
+        for (stream, byte_off) in [(true, merge_aligned_off), (false, merge_aligned_off + 4)] {
+            let dst: &mut [Vec4u8] =
+                bytemuck::cast_slice_mut(&mut merge_dst_bytes[byte_off..byte_off + tw * 4]);
+            dst.fill(Vec4u8(0, 0, 0, 0));
+            let dst_uninit: &mut [MaybeUninit<Vec4u8>] =
+                unsafe { slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), tw) };
+            unsafe {
+                if stream && K::STREAM_ALIGN > 1 {
+                    kernel.merge_bgrx_alpha_row::<true, false>(
+                        &bgrx_src,
+                        &merge_alpha,
+                        0,
+                        dst_uninit,
+                    );
+                } else {
+                    kernel.merge_bgrx_alpha_row::<false, false>(
+                        &bgrx_src,
+                        &merge_alpha,
+                        0,
+                        dst_uninit,
+                    );
+                }
+            }
+            kernel.fence_stream();
+            assert_eq!(
+                dst,
+                &ref_var[..],
+                "[{tier_name}] merge_bgrx_alpha_row varying tw={tw} stream={stream}"
+            );
+
+            dst.fill(Vec4u8(0, 0, 0, 0));
+            let dst_uninit: &mut [MaybeUninit<Vec4u8>] =
+                unsafe { slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), tw) };
+            unsafe {
+                if stream && K::STREAM_ALIGN > 1 {
+                    kernel.merge_bgrx_alpha_row::<true, true>(&bgrx_src, &[], 0x7E, dst_uninit);
+                } else {
+                    kernel.merge_bgrx_alpha_row::<false, true>(&bgrx_src, &[], 0x7E, dst_uninit);
+                }
+            }
+            kernel.fence_stream();
+            assert_eq!(
+                dst,
+                &ref_const[..],
+                "[{tier_name}] merge_bgrx_alpha_row const tw={tw} stream={stream}"
+            );
+
+            dst.copy_from_slice(&bgrx_src);
+            kernel.merge_bgrx_alpha_row_in_place::<false>(dst, &merge_alpha, 0);
+            assert_eq!(
+                dst,
+                &ref_var[..],
+                "[{tier_name}] merge_bgrx_alpha_row_in_place varying tw={tw}"
+            );
+
+            dst.copy_from_slice(&bgrx_src);
+            kernel.merge_bgrx_alpha_row_in_place::<true>(dst, &[], 0x7E);
+            assert_eq!(
+                dst,
+                &ref_const[..],
+                "[{tier_name}] merge_bgrx_alpha_row_in_place const tw={tw}"
+            );
+        }
+    }
+
     let widths: Vec<usize> = (1..=65)
         .chain([127, 128, 129, 192, 205, 255, 256, 300])
         .collect();

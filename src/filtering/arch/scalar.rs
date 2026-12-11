@@ -483,6 +483,46 @@ impl AosKernel for ScalarKernel {
     }
 
     #[inline(always)]
+    unsafe fn merge_bgrx_alpha_row<const STREAM: bool, const CONST_ALPHA: bool>(
+        self,
+        src: &[Vec4u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        let tw = dst.len();
+        assert_eq!(src.len(), tw);
+        assert!(CONST_ALPHA || alpha_row.len() == tw);
+        for (i, (out, &px)) in dst.iter_mut().zip(src).enumerate() {
+            let a = if CONST_ALPHA {
+                const_alpha
+            } else {
+                alpha_row[i]
+            };
+            out.write(Vec4u8(px.0, px.1, px.2, a));
+        }
+    }
+
+    #[inline(always)]
+    fn merge_bgrx_alpha_row_in_place<const CONST_ALPHA: bool>(
+        self,
+        pixels: &mut [Vec4u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+    ) {
+        assert!(CONST_ALPHA || alpha_row.len() == pixels.len());
+        if CONST_ALPHA {
+            for px in pixels {
+                px.3 = const_alpha;
+            }
+        } else {
+            for (px, &a) in pixels.iter_mut().zip(alpha_row) {
+                px.3 = a;
+            }
+        }
+    }
+
+    #[inline(always)]
     fn is_constant_plane(self, data: &[u8]) -> Option<u8> {
         let first = *data.first()?;
         data[1..].iter().all(|&b| b == first).then_some(first)

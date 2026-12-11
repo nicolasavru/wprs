@@ -148,9 +148,10 @@ fn prepare_alpha_decode<'a, const HAS_ALPHA: bool>(
 }
 
 #[inline(always)]
-fn decode_jpeg_alpha_rows_with<K: AosKernel>(
+unsafe fn decode_jpeg_alpha_rows_with<K: AosKernel, const STREAM: bool, const CONST_ALPHA: bool>(
     kernel: K,
     a_filt: &[u8],
+    const_alpha: u8,
     jpeg_rows: &[Vec4u8],
     mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     alpha_row_a: &mut Vec<u8>,
@@ -158,51 +159,108 @@ fn decode_jpeg_alpha_rows_with<K: AosKernel>(
 ) {
     let tw = dst.width();
     let th = dst.height();
-    ensure_len(alpha_row_a, tw);
-    if th > 1 {
-        ensure_len(alpha_row_b, tw);
+    if !CONST_ALPHA {
+        ensure_len(alpha_row_a, tw);
+        if th > 1 {
+            ensure_len(alpha_row_b, tw);
+        }
     }
     let mut use_a = true;
     for ry in 0..th {
-        let (a_cur, a_prev): (&mut [u8], &[u8]) = if use_a {
-            (
-                &mut alpha_row_a[..tw],
-                &alpha_row_b[..if ry > 0 { tw } else { 0 }],
-            )
+        let alpha_row: &[u8] = if CONST_ALPHA {
+            &[]
         } else {
-            (&mut alpha_row_b[..tw], &alpha_row_a[..tw])
+            let (a_cur, a_prev): (&mut [u8], &[u8]) = if use_a {
+                (
+                    &mut alpha_row_a[..tw],
+                    &alpha_row_b[..if ry > 0 { tw } else { 0 }],
+                )
+            } else {
+                (&mut alpha_row_b[..tw], &alpha_row_a[..tw])
+            };
+            if ry == 0 {
+                kernel.row_sub1_inverse(&a_filt[..tw], a_cur);
+            } else {
+                kernel.row_up_inverse(&a_filt[ry * tw..(ry + 1) * tw], a_prev, a_cur);
+            }
+            a_cur
         };
-        if ry == 0 {
-            kernel.row_sub1_inverse(&a_filt[..tw], a_cur);
-        } else {
-            kernel.row_up_inverse(&a_filt[ry * tw..(ry + 1) * tw], a_prev, a_cur);
-        }
         let src_row = &jpeg_rows[ry * tw..(ry + 1) * tw];
         let dst_row = dst.row_mut(ry);
-        for ((dst, &px), &a) in dst_row.iter_mut().zip(src_row).zip(a_cur.iter()) {
-            dst.write(Vec4u8(px.0, px.1, px.2, a));
+        // SAFETY: Caller guarantees `dst_row` is aligned to `K::STREAM_ALIGN`
+        // when `STREAM` is `true`.
+        unsafe {
+            kernel.merge_bgrx_alpha_row::<STREAM, CONST_ALPHA>(
+                src_row,
+                alpha_row,
+                const_alpha,
+                dst_row,
+            );
         }
         use_a = !use_a;
     }
 }
 
-struct DecodeJpegAlphaRows<'a> {
+#[inline(always)]
+fn decode_jpeg_alpha_rows_in_place_with<K: AosKernel, const CONST_ALPHA: bool>(
+    kernel: K,
+    a_filt: &[u8],
+    const_alpha: u8,
+    mut dst: TileViewMut<'_, Vec4u8>,
+    alpha_row_a: &mut Vec<u8>,
+    alpha_row_b: &mut Vec<u8>,
+) {
+    let tw = dst.width();
+    let th = dst.height();
+    if !CONST_ALPHA {
+        ensure_len(alpha_row_a, tw);
+        if th > 1 {
+            ensure_len(alpha_row_b, tw);
+        }
+    }
+    let mut use_a = true;
+    for ry in 0..th {
+        let alpha_row: &[u8] = if CONST_ALPHA {
+            &[]
+        } else {
+            let (a_cur, a_prev): (&mut [u8], &[u8]) = if use_a {
+                (
+                    &mut alpha_row_a[..tw],
+                    &alpha_row_b[..if ry > 0 { tw } else { 0 }],
+                )
+            } else {
+                (&mut alpha_row_b[..tw], &alpha_row_a[..tw])
+            };
+            if ry == 0 {
+                kernel.row_sub1_inverse(&a_filt[..tw], a_cur);
+            } else {
+                kernel.row_up_inverse(&a_filt[ry * tw..(ry + 1) * tw], a_prev, a_cur);
+            }
+            a_cur
+        };
+        let dst_row = dst.row_mut(ry);
+        kernel.merge_bgrx_alpha_row_in_place::<CONST_ALPHA>(dst_row, alpha_row, const_alpha);
+        use_a = !use_a;
+    }
+}
+
+struct DecodeJpegAlphaRowsInPlace<'a, const CONST_ALPHA: bool> {
     a_filt: &'a [u8],
-    jpeg_rows: &'a [Vec4u8],
-    dst: TileViewMut<'a, MaybeUninit<Vec4u8>>,
+    const_alpha: u8,
+    dst: TileViewMut<'a, Vec4u8>,
     alpha_row_a: &'a mut Vec<u8>,
     alpha_row_b: &'a mut Vec<u8>,
 }
 
-impl WithRowKernel for DecodeJpegAlphaRows<'_> {
+impl<const CONST_ALPHA: bool> WithRowKernel for DecodeJpegAlphaRowsInPlace<'_, CONST_ALPHA> {
     type Output = ();
 
     #[inline(always)]
     fn call<K: RowKernel>(self, kernel: K) {
-        decode_jpeg_alpha_rows_with(
+        decode_jpeg_alpha_rows_in_place_with::<K, CONST_ALPHA>(
             kernel,
             self.a_filt,
-            self.jpeg_rows,
+            self.const_alpha,
             self.dst,
             self.alpha_row_a,
             self.alpha_row_b,
@@ -210,9 +268,56 @@ impl WithRowKernel for DecodeJpegAlphaRows<'_> {
     }
 }
 
+struct DecodeJpegAlphaRows<'a, const STREAM: bool, const CONST_ALPHA: bool> {
+    a_filt: &'a [u8],
+    const_alpha: u8,
+    jpeg_rows: &'a [Vec4u8],
+    dst: TileViewMut<'a, MaybeUninit<Vec4u8>>,
+    alpha_row_a: &'a mut Vec<u8>,
+    alpha_row_b: &'a mut Vec<u8>,
+}
+
+impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
+    for DecodeJpegAlphaRows<'_, STREAM, CONST_ALPHA>
+{
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        if STREAM && K::STREAM_ALIGN == 1 {
+            // SAFETY: `STREAM = false` requires no extra alignment.
+            unsafe {
+                decode_jpeg_alpha_rows_with::<K, false, CONST_ALPHA>(
+                    kernel,
+                    self.a_filt,
+                    self.const_alpha,
+                    self.jpeg_rows,
+                    self.dst,
+                    self.alpha_row_a,
+                    self.alpha_row_b,
+                );
+            }
+        } else {
+            // SAFETY: Caller upholds `decode_jpeg_alpha_rows_with` alignment invariants.
+            unsafe {
+                decode_jpeg_alpha_rows_with::<K, STREAM, CONST_ALPHA>(
+                    kernel,
+                    self.a_filt,
+                    self.const_alpha,
+                    self.jpeg_rows,
+                    self.dst,
+                    self.alpha_row_a,
+                    self.alpha_row_b,
+                );
+            }
+        }
+    }
+}
+
 #[inline(never)]
 fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
+    allow_stream: bool,
     data: &[u8],
     alpha: &AlphaChannel,
     mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
@@ -227,7 +332,76 @@ fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     if !HAS_ALPHA && !matches!(alpha, AlphaChannel::Omitted) {
         bail!("non-omitted AlphaChannel on Xrgb8888 JPEG tile");
     }
-    state.decompress_jpeg(data, tw, th).location(loc!())?;
+    let is_opaque = matches!(alpha, AlphaChannel::Omitted)
+        || (HAS_ALPHA && matches!(alpha, AlphaChannel::Constant(0xFF)));
+    if is_opaque {
+        // Zero-copy strided decode directly into `dst` (owned `ClientTileCache`
+        // slot or disjoint rect of shared `wl_shm` output) using `TJPF_BGRA`,
+        // which unconditionally sets byte 3 to `0xFF` and issues its own `sfence`
+        // after any internal streaming stores.
+        // SAFETY: `dst` owns exclusive write access to `tw x th` pixels with
+        // stride `dst.stride() * 4` bytes; `decompress_jpeg_into_raw` strictly
+        // writes `[0..tw * 4]` per row via `*mut u8`.
+        unsafe {
+            let dst_ptr = dst.as_mut_ptr().cast::<u8>();
+            state
+                .decompress_jpeg_into_raw(data, tw, th, dst_ptr, dst.stride() * 4)
+                .location(loc!())?;
+        }
+        return Ok(false);
+    }
+
+    if !allow_stream {
+        // Cached `ClientTileCache` slot target with non-0xFF or varying alpha:
+        // decode straight into the exclusively owned slot and merge alpha
+        // in-place with SIMD, avoiding `state.jpeg_pixels` allocation/copy and
+        // leaving the slot L2-hot for the subsequent `frame` streaming blit.
+        // SAFETY: `dst` owns exclusive write access to `tw x th` pixels with
+        // stride `dst.stride() * 4` bytes; `decompress_jpeg_into_raw`
+        // initializes all `tw * th` pixels before in-place alpha merge reads them.
+        unsafe {
+            let dst_ptr = dst.as_mut_ptr().cast::<u8>();
+            state
+                .decompress_jpeg_into_raw(data, tw, th, dst_ptr, dst.stride() * 4)
+                .location(loc!())?;
+        }
+        let (const_alpha, alpha_filt_slice) = prepare_alpha_decode::<HAS_ALPHA>(
+            alpha,
+            n_px,
+            &mut state.alpha_filt,
+            &mut state.decompressor,
+        )
+        .location(loc!())?;
+        // SAFETY: `decompress_jpeg_into_raw` initialized all `tw * th` pixels of `dst`.
+        let init_dst = unsafe { dst.assume_init() };
+        if let Some(a) = const_alpha {
+            tier.dispatch_out_of_line(DecodeJpegAlphaRowsInPlace::<true> {
+                a_filt: &[],
+                const_alpha: a,
+                dst: init_dst,
+                alpha_row_a: &mut state.alpha_row_a,
+                alpha_row_b: &mut state.alpha_row_b,
+            });
+        } else if HAS_ALPHA {
+            let a_filt = alpha_filt_slice.unwrap();
+            tier.dispatch_out_of_line(DecodeJpegAlphaRowsInPlace::<false> {
+                a_filt,
+                const_alpha: 0,
+                dst: init_dst,
+                alpha_row_a: &mut state.alpha_row_a,
+                alpha_row_b: &mut state.alpha_row_b,
+            });
+        }
+        return Ok(false);
+    }
+
+    // Uncached direct `wl_shm` target with non-0xFF or varying alpha: decode
+    // BGRX into worker scratch and merge alpha in a single SIMD pass using
+    // non-temporal streaming stores (`vmovntdq`) when aligned, avoiding RFO
+    // read-modify-write traffic against `wl_shm`.
+    state
+        .decompress_jpeg_to_scratch(data, tw, th)
+        .location(loc!())?;
     let (const_alpha, alpha_filt_slice) = prepare_alpha_decode::<HAS_ALPHA>(
         alpha,
         n_px,
@@ -235,32 +409,59 @@ fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
         &mut state.decompressor,
     )
     .location(loc!())?;
-
     let jpeg_rows: &[Vec4u8] = bytemuck::cast_slice(&state.jpeg_pixels[..n_px * 4]);
-    if const_alpha == Some(0xFF) {
-        // `PixelFormat::BGRA` already sets byte 3 to `0xFF`.
-        for ry in 0..th {
-            let src_row = &jpeg_rows[ry * tw..(ry + 1) * tw];
-            dst.row_mut(ry).write_copy_of_slice(src_row);
-        }
-    } else if let Some(a) = const_alpha {
-        for ry in 0..th {
-            let src_row = &jpeg_rows[ry * tw..(ry + 1) * tw];
-            for (dst, &px) in dst.row_mut(ry).iter_mut().zip(src_row) {
-                dst.write(Vec4u8(px.0, px.1, px.2, a));
+    let stream_align = tier.stream_align();
+    let stream_rows = stream_align > 1
+        && tw.is_multiple_of(16)
+        && (dst.as_mut_ptr() as usize).is_multiple_of(stream_align)
+        && (dst.stride() * 4).is_multiple_of(stream_align);
+
+    // SAFETY: `stream_rows` verified row alignment matches `stream_align` and `tw % 16 == 0`.
+    unsafe {
+        if let Some(a) = const_alpha {
+            if stream_rows {
+                tier.dispatch_unsafe_out_of_line(DecodeJpegAlphaRows::<true, true> {
+                    a_filt: &[],
+                    const_alpha: a,
+                    jpeg_rows,
+                    dst,
+                    alpha_row_a: &mut state.alpha_row_a,
+                    alpha_row_b: &mut state.alpha_row_b,
+                });
+            } else {
+                tier.dispatch_unsafe_out_of_line(DecodeJpegAlphaRows::<false, true> {
+                    a_filt: &[],
+                    const_alpha: a,
+                    jpeg_rows,
+                    dst,
+                    alpha_row_a: &mut state.alpha_row_a,
+                    alpha_row_b: &mut state.alpha_row_b,
+                });
+            }
+        } else if HAS_ALPHA {
+            let a_filt = alpha_filt_slice.unwrap();
+            if stream_rows {
+                tier.dispatch_unsafe_out_of_line(DecodeJpegAlphaRows::<true, false> {
+                    a_filt,
+                    const_alpha: 0,
+                    jpeg_rows,
+                    dst,
+                    alpha_row_a: &mut state.alpha_row_a,
+                    alpha_row_b: &mut state.alpha_row_b,
+                });
+            } else {
+                tier.dispatch_unsafe_out_of_line(DecodeJpegAlphaRows::<false, false> {
+                    a_filt,
+                    const_alpha: 0,
+                    jpeg_rows,
+                    dst,
+                    alpha_row_a: &mut state.alpha_row_a,
+                    alpha_row_b: &mut state.alpha_row_b,
+                });
             }
         }
-    } else if HAS_ALPHA {
-        let a_filt = alpha_filt_slice.unwrap();
-        tier.dispatch_out_of_line(DecodeJpegAlphaRows {
-            a_filt,
-            jpeg_rows,
-            dst,
-            alpha_row_a: &mut state.alpha_row_a,
-            alpha_row_b: &mut state.alpha_row_b,
-        });
     }
-    Ok(false)
+    Ok(stream_rows)
 }
 
 /// # Safety
@@ -642,7 +843,7 @@ fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
             state,
         ),
         LeafPayload::Jpeg { data, alpha } => {
-            unfilter_jpeg_leaf::<HAS_ALPHA>(tier, data, alpha, dst, state)
+            unfilter_jpeg_leaf::<HAS_ALPHA>(tier, allow_stream, data, alpha, dst, state)
         },
     }
 }

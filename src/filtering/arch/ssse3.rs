@@ -693,6 +693,57 @@ unsafe fn copy_row_stream_impl(src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) 
 
 #[target_feature(enable = "ssse3")]
 #[inline]
+unsafe fn merge_bgrx_alpha_row_ptr<const STREAM: bool, const CONST_ALPHA: bool>(
+    src: *const Vec4u8,
+    alpha_p: *const u8,
+    const_alpha: u8,
+    dst: *mut MaybeUninit<Vec4u8>,
+    tw: usize,
+) {
+    debug_assert!(!STREAM || (dst as usize).is_multiple_of(16));
+    let lim = (tw / 4) * 4;
+    // SAFETY: Caller guarantees SSSE3, `src` readable and `dst` writable for
+    // `tw` pixels (identical pointers permitted when `!STREAM`), `alpha_p`
+    // readable for `tw` bytes when `!CONST_ALPHA`, and 16-byte alignment on
+    // `dst` when `STREAM` is `true`.
+    unsafe {
+        let rgb_mask = _mm_set1_epi32(0x00FF_FFFFu32 as i32);
+        let const_alpha_vec = _mm_set1_epi32((u32::from(const_alpha) << 24) as i32);
+        let shuf_a = _mm_set_epi8(3, -1, -1, -1, 2, -1, -1, -1, 1, -1, -1, -1, 0, -1, -1, -1);
+        let mut x = 0usize;
+        while x < lim {
+            let v = _mm_loadu_si128(src.add(x).cast::<__m128i>());
+            let alpha_vec = if CONST_ALPHA {
+                const_alpha_vec
+            } else {
+                let a32 = _mm_cvtsi32_si128(alpha_p.add(x).cast::<i32>().read_unaligned());
+                _mm_shuffle_epi8(a32, shuf_a)
+            };
+            let out = _mm_or_si128(_mm_and_si128(v, rgb_mask), alpha_vec);
+            let p = dst.add(x).cast::<__m128i>();
+            if STREAM {
+                _mm_stream_si128(p, out);
+            } else {
+                _mm_storeu_si128(p, out);
+            }
+            x += 4;
+        }
+        while x < tw {
+            let px = src.add(x).read();
+            let a = if CONST_ALPHA {
+                const_alpha
+            } else {
+                *alpha_p.add(x)
+            };
+            dst.add(x)
+                .write(MaybeUninit::new(Vec4u8(px.0, px.1, px.2, a)));
+            x += 1;
+        }
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
 unsafe fn is_constant_plane_impl(data: &[u8]) -> Option<u8> {
     // SAFETY: Caller guarantees SSSE3.
     unsafe { simd_bytes::is_constant_plane::<Ssse3Bytes>(data) }
@@ -1208,6 +1259,54 @@ impl AosKernel for Kernel {
                 alpha_row,
                 const_alpha,
                 dst,
+            );
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn merge_bgrx_alpha_row<const STREAM: bool, const CONST_ALPHA: bool>(
+        self,
+        src: &[Vec4u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        let tw = dst.len();
+        assert_eq!(src.len(), tw);
+        assert!(CONST_ALPHA || alpha_row.len() == tw);
+        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
+        // 16-byte alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            merge_bgrx_alpha_row_ptr::<STREAM, CONST_ALPHA>(
+                src.as_ptr(),
+                alpha_row.as_ptr(),
+                const_alpha,
+                dst.as_mut_ptr(),
+                tw,
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn merge_bgrx_alpha_row_in_place<const CONST_ALPHA: bool>(
+        self,
+        pixels: &mut [Vec4u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+    ) {
+        let tw = pixels.len();
+        assert!(CONST_ALPHA || alpha_row.len() == tw);
+        let ptr = pixels.as_mut_ptr();
+        // SAFETY: `self` witnesses `ssse3` support; both `src` and `dst` derive
+        // from the single mutable pointer `ptr`, and `merge_bgrx_alpha_row_ptr`
+        // loads each vector before storing back.
+        unsafe {
+            merge_bgrx_alpha_row_ptr::<false, CONST_ALPHA>(
+                ptr.cast_const(),
+                alpha_row.as_ptr(),
+                const_alpha,
+                ptr.cast::<MaybeUninit<Vec4u8>>(),
+                tw,
             );
         }
     }

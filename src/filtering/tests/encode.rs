@@ -27,7 +27,9 @@ use super::test_roundtrip_2d;
 use super::test_vec;
 use super::with_test_codec;
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::ClientTileCache;
 use crate::filtering::FrameHints;
+use crate::filtering::ServerTileCache;
 use crate::filtering::ValidatedTileStream;
 use crate::filtering::arch;
 use crate::filtering::decompress_and_unfilter;
@@ -1288,9 +1290,9 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     filter_aos_zstd_leaf::<false>(tier, img, rect, state)
                 }
             } else if HAS_ALPHA && !meta.tile.all_opaque {
-                encode_jpeg_leaf::<true>(tier, img, rect, quality, subsamp, state)
+                encode_jpeg_leaf::<true>(tier, img, false, rect, quality, subsamp, state)
             } else {
-                encode_jpeg_leaf::<false>(tier, img, rect, quality, subsamp, state)
+                encode_jpeg_leaf::<false>(tier, img, false, rect, quality, subsamp, state)
             });
         }
         let (quads, n_quads) = tile_quadrants(rect);
@@ -1309,9 +1311,9 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
             })
         } else if text_safe_count == 0 {
             TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
-                encode_jpeg_leaf::<true>(tier, img, rect, quality, subsamp, state)
+                encode_jpeg_leaf::<true>(tier, img, false, rect, quality, subsamp, state)
             } else {
-                encode_jpeg_leaf::<false>(tier, img, rect, quality, subsamp, state)
+                encode_jpeg_leaf::<false>(tier, img, false, rect, quality, subsamp, state)
             })
         } else {
             let mut sub_tiles = Vec::with_capacity(n_quads);
@@ -1329,9 +1331,9 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                         filter_aos_zstd_leaf::<false>(tier, img, qrect, state)
                     }
                 } else if HAS_ALPHA && !qmeta.all_opaque {
-                    encode_jpeg_leaf::<true>(tier, img, qrect, quality, subsamp, state)
+                    encode_jpeg_leaf::<true>(tier, img, false, qrect, quality, subsamp, state)
                 } else {
-                    encode_jpeg_leaf::<false>(tier, img, qrect, quality, subsamp, state)
+                    encode_jpeg_leaf::<false>(tier, img, false, qrect, quality, subsamp, state)
                 };
                 sub_tiles.push(SubTile {
                     rect: qrect,
@@ -1474,6 +1476,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                 let gx = filter_hybrid_tile::<false>(
                     tier,
                     img,
+                    true,
                     rect,
                     85,
                     JpegSubsamp::Sub420,
@@ -1483,6 +1486,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                 let ga = filter_hybrid_tile::<true>(
                     tier,
                     img,
+                    true,
                     rect,
                     85,
                     JpegSubsamp::Sub420,
@@ -1637,4 +1641,344 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
     fill_n_colors(&mut buf, stride, tr(0, 0, 256, 128), 20, 0, |_| 0xFF);
     fill_n_colors(&mut buf, stride, tr(0, 128, 256, 8), 2000, 0, |_| 0xFF);
     check_case("edge_256x136_thin_bottom_photo", &buf, re);
+}
+
+/// Generates a deterministic high-entropy photographic frame guaranteed to
+/// exceed `TextSafe` thresholds on every tile (forcing `LeafPayload::Jpeg`).
+fn make_photo_bgra(
+    w: usize,
+    h: usize,
+    stride: usize,
+    alpha_fn: impl Fn(usize, usize) -> u8,
+) -> Vec<u8> {
+    let mut buf = vec![0xA5u8; h * stride];
+    for y in 0..h {
+        for x in 0..w {
+            let mut z = ((x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                ^ ((y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            z = (z ^ (z >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let off = y * stride + x * 4;
+            buf[off] = ((x * 5 + y * 3) as u8).wrapping_add((z & 0x3F) as u8);
+            buf[off + 1] = ((x * 2 + y * 7) as u8).wrapping_add(((z >> 8) & 0x3F) as u8);
+            buf[off + 2] = ((x * 9 + y * 4) as u8).wrapping_add(((z >> 16) & 0x3F) as u8);
+            buf[off + 3] = alpha_fn(x, y);
+        }
+    }
+    buf
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_turbojpeg_bgra_sets_alpha_0xff_strided_and_edges() {
+    let mut comp = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+    for &(tw, th) in &[
+        (16, 16),
+        (17, 19),
+        (31, 33),
+        (64, 48),
+        (128, 128),
+        (255, 19),
+        (256, 256),
+    ] {
+        let stride_px = tw + 13;
+        let src = make_photo_bgra(stride_px, th + 5, stride_px * 4, |x, y| {
+            ((x * 11 + y * 7) & 0xFE) as u8
+        });
+        let jpeg_slot = Mutex::new(Vec::new());
+        comp.pool.execute(1, |state| {
+            let tile_ptr = unsafe { src.as_ptr().add((3 * stride_px + 7) * 4) };
+            let out = unsafe {
+                state
+                    .compress_jpeg_strided_raw(
+                        tile_ptr,
+                        tw,
+                        stride_px * 4,
+                        th,
+                        85,
+                        JpegSubsamp::Sub420,
+                    )
+                    .unwrap()
+            };
+            *jpeg_slot.lock().unwrap() = out;
+        });
+        let jpeg = jpeg_slot.into_inner().unwrap();
+        // Compare strided encode bit-for-bit against packed encode.
+        let mut packed = vec![0u8; tw * th * 4];
+        for ry in 0..th {
+            let s = ((3 + ry) * stride_px + 7) * 4;
+            packed[ry * tw * 4..(ry + 1) * tw * 4].copy_from_slice(&src[s..s + tw * 4]);
+        }
+        let jpeg_packed_slot = Mutex::new(Vec::new());
+        comp.pool.execute(1, |state| {
+            state.jpeg_pixels.resize(packed.len(), 0);
+            state.jpeg_pixels[..packed.len()].copy_from_slice(&packed);
+            let out = state
+                .compress_jpeg_from_scratch(tw, th, 85, JpegSubsamp::Sub420)
+                .unwrap();
+            *jpeg_packed_slot.lock().unwrap() = out;
+        });
+        let jpeg_packed = jpeg_packed_slot.into_inner().unwrap();
+        assert_eq!(
+            jpeg, jpeg_packed,
+            "strided vs packed JPEG mismatch {tw}x{th}"
+        );
+
+        // Decode strided into a poisoned canvas (both aligned and +4 unaligned)
+        // and verify every decoded pixel's byte 3 is 0xFF and surrounding
+        // sentinel bytes are completely untouched.
+        for &x_off in &[8usize, 9usize] {
+            let dst_stride_px = tw + x_off + 11;
+            let dst_h = th + 4;
+            let canvas_cell = Mutex::new(vec![0x5Au8; dst_h * dst_stride_px * 4]);
+            decomp.pool.execute(1, |state| {
+                let mut canvas = canvas_cell.lock().unwrap();
+                let dst_ptr = unsafe { canvas.as_mut_ptr().add((2 * dst_stride_px + x_off) * 4) };
+                unsafe {
+                    state
+                        .decompress_jpeg_into_raw(&jpeg, tw, th, dst_ptr, dst_stride_px * 4)
+                        .unwrap();
+                }
+            });
+            let canvas = canvas_cell.into_inner().unwrap();
+            for y in 0..dst_h {
+                for x in 0..dst_stride_px {
+                    let off = (y * dst_stride_px + x) * 4;
+                    if (2..2 + th).contains(&y) && (x_off..x_off + tw).contains(&x) {
+                        assert_eq!(
+                            canvas[off + 3],
+                            0xFF,
+                            "BGRA byte 3 != 0xFF at ({x},{y}) for {tw}x{th} x_off={x_off}"
+                        );
+                    } else {
+                        assert_eq!(
+                            &canvas[off..off + 4],
+                            &[0x5A; 4],
+                            "strided decode overwrote out-of-rect pixel ({x},{y}) for {tw}x{th}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_hybrid_strided_jpeg_corners_edges_and_alpha() {
+    let mut comp = ShardingCompressor::new(NonZeroUsize::new(4).unwrap(), 1).unwrap();
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(4).unwrap()).unwrap();
+    let mode = CompressionMode::Hybrid {
+        quality: 85,
+        subsamp: JpegSubsamp::Sub420,
+    };
+
+    // Cover:
+    // - 533x301 with padded stride (`+12` bytes): exercises all 4 corners,
+    //   non-right-edge bottom tile `(0, 256, 256, 45)`, middle bottom tile
+    //   `(256, 256, 256, 45)`, and bottom-right corner `(512, 256, 21, 45)`.
+    // - 512x512 mixed Split tiles (top-left solid, top-right photo,
+    //   bottom-left palette, bottom-right photo) so cached & uncached
+    //   Split JPEG quadrant decoding runs at non-zero quadrant offsets.
+    let cases: &[(usize, usize, usize, BufferFormat, u8)] = &[
+        (533, 301, 533 * 4, BufferFormat::Xrgb8888, 0),
+        (533, 301, 533 * 4 + 12, BufferFormat::Xrgb8888, 0),
+        (533, 301, 533 * 4, BufferFormat::Argb8888, 1), // opaque 0xFF
+        (533, 301, 533 * 4 + 12, BufferFormat::Argb8888, 2), // constant 0x7E
+        (533, 301, 533 * 4 + 12, BufferFormat::Argb8888, 3), // varying alpha
+        (512, 512, 512 * 4, BufferFormat::Xrgb8888, 4), // mixed Split Xrgb
+        (512, 512, 512 * 4, BufferFormat::Argb8888, 5), // mixed Split translucent
+    ];
+
+    for &(w, h, stride, format, kind) in cases {
+        let mut src = match kind {
+            0 => make_photo_bgra(w, h, stride, |x, y| ((x + y) & 0xFF) as u8),
+            1 => make_photo_bgra(w, h, stride, |_, _| 0xFF),
+            2 => make_photo_bgra(w, h, stride, |_, _| 0x7E),
+            3 => make_photo_bgra(w, h, stride, |x, y| {
+                0x20u8.wrapping_add(((x * 3 + y * 5) & 0xDF) as u8)
+            }),
+            4 | 5 => {
+                let mut buf = make_photo_bgra(w, h, stride, |x, y| {
+                    if kind == 4 {
+                        0xFF
+                    } else {
+                        0x40u8.wrapping_add(((x + y * 3) & 0xBF) as u8)
+                    }
+                });
+                // Make top-left 128x128 quadrant of each 256x256 tile solid
+                // and bottom-left 128x128 a 4-color palette to force Split!
+                for ty in (0..h).step_by(256) {
+                    for tx in (0..w).step_by(256) {
+                        for ry in 0..128 {
+                            for rx in 0..128 {
+                                let off = (ty + ry) * stride + (tx + rx) * 4;
+                                let a = if kind == 4 { 0xFF } else { 0xE0 };
+                                buf[off..off + 4].copy_from_slice(&[0xF0, 0xF0, 0xF0, a]);
+                                let off2 = (ty + 128 + ry) * stride + (tx + rx) * 4;
+                                let c = ((rx ^ ry) & 3) as u8 * 60;
+                                buf[off2..off2 + 4].copy_from_slice(&[c, c, 0x20, a]);
+                            }
+                        }
+                    }
+                }
+                buf
+            },
+            _ => unreachable!(),
+        };
+        // Zero stride padding bytes so comparison matches zeroed shadow padding.
+        if stride > w * 4 {
+            for y in 0..h {
+                src[y * stride + w * 4..(y + 1) * stride].fill(0);
+            }
+        }
+        let meta = BufferMetadata {
+            width: w as i32,
+            height: h as i32,
+            stride: stride as i32,
+            format,
+        };
+        let p = src.as_ptr();
+        let bp = unsafe { BufferPointer::new(&p, src.len()) };
+
+        // 1. Stateless bounce path (`shadow_out = None`) produces baseline wire & pixels.
+        let stateless_tiles = filter_and_compress(bp, meta, mode, &mut comp);
+        let mut stateless_out = vec![0xAAu8; src.len()];
+        decompress_and_unfilter(&stateless_tiles, &mut decomp, &mut stateless_out).unwrap();
+
+        // 2. Owned-shadow cold-fill + cached decode must produce bit-identical
+        //    wire tiles AND bit-identical decoded pixels (and exact lossless alpha!).
+        for use_cache in [false, true] {
+            let mut shadow = Vec::new();
+            let mut srv_cache = ServerTileCache::new();
+            let mut cli_cache = ClientTileCache::new();
+            let mut stream_opt = None;
+            filter_and_compress_full_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(1),
+                meta,
+                mode,
+                Some(&mut shadow),
+                use_cache.then_some(&mut srv_cache),
+                &mut comp,
+                |s| stream_opt = Some(s),
+            );
+            let mut wire = Vec::new();
+            stream_opt.unwrap().framed_write(&mut wire).unwrap();
+
+            let read_stream = |wire_bytes: &[u8]| -> ValidatedTileStream {
+                let mut stream_opt = None;
+                let mut rdr = wire_bytes;
+                CompressedTileStream::read_from_stream(&mut rdr, |s| {
+                    stream_opt = Some(s);
+                    Ok(())
+                })
+                .unwrap();
+                ValidatedTileStream::new(stream_opt.unwrap()).unwrap()
+            };
+            let validated = read_stream(&wire);
+
+            // Test at both 64B-aligned and +4 unaligned destination offsets.
+            let mut out_storage = vec![0xCCu8; src.len() + 68];
+            let aligned_off = (64 - (out_storage.as_ptr() as usize & 63)) & 63;
+            for &byte_off in &[aligned_off, aligned_off + 4] {
+                let mut cc = ClientTileCache::new();
+                let validated2 = read_stream(&wire);
+                let out = &mut out_storage[byte_off..byte_off + src.len()];
+                out.fill(0x55);
+                decompress_and_unfilter_streaming(
+                    validated2,
+                    &mut decomp,
+                    out,
+                    use_cache.then_some(&mut cc),
+                )
+                .unwrap();
+                for y in 0..h {
+                    for x in 0..w {
+                        let off = y * stride + x * 4;
+                        assert_eq!(
+                            &out[off..off + 4],
+                            &stateless_out[off..off + 4],
+                            "strided vs stateless pixel mismatch ({x},{y}) kind={kind} cache={use_cache} off={byte_off}"
+                        );
+                        let expected_a = if format == BufferFormat::Xrgb8888 {
+                            0xFF
+                        } else {
+                            src[off + 3]
+                        };
+                        assert_eq!(
+                            out[off + 3],
+                            expected_a,
+                            "alpha mismatch ({x},{y}) kind={kind} cache={use_cache}"
+                        );
+                    }
+                }
+            }
+
+            // Also test incremental Phase-B strided encode/decode after mutating bottom-right.
+            let mut out_main = vec![0u8; src.len()];
+            decompress_and_unfilter_streaming(
+                validated,
+                &mut decomp,
+                &mut out_main,
+                use_cache.then_some(&mut cli_cache),
+            )
+            .unwrap();
+            let mut src2 = src.clone();
+            for y in (h - 40)..h {
+                for x in (w - 40)..w {
+                    let off = y * stride + x * 4;
+                    src2[off] ^= 0x33;
+                    src2[off + 1] ^= 0x55;
+                    src2[off + 2] ^= 0x11;
+                    if format == BufferFormat::Argb8888 && matches!(kind, 3 | 5) {
+                        src2[off + 3] ^= 0x22;
+                    }
+                }
+            }
+            let p2 = src2.as_ptr();
+            let bp2 = unsafe { BufferPointer::new(&p2, src2.len()) };
+            let mut inc_stream = None;
+            let res = filter_and_compress_incremental_streaming(
+                bp2,
+                ClientId(1),
+                WlSurfaceId(1),
+                meta,
+                mode,
+                None,
+                &mut shadow,
+                use_cache.then_some(&mut srv_cache),
+                &mut comp,
+                |s| inc_stream = Some(s),
+            );
+            assert!(!res.is_unchanged());
+            let mut wire2 = Vec::new();
+            inc_stream.unwrap().framed_write(&mut wire2).unwrap();
+            let val2 = read_stream(&wire2);
+            decompress_and_unfilter_streaming(
+                val2,
+                &mut decomp,
+                &mut out_main,
+                use_cache.then_some(&mut cli_cache),
+            )
+            .unwrap();
+            for y in 0..h {
+                for x in 0..w {
+                    let off = y * stride + x * 4;
+                    let expected_a = if format == BufferFormat::Xrgb8888 {
+                        0xFF
+                    } else {
+                        src2[off + 3]
+                    };
+                    assert_eq!(
+                        out_main[off + 3],
+                        expected_a,
+                        "incremental alpha mismatch ({x},{y}) kind={kind} cache={use_cache}"
+                    );
+                }
+            }
+        }
+    }
 }

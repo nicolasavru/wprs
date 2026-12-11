@@ -66,6 +66,7 @@ use std::arch::x86_64::_mm512_loadu_si512;
 use std::arch::x86_64::_mm512_madd_epi16;
 use std::arch::x86_64::_mm512_maddubs_epi16;
 use std::arch::x86_64::_mm512_mask_alignr_epi32;
+use std::arch::x86_64::_mm512_mask_blend_epi8;
 use std::arch::x86_64::_mm512_mask_blend_epi32;
 use std::arch::x86_64::_mm512_mask_cmpneq_epi32_mask;
 use std::arch::x86_64::_mm512_mask_storeu_epi8;
@@ -117,6 +118,9 @@ use crate::serialization::framing::packed_palette_indices_len;
 use crate::vec4u8::Vec4u8;
 
 const SHIFTS_2BPP_512: [u32; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30];
+
+/// Opmask selecting byte `3` (alpha) of every 4-byte pixel in a 64-byte ZMM register.
+const MASK_ALPHA_BYTE: u64 = 0x8888_8888_8888_8888;
 
 /// In-lane `vpshufb` mask replicating each BGRA pixel's green channel into its
 /// B and R slots while zeroing G and A (`0x80`).
@@ -174,6 +178,22 @@ const UNPACK_BGRA_IDX: [u8; 64] = {
         t[p * 4] = (p * 3) as u8;
         t[p * 4 + 1] = (p * 3 + 1) as u8;
         t[p * 4 + 2] = (p * 3 + 2) as u8;
+        t[p * 4 + 3] = (64 + p) as u8;
+        p += 1;
+    }
+    t
+};
+
+/// Cross-lane `vpermt2b` indices keeping B, G, R bytes (`4*p..4*p+3` from
+/// source `a`) and replacing byte `3` of each pixel with `alpha[p]`
+/// (`64 + p` from source `b`).
+const MERGE_BGRX_ALPHA_IDX: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut p = 0;
+    while p < 16 {
+        t[p * 4] = (p * 4) as u8;
+        t[p * 4 + 1] = (p * 4 + 1) as u8;
+        t[p * 4 + 2] = (p * 4 + 2) as u8;
         t[p * 4 + 3] = (64 + p) as u8;
         p += 1;
     }
@@ -1135,6 +1155,57 @@ unsafe fn copy_row_stream_impl(src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) 
 
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
+unsafe fn merge_bgrx_alpha_row_ptr<const STREAM: bool, const CONST_ALPHA: bool>(
+    src: *const Vec4u8,
+    alpha_p: *const u8,
+    const_alpha: u8,
+    dst: *mut MaybeUninit<Vec4u8>,
+    tw: usize,
+) {
+    debug_assert!(!STREAM || (dst as usize).is_multiple_of(64));
+    let lim = (tw / 16) * 16;
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI, `src` readable and `dst`
+    // writable for `tw` pixels (identical pointers permitted when `!STREAM`),
+    // `alpha_p` readable for `tw` bytes when `!CONST_ALPHA`, and 64-byte
+    // alignment on `dst` when `STREAM` is `true`.
+    unsafe {
+        let const_alpha_vec = _mm512_set1_epi8(const_alpha as i8);
+        let merge_idx = load_table(&MERGE_BGRX_ALPHA_IDX);
+        let mut x = 0usize;
+        while x < lim {
+            let v = _mm512_loadu_si512(src.add(x).cast());
+            let out = if CONST_ALPHA {
+                _mm512_mask_blend_epi8(MASK_ALPHA_BYTE, v, const_alpha_vec)
+            } else {
+                let a128 = _mm_loadu_si128(alpha_p.add(x).cast::<__m128i>());
+                _mm512_permutex2var_epi8(v, merge_idx, _mm512_zextsi128_si512(a128))
+            };
+            let p = dst.add(x).cast::<__m512i>();
+            if STREAM {
+                _mm512_stream_si512(p, out);
+            } else {
+                _mm512_storeu_si512(p.cast(), out);
+            }
+            x += 16;
+        }
+        let rem = tw - lim;
+        if rem != 0 {
+            let px_mask = (1u64 << (rem * 4)) - 1;
+            let v = _mm512_maskz_loadu_epi8(px_mask, src.add(lim).cast());
+            let out = if CONST_ALPHA {
+                _mm512_mask_blend_epi8(MASK_ALPHA_BYTE, v, const_alpha_vec)
+            } else {
+                let alpha_mask = (1u64 << rem) - 1;
+                let a = _mm512_maskz_loadu_epi8(alpha_mask, alpha_p.add(lim).cast());
+                _mm512_permutex2var_epi8(v, merge_idx, a)
+            };
+            _mm512_mask_storeu_epi8(dst.add(lim).cast(), px_mask, out);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
 unsafe fn is_constant_plane_impl(data: &[u8]) -> Option<u8> {
     // SAFETY: Caller guarantees AVX-512BW/VL/VBMI.
     unsafe { simd_bytes::is_constant_plane::<Avx512Bytes>(data) }
@@ -1869,6 +1940,54 @@ impl AosKernel for Kernel {
                 alpha_row,
                 const_alpha,
                 dst,
+            );
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn merge_bgrx_alpha_row<const STREAM: bool, const CONST_ALPHA: bool>(
+        self,
+        src: &[Vec4u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        let tw = dst.len();
+        assert_eq!(src.len(), tw);
+        assert!(CONST_ALPHA || alpha_row.len() == tw);
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
+        // and caller upholds 64-byte alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            merge_bgrx_alpha_row_ptr::<STREAM, CONST_ALPHA>(
+                src.as_ptr(),
+                alpha_row.as_ptr(),
+                const_alpha,
+                dst.as_mut_ptr(),
+                tw,
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn merge_bgrx_alpha_row_in_place<const CONST_ALPHA: bool>(
+        self,
+        pixels: &mut [Vec4u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+    ) {
+        let tw = pixels.len();
+        assert!(CONST_ALPHA || alpha_row.len() == tw);
+        let ptr = pixels.as_mut_ptr();
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support;
+        // both `src` and `dst` derive from the single mutable pointer `ptr`,
+        // and `merge_bgrx_alpha_row_ptr` loads each vector before storing back.
+        unsafe {
+            merge_bgrx_alpha_row_ptr::<false, CONST_ALPHA>(
+                ptr.cast_const(),
+                alpha_row.as_ptr(),
+                const_alpha,
+                ptr.cast::<MaybeUninit<Vec4u8>>(),
+                tw,
             );
         }
     }

@@ -801,6 +801,7 @@ mod tests {
         // Core decode row converters must never outline in `wprsc`.
         bin.assert_no_defined_filtering_symbols(&[
             "subgreen_bgr3_to_bgra",
+            "merge_bgrx_alpha_row",
             "row_up",
             "row_sub1_inverse",
             "simd_bytes::splat_row",
@@ -833,6 +834,7 @@ mod tests {
                         "subgreen_bgr3_to_bgra",
                         "decode_palette_",
                         "validate_palette_indices",
+                        "merge_bgrx_alpha_row",
                     ],
                 );
                 assert!(
@@ -884,7 +886,10 @@ mod tests {
                 assert_no_stack_probes(func);
                 // `avx2::validate_palette_indices_impl` and `decode_palette_*_row_impl`
                 // are shared across `Leaf`/`Split`/`CachePut` arms and verified below.
-                assert_no_forbidden_calls(func, &["::row_", "subgreen_bgr3_to_bgra"]);
+                assert_no_forbidden_calls(
+                    func,
+                    &["::row_", "subgreen_bgr3_to_bgra", "merge_bgrx_alpha_row"],
+                );
                 assert_no_legacy_movntdq(func);
                 assert!(
                     func.has_register("%ymm") && func.has_mnemonic("vmovntdq"),
@@ -909,14 +914,49 @@ mod tests {
                 }
             }
 
-            let avx2_jpeg_alpha =
-                bin.require_matching("dispatch_avx2_out_of_line::<DecodeJpegAlphaRows>", 1, |f| {
-                    f.name.contains("arch::dispatch_avx2_out_of_line::<")
-                        && f.name.contains("DecodeJpegAlphaRows")
-                });
+            let avx2_jpeg_alpha = bin.require_matching(
+                "dispatch_unsafe_avx2_out_of_line::<DecodeJpegAlphaRows>",
+                4,
+                |f| {
+                    f.name.contains("arch::dispatch_unsafe_avx2_out_of_line::<")
+                        && f.name.contains("DecodeJpegAlphaRows<")
+                },
+            );
             for func in avx2_jpeg_alpha {
                 assert_no_stack_probes(func);
-                assert_no_forbidden_calls(func, &["row_up", "row_sub1_inverse"]);
+                assert_no_forbidden_calls(
+                    func,
+                    &["row_up", "row_sub1_inverse", "merge_bgrx_alpha_row"],
+                );
+                assert_no_legacy_movntdq(func);
+                assert!(
+                    func.has_register("%ymm"),
+                    "Expected `%ymm` SIMD instructions in `{}`.",
+                    func.name,
+                );
+                if super::is_two_bool_first_true(&func.name) {
+                    assert!(
+                        func.has_mnemonic("vmovntdq"),
+                        "Expected VEX `vmovntdq` in streaming `{}`.",
+                        func.name,
+                    );
+                }
+            }
+
+            let avx2_jpeg_alpha_in_place = bin.require_matching(
+                "dispatch_avx2_out_of_line::<DecodeJpegAlphaRowsInPlace>",
+                2,
+                |f| {
+                    f.name.contains("arch::dispatch_avx2_out_of_line::<")
+                        && f.name.contains("DecodeJpegAlphaRowsInPlace<")
+                },
+            );
+            for func in avx2_jpeg_alpha_in_place {
+                assert_no_stack_probes(func);
+                assert_no_forbidden_calls(
+                    func,
+                    &["row_up", "row_sub1_inverse", "merge_bgrx_alpha_row"],
+                );
                 assert_no_legacy_movntdq(func);
                 assert!(
                     func.has_register("%ymm"),
@@ -983,7 +1023,10 @@ mod tests {
         );
         for func in avx512_workers {
             assert_no_stack_probes(func);
-            assert_no_forbidden_calls(func, &["::row_", "subgreen_bgr3_to_bgra"]);
+            assert_no_forbidden_calls(
+                func,
+                &["::row_", "subgreen_bgr3_to_bgra", "merge_bgrx_alpha_row"],
+            );
             assert_no_legacy_movntdq(func);
             assert!(
                 func.has_register("%zmm") && func.has_mnemonic("vmovntdq"),
@@ -1010,16 +1053,49 @@ mod tests {
         }
 
         let avx512_jpeg_alpha = bin.require_matching(
-            "dispatch_avx512_out_of_line::<DecodeJpegAlphaRows>",
-            1,
+            "dispatch_unsafe_avx512_out_of_line::<DecodeJpegAlphaRows>",
+            4,
             |f| {
-                f.name.contains("arch::dispatch_avx512_out_of_line::<")
-                    && f.name.contains("DecodeJpegAlphaRows")
+                f.name
+                    .contains("arch::dispatch_unsafe_avx512_out_of_line::<")
+                    && f.name.contains("DecodeJpegAlphaRows<")
             },
         );
         for func in avx512_jpeg_alpha {
             assert_no_stack_probes(func);
-            assert_no_forbidden_calls(func, &["row_up", "row_sub1_inverse"]);
+            assert_no_forbidden_calls(
+                func,
+                &["row_up", "row_sub1_inverse", "merge_bgrx_alpha_row"],
+            );
+            assert_no_legacy_movntdq(func);
+            assert!(
+                func.has_register("%zmm"),
+                "Expected `%zmm` SIMD instructions in `{}`.",
+                func.name,
+            );
+            if super::is_two_bool_first_true(&func.name) {
+                assert!(
+                    func.has_mnemonic("vmovntdq"),
+                    "Expected EVEX/VEX `vmovntdq` in streaming `{}`.",
+                    func.name,
+                );
+            }
+        }
+
+        let avx512_jpeg_alpha_in_place = bin.require_matching(
+            "dispatch_avx512_out_of_line::<DecodeJpegAlphaRowsInPlace>",
+            2,
+            |f| {
+                f.name.contains("arch::dispatch_avx512_out_of_line::<")
+                    && f.name.contains("DecodeJpegAlphaRowsInPlace<")
+            },
+        );
+        for func in avx512_jpeg_alpha_in_place {
+            assert_no_stack_probes(func);
+            assert_no_forbidden_calls(
+                func,
+                &["row_up", "row_sub1_inverse", "merge_bgrx_alpha_row"],
+            );
             assert_no_legacy_movntdq(func);
             assert!(
                 func.has_register("%zmm"),

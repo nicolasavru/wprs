@@ -351,6 +351,33 @@ pub(crate) trait AosKernel: Copy {
         dst: &mut [MaybeUninit<Vec4u8>],
     );
 
+    /// Replaces byte 3 of each `BGRX` pixel in `src` with either `const_alpha`
+    /// (when `CONST_ALPHA` is `true`) or `alpha_row[i]` (when `CONST_ALPHA` is
+    /// `false`), writing the resulting `BGRA` pixels into `dst`.
+    ///
+    /// # Safety
+    /// Caller must guarantee `src.len() == dst.len()` and
+    /// `CONST_ALPHA || alpha_row.len() == dst.len()`. When `STREAM` is `true`,
+    /// `(dst.as_mut_ptr() as usize).is_multiple_of(RowDiffKernel::STREAM_ALIGN)`
+    /// must hold.
+    unsafe fn merge_bgrx_alpha_row<const STREAM: bool, const CONST_ALPHA: bool>(
+        self,
+        src: &[Vec4u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    );
+
+    /// Replaces byte 3 of each initialized `BGRX` pixel in `pixels` in place
+    /// with either `const_alpha` (when `CONST_ALPHA` is `true`) or
+    /// `alpha_row[i]` (when `CONST_ALPHA` is `false`).
+    fn merge_bgrx_alpha_row_in_place<const CONST_ALPHA: bool>(
+        self,
+        pixels: &mut [Vec4u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+    );
+
     fn is_constant_plane(self, data: &[u8]) -> Option<u8>;
 
     fn row_sub1_forward(self, src: &[u8], dst: &mut [u8]);
