@@ -658,3 +658,39 @@ fn test_video_mode_config_ron_cli_and_validation() {
         .unwrap();
     assert!(cli_on.enabled);
 }
+
+#[test]
+fn test_force_and_allow_force_disconnect_cli_parsing() {
+    let empty: &[&str] = &[];
+
+    let force_opts = force().to_options();
+    assert_eq!(force_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        force_opts.run_inner(&["--no-force"][..]).unwrap(),
+        Some(false)
+    );
+    assert_eq!(force_opts.run_inner(&["--force"][..]).unwrap(), Some(true));
+    assert!(
+        force_opts
+            .run_inner(&["--force", "--no-force"][..])
+            .is_err()
+    );
+
+    let server_opts = allow_force_disconnect().to_options();
+    assert_eq!(server_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        server_opts
+            .run_inner(&["--no-force-disconnect"][..])
+            .unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        server_opts.run_inner(&["--force-disconnect"][..]).unwrap(),
+        Some(true)
+    );
+    assert!(
+        server_opts
+            .run_inner(&["--force-disconnect", "--no-force-disconnect"][..])
+            .is_err()
+    );
+}

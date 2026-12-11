@@ -357,3 +357,44 @@ fn test_wprsd_config_framerate_and_adaptive_hybrid_ron_and_cli() {
     cli_vid_off.apply_to(&mut vid_cfg);
     assert!(!vid_cfg.video_mode.enabled);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_config_allow_force_disconnect_ron_and_cli() {
+    let default_cfg = WprsdConfig::default();
+    assert!(default_cfg.allow_force_disconnect);
+
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let ron_off: OptionalWprsdConfig = opts.from_str("(allow_force_disconnect: false)").unwrap();
+    let mut cfg = WprsdConfig::default();
+    ron_off.apply_to(&mut cfg);
+    let empty: &[&str] = &[];
+    let empty_cli = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(empty)
+        .unwrap();
+    assert_eq!(empty_cli.allow_force_disconnect, None);
+    empty_cli.apply_to(&mut cfg);
+    assert!(!cfg.allow_force_disconnect);
+
+    let cli_on = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(&["--force-disconnect"][..])
+        .unwrap();
+    cli_on.apply_to(&mut cfg);
+    assert!(cfg.allow_force_disconnect);
+
+    let cli_off = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(&["--no-force-disconnect"][..])
+        .unwrap();
+    cli_off.apply_to(&mut cfg);
+    assert!(!cfg.allow_force_disconnect);
+
+    assert!(
+        OptionalWprsdConfig::args_parser()
+            .to_options()
+            .run_inner(&["--force-disconnect", "--no-force-disconnect"][..])
+            .is_err()
+    );
+}

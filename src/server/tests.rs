@@ -997,7 +997,8 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
     let pid_b = surf_b.id().protocol_id();
 
     // Activate `wprsc` session 1.
-    let wprsc1 = UnixStream::connect(&sock_path).unwrap();
+    let mut wprsc1 = UnixStream::connect(&sock_path).unwrap();
+    crate::serialization::test_client_handshake(&mut wprsc1, true).unwrap();
     let (c1, msg1) = reader.recv().unwrap();
     assert!(matches!(msg1, RecvType::Connected));
     state.handle_event(c1, msg1);
@@ -1288,7 +1289,8 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
     assert_eq!(disc_c1, c1);
     assert!(matches!(disc, RecvType::Disconnected));
     state.handle_event(disc_c1, disc);
-    let wprsc2 = UnixStream::connect(&sock_path).unwrap();
+    let mut wprsc2 = UnixStream::connect(&sock_path).unwrap();
+    crate::serialization::test_client_handshake(&mut wprsc2, true).unwrap();
     let (c2, msg2) = reader.recv().unwrap();
     assert!(matches!(msg2, RecvType::Connected));
     state.handle_event(c2, msg2);
@@ -2799,7 +2801,8 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
     // 2. Real UnixStream peer with held key and pointer button stalls past
     //    `STALL_TIMEOUT` -> server resets input, closes the dead stream,
     //    and accepts a new connection cleanly.
-    let wprsc1 = UnixStream::connect(&sock_path).unwrap();
+    let mut wprsc1 = UnixStream::connect(&sock_path).unwrap();
+    crate::serialization::test_client_handshake(&mut wprsc1, true).unwrap();
     let (c1, msg1) = reader.recv().unwrap();
     assert!(matches!(msg1, RecvType::Connected));
     state.handle_event(c1, msg1);
@@ -2872,7 +2875,8 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
     assert!(matches!(disc_msg1, RecvType::Disconnected));
     state.handle_event(disc_c1, disc_msg1);
 
-    let wprsc2 = UnixStream::connect(&sock_path).unwrap();
+    let mut wprsc2 = UnixStream::connect(&sock_path).unwrap();
+    crate::serialization::test_client_handshake(&mut wprsc2, true).unwrap();
     let (c2, msg2) = reader.recv().unwrap();
     assert!(matches!(msg2, RecvType::Connected));
     state.handle_event(c2, msg2);

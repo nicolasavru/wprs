@@ -173,6 +173,7 @@ version = ""
             vec![
                 "src/serialization/framing.rs",
                 "src/serialization/geometry.rs",
+                "src/serialization/handshake.rs",
                 "src/serialization/mod.rs",
                 "src/serialization/tablet.rs",
                 "src/serialization/wayland.rs",
@@ -199,6 +200,10 @@ version = ""
             "framing.rs::CompressionTag",
             "framing.rs::AlphaChannelTag",
             "framing.rs::PayloadTag",
+            "framing.rs::TileStreamMarker",
+            "handshake.rs::HandshakeStatus",
+            "handshake.rs::ClientHandshake",
+            "handshake.rs::ServerHandshake",
             "geometry.rs::Point",
             "geometry.rs::Size",
             "geometry.rs::Rectangle",
@@ -217,8 +222,18 @@ version = ""
             );
         }
 
-        for excluded_non_wire_type in ["mod.rs::Serializer", "mod.rs::SendType", "mod.rs::RecvType"]
-        {
+        for excluded_non_wire_type in [
+            "mod.rs::Serializer",
+            "mod.rs::SendType",
+            "mod.rs::RecvType",
+            "framing.rs::TileInterleaveAction",
+            "framing.rs::TileStreamWriteOutcome",
+            "framing.rs::TileStreamReadOutcome",
+            "handshake.rs::ServerOptions",
+            "handshake.rs::ClientConnectOptions",
+            "handshake.rs::DisconnectReason",
+            "handshake.rs::HandshakeDecision",
+        ] {
             assert!(
                 !hashed_types.contains(excluded_non_wire_type),
                 "non-wire type {excluded_non_wire_type} must NOT be hashed"
@@ -232,6 +247,10 @@ version = ""
             .map(String::as_str)
             .collect();
         for expected_const in [
+            "handshake.rs::HANDSHAKE_MAGIC",
+            "handshake.rs::HANDSHAKE_PROTOCOL_VERSION",
+            "handshake.rs::HANDSHAKE_FLAG_FORCE",
+            "handshake.rs::MAX_HANDSHAKE_VERSION_BYTES",
             "framing.rs::MIN_JPEG_QUALITY",
             "framing.rs::MAX_JPEG_QUALITY",
             "framing.rs::TILE_W",

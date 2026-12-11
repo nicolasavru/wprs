@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::assert_matches;
+
 use super::*;
 
 #[test]
@@ -29,7 +31,7 @@ fn test_client_id_next_monotonic_nonzero() {
 fn test_server_accept_and_reconnect_teardown() {
     let sock_path = std::env::temp_dir().join(format!(
         "wprs_accept_test_{}_{}.sock",
-        process::id(),
+        std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -42,15 +44,17 @@ fn test_server_accept_and_reconnect_teardown() {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
+    test_client_handshake(&mut stream, true).unwrap();
     let (c1, msg) = reader.recv().unwrap();
+    assert_eq!(c1, 1);
     assert!(matches!(msg, RecvType::Connected));
     assert!(!server.other_end_connected());
     assert!(server.activate_connection(c1));
     assert!(server.other_end_connected());
 
-    // Drain the initial handshake version frame, then exercise server
-    // `write_loop` framing + per-message `flush()`.
-    assert_eq!(Version::framed_read(&mut stream).unwrap(), Version::new());
+    // Exercise server `write_loop` framing + per-message `flush()` (without
+    // which this small object stays buffered in `BufWriter` and hits the read
+    // timeout).
     let expected_req = Request::ClientDisconnected(ClientId(7));
     assert!(server.writer().send(SendType::Object(expected_req.clone())));
     assert_eq!(
@@ -68,20 +72,20 @@ fn test_server_accept_and_reconnect_teardown() {
     assert_eq!(decoded_req, Some(expected_req));
 
     // Dropping `stream` ends `read_loop` and tears down `write_loop`,
-    // emitting `Disconnected` before `accept_loop` accepts a reconnect.
+    // emitting `Disconnected` before the coordinator accepts a reconnect.
     drop(stream);
     let (disc_c1, disc) = reader.recv().unwrap();
     assert_eq!(disc_c1, c1);
     assert!(matches!(disc, RecvType::Disconnected));
 
     let mut stream2 = UnixStream::connect(&sock_path).unwrap();
+    test_client_handshake(&mut stream2, true).unwrap();
     let (c2, msg2) = reader.recv().unwrap();
     assert!(c2 > c1);
     assert!(matches!(msg2, RecvType::Connected));
     assert!(server.activate_connection(c2));
     assert!(server.other_end_connected());
 
-    Version::new().framed_write(&mut stream2).unwrap();
     let expected_event = Event::Surface(wayland::SurfaceEvent {
         surface_id: wayland::WlSurfaceId(11),
         payload: wayland::SurfaceEventPayload::OutputsChanged(vec![wayland::Output { id: 3 }]),
@@ -98,7 +102,7 @@ fn test_server_accept_and_reconnect_teardown() {
     assert!(matches!(event_msg, RecvType::Object(ev) if ev == expected_event));
 
     // Force-disconnecting an active silent peer (`stream2` still open) via
-    // `disconnect_active_connection` shuts down the socket so `accept_loop`
+    // `disconnect_active_connection` shuts down the socket so the coordinator
     // emits `Disconnected` and immediately accepts `stream3`.
     assert!(server.disconnect_active_connection());
     assert!(!server.disconnect_active_connection());
@@ -107,13 +111,16 @@ fn test_server_accept_and_reconnect_teardown() {
     assert_eq!(disc_c2, c2);
     assert!(matches!(disc2, RecvType::Disconnected));
 
-    let stream3 = UnixStream::connect(&sock_path).unwrap();
+    let mut stream3 = UnixStream::connect(&sock_path).unwrap();
+    test_client_handshake(&mut stream3, true).unwrap();
     let (c3, msg3) = reader.recv().unwrap();
     assert!(c3 > c2);
     assert!(matches!(msg3, RecvType::Connected));
 
     drop(stream2);
     drop(stream3);
+    drop(reader);
+    drop(server);
     _ = std::fs::remove_file(&sock_path);
 }
 
@@ -188,7 +195,20 @@ fn test_connection_slot_session_gating() {
     assert!(matches!(rx3.try_recv(), Err(TryRecvError::Disconnected)));
     assert!(!writer.send(SendType::Object(60)));
 
-    // 7. Client slot starts active immediately and supports `disconnect_active`.
+    // 7. Displacing an active connection clears queued items and wakes receiver
+    //    with `PriorityRecv::Displaced`.
+    let (tx4, rx4) = priority_channel();
+    let c4 = slot.begin_connection(tx4, None);
+    assert!(slot.activate_connection(c4));
+    assert!(writer.send(SendType::Object(65)));
+    slot.displace_connection(c4);
+    assert!(!slot.is_connected());
+    assert!(!slot.is_active_connection(c4));
+    assert_matches!(rx4.recv(), PriorityRecv::Displaced);
+    assert!(!writer.send(SendType::Object(66)));
+
+    // 8. Client slot starts active immediately, supports
+    //    `disconnect_active_with_reason`, and preserves the first recorded reason.
     let (tx_client, rx_client) = priority_channel();
     let client_slot: Arc<ConnectionSlot<SendType<u32>>> =
         ConnectionSlot::new_client(tx_client, None);
@@ -197,10 +217,25 @@ fn test_connection_slot_session_gating() {
     assert!(client_slot.is_active_connection(1));
     assert!(!client_slot.is_active_connection(2));
     assert_eq!(client_writer.active_conn_id(), Some(1));
+    assert_eq!(client_slot.disconnect_reason(), None);
     assert!(client_writer.send(SendType::Object(70)));
     assert!(matches!(rx_client.try_recv(), Ok(SendType::Object(70))));
-    assert!(client_slot.disconnect_active());
+    assert!(client_slot.disconnect_active_with_reason(DisconnectReason::StallTimeout));
     assert!(!client_slot.disconnect_active());
+    assert!(!client_slot.is_connected());
+    assert_eq!(
+        client_slot.disconnect_reason(),
+        Some(DisconnectReason::StallTimeout)
+    );
+    client_slot.set_disconnect_reason_if_unset(DisconnectReason::LocalClose);
+    assert_eq!(
+        client_slot.disconnect_reason(),
+        Some(DisconnectReason::StallTimeout)
+    );
+    assert!(matches!(
+        rx_client.try_recv(),
+        Err(TryRecvError::Disconnected)
+    ));
 }
 
 #[test]
@@ -285,15 +320,27 @@ fn test_priority_queue_ordering_fast_path_and_shutdown() {
         assert!(tx2.send(OutboundPriority::Bulk, 22));
         drop(tx2);
     });
-    assert_eq!(rx2.recv(), Some(11));
-    assert_eq!(rx2.recv(), Some(22));
-    assert_eq!(rx2.recv(), None);
+    assert_eq!(rx2.recv(), PriorityRecv::Item(11));
+    assert_eq!(rx2.recv(), PriorityRecv::Item(22));
+    assert_eq!(rx2.recv(), PriorityRecv::Closed);
     assert!(matches!(rx2.try_recv(), Err(TryRecvError::Disconnected)));
     assert!(matches!(
         rx2.recv_timeout(Duration::from_millis(5)),
         Err(RecvTimeoutError::Disconnected)
     ));
     producer.join().unwrap();
+
+    // `mark_displaced()` drops queued items across all lanes, rejects further
+    // sends, and wakes `recv()` immediately with `PriorityRecv::Displaced`.
+    let (tx_disp, rx_disp) = priority_channel::<u32>();
+    assert!(tx_disp.send(OutboundPriority::High, 1));
+    assert!(tx_disp.send(OutboundPriority::Normal, 2));
+    assert!(tx_disp.send(OutboundPriority::Bulk, 3));
+    tx_disp.mark_displaced();
+    assert!(rx_disp.is_displaced());
+    assert_eq!(rx_disp.try_recv_high(), None);
+    assert!(!tx_disp.send(OutboundPriority::High, 4));
+    assert_matches!(rx_disp.recv(), PriorityRecv::Displaced);
 
     // Dropping receiver causes subsequent `send()` calls to return `false`.
     let (tx3, rx3) = priority_channel::<u32>();
@@ -574,7 +621,7 @@ fn test_live_write_read_loop_tile_boundary_interleaving() {
     ) = channel::sync_channel(CHANNEL_SIZE);
 
     let write_handle = thread::spawn(move || write_loop(write_sock, rx));
-    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx, None));
 
     let tile_rects = vec![
         framing::TileRect {
@@ -708,8 +755,8 @@ fn test_live_write_read_loop_tile_boundary_interleaving() {
 
     drop(tx);
     write_handle.join().unwrap().unwrap();
-    // Peer write end closed cleanly -> read_loop returns EOF error and exits.
-    assert!(read_handle.join().unwrap().is_err());
+    // Peer write end closed cleanly -> read_loop returns PeerClosed.
+    assert_matches!(read_handle.join().unwrap(), ReadLoopExit::PeerClosed);
 }
 
 #[test]
@@ -813,7 +860,7 @@ fn test_live_write_read_loop_strict_surface_fifo_ordering() {
     drop(tx);
 
     let write_handle = thread::spawn(move || write_loop(write_sock, rx));
-    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx, None));
 
     // 1. High preempts everything.
     assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == high_ack));
@@ -835,7 +882,7 @@ fn test_live_write_read_loop_strict_surface_fifo_ordering() {
     assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == bulk1));
 
     write_handle.join().unwrap().unwrap();
-    assert!(read_handle.join().unwrap().is_err());
+    assert_matches!(read_handle.join().unwrap(), ReadLoopExit::PeerClosed);
 }
 
 #[test]
@@ -871,7 +918,7 @@ fn test_live_write_read_loop_event_normal_preempts_bulk_chunks() {
     drop(tx);
 
     let write_handle = thread::spawn(move || write_loop(write_sock, rx));
-    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx, None));
 
     assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == ptr_ev));
     assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == ack_ev));
@@ -880,7 +927,7 @@ fn test_live_write_read_loop_event_normal_preempts_bulk_chunks() {
     assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == bulk1));
 
     write_handle.join().unwrap().unwrap();
-    assert!(read_handle.join().unwrap().is_err());
+    assert_matches!(read_handle.join().unwrap(), ReadLoopExit::PeerClosed);
 }
 
 struct CountingWriter<W> {
@@ -1061,29 +1108,29 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
         }
 
         let write_handle = thread::spawn(move || write_loop(counting, rx));
-        let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+        let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx, None));
 
         for expected in &burst {
             assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == *expected));
         }
-        // 1 write for Version handshake + 1 batched write for all 10 objects.
-        assert_eq!(write_calls.load(Ordering::Relaxed), 2);
+        // 1 batched write for all 10 objects.
+        assert_eq!(write_calls.load(Ordering::Relaxed), 1);
 
         // Uncontended single objects flush immediately without waiting for
         // a follow-up message.
         let single1 = Request::HeartbeatAck { seq: 101 };
         assert!(tx.send(single1.priority(), SendType::Object(single1.clone())));
         assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == single1));
-        assert_eq!(write_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(write_calls.load(Ordering::Relaxed), 2);
 
         let single2 = Request::HeartbeatAck { seq: 102 };
         assert!(tx.send(single2.priority(), SendType::Object(single2.clone())));
         assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == single2));
-        assert_eq!(write_calls.load(Ordering::Relaxed), 4);
+        assert_eq!(write_calls.load(Ordering::Relaxed), 3);
 
         drop(tx);
         write_handle.join().unwrap().unwrap();
-        assert!(read_handle.join().unwrap().is_err());
+        assert_matches!(read_handle.join().unwrap(), ReadLoopExit::PeerClosed);
     }
 
     // 2. Object -> RawBuffer -> Object stops batching before RawBuffer
@@ -1153,7 +1200,7 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
         drop(tx);
 
         let write_handle = thread::spawn(move || write_loop(counting, rx));
-        let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+        let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx, None));
 
         assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == req(1)));
         assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == req(2)));
@@ -1168,10 +1215,10 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
         assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == req(4)));
 
         write_handle.join().unwrap().unwrap();
-        assert!(read_handle.join().unwrap().is_err());
-        // Version (1) + [req(1), req(2)] (1) + RawBuffer header (1) + tile (1)
-        // + [req(3), req(4)] (1) = 5 writes total.
-        assert_eq!(write_calls.load(Ordering::Relaxed), 5);
+        assert_matches!(read_handle.join().unwrap(), ReadLoopExit::PeerClosed);
+        // [req(1), req(2)] (1) + RawBuffer header (1) + tile (1)
+        // + [req(3), req(4)] (1) = 4 writes total.
+        assert_eq!(write_calls.load(Ordering::Relaxed), 4);
     }
 
     // 3. Non-Bulk object does not batch behind Bulk clipboard chunks, and
@@ -1208,16 +1255,16 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
         drop(tx);
 
         let write_handle = thread::spawn(move || write_loop(counting, rx));
-        let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+        let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx, None));
 
         assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == hb));
         assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == bulk0));
         assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == bulk1));
 
         write_handle.join().unwrap().unwrap();
-        assert!(read_handle.join().unwrap().is_err());
-        // Version (1) + Heartbeat (1) + bulk0 (1) + bulk1 (1) = 4 writes.
-        assert_eq!(write_calls.load(Ordering::Relaxed), 4);
+        assert_matches!(read_handle.join().unwrap(), ReadLoopExit::PeerClosed);
+        // Heartbeat (1) + bulk0 (1) + bulk1 (1) = 3 writes.
+        assert_eq!(write_calls.load(Ordering::Relaxed), 3);
     }
 
     // 4. Normal burst exceeding MAX_BATCHED_OBJECT_BYTES flushes in chunks
@@ -1256,16 +1303,16 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
         drop(tx);
 
         let write_handle = thread::spawn(move || write_loop(counting, rx));
-        let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+        let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx, None));
 
         for expected in &burst {
             assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == *expected));
         }
         write_handle.join().unwrap().unwrap();
-        assert!(read_handle.join().unwrap().is_err());
+        assert_matches!(read_handle.join().unwrap(), ReadLoopExit::PeerClosed);
         let writes = write_calls.load(Ordering::Relaxed);
-        // Version (1) + 2 batched flushes = 3 writes (well below 31, and > 2).
-        assert_eq!(writes, 3);
+        // 2 batched flushes = 2 writes (well below 30, and > 1).
+        assert_eq!(writes, 2);
     }
 }
 
@@ -1504,7 +1551,7 @@ fn test_live_write_read_loop_pointer_motion_coalescing_and_batching() {
     drop(tx);
 
     let write_handle = thread::spawn(move || write_loop(counting, rx));
-    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx, None));
 
     let expected = [motion(20.0), press, motion(40.0), release];
     for exp in &expected {
@@ -1512,9 +1559,9 @@ fn test_live_write_read_loop_pointer_motion_coalescing_and_batching() {
     }
 
     write_handle.join().unwrap().unwrap();
-    assert!(read_handle.join().unwrap().is_err());
-    // 1 Version handshake write + 1 batched write for all 4 surviving events!
-    assert_eq!(write_calls.load(Ordering::Relaxed), 2);
+    assert_matches!(read_handle.join().unwrap(), ReadLoopExit::PeerClosed);
+    // 1 batched write for all 4 surviving events.
+    assert_eq!(write_calls.load(Ordering::Relaxed), 1);
 }
 // Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedVec` (for
 // `Capabilities.supported_video_codecs` and `Event::SetSupportedVideoCodecs`)
@@ -1559,7 +1606,7 @@ fn test_video_frame_wire_roundtrip_and_high_priority_preemption() {
     ) = channel::sync_channel(CHANNEL_SIZE);
 
     let write_handle = thread::spawn(move || write_loop(write_sock, rx));
-    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx, None));
 
     let (video_tx, video_rx) = crossbeam_channel::bounded(1);
     assert!(tx.send(
@@ -1614,5 +1661,446 @@ fn test_video_frame_wire_roundtrip_and_high_priority_preemption() {
     assert!(matches!(msg_normal, RecvType::Object(req) if req == trailing_normal));
 
     write_handle.join().unwrap().unwrap();
-    assert!(read_handle.join().unwrap().is_err());
+    assert_matches!(read_handle.join().unwrap(), ReadLoopExit::PeerClosed);
+}
+
+fn unique_test_sock_path(tag: &str) -> std::path::PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "wprs_disp_{tag}_{}_{id}_{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ))
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_displacement_active_client_receives_displaced_and_strict_order() {
+    let sock_path = unique_test_sock_path("active");
+    let mut server: Serializer<Request, Event> = Serializer::new_server(&sock_path).unwrap();
+    let server_rx = server.reader().unwrap();
+
+    let mut client1: Serializer<Event, Request> = Serializer::new_client(&sock_path).unwrap();
+    let client1_rx = client1.reader().unwrap();
+    assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Connected));
+    assert!(server.activate_connection(1));
+
+    // Confirm client 1 is live in both directions.
+    let ping1 = Request::HeartbeatAck { seq: 10 };
+    assert!(server.writer().send(SendType::Object(ping1.clone())));
+    assert_matches!(client1_rx.recv().unwrap().1, RecvType::Object(r) if r == ping1);
+
+    let ev1 = Event::Heartbeat { seq: 11 };
+    assert!(client1.writer().send(SendType::Object(ev1.clone())));
+    assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Object(e)) if e == ev1);
+
+    // Connect client 2 with default `force: true` while client 1 is active.
+    let mut client2: Serializer<Event, Request> = Serializer::new_client(&sock_path).unwrap();
+    let client2_rx = client2.reader().unwrap();
+
+    // Server MUST observe `(1, Disconnected)` strictly before `(2, Connected)`.
+    assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Disconnected));
+    assert_matches!(server_rx.recv().unwrap(), (2, RecvType::Connected));
+    assert!(server.activate_connection(2));
+
+    // Displaced client 1 observes channel closure and `DisconnectReason::Displaced`.
+    assert!(client1_rx.recv().is_err());
+    let reason = client1.disconnect_reason();
+    assert_eq!(reason, Some(DisconnectReason::Displaced));
+    assert!(!reason.unwrap().should_reconnect());
+
+    // Client 2 communicates cleanly in both directions.
+    let ping2 = Request::HeartbeatAck { seq: 20 };
+    assert!(server.writer().send(SendType::Object(ping2.clone())));
+    assert_matches!(client2_rx.recv().unwrap().1, RecvType::Object(r) if r == ping2);
+
+    let ev2 = Event::Heartbeat { seq: 21 };
+    assert!(client2.writer().send(SendType::Object(ev2.clone())));
+    assert_matches!(server_rx.recv().unwrap(), (2, RecvType::Object(e)) if e == ev2);
+
+    drop((client1_rx, client1, client2_rx, client2, server_rx, server));
+    _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_displacement_mid_raw_buffer_preempts_blocked_tiles() {
+    let sock_path = unique_test_sock_path("mid_raw");
+    let mut server: Serializer<Request, Event> = Serializer::new_server(&sock_path).unwrap();
+    let server_rx = server.reader().unwrap();
+
+    let mut client1: Serializer<Event, Request> = Serializer::new_client(&sock_path).unwrap();
+    let client1_rx = client1.reader().unwrap();
+    assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Connected));
+    assert!(server.activate_connection(1));
+
+    // Start streaming a 2-tile RawBuffer and intentionally hold `tiles_tx` open
+    // after tile 0 so server `write_loop` blocks mid-frame waiting on tile 1.
+    let tile0 = framing::CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: framing::TilePayload::Leaf(framing::LeafPayload::Solid([1, 2, 3, 0xFF])),
+    };
+    let header = framing::RawBufferHeader {
+        frame_seq: 1,
+        client: ClientId(1),
+        surface: wayland::WlSurfaceId(2),
+        metadata: wayland::BufferMetadata {
+            width: 32,
+            height: 16,
+            stride: 32 * 4,
+            format: wayland::BufferFormat::Xrgb8888,
+        },
+        incremental: false,
+        copy_rects: Vec::new(),
+        reset_tile_cache: None,
+        tile_rects: vec![
+            framing::TileRect {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 16,
+            },
+            framing::TileRect {
+                x: 16,
+                y: 0,
+                w: 16,
+                h: 16,
+            },
+        ],
+    };
+    let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+    tiles_tx.send(tile0.clone()).unwrap();
+    assert!(
+        server
+            .writer()
+            .send(SendType::RawBuffer(StreamingCompressedTiles {
+                header,
+                tiles: tiles_rx,
+            },))
+    );
+
+    let tile_stream = match client1_rx.recv().unwrap().1 {
+        RecvType::RawBuffer(ts) => ts,
+        other => panic!("Expected RawBuffer, got {other:?}"),
+    };
+    assert_eq!(
+        tile_stream
+            .tiles
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap(),
+        tile0
+    );
+
+    // Displace client 1 while `tiles_tx` is still held open and blocked.
+    let mut client2: Serializer<Event, Request> = Serializer::new_client(&sock_path).unwrap();
+    let client2_rx = client2.reader().unwrap();
+
+    assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Disconnected));
+    assert_matches!(server_rx.recv().unwrap(), (2, RecvType::Connected));
+    assert!(server.activate_connection(2));
+
+    // Client 1's tile stream terminates cleanly and reports `Displaced`.
+    assert!(
+        tile_stream
+            .tiles
+            .recv_timeout(Duration::from_secs(5))
+            .is_err()
+    );
+    assert!(client1_rx.recv().is_err());
+    assert_eq!(
+        client1.disconnect_reason(),
+        Some(DisconnectReason::Displaced)
+    );
+
+    // Client 2 works immediately while `tiles_tx` is still alive.
+    let ping = Request::HeartbeatAck { seq: 42 };
+    assert!(server.writer().send(SendType::Object(ping.clone())));
+    assert_matches!(client2_rx.recv().unwrap().1, RecvType::Object(r) if r == ping);
+
+    drop((
+        tiles_tx, client1_rx, client1, client2_rx, client2, server_rx, server,
+    ));
+    _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_no_force_and_server_policy_reject_without_disrupting_active_client() {
+    // Part A: default server (`allow_force_disconnect = true`) + incoming
+    // `--no-force` (`force = false`).
+    {
+        let sock_path = unique_test_sock_path("no_force");
+        let mut server: Serializer<Request, Event> = Serializer::new_server(&sock_path).unwrap();
+        let server_rx = server.reader().unwrap();
+
+        let mut client1: Serializer<Event, Request> = Serializer::new_client(&sock_path).unwrap();
+        let client1_rx = client1.reader().unwrap();
+        assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Connected));
+        assert!(server.activate_connection(1));
+
+        let err = Serializer::<Event, Request>::new_client_with_options(
+            &sock_path,
+            ClientConnectOptions { force: false },
+        )
+        .err()
+        .expect("Incoming --no-force client must be rejected while client 1 is connected.");
+        assert_eq!(err, DisconnectReason::AlreadyConnected);
+        assert!(!err.should_reconnect());
+
+        // Active client 1 must remain completely undisturbed.
+        let ping = Request::HeartbeatAck { seq: 101 };
+        assert!(server.writer().send(SendType::Object(ping.clone())));
+        assert_matches!(client1_rx.recv().unwrap().1, RecvType::Object(r) if r == ping);
+        let ev = Event::Heartbeat { seq: 102 };
+        assert!(client1.writer().send(SendType::Object(ev.clone())));
+        assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Object(e)) if e == ev);
+        assert_eq!(client1.disconnect_reason(), None);
+
+        drop((client1_rx, client1, server_rx, server));
+        _ = std::fs::remove_file(&sock_path);
+    }
+
+    // Part B: server policy `allow_force_disconnect = false` rejects even an
+    // incoming `force = true` client until the active client disconnects.
+    {
+        let sock_path = unique_test_sock_path("policy_no_force");
+        let mut server: Serializer<Request, Event> = Serializer::new_server_with_options(
+            &sock_path,
+            ServerOptions {
+                allow_force_disconnect: false,
+            },
+        )
+        .unwrap();
+        let server_rx = server.reader().unwrap();
+
+        let mut client1: Serializer<Event, Request> = Serializer::new_client(&sock_path).unwrap();
+        let client1_rx = client1.reader().unwrap();
+        assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Connected));
+        assert!(server.activate_connection(1));
+
+        let err = Serializer::<Event, Request>::new_client_with_options(
+            &sock_path,
+            ClientConnectOptions { force: true },
+        )
+        .err()
+        .expect("Server disallowing displacement must reject second client.");
+        assert_eq!(err, DisconnectReason::AlreadyConnected);
+
+        // Client 1 stays live.
+        let ping = Request::HeartbeatAck { seq: 201 };
+        assert!(server.writer().send(SendType::Object(ping.clone())));
+        assert_matches!(client1_rx.recv().unwrap().1, RecvType::Object(r) if r == ping);
+
+        // Once client 1 disconnects cleanly, client 2 connects cleanly.
+        drop((client1_rx, client1));
+        assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Disconnected));
+
+        let mut client2: Serializer<Event, Request> = Serializer::new_client(&sock_path).unwrap();
+        let client2_rx = client2.reader().unwrap();
+        assert_matches!(server_rx.recv().unwrap(), (2, RecvType::Connected));
+        assert!(server.activate_connection(2));
+        let ping2 = Request::HeartbeatAck { seq: 202 };
+        assert!(server.writer().send(SendType::Object(ping2.clone())));
+        assert_matches!(client2_rx.recv().unwrap().1, RecvType::Object(r) if r == ping2);
+
+        drop((client2_rx, client2, server_rx, server));
+        _ = std::fs::remove_file(&sock_path);
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_invalid_and_stalled_probes_never_displace_active_client() {
+    let sock_path = unique_test_sock_path("probes");
+    let mut server: Serializer<Request, Event> = Serializer::new_server(&sock_path).unwrap();
+    let server_rx = server.reader().unwrap();
+
+    let mut client1: Serializer<Event, Request> = Serializer::new_client(&sock_path).unwrap();
+    let client1_rx = client1.reader().unwrap();
+    assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Connected));
+    assert!(server.activate_connection(1));
+
+    // 1. Immediate EOF probe.
+    let eof_probe = UnixStream::connect(&sock_path).unwrap();
+    drop(eof_probe);
+
+    // 2. Garbage bytes probe.
+    let mut garbage_probe = UnixStream::connect(&sock_path).unwrap();
+    garbage_probe
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    garbage_probe.write_all(b"NOT_WPRS_GARBAGE_BYTES").unwrap();
+    let mut scratch = [0u8; 16];
+    match garbage_probe.read(&mut scratch) {
+        Ok(0) => {},
+        Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {},
+        other => panic!("Expected closed garbage probe socket, got {other:?}"),
+    }
+    drop(garbage_probe);
+
+    // 3. Incompatible protocol version probe receives VersionMismatch reply.
+    let mut bad_ver = UnixStream::connect(&sock_path).unwrap();
+    bad_ver
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    ClientHandshake::new(true, "0.0.0-incompatible")
+        .write_to(&mut bad_ver)
+        .unwrap();
+    bad_ver.flush().unwrap();
+    let reply = ServerHandshake::read_from(&mut bad_ver).unwrap();
+    assert_eq!(reply.status, HandshakeStatus::VersionMismatch);
+    assert_eq!(reply.server_version, serialization_version());
+    drop(bad_ver);
+
+    // 4. Stalled probe (connected, sends nothing) MUST NOT block accept loop
+    //    or disturb active client 1.
+    let stalled_probe = UnixStream::connect(&sock_path).unwrap();
+
+    // Active client 1 must still be completely untouched.
+    let ping = Request::HeartbeatAck { seq: 301 };
+    assert!(server.writer().send(SendType::Object(ping.clone())));
+    assert_matches!(client1_rx.recv().unwrap().1, RecvType::Object(r) if r == ping);
+    let ev = Event::Heartbeat { seq: 302 };
+    assert!(client1.writer().send(SendType::Object(ev.clone())));
+    assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Object(e)) if e == ev);
+    assert_eq!(client1.disconnect_reason(), None);
+
+    // Even with `stalled_probe` still held open, a valid client 2 can still
+    // connect and displace client 1 immediately!
+    let mut client2: Serializer<Event, Request> = Serializer::new_client(&sock_path).unwrap();
+    let client2_rx = client2.reader().unwrap();
+    assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Disconnected));
+    assert_matches!(server_rx.recv().unwrap(), (2, RecvType::Connected));
+    assert!(server.activate_connection(2));
+    assert!(client1_rx.recv().is_err());
+    assert_eq!(
+        client1.disconnect_reason(),
+        Some(DisconnectReason::Displaced)
+    );
+
+    let ping2 = Request::HeartbeatAck { seq: 303 };
+    assert!(server.writer().send(SendType::Object(ping2.clone())));
+    assert_matches!(client2_rx.recv().unwrap().1, RecvType::Object(r) if r == ping2);
+
+    drop((
+        stalled_probe,
+        client1_rx,
+        client1,
+        client2_rx,
+        client2,
+        server_rx,
+        server,
+    ));
+    _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_displacement_wedged_non_reading_client_completes_promptly() {
+    let sock_path = unique_test_sock_path("wedged");
+    let mut server: Serializer<Request, Event> = Serializer::new_server(&sock_path).unwrap();
+    let server_rx = server.reader().unwrap();
+
+    // Connect a peer that completes handshake and then NEVER reads again.
+    let mut wedged = UnixStream::connect(&sock_path).unwrap();
+    test_client_handshake(&mut wedged, true).unwrap();
+    assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Connected));
+    assert!(server.activate_connection(1));
+
+    // Fill the server -> wedged kernel socket send buffer with incompressible
+    // pseudo-random payload so server `write_loop` blocks inside `write()`.
+    let (_, wmem_max) = socket_buffer_limits().unwrap_or((256 * 1024, 256 * 1024));
+    let target_bytes = (wmem_max * 2).clamp(2 * 1024 * 1024, 16 * 1024 * 1024);
+    let chunk_size = 64 * 1024;
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut payload = vec![0u8; chunk_size];
+    for b in &mut payload {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        *b = (seed >> 56) as u8;
+    }
+    let chunk_count = target_bytes / chunk_size + 4;
+    for i in 0..chunk_count {
+        let mut chunk = payload.clone();
+        chunk[0] = (i & 0xFF) as u8;
+        chunk[1] = ((i >> 8) & 0xFF) as u8;
+        let req = Request::Selection(wayland::SelectionMessage::Data {
+            transfer_id: wayland::TransferId(99),
+            chunk: wayland::DataToTransfer::chunk(chunk, false),
+        });
+        assert!(server.writer().send(SendType::Object(req)));
+    }
+
+    // Displace the wedged peer with a healthy client 2; bounded write timeout +
+    // shutdown MUST unblock displacement promptly instead of hanging.
+    let start = Instant::now();
+    let mut client2: Serializer<Event, Request> = Serializer::new_client(&sock_path).unwrap();
+    let client2_rx = client2.reader().unwrap();
+    assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Disconnected));
+    assert_matches!(server_rx.recv().unwrap(), (2, RecvType::Connected));
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "Displacement of wedged peer took too long: {:?}",
+        start.elapsed()
+    );
+    assert!(server.activate_connection(2));
+
+    let ping = Request::HeartbeatAck { seq: 404 };
+    assert!(server.writer().send(SendType::Object(ping.clone())));
+    assert_matches!(client2_rx.recv().unwrap().1, RecvType::Object(r) if r == ping);
+
+    drop((wedged, client2_rx, client2, server_rx, server));
+    _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_rapid_back_to_back_displacements_strict_ordering() {
+    let sock_path = unique_test_sock_path("rapid");
+    let mut server: Serializer<Request, Event> = Serializer::new_server(&sock_path).unwrap();
+    let server_rx = server.reader().unwrap();
+
+    const GENERATIONS: u64 = 6;
+    let mut previous: Option<(
+        Serializer<Event, Request>,
+        Channel<(u64, RecvType<Request>)>,
+    )> = None;
+
+    for gen_id in 1..=GENERATIONS {
+        let mut client: Serializer<Event, Request> = Serializer::new_client(&sock_path).unwrap();
+        let client_rx = client.reader().unwrap();
+
+        if let Some((old_client, old_rx)) = previous.take() {
+            assert_matches!(
+                server_rx.recv().unwrap(),
+                (id, RecvType::Disconnected) if id == gen_id - 1
+            );
+            assert!(old_rx.recv().is_err());
+            assert_eq!(
+                old_client.disconnect_reason(),
+                Some(DisconnectReason::Displaced)
+            );
+            drop((old_rx, old_client));
+        }
+
+        assert_matches!(
+            server_rx.recv().unwrap(),
+            (id, RecvType::Connected) if id == gen_id
+        );
+        assert!(server.activate_connection(gen_id));
+
+        let ping = Request::HeartbeatAck { seq: gen_id * 10 };
+        assert!(server.writer().send(SendType::Object(ping.clone())));
+        assert_matches!(client_rx.recv().unwrap().1, RecvType::Object(r) if r == ping);
+
+        previous = Some((client, client_rx));
+    }
+
+    drop((previous, server_rx, server));
+    _ = std::fs::remove_file(&sock_path);
 }

@@ -54,7 +54,10 @@ use wprs::client::ClientOptions;
 use wprs::client::HOST_FRAME_WITHHELD_THRESHOLD;
 use wprs::client::HeartbeatTickAction;
 use wprs::selection::DataControlProtocol;
+use wprs::serialization::ClientConnectOptions;
 use wprs::serialization::CompressionMode;
+use wprs::serialization::DisconnectReason;
+use wprs::serialization::ServerOptions;
 use wprs::serialization::TileCacheConfig;
 use wprs::serialization::VideoCodec;
 use wprs::serialization::geometry::Rectangle as WireRectangle;
@@ -14370,4 +14373,397 @@ fn e2e_server_without_av1_ignores_client_av1_advertisement() {
         "Non-AV1 server must keep delivering clean speshka frames, got PSNR {psnr:.2} dB."
     );
     drop(held_bufs);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_displace_existing_client_resyncs_and_cleanly_exits_old_client() {
+    const KEY_B: u32 = 48;
+
+    let mut h = E2eHarness::with_default_options("displace-active");
+
+    let top_pixels1 = make_pattern_frame(256, 192, 111);
+    let (toplevel, _top_buf1) = map_initial_toplevel(
+        &mut h,
+        "Displaced Window",
+        "org.wprs.e2e.displace",
+        None,
+        256,
+        192,
+        &top_pixels1,
+    );
+    let app_surface_id = toplevel.surface.id();
+
+    let sub = h.app.create_subsurface(&toplevel.surface, 20, 28, true);
+    let sub_pixels1 = make_pattern_frame(80, 64, 112);
+    let sub_buf1 = h
+        .app
+        .create_shm_buffer(80, 64, wl_shm::Format::Argb8888, &sub_pixels1);
+    sub.surface.attach(Some(&sub_buf1.wl_buffer), 0, 0);
+    sub.surface.damage_buffer(0, 0, 80, 64);
+    sub.surface.commit();
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "initial toplevel + subsurface synced to first host",
+        |h| {
+            let z = h.host.toplevel_z_order(0);
+            z.len() == 2
+                && z.iter().all(|id| {
+                    h.host
+                        .surface_record(id)
+                        .is_some_and(|rec| rec.buffer.is_some())
+                })
+        },
+    );
+
+    // Focus keyboard on host #1 so displacement must trigger `wl_keyboard.leave`
+    // via `handle_disconnect` strictly before resyncing onto host #2.
+    let first_host_surface = h.host.toplevel_surface(0);
+    h.host.keyboard_focus(Some(&first_host_surface));
+    h.pump_until(DEFAULT_TIMEOUT, "keyboard enter on first host", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface_id
+            )
+        })
+    });
+
+    // Connect wprsc #2 while wprsc #1 is still live and attached.
+    let (mut old_client, mut old_host, _old_host_client) =
+        h.displace_client_on_fresh_host(ClientOptions::default());
+
+    // 1. Displaced wprsc #1 observes transport closure with `DisconnectReason::Displaced`
+    //    and tears down its host windows cleanly on drop.
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !old_client.state.is_transport_closed() {
+        old_client.pump();
+        old_host.dispatch();
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for displaced wprsc #1 to observe transport closure.",
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let reason = old_client
+        .state
+        .disconnect_reason()
+        .expect("Displaced wprsc #1 must record DisconnectReason::Displaced.");
+    assert_eq!(reason, DisconnectReason::Displaced);
+    assert!(!reason.should_reconnect());
+
+    old_client.close();
+    let teardown_deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while old_host.toplevel_count() > 0 {
+        old_host.dispatch();
+        assert!(
+            Instant::now() < teardown_deadline,
+            "Timed out waiting for displaced wprsc #1 to tear down host #1 toplevels.",
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(old_host.toplevel_count(), 0);
+
+    // 2. wprsd ran full disconnect cleanup (`wl_keyboard.leave`) before
+    //    resyncing the toplevel + subsurface bit-exact onto host #2.
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "resynced toplevel + subsurface and disconnect keyboard leave after displacement",
+        |h| {
+            let saw_leave = h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Leave { surface_id, .. } if *surface_id == app_surface_id
+                )
+            });
+            if !saw_leave || h.host.toplevel_count() != 1 {
+                return false;
+            }
+            let z = h.host.toplevel_z_order(0);
+            z.len() == 2
+                && z.iter().all(|id| {
+                    h.host
+                        .surface_record(id)
+                        .is_some_and(|rec| rec.buffer.is_some())
+                })
+        },
+    );
+
+    assert_eq!(
+        h.host.toplevel_title(0).as_deref(),
+        Some("Displaced Window"),
+    );
+    assert_eq!(
+        h.host.toplevel_app_id(0).as_deref(),
+        Some("org.wprs.e2e.displace"),
+    );
+    let new_host_parent_id = h.host.toplevel_surface(0).id();
+    let new_z = h.host.toplevel_z_order(0).to_vec();
+    assert_eq!(new_z[0], new_host_parent_id);
+    let new_host_sub_id = new_z[1].clone();
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Resynced toplevel buffer missing.")
+            .pixels,
+        top_pixels1,
+    );
+    let new_sub_rec = h
+        .host
+        .surface_record(&new_host_sub_id)
+        .expect("Resynced subsurface record missing.");
+    assert_eq!(new_sub_rec.subsurface_location, Some((20, 28)));
+    assert_eq!(
+        new_sub_rec
+            .buffer
+            .as_ref()
+            .expect("Resynced subsurface buffer missing.")
+            .pixels,
+        sub_pixels1,
+    );
+
+    // 3. Subsequent frame commits and pointer + keyboard input work on host #2.
+    let top_pixels2 = make_pattern_frame(256, 192, 113);
+    let prev_commits = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Resynced toplevel buffer missing.")
+        .commit_count;
+    let _top_buf2 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        256,
+        192,
+        (0, 0, 256, 192),
+        &top_pixels2,
+        prev_commits + 1,
+    );
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Post-displacement toplevel buffer missing.")
+            .pixels,
+        top_pixels2,
+    );
+
+    let new_host_surface = h.host.toplevel_surface(0);
+    h.host.pointer_motion(&new_host_surface, 64.0, 48.0);
+    h.pump_until(DEFAULT_TIMEOUT, "post-displacement pointer enter", |h| {
+        h.app.state.pointer_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppPointerEvent::Enter { surface_id, x, y, .. }
+                    if *surface_id == app_surface_id
+                        && (*x - 64.0).abs() < 1e-3
+                        && (*y - 48.0).abs() < 1e-3
+            )
+        })
+    });
+
+    h.host.keyboard_focus(Some(&new_host_surface));
+    h.pump_until(DEFAULT_TIMEOUT, "post-displacement keyboard enter", |h| {
+        h.app
+            .state
+            .keyboard_events
+            .iter()
+            .filter(|ev| matches!(ev, AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface_id))
+            .count()
+            >= 2
+    });
+    h.host.keyboard_key(KEY_B, true);
+    h.host.keyboard_key(KEY_B, false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "post-displacement key press and release",
+        |h| {
+            let saw_press = h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Key {
+                        key: KEY_B,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            let saw_release = h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Key {
+                        key: KEY_B,
+                        pressed: false,
+                        ..
+                    }
+                )
+            });
+            saw_press && saw_release
+        },
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_no_force_and_server_policy_reject_second_client_without_disrupting_active() {
+    const KEY_B: u32 = 48;
+
+    // Part A: Incoming `--no-force` (`force: false`) is rejected by default
+    // server while wprsc #1 stays connected and responsive.
+    {
+        let mut h = E2eHarness::with_default_options("no-force-e2e");
+        let frame1 = make_pattern_frame(192, 144, 121);
+        let (toplevel, _buf1) = map_initial_toplevel(
+            &mut h,
+            "No-Force Window",
+            "org.wprs.e2e.no_force",
+            None,
+            192,
+            144,
+            &frame1,
+        );
+        let app_surface_id = toplevel.surface.id();
+
+        let mut rejected_host = MockHost::new();
+        let err = h
+            .try_connect_extra_client(
+                &mut rejected_host,
+                ClientOptions::default(),
+                ClientConnectOptions { force: false },
+            )
+            .err()
+            .expect("Incoming --no-force client must be rejected.");
+        assert_eq!(err, DisconnectReason::AlreadyConnected);
+        assert!(!err.should_reconnect());
+
+        // Active client remains healthy: new frame + keyboard roundtrip succeed.
+        let frame2 = make_pattern_frame(192, 144, 122);
+        let prev_commits = h
+            .host
+            .toplevel_buffer(0)
+            .expect("Frame 1 buffer missing.")
+            .commit_count;
+        let _buf2 = commit_toplevel_frame(
+            &mut h,
+            &toplevel,
+            192,
+            144,
+            (0, 0, 192, 144),
+            &frame2,
+            prev_commits + 1,
+        );
+        assert_eq!(
+            h.host
+                .toplevel_buffer(0)
+                .expect("Frame 2 buffer missing.")
+                .pixels,
+            frame2,
+        );
+        let active_client = h.client.as_ref().expect("Active wprsc must stay present.");
+        assert!(!active_client.state.is_transport_closed());
+        assert_eq!(active_client.state.disconnect_reason(), None);
+
+        let host_surface = h.host.toplevel_surface(0);
+        h.host.keyboard_focus(Some(&host_surface));
+        h.pump_until(DEFAULT_TIMEOUT, "active host keyboard enter", |h| {
+            h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface_id
+                )
+            })
+        });
+        h.host.keyboard_key(KEY_B, true);
+        h.host.keyboard_key(KEY_B, false);
+        h.pump_until(DEFAULT_TIMEOUT, "active host key roundtrip", |h| {
+            h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Key {
+                        key: KEY_B,
+                        pressed: false,
+                        ..
+                    }
+                )
+            })
+        });
+    }
+
+    // Part B: Server `--no-force-disconnect` (`allow_force_disconnect: false`)
+    // rejects even a `force: true` client while active, then allows attachment
+    // after clean disconnect.
+    {
+        let mut h = E2eHarness::with_server_options(
+            "server-no-force-e2e",
+            ClientOptions::default(),
+            ServerOptions {
+                allow_force_disconnect: false,
+            },
+        );
+        let frame1 = make_pattern_frame(192, 144, 131);
+        let (toplevel, _buf1) = map_initial_toplevel(
+            &mut h,
+            "Protected Window",
+            "org.wprs.e2e.server_no_force",
+            None,
+            192,
+            144,
+            &frame1,
+        );
+
+        let mut rejected_host = MockHost::new();
+        let err = h
+            .try_connect_extra_client(
+                &mut rejected_host,
+                ClientOptions::default(),
+                ClientConnectOptions { force: true },
+            )
+            .err()
+            .expect("Server disallowing force-disconnect must reject second client.");
+        assert_eq!(err, DisconnectReason::AlreadyConnected);
+
+        // Active client stays undisturbed and receives a fresh frame.
+        let frame2 = make_pattern_frame(192, 144, 132);
+        let prev_commits = h
+            .host
+            .toplevel_buffer(0)
+            .expect("Frame 1 buffer missing.")
+            .commit_count;
+        let _buf2 = commit_toplevel_frame(
+            &mut h,
+            &toplevel,
+            192,
+            144,
+            (0, 0, 192, 144),
+            &frame2,
+            prev_commits + 1,
+        );
+        assert_eq!(
+            h.host
+                .toplevel_buffer(0)
+                .expect("Frame 2 buffer missing.")
+                .pixels,
+            frame2,
+        );
+
+        // Once wprsc #1 disconnects cleanly, wprsc #2 attaches and resyncs.
+        h.disconnect_client();
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "wprsd detached after clean disconnect",
+            |h| !h.server.state().serializer.other_end_connected(),
+        );
+        h.reconnect_client_on_fresh_host(ClientOptions::default());
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "resynced window on replacement host",
+            |h| {
+                h.host.toplevel_count() == 1
+                    && h.host
+                        .toplevel_buffer(0)
+                        .is_some_and(|buf| buf.pixels == frame2)
+            },
+        );
+    }
 }
