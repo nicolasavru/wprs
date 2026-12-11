@@ -785,4 +785,129 @@ mod tests {
             );
         }
     }
+
+    #[inline(never)]
+    fn anchor_tile_hash_symbols() {
+        use std::hint::black_box;
+
+        use wprs::buffer_pointer::BufferPointer;
+        use wprs::filtering::tile_hash;
+        use wprs::serialization::framing::TileRect;
+        use wprs::vec4u8::Vec4u8;
+
+        let key = black_box(tile_hash::TileHashKey::new_random());
+        let src = black_box(vec![0x5Au8; 64 * 4 * 4]);
+        let mut shadow = vec![0u8; 64 * 4 * 4];
+        let rect = black_box(TileRect {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 4,
+        });
+        let stride = black_box(64 * 4);
+        let src_ptr = src.as_ptr();
+        // SAFETY: `src` has `64 * 4 * 4` readable bytes and `shadow` has
+        // `64 * 4 * 4` exclusively writable bytes disjoint from `src`.
+        unsafe {
+            let bp = BufferPointer::new(&src_ptr, src.len());
+            let aos = bp.cast::<Vec4u8>();
+            let h0 = tile_hash::hash_rect_from_shadow::<false>(&key, src.as_ptr(), stride, rect);
+            let h1 = tile_hash::hash_rect_from_shadow::<true>(&key, src.as_ptr(), stride, rect);
+            let h2 = tile_hash::copy_and_hash_rect_to_shadow::<false>(
+                &key,
+                bp,
+                shadow.as_mut_ptr(),
+                stride,
+                rect,
+                0,
+            );
+            let h3 = tile_hash::copy_and_hash_rect_to_shadow::<true>(
+                &key,
+                bp,
+                shadow.as_mut_ptr(),
+                stride,
+                rect,
+                0,
+            );
+            let h4 = tile_hash::hash_rect_from_ptr::<false>(&key, aos, 64, rect);
+            let h5 = tile_hash::hash_rect_from_ptr::<true>(&key, aos, 64, rect);
+            let hp = tile_hash::combine_quad_hashes(&key, 256, 256, &[h0, h1, h2, h3]);
+            black_box((h4, h5, hp, shadow));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore)]
+    fn tile_hash_aes_and_vaes_invariants() {
+        anchor_tile_hash_symbols();
+        let exe = std::env::current_exe().expect("Failed to locate current test executable.");
+        let bin = super::BinaryAsm::load("asm_invariants", exe.to_str().unwrap());
+
+        // --- AES-NI (`tile_hash::x86_aes`) ---
+        #[cfg(not(all(
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "vaes",
+        )))]
+        {
+            let aes_syms = bin.require_matching("tile_hash::x86_aes::*", 5, |f| {
+                f.name.contains("tile_hash::x86_aes::")
+            });
+            for func in &aes_syms {
+                assert_no_stack_probes(func);
+                assert_no_forbidden_calls(
+                    func,
+                    &[
+                        "absorb_row",
+                        "init_lanes",
+                        "finalize",
+                        "load_key_block",
+                        "wprs::filtering::",
+                    ],
+                );
+                #[cfg(target_feature = "avx")]
+                {
+                    assert!(
+                        func.has_mnemonic("vaesenc"),
+                        "Expected VEX `vaesenc` in `{}` under baseline AVX.",
+                        func.name,
+                    );
+                    assert_no_legacy_movntdq(func);
+                }
+                #[cfg(not(target_feature = "avx"))]
+                {
+                    assert!(
+                        func.has_mnemonic("aesenc") || func.has_mnemonic("vaesenc"),
+                        "Expected `aesenc` or `vaesenc` in `{}`.",
+                        func.name,
+                    );
+                }
+            }
+        }
+
+        // --- VAES + AVX-512 (`tile_hash::x86_vaes`) ---
+        let vaes_syms = bin.require_matching("tile_hash::x86_vaes::*", 5, |f| {
+            f.name.contains("tile_hash::x86_vaes::")
+        });
+        for func in &vaes_syms {
+            assert_no_stack_probes(func);
+            assert_no_forbidden_calls(
+                func,
+                &[
+                    "absorb_row",
+                    "init_state",
+                    "finalize",
+                    "load_round_key",
+                    "wprs::filtering::",
+                ],
+            );
+            assert!(
+                func.has_mnemonic("vaesenc") && func.has_register("%zmm"),
+                "Expected `vaesenc` and `%zmm` in `{}`.",
+                func.name,
+            );
+            assert_no_legacy_movntdq(func);
+        }
+    }
 }
