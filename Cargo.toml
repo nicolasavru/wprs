@@ -6,6 +6,13 @@ license = "Apache-2.0"
 edition = "2024"
 build = "build.rs"
 
+# Production binaries already terminate on panic via `exit_on_thread_panic()`.
+# Linux targets keep `.eh_frame` unwind tables by default so `Backtrace::capture()`
+# still symbolizes stack traces, and Cargo keeps `panic = "unwind"` for `test`
+# and `bench` targets.
+[profile.release]
+panic = "abort"
+
 [profile.release-with-symbols]
 inherits = "release"
 debug = true
