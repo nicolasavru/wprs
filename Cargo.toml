@@ -105,14 +105,29 @@ quote = { version = "1.0.47", default-features = false }
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing"] }
 trybuild = "1.0.122"
 
-# To run this benchmark, uncomment the block below and specify a directory of
-# images:
-# WPRS_BENCH_IMAGE_DIR=/path/to/images cargo bench --bench image_compression
+# Benchmark usage:
+#   cargo bench --bench serialize
+#   cargo bench --bench image_compression
+#   WPRS_BENCH_IMAGE_DIR=/path/to/pngs cargo bench --bench image_compression
 #
-# A recommended set of images is the screenshot_web directory from
-# qoi_benchmark_suite.tar on https://qoiformat.org/benchmark/. screenshot_web
-# was chosen because it is relatively representative of general application
-# GUIs, the kind of applications wprs is likely to be used with.
+# When `WPRS_BENCH_IMAGE_DIR` is unset, `image_compression` runs built-in
+# deterministic synthetic workloads across static lossless/hybrid, incremental/
+# temporal (scroll, overlay scrollbar, tab switch, popup, editor, typing), and
+# AV1 video benchmarks. Setting `WPRS_BENCH_IMAGE_DIR` adds per-image PNG
+# benchmarks and derives the 4K/1080p composite workloads from those images
+# (recommended corpus: `screenshot_web` from `qoi_benchmark_suite.tar` at
+# https://qoiformat.org/benchmark/).
+#
+# Optional environment variables for `image_compression`:
+#   WPRS_BENCH_1T=1                 Pin codec and AV1 pools to 1 thread.
+#   WPRS_BENCH_THREADS=<N>          Default worker count for encode and decode.
+#   WPRS_BENCH_ENC_THREADS=<N>      Override compressor worker count.
+#   WPRS_BENCH_DEC_THREADS=<N>      Override decompressor worker count.
+#   WPRS_BENCH_SUMMARY_TSV=<path>   Write per-frame TSV summary (ms/f, B/f, ratio, PSNR, SSIM).
+#   WPRS_BENCH_SUMMARY_CSV=<path>   Write per-frame CSV summary.
+#
+# Criterion baselines natively compare both wall-time speed and `CompressedBytes`
+# wire bytes / compression ratios (`-- --save-baseline base` / `-- --baseline base`).
 
 [[bench]]
 name = "image_compression"
