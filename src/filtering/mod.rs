@@ -42,7 +42,7 @@
 //!   only, for non-`TextSafe` photographic regions `>= 16x16`), with lossless
 //!   separate alpha on translucent `Argb8888` tiles.
 //!
-//! Architecture-specific backends under [`arch`]:
+//! Architecture-specific backends under `arch`:
 //! - `x86_64`: `cfg`-pruned runtime dispatch across AVX-512
 //!   (512-bit, `avx512bw + avx512vl + avx512vbmi`), AVX2 (256-bit), SSSE3
 //!   (128-bit), and scalar (`ScalarKernel`), pruning tiers strictly below the

@@ -21,7 +21,7 @@
 //!   by the negotiated [`TileCacheConfig`] (`l2_budget_bytes` and `max_slots`),
 //!   while `wprsd` mirrors the exact same S3-FIFO metadata plus a bounded
 //!   `Ghost` ring (`<= max_slots` entries) without storing pixel payloads,
-//!   keeping each 128-bit [`TileHash`] once inside compact 32-byte arenas
+//!   keeping each 128-bit `TileHash` once inside compact 32-byte arenas
 //!   indexed by 4-byte `hashbrown::HashTable<u32>` handles.
 //! - **Deterministic zero-eviction-wire lockstep**: Each frame draws `CachePut`
 //!   `slot_id`s from per-frame headroom (`slot_id_limit = max_slots +
@@ -954,7 +954,7 @@ pub struct TileEncodeMeta {
     /// Per-quadrant metadata for splittable `> 128`px tiles (in
     /// `tile_quadrants(rect)` raster order), allowing Hybrid `Split` encoding
     /// to emit solid quadrants directly and skip alpha extraction on opaque
-    /// quadrants. Non-splittable tiles leave entries [`RectScanMeta::UNKNOWN`].
+    /// quadrants. Non-splittable tiles leave entries `RectScanMeta::UNKNOWN`.
     pub quads: [RectScanMeta; 4],
 }
 
@@ -991,7 +991,7 @@ pub enum TileCacheAction {
 
 /// Compact per-quadrant hashes and scan metadata for a splittable `> 128`px
 /// tile (quadrant rectangles are reconstructed on demand via
-/// [`tile_quadrants`]).
+/// `tile_quadrants`).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct ColdSubQuads {
     pub hashes: [TileHash; 4],
@@ -2773,7 +2773,7 @@ pub struct L2Entry {
     pub has_alpha: bool,
     pub freq: u8,
     pub l2_bytes: usize,
-    /// Index into [`ClientTileCache::l1_entries`], or [`NONE_SLOT`] when this
+    /// Index into `ClientTileCache::l1_entries`, or `NONE_SLOT` when this
     /// tile is not currently decoded in L1.
     pub l1_idx: u32,
     /// Wire-compressed tile payload (`Split` sub-tile rects normalized to
@@ -2979,7 +2979,7 @@ impl Drop for ClaimedL1Slot<'_> {
     }
 }
 
-/// Lifetime-tied handle to [`ClientTileCache::l1_entries`] and its per-worker
+/// Lifetime-tied handle to `ClientTileCache::l1_entries` and its per-worker
 /// `256 KiB` recycle shards enabling parallel Step-2 L1 reads (on warm hits)
 /// and L1 writes (on disjoint newly-promoted slots) without creating a
 /// spanning `&[L1Entry]` slice.

@@ -12468,7 +12468,7 @@ fn e2e_adaptive_hybrid_stepdown_cache_reuse_and_selective_idle_sharp_refresh() {
         ramp_up_hold_ms: 5_000,
         optimize_coding_max_bps_high_workers: 150_000_000,
         optimize_coding_max_bps_low_workers: 40_000_000,
-        idle_refresh_delay_ms: 220,
+        idle_refresh_delay_ms: 450,
         min_adaptive_framerate: 20,
         ..AdaptiveHybridConfig::default()
     };
@@ -12725,7 +12725,7 @@ fn e2e_adaptive_hybrid_stepdown_cache_reuse_and_selective_idle_sharp_refresh() {
     );
 
     // Wait past another `idle_refresh_delay_ms`: ZERO further idle refreshes may fire.
-    let idle_check_end = Instant::now() + Duration::from_millis(260);
+    let idle_check_end = Instant::now() + Duration::from_millis(500);
     while Instant::now() < idle_check_end {
         h.pump_once();
         thread::sleep(Duration::from_millis(10));
