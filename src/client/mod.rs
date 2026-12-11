@@ -95,13 +95,17 @@ use smithay_client_toolkit::shm::Shm;
 
 use crate::client_utils::FrameDamage;
 use crate::client_utils::HostRegistryTeardown;
+use crate::client_utils::MAX_COMPLEMENT_RECTS;
 use crate::client_utils::SeatObject;
 use crate::client_utils::SwapchainStep;
 use crate::client_utils::advance_two_slot_swapchain;
 use crate::client_utils::combine_rect_history;
 use crate::client_utils::rect_covered_by;
 use crate::client_utils::rects_complement;
+use crate::client_utils::rects_complement_bounded;
 use crate::client_utils::snapshot_rect_history;
+use crate::client_utils::subtract_rects_bounded;
+use crate::client_utils::tile_rects_in_bounds_and_disjoint;
 use crate::constants;
 use crate::filtering;
 use crate::filtering::SlotCopyRegion;
@@ -3463,6 +3467,9 @@ fn copy_slot_region(
 /// Advances the 2-slot swapchain and synchronizes stale regions (and any
 /// cross-slot [`CopyRect`] blits) from the previous active slot.
 ///
+/// Callers must pass in-bounds, pairwise-disjoint `cur_rects` (guaranteed in
+/// production by [`filtering::ValidatedTileStream::new`]).
+///
 /// Returns `Ok(true)` when `active_buffer` was reused in place and the caller
 /// must apply `copy_rects` in place on the active canvas.
 #[allow(clippy::too_many_arguments)]
@@ -3478,12 +3485,28 @@ fn prepare_remote_swapchain<P, B>(
     alloc_buffer: impl FnOnce(&mut P, bool) -> Result<B>,
     mut copy_region: impl FnMut(&mut P, &B, &B, SlotCopyRegion<'_>),
 ) -> Result<bool> {
+    let frame_pixels = u64::from(width) * u64::from(height);
+    let cur_pixels = cur_rects.map_or(frame_pixels, |cur| {
+        debug_assert!(
+            tile_rects_in_bounds_and_disjoint(cur, width, height),
+            "cur_rects must be in-bounds and pairwise disjoint for {width}x{height}",
+        );
+        cur.iter().map(|r| u64::from(r.w) * u64::from(r.h)).sum()
+    });
+    let cur_covers_frame = cur_pixels == frame_pixels;
+
     // Include every `CopyRect`'s destination rectangle in the dirty history
     // recorded on `back_buffer` so a future swap back sees every shifted pixel
-    // as stale relative to `active_buffer`.
-    let copy_dsts: Vec<TileRect> = copy_rects.iter().map(|cr| cr.dst_rect()).collect();
+    // as stale relative to `active_buffer`. Promote directly to `None` when
+    // `cur_rects` covers the entire frame so no rect list is cloned.
+    let copy_dsts: Vec<TileRect> = if copy_rects.is_empty() {
+        Vec::new()
+    } else {
+        copy_rects.iter().map(|cr| cr.dst_rect()).collect()
+    };
     let copy_history_buf: Vec<TileRect>;
     let cur_history: Option<&[TileRect]> = match cur_rects {
+        Some(_) if cur_covers_frame => None,
         Some(tiles) if !copy_dsts.is_empty() => {
             copy_history_buf = copy_dsts
                 .iter()
@@ -3517,38 +3540,43 @@ fn prepare_remote_swapchain<P, B>(
             SwapchainStep::Swapped { prev_history } => prev_history,
             SwapchainStep::Allocated => None,
         };
+        if cur_covers_frame {
+            return Ok(false);
+        }
         let old_active = &back_buffer.as_ref().unwrap().0;
         if !copy_rects.is_empty() {
-            match prev_rects {
+            let to_copy = match prev_rects {
                 Some(prev) => {
-                    let to_copy: Vec<TileRect> = prev
+                    let uncovered: Vec<TileRect> = prev
                         .into_iter()
                         .filter(|&r| !rect_covered_by(r, cur) && !rect_covered_by(r, &copy_dsts))
                         .collect();
-                    if !to_copy.is_empty() {
-                        copy_region(
-                            pool,
-                            old_active,
-                            active_buffer,
-                            SlotCopyRegion::Rects(&to_copy),
-                        );
+                    if uncovered.is_empty() {
+                        uncovered
+                    } else {
+                        let after_copy =
+                            subtract_rects_bounded(&uncovered, &copy_dsts, MAX_COMPLEMENT_RECTS)
+                                .unwrap_or(uncovered);
+                        subtract_rects_bounded(&after_copy, cur, MAX_COMPLEMENT_RECTS)
+                            .unwrap_or(after_copy)
                     }
                 },
                 None => {
                     let comp = rects_complement(width, height, &copy_dsts);
-                    let to_copy: Vec<TileRect> = comp
-                        .into_iter()
-                        .filter(|&r| !rect_covered_by(r, cur))
-                        .collect();
-                    if !to_copy.is_empty() {
-                        copy_region(
-                            pool,
-                            old_active,
-                            active_buffer,
-                            SlotCopyRegion::Rects(&to_copy),
-                        );
-                    }
+                    subtract_rects_bounded(&comp, cur, MAX_COMPLEMENT_RECTS).unwrap_or_else(|| {
+                        comp.into_iter()
+                            .filter(|&r| !rect_covered_by(r, cur))
+                            .collect()
+                    })
                 },
+            };
+            if !to_copy.is_empty() {
+                copy_region(
+                    pool,
+                    old_active,
+                    active_buffer,
+                    SlotCopyRegion::Rects(&to_copy),
+                );
             }
             copy_region(
                 pool,
@@ -3557,22 +3585,64 @@ fn prepare_remote_swapchain<P, B>(
                 SlotCopyRegion::CopyRects(copy_rects),
             );
         } else {
-            match prev_rects {
+            let max_rect_copy_pixels = frame_pixels - frame_pixels / 4;
+            let use_full_complement = match prev_rects {
                 Some(prev) => {
-                    let to_copy: Vec<TileRect> = prev
+                    let uncovered: Vec<TileRect> = prev
                         .into_iter()
                         .filter(|&r| !rect_covered_by(r, cur))
                         .collect();
-                    if !to_copy.is_empty() {
-                        copy_region(
-                            pool,
-                            old_active,
-                            active_buffer,
-                            SlotCopyRegion::Rects(&to_copy),
-                        );
+                    if uncovered.is_empty() {
+                        false
+                    } else {
+                        let uncovered_pixels: u64 = uncovered
+                            .iter()
+                            .map(|r| u64::from(r.w) * u64::from(r.h))
+                            .sum();
+                        if uncovered_pixels > max_rect_copy_pixels {
+                            true
+                        } else {
+                            let to_copy = if uncovered.len() <= MAX_COMPLEMENT_RECTS {
+                                subtract_rects_bounded(&uncovered, cur, MAX_COMPLEMENT_RECTS)
+                                    .unwrap_or(uncovered)
+                            } else {
+                                uncovered
+                            };
+                            if !to_copy.is_empty() {
+                                copy_region(
+                                    pool,
+                                    old_active,
+                                    active_buffer,
+                                    SlotCopyRegion::Rects(&to_copy),
+                                );
+                            }
+                            false
+                        }
                     }
                 },
-                None => copy_region(pool, old_active, active_buffer, SlotCopyRegion::Full),
+                None => true,
+            };
+            if use_full_complement {
+                // Only subtract `cur` from a full-slot copy when `cur` covers at
+                // least 25% of the frame; below 25%, strided row-by-row
+                // `SlotCopyRegion::Rects` is slower than flat contiguous
+                // `SlotCopyRegion::Full` on single-threaded decode.
+                let partial = (cur_pixels >= frame_pixels.div_ceil(4))
+                    .then(|| rects_complement_bounded(width, height, cur, MAX_COMPLEMENT_RECTS))
+                    .flatten();
+                match partial {
+                    Some(to_copy) => {
+                        if !to_copy.is_empty() {
+                            copy_region(
+                                pool,
+                                old_active,
+                                active_buffer,
+                                SlotCopyRegion::Rects(&to_copy),
+                            );
+                        }
+                    },
+                    None => copy_region(pool, old_active, active_buffer, SlotCopyRegion::Full),
+                }
             }
         }
     }

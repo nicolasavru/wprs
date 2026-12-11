@@ -228,3 +228,85 @@ fn test_rects_complement_exact_partition() {
         assert_eq!(area, u64::from(w) * u64::from(h));
     }
 }
+
+#[test]
+fn test_subtract_and_complement_bounded_caps_and_exactness() {
+    // Multi-rect initial subtraction (e.g. coarser `prev` partially overwritten
+    // by finer `cur` quadrants) preserves exact remainder pixels.
+    let initial = [tr(0, 0, 256, 256), tr(512, 0, 128, 128)];
+    let holes = [
+        tr(0, 0, 128, 128),
+        tr(128, 0, 128, 128),
+        tr(0, 128, 128, 128),
+        tr(512, 0, 128, 128),
+    ];
+    let rem = subtract_rects_bounded(&initial, &holes, MAX_COMPLEMENT_RECTS).unwrap();
+    assert_eq!(rem, vec![tr(128, 128, 128, 128)]);
+
+    // Zero-sized frame and empty initial/holes edge cases.
+    assert_eq!(
+        rects_complement_bounded(0, 480, &holes, 4),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        rects_complement_bounded(640, 0, &holes, 4),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        subtract_rects_bounded(&[tr(0, 0, 0, 10)], &[], 0),
+        Some(Vec::new())
+    );
+
+    // Exact cap enforcement even when non-intersecting tail rects push
+    // `next.len()` past `max_rects` (checkerboard fragmentation).
+    let mut checker = Vec::new();
+    for ty in 0..8u32 {
+        for tx in 0..8u32 {
+            if (tx + ty) % 2 == 0 {
+                checker.push(tr(tx * 64, ty * 64, 64, 64));
+            }
+        }
+    }
+    let exact = rects_complement(512, 512, &checker);
+    assert_eq!(exact.len(), 32);
+    assert_eq!(
+        rects_complement_bounded(512, 512, &checker, 32),
+        Some(exact)
+    );
+    assert_eq!(rects_complement_bounded(512, 512, &checker, 31), None);
+    assert_eq!(rects_complement_bounded(512, 512, &checker, 16), None);
+
+    // Initial slice already larger than `max_rects` returns `None` immediately.
+    assert_eq!(subtract_rects_bounded(&checker, &[], 31), None);
+    assert_eq!(subtract_rects_bounded(&checker, &[], 32), Some(checker));
+
+    // Adversarial scattered diagonal staircase aborts cleanly under cap.
+    let diag: Vec<TileRect> = (0..64u32)
+        .map(|i| tr(i * 40 + 4, i * 24 + 4, 16, 12))
+        .collect();
+    assert_eq!(
+        rects_complement_bounded(3840, 2160, &diag, MAX_COMPLEMENT_RECTS),
+        None
+    );
+
+    assert!(tile_rects_in_bounds_and_disjoint(
+        &[tr(0, 0, 128, 128), tr(128, 0, 128, 128)],
+        256,
+        256,
+    ));
+    assert!(tile_rects_in_bounds_and_disjoint(
+        &[tr(0, 0, 0, 0), tr(0, 0, 256, 256)],
+        256,
+        256,
+    ));
+    assert!(!tile_rects_in_bounds_and_disjoint(
+        &[tr(0, 0, 129, 128), tr(128, 0, 128, 128)],
+        256,
+        256,
+    ));
+    assert!(!tile_rects_in_bounds_and_disjoint(
+        &[tr(128, 0, 129, 128)],
+        256,
+        256,
+    ));
+}
