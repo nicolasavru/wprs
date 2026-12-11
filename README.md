@@ -29,7 +29,6 @@ Building from source also requires:
 The launcher (`wprs`) requires:
 
 * python3
-* psutil (python3-psutil on debian)
 * ssh client
 
 ## Packaging
@@ -98,9 +97,23 @@ wprs <remote_host> run <application>
 # stops local wprs connections, leaving remote session running (tear down ssh connection and forwarded sockets, stops wprsc)
 wprs <remote_host> detach
 
+# stops all recorded local wprs sessions
+wprs detach --all
+
 # attaches to remote wprs session (starts ssh connection, forwards sockets, starts wprsc)
 wprs <remote_host> attach
+
+# lists recorded local wprs sessions and their status
+wprs list
+
+# views logs for a local wprsc session (follow with -f, limit lines with -n)
+wprs logs [-f] [-n 100] <remote_host>
 ```
+
+When a systemd user session is available, `wprs` launches `wprsc` as a transient
+user service via `systemd-run --user` (detached from the launching terminal and
+logging to the user journal); otherwise it falls back to spawning `wprsc` in a
+detached session logging to `$XDG_STATE_HOME/wprs/` (or `~/.local/state/wprs/`).
 
 ## System Tuning
 
