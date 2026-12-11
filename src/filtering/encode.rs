@@ -22,6 +22,7 @@ use crate::buffer_pointer::BufferPointer;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
 use crate::filtering::ensure_len;
+use crate::filtering::palette::TextSafeClass;
 use crate::filtering::phase_a::BaseScanEntry;
 use crate::filtering::phase_a::ScanSubBand;
 use crate::filtering::phase_a::ShadowRows;
@@ -35,11 +36,16 @@ use crate::serialization::ClientId;
 use crate::serialization::framing::AlphaChannel;
 use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressedTiles;
+use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::EncodedBytes;
+use crate::serialization::framing::JpegSubsamp;
+use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::RawBufferHeader;
 use crate::serialization::framing::RowBand;
+use crate::serialization::framing::SUBTILE_H;
 use crate::serialization::framing::SUBTILE_W;
 use crate::serialization::framing::StreamingCompressedTiles;
+use crate::serialization::framing::SubTile;
 use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TILE_W;
 use crate::serialization::framing::TilePayload;
@@ -51,6 +57,11 @@ use crate::sharding_compression::CompressorWorkerState;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::compress_bytes;
 use crate::vec4u8::Vec4u8;
+
+/// Minimum width and height (pixels) for a tile or sub-tile to use TurboJPEG
+/// in [`CompressionMode::Hybrid`]; smaller regions stay lossless where JPEG
+/// headers would bloat the payload.
+const MIN_JPEG_DIM: usize = 16;
 
 /// Selects the minimum-SAD row predictor (`0=None, 1=Sub, 2=Up, 3=SubUp`) for
 /// `cur_raw` (using `prev_raw` when `ry > 0`), writes the winning filtered
@@ -135,48 +146,83 @@ fn select_and_filter_row<K: RowKernel>(
     best_p
 }
 
-fn filter_tile<K: RowKernel, const HAS_ALPHA: bool>(
+fn try_encode_palette_leaf<const HAS_ALPHA: bool>(
     aos: BufferPointer<Vec4u8>,
     stride_px: usize,
     rect: TileRect,
     state: &mut CompressorWorkerState,
-) -> TilePayload {
+) -> Option<LeafPayload> {
+    let (n_colors, packed_len) = state
+        .palette
+        .try_encode_2d::<HAS_ALPHA>(aos, stride_px, rect)?;
+    if n_colors == 1 {
+        return Some(LeafPayload::Solid(state.palette.palette[0].to_le_bytes()));
+    }
+    let pal_has_alpha = HAS_ALPHA
+        && state.palette.palette[..n_colors]
+            .iter()
+            .any(|&c| (c >> 24) != 0xFF);
+    let entry_bytes = if pal_has_alpha { 4 } else { 3 };
+    let mut palette_bytes = Vec::with_capacity(n_colors * entry_bytes);
+    for &c in &state.palette.palette[..n_colors] {
+        let b = c.to_le_bytes();
+        palette_bytes.extend_from_slice(if pal_has_alpha { &b[..] } else { &b[..3] });
+    }
+    let data = compress_bytes(
+        &mut state.compressor,
+        &mut state.zstd_scratch,
+        &state.palette.packed[..packed_len],
+    );
+    Some(LeafPayload::Palette {
+        has_alpha: pal_has_alpha,
+        palette: palette_bytes,
+        data,
+    })
+}
+
+fn encode_alpha_plane<K: RowKernel>(
+    state: &mut CompressorWorkerState,
+    tw: usize,
+    th: usize,
+) -> AlphaChannel {
+    let n_px = tw * th;
+    let raw_alpha = &state.raw_alpha[..n_px];
+    match K::is_constant_plane(raw_alpha) {
+        Some(0xFF) => AlphaChannel::Omitted,
+        Some(a) => AlphaChannel::Constant(a),
+        None => {
+            ensure_len(&mut state.filt_alpha, TILE_PIXELS);
+            K::row_sub1_forward(&raw_alpha[..tw], &mut state.filt_alpha[..tw]);
+            for ry in 1..th {
+                K::row_up_forward(
+                    &raw_alpha[ry * tw..(ry + 1) * tw],
+                    &raw_alpha[(ry - 1) * tw..ry * tw],
+                    &mut state.filt_alpha[ry * tw..(ry + 1) * tw],
+                );
+            }
+            match compress_bytes(
+                &mut state.compressor,
+                &mut state.zstd_scratch,
+                &state.filt_alpha[..n_px],
+            ) {
+                EncodedBytes::Uncompressed(v) => AlphaChannel::Uncompressed(v),
+                EncodedBytes::Zstd(v) => AlphaChannel::Zstd(v),
+            }
+        },
+    }
+}
+
+fn filter_aos_zstd_leaf<K: RowKernel, const HAS_ALPHA: bool>(
+    aos: BufferPointer<Vec4u8>,
+    stride_px: usize,
+    rect: TileRect,
+    state: &mut CompressorWorkerState,
+) -> LeafPayload {
     let x0 = rect.x as usize;
     let y0 = rect.y as usize;
     let tw = rect.w as usize;
     let th = rect.h as usize;
-    let n_px = tw * th;
-    assert!(n_px > 0 && n_px <= TILE_PIXELS);
-
-    if let Some((n_colors, packed_len)) = state
-        .palette
-        .try_encode_2d::<HAS_ALPHA>(aos, stride_px, rect)
-    {
-        if n_colors == 1 {
-            let px = state.palette.palette[0].to_le_bytes();
-            return TilePayload::Solid(px);
-        }
-        let pal_has_alpha = HAS_ALPHA
-            && state.palette.palette[..n_colors]
-                .iter()
-                .any(|&c| (c >> 24) != 0xFF);
-        let entry_bytes = if pal_has_alpha { 4 } else { 3 };
-        let mut palette_bytes = Vec::with_capacity(n_colors * entry_bytes);
-        for &c in &state.palette.palette[..n_colors] {
-            let b = c.to_le_bytes();
-            palette_bytes.extend_from_slice(if pal_has_alpha { &b[..] } else { &b[..3] });
-        }
-        let data = compress_bytes(
-            &mut state.compressor,
-            &mut state.zstd_scratch,
-            &state.palette.packed[..packed_len],
-        );
-        return TilePayload::Palette {
-            has_alpha: pal_has_alpha,
-            palette: palette_bytes,
-            data,
-        };
-    }
+    assert!(tw * th > 0 && tw * th <= TILE_PIXELS);
 
     // Direct 3-byte `SubGreen(BGR)` AoS + per-row adaptive `{None, Sub, Up, SubUp}`
     // streamed through two L1d-resident row buffers (`raw_row_a`, `raw_row_b`).
@@ -231,40 +277,183 @@ fn filter_tile<K: RowKernel, const HAS_ALPHA: bool>(
         &mut state.zstd_scratch,
         &state.filt_bgr[..total_b],
     );
-
-    let alpha = if !HAS_ALPHA {
-        AlphaChannel::Omitted
+    let alpha = if HAS_ALPHA {
+        encode_alpha_plane::<K>(state, tw, th)
     } else {
-        let raw_alpha = &state.raw_alpha[..n_px];
-        match K::is_constant_plane(raw_alpha) {
-            Some(0xFF) => AlphaChannel::Omitted,
-            Some(a) => AlphaChannel::Constant(a),
-            None => {
-                ensure_len(&mut state.filt_alpha, TILE_PIXELS);
-                K::row_sub1_forward(&raw_alpha[..tw], &mut state.filt_alpha[..tw]);
-                for ry in 1..th {
-                    K::row_up_forward(
-                        &raw_alpha[ry * tw..(ry + 1) * tw],
-                        &raw_alpha[(ry - 1) * tw..ry * tw],
-                        &mut state.filt_alpha[ry * tw..(ry + 1) * tw],
-                    );
-                }
-                match compress_bytes(
-                    &mut state.compressor,
-                    &mut state.zstd_scratch,
-                    &state.filt_alpha[..n_px],
-                ) {
-                    EncodedBytes::Uncompressed(v) => AlphaChannel::Uncompressed(v),
-                    EncodedBytes::Zstd(v) => AlphaChannel::Zstd(v),
-                }
-            },
-        }
+        AlphaChannel::Omitted
     };
 
-    TilePayload::AosZstd {
+    LeafPayload::AosZstd {
         predictors,
         color,
         alpha,
+    }
+}
+
+fn filter_lossless_leaf<K: RowKernel, const HAS_ALPHA: bool>(
+    aos: BufferPointer<Vec4u8>,
+    stride_px: usize,
+    rect: TileRect,
+    state: &mut CompressorWorkerState,
+) -> LeafPayload {
+    if let Some(leaf) = try_encode_palette_leaf::<HAS_ALPHA>(aos, stride_px, rect, state) {
+        return leaf;
+    }
+    filter_aos_zstd_leaf::<K, HAS_ALPHA>(aos, stride_px, rect, state)
+}
+
+fn encode_jpeg_leaf<K: RowKernel, const HAS_ALPHA: bool>(
+    aos: BufferPointer<Vec4u8>,
+    stride_px: usize,
+    rect: TileRect,
+    quality: u8,
+    subsamp: JpegSubsamp,
+    state: &mut CompressorWorkerState,
+) -> LeafPayload {
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+    let n_px = tw * th;
+    assert!(n_px > 0 && n_px <= TILE_PIXELS);
+
+    // Copy out of `wl_shm` via `BufferPointer` into owned L2-hot worker memory
+    // before passing `&[u8]` to TurboJPEG (preserves SIGBUS / aliasing safety).
+    ensure_len(&mut state.jpeg_pixels, n_px * 4);
+    if HAS_ALPHA {
+        ensure_len(&mut state.raw_alpha, TILE_PIXELS);
+    }
+    for ry in 0..th {
+        let row_start = (y0 + ry) * stride_px + x0;
+        let (_, after_start) = aos.split_at(row_start);
+        let (row_ptr, _) = after_start.split_at(tw);
+        let dst_row: &mut [Vec4u8] =
+            bytemuck::cast_slice_mut(&mut state.jpeg_pixels[ry * tw * 4..(ry + 1) * tw * 4]);
+        row_ptr.copy_to_nonoverlapping(dst_row);
+        if HAS_ALPHA {
+            let alpha_row = &mut state.raw_alpha[ry * tw..(ry + 1) * tw];
+            for (dst_a, px) in alpha_row.iter_mut().zip(dst_row.iter()) {
+                *dst_a = px.3;
+            }
+        }
+    }
+
+    let data = state
+        .compress_jpeg(tw, th, quality, subsamp)
+        .expect("turbojpeg compression failed for valid tile");
+    let alpha = if HAS_ALPHA {
+        encode_alpha_plane::<K>(state, tw, th)
+    } else {
+        AlphaChannel::Omitted
+    };
+    LeafPayload::Jpeg { data, alpha }
+}
+
+fn filter_hybrid_tile<K: RowKernel, const HAS_ALPHA: bool>(
+    aos: BufferPointer<Vec4u8>,
+    stride_px: usize,
+    rect: TileRect,
+    quality: u8,
+    subsamp: JpegSubsamp,
+    state: &mut CompressorWorkerState,
+) -> TilePayload {
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+
+    // Small/thin tiles (`< 16` px in either dimension, including `< 8`-row 1D
+    // strips) always stay lossless where JPEG headers would bloat the payload.
+    if tw < MIN_JPEG_DIM || th < MIN_JPEG_DIM {
+        return TilePayload::Leaf(filter_lossless_leaf::<K, HAS_ALPHA>(
+            aos, stride_px, rect, state,
+        ));
+    }
+
+    // Fast path: if the whole tile fits in `<= 256` unique colors, every
+    // quadrant is guaranteed `TextSafe` — emit the encoded `Solid`/`Palette`
+    // leaf directly without re-scanning.
+    if let Some(leaf) = try_encode_palette_leaf::<HAS_ALPHA>(aos, stride_px, rect, state) {
+        return TilePayload::Leaf(leaf);
+    }
+
+    // Non-splittable (`<= 128x128`): classify directly (`try_encode_palette_leaf`
+    // already ran above, so `TextSafe` goes straight to `AosZstd`).
+    if tw <= SUBTILE_W && th <= SUBTILE_H {
+        return TilePayload::Leaf(
+            if state
+                .palette
+                .classify_text_safe(aos, stride_px, rect)
+                .is_text_safe()
+            {
+                filter_aos_zstd_leaf::<K, HAS_ALPHA>(aos, stride_px, rect, state)
+            } else {
+                encode_jpeg_leaf::<K, HAS_ALPHA>(aos, stride_px, rect, quality, subsamp, state)
+            },
+        );
+    }
+
+    // Splittable (`> 128` wide or tall): classify each `128x128` quadrant and
+    // merge uniform tiles into a single leaf or emit a non-recursive `Split`.
+    let (quads, n_quads) = tile_quadrants(rect);
+    let mut classes = [TextSafeClass::Photo; 4];
+    let mut text_safe_count = 0usize;
+    for q in 0..n_quads {
+        let cls = state.palette.classify_text_safe(aos, stride_px, quads[q]);
+        classes[q] = cls;
+        text_safe_count += usize::from(cls.is_text_safe());
+    }
+
+    if text_safe_count == n_quads {
+        TilePayload::Leaf(filter_aos_zstd_leaf::<K, HAS_ALPHA>(
+            aos, stride_px, rect, state,
+        ))
+    } else if text_safe_count == 0 {
+        TilePayload::Leaf(encode_jpeg_leaf::<K, HAS_ALPHA>(
+            aos, stride_px, rect, quality, subsamp, state,
+        ))
+    } else {
+        let mut sub_tiles = Vec::with_capacity(n_quads);
+        for q in 0..n_quads {
+            let qrect = quads[q];
+            let payload = match classes[q] {
+                TextSafeClass::PaletteCandidate => {
+                    filter_lossless_leaf::<K, HAS_ALPHA>(aos, stride_px, qrect, state)
+                },
+                TextSafeClass::DominantBg => {
+                    filter_aos_zstd_leaf::<K, HAS_ALPHA>(aos, stride_px, qrect, state)
+                },
+                TextSafeClass::Photo => {
+                    if (qrect.w as usize) < MIN_JPEG_DIM || (qrect.h as usize) < MIN_JPEG_DIM {
+                        filter_aos_zstd_leaf::<K, HAS_ALPHA>(aos, stride_px, qrect, state)
+                    } else {
+                        encode_jpeg_leaf::<K, HAS_ALPHA>(
+                            aos, stride_px, qrect, quality, subsamp, state,
+                        )
+                    }
+                },
+            };
+            sub_tiles.push(SubTile {
+                rect: qrect,
+                payload,
+            });
+        }
+        TilePayload::Split(sub_tiles)
+    }
+}
+
+fn filter_tile<K: RowKernel, const HAS_ALPHA: bool>(
+    aos: BufferPointer<Vec4u8>,
+    stride_px: usize,
+    rect: TileRect,
+    mode: CompressionMode,
+    state: &mut CompressorWorkerState,
+) -> TilePayload {
+    match mode {
+        CompressionMode::Lossless => TilePayload::Leaf(filter_lossless_leaf::<K, HAS_ALPHA>(
+            aos, stride_px, rect, state,
+        )),
+        CompressionMode::Hybrid { quality, subsamp } => {
+            filter_hybrid_tile::<K, HAS_ALPHA>(aos, stride_px, rect, quality, subsamp, state)
+        },
     }
 }
 
@@ -278,6 +467,7 @@ pub fn filter_and_compress_full_streaming(
     client: ClientId,
     surface: WlSurfaceId,
     metadata: BufferMetadata,
+    mode: CompressionMode,
     shadow_out: Option<&mut Vec<u8>>,
     compressor: &mut ShardingCompressor,
     on_stream_ready: impl FnOnce(StreamingCompressedTiles),
@@ -286,6 +476,8 @@ pub fn filter_and_compress_full_streaming(
     let total_pixels = metadata
         .validate()
         .expect("server passed invalid BufferMetadata");
+    mode.validate()
+        .expect("server passed invalid CompressionMode");
     let byte_len = total_pixels * 4;
     assert!(data.len() >= byte_len);
 
@@ -358,9 +550,9 @@ pub fn filter_and_compress_full_streaming(
                 aos
             };
             let payload = if has_alpha {
-                filter_tile::<arch::Kernel, true>(encode_aos, stride_px, rect, state)
+                filter_tile::<arch::Kernel, true>(encode_aos, stride_px, rect, mode, state)
             } else {
-                filter_tile::<arch::Kernel, false>(encode_aos, stride_px, rect, state)
+                filter_tile::<arch::Kernel, false>(encode_aos, stride_px, rect, mode, state)
             };
 
             if tiles_tx
@@ -395,6 +587,7 @@ pub fn filter_and_compress_incremental_streaming(
     client: ClientId,
     surface: WlSurfaceId,
     metadata: BufferMetadata,
+    mode: CompressionMode,
     bands: Option<&[RowBand]>,
     shadow: &mut [u8],
     compressor: &mut ShardingCompressor,
@@ -404,6 +597,8 @@ pub fn filter_and_compress_incremental_streaming(
     let total_pixels = metadata
         .validate()
         .expect("server passed invalid BufferMetadata");
+    mode.validate()
+        .expect("server passed invalid CompressionMode");
     let byte_len = total_pixels * 4;
     assert!(data.len() >= byte_len);
     assert!(shadow.len() >= byte_len);
@@ -562,9 +757,9 @@ pub fn filter_and_compress_incremental_streaming(
             }
             let rect = dirty_tiles[tile_idx];
             let payload = if has_alpha {
-                filter_tile::<arch::Kernel, true>(shadow_aos, stride_px, rect, state)
+                filter_tile::<arch::Kernel, true>(shadow_aos, stride_px, rect, mode, state)
             } else {
-                filter_tile::<arch::Kernel, false>(shadow_aos, stride_px, rect, state)
+                filter_tile::<arch::Kernel, false>(shadow_aos, stride_px, rect, mode, state)
             };
 
             if tiles_tx
@@ -586,6 +781,7 @@ pub fn filter_and_compress_incremental_streaming(
 pub fn filter_and_compress(
     data: BufferPointer<u8>,
     metadata: BufferMetadata,
+    mode: CompressionMode,
     compressor: &mut ShardingCompressor,
 ) -> CompressedTiles {
     let mut streaming_opt = None;
@@ -594,6 +790,7 @@ pub fn filter_and_compress(
         ClientId(0),
         WlSurfaceId(0),
         metadata,
+        mode,
         None,
         compressor,
         |streaming| {

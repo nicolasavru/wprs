@@ -56,6 +56,7 @@ use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::cli
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 
 use super::*;
+use crate::serialization::JpegSubsamp;
 use crate::serialization::RecvType;
 use crate::serialization::wayland::KeyInner;
 use crate::serialization::wayland::KeyState;
@@ -223,6 +224,63 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
     assert!(!state.is_connected());
     state.end_session();
     assert!(state.session.is_none());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_set_compression_mode_and_connect_reset() {
+    let display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let serializer = Serializer::new_test_server();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+
+    // Client 1 connects -> starts Lossless -> sets Hybrid mode.
+    let (conn1, _rx1) = state.serializer.connect_test_client();
+    state.handle_event(conn1, RecvType::Connected);
+    assert_eq!(
+        state.session_ref().compression_mode,
+        CompressionMode::Lossless
+    );
+
+    let hybrid = CompressionMode::Hybrid {
+        quality: 85,
+        subsamp: JpegSubsamp::Sub420,
+    };
+    state.handle_event(conn1, RecvType::Object(Event::SetCompressionMode(hybrid)));
+    assert_eq!(state.session_ref().compression_mode, hybrid);
+
+    // Invalid wire quality (`0` and `101`) must be rejected without mutating state.
+    for bad_q in [0u8, 101] {
+        let bad = CompressionMode::Hybrid {
+            quality: bad_q,
+            subsamp: JpegSubsamp::Sub444,
+        };
+        state.handle_event(conn1, RecvType::Object(Event::SetCompressionMode(bad)));
+        assert_eq!(state.session_ref().compression_mode, hybrid);
+    }
+
+    // Client 2 connects -> fresh `ClientSession` resets compression_mode to Lossless.
+    let (conn2, _rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn2, RecvType::Connected);
+    assert_eq!(
+        state.session_ref().compression_mode,
+        CompressionMode::Lossless
+    );
+
+    // Stale event from Client 1 is ignored.
+    state.handle_event(conn1, RecvType::Object(Event::SetCompressionMode(hybrid)));
+    assert_eq!(
+        state.session_ref().compression_mode,
+        CompressionMode::Lossless
+    );
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]

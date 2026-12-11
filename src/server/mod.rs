@@ -65,6 +65,7 @@ use crate::constants;
 use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
+use crate::serialization::CompressionMode;
 use crate::serialization::Event;
 use crate::serialization::Request;
 use crate::serialization::SendType;
@@ -429,6 +430,10 @@ pub(crate) struct ClientSession {
     /// (`Event::SessionLocked(true)`), pausing all surfaces and blocking
     /// clipboard/input exposure until unlocked.
     pub(crate) session_locked: bool,
+    /// Per-session frame compression mode negotiated via
+    /// [`Event::SetCompressionMode`]; resets to [`CompressionMode::Lossless`]
+    /// on every new client session.
+    pub(crate) compression_mode: CompressionMode,
 }
 
 impl ClientSession {
@@ -447,6 +452,7 @@ impl ClientSession {
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             session_locked: false,
+            compression_mode: CompressionMode::Lossless,
         }
     }
 

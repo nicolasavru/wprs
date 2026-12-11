@@ -17,6 +17,8 @@ use std::num::NonZeroUsize;
 
 use super::*;
 use crate::serialization::framing::CompressedTiles;
+use crate::serialization::framing::CompressionMode;
+use crate::serialization::framing::TileRect;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::sharding_compression::ShardingCompressor;
@@ -99,7 +101,7 @@ pub(super) fn test_roundtrip_2d(
     // SAFETY: `data` outlives `buf_ptr` for the duration of this test helper.
     let buf_ptr = unsafe { BufferPointer::new(&data_ptr, data.len()) };
 
-    let tiles = filter_and_compress(buf_ptr, metadata, compressor);
+    let tiles = filter_and_compress(buf_ptr, metadata, CompressionMode::Lossless, compressor);
     let mut expected = data.to_vec();
     if format == BufferFormat::Xrgb8888 {
         for px in expected.as_chunks_mut::<4>().0 {
@@ -108,6 +110,69 @@ pub(super) fn test_roundtrip_2d(
     }
     assert_decodes_at_both_alignments(&tiles, &expected, decompressor);
     tiles
+}
+
+pub(super) fn fill_smooth_photo(buf: &mut [u8], stride_px: usize, rect: TileRect, alpha: u8) {
+    for ry in 0..rect.h as usize {
+        for rx in 0..rect.w as usize {
+            let x = rect.x as usize + rx;
+            let y = rect.y as usize + ry;
+            let off = (y * stride_px + x) * 4;
+            // Smooth low-frequency RGB surface (> 10k unique colors, no 35% dominant color).
+            let fx = rx as f64 / rect.w as f64;
+            let fy = ry as f64 / rect.h as f64;
+            let b = (30.0 + 180.0 * fx + 25.0 * (fy * std::f64::consts::TAU).sin())
+                .clamp(0.0, 255.0) as u8;
+            let g = (40.0 + 160.0 * fy + 30.0 * (fx * std::f64::consts::TAU).cos())
+                .clamp(0.0, 255.0) as u8;
+            let r =
+                (120.0 + 110.0 * ((fx + fy) * std::f64::consts::PI).sin()).clamp(0.0, 255.0) as u8;
+            buf[off] = b;
+            buf[off + 1] = g;
+            buf[off + 2] = r;
+            buf[off + 3] = alpha;
+        }
+    }
+}
+
+pub(super) fn fill_ui_text(buf: &mut [u8], stride_px: usize, rect: TileRect, cleartype: bool) {
+    for ry in 0..rect.h as usize {
+        for rx in 0..rect.w as usize {
+            let x = rect.x as usize + rx;
+            let y = rect.y as usize + ry;
+            let off = (y * stride_px + x) * 4;
+            // Solid white background on >= 60% of pixels + crisp dark glyph strokes.
+            if ry % 8 < 5 || rx % 6 < 3 {
+                buf[off..off + 4].copy_from_slice(&[250, 250, 250, 0xFF]);
+            } else if cleartype {
+                // > 256 unique subpixel-antialiased fringe RGB colors on solid background.
+                buf[off] = ((rx * 5 + ry * 3) & 0x7F) as u8;
+                buf[off + 1] = ((rx * 7 + ry * 11) & 0x7F) as u8;
+                buf[off + 2] = ((rx * 13 + ry * 17) & 0x7F) as u8;
+                buf[off + 3] = 0xFF;
+            } else {
+                buf[off..off + 4].copy_from_slice(&[20, 24, 30, 0xFF]);
+            }
+        }
+    }
+}
+
+pub(super) fn rect_psnr_rgb(orig: &[u8], dec: &[u8], stride_px: usize, rect: TileRect) -> f64 {
+    let mut sse = 0u64;
+    for ry in 0..rect.h as usize {
+        for rx in 0..rect.w as usize {
+            let off = ((rect.y as usize + ry) * stride_px + rect.x as usize + rx) * 4;
+            for c in 0..3 {
+                let d = i32::from(orig[off + c]) - i32::from(dec[off + c]);
+                sse += (d * d) as u64;
+            }
+        }
+    }
+    if sse == 0 {
+        return f64::INFINITY;
+    }
+    let n_ch = (rect.w as u64) * (rect.h as u64) * 3;
+    10.0 * (255.0 * 255.0 / (sse as f64 / n_ch as f64)).log10()
 }
 
 /// Compares `arch::Kernel` bit-for-bit against [`ScalarKernel`] across all

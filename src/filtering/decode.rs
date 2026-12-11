@@ -36,11 +36,13 @@ use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::framing::CompressedTiles;
 use crate::serialization::framing::EncodedBytes;
+use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::MAX_FRAME_TILES;
 use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TilePayload;
 use crate::serialization::framing::TileRect;
 use crate::serialization::framing::packed_palette_indices_len;
+use crate::serialization::framing::validate_split_rects;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::sharding_compression::DecompressorWorkerState;
@@ -101,12 +103,133 @@ fn decode_encoded_bytes<'a>(
     }
 }
 
+fn prepare_alpha_decode<'a, const HAS_ALPHA: bool>(
+    alpha: &'a AlphaChannel,
+    n_px: usize,
+    alpha_filt: &'a mut Vec<u8>,
+    decompressor: &mut Decompressor<'static>,
+) -> Result<(Option<u8>, Option<&'a [u8]>)> {
+    match alpha {
+        AlphaChannel::Omitted => Ok((Some(0xFF), None)),
+        AlphaChannel::Constant(a) => {
+            if !HAS_ALPHA {
+                bail!("AlphaChannel::Constant on Xrgb8888 buffer");
+            }
+            Ok((Some(*a), None))
+        },
+        AlphaChannel::Uncompressed(bytes) => {
+            if !HAS_ALPHA {
+                bail!("AlphaChannel::Uncompressed on Xrgb8888 buffer");
+            }
+            if bytes.len() != n_px {
+                bail!("uncompressed alpha len {} != expected {n_px}", bytes.len());
+            }
+            Ok((None, Some(bytes.as_slice())))
+        },
+        AlphaChannel::Zstd(bytes) => {
+            if !HAS_ALPHA {
+                bail!("AlphaChannel::Zstd on Xrgb8888 buffer");
+            }
+            ensure_len(alpha_filt, TILE_PIXELS);
+            let written = decompressor
+                .decompress_to_buffer(bytes, &mut alpha_filt[..n_px])
+                .location(loc!())?;
+            if written != n_px {
+                bail!("decompressed alpha len {written} != expected {n_px}");
+            }
+            Ok((None, Some(&alpha_filt[..n_px])))
+        },
+    }
+}
+
+/// # Safety
+/// `rect` must already be validated in-bounds within `frame` and disjoint from
+/// all other tiles being decoded concurrently.
+#[inline(never)]
+unsafe fn unfilter_jpeg_leaf<K: RowKernel, const HAS_ALPHA: bool>(
+    rect: TileRect,
+    data: &[u8],
+    alpha: &AlphaChannel,
+    frame: &FrameRows,
+    state: &mut DecompressorWorkerState,
+) -> Result<bool> {
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+    let n_px = tw * th;
+    if data.is_empty() {
+        bail!("empty JPEG payload");
+    }
+    if !HAS_ALPHA && !matches!(alpha, AlphaChannel::Omitted) {
+        bail!("non-omitted AlphaChannel on Xrgb8888 JPEG tile");
+    }
+    state.decompress_jpeg(data, tw, th).location(loc!())?;
+    let (const_alpha, alpha_filt_slice) = prepare_alpha_decode::<HAS_ALPHA>(
+        alpha,
+        n_px,
+        &mut state.alpha_filt,
+        &mut state.decompressor,
+    )
+    .location(loc!())?;
+
+    let jpeg_rows: &[Vec4u8] = bytemuck::cast_slice(&state.jpeg_pixels[..n_px * 4]);
+    if const_alpha == Some(0xFF) {
+        // `PixelFormat::BGRA` already sets byte 3 to `0xFF`.
+        for ry in 0..th {
+            let src_row = &jpeg_rows[ry * tw..(ry + 1) * tw];
+            // SAFETY: Caller guarantees `rect` is in-bounds and disjoint.
+            let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
+            dst_row.copy_from_slice(src_row);
+        }
+    } else if let Some(a) = const_alpha {
+        for ry in 0..th {
+            let src_row = &jpeg_rows[ry * tw..(ry + 1) * tw];
+            // SAFETY: Caller guarantees `rect` is in-bounds and disjoint.
+            let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
+            for (dst, &px) in dst_row.iter_mut().zip(src_row) {
+                *dst = Vec4u8(px.0, px.1, px.2, a);
+            }
+        }
+    } else {
+        let a_filt = alpha_filt_slice.unwrap();
+        ensure_len(&mut state.alpha_row_a, tw);
+        if th > 1 {
+            ensure_len(&mut state.alpha_row_b, tw);
+        }
+        let mut use_a = true;
+        for ry in 0..th {
+            let (a_cur, a_prev): (&mut [u8], &[u8]) = if use_a {
+                (
+                    &mut state.alpha_row_a[..tw],
+                    &state.alpha_row_b[..if ry > 0 { tw } else { 0 }],
+                )
+            } else {
+                (&mut state.alpha_row_b[..tw], &state.alpha_row_a[..tw])
+            };
+            if ry == 0 {
+                K::row_sub1_inverse(&a_filt[..tw], a_cur);
+            } else {
+                K::row_up_inverse(&a_filt[ry * tw..(ry + 1) * tw], a_prev, a_cur);
+            }
+            let src_row = &jpeg_rows[ry * tw..(ry + 1) * tw];
+            // SAFETY: Caller guarantees `rect` is in-bounds and disjoint.
+            let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
+            for ((dst, &px), &a) in dst_row.iter_mut().zip(src_row).zip(a_cur.iter()) {
+                *dst = Vec4u8(px.0, px.1, px.2, a);
+            }
+            use_a = !use_a;
+        }
+    }
+    Ok(false)
+}
+
 /// # Safety
 /// `rect` must already be validated in-bounds within `frame` and disjoint
 /// from all other tiles being decoded concurrently.
-unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
+unsafe fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
     rect: TileRect,
-    payload: &TilePayload,
+    payload: &LeafPayload,
     frame: &FrameRows,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
@@ -118,14 +241,14 @@ unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
     assert!(n_px > 0 && n_px <= TILE_PIXELS);
 
     match payload {
-        TilePayload::Solid(px) => {
+        LeafPayload::Solid(px) => {
             if !HAS_ALPHA && px[3] != 0xFF {
                 bail!("translucent Solid tile on Xrgb8888 buffer");
             }
             let pixel = Vec4u8(px[0], px[1], px[2], px[3]);
             let mut streamed = false;
             for ry in 0..th {
-                // SAFETY: Caller guarantees `tile.rect` is in-bounds and disjoint.
+                // SAFETY: Caller guarantees `rect` is in-bounds and disjoint.
                 let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
                 if K::STREAM_ALIGN > 1
                     && tw.is_multiple_of(16)
@@ -141,7 +264,7 @@ unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
             }
             Ok(streamed)
         },
-        TilePayload::Palette {
+        LeafPayload::Palette {
             has_alpha: pal_alpha,
             palette,
             data,
@@ -172,13 +295,13 @@ unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
                 prepare_palette_lut(*pal_alpha, palette, packed, n_px).location(loc!())?;
             let mut idx_pos = 0usize;
             for ry in 0..th {
-                // SAFETY: Caller guarantees `tile.rect` is in-bounds and disjoint.
+                // SAFETY: Caller guarantees `rect` is in-bounds and disjoint.
                 let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
                 decode_palette_row(&lut, dec_n, packed, &mut idx_pos, dst_row).location(loc!())?;
             }
             Ok(false)
         },
-        TilePayload::AosZstd {
+        LeafPayload::AosZstd {
             predictors,
             color,
             alpha,
@@ -204,38 +327,13 @@ unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
                 decode_encoded_bytes(color, total_b, &mut state.filt_bgr, &mut state.decompressor)
                     .location(loc!())?;
 
-            let (const_alpha, alpha_filt_slice): (Option<u8>, Option<&[u8]>) = match alpha {
-                AlphaChannel::Omitted => (Some(0xFF), None),
-                AlphaChannel::Constant(a) => {
-                    if !HAS_ALPHA {
-                        bail!("AlphaChannel::Constant on Xrgb8888 buffer");
-                    }
-                    (Some(*a), None)
-                },
-                AlphaChannel::Uncompressed(bytes) => {
-                    if !HAS_ALPHA {
-                        bail!("AlphaChannel::Uncompressed on Xrgb8888 buffer");
-                    }
-                    if bytes.len() != n_px {
-                        bail!("uncompressed alpha len {} != expected {n_px}", bytes.len());
-                    }
-                    (None, Some(bytes.as_slice()))
-                },
-                AlphaChannel::Zstd(bytes) => {
-                    if !HAS_ALPHA {
-                        bail!("AlphaChannel::Zstd on Xrgb8888 buffer");
-                    }
-                    ensure_len(&mut state.alpha_filt, TILE_PIXELS);
-                    let written = state
-                        .decompressor
-                        .decompress_to_buffer(bytes, &mut state.alpha_filt[..n_px])
-                        .location(loc!())?;
-                    if written != n_px {
-                        bail!("decompressed alpha len {written} != expected {n_px}");
-                    }
-                    (None, Some(&state.alpha_filt[..n_px]))
-                },
-            };
+            let (const_alpha, alpha_filt_slice) = prepare_alpha_decode::<HAS_ALPHA>(
+                alpha,
+                n_px,
+                &mut state.alpha_filt,
+                &mut state.decompressor,
+            )
+            .location(loc!())?;
 
             ensure_len(&mut state.dec_row_a, row_b);
             if th > 1 {
@@ -286,7 +384,7 @@ unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
                     },
                 };
 
-                // SAFETY: Caller guarantees `tile.rect` is in-bounds and disjoint.
+                // SAFETY: Caller guarantees `rect` is in-bounds and disjoint.
                 let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
                 let use_stream = K::STREAM_ALIGN > 1
                     && tw.is_multiple_of(16)
@@ -341,6 +439,41 @@ unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
                 use_a = !use_a;
             }
 
+            Ok(streamed)
+        },
+        LeafPayload::Jpeg { data, alpha } => {
+            // SAFETY: Caller guarantees `rect` is in-bounds and disjoint.
+            unsafe { unfilter_jpeg_leaf::<K, HAS_ALPHA>(rect, data, alpha, frame, state) }
+        },
+    }
+}
+
+/// # Safety
+/// `rect` must already be validated in-bounds within `frame` and disjoint
+/// from all other tiles being decoded concurrently.
+unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
+    rect: TileRect,
+    payload: &TilePayload,
+    frame: &FrameRows,
+    state: &mut DecompressorWorkerState,
+) -> Result<bool> {
+    match payload {
+        TilePayload::Leaf(leaf) => {
+            // SAFETY: Caller guarantees `rect` is in-bounds and disjoint.
+            unsafe { unfilter_leaf::<K, HAS_ALPHA>(rect, leaf, frame, state) }
+        },
+        TilePayload::Split(sub_tiles) => {
+            validate_split_rects(rect, sub_tiles).location(loc!())?;
+            let mut streamed = false;
+            for sub in sub_tiles {
+                // SAFETY: `validate_split_rects` verified `sub.rect` is inside
+                // `rect` (in-bounds and disjoint from other tiles) and disjoint
+                // from sibling sub-tiles (decoded sequentially on this worker).
+                streamed |= unsafe {
+                    unfilter_leaf::<K, HAS_ALPHA>(sub.rect, &sub.payload, frame, state)
+                        .location(loc!())?
+                };
+            }
             Ok(streamed)
         },
     }

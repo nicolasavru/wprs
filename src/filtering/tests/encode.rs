@@ -15,17 +15,28 @@
 use proptest::prelude::*;
 use rkyv::util::AlignedVec;
 
+use super::assert_decodes_at_both_alignments;
+use super::fill_smooth_photo;
+use super::fill_ui_text;
+use super::rect_psnr_rgb;
 use super::test_roundtrip_2d;
 use super::test_vec;
 use super::with_test_codec;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::ValidatedTileStream;
+use crate::filtering::decompress_and_unfilter;
 use crate::filtering::decompress_and_unfilter_streaming;
+use crate::filtering::filter_and_compress;
 use crate::filtering::filter_and_compress_full_streaming;
 use crate::filtering::filter_and_compress_incremental_streaming;
 use crate::serialization::ClientId;
 use crate::serialization::framing::AlphaChannel;
+use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressedTileStream;
+use crate::serialization::framing::CompressedTiles;
+use crate::serialization::framing::CompressionMode;
+use crate::serialization::framing::JpegSubsamp;
+use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::RowBand;
 use crate::serialization::framing::StreamingCompressedTiles;
 use crate::serialization::framing::TilePayload;
@@ -82,12 +93,10 @@ fn test_roundtrip_2d_modes_and_shapes() {
             compressor,
             decompressor,
         );
-        assert!(
-            t_solid
-                .tiles
-                .iter()
-                .all(|t| matches!(t.payload, TilePayload::Solid([0x20, 0x70, 0xD0, 0xFF])))
-        );
+        assert!(t_solid.tiles.iter().all(|t| matches!(
+            t.payload,
+            TilePayload::Leaf(LeafPayload::Solid([0x20, 0x70, 0xD0, 0xFF]))
+        )));
         test_roundtrip_2d(
             &solid_opaque,
             300,
@@ -106,12 +115,10 @@ fn test_roundtrip_2d_modes_and_shapes() {
             compressor,
             decompressor,
         );
-        assert!(
-            t_trans
-                .tiles
-                .iter()
-                .all(|t| matches!(t.payload, TilePayload::Solid([0x20, 0x70, 0xD0, 0x80])))
-        );
+        assert!(t_trans.tiles.iter().all(|t| matches!(
+            t.payload,
+            TilePayload::Leaf(LeafPayload::Solid([0x20, 0x70, 0xD0, 0x80]))
+        )));
         test_roundtrip_2d(
             &solid_trans,
             300,
@@ -146,10 +153,8 @@ fn test_roundtrip_2d_modes_and_shapes() {
             );
             assert!(matches!(
                 tiles.tiles[0].payload,
-                TilePayload::Palette {
-                    has_alpha,
-                    ..
-                } if has_alpha == translucent
+                TilePayload::Leaf(LeafPayload::Palette { has_alpha, .. })
+                    if has_alpha == translucent
             ));
             test_roundtrip_2d(
                 &data,
@@ -203,10 +208,10 @@ fn test_roundtrip_2d_modes_and_shapes() {
         );
         assert!(matches!(
             t_opaque_argb.tiles[0].payload,
-            TilePayload::AosZstd {
+            TilePayload::Leaf(LeafPayload::AosZstd {
                 alpha: AlphaChannel::Omitted,
                 ..
-            }
+            })
         ));
 
         let mut const_a = rich.clone();
@@ -223,10 +228,10 @@ fn test_roundtrip_2d_modes_and_shapes() {
         );
         assert!(matches!(
             t_const_a.tiles[0].payload,
-            TilePayload::AosZstd {
+            TilePayload::Leaf(LeafPayload::AosZstd {
                 alpha: AlphaChannel::Constant(0x80),
                 ..
-            }
+            })
         ));
 
         let mut var_a = rich;
@@ -243,10 +248,10 @@ fn test_roundtrip_2d_modes_and_shapes() {
         );
         assert!(matches!(
             t_var_a.tiles[0].payload,
-            TilePayload::AosZstd {
+            TilePayload::Leaf(LeafPayload::AosZstd {
                 alpha: AlphaChannel::Uncompressed(_) | AlphaChannel::Zstd(_),
                 ..
-            }
+            })
         ));
         test_roundtrip_2d(
             &var_a,
@@ -372,6 +377,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         ClientId(1),
                         WlSurfaceId(2),
                         metadata,
+                        CompressionMode::Lossless,
                         Some(&mut shadow),
                         compressor,
                         |s| streaming = Some(s),
@@ -391,6 +397,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         ClientId(1),
                         WlSurfaceId(2),
                         metadata,
+                        CompressionMode::Lossless,
                         None,
                         &mut shadow,
                         compressor,
@@ -413,6 +420,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         ClientId(1),
                         WlSurfaceId(2),
                         metadata,
+                        CompressionMode::Lossless,
                         None,
                         &mut shadow,
                         compressor,
@@ -444,6 +452,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         ClientId(1),
                         WlSurfaceId(2),
                         metadata,
+                        CompressionMode::Lossless,
                         None,
                         &mut shadow,
                         compressor,
@@ -481,6 +490,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         ClientId(1),
                         WlSurfaceId(2),
                         metadata,
+                        CompressionMode::Lossless,
                         None,
                         &mut shadow,
                         compressor,
@@ -503,6 +513,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         ClientId(1),
                         WlSurfaceId(2),
                         metadata,
+                        CompressionMode::Lossless,
                         Some(&thin_band),
                         &mut shadow,
                         compressor,
@@ -521,6 +532,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         ClientId(1),
                         WlSurfaceId(2),
                         metadata,
+                        CompressionMode::Lossless,
                         Some(&thin_band),
                         &mut shadow,
                         compressor,
@@ -542,6 +554,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         ClientId(1),
                         WlSurfaceId(2),
                         metadata,
+                        CompressionMode::Lossless,
                         None,
                         &mut shadow,
                         compressor,
@@ -560,12 +573,395 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         ClientId(1),
                         WlSurfaceId(2),
                         metadata,
+                        CompressionMode::Lossless,
                         Some(&[]),
                         &mut shadow,
                         compressor,
                         |_| panic!("empty bands must not emit stream"),
                     );
                     assert!(dirty.is_empty());
+                }
+            }
+        }
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_hybrid_quadtree_merge_split_and_quality() {
+    with_test_codec(|compressor, decompressor| {
+        let tr = |x, y, w, h| TileRect { x, y, w, h };
+        let hybrid_444 = CompressionMode::hybrid_default();
+
+        // 1. All-text `256x256` (both <= 256 palette AND > 256 ClearType with >= 35% bg)
+        //    must NOT split and must decode bit-exact (`max_err == 0`).
+        let meta_256 = BufferMetadata {
+            width: 256,
+            height: 256,
+            stride: 256 * 4,
+            format: BufferFormat::Xrgb8888,
+        };
+        for cleartype in [false, true] {
+            let mut text_buf = vec![0u8; 256 * 256 * 4];
+            fill_ui_text(&mut text_buf, 256, tr(0, 0, 256, 256), cleartype);
+            let ptr = text_buf.as_ptr();
+            // SAFETY: `text_buf` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&ptr, text_buf.len()) };
+            let tiles = filter_and_compress(bp, meta_256, hybrid_444, compressor);
+            assert_eq!(tiles.tiles.len(), 1);
+            if cleartype {
+                assert!(matches!(
+                    tiles.tiles[0].payload,
+                    TilePayload::Leaf(LeafPayload::AosZstd { .. })
+                ));
+            } else {
+                assert!(matches!(
+                    tiles.tiles[0].payload,
+                    TilePayload::Leaf(LeafPayload::Palette { .. })
+                ));
+            }
+            assert_decodes_at_both_alignments(&tiles, &text_buf, decompressor);
+        }
+
+        // 2. All-photo `256x256` must merge into ONE `LeafPayload::Jpeg` across all
+        //    subsampling modes, preserve high PSNR, and write byte 3 == `0xFF` on Xrgb8888.
+        let mut photo_buf = vec![0u8; 256 * 256 * 4];
+        fill_smooth_photo(&mut photo_buf, 256, tr(0, 0, 256, 256), 0x12);
+        for (subsamp, min_psnr) in [
+            (JpegSubsamp::Sub444, 38.0),
+            (JpegSubsamp::Sub422, 36.0),
+            (JpegSubsamp::Sub420, 34.0),
+        ] {
+            let mode = CompressionMode::Hybrid {
+                quality: 90,
+                subsamp,
+            };
+            let ptr = photo_buf.as_ptr();
+            // SAFETY: `photo_buf` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&ptr, photo_buf.len()) };
+            let tiles = filter_and_compress(bp, meta_256, mode, compressor);
+            assert_eq!(tiles.tiles.len(), 1);
+            assert!(matches!(
+                tiles.tiles[0].payload,
+                TilePayload::Leaf(LeafPayload::Jpeg {
+                    alpha: AlphaChannel::Omitted,
+                    ..
+                })
+            ));
+            let mut out = vec![0x33u8; photo_buf.len()];
+            decompress_and_unfilter(&tiles, decompressor, &mut out).unwrap();
+            assert!(
+                out.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF),
+                "Xrgb8888 JPEG decode must set byte 3 to 0xFF ({subsamp:?})"
+            );
+            let psnr = rect_psnr_rgb(&photo_buf, &out, 256, tr(0, 0, 256, 256));
+            assert!(
+                psnr >= min_psnr,
+                "expected PSNR >= {min_psnr} dB for {subsamp:?}, got {psnr:.2}"
+            );
+        }
+
+        // 3. Mixed `256x256` tile (TL palette UI text, TR ClearType text, BL & BR photos)
+        //    must emit `TilePayload::Split` of 4 quadrants where text quadrants decode
+        //    BIT-EXACT and photo quadrants decode as JPEG with high PSNR through wire framing.
+        let mut mixed = vec![0u8; 256 * 256 * 4];
+        let q_tl = tr(0, 0, 128, 128);
+        let q_tr = tr(128, 0, 128, 128);
+        let q_bl = tr(0, 128, 128, 128);
+        let q_br = tr(128, 128, 128, 128);
+        fill_ui_text(&mut mixed, 256, q_tl, false);
+        fill_ui_text(&mut mixed, 256, q_tr, true);
+        fill_smooth_photo(&mut mixed, 256, q_bl, 0xFF);
+        fill_smooth_photo(&mut mixed, 256, q_br, 0xFF);
+
+        let ptr = mixed.as_ptr();
+        // SAFETY: `mixed` outlives `bp`.
+        let bp = unsafe { BufferPointer::new(&ptr, mixed.len()) };
+        let mut streaming_opt = None;
+        filter_and_compress_full_streaming(
+            bp,
+            ClientId(1),
+            WlSurfaceId(2),
+            meta_256,
+            hybrid_444,
+            None,
+            compressor,
+            |s| streaming_opt = Some(s),
+        );
+        let mut wire = Vec::new();
+        streaming_opt.unwrap().framed_write(&mut wire).unwrap();
+
+        let mut rx_stream = None;
+        let mut rdr = wire.as_slice();
+        CompressedTileStream::read_from_stream(&mut rdr, |s| {
+            rx_stream = Some(s);
+            Ok(())
+        })
+        .unwrap();
+        assert!(rdr.is_empty());
+        let stream = rx_stream.unwrap();
+        let wire_tiles: Vec<CompressedTile> = stream
+            .tiles
+            .into_iter()
+            .collect::<crate::prelude::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(wire_tiles.len(), 1);
+        let TilePayload::Split(subs) = &wire_tiles[0].payload else {
+            panic!("expected TilePayload::Split for mixed 256x256 tile");
+        };
+        assert_eq!(subs.len(), 4);
+        assert!(matches!(subs[0].payload, LeafPayload::Palette { .. }));
+        assert!(matches!(subs[1].payload, LeafPayload::AosZstd { .. }));
+        assert!(matches!(subs[2].payload, LeafPayload::Jpeg { .. }));
+        assert!(matches!(subs[3].payload, LeafPayload::Jpeg { .. }));
+
+        let mut mixed_out = vec![0x55u8; mixed.len()];
+        decompress_and_unfilter(
+            &CompressedTiles {
+                metadata: meta_256,
+                tile_rects: stream.header.tile_rects,
+                tiles: wire_tiles,
+            },
+            decompressor,
+            &mut mixed_out,
+        )
+        .unwrap();
+        assert!(rect_psnr_rgb(&mixed, &mixed_out, 256, q_tl).is_infinite());
+        assert!(rect_psnr_rgb(&mixed, &mixed_out, 256, q_tr).is_infinite());
+        assert!(rect_psnr_rgb(&mixed, &mixed_out, 256, q_bl) >= 38.0);
+        assert!(rect_psnr_rgb(&mixed, &mixed_out, 256, q_br) >= 38.0);
+
+        // 4. Non-splittable `<= 128x128` photo encodes as a single JPEG leaf;
+        //    thin/small `< 16`px photos stay lossless bit-exact.
+        for (w, h, expect_jpeg) in [(100i32, 80i32, true), (256, 12, false), (12, 256, false)] {
+            let meta = BufferMetadata {
+                width: w,
+                height: h,
+                stride: w * 4,
+                format: BufferFormat::Xrgb8888,
+            };
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            fill_smooth_photo(&mut buf, w as usize, tr(0, 0, w as u32, h as u32), 0xFF);
+            let ptr = buf.as_ptr();
+            // SAFETY: `buf` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&ptr, buf.len()) };
+            let tiles = filter_and_compress(bp, meta, hybrid_444, compressor);
+            assert_eq!(tiles.tiles.len(), 1);
+            assert_eq!(
+                matches!(
+                    tiles.tiles[0].payload,
+                    TilePayload::Leaf(LeafPayload::Jpeg { .. })
+                ),
+                expect_jpeg
+            );
+            if !expect_jpeg {
+                assert_decodes_at_both_alignments(&tiles, &buf, decompressor);
+            }
+        }
+
+        // 5. Mixed edge tile (`256x132`): top-left text, top-right photo, bottom
+        //    `128x4` slivers (`h < MIN_JPEG_DIM`) must stay lossless inside `Split`.
+        let meta_edge = BufferMetadata {
+            width: 256,
+            height: 132,
+            stride: 256 * 4,
+            format: BufferFormat::Xrgb8888,
+        };
+        let mut edge_buf = vec![0u8; 256 * 132 * 4];
+        fill_ui_text(&mut edge_buf, 256, tr(0, 0, 128, 128), false);
+        fill_smooth_photo(&mut edge_buf, 256, tr(128, 0, 128, 128), 0xFF);
+        fill_smooth_photo(&mut edge_buf, 256, tr(0, 128, 256, 4), 0xFF);
+        let ptr = edge_buf.as_ptr();
+        // SAFETY: `edge_buf` outlives `bp`.
+        let bp = unsafe { BufferPointer::new(&ptr, edge_buf.len()) };
+        let edge_tiles = filter_and_compress(bp, meta_edge, hybrid_444, compressor);
+        let TilePayload::Split(edge_subs) = &edge_tiles.tiles[0].payload else {
+            panic!("expected Split for mixed 256x132 tile");
+        };
+        assert_eq!(edge_subs.len(), 4);
+        assert!(matches!(edge_subs[0].payload, LeafPayload::Palette { .. }));
+        assert!(matches!(edge_subs[1].payload, LeafPayload::Jpeg { .. }));
+        assert!(!matches!(edge_subs[2].payload, LeafPayload::Jpeg { .. }));
+        assert!(!matches!(edge_subs[3].payload, LeafPayload::Jpeg { .. }));
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_hybrid_argb_translucent_jpeg_bit_exact_alpha() {
+    with_test_codec(|compressor, decompressor| {
+        let meta = BufferMetadata {
+            width: 256,
+            height: 256,
+            stride: 256 * 4,
+            format: BufferFormat::Argb8888,
+        };
+        let mode = CompressionMode::hybrid_default();
+        let full = TileRect {
+            x: 0,
+            y: 0,
+            w: 256,
+            h: 256,
+        };
+
+        // Constant translucent alpha (`0x77`).
+        let mut const_a = vec![0u8; 256 * 256 * 4];
+        fill_smooth_photo(&mut const_a, 256, full, 0x77);
+        let ptr = const_a.as_ptr();
+        // SAFETY: `const_a` outlives `bp`.
+        let bp = unsafe { BufferPointer::new(&ptr, const_a.len()) };
+        let tiles = filter_and_compress(bp, meta, mode, compressor);
+        assert!(matches!(
+            tiles.tiles[0].payload,
+            TilePayload::Leaf(LeafPayload::Jpeg {
+                alpha: AlphaChannel::Constant(0x77),
+                ..
+            })
+        ));
+        let mut out = vec![0u8; const_a.len()];
+        decompress_and_unfilter(&tiles, decompressor, &mut out).unwrap();
+        assert!(out.as_chunks::<4>().0.iter().all(|px| px[3] == 0x77));
+        assert!(rect_psnr_rgb(&const_a, &out, 256, full) >= 38.0);
+
+        // Varying alpha gradient on photo -> bit-exact alpha channel on every pixel.
+        let mut var_a = const_a;
+        for y in 0..256usize {
+            for x in 0..256usize {
+                var_a[(y * 256 + x) * 4 + 3] = ((x + y * 3) & 0xFF) as u8;
+            }
+        }
+        let ptr = var_a.as_ptr();
+        // SAFETY: `var_a` outlives `bp`.
+        let bp = unsafe { BufferPointer::new(&ptr, var_a.len()) };
+        let tiles = filter_and_compress(bp, meta, mode, compressor);
+        assert!(matches!(
+            tiles.tiles[0].payload,
+            TilePayload::Leaf(LeafPayload::Jpeg {
+                alpha: AlphaChannel::Uncompressed(_) | AlphaChannel::Zstd(_),
+                ..
+            })
+        ));
+        out.fill(0);
+        decompress_and_unfilter(&tiles, decompressor, &mut out).unwrap();
+        for (i, (got, exp)) in out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(var_a.as_chunks::<4>().0.iter())
+            .enumerate()
+        {
+            assert_eq!(got[3], exp[3], "alpha mismatch at pixel {i}");
+        }
+        assert!(rect_psnr_rgb(&var_a, &out, 256, full) >= 38.0);
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_hybrid_incremental_skip_zero_generation_loss() {
+    with_test_codec(|compressor, decompressor| {
+        let tr = |x, y, w, h| TileRect { x, y, w, h };
+        let meta = BufferMetadata {
+            width: 256,
+            height: 256,
+            stride: 256 * 4,
+            format: BufferFormat::Xrgb8888,
+        };
+        let mode = CompressionMode::Hybrid {
+            quality: 85,
+            subsamp: JpegSubsamp::Sub420,
+        };
+        let mut frame = vec![0u8; 256 * 256 * 4];
+        fill_smooth_photo(&mut frame, 256, tr(0, 0, 256, 256), 0xFF);
+        let mut shadow = Vec::new();
+        let mut canvas = vec![0u8; frame.len()];
+
+        // Initial full sync encodes JPEG and snapshots raw `wl_shm` into `shadow`.
+        {
+            let ptr = frame.as_ptr();
+            // SAFETY: `frame` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&ptr, frame.len()) };
+            let mut streaming = None;
+            filter_and_compress_full_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(2),
+                meta,
+                mode,
+                Some(&mut shadow),
+                compressor,
+                |s| streaming = Some(s),
+            );
+            let mut wire = Vec::new();
+            streaming.unwrap().framed_write(&mut wire).unwrap();
+            let mut rx = None;
+            CompressedTileStream::read_from_stream(&mut wire.as_slice(), |s| {
+                rx = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let validated = ValidatedTileStream::new(rx.unwrap()).unwrap();
+            decompress_and_unfilter_streaming(validated, decompressor, &mut canvas).unwrap();
+        }
+        let canvas_after_f1 = canvas.clone();
+
+        // Unchanged frame emits 0 tiles -> zero generation loss.
+        {
+            let ptr = frame.as_ptr();
+            // SAFETY: `frame` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&ptr, frame.len()) };
+            let dirty = filter_and_compress_incremental_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(2),
+                meta,
+                mode,
+                None,
+                &mut shadow,
+                compressor,
+                |_| panic!("unchanged hybrid frame must emit 0 tiles"),
+            );
+            assert!(dirty.is_empty());
+        }
+
+        // Edit only top-left `128x128` quadrant -> only TL transmitted; untouched
+        // quadrants keep exact Frame-1 decoded bytes with zero generation loss.
+        fill_ui_text(&mut frame, 256, tr(0, 0, 128, 128), false);
+        {
+            let ptr = frame.as_ptr();
+            // SAFETY: `frame` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&ptr, frame.len()) };
+            let mut streaming = None;
+            let dirty = filter_and_compress_incremental_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(2),
+                meta,
+                mode,
+                None,
+                &mut shadow,
+                compressor,
+                |s| streaming = Some(s),
+            );
+            assert_eq!(dirty, vec![tr(0, 0, 128, 128)]);
+            let mut wire = Vec::new();
+            streaming.unwrap().framed_write(&mut wire).unwrap();
+            let mut rx = None;
+            CompressedTileStream::read_from_stream(&mut wire.as_slice(), |s| {
+                rx = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let validated = ValidatedTileStream::new(rx.unwrap()).unwrap();
+            decompress_and_unfilter_streaming(validated, decompressor, &mut canvas).unwrap();
+        }
+        // TL text quadrant is bit-exact; untouched quadrants are byte-identical to Frame 1.
+        assert!(rect_psnr_rgb(&frame, &canvas, 256, tr(0, 0, 128, 128)).is_infinite());
+        for y in 0..256usize {
+            for x in 0..256usize {
+                if x >= 128 || y >= 128 {
+                    let off = (y * 256 + x) * 4;
+                    assert_eq!(&canvas[off..off + 4], &canvas_after_f1[off..off + 4]);
                 }
             }
         }

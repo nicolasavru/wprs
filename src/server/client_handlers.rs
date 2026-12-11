@@ -70,6 +70,7 @@ use crate::compositor_utils;
 use crate::pipe_pump;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
+use crate::serialization::CompressionMode;
 use crate::serialization::Event;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
@@ -2322,6 +2323,14 @@ impl WprsServerState {
     }
 
     #[instrument(skip(self), level = "debug")]
+    fn handle_set_compression_mode(&mut self, mode: CompressionMode) -> Result<()> {
+        mode.validate().location(loc!())?;
+        info!("client set compression mode: {mode:?}");
+        self.session_mut().compression_mode = mode;
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug")]
     pub fn handle_event(&mut self, conn_id: u64, event: RecvType<Event>) {
         match event {
             RecvType::Connected => {
@@ -2391,6 +2400,9 @@ impl WprsServerState {
             RecvType::Object(Event::FrameAck { seq }) => self.handle_frame_ack(seq),
             RecvType::Object(Event::Heartbeat { seq }) => self.handle_heartbeat(seq),
             RecvType::Object(Event::SessionLocked(locked)) => self.handle_session_locked(locked),
+            RecvType::Object(Event::SetCompressionMode(mode)) => {
+                self.handle_set_compression_mode(mode)
+            },
             RecvType::RawBuffer(_) => unreachable!(),
         }
         .log_and_ignore(loc!());

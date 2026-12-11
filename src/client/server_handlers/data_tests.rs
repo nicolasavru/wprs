@@ -4258,6 +4258,7 @@ impl ClientDndHarness {
             event_loop.handle(),
             ClientOptions {
                 title_prefix: String::new(),
+                ..ClientOptions::default()
             },
         )
         .unwrap();
@@ -6925,6 +6926,7 @@ fn test_wprsc_toplevel_show_window_menu_wire() {
 fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
     use crate::serialization::framing::CompressedTile;
     use crate::serialization::framing::CompressedTileStream;
+    use crate::serialization::framing::LeafPayload;
     use crate::serialization::framing::RawBufferHeader;
     use crate::serialization::framing::TilePayload;
     use crate::serialization::framing::TileRect;
@@ -6947,7 +6949,7 @@ fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
         let (tx, rx) = crossbeam_channel::bounded(1);
         tx.send(Ok(CompressedTile {
             tile_idx: 0,
-            payload: TilePayload::Solid([fill; 4]),
+            payload: TilePayload::Leaf(LeafPayload::Solid([fill; 4])),
         }))
         .unwrap();
         drop(tx);
@@ -14763,6 +14765,7 @@ fn test_wprsc_xdg_toplevel_drag_v1_missing_global_and_dynamic_registry_lifecycle
 fn test_wprsc_frame_ack_on_raw_buffer() {
     use crate::serialization::framing::CompressedTile;
     use crate::serialization::framing::CompressedTileStream;
+    use crate::serialization::framing::LeafPayload;
     use crate::serialization::framing::RawBufferHeader;
     use crate::serialization::framing::TilePayload;
     use crate::serialization::framing::TileRect;
@@ -14773,7 +14776,7 @@ fn test_wprsc_frame_ack_on_raw_buffer() {
         let (tx, rx) = crossbeam_channel::bounded(1);
         tx.send(Ok(CompressedTile {
             tile_idx: 0,
-            payload: TilePayload::Solid([fill; 4]),
+            payload: TilePayload::Leaf(LeafPayload::Solid([fill; 4])),
         }))
         .unwrap();
         drop(tx);

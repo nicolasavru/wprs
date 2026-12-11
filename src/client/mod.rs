@@ -112,6 +112,7 @@ use crate::selection::SelectionOwner;
 use crate::selection::SetLocalOutcome;
 use crate::serialization::Capabilities;
 use crate::serialization::ClientId;
+use crate::serialization::CompressionMode;
 use crate::serialization::Event;
 use crate::serialization::Request;
 use crate::serialization::SendType;
@@ -302,6 +303,7 @@ impl SurfacePauseTracker {
 #[derive(Default)]
 pub struct ClientOptions {
     pub title_prefix: String,
+    pub compression_mode: CompressionMode,
 }
 
 #[derive(Debug, Default)]
@@ -1348,6 +1350,7 @@ impl WprsClientState {
         lh: LoopHandle<'static, Self>,
         options: ClientOptions,
     ) -> Result<Self> {
+        options.compression_mode.validate().location(loc!())?;
         let host_registry_teardown = HostRegistryTeardown::new(globals, conn.clone());
         let globals =
             WaylandGlobals::bind(host_registry_teardown.globals(), &qh).location(loc!())?;
@@ -1388,6 +1391,12 @@ impl WprsClientState {
         for seat in initial_seats {
             state.ensure_seat_object(seat);
         }
+        state
+            .serializer
+            .writer()
+            .send(SendType::Object(Event::SetCompressionMode(
+                options.compression_mode,
+            )));
         Ok(state)
     }
 

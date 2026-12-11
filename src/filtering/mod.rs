@@ -12,20 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! 2D tiled pixel filtering and lossless compression/decompression.
+//! 2D tiled pixel filtering, incremental sub-tile diffing, and lossless /
+//! opt-in hybrid `TextSafe` TurboJPEG compression/decompression.
 //!
 //! Pixel buffers are partitioned into self-describing 2D `256x256` tiles (with
 //! a full-width 1D strip fallback for thin `< 8`-row partial bands so 1-row
-//! updates avoid tile-header fragmentation). Each tile is encoded on a worker
-//! thread inside L1/L2 scratch memory as:
-//! - [`crate::serialization::framing::TilePayload::Solid`] for 1-color tiles,
-//! - [`crate::serialization::framing::TilePayload::Palette`] (1/2/4/8 bpp + Zstd)
+//! updates avoid tile-header fragmentation). Each dirty tile is encoded on a
+//! worker thread inside L1/L2 scratch memory as either a single
+//! [`crate::serialization::framing::TilePayload::Leaf`] or (in
+//! [`crate::serialization::framing::CompressionMode::Hybrid`] when a splittable
+//! tile mixes text and photographic quadrants) a non-recursive
+//! [`crate::serialization::framing::TilePayload::Split`] of `2..=4`
+//! [`crate::serialization::framing::SubTile`] leaves:
+//! - [`crate::serialization::framing::LeafPayload::Solid`] for 1-color tiles,
+//! - [`crate::serialization::framing::LeafPayload::Palette`] (1/2/4/8 bpp + Zstd)
 //!   for `<= 256` unique colors,
-//! - [`crate::serialization::framing::TilePayload::AosZstd`] using fused 3-byte
+//! - [`crate::serialization::framing::LeafPayload::AosZstd`] using fused 3-byte
 //!   `SubGreen(B-G, G, R-G)` AoS, per-row adaptive `{None, Sub, Up, SubUp}`
 //!   prediction (2 bits/row), a single Zstd level-1 (`MinMatch(7)`) stream, and
 //!   an optional separate alpha plane omitted completely on `Xrgb8888` and
-//!   opaque `Argb8888` tiles.
+//!   opaque `Argb8888` tiles,
+//! - [`crate::serialization::framing::LeafPayload::Jpeg`] (opt-in hybrid mode
+//!   only, for non-`TextSafe` photographic regions `>= 16x16`), with lossless
+//!   separate alpha on translucent `Argb8888` tiles.
 //!
 //! Architecture-specific backends under [`arch`]:
 //! - `x86_64`: native AVX2 (256-bit) and SSSE3 (128-bit) with scalar fallback
