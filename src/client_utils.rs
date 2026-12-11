@@ -136,6 +136,35 @@ impl FrameDamage {
         }
     }
 
+    /// Ensures every pixel in `rect` is covered by `self`, appending `rect`
+    /// only when not already contained by an existing rect (or [`Self::Full`]).
+    pub(crate) fn ensure_covered(&mut self, rect: Rectangle<i32>) {
+        if rect.size.w <= 0 || rect.size.h <= 0 {
+            return;
+        }
+        match self {
+            Self::Full => {},
+            Self::Empty => *self = Self::Rects(vec![rect]),
+            Self::Rects(existing) => {
+                let rx1 = i64::from(rect.loc.x) + i64::from(rect.size.w);
+                let ry1 = i64::from(rect.loc.y) + i64::from(rect.size.h);
+                let covered = existing.iter().any(|r| {
+                    rect.loc.x >= r.loc.x
+                        && rect.loc.y >= r.loc.y
+                        && rx1 <= i64::from(r.loc.x) + i64::from(r.size.w)
+                        && ry1 <= i64::from(r.loc.y) + i64::from(r.size.h)
+                });
+                if !covered {
+                    if existing.len() + 1 >= constants::SENT_DAMAGE_LIMIT {
+                        *self = Self::Full;
+                    } else {
+                        existing.push(rect);
+                    }
+                }
+            },
+        }
+    }
+
     pub(crate) fn apply_and_clear(&mut self, wl_surface: &WlSurface) {
         match std::mem::replace(self, Self::Empty) {
             Self::Empty => {},
@@ -186,6 +215,81 @@ pub(crate) fn rect_contains(outer: TileRect, inner: TileRect) -> bool {
 #[inline]
 pub(crate) fn rect_covered_by(rect: TileRect, cover: &[TileRect]) -> bool {
     cover.iter().any(|&c| rect_contains(c, rect))
+}
+
+/// Partitions `[0, width) x [0, height) \ union(holes)` into pairwise-disjoint
+/// rectangles. Callers must ensure every rectangle in `holes` lies within
+/// `[0, width) x [0, height)`.
+pub(crate) fn rects_complement(width: u32, height: u32, holes: &[TileRect]) -> Vec<TileRect> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let mut rem = vec![TileRect {
+        x: 0,
+        y: 0,
+        w: width,
+        h: height,
+    }];
+    let mut next = Vec::new();
+    for &hole in holes {
+        if hole.w == 0 || hole.h == 0 {
+            continue;
+        }
+        let hx0 = hole.x;
+        let hy0 = hole.y;
+        let hx1 = hole.x + hole.w;
+        let hy1 = hole.y + hole.h;
+        next.clear();
+        for &r in &rem {
+            let rx0 = r.x;
+            let ry0 = r.y;
+            let rx1 = r.x + r.w;
+            let ry1 = r.y + r.h;
+            let ix0 = rx0.max(hx0);
+            let iy0 = ry0.max(hy0);
+            let ix1 = rx1.min(hx1);
+            let iy1 = ry1.min(hy1);
+            if ix0 >= ix1 || iy0 >= iy1 {
+                next.push(r);
+                continue;
+            }
+            if iy0 > ry0 {
+                next.push(TileRect {
+                    x: rx0,
+                    y: ry0,
+                    w: r.w,
+                    h: iy0 - ry0,
+                });
+            }
+            if iy1 < ry1 {
+                next.push(TileRect {
+                    x: rx0,
+                    y: iy1,
+                    w: r.w,
+                    h: ry1 - iy1,
+                });
+            }
+            let mid_h = iy1 - iy0;
+            if ix0 > rx0 {
+                next.push(TileRect {
+                    x: rx0,
+                    y: iy0,
+                    w: ix0 - rx0,
+                    h: mid_h,
+                });
+            }
+            if ix1 < rx1 {
+                next.push(TileRect {
+                    x: ix1,
+                    y: iy0,
+                    w: rx1 - ix1,
+                    h: mid_h,
+                });
+            }
+        }
+        std::mem::swap(&mut rem, &mut next);
+    }
+    rem
 }
 
 /// Captures a frame's 2D dirty tile rects as initial back-slot history,

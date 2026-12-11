@@ -1803,6 +1803,7 @@ pub fn fractional_scale_to_f64(scale120: u32) -> Option<f64> {
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Deserialize, Serialize)]
 pub enum SurfaceEventPayload {
     OutputsChanged(Vec<Output>),
+    BufferResyncRequested,
     PreferredFractionalScale(u32),
     Paused(bool),
 }

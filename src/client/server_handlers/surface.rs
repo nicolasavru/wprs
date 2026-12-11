@@ -170,6 +170,9 @@ impl WprsClientState {
             remote_surface
                 .frame_damage
                 .merge_commit(surface_state.damage.take(), had_new_buffer);
+            for copy_damage in remote_surface.pending_copy_damage.drain(..) {
+                remote_surface.frame_damage.ensure_covered(copy_damage);
+            }
             remote_surface.add_buffer_delta(surface_state.buffer_delta.take());
 
             remote_surface.frame_callback_completed

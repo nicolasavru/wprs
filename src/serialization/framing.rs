@@ -619,6 +619,8 @@ pub struct CopyRect {
     pub h: u32,
 }
 
+const COPY_RECT_LEN: usize = 24;
+
 impl CopyRect {
     /// Validates that `self` is non-empty, has non-zero displacement, and has
     /// both source and destination rectangles strictly inside
@@ -722,6 +724,30 @@ impl CopyRect {
             self.h as i32,
         )
     }
+
+    fn write_framed<W: Write>(self, stream: &mut W) -> Result<()> {
+        write_fixed::<COPY_RECT_LEN, _>(stream, |cur| {
+            cur.put_u32(self.src_x);
+            cur.put_u32(self.src_y);
+            cur.put_u32(self.dst_x);
+            cur.put_u32(self.dst_y);
+            cur.put_u32(self.w);
+            cur.put_u32(self.h);
+        })
+    }
+
+    fn read_framed<R: Read>(stream: &mut R) -> Result<Self> {
+        read_fixed::<COPY_RECT_LEN, _, _>(stream, |cur| {
+            Ok(Self {
+                src_x: cur.get_u32(),
+                src_y: cur.get_u32(),
+                dst_x: cur.get_u32(),
+                dst_y: cur.get_u32(),
+                w: cur.get_u32(),
+                h: cur.get_u32(),
+            })
+        })
+    }
 }
 
 /// Validates a frame's [`CopyRect`] list: at most [`MAX_COPY_RECTS`] entries,
@@ -759,6 +785,14 @@ pub fn validate_copy_rects(copy_rects: &[CopyRect], buf_width: u32, buf_height: 
     Ok(())
 }
 
+fn validate_tile_count(n_tiles: usize, width: u32, height: u32) -> Result<()> {
+    let max_tiles = (u64::from(width) * u64::from(height)).min(MAX_FRAME_TILES as u64);
+    if n_tiles as u64 > max_tiles {
+        bail!("tile count {n_tiles} exceeds maximum {max_tiles} for {width}x{height}");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct RawBufferHeader {
     pub frame_seq: u64,
@@ -766,15 +800,48 @@ pub struct RawBufferHeader {
     pub surface: WlSurfaceId,
     pub metadata: BufferMetadata,
     pub incremental: bool,
+    pub copy_rects: Vec<CopyRect>,
     pub tile_rects: Vec<TileRect>,
 }
 
 const RAW_BUFFER_HEADER_LEN: usize = 42;
+const HEADER_FLAG_INCREMENTAL: u8 = 0x01;
+const HEADER_FLAG_COPY_RECTS: u8 = 0x02;
+const HEADER_FLAGS_VALID: u8 = HEADER_FLAG_INCREMENTAL | HEADER_FLAG_COPY_RECTS;
+
+impl RawBufferHeader {
+    /// Validates buffer metadata, `CopyRect` invariants, tile count, and
+    /// per-tile rectangle bounds.
+    pub fn validate(&self) -> Result<()> {
+        self.metadata.validate().location(loc!())?;
+        let width = self.metadata.width as u32;
+        let height = self.metadata.height as u32;
+        if !self.copy_rects.is_empty() {
+            if !self.incremental {
+                bail!("non-incremental RawBufferHeader cannot carry CopyRects");
+            }
+            validate_copy_rects(&self.copy_rects, width, height).location(loc!())?;
+        }
+        validate_tile_count(self.tile_rects.len(), width, height).location(loc!())?;
+        for &rect in &self.tile_rects {
+            rect.validate_in_bounds(width, height).location(loc!())?;
+        }
+        Ok(())
+    }
+}
 
 impl Framed for RawBufferHeader {
     fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        self.validate().location(loc!())?;
         let n_tiles = u32::try_from(self.tile_rects.len())
             .context(loc!(), "tile_rects length exceeds u32::MAX")?;
+        let mut flags = 0u8;
+        if self.incremental {
+            flags |= HEADER_FLAG_INCREMENTAL;
+        }
+        if !self.copy_rects.is_empty() {
+            flags |= HEADER_FLAG_COPY_RECTS;
+        }
         write_fixed::<RAW_BUFFER_HEADER_LEN, _>(stream, |cur| {
             cur.put_u64(self.frame_seq);
             cur.put_u64(self.client.0);
@@ -783,10 +850,18 @@ impl Framed for RawBufferHeader {
             cur.put_i32(self.metadata.height);
             cur.put_i32(self.metadata.stride);
             cur.put_u8(self.metadata.format.into());
-            cur.put_u8(u8::from(self.incremental));
+            cur.put_u8(flags);
             cur.put_u32(n_tiles);
         })
         .location(loc!())?;
+        if !self.copy_rects.is_empty() {
+            (self.copy_rects.len() as u8)
+                .framed_write(stream)
+                .location(loc!())?;
+            for &cr in &self.copy_rects {
+                cr.write_framed(stream).location(loc!())?;
+            }
+        }
         for &rect in &self.tile_rects {
             rect.write_framed(stream).location(loc!())?;
         }
@@ -794,7 +869,7 @@ impl Framed for RawBufferHeader {
     }
 
     fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
-        let (frame_seq, client, surface, metadata, incremental, n_tiles) =
+        let (frame_seq, client, surface, metadata, flags, n_tiles) =
             read_fixed::<RAW_BUFFER_HEADER_LEN, _, _>(stream, |cur| {
                 let frame_seq = cur.get_u64();
                 let client = ClientId(cur.get_u64());
@@ -803,11 +878,13 @@ impl Framed for RawBufferHeader {
                 let height = cur.get_i32();
                 let stride = cur.get_i32();
                 let format = decode_tag::<BufferFormat>(cur.get_u8(), "BufferFormat")?;
-                let incremental = match cur.get_u8() {
-                    0 => false,
-                    1 => true,
-                    tag => bail!("invalid incremental tag: {tag}"),
-                };
+                let flags = cur.get_u8();
+                if (flags & !HEADER_FLAGS_VALID) != 0 {
+                    bail!("invalid RawBufferHeader flags: {flags}");
+                }
+                if (flags & HEADER_FLAG_COPY_RECTS) != 0 && (flags & HEADER_FLAG_INCREMENTAL) == 0 {
+                    bail!("invalid RawBufferHeader flags: {flags} (CopyRects require incremental)");
+                }
                 let n_tiles = cur.get_u32() as usize;
                 Ok((
                     frame_seq,
@@ -819,7 +896,7 @@ impl Framed for RawBufferHeader {
                         stride,
                         format,
                     },
-                    incremental,
+                    flags,
                     n_tiles,
                 ))
             })
@@ -827,14 +904,22 @@ impl Framed for RawBufferHeader {
         metadata.validate().location(loc!())?;
         let width_u32 = metadata.width as u32;
         let height_u32 = metadata.height as u32;
-        let max_tiles = (u64::from(width_u32) * u64::from(height_u32)).min(MAX_FRAME_TILES as u64);
-        if n_tiles as u64 > max_tiles {
-            bail!(
-                "tile count {n_tiles} exceeds maximum {max_tiles} for {}x{}",
-                metadata.width,
-                metadata.height
-            );
-        }
+        validate_tile_count(n_tiles, width_u32, height_u32).location(loc!())?;
+        let incremental = (flags & HEADER_FLAG_INCREMENTAL) != 0;
+        let copy_rects = if (flags & HEADER_FLAG_COPY_RECTS) != 0 {
+            let n_copy = usize::from(u8::framed_read(stream).location(loc!())?);
+            if n_copy == 0 || n_copy > MAX_COPY_RECTS {
+                bail!("invalid CopyRect count {n_copy}: expected 1..={MAX_COPY_RECTS}");
+            }
+            let mut crs = Vec::with_capacity(n_copy);
+            for _ in 0..n_copy {
+                crs.push(CopyRect::read_framed(stream).location(loc!())?);
+            }
+            validate_copy_rects(&crs, width_u32, height_u32).location(loc!())?;
+            crs
+        } else {
+            Vec::new()
+        };
         let mut tile_rects = Vec::with_capacity(n_tiles.min(1024));
         for _ in 0..n_tiles {
             let (rect, _) = TileRect::read_framed(stream).location(loc!())?;
@@ -848,6 +933,7 @@ impl Framed for RawBufferHeader {
             surface,
             metadata,
             incremental,
+            copy_rects,
             tile_rects,
         })
     }

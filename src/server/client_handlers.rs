@@ -362,8 +362,21 @@ impl WprsServerState {
                     {
                         self.cancel_active_pointer_gesture();
                     }
-                    self.session_mut().last_pointer_pos =
-                        Some((event.surface_id, (event.position.x, event.position.y)));
+                    {
+                        let cur = (event.position.x, event.position.y);
+                        let session = self.session_mut();
+                        if !session.pressed_buttons.is_empty()
+                            && let Some((prev_sid, (px, py))) = session.last_pointer_pos
+                            && prev_sid == event.surface_id
+                        {
+                            let dx = cur.0 - px;
+                            let dy = cur.1 - py;
+                            if dx != 0.0 || dy != 0.0 {
+                                session.record_pointer_hint(event.surface_id, cur, dx, dy);
+                            }
+                        }
+                        session.last_pointer_pos = Some((event.surface_id, cur));
+                    }
                     pointer.motion(
                         self,
                         Some((surface, (0 as f64, 0 as f64).into())),
@@ -376,7 +389,12 @@ impl WprsServerState {
                 },
                 PointerEventKind::Press { serial, button } => {
                     debug!("button {:x} pressed at {:?}", button, event.position);
-                    let serial = self.session_mut().serial_map.insert(serial);
+                    let serial = {
+                        let session = self.session_mut();
+                        session.last_pointer_pos =
+                            Some((event.surface_id, (event.position.x, event.position.y)));
+                        session.serial_map.insert(serial)
+                    };
                     pointer.button(
                         self,
                         &ButtonEvent {
@@ -410,6 +428,25 @@ impl WprsServerState {
                     debug!(
                         "axis event: horizontal {horizontal:?}, vertical {vertical:?}, source {source:?}"
                     );
+                    let axis_delta = |a: crate::serialization::wayland::AxisScroll| -> f64 {
+                        if a.absolute != 0.0 {
+                            a.absolute
+                        } else if a.v120 != 0 {
+                            (f64::from(a.v120) / 120.0) * 15.0
+                        } else {
+                            0.0
+                        }
+                    };
+                    let dx = -axis_delta(horizontal);
+                    let dy = -axis_delta(vertical);
+                    if dx != 0.0 || dy != 0.0 {
+                        self.session_mut().record_pointer_hint(
+                            event.surface_id,
+                            (event.position.x, event.position.y),
+                            dx,
+                            dy,
+                        );
+                    }
                     pointer.axis(
                         self,
                         compositor_utils::build_axis_frame(time, horizontal, vertical, source),
@@ -2165,6 +2202,15 @@ impl WprsServerState {
     #[instrument(skip_all, level = "debug")]
     fn handle_surface_event(&mut self, surface_event: SurfaceEvent) -> Result<()> {
         let outputs = match surface_event.payload {
+            SurfaceEventPayload::BufferResyncRequested => {
+                // Clear synced shadow state unconditionally before resolving
+                // the surface so the next application commit transmits a full
+                // frame without triggering an eager retry loop if client
+                // `/dev/shm` is full.
+                self.session_mut()
+                    .clear_synced_buffer(surface_event.surface_id);
+                return Ok(());
+            },
             SurfaceEventPayload::PreferredFractionalScale(scale120) => {
                 let (Some(nonzero_scale120), Some(scale)) =
                     (NonZeroU32::new(scale120), fractional_scale_to_f64(scale120))

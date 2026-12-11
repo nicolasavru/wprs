@@ -799,9 +799,12 @@ fn test_cross_tier_encode_decode_and_shadow_diff_parity() {
                 CompressionMode::Lossless,
                 None,
                 &mut shadow,
+                None,
+                FrameHints::default(),
                 compressor,
                 |s| streaming = Some(s),
-            );
+            )
+            .dirty_tiles;
             assert!(streaming.is_some());
             assert_eq!(shadow, edited, "shadow sync mismatch for {tier:?}");
             if let Some(prev_dirty) = &ref_dirty {

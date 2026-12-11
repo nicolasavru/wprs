@@ -21,6 +21,7 @@
 //! on hot paths.
 
 use std::marker::PhantomData;
+use std::mem::MaybeUninit;
 use std::mem::size_of;
 use std::ptr::NonNull;
 use std::slice;
@@ -30,6 +31,67 @@ use static_assertions::const_assert_eq;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::scroll::STRIP_W;
 use crate::vec4u8::Vec4u8;
+
+/// Lifetime-tied read-only pointer handle shareable across worker threads.
+///
+/// One pointer wide (`size_of::<usize>()`), carrying `'a` so the handle cannot
+/// outlive the backing buffer. Can be created either from a shared slice
+/// ([`Self::from_slice`]) or derived from a [`DisjointImageMut`]
+/// ([`DisjointImageMut::as_const_buf`]) when an in-place algorithm reads and
+/// writes disjoint regions of the same mutable allocation without invalidating
+/// Stacked Borrows provenance.
+pub(crate) struct SyncConstBuf<'a, T = u8> {
+    // Safety invariant: `ptr` is derived from an allocation valid for reads
+    // across the caller's bounds for `'a` (or from a live `DisjointImageMut`
+    // whose provenance permits concurrent disjoint reads and writes).
+    ptr: *const T,
+    _marker: PhantomData<&'a [T]>,
+}
+
+impl<T> Copy for SyncConstBuf<'_, T> {}
+
+impl<T> Clone for SyncConstBuf<'_, T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+// SAFETY: `SyncConstBuf<'a, T>` exposes read-only pointer access tied to `'a`,
+// and every dereference requires the caller to uphold in-bounds and
+// data-race-freedom invariants.
+unsafe impl<T: Sync> Send for SyncConstBuf<'_, T> {}
+// SAFETY: Same as `Send`.
+unsafe impl<T: Sync> Sync for SyncConstBuf<'_, T> {}
+
+const_assert_eq!(size_of::<SyncConstBuf<'_, u8>>(), size_of::<usize>());
+
+impl<'a, T> SyncConstBuf<'a, T> {
+    /// Creates a lifetime-tied read-only pointer handle from `buf`.
+    #[inline(always)]
+    pub(crate) fn from_slice(buf: &'a [T]) -> Self {
+        Self {
+            ptr: buf.as_ptr(),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Returns the raw base pointer.
+    #[inline(always)]
+    pub(crate) fn as_ptr(self) -> *const T {
+        self.ptr
+    }
+
+    /// Returns `self.as_ptr().add(offset)`.
+    ///
+    /// # Safety
+    /// `offset` must be in bounds of the underlying allocation.
+    #[inline(always)]
+    pub(crate) unsafe fn add(self, offset: usize) -> *const T {
+        // SAFETY: Caller guarantees `offset` is in bounds of the backing allocation.
+        unsafe { self.ptr.add(offset) }
+    }
+}
 
 /// Lifetime-tied 2D mutable image handle shared across threads that write
 /// strictly disjoint regions.
@@ -92,6 +154,23 @@ impl<'a, T> DisjointImageMut<'a, T> {
         self.base.cast_const()
     }
 
+    /// Returns the raw mutable base pointer.
+    #[inline(always)]
+    pub(crate) fn as_mut_ptr(self) -> *mut T {
+        self.base
+    }
+
+    /// Derives a read-only [`SyncConstBuf`] carrying this handle's provenance
+    /// so in-place parallel blits can read and write disjoint slices of the
+    /// same allocation without invalidating Stacked Borrows tags.
+    #[inline(always)]
+    pub(crate) fn as_const_buf(self) -> SyncConstBuf<'a, T> {
+        SyncConstBuf {
+            ptr: self.base.cast_const(),
+            _marker: PhantomData,
+        }
+    }
+
     /// Returns the row stride in elements of `T`.
     #[inline(always)]
     pub(crate) fn stride(self) -> usize {
@@ -148,6 +227,18 @@ impl<'a, T> DisjointImageMut<'a, T> {
             stride: self.stride,
             width,
             height,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<'a, T> DisjointImageMut<'a, MaybeUninit<T>> {
+    /// Creates a disjoint 2D mutable handle over an uninitialized slice.
+    #[inline(always)]
+    pub(crate) fn from_uninit_slice(buf: &'a mut [MaybeUninit<T>], stride: usize) -> Self {
+        Self {
+            base: buf.as_mut_ptr(),
+            stride,
             _marker: PhantomData,
         }
     }

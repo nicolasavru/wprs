@@ -12255,3 +12255,87 @@ fn e2e_lock_screen_pauses_all_surfaces_blocks_clipboard_and_resumes_on_unlock() 
     drop(susp_buf2);
     drop(new_buf1);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_2d_copyrect_scroll_horizontal_and_hinted_diagonal() {
+    let mut h = E2eHarness::with_default_options("copyrect-2d");
+    let (w, h_px) = (768usize, 512usize);
+    let (doc_w, doc_h) = (w + 300, h_px + 300);
+    let mut doc = vec![0u8; doc_w * doc_h * 4];
+    for y in 0..doc_h {
+        for x in 0..doc_w {
+            let off = (y * doc_w + x) * 4;
+            let mut z = (x as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add((y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            z = (z ^ (z >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 27;
+            if ((z >> 40) & 3) == 0 {
+                doc[off] = (z & 0xFF) as u8;
+                doc[off + 1] = ((z >> 8) & 0xFF) as u8;
+                doc[off + 2] = ((z >> 16) & 0xFF) as u8;
+            } else {
+                doc[off] = 232u8.wrapping_sub(((x / 40 + y / 24) & 31) as u8);
+                doc[off + 1] = 236u8.wrapping_sub(((x / 24 + y / 32) & 31) as u8);
+                doc[off + 2] = 242;
+            }
+            doc[off + 3] = 0xFF;
+        }
+    }
+    let crop = |ox: usize, oy: usize| -> Vec<u8> {
+        let mut out = vec![0u8; w * h_px * 4];
+        for y in 0..h_px {
+            let s = ((oy + y) * doc_w + ox) * 4;
+            let d = y * w * 4;
+            out[d..d + w * 4].copy_from_slice(&doc[s..s + w * 4]);
+        }
+        out
+    };
+
+    let (mut ox, mut oy) = (150usize, 150usize);
+    let f0 = crop(ox, oy);
+    let (toplevel, _buf0) = map_initial_toplevel(
+        &mut h,
+        "CopyRect 2D E2E",
+        "org.wprs.e2e.copyrect",
+        Some(ClientDecoMode::ServerSide),
+        w as i32,
+        h_px as i32,
+        &f0,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, f0);
+
+    // Commit vertical scroll up, vertical scroll down, horizontal scroll left,
+    // and diagonal pan through the full `wprsd -> wire -> wprsc -> host` pipeline.
+    let mut commit_count = 1usize;
+    let mut held = Vec::new();
+    for (step, (dx, dy)) in [
+        ("vert_up", (0isize, -48isize)),
+        ("vert_up_smooth", (0, -32)),
+        ("horiz_left", (-64, 0)),
+        ("vert_down", (0, 64)),
+        ("diag_pan", (-36, -24)),
+    ] {
+        ox = (ox as isize - dx) as usize;
+        oy = (oy as isize - dy) as usize;
+        let next = crop(ox, oy);
+        commit_count += 1;
+        let buf = commit_toplevel_frame(
+            &mut h,
+            &toplevel,
+            w as i32,
+            h_px as i32,
+            (0, 0, w as i32, h_px as i32),
+            &next,
+            commit_count,
+        );
+        let snap = h.host.toplevel_buffer(0).expect("host buffer missing");
+        assert_eq!(
+            snap.pixels, next,
+            "E2E host pixel mismatch after 2D CopyRect step {step}"
+        );
+        held.push(buf);
+    }
+    assert_eq!(held.len(), 5);
+}

@@ -17,6 +17,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BinaryHeap;
+use std::ptr;
 use std::slice;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
@@ -31,6 +32,7 @@ use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::filtering::view::DisjointImageMut;
 use crate::filtering::view::ImagePointer;
 use crate::prelude::*;
+use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::RowBand;
 use crate::serialization::framing::SUBTILE_H;
 use crate::serialization::framing::SUBTILE_W;
@@ -507,6 +509,374 @@ impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for DiffAndUpdateWorker<'_, '_, 
                 self.dirty_flags,
                 self.next_sub,
             );
+        }
+    }
+}
+
+/// Finds the contiguous `sub_bands` index range `[sb_start, sb_end)` that
+/// overlaps `sr.footprint()`, returning `None` if empty or if any overlapping
+/// sub-band is not a [`ScanSubBand::RowBand2D`].
+pub(crate) fn scroll_sub_band_range_if_2d(
+    sub_bands: &[ScanSubBand],
+    sr: CopyRect,
+) -> Option<(usize, usize)> {
+    let fp = sr.footprint();
+    let sr_y0 = fp.y;
+    let sr_y1 = fp.y + fp.h;
+    let mut start = sub_bands.len();
+    let mut end = 0usize;
+    for (idx, sb) in sub_bands.iter().enumerate() {
+        let (y0, y1, is_2d) = match *sb {
+            ScanSubBand::RowBand2D { y0, y1, .. } => (y0, y1, true),
+            ScanSubBand::Strip1D { rect, .. } => (rect.y, rect.y + rect.h, false),
+        };
+        if y1 > sr_y0 && y0 < sr_y1 {
+            if !is_2d {
+                return None;
+            }
+            start = start.min(idx);
+            end = idx + 1;
+        }
+    }
+    if start < end {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+/// Fused vertical-scroll + shadow-diff helper for one `128`-px column `qx`
+/// inside one `RowBand2D` sub-band.
+///
+/// # Safety
+/// Caller must guarantee column `qx` (`[cx0, cx0 + cw)`) across `scroll_bands`
+/// is exclusively owned by this worker, `band` is a [`ScanSubBand::RowBand2D`]
+/// within `src`/`shadow` bounds, and rows are visited in overlap-safe order
+/// (`move_up` ascending, `!move_up` descending).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn diff_and_update_scroll_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
+    kernel: K,
+    src: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
+    sr_dy: isize,
+    sr_dst_y0: usize,
+    sr_dst_y1: usize,
+    move_up: bool,
+    cx0: usize,
+    cw: usize,
+    ov_x_bytes: usize,
+    ov_bytes: usize,
+    qx: usize,
+    band: &ScanSubBand,
+    dirty_flags: &[AtomicBool],
+) {
+    let ScanSubBand::RowBand2D { y0, y1, slot_base } = *band else {
+        unreachable!("scroll bands must be RowBand2D");
+    };
+    let y0 = y0 as usize;
+    let y1 = y1 as usize;
+    assert!(y1 <= src.height());
+    let cx0_bytes = cx0 * 4;
+    let band_overlaps_dst = ov_bytes > 0 && y1 > sr_dst_y0 && y0 < sr_dst_y1;
+    let mut dirty = false;
+
+    if move_up {
+        for y in y0..y1 {
+            if band_overlaps_dst && y >= sr_dst_y0 && y < sr_dst_y1 {
+                let src_y = (y as isize - sr_dy) as usize;
+                // SAFETY: `src_y > y`, `[ov_start, ov_end)` lies inside this
+                // worker's exclusive column stripe, and top-to-bottom traversal
+                // guarantees `shadow[src_y]` has not yet been overwritten.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        shadow.row_ptr(src_y, ov_x_bytes),
+                        shadow.row_ptr(y, ov_x_bytes),
+                        ov_bytes,
+                    );
+                }
+            }
+            let src_chunk = src.sub_row(y, cx0, cw);
+            // SAFETY: Created after `ptr::copy_nonoverlapping`; exclusive column stripe.
+            let dst_chunk = unsafe {
+                slice::from_raw_parts_mut(shadow.row_ptr(y, cx0_bytes).cast::<Vec4u8>(), cw)
+            };
+            if kernel.diff_and_update_row::<HAS_ALPHA>(src_chunk, dst_chunk) {
+                dirty = true;
+            }
+        }
+    } else {
+        for y in (y0..y1).rev() {
+            if band_overlaps_dst && y >= sr_dst_y0 && y < sr_dst_y1 {
+                let src_y = (y as isize - sr_dy) as usize;
+                // SAFETY: `src_y < y`, `[ov_start, ov_end)` lies inside this
+                // worker's exclusive column stripe, and bottom-to-top traversal
+                // guarantees `shadow[src_y]` has not yet been overwritten.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        shadow.row_ptr(src_y, ov_x_bytes),
+                        shadow.row_ptr(y, ov_x_bytes),
+                        ov_bytes,
+                    );
+                }
+            }
+            let src_chunk = src.sub_row(y, cx0, cw);
+            // SAFETY: Created after `ptr::copy_nonoverlapping`; exclusive column stripe.
+            let dst_chunk = unsafe {
+                slice::from_raw_parts_mut(shadow.row_ptr(y, cx0_bytes).cast::<Vec4u8>(), cw)
+            };
+            if kernel.diff_and_update_row::<HAS_ALPHA>(src_chunk, dst_chunk) {
+                dirty = true;
+            }
+        }
+    }
+
+    if dirty {
+        dirty_flags[slot_base + qx].store(true, Ordering::Relaxed);
+    }
+}
+
+/// Fused vertical-scroll + shadow-diff pass over column `qx` across all
+/// `scroll_bands` in overlap-safe row order.
+///
+/// # Safety
+/// Caller must guarantee `sr.is_pure_vertical()`, every entry in `scroll_bands`
+/// is a [`ScanSubBand::RowBand2D`] in ascending `y` order covering `sr.footprint()`,
+/// and column `qx` is exclusively owned by this worker.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn diff_and_update_scroll_column_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
+    kernel: K,
+    src: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
+    scroll_bands: &[ScanSubBand],
+    sr: CopyRect,
+    qx: usize,
+    dirty_flags: &[AtomicBool],
+) {
+    assert!(sr.is_pure_vertical());
+    let width = src.width();
+    let cx0 = qx * SUBTILE_W;
+    let cx1 = (cx0 + SUBTILE_W).min(width);
+    let cw = cx1 - cx0;
+    let sr_x0 = sr.dst_x as usize;
+    let sr_x1 = (sr.dst_x + sr.w) as usize;
+    let ov_start = cx0.max(sr_x0).min(cx1);
+    let ov_end = cx1.min(sr_x1).max(ov_start);
+    let ov_bytes = (ov_end - ov_start) * 4;
+    let ov_x_bytes = ov_start * 4;
+
+    let sr_dst_y0 = sr.dst_y as usize;
+    let sr_dst_y1 = (sr.dst_y + sr.h) as usize;
+    let move_up = sr.dst_y < sr.src_y;
+    let sr_dy = sr.dy() as isize;
+
+    if move_up {
+        for band in scroll_bands {
+            // SAFETY: Caller guarantees exclusive column ownership and ascending band order.
+            unsafe {
+                diff_and_update_scroll_band_with::<K, HAS_ALPHA>(
+                    kernel,
+                    src,
+                    shadow,
+                    sr_dy,
+                    sr_dst_y0,
+                    sr_dst_y1,
+                    true,
+                    cx0,
+                    cw,
+                    ov_x_bytes,
+                    ov_bytes,
+                    qx,
+                    band,
+                    dirty_flags,
+                );
+            }
+        }
+    } else {
+        for band in scroll_bands.iter().rev() {
+            // SAFETY: Caller guarantees exclusive column ownership and descending band order.
+            unsafe {
+                diff_and_update_scroll_band_with::<K, HAS_ALPHA>(
+                    kernel,
+                    src,
+                    shadow,
+                    sr_dy,
+                    sr_dst_y0,
+                    sr_dst_y1,
+                    false,
+                    cx0,
+                    cw,
+                    ov_x_bytes,
+                    ov_bytes,
+                    qx,
+                    band,
+                    dirty_flags,
+                );
+            }
+        }
+    }
+}
+
+/// Parallel Phase-A worker for a single pure-vertical [`CopyRect`], processing
+/// sub-bands above/below the scroll footprint row-wise and sub-bands inside the
+/// footprint by disjoint `128`-px columns in overlap-safe order.
+///
+/// # Safety
+/// Every entry in `sub_bands` must cover strictly in-bounds, pairwise-disjoint
+/// regions in `shadow`, and `scroll_sub_band_range_if_2d(sub_bands, sr)` must
+/// return `Some`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn diff_and_update_scroll_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
+    kernel: K,
+    data: BufferPointer<u8>,
+    src_img: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
+    n_qx: usize,
+    sub_bands: &[ScanSubBand],
+    sr: CopyRect,
+    dirty_flags: &[AtomicBool],
+    next_task: &AtomicUsize,
+) {
+    let (sb_start, sb_end) = scroll_sub_band_range_if_2d(sub_bands, sr).unwrap_or((0, 0));
+    let scroll_bands = &sub_bands[sb_start..sb_end];
+    let n_before = sb_start;
+    let n_after = sub_bands.len() - sb_end;
+    let total_tasks = n_qx + n_before + n_after;
+
+    loop {
+        let task = next_task.fetch_add(1, Ordering::Relaxed);
+        if task >= total_tasks {
+            break;
+        }
+        if task < n_qx {
+            // SAFETY: Each `task = qx < n_qx` is claimed once and exclusively
+            // owns column `qx` across `scroll_bands`.
+            unsafe {
+                diff_and_update_scroll_column_with::<K, HAS_ALPHA>(
+                    kernel,
+                    src_img,
+                    shadow,
+                    scroll_bands,
+                    sr,
+                    task,
+                    dirty_flags,
+                );
+            }
+        } else {
+            let rem = task - n_qx;
+            let sb_idx = if rem < n_before {
+                rem
+            } else {
+                sb_end + (rem - n_before)
+            };
+            match sub_bands[sb_idx] {
+                ScanSubBand::Strip1D { rect, slot_idx } => {
+                    // SAFETY: Non-scroll sub-bands are disjoint from `scroll_bands` and each other.
+                    if unsafe {
+                        diff_and_update_strip_with::<K, HAS_ALPHA>(kernel, src_img, shadow, rect)
+                    } {
+                        dirty_flags[slot_idx].store(true, Ordering::Relaxed);
+                    }
+                },
+                ScanSubBand::RowBand2D { y0, y1, slot_base } => {
+                    let slots = &dirty_flags[slot_base..slot_base + n_qx];
+                    // SAFETY: Non-scroll sub-bands are disjoint from `scroll_bands` and each other.
+                    unsafe {
+                        diff_and_update_row_band_2d_with::<K, HAS_ALPHA>(
+                            kernel,
+                            data,
+                            src_img,
+                            shadow,
+                            y0 as usize,
+                            y1 as usize,
+                            slots,
+                        );
+                    }
+                },
+            }
+        }
+    }
+}
+
+struct DiffAndUpdateScrollWorker<'a, 'b, 's, const HAS_ALPHA: bool> {
+    data: BufferPointer<'b, u8>,
+    src_img: ImagePointer<'b, Vec4u8>,
+    shadow: DisjointImageMut<'s, u8>,
+    n_qx: usize,
+    sub_bands: &'a [ScanSubBand],
+    sr: CopyRect,
+    dirty_flags: &'a [AtomicBool],
+    next_task: &'a AtomicUsize,
+}
+
+impl<const HAS_ALPHA: bool> UnsafeWithRowKernel
+    for DiffAndUpdateScrollWorker<'_, '_, '_, HAS_ALPHA>
+{
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        // SAFETY: Caller of `diff_and_update_scroll_worker` upholds all
+        // `diff_and_update_scroll_worker_with` invariants.
+        unsafe {
+            diff_and_update_scroll_worker_with::<K, HAS_ALPHA>(
+                kernel,
+                self.data,
+                self.src_img,
+                self.shadow,
+                self.n_qx,
+                self.sub_bands,
+                self.sr,
+                self.dirty_flags,
+                self.next_task,
+            );
+        }
+    }
+}
+
+/// Dispatches the fused vertical-scroll Phase-A shadow-diff worker under `tier`.
+///
+/// # Safety
+/// Caller must uphold [`diff_and_update_scroll_worker_with`] invariants.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn diff_and_update_scroll_worker(
+    tier: arch::Tier,
+    has_alpha: bool,
+    data: BufferPointer<u8>,
+    src_img: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
+    n_qx: usize,
+    sub_bands: &[ScanSubBand],
+    sr: CopyRect,
+    dirty_flags: &[AtomicBool],
+    next_task: &AtomicUsize,
+) {
+    // SAFETY: Caller upholds `diff_and_update_scroll_worker_with` invariants.
+    unsafe {
+        if has_alpha {
+            tier.dispatch_unsafe(DiffAndUpdateScrollWorker::<true> {
+                data,
+                src_img,
+                shadow,
+                n_qx,
+                sub_bands,
+                sr,
+                dirty_flags,
+                next_task,
+            });
+        } else {
+            tier.dispatch_unsafe(DiffAndUpdateScrollWorker::<false> {
+                data,
+                src_img,
+                shadow,
+                n_qx,
+                sub_bands,
+                sr,
+                dirty_flags,
+                next_task,
+            });
         }
     }
 }

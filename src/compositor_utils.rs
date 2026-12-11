@@ -46,6 +46,7 @@ use smithay::wayland::shm::BufferData;
 
 use crate::buffer_pointer::BufferPointer;
 use crate::constants;
+use crate::filtering::TranslationHint;
 use crate::prelude::*;
 use crate::serialization::geometry::Rectangle as SerRectangle;
 use crate::serialization::wayland::AxisScroll;
@@ -689,6 +690,88 @@ pub fn damage_to_buffer_rects(
         })
         .map(SerRectangle::from_smithay)
         .collect()
+}
+
+/// Converts a surface-local logical pointer focus and suggested content
+/// translation delta (`dst = src + delta`) into buffer-pixel coordinates using
+/// `buffer_scale`, `buffer_transform`, and optional `wp_viewport`.
+pub fn surface_translation_hint_to_buffer(
+    focus_logical: Option<(f64, f64)>,
+    delta_logical: (f64, f64),
+    buffer_scale: i32,
+    transform: Transform,
+    viewport_state: Option<&ViewportState>,
+    buffer_size: (i32, i32),
+) -> Option<TranslationHint> {
+    if buffer_size.0 <= 0
+        || buffer_size.1 <= 0
+        || !delta_logical.0.is_finite()
+        || !delta_logical.1.is_finite()
+    {
+        return None;
+    }
+    let src = viewport_state.and_then(|vp| vp.src);
+    let dst = viewport_state.and_then(|vp| vp.dst);
+    let scale = f64::from(buffer_scale.max(1));
+
+    let oriented_size: Size<i32, BufferCoords> = transform.transform_size(Size::from(buffer_size));
+    let area_w = f64::from(oriented_size.w);
+    let area_h = f64::from(oriented_size.h);
+    let (src_px_w, src_px_h, off_px_x, off_px_y) = match src {
+        Some(src) => (
+            src.size.w * scale,
+            src.size.h * scale,
+            src.loc.x * scale,
+            src.loc.y * scale,
+        ),
+        None => (area_w, area_h, 0.0, 0.0),
+    };
+    let (scale_w, scale_h) = match dst {
+        Some(dst) if dst.w > 0 && dst.h > 0 => {
+            (src_px_w / f64::from(dst.w), src_px_h / f64::from(dst.h))
+        },
+        _ => (scale, scale),
+    };
+
+    let inv = transform.invert();
+    let oriented_f64 = oriented_size.to_f64();
+    // Map points via `transform_rect_in` (zero-size rect) so `Flipped90` and
+    // `Flipped270` stay consistent with `surface_damage_to_buffer`.
+    let map_pt = |x: f64, y: f64| -> Point<f64, BufferCoords> {
+        inv.transform_rect_in(
+            Rectangle::<f64, BufferCoords>::new((x, y).into(), (0.0, 0.0).into()),
+            &oriented_f64,
+        )
+        .loc
+    };
+    let origin = map_pt(0.0, 0.0);
+    let shifted = map_pt(delta_logical.0 * scale_w, delta_logical.1 * scale_h);
+    let dx = (shifted.x - origin.x)
+        .round()
+        .clamp(f64::from(-buffer_size.0), f64::from(buffer_size.0)) as i32;
+    let dy = (shifted.y - origin.y)
+        .round()
+        .clamp(f64::from(-buffer_size.1), f64::from(buffer_size.1)) as i32;
+    if dx == 0 && dy == 0 {
+        return None;
+    }
+
+    let focus_px = focus_logical.and_then(|(lx, ly)| {
+        if !lx.is_finite() || !ly.is_finite() {
+            return None;
+        }
+        let px = (lx * scale_w + off_px_x).clamp(0.0, (area_w - 1.0).max(0.0));
+        let py = (ly * scale_h + off_px_y).clamp(0.0, (area_h - 1.0).max(0.0));
+        let raw = map_pt(px, py);
+        let fx = raw.x.round().clamp(0.0, f64::from(buffer_size.0 - 1)) as u32;
+        let fy = raw.y.round().clamp(0.0, f64::from(buffer_size.1 - 1)) as u32;
+        Some((fx, fy))
+    });
+
+    Some(TranslationHint {
+        focus_px,
+        delta_px: Some((dx, dy)),
+    })
 }
 
 /// Builds a Smithay [`AxisFrame`] from normalized horizontal and vertical

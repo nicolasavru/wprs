@@ -40,6 +40,7 @@ use crate::serialization::framing::AlphaChannel;
 use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::framing::CompressedTiles;
+use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::EncodedBytes;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::MAX_FRAME_TILES;
@@ -47,6 +48,7 @@ use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TilePayload;
 use crate::serialization::framing::TileRect;
 use crate::serialization::framing::packed_palette_indices_len;
+use crate::serialization::framing::validate_copy_rects;
 use crate::serialization::framing::validate_split_rects;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
@@ -737,6 +739,12 @@ impl ValidatedTileStream {
             .context(loc!(), "pixel count overflow")?;
         let width = header.metadata.width as u32;
         let height = header.metadata.height as u32;
+        if !header.copy_rects.is_empty() {
+            if !header.incremental {
+                bail!("non-incremental frame cannot carry CopyRects");
+            }
+            validate_copy_rects(&header.copy_rects, width, height).location(loc!())?;
+        }
         let max_tiles = (u64::from(width) * u64::from(height)).min(MAX_FRAME_TILES as u64);
         if header.tile_rects.len() as u64 > max_tiles {
             bail!(
@@ -763,6 +771,10 @@ impl ValidatedTileStream {
             .header
             .incremental
             .then_some(self.stream.header.tile_rects.as_slice())
+    }
+
+    pub fn copy_rects(&self) -> &[CopyRect] {
+        &self.stream.header.copy_rects
     }
 }
 

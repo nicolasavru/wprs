@@ -414,9 +414,10 @@ impl WprsServerState {
 
         // Remove the existing shadow buffer before reading `wl_shm` so a
         // `BadMap` or validation failure never leaves a half-updated shadow
-        // behind.
+        // behind. Consume any pending advisory pointer hint on every commit so
+        // stale hints never leak to future frames.
         let surface_id = surface_state.id;
-        let prev_synced = self.session_mut().take_synced_buffer(surface_id);
+        let (prev_synced, pending_hint) = self.session_mut().take_buffer_encode_inputs(surface_id);
         let compression_mode = self.session_ref().compression_mode;
         let mut raw_buffer_sent = false;
         let writer = self.serializer.writer();
@@ -462,7 +463,22 @@ impl WprsServerState {
                                 metadata.height,
                             ),
                         };
-                        let dirty_tiles = filtering::filter_and_compress_incremental_streaming(
+                        let frame_hints = filtering::FrameHints {
+                            translation: pending_hint.and_then(|hint| {
+                                compositor_utils::surface_translation_hint_to_buffer(
+                                    hint.focus_logical,
+                                    hint.delta_logical,
+                                    surface_state.buffer_scale,
+                                    surface_state
+                                        .buffer_transform
+                                        .unwrap_or(Transform::Normal)
+                                        .into_smithay(),
+                                    surface_state.viewport_state.as_ref(),
+                                    (metadata.width, metadata.height),
+                                )
+                            }),
+                        };
+                        let diff = filtering::filter_and_compress_incremental_streaming_with_hints(
                             data,
                             surface_state.client,
                             surface_id,
@@ -470,6 +486,8 @@ impl WprsServerState {
                             compression_mode,
                             scan_bands.as_deref(),
                             &mut synced.pixels,
+                            Some(&mut synced.last_copy_rects),
+                            frame_hints,
                             compressor,
                             |mut raw_buffer_to_send| {
                                 raw_buffer_to_send.header.frame_seq =
@@ -478,20 +496,18 @@ impl WprsServerState {
                                 writer.send(SendType::RawBuffer(raw_buffer_to_send));
                             },
                         );
-                        if dirty_tiles.is_empty() {
+                        if diff.is_unchanged() {
                             return Ok(InnerOutcome::Unchanged { synced });
                         }
-                        let damage =
-                            (dirty_tiles.len() < constants::SENT_DAMAGE_LIMIT).then(|| {
-                                dirty_tiles
-                                    .into_iter()
-                                    .map(|r| {
-                                        Rectangle::new(
-                                            r.x as i32, r.y as i32, r.w as i32, r.h as i32,
-                                        )
-                                    })
-                                    .collect()
-                            });
+                        let total_damage = diff.copy_rects.len() + diff.dirty_tiles.len();
+                        let damage = (total_damage < constants::SENT_DAMAGE_LIMIT).then(|| {
+                            let mut rects = Vec::with_capacity(total_damage);
+                            rects.extend(diff.copy_rects.iter().map(|cr| cr.dst_damage_rect()));
+                            rects.extend(diff.dirty_tiles.into_iter().map(|r| {
+                                Rectangle::new(r.x as i32, r.y as i32, r.w as i32, r.h as i32)
+                            }));
+                            rects
+                        });
                         Ok(InnerOutcome::Sent {
                             synced,
                             metadata,
@@ -516,7 +532,11 @@ impl WprsServerState {
                             },
                         );
                         Ok(InnerOutcome::Sent {
-                            synced: SyncedSurfaceBuffer { metadata, pixels },
+                            synced: SyncedSurfaceBuffer {
+                                metadata,
+                                pixels,
+                                last_copy_rects: filtering::LastCopyRects::EMPTY,
+                            },
                             metadata,
                             damage: None,
                         })

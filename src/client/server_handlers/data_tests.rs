@@ -6961,6 +6961,7 @@ fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
                     surface: surface_id,
                     metadata: meta,
                     incremental: false,
+                    copy_rects: Vec::new(),
                     tile_rects: vec![TileRect {
                         x: 0,
                         y: 0,
@@ -14792,6 +14793,7 @@ fn test_wprsc_frame_ack_on_raw_buffer() {
                     format: BufferFormat::Argb8888,
                 },
                 incremental: false,
+                copy_rects: Vec::new(),
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,

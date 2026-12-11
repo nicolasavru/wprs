@@ -39,6 +39,50 @@ fn assert_visible_eq(got: &[u8], expected: &[u8], width: usize, height: usize, s
     }
 }
 
+fn copy_slot_region_test(
+    src: &[u8],
+    dst: &mut [u8],
+    byte_len: usize,
+    stride: usize,
+    region: SlotCopyRegion<'_>,
+) -> usize {
+    match region {
+        SlotCopyRegion::Full => {
+            dst[..byte_len].copy_from_slice(&src[..byte_len]);
+            byte_len
+        },
+        SlotCopyRegion::Rects(rects) => {
+            let mut bytes_copied = 0;
+            for &rect in rects {
+                let x_bytes = rect.x as usize * 4;
+                let row_bytes = rect.w as usize * 4;
+                let y0 = rect.y as usize;
+                for ry in 0..rect.h as usize {
+                    let off = (y0 + ry) * stride + x_bytes;
+                    dst[off..off + row_bytes].copy_from_slice(&src[off..off + row_bytes]);
+                }
+                bytes_copied += rect.h as usize * row_bytes;
+            }
+            bytes_copied
+        },
+        SlotCopyRegion::CopyRects(copy_rects) => {
+            let mut bytes_copied = 0;
+            for &cr in copy_rects {
+                let sx = cr.src_x as usize * 4;
+                let dx = cr.dst_x as usize * 4;
+                let row_bytes = cr.w as usize * 4;
+                for ry in 0..cr.h as usize {
+                    let s = (cr.src_y as usize + ry) * stride + sx;
+                    let d = (cr.dst_y as usize + ry) * stride + dx;
+                    dst[d..d + row_bytes].copy_from_slice(&src[s..s + row_bytes]);
+                }
+                bytes_copied += cr.h as usize * row_bytes;
+            }
+            bytes_copied
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_remote_frame(
     active: &mut usize,
@@ -47,16 +91,22 @@ fn apply_remote_frame(
     released: &[bool],
     frame: &[u8],
     incremental_rects: Option<&[TileRect]>,
+    copy_rects: &[CopyRect],
+    width: u32,
+    height: u32,
     stride: usize,
 ) -> (usize, Option<bool>) {
     let byte_len = frame.len();
     let mut copied = 0usize;
     let mut alloc_held = None;
-    prepare_remote_swapchain(
+    let reused_active = prepare_remote_swapchain(
         slots,
         active,
         back,
+        width,
+        height,
         incremental_rects,
+        copy_rects,
         |_, &idx| released.get(idx).copied().unwrap_or(true),
         |slots, back_held| {
             alloc_held = Some(back_held);
@@ -66,10 +116,13 @@ fn apply_remote_frame(
         },
         |slots, &src_idx, &dst_idx, region| {
             let src = slots[src_idx].clone();
-            copied = copy_slot_region_direct(&src, &mut slots[dst_idx], byte_len, stride, region);
+            copied += copy_slot_region_test(&src, &mut slots[dst_idx], byte_len, stride, region);
         },
     )
     .unwrap();
+    if reused_active && !copy_rects.is_empty() {
+        filtering::apply_copy_rects_in_place(&mut slots[*active], stride, copy_rects);
+    }
     match incremental_rects {
         Some(rects) => {
             for &rect in rects {
@@ -118,6 +171,9 @@ fn test_remote_buffer_swapchain_2d_rect_sync() {
         &[true],
         &frame,
         Some(&[q_left]),
+        &[],
+        width as u32,
+        height as u32,
         stride,
     );
     assert_eq!((active, slots.len(), copied, alloc), (0, 1, 0, None));
@@ -134,6 +190,9 @@ fn test_remote_buffer_swapchain_2d_rect_sync() {
         &[false],
         &frame,
         Some(&[q_left]),
+        &[],
+        width as u32,
+        height as u32,
         stride,
     );
     assert_eq!(
@@ -154,6 +213,9 @@ fn test_remote_buffer_swapchain_2d_rect_sync() {
         &[true, false],
         &frame,
         Some(&[q_right_same_band]),
+        &[],
+        width as u32,
+        height as u32,
         stride,
     );
     assert_eq!(
@@ -172,6 +234,9 @@ fn test_remote_buffer_swapchain_2d_rect_sync() {
         &[false, true],
         &frame,
         Some(&[q_right_same_band]),
+        &[],
+        width as u32,
+        height as u32,
         stride,
     );
     assert_eq!((active, slots.len(), copied, alloc), (1, 2, 0, None));
@@ -188,6 +253,9 @@ fn test_remote_buffer_swapchain_2d_rect_sync() {
         &[false, true],
         &frame,
         Some(&[q_left]),
+        &[],
+        width as u32,
+        height as u32,
         stride,
     );
     assert_eq!((active, slots.len(), copied, alloc), (1, 2, 0, None));
@@ -202,6 +270,9 @@ fn test_remote_buffer_swapchain_2d_rect_sync() {
         &[true, false],
         &frame,
         Some(&[q_parent_left]),
+        &[],
+        width as u32,
+        height as u32,
         stride,
     );
     assert_eq!(
@@ -220,11 +291,76 @@ fn test_remote_buffer_swapchain_2d_rect_sync() {
         &[false, true],
         &full_frame,
         None,
+        &[],
+        width as u32,
+        height as u32,
         stride,
     );
     assert_eq!((active, slots.len(), copied, alloc), (1, 2, 0, None));
     assert_eq!(back, Some((0, None)));
     assert_visible_eq(&slots[active], &full_frame, width, height, stride);
+
+    // 7. Cross-slot 2D multi-CopyRect swap with `prev_history == None` copies
+    // only `rects_complement` + `CopyRects` (never the overwritten dsts twice),
+    // and keeps subsequent swaps exact.
+    frame = full_frame;
+    let cr_vert = CopyRect {
+        src_x: 0,
+        src_y: 48,
+        dst_x: 0,
+        dst_y: 0,
+        w: 240,
+        h: 336,
+    };
+    let cr_horiz = CopyRect {
+        src_x: 300,
+        src_y: 0,
+        dst_x: 260,
+        dst_y: 0,
+        w: 212,
+        h: 384,
+    };
+    filtering::apply_copy_rects_in_place(&mut frame, stride, &[cr_vert, cr_horiz]);
+    let exposed_bottom = tr(0, 336, 240, 48);
+    let exposed_right = tr(472, 0, 40, 384);
+    patch(&mut frame, 11, &[exposed_bottom, exposed_right]);
+    let (copied, alloc) = apply_remote_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[true, false],
+        &frame,
+        Some(&[exposed_bottom, exposed_right]),
+        &[cr_vert, cr_horiz],
+        width as u32,
+        height as u32,
+        stride,
+    );
+    assert_eq!((active, slots.len(), alloc), (0, 2, None));
+    assert!(
+        copied < byte_len,
+        "must skip exposed dirty tiles on cross-slot copy"
+    );
+    assert_visible_eq(&slots[active], &frame, width, height, stride);
+
+    // Next frame swaps back to Slot B with a small tile edit: stale CopyRect
+    // dsts recorded in history must sync back to Slot B cleanly.
+    let small_edit = tr(0, 0, 64, 64);
+    patch(&mut frame, 12, &[small_edit]);
+    apply_remote_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[false, true],
+        &frame,
+        Some(&[small_edit]),
+        &[],
+        width as u32,
+        height as u32,
+        stride,
+    );
+    assert_eq!(active, 1);
+    assert_visible_eq(&slots[active], &frame, width, height, stride);
 }
 
 #[test]

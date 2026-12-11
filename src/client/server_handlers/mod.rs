@@ -42,6 +42,8 @@ use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::framing::CompressedTileStream;
+use crate::serialization::wayland::SurfaceEvent;
+use crate::serialization::wayland::SurfaceEventPayload;
 
 impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
@@ -96,25 +98,37 @@ impl WprsClientState {
                 .location(loc!())?;
 
             let canvas = remote_surface
-                .prepare_buffer_canvas(metadata, validated.incremental_tile_rects(), &mut self.pool)
+                .prepare_buffer_canvas(
+                    metadata,
+                    validated.incremental_tile_rects(),
+                    validated.copy_rects(),
+                    &mut self.pool,
+                    &mut self.decompressor,
+                )
                 .location(loc!())?;
             filtering::decompress_and_unfilter_streaming(validated, &mut self.decompressor, canvas)
                 .location(loc!())
         })();
 
-        self.serializer
-            .writer()
-            .send(SendType::Object(Event::FrameAck { seq: frame_seq }));
-
-        if let Err(err) = decode_res {
+        if decode_res.is_err() {
             if let Some(client) = self.remote_display.clients.get_mut(&client_id)
                 && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
             {
                 remote_surface.drop_buffer();
             }
-            return Err(err);
+            self.serializer
+                .writer()
+                .send(SendType::Object(Event::Surface(SurfaceEvent {
+                    surface_id,
+                    payload: SurfaceEventPayload::BufferResyncRequested,
+                })));
         }
-        Ok(())
+
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::FrameAck { seq: frame_seq }));
+
+        decode_res
     }
 
     #[instrument(skip(self), level = "debug")]

@@ -342,12 +342,36 @@ impl ServerHeartbeatState {
     }
 }
 
-/// Last synced buffer metadata and shadow pixel copy retained per surface for
-/// the active `wprsc` connection so incremental commits can skip unchanged
-/// `128x128` quadrants and frames.
+/// Last synced buffer metadata, shadow pixel copy, and remembered copy rects
+/// retained per surface for the active `wprsc` connection so incremental
+/// commits can skip unchanged `128x128` quadrants and frames.
 pub struct SyncedSurfaceBuffer {
     pub metadata: BufferMetadata,
     pub pixels: Vec<u8>,
+    pub last_copy_rects: crate::filtering::LastCopyRects,
+}
+
+/// Per-surface advisory logical pointer scroll/drag translation hint
+/// accumulated between Wayland commits and consumed on the next buffer encode.
+#[derive(Debug, Copy, Clone, Default)]
+pub(crate) struct PendingPointerHint {
+    pub(crate) focus_logical: Option<(f64, f64)>,
+    pub(crate) delta_logical: (f64, f64),
+}
+
+impl PendingPointerHint {
+    #[inline]
+    pub(crate) fn record(&mut self, focus: (f64, f64), dx: f64, dy: f64) {
+        if focus.0.is_finite() && focus.1.is_finite() {
+            self.focus_logical = Some(focus);
+        }
+        if dx.is_finite() {
+            self.delta_logical.0 += dx;
+        }
+        if dy.is_finite() {
+            self.delta_logical.1 += dy;
+        }
+    }
 }
 
 /// Per-surface state scoped to the active `wprsc` connection.
@@ -357,6 +381,9 @@ pub(crate) struct SessionSurfaceState {
     /// so `commit_impl` can diff incremental updates and skip unchanged
     /// quadrants/frames.
     pub(crate) synced_buffer: Option<SyncedSurfaceBuffer>,
+    /// Advisory logical pointer scroll/drag hint queued between pointer events
+    /// and the next `wl_surface.commit` buffer encode.
+    pub(crate) pending_pointer_hint: Option<PendingPointerHint>,
     /// Whether the active `wprsc` has received at least one `Commit` under
     /// this surface's active shell role, so pre-commit toplevel, decoration,
     /// and reposition requests are buffered into `SurfaceState` instead of
@@ -380,6 +407,7 @@ impl SessionSurfaceState {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.synced_buffer.is_none()
+            && self.pending_pointer_hint.is_none()
             && !self.committed
             && self.held_frame_callbacks.is_none()
             && self.preferred_fractional_scale.is_none()
@@ -471,12 +499,29 @@ impl ClientSession {
         Some(value)
     }
 
-    pub(crate) fn take_synced_buffer(
+    pub(crate) fn take_buffer_encode_inputs(
         &mut self,
         surface_id: WlSurfaceId,
-    ) -> Option<SyncedSurfaceBuffer> {
-        self.clear_surface_field(surface_id, |s| s.synced_buffer.take())
-            .flatten()
+    ) -> (Option<SyncedSurfaceBuffer>, Option<PendingPointerHint>) {
+        self.clear_surface_field(surface_id, |s| {
+            (s.synced_buffer.take(), s.pending_pointer_hint.take())
+        })
+        .unwrap_or((None, None))
+    }
+
+    pub(crate) fn record_pointer_hint(
+        &mut self,
+        surface_id: WlSurfaceId,
+        focus: (f64, f64),
+        dx: f64,
+        dy: f64,
+    ) {
+        self.surfaces
+            .entry(surface_id)
+            .or_default()
+            .pending_pointer_hint
+            .get_or_insert_default()
+            .record(focus, dx, dy);
     }
 
     pub(crate) fn set_synced_buffer(
@@ -490,6 +535,7 @@ impl ClientSession {
     pub(crate) fn clear_synced_buffer(&mut self, surface_id: WlSurfaceId) {
         self.clear_surface_field(surface_id, |s| {
             s.synced_buffer = None;
+            s.pending_pointer_hint = None;
         });
     }
 

@@ -27,9 +27,14 @@ use crate::filtering::ensure_len;
 use crate::filtering::palette::TextSafeClass;
 use crate::filtering::phase_a::BaseScanEntry;
 use crate::filtering::phase_a::copy_rect_to_shadow;
+use crate::filtering::phase_a::diff_and_update_scroll_worker;
 use crate::filtering::phase_a::diff_and_update_worker;
 use crate::filtering::phase_a::plan_incremental_scan;
+use crate::filtering::phase_a::scroll_sub_band_range_if_2d;
 use crate::filtering::phase_a::tile_quadrants;
+use crate::filtering::scroll;
+use crate::filtering::scroll::FrameHints;
+use crate::filtering::scroll::LastCopyRects;
 use crate::filtering::view::DisjointImageMut;
 use crate::filtering::view::ImagePointer;
 use crate::prelude::*;
@@ -38,6 +43,7 @@ use crate::serialization::framing::AlphaChannel;
 use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressedTiles;
 use crate::serialization::framing::CompressionMode;
+use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::EncodedBytes;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::LeafPayload;
@@ -539,6 +545,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
         surface,
         metadata,
         incremental: false,
+        copy_rects: Vec::new(),
         tile_rects,
     };
     on_stream_ready(StreamingCompressedTiles {
@@ -627,6 +634,23 @@ pub fn filter_and_compress_full_streaming(
     );
 }
 
+/// Outcome of an incremental shadow diff, optional 2D copy-rect blits, and
+/// dirty-tile encode.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct IncrementalFrameResult {
+    pub copy_rects: Vec<CopyRect>,
+    pub dirty_tiles: Vec<TileRect>,
+}
+
+impl IncrementalFrameResult {
+    /// Returns `true` when neither copy-rect blits nor any dirty tile were
+    /// emitted.
+    #[inline]
+    pub fn is_unchanged(&self) -> bool {
+        self.copy_rects.is_empty() && self.dirty_tiles.is_empty()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
     tier: arch::Tier,
@@ -637,9 +661,11 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
     mode: CompressionMode,
     bands: Option<&[RowBand]>,
     shadow: &mut [u8],
+    last_copy_rects: Option<&mut LastCopyRects>,
+    hints: FrameHints,
     compressor: &mut ShardingCompressor,
     on_stream_ready: impl FnOnce(StreamingCompressedTiles),
-) -> Vec<TileRect> {
+) -> IncrementalFrameResult {
     assert!(data.len().is_multiple_of(4));
     let total_pixels = metadata
         .validate()
@@ -653,8 +679,20 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
     let (sub_bands, base_entries, total_slots) =
         plan_incremental_scan(&metadata, bands).expect("server generated invalid row bands");
     if sub_bands.is_empty() {
-        return Vec::new();
+        return IncrementalFrameResult {
+            copy_rects: Vec::new(),
+            dirty_tiles: Vec::new(),
+        };
     }
+
+    let copy_rects = scroll::detect_copy_rects_with_last_and_hints(
+        data,
+        &shadow[..byte_len],
+        metadata,
+        bands,
+        last_copy_rects.as_deref(),
+        hints,
+    );
 
     let width = metadata.width as usize;
     let height = metadata.height as usize;
@@ -668,8 +706,47 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
     let aos = unsafe { data.cast::<Vec4u8>() };
     let src_img = ImagePointer::new(aos, width, height, stride_px);
 
-    // Phase A: parallel linear horizontal-band dirty scan + shadow update.
-    {
+    // Phase A: fuse single pure-vertical CopyRect into column-wise shadow
+    // scroll + diff, or replay general/multi-pane CopyRects into `shadow`
+    // before running the row-band diff worker.
+    let fused_vert = match copy_rects.as_slice() {
+        [sr] if sr.is_pure_vertical() && scroll_sub_band_range_if_2d(&sub_bands, *sr).is_some() => {
+            Some(*sr)
+        },
+        _ => None,
+    };
+    if let Some(sr) = fused_vert {
+        let shadow_rows = DisjointImageMut::from_slice(&mut shadow[..byte_len], stride);
+        let (sb_start, sb_end) = scroll_sub_band_range_if_2d(&sub_bands, sr).unwrap();
+        let total_tasks = n_qx + sb_start + (n_sub - sb_end);
+        let next_task = AtomicUsize::new(0);
+        compressor.pool.execute(total_tasks, |_| {
+            // SAFETY: `scroll_sub_band_range_if_2d` verified all scroll sub-bands
+            // are `RowBand2D` and all remaining sub-bands are pairwise disjoint.
+            unsafe {
+                diff_and_update_scroll_worker(
+                    tier,
+                    has_alpha,
+                    data,
+                    src_img,
+                    shadow_rows,
+                    n_qx,
+                    &sub_bands,
+                    sr,
+                    &dirty_flags,
+                    &next_task,
+                );
+            }
+        });
+    } else {
+        if !copy_rects.is_empty() {
+            scroll::apply_copy_rects_in_place_pool(
+                &mut shadow[..byte_len],
+                stride,
+                &copy_rects,
+                &mut compressor.pool,
+            );
+        }
         let shadow_rows = DisjointImageMut::from_slice(&mut shadow[..byte_len], stride);
         let next_sub = AtomicUsize::new(0);
         compressor.pool.execute(n_sub, |_| {
@@ -727,8 +804,19 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
         }
     }
 
-    if dirty_tiles.is_empty() {
-        return dirty_tiles;
+    if let Some(last) = last_copy_rects {
+        if !copy_rects.is_empty() {
+            last.set(&copy_rects, metadata.width as u32, metadata.height as u32);
+        } else if !dirty_tiles.is_empty() {
+            last.clear();
+        }
+    }
+
+    if copy_rects.is_empty() && dirty_tiles.is_empty() {
+        return IncrementalFrameResult {
+            copy_rects,
+            dirty_tiles,
+        };
     }
 
     // Phase B: stream dirty tiles encoded directly from the updated `shadow`
@@ -741,6 +829,7 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
         surface,
         metadata,
         incremental: true,
+        copy_rects: copy_rects.clone(),
         tile_rects: dirty_tiles.clone(),
     };
     on_stream_ready(StreamingCompressedTiles {
@@ -748,48 +837,90 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
         tiles: tiles_rx,
     });
 
-    let shadow_ptr = shadow.as_ptr().cast::<Vec4u8>();
-    // SAFETY: `shadow` has length `>= total_pixels * 4`, Phase A workers have
-    // joined, and `Vec4u8` is `repr(C, packed)` with alignment 1.
-    let shadow_aos = unsafe { BufferPointer::new(&shadow_ptr, total_pixels) };
-    let shadow_img = ImagePointer::new(shadow_aos, width, height, stride_px);
-    let next_tile = AtomicUsize::new(0);
-    compressor.pool.execute(n_tiles, |state| {
-        loop {
-            let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
-            if tile_idx >= n_tiles {
-                break;
-            }
-            let rect = dirty_tiles[tile_idx];
-            let payload = if has_alpha {
-                filter_tile::<true>(tier, shadow_img, rect, mode, state)
-            } else {
-                filter_tile::<false>(tier, shadow_img, rect, mode, state)
-            };
+    if n_tiles > 0 {
+        let shadow_ptr = shadow.as_ptr().cast::<Vec4u8>();
+        // SAFETY: `shadow` has length `>= total_pixels * 4`, Phase A workers have
+        // joined, and `Vec4u8` is `repr(C, packed)` with alignment 1.
+        let shadow_aos = unsafe { BufferPointer::new(&shadow_ptr, total_pixels) };
+        let shadow_img = ImagePointer::new(shadow_aos, width, height, stride_px);
+        let next_tile = AtomicUsize::new(0);
+        compressor.pool.execute(n_tiles, |state| {
+            loop {
+                let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
+                if tile_idx >= n_tiles {
+                    break;
+                }
+                let rect = dirty_tiles[tile_idx];
+                let payload = if has_alpha {
+                    filter_tile::<true>(tier, shadow_img, rect, mode, state)
+                } else {
+                    filter_tile::<false>(tier, shadow_img, rect, mode, state)
+                };
 
-            if tiles_tx
-                .send(CompressedTile {
-                    tile_idx: tile_idx as u32,
-                    payload,
-                })
-                .is_err()
-            {
-                break;
+                if tiles_tx
+                    .send(CompressedTile {
+                        tile_idx: tile_idx as u32,
+                        payload,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
-        }
-    });
+        });
+    }
 
-    dirty_tiles
+    IncrementalFrameResult {
+        copy_rects,
+        dirty_tiles,
+    }
 }
 
 /// Diffs `data` against `shadow` across `bands` (or the full frame when `bands`
-/// is `None`), updates `shadow` for every changed `128x128` quadrant or
-/// `< 8`-row 1D strip, and streams only the dirty tiles (`incremental = true`)
-/// from `shadow`.
+/// is `None`), optionally detects and applies 2D [`CopyRect`] blits using
+/// optional per-surface `last_copy_rects` memory and advisory pixel-space
+/// `hints`, updates `shadow` for every changed `128x128` quadrant or `< 8`-row
+/// 1D strip, and streams only the dirty tiles (`incremental = true`) from
+/// `shadow`.
 ///
-/// Returns the transmitted dirty [`TileRect`]s in deterministic raster order.
-/// When no pixels changed, returns an empty `Vec` without invoking
-/// `on_stream_ready`.
+/// Returns the emitted [`CopyRect`]s and transmitted dirty [`TileRect`]s in
+/// deterministic raster order. When no pixels changed, returns an unchanged
+/// result without invoking `on_stream_ready`.
+#[instrument(skip_all, level = "debug")]
+#[allow(clippy::too_many_arguments)]
+pub fn filter_and_compress_incremental_streaming_with_hints(
+    data: BufferPointer<u8>,
+    client: ClientId,
+    surface: WlSurfaceId,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    bands: Option<&[RowBand]>,
+    shadow: &mut [u8],
+    last_copy_rects: Option<&mut LastCopyRects>,
+    hints: FrameHints,
+    compressor: &mut ShardingCompressor,
+    on_stream_ready: impl FnOnce(StreamingCompressedTiles),
+) -> IncrementalFrameResult {
+    filter_and_compress_incremental_streaming_with_tier(
+        arch::Tier::detect(),
+        data,
+        client,
+        surface,
+        metadata,
+        mode,
+        bands,
+        shadow,
+        last_copy_rects,
+        hints,
+        compressor,
+        on_stream_ready,
+    )
+}
+
+/// Diffs `data` against `shadow` across `bands` (or the full frame when `bands`
+/// is `None`), optionally detects and applies 2D [`CopyRect`] blits, updates
+/// `shadow` for every changed `128x128` quadrant or `< 8`-row 1D strip, and
+/// streams only the dirty tiles (`incremental = true`) from `shadow`.
 #[instrument(skip_all, level = "debug")]
 #[allow(clippy::too_many_arguments)]
 pub fn filter_and_compress_incremental_streaming(
@@ -802,9 +933,8 @@ pub fn filter_and_compress_incremental_streaming(
     shadow: &mut [u8],
     compressor: &mut ShardingCompressor,
     on_stream_ready: impl FnOnce(StreamingCompressedTiles),
-) -> Vec<TileRect> {
-    filter_and_compress_incremental_streaming_with_tier(
-        arch::Tier::detect(),
+) -> IncrementalFrameResult {
+    filter_and_compress_incremental_streaming_with_hints(
         data,
         client,
         surface,
@@ -812,6 +942,8 @@ pub fn filter_and_compress_incremental_streaming(
         mode,
         bands,
         shadow,
+        None,
+        FrameHints::default(),
         compressor,
         on_stream_ready,
     )

@@ -517,3 +517,274 @@ fn test_detect_copy_rects_vertical_horizontal_diagonal_and_multipane() {
         true,
     );
 }
+
+fn roundtrip_tile_stream(
+    st: crate::serialization::framing::StreamingCompressedTiles,
+) -> (ValidatedTileStream, usize) {
+    use crate::serialization::framing::CompressedTileStream;
+
+    let mut wire = Vec::new();
+    st.framed_write(&mut wire).unwrap();
+    let wire_len = wire.len();
+    let mut rx = None;
+    CompressedTileStream::read_from_stream(&mut wire.as_slice(), |s| {
+        rx = Some(s);
+        Ok(())
+    })
+    .unwrap();
+    (ValidatedTileStream::new(rx.unwrap()).unwrap(), wire_len)
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_copy_rects_full_pipeline_last_memory_smooth_hints_and_parallel_blits() {
+    with_test_codec(|comp, decomp| {
+        let (width, height, pad) = (1024usize, 768usize, 16usize);
+        let stride = width * 4 + pad;
+        let byte_len = height * stride;
+        let meta = BufferMetadata {
+            width: width as i32,
+            height: height as i32,
+            stride: stride as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+        let (doc_w, doc_h) = (width + 400, height + 400);
+        let doc = make_textured_doc(doc_w, doc_h, 0x2468_ACE0, false);
+        let crop = |ox: usize, oy: usize| -> Vec<u8> {
+            let mut out = vec![0u8; byte_len];
+            blit_doc_sub(
+                &mut out,
+                stride,
+                &doc,
+                doc_w,
+                (0, 0),
+                (width, height),
+                (ox, oy),
+            );
+            out
+        };
+
+        let mut shadow = Vec::new();
+        let mut last_crs = LastCopyRects::EMPTY;
+        let mut canvas = vec![0u8; byte_len];
+        let (mut ox, mut oy) = (200usize, 200usize);
+        let f0 = crop(ox, oy);
+        let full_wire;
+        {
+            let p = f0.as_ptr();
+            // SAFETY: `f0` stays live for `filter_and_compress_full_streaming`.
+            let bp = unsafe { BufferPointer::new(&p, byte_len) };
+            let mut st = None;
+            filter_and_compress_full_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(1),
+                meta,
+                CompressionMode::Lossless,
+                Some(&mut shadow),
+                comp,
+                |s| st = Some(s),
+            );
+            let (val, len) = roundtrip_tile_stream(st.unwrap());
+            full_wire = len;
+            assert!(val.copy_rects().is_empty());
+            decompress_and_unfilter_streaming(val, decomp, &mut canvas).unwrap();
+        }
+        assert_eq!(canvas, f0);
+
+        // Smooth vertical & horizontal scroll (`LastCopyRects` exact + ±32 px probe),
+        // hinted diagonal pan, unhinted frame-2 diagonal inertia, and bogus-hint recovery.
+        for &(dx, dy, hint) in &[
+            (0i32, -24i32, FrameHints::default()),
+            (0, -24, FrameHints::default()),
+            (0, -30, FrameHints::default()),
+            (0, -18, FrameHints::default()),
+            (-24, 0, FrameHints::default()),
+            (-24, 0, FrameHints::default()),
+            (-16, 0, FrameHints::default()),
+            (
+                -36,
+                -24,
+                FrameHints {
+                    translation: Some(TranslationHint {
+                        focus_px: Some((512, 384)),
+                        delta_px: Some((-36, -24)),
+                    }),
+                },
+            ),
+            (-36, -24, FrameHints::default()),
+            (
+                28,
+                20,
+                FrameHints {
+                    translation: Some(TranslationHint {
+                        focus_px: Some((99999, 99999)),
+                        delta_px: Some((-17, 93)),
+                    }),
+                },
+            ),
+        ] {
+            ox = (ox as isize - dx as isize) as usize;
+            oy = (oy as isize - dy as isize) as usize;
+            let next = crop(ox, oy);
+            let p = next.as_ptr();
+            // SAFETY: `next` stays live for the incremental encode call.
+            let bp = unsafe { BufferPointer::new(&p, byte_len) };
+            let mut st = None;
+            let diff = filter_and_compress_incremental_streaming_with_hints(
+                bp,
+                ClientId(1),
+                WlSurfaceId(1),
+                meta,
+                CompressionMode::Lossless,
+                None,
+                &mut shadow,
+                Some(&mut last_crs),
+                hint,
+                comp,
+                |s| st = Some(s),
+            );
+            assert_eq!(diff.copy_rects.len(), 1, "delta=({dx},{dy})");
+            assert_eq!(
+                (diff.copy_rects[0].dx(), diff.copy_rects[0].dy()),
+                (i64::from(dx), i64::from(dy)),
+                "delta=({dx},{dy})"
+            );
+            let (val, wire_len) = roundtrip_tile_stream(st.unwrap());
+            assert!(
+                wire_len * 2 < full_wire,
+                "delta=({dx},{dy}): expected wire reduction ({wire_len} vs {full_wire})"
+            );
+            apply_copy_rects_in_place_parallel(&mut canvas, stride, val.copy_rects(), decomp);
+            decompress_and_unfilter_streaming(val, decomp, &mut canvas).unwrap();
+            for y in 0..height {
+                let off = y * stride;
+                assert_eq!(
+                    &canvas[off..off + width * 4],
+                    &next[off..off + width * 4],
+                    "pixel mismatch on delta=({dx},{dy}) row {y}"
+                );
+            }
+        }
+
+        // Parallel diagonal overlap parity across all 4 sign quadrants (> 512 KiB).
+        let (pw, ph) = (768usize, 384usize);
+        let pstride = pw * 4;
+        let init = make_textured_doc(pw, ph, 0xFEED_FACE, false);
+        for cr in [
+            CopyRect {
+                src_x: 48,
+                src_y: 28,
+                dst_x: 16,
+                dst_y: 8,
+                w: 688,
+                h: 332,
+            },
+            CopyRect {
+                src_x: 16,
+                src_y: 28,
+                dst_x: 52,
+                dst_y: 8,
+                w: 688,
+                h: 332,
+            },
+            CopyRect {
+                src_x: 48,
+                src_y: 8,
+                dst_x: 16,
+                dst_y: 32,
+                w: 688,
+                h: 332,
+            },
+            CopyRect {
+                src_x: 16,
+                src_y: 8,
+                dst_x: 52,
+                dst_y: 32,
+                w: 688,
+                h: 332,
+            },
+        ] {
+            let mut expected = init.clone();
+            apply_copy_rect_in_place(&mut expected, pstride, cr);
+            let mut got = init.clone();
+            apply_copy_rect_in_place_parallel(&mut got, pstride, cr, decomp);
+            assert_eq!(got, expected, "parallel diagonal mismatch for {cr:?}");
+        }
+
+        // Parallel cross-slot copy parity across Full, Rects, and CopyRects.
+        let src = make_textured_doc(pw, ph, 0xCAFE_BABE, false);
+        let mut dst_full = vec![0xAAu8; src.len()];
+        assert_eq!(
+            copy_frame_region_parallel(
+                &src,
+                &mut dst_full,
+                src.len(),
+                pstride,
+                SlotCopyRegion::Full,
+                decomp,
+            ),
+            src.len()
+        );
+        assert_eq!(dst_full, src);
+
+        let rects = [
+            TileRect {
+                x: 0,
+                y: 0,
+                w: 512,
+                h: 256,
+            },
+            TileRect {
+                x: 512,
+                y: 128,
+                w: 256,
+                h: 256,
+            },
+        ];
+        let mut dst_rects = vec![0x55u8; src.len()];
+        copy_frame_region_parallel(
+            &src,
+            &mut dst_rects,
+            src.len(),
+            pstride,
+            SlotCopyRegion::Rects(&rects),
+            decomp,
+        );
+        let mut exp_rects = vec![0x55u8; src.len()];
+        for r in rects {
+            for ry in 0..r.h as usize {
+                let off = (r.y as usize + ry) * pstride + r.x as usize * 4;
+                let n = r.w as usize * 4;
+                exp_rects[off..off + n].copy_from_slice(&src[off..off + n]);
+            }
+        }
+        assert_eq!(dst_rects, exp_rects);
+
+        let cr = CopyRect {
+            src_x: 32,
+            src_y: 48,
+            dst_x: 0,
+            dst_y: 0,
+            w: 704,
+            h: 320,
+        };
+        let mut dst_cr = vec![0x77u8; src.len()];
+        copy_frame_region_parallel(
+            &src,
+            &mut dst_cr,
+            src.len(),
+            pstride,
+            SlotCopyRegion::CopyRects(&[cr]),
+            decomp,
+        );
+        let mut exp_cr = vec![0x77u8; src.len()];
+        for ry in 0..cr.h as usize {
+            let s = (cr.src_y as usize + ry) * pstride + cr.src_x as usize * 4;
+            let d = (cr.dst_y as usize + ry) * pstride + cr.dst_x as usize * 4;
+            let n = cr.w as usize * 4;
+            exp_cr[d..d + n].copy_from_slice(&src[s..s + n]);
+        }
+        assert_eq!(dst_cr, exp_cr);
+    });
+}

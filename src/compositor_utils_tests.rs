@@ -1213,3 +1213,109 @@ mod sigbus_tests {
         );
     }
 }
+
+#[test]
+fn test_surface_translation_hint_to_buffer_scale_transforms_and_viewport() {
+    // 1. Scale 2x, Normal transform.
+    let h2 = surface_translation_hint_to_buffer(
+        Some((150.0, 200.0)),
+        (-32.0, -24.0),
+        2,
+        Transform::Normal,
+        None,
+        (1600, 1200),
+    )
+    .unwrap();
+    assert_eq!(h2.focus_px, Some((300, 400)));
+    assert_eq!(h2.delta_px, Some((-64, -48)));
+
+    // 2. Viewport fractional scale + source crop (`560x360` -> `600x400`).
+    let vp = viewport(
+        Some(geometry::Rectangle::new(20.0, 20.0, 560.0, 360.0)),
+        Some((600, 400)),
+    );
+    let hvp = surface_translation_hint_to_buffer(
+        Some((300.0, 200.0)),
+        (-60.0, 40.0),
+        1,
+        Transform::Normal,
+        Some(&vp),
+        (1200, 800),
+    )
+    .unwrap();
+    assert_eq!(hvp.focus_px, Some((300, 200)));
+    assert_eq!(hvp.delta_px, Some((-56, 36)));
+
+    // 3. All 8 transforms keep focus in-bounds and map oriented delta identically
+    //    to `transform.invert()`.
+    let all_transforms = [
+        (Transform::Normal, (-40, 20)),
+        (Transform::_90, (20, 40)),
+        (Transform::_180, (40, -20)),
+        (Transform::_270, (-20, -40)),
+        (Transform::Flipped, (40, 20)),
+        (Transform::Flipped90, (20, -40)),
+        (Transform::Flipped180, (-40, -20)),
+        (Transform::Flipped270, (-20, 40)),
+    ];
+    for (transform, expected_delta) in all_transforms {
+        let h = surface_translation_hint_to_buffer(
+            Some((100.0, 80.0)),
+            (-40.0, 20.0),
+            1,
+            transform,
+            None,
+            (1200, 800),
+        )
+        .unwrap();
+        assert_eq!(h.delta_px, Some(expected_delta), "{transform:?}");
+        let (fx, fy) = h.focus_px.unwrap();
+        assert!(fx < 1200 && fy < 800, "{transform:?} focus=({fx},{fy})");
+    }
+
+    // 4. Zero delta, invalid buffer size, and non-finite inputs safely return None.
+    assert_eq!(
+        surface_translation_hint_to_buffer(
+            Some((10.0, 10.0)),
+            (0.0, 0.0),
+            1,
+            Transform::Normal,
+            None,
+            (640, 480),
+        ),
+        None
+    );
+    assert_eq!(
+        surface_translation_hint_to_buffer(
+            Some((10.0, 10.0)),
+            (f64::NAN, 10.0),
+            1,
+            Transform::Normal,
+            None,
+            (640, 480),
+        ),
+        None
+    );
+    assert_eq!(
+        surface_translation_hint_to_buffer(
+            Some((10.0, 10.0)),
+            (10.0, 0.0),
+            1,
+            Transform::Normal,
+            None,
+            (0, 480),
+        ),
+        None
+    );
+    let h_nan_focus = surface_translation_hint_to_buffer(
+        Some((f64::INFINITY, 10.0)),
+        (-12.0, 0.0),
+        1,
+        Transform::Normal,
+        None,
+        (640, 480),
+    )
+    .unwrap();
+    assert_eq!(h_nan_focus.focus_px, None);
+    assert_eq!(h_nan_focus.delta_px, Some((-12, 0)));
+}

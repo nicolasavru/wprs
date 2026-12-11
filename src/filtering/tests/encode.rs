@@ -392,7 +392,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                     // SAFETY: `frame` outlives `bp`.
                     let bp = unsafe { BufferPointer::new(&ptr, len) };
                     let mut called = false;
-                    let dirty = filter_and_compress_incremental_streaming(
+                    let diff = filter_and_compress_incremental_streaming(
                         bp,
                         ClientId(1),
                         WlSurfaceId(2),
@@ -403,7 +403,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         compressor,
                         |_| called = true,
                     );
-                    assert!(dirty.is_empty());
+                    assert!(diff.is_unchanged());
                     assert!(!called);
                 }
 
@@ -415,7 +415,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                     // SAFETY: `frame` outlives `bp`.
                     let bp = unsafe { BufferPointer::new(&ptr, len) };
                     let mut streaming = None;
-                    let dirty = filter_and_compress_incremental_streaming(
+                    let diff = filter_and_compress_incremental_streaming(
                         bp,
                         ClientId(1),
                         WlSurfaceId(2),
@@ -427,10 +427,10 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         |s| streaming = Some(s),
                     );
                     if format == BufferFormat::Xrgb8888 {
-                        assert!(dirty.is_empty());
+                        assert!(diff.is_unchanged());
                         assert!(streaming.is_none());
                     } else {
-                        assert_eq!(dirty, vec![tr(0, 0, 128, 128)]);
+                        assert_eq!(diff.dirty_tiles, vec![tr(0, 0, 128, 128)]);
                         apply_stream(streaming.unwrap(), decompressor, &mut client_canvas);
                     }
                 }
@@ -447,7 +447,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                     // SAFETY: `frame` outlives `bp`.
                     let bp = unsafe { BufferPointer::new(&ptr, len) };
                     let mut streaming = None;
-                    let dirty = filter_and_compress_incremental_streaming(
+                    let diff = filter_and_compress_incremental_streaming(
                         bp,
                         ClientId(1),
                         WlSurfaceId(2),
@@ -459,7 +459,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         |s| streaming = Some(s),
                     );
                     assert_eq!(
-                        dirty,
+                        diff.dirty_tiles,
                         vec![
                             tr(128, 0, 128, 128),
                             tr(384, 0, 16, 128),
@@ -485,7 +485,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                     // SAFETY: `frame` outlives `bp`.
                     let bp = unsafe { BufferPointer::new(&ptr, len) };
                     let mut streaming = None;
-                    let dirty = filter_and_compress_incremental_streaming(
+                    let diff = filter_and_compress_incremental_streaming(
                         bp,
                         ClientId(1),
                         WlSurfaceId(2),
@@ -496,7 +496,10 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         compressor,
                         |s| streaming = Some(s),
                     );
-                    assert_eq!(dirty, vec![tr(0, 0, 256, 256), tr(256, 256, 144, 104)]);
+                    assert_eq!(
+                        diff.dirty_tiles,
+                        vec![tr(0, 0, 256, 256), tr(256, 256, 144, 104)]
+                    );
                     apply_stream(streaming.unwrap(), decompressor, &mut client_canvas);
                 }
                 check_canvas(&client_canvas, &frame);
@@ -508,7 +511,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                     let ptr = frame.as_ptr();
                     // SAFETY: `frame` outlives `bp`.
                     let bp = unsafe { BufferPointer::new(&ptr, len) };
-                    let dirty = filter_and_compress_incremental_streaming(
+                    let diff = filter_and_compress_incremental_streaming(
                         bp,
                         ClientId(1),
                         WlSurfaceId(2),
@@ -519,7 +522,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         compressor,
                         |_| panic!("unchanged 1D strip must not emit stream"),
                     );
-                    assert!(dirty.is_empty());
+                    assert!(diff.is_unchanged());
                 }
                 set_px(&mut frame, 300, 41, 0x77, 0);
                 {
@@ -527,7 +530,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                     // SAFETY: `frame` outlives `bp`.
                     let bp = unsafe { BufferPointer::new(&ptr, len) };
                     let mut streaming = None;
-                    let dirty = filter_and_compress_incremental_streaming(
+                    let diff = filter_and_compress_incremental_streaming(
                         bp,
                         ClientId(1),
                         WlSurfaceId(2),
@@ -538,7 +541,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         compressor,
                         |s| streaming = Some(s),
                     );
-                    assert_eq!(dirty, vec![tr(0, 40, 400, 3)]);
+                    assert_eq!(diff.dirty_tiles, vec![tr(0, 40, 400, 3)]);
                     apply_stream(streaming.unwrap(), decompressor, &mut client_canvas);
                 }
                 check_canvas(&client_canvas, &frame);
@@ -549,7 +552,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                     let ptr = frame.as_ptr();
                     // SAFETY: `frame` outlives `bp`.
                     let bp = unsafe { BufferPointer::new(&ptr, len) };
-                    let dirty = filter_and_compress_incremental_streaming(
+                    let diff = filter_and_compress_incremental_streaming(
                         bp,
                         ClientId(1),
                         WlSurfaceId(2),
@@ -560,7 +563,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         compressor,
                         |_| panic!("shadow desynchronized after multi-frame edits"),
                     );
-                    assert!(dirty.is_empty());
+                    assert!(diff.is_unchanged());
                 }
 
                 // Step 7: Empty bands slice returns empty immediately.
@@ -568,7 +571,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                     let ptr = frame.as_ptr();
                     // SAFETY: `frame` outlives `bp`.
                     let bp = unsafe { BufferPointer::new(&ptr, len) };
-                    let dirty = filter_and_compress_incremental_streaming(
+                    let diff = filter_and_compress_incremental_streaming(
                         bp,
                         ClientId(1),
                         WlSurfaceId(2),
@@ -579,7 +582,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         compressor,
                         |_| panic!("empty bands must not emit stream"),
                     );
-                    assert!(dirty.is_empty());
+                    assert!(diff.is_unchanged());
                 }
             }
         }
@@ -910,7 +913,7 @@ fn test_hybrid_incremental_skip_zero_generation_loss() {
             let ptr = frame.as_ptr();
             // SAFETY: `frame` outlives `bp`.
             let bp = unsafe { BufferPointer::new(&ptr, frame.len()) };
-            let dirty = filter_and_compress_incremental_streaming(
+            let diff = filter_and_compress_incremental_streaming(
                 bp,
                 ClientId(1),
                 WlSurfaceId(2),
@@ -921,7 +924,7 @@ fn test_hybrid_incremental_skip_zero_generation_loss() {
                 compressor,
                 |_| panic!("unchanged hybrid frame must emit 0 tiles"),
             );
-            assert!(dirty.is_empty());
+            assert!(diff.is_unchanged());
         }
 
         // Edit only top-left `128x128` quadrant -> only TL transmitted; untouched
@@ -932,7 +935,7 @@ fn test_hybrid_incremental_skip_zero_generation_loss() {
             // SAFETY: `frame` outlives `bp`.
             let bp = unsafe { BufferPointer::new(&ptr, frame.len()) };
             let mut streaming = None;
-            let dirty = filter_and_compress_incremental_streaming(
+            let diff = filter_and_compress_incremental_streaming(
                 bp,
                 ClientId(1),
                 WlSurfaceId(2),
@@ -943,7 +946,7 @@ fn test_hybrid_incremental_skip_zero_generation_loss() {
                 compressor,
                 |s| streaming = Some(s),
             );
-            assert_eq!(dirty, vec![tr(0, 0, 128, 128)]);
+            assert_eq!(diff.dirty_tiles, vec![tr(0, 0, 128, 128)]);
             let mut wire = Vec::new();
             streaming.unwrap().framed_write(&mut wire).unwrap();
             let mut rx = None;

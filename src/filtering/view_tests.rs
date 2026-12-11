@@ -120,6 +120,56 @@ fn disjoint_image_mut_parallel_row_mut_and_readback_provenance() {
 }
 
 #[test]
+fn disjoint_image_mut_in_place_const_buf_and_uninit_provenance() {
+    use std::mem::MaybeUninit;
+    use std::ptr;
+
+    let mut buf: Vec<u8> = (0..64u8).collect();
+    let dst = DisjointImageMut::from_slice(&mut buf, 16);
+    let src = dst.as_const_buf();
+
+    // Copy upper half into lower half concurrently across two disjoint columns
+    // using `as_const_buf()` so Stacked Borrows provenance stays valid.
+    thread::scope(|s| {
+        for col in 0..2 {
+            s.spawn(move || {
+                let x = col * 8;
+                for ry in 0..2 {
+                    // SAFETY: Source rows `0..2` and destination rows `2..4` are
+                    // disjoint and columns `0..8` and `8..16` are disjoint per thread.
+                    unsafe {
+                        ptr::copy_nonoverlapping(src.add(ry * 16 + x), dst.row_ptr(2 + ry, x), 8);
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(&buf[32..64], &buf[0..32]);
+
+    // `from_uninit_slice` writes disjoint bands into uninitialized scratch.
+    let mut uninit = vec![MaybeUninit::<u8>::uninit(); 32];
+    let u_dst = DisjointImageMut::from_uninit_slice(&mut uninit, 16);
+    thread::scope(|s| {
+        for row in 0..2 {
+            s.spawn(move || {
+                for x in 0..16 {
+                    // SAFETY: Rows 0 and 1 are disjoint across threads.
+                    unsafe {
+                        u_dst
+                            .row_ptr(row, x)
+                            .write(MaybeUninit::new((row * 16 + x) as u8));
+                    }
+                }
+            });
+        }
+    });
+    for (i, slot) in uninit.iter().enumerate() {
+        // SAFETY: Every byte was initialized above.
+        assert_eq!(unsafe { slot.assume_init() }, i as u8);
+    }
+}
+
+#[test]
 #[should_panic(expected = "out of bounds")]
 fn tile_view_mut_rejects_oob_row() {
     let mut buf = [0u8; 16];
