@@ -27,6 +27,7 @@ use crate::filtering::AosKernel;
 use crate::filtering::MIN_2D_BAND_HEIGHT;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
+use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::filtering::arch::WithRowKernel;
 use crate::filtering::ensure_len;
 use crate::filtering::palette;
@@ -343,52 +344,202 @@ pub(crate) fn try_encode_palette_leaf<const HAS_ALPHA: bool>(
     ))
 }
 
+#[cold]
+#[inline(never)]
+fn init_filt_alpha_prefix(filt_alpha: &mut Vec<u8>, first_a: u8, ry: usize, tw: usize) {
+    ensure_len(filt_alpha, TILE_PIXELS);
+    if ry > 0 {
+        // Rows `0..ry` all equal `first_a`: row 0 `Sub1` encodes to
+        // `[first_a, 0, ..., 0]` and rows `1..ry` `Up` encode to all zeros.
+        filt_alpha[0] = first_a;
+        filt_alpha[1..ry * tw].fill(0);
+    }
+}
+
+/// Streams raw alpha rows (`ry = 0..th`) through two L1d-resident row buffers,
+/// fusing constant-plane detection with `Sub1` (row 0) and `Up` (rows `1..th`)
+/// filtering into `filt_alpha`.
+///
+/// While every seen row equals `a`, `self.0` holds `Some(a)` and `filt_alpha`
+/// is neither allocated nor written. On the first non-constant row `ry`, rows
+/// `0..ry` backfill once via [`init_filt_alpha_prefix`] and subsequent rows
+/// run `row_up_forward` directly.
+struct AlphaRowEncoder(Option<u8>);
+
+impl AlphaRowEncoder {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self(None)
+    }
+
+    #[inline(always)]
+    const fn const_alpha(self) -> Option<u8> {
+        self.0
+    }
+
+    #[inline(always)]
+    fn push_row<K: AosKernel>(
+        &mut self,
+        kernel: K,
+        ry: usize,
+        cur_alpha: &[u8],
+        prev_alpha: &[u8],
+        filt_alpha: &mut Vec<u8>,
+    ) {
+        let tw = cur_alpha.len();
+        if ry == 0 {
+            if let Some(a) = kernel.is_constant_plane(cur_alpha) {
+                self.0 = Some(a);
+            } else {
+                init_filt_alpha_prefix(filt_alpha, 0, 0, tw);
+                kernel.row_sub1_forward(cur_alpha, &mut filt_alpha[..tw]);
+            }
+            return;
+        }
+        if let Some(first_a) = self.0 {
+            if cur_alpha[0] == first_a && kernel.is_constant_plane(cur_alpha).is_some() {
+                return;
+            }
+            self.0 = None;
+            init_filt_alpha_prefix(filt_alpha, first_a, ry, tw);
+        }
+        kernel.row_up_forward(
+            cur_alpha,
+            prev_alpha,
+            &mut filt_alpha[ry * tw..(ry + 1) * tw],
+        );
+    }
+}
+
 #[inline(always)]
-fn encode_alpha_plane_with<K: AosKernel>(
-    kernel: K,
+fn finish_alpha_channel(
+    const_alpha: Option<u8>,
+    n_px: usize,
     state: &mut CompressorWorkerState,
-    tw: usize,
-    th: usize,
 ) -> AlphaChannel {
-    let n_px = tw * th;
-    let raw_alpha = &state.raw_alpha[..n_px];
-    match kernel.is_constant_plane(raw_alpha) {
+    match const_alpha {
         Some(0xFF) => AlphaChannel::Omitted,
         Some(a) => AlphaChannel::Constant(a),
-        None => {
-            ensure_len(&mut state.filt_alpha, TILE_PIXELS);
-            kernel.row_sub1_forward(&raw_alpha[..tw], &mut state.filt_alpha[..tw]);
-            for ry in 1..th {
-                kernel.row_up_forward(
-                    &raw_alpha[ry * tw..(ry + 1) * tw],
-                    &raw_alpha[(ry - 1) * tw..ry * tw],
-                    &mut state.filt_alpha[ry * tw..(ry + 1) * tw],
-                );
-            }
-            match compress_bytes(
-                &mut state.compressor,
-                &mut state.zstd_scratch,
-                &state.filt_alpha[..n_px],
-            ) {
-                EncodedBytes::Uncompressed(v) => AlphaChannel::Uncompressed(v),
-                EncodedBytes::Zstd(v) => AlphaChannel::Zstd(v),
-            }
+        None => match compress_bytes(
+            &mut state.compressor,
+            &mut state.zstd_scratch,
+            &state.filt_alpha[..n_px],
+        ) {
+            EncodedBytes::Uncompressed(v) => AlphaChannel::Uncompressed(v),
+            EncodedBytes::Zstd(v) => AlphaChannel::Zstd(v),
         },
     }
 }
 
-struct EncodeAlphaPlane<'a> {
-    state: &'a mut CompressorWorkerState,
+/// Extracts and filters the alpha plane from a `tw x th` BGRA tile starting at
+/// `src` (row stride `stride_px` pixels), returning `Some(a)` when all alpha
+/// bytes equal `a` (without touching `filt_alpha`) or `None` once
+/// `filt_alpha[..tw * th]` holds the `Sub1` (row 0) + `Up` (rows `1..th`)
+/// filtered alpha bytes.
+///
+/// # Safety
+/// The caller must ensure that:
+/// - `tw >= 1`, `th >= 1`, `tw * th <= TILE_PIXELS`, and `stride_px >= tw`.
+/// - `src` is non-null, aligned for `Vec4u8`, and for every `ry in 0..th`,
+///   `src.add(ry * stride_px)` stays within one live allocation (with total
+///   span `((th - 1) * stride_px + tw) * size_of::<Vec4u8>() <= isize::MAX`)
+///   and points to `tw` consecutive initialized `Vec4u8` values.
+/// - For the duration of this call, no thread mutates any pixel in
+///   `src[ry * stride_px .. ry * stride_px + tw]` for `ry in 0..th`.
+#[inline(always)]
+pub(crate) unsafe fn filter_alpha_from_bgra_with<K: AosKernel>(
+    kernel: K,
+    src: *const Vec4u8,
+    stride_px: usize,
     tw: usize,
     th: usize,
+    alpha_rows: &mut Vec<u8>,
+    filt_alpha: &mut Vec<u8>,
+) -> Option<u8> {
+    assert!(tw > 0 && th > 0 && tw * th <= TILE_PIXELS && stride_px >= tw);
+    let alpha_rows_len = if th > 1 { tw * 2 } else { tw };
+    ensure_len(alpha_rows, alpha_rows_len);
+    let (alpha_row_a, alpha_row_b) = alpha_rows[..alpha_rows_len].split_at_mut(tw);
+    let mut alpha_enc = AlphaRowEncoder::new();
+    let mut use_a = true;
+    for ry in 0..th {
+        let (cur_alpha, prev_alpha): (&mut [u8], &[u8]) = if use_a {
+            (alpha_row_a, alpha_row_b)
+        } else {
+            (alpha_row_b, alpha_row_a)
+        };
+        // SAFETY:
+        // - `src.add(ry * stride_px)` and `slice::from_raw_parts(..., tw)`:
+        //   By this function's `# Safety` contract, `src` is non-null, aligned
+        //   for `Vec4u8`, and for every `ry in 0..th` the range
+        //   `[ry * stride_px .. ry * stride_px + tw)` lies within one live
+        //   allocation (`<= isize::MAX` bytes), contains `tw` initialized
+        //   `Vec4u8` values, and is not concurrently mutated during this call.
+        //   `src_row` does not outlive this loop iteration.
+        let src_row = unsafe { slice::from_raw_parts(src.add(ry * stride_px), tw) };
+        for (dst_a, px) in cur_alpha.iter_mut().zip(src_row.iter()) {
+            *dst_a = px.3;
+        }
+        alpha_enc.push_row(kernel, ry, cur_alpha, prev_alpha, filt_alpha);
+        use_a = !use_a;
+    }
+    alpha_enc.const_alpha()
 }
 
-impl WithRowKernel for EncodeAlphaPlane<'_> {
-    type Output = AlphaChannel;
+struct FilterAlphaFromBgra<'a> {
+    src: *const Vec4u8,
+    stride_px: usize,
+    tw: usize,
+    th: usize,
+    alpha_rows: &'a mut Vec<u8>,
+    filt_alpha: &'a mut Vec<u8>,
+}
+
+impl UnsafeWithRowKernel for FilterAlphaFromBgra<'_> {
+    type Output = Option<u8>;
 
     #[inline(always)]
-    fn call<K: RowKernel>(self, kernel: K) -> AlphaChannel {
-        encode_alpha_plane_with(kernel, self.state, self.tw, self.th)
+    unsafe fn call<K: RowKernel>(self, kernel: K) -> Option<u8> {
+        // SAFETY: Caller of `filter_alpha_from_bgra` upholds
+        // `filter_alpha_from_bgra_with` invariants.
+        unsafe {
+            filter_alpha_from_bgra_with(
+                kernel,
+                self.src,
+                self.stride_px,
+                self.tw,
+                self.th,
+                self.alpha_rows,
+                self.filt_alpha,
+            )
+        }
+    }
+}
+
+/// Dispatches [`filter_alpha_from_bgra_with`] on `tier`.
+///
+/// # Safety
+/// Caller must uphold [`filter_alpha_from_bgra_with`] invariants.
+#[inline(always)]
+pub(crate) unsafe fn filter_alpha_from_bgra(
+    tier: arch::Tier,
+    src: *const Vec4u8,
+    stride_px: usize,
+    tw: usize,
+    th: usize,
+    alpha_rows: &mut Vec<u8>,
+    filt_alpha: &mut Vec<u8>,
+) -> Option<u8> {
+    // SAFETY: Caller upholds `filter_alpha_from_bgra_with` invariants.
+    unsafe {
+        tier.dispatch_unsafe(FilterAlphaFromBgra {
+            src,
+            stride_px,
+            tw,
+            th,
+            alpha_rows,
+            filt_alpha,
+        })
     }
 }
 
@@ -406,21 +557,34 @@ fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
     assert!(tw * th > 0 && tw * th <= TILE_PIXELS);
 
     // Direct 3-byte `SubGreen(BGR)` AoS + per-row adaptive `{None, Sub, Up, SubUp}`
-    // streamed through two L1d-resident row buffers (`raw_row_a`, `raw_row_b`).
+    // streamed through two L1d-resident row buffers (`raw_row_a`, `raw_row_b`),
+    // with translucent alpha fused row-by-row through `alpha_rows` (`<= 512 B`
+    // for 2D tiles) instead of materializing a full 64 KiB raw alpha plane.
     let row_b = tw * 3;
     let total_b = row_b * th;
     ensure_len(&mut state.raw_row_a, row_b);
     if th > 1 {
         ensure_len(&mut state.raw_row_b, row_b);
     }
+    let alpha_rows_len = if HAS_ALPHA {
+        if th > 1 { tw * 2 } else { tw }
+    } else {
+        0
+    };
     if HAS_ALPHA {
-        ensure_len(&mut state.raw_alpha, TILE_PIXELS);
+        ensure_len(&mut state.alpha_rows, alpha_rows_len);
     }
 
     let raw_row_a = &mut state.raw_row_a[..row_b];
     let raw_row_b = &mut state.raw_row_b[..if th > 1 { row_b } else { 0 }];
     let filt_bgr = &mut state.filt_bgr[..total_b];
-    let raw_alpha = &mut state.raw_alpha[..if HAS_ALPHA { tw * th } else { 0 }];
+    let alpha_rows = if HAS_ALPHA {
+        &mut state.alpha_rows[..alpha_rows_len]
+    } else {
+        &mut []
+    };
+    let filt_alpha = &mut state.filt_alpha;
+    let mut alpha_enc = AlphaRowEncoder::new();
 
     let mut predictors = vec![0u8; th.div_ceil(4)];
     let mut use_a = true;
@@ -458,11 +622,9 @@ fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
         };
 
         if HAS_ALPHA {
-            kernel.bgra_to_subgreen_bgr3::<true>(
-                row_ptr,
-                cur_raw,
-                &mut raw_alpha[ry * tw..(ry + 1) * tw],
-            );
+            let (a0, a1) = alpha_rows.split_at_mut(tw);
+            let cur_alpha = if use_a { a0 } else { a1 };
+            kernel.bgra_to_subgreen_bgr3::<true>(row_ptr, cur_raw, cur_alpha);
         } else {
             kernel.bgra_to_subgreen_bgr3::<false>(row_ptr, cur_raw, &mut []);
         }
@@ -472,6 +634,14 @@ fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
         predictors[ry >> 2] |= best_p << ((ry & 3) * 2);
         low_sad_rows += usize::from(row_sad < low_sad_thresh);
         has_near_zero_row |= row_sad < near_zero_sad_thresh;
+        // Run alpha filtering after BGR filtering so `bgra_to_subgreen_bgr3`'s
+        // 8/16-byte alpha stores drain from the store buffer into L1d before
+        // wider SIMD loads in `is_constant_plane` / `row_up_forward`.
+        if HAS_ALPHA {
+            let (a0, a1) = alpha_rows.split_at(tw);
+            let (cur_alpha, prev_alpha) = if use_a { (a0, a1) } else { (a1, a0) };
+            alpha_enc.push_row(kernel, ry, cur_alpha, prev_alpha, filt_alpha);
+        }
         use_a = !use_a;
     }
 
@@ -484,7 +654,7 @@ fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
         && probe_literal_only_huffman(&state.filt_bgr[..total_b], row_b, th);
     let color = state.compress_aos_bgr(total_b, use_literal_only);
     let alpha = if HAS_ALPHA {
-        encode_alpha_plane_with(kernel, state, tw, th)
+        finish_alpha_channel(alpha_enc.const_alpha(), tw * th, state)
     } else {
         AlphaChannel::Omitted
     };
@@ -559,36 +729,46 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
     let n_px = tw * th;
     assert!(n_px > 0 && n_px <= TILE_PIXELS);
 
-    if HAS_ALPHA {
-        ensure_len(&mut state.raw_alpha, TILE_PIXELS);
-    }
-
-    let data = if img_is_owned_shadow {
+    let (data, const_alpha) = if img_is_owned_shadow {
         let stride_px = img.stride();
         assert!(x0 + tw <= img.width() && y0 + th <= img.height());
-        if HAS_ALPHA {
-            for ry in 0..th {
-                // SAFETY: `img` points to owned `shadow` memory (`x0 + tw <= img.width()`
-                // and `y0 + th <= img.height()`), and `[x0..x0 + tw)` on each row of `rect`
-                // is initialized and never concurrently mutated by sibling workers.
-                let src_row = unsafe { slice::from_raw_parts(img.row_ptr(y0 + ry).add(x0), tw) };
-                let alpha_row = &mut state.raw_alpha[ry * tw..(ry + 1) * tw];
-                for (dst_a, px) in alpha_row.iter_mut().zip(src_row.iter()) {
-                    *dst_a = px.3;
-                }
-            }
-        }
         // SAFETY: `img` points to owned `shadow` memory with `rect` initialized
         // and exclusively owned by this worker (or globally immutable post-Phase-A),
         // `x0 + tw <= img.width() <= stride_px` and `y0 + th <= img.height()`, and
         // `compress_jpeg_strided_raw` passes `*const u8` directly to `tj3Compress8`
         // (no spanning `&[u8]`), which strictly reads `[0..tw * 4]` per row.
-        unsafe {
+        let data = unsafe {
             let src = img.row_ptr(y0).add(x0).cast::<u8>();
             state
                 .compress_jpeg_strided_raw(src, tw, stride_px * 4, th, quality, subsamp)
                 .expect("turbojpeg compression failed for valid tile")
-        }
+        };
+        let const_alpha = if HAS_ALPHA {
+            assert!(tw > 0 && th > 0 && n_px <= TILE_PIXELS && stride_px >= tw);
+            // SAFETY:
+            // - `img.row_ptr(y0).add(x0)` and `filter_alpha_from_bgra`:
+            //   `tw > 0`, `th > 0`, `tw * th <= TILE_PIXELS`, `stride_px >= tw`,
+            //   `x0 + tw <= img.width()`, and `y0 + th <= img.height()` were
+            //   asserted above. `img` points to owned `shadow` memory (single
+            //   live allocation, non-null, aligned for `Vec4u8`, `<= isize::MAX`
+            //   bytes), so each row `ry in 0..th` covers `tw` initialized
+            //   `Vec4u8` elements that are not concurrently mutated during this
+            //   call.
+            unsafe {
+                filter_alpha_from_bgra(
+                    tier,
+                    img.row_ptr(y0).add(x0),
+                    stride_px,
+                    tw,
+                    th,
+                    &mut state.alpha_rows,
+                    &mut state.filt_alpha,
+                )
+            }
+        } else {
+            Some(0xFF)
+        };
+        (data, const_alpha)
     } else {
         // Stateless / raw `wl_shm` caller: bounce out of shared memory via
         // `ImagePointer` into lazily allocated owned worker scratch before
@@ -599,20 +779,39 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
             let dst_row: &mut [Vec4u8] =
                 bytemuck::cast_slice_mut(&mut state.jpeg_pixels[ry * tw * 4..(ry + 1) * tw * 4]);
             row_ptr.copy_to_nonoverlapping(dst_row);
-            if HAS_ALPHA {
-                let alpha_row = &mut state.raw_alpha[ry * tw..(ry + 1) * tw];
-                for (dst_a, px) in alpha_row.iter_mut().zip(dst_row.iter()) {
-                    *dst_a = px.3;
-                }
-            }
         }
-        state
+        let data = state
             .compress_jpeg_from_scratch(tw, th, quality, subsamp)
-            .expect("turbojpeg compression failed for valid tile")
+            .expect("turbojpeg compression failed for valid tile");
+        let const_alpha = if HAS_ALPHA {
+            assert!(tw > 0 && th > 0 && n_px <= TILE_PIXELS);
+            let jpeg_px: &[Vec4u8] = bytemuck::cast_slice(&state.jpeg_pixels[..n_px * 4]);
+            // SAFETY:
+            // - `filter_alpha_from_bgra`: `tw > 0`, `th > 0`, and
+            //   `tw * th <= TILE_PIXELS` were asserted above, and `stride_px == tw`.
+            //   `jpeg_px` is a live Rust slice of `tw * th` initialized `Vec4u8`
+            //   elements in `state.jpeg_pixels` (disjoint from `state.alpha_rows`
+            //   and `state.filt_alpha`), so it is non-null, aligned, within one
+            //   allocation (`<= isize::MAX` bytes), and immutable for this call.
+            unsafe {
+                filter_alpha_from_bgra(
+                    tier,
+                    jpeg_px.as_ptr(),
+                    tw,
+                    tw,
+                    th,
+                    &mut state.alpha_rows,
+                    &mut state.filt_alpha,
+                )
+            }
+        } else {
+            Some(0xFF)
+        };
+        (data, const_alpha)
     };
 
     let alpha = if HAS_ALPHA {
-        tier.dispatch(EncodeAlphaPlane { state, tw, th })
+        finish_alpha_channel(const_alpha, n_px, state)
     } else {
         AlphaChannel::Omitted
     };
