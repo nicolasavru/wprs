@@ -298,123 +298,419 @@ pub(super) fn is_bimodal_text_safe(
     tier.dispatch_out_of_line(IsBimodalTextSafe { img, rect })
 }
 
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum MgChunk24 {
-    /// All 8 disjoint triples have 3 pairwise-distinct RGB colors.
-    AllDistinctTriples,
-    /// `c0 != 0` and all 24 RGB pixels equal `c0`.
-    AllMatchC0,
-    /// Non-zero 8-bit mask: bit `i` is set iff triple `(x+i, x+8+i, x+16+i)`
-    /// contains a duplicate RGB color and must be pushed into Misra-Gries.
-    Mixed(u32),
+/// 2-slot Misra-Gries frequency summary maintaining `n0 == 0 <=> c0 == 0`,
+/// `n1 == 0 <=> c1 == 0`, `n0 > 0 && n1 > 0 => c0 != c1`, and
+/// `n0 + n1 + 3 * decrements == total_pixels`.
+#[derive(Copy, Clone, Default)]
+struct MgState {
+    c0: u32,
+    n0: usize,
+    c1: u32,
+    n1: usize,
 }
 
-/// Classifies 24 contiguous pixels at `row_ptr[x..x + 24]` as 8 disjoint
-/// triples `(p[i], p[8+i], p[16+i])` for 2-slot Misra-Gries cancellation.
-///
-/// # Safety
-/// `row_ptr.add(x)` must be valid for 24 `Vec4u8` reads.
-#[inline(always)]
-unsafe fn classify_mg_chunk_24(row_ptr: *const Vec4u8, x: usize, c0: u32) -> MgChunk24 {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(miri)))]
-    {
-        use std::arch::x86_64::__m256i;
-        use std::arch::x86_64::_mm256_castsi256_ps;
-        use std::arch::x86_64::_mm256_cmpeq_epi32;
-        use std::arch::x86_64::_mm256_loadu_si256;
-        use std::arch::x86_64::_mm256_movemask_ps;
-        use std::arch::x86_64::_mm256_or_si256;
-        use std::arch::x86_64::_mm256_set1_epi32;
-        use std::arch::x86_64::_mm256_testz_si256;
-        use std::arch::x86_64::_mm256_xor_si256;
-        // SAFETY: Caller guarantees 24 `Vec4u8` (96 bytes) readable at `row_ptr.add(x)`,
-        // and `target_feature = "avx2"` is enabled at compile time.
-        unsafe {
-            let p = row_ptr.add(x).cast::<__m256i>();
-            let mask = _mm256_set1_epi32(0xFF00_0000u32.cast_signed());
-            let va = _mm256_or_si256(_mm256_loadu_si256(p), mask);
-            let vb = _mm256_or_si256(_mm256_loadu_si256(p.add(1)), mask);
-            let vc = _mm256_or_si256(_mm256_loadu_si256(p.add(2)), mask);
-            let eq = _mm256_or_si256(
-                _mm256_or_si256(_mm256_cmpeq_epi32(va, vb), _mm256_cmpeq_epi32(vb, vc)),
-                _mm256_cmpeq_epi32(va, vc),
-            );
-            let eq_mask = _mm256_movemask_ps(_mm256_castsi256_ps(eq)).cast_unsigned();
-            if eq_mask == 0 {
-                return MgChunk24::AllDistinctTriples;
+impl MgState {
+    #[inline(always)]
+    fn normalize(&mut self) {
+        if self.n1 > self.n0 {
+            std::mem::swap(&mut self.c0, &mut self.c1);
+            std::mem::swap(&mut self.n0, &mut self.n1);
+        }
+    }
+
+    /// Feeds one non-zero RGB color `c` (`c & 0xFF00_0000 == 0xFF00_0000`).
+    #[inline(always)]
+    fn push(&mut self, c: u32) {
+        if c == self.c0 {
+            self.n0 += 1;
+        } else if c == self.c1 {
+            self.n1 += 1;
+        } else if self.n0 == 0 {
+            self.c0 = c;
+            self.n0 = 1;
+        } else if self.n1 == 0 {
+            self.c1 = c;
+            self.n1 = 1;
+        } else {
+            self.n0 -= 1;
+            if self.n0 == 0 {
+                self.c0 = 0;
             }
-            if c0 != 0 {
-                let vc0 = _mm256_set1_epi32(c0.cast_signed());
-                let diff = _mm256_or_si256(
-                    _mm256_or_si256(_mm256_xor_si256(va, vc0), _mm256_xor_si256(vb, vc0)),
-                    _mm256_xor_si256(vc, vc0),
-                );
-                if _mm256_testz_si256(diff, diff) != 0 {
-                    return MgChunk24::AllMatchC0;
+            self.n1 -= 1;
+            if self.n1 == 0 {
+                self.c1 = 0;
+            }
+        }
+    }
+
+    /// Merges `cnt` occurrences of RGB color `c` (`cnt == 0` is a no-op;
+    /// otherwise `c != 0`), preserving `n0 + n1 + 3 * decrements == total_pixels`.
+    #[inline]
+    fn merge_weighted(&mut self, c: u32, cnt: usize) {
+        if cnt == 0 {
+            return;
+        }
+        if c == self.c0 {
+            self.n0 += cnt;
+        } else if c == self.c1 {
+            self.n1 += cnt;
+        } else if self.n0 == 0 {
+            self.c0 = c;
+            self.n0 = cnt;
+        } else if self.n1 == 0 {
+            self.c1 = c;
+            self.n1 = cnt;
+        } else {
+            let d = cnt.min(self.n0).min(self.n1);
+            self.n0 -= d;
+            self.n1 -= d;
+            if self.n0 == 0 {
+                self.c0 = 0;
+            }
+            if self.n1 == 0 {
+                self.c1 = 0;
+            }
+            let rem = cnt - d;
+            if rem > 0 {
+                if self.n0 == 0 {
+                    self.c0 = c;
+                    self.n0 = rem;
+                } else {
+                    self.c1 = c;
+                    self.n1 = rem;
                 }
             }
-            MgChunk24::Mixed(eq_mask)
         }
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", not(miri))))]
-    {
-        let mut va = [0u32; 8];
-        let mut vb = [0u32; 8];
-        let mut vc = [0u32; 8];
-        for i in 0..8 {
-            // SAFETY: Caller guarantees 24 `Vec4u8` readable at `row_ptr.add(x)`.
-            va[i] = unsafe { load_pixel_le(row_ptr, x + i) } | 0xFF00_0000;
-            // SAFETY: Caller guarantees 24 `Vec4u8` readable at `row_ptr.add(x)`.
-            vb[i] = unsafe { load_pixel_le(row_ptr, x + 8 + i) } | 0xFF00_0000;
-            // SAFETY: Caller guarantees 24 `Vec4u8` readable at `row_ptr.add(x)`.
-            vc[i] = unsafe { load_pixel_le(row_ptr, x + 16 + i) } | 0xFF00_0000;
-        }
-        let mut eq_mask = 0u32;
-        for i in 0..8 {
-            if va[i] == vb[i] || vb[i] == vc[i] || va[i] == vc[i] {
-                eq_mask |= 1u32 << i;
-            }
-        }
-        if eq_mask == 0 {
-            return MgChunk24::AllDistinctTriples;
-        }
-        if c0 != 0 {
-            let mut diff = 0u32;
-            for ((&a, &b), &c) in va.iter().zip(&vb).zip(&vc) {
-                diff |= (a ^ c0) | (b ^ c0) | (c ^ c0);
-            }
-            if diff == 0 {
-                return MgChunk24::AllMatchC0;
-            }
-        }
-        MgChunk24::Mixed(eq_mask)
     }
 }
 
-/// Feeds one RGB color `c` (`c & 0xFF00_0000 == 0xFF00_0000`, hence `c != 0`)
-/// into 2-slot Misra-Gries state maintaining `n0 == 0 <=> c0 == 0`,
-/// `n1 == 0 <=> c1 == 0`, and `n0 > 0 && n1 > 0 => c0 != c1`.
-#[inline(always)]
-fn mg_push(c: u32, c0: &mut u32, n0: &mut usize, c1: &mut u32, n1: &mut usize) {
-    if c == *c0 {
-        *n0 += 1;
-    } else if c == *c1 {
-        *n1 += 1;
-    } else if *n0 == 0 {
-        *c0 = c;
-        *n0 = 1;
-    } else if *n1 == 0 {
-        *c1 = c;
-        *n1 = 1;
-    } else {
-        *n0 -= 1;
-        if *n0 == 0 {
-            *c0 = 0;
+/// Validated suffix region `(ovf_ry, ovf_x)..end` of a `TileRect` inside `img`.
+#[derive(Copy, Clone)]
+struct MgSuffix<'a> {
+    img: ImagePointer<'a, Vec4u8>,
+    rect: TileRect,
+    ovf_ry: usize,
+    ovf_x: usize,
+    pf_rows: bool,
+}
+
+/// Portable scalar Misra-Gries Pass-1 suffix scan.
+///
+/// Returns `true` on early exit when `state.n0 >= threshold`; otherwise updates
+/// `state` in place across `(ovf_ry, ovf_x)..end`.
+///
+/// # Safety
+/// `suffix.rect` must be non-empty, `suffix.ovf_ry < suffix.rect.h`,
+/// `suffix.ovf_x < suffix.rect.w`, and `suffix.rect` must lie within
+/// `suffix.img` (`x0 + tw <= img.width()` and `y0 + th <= img.height()`)
+/// pointing to initialized `Vec4u8` values valid for reads for the duration of
+/// the call.
+#[inline]
+unsafe fn mg_pass1_scalar(suffix: MgSuffix<'_>, threshold: usize, state: &mut MgState) -> bool {
+    let x0 = suffix.rect.x as usize;
+    let y0 = suffix.rect.y as usize;
+    let tw = suffix.rect.w as usize;
+    let th = suffix.rect.h as usize;
+    let stride_px = suffix.img.stride();
+    for ry in suffix.ovf_ry..th {
+        let row_start = (y0 + ry) * stride_px + x0;
+        // SAFETY: By this function's `# Safety` contract, `ry < th` and every
+        // row of `rect` lies within `img` at stride `stride_px`.
+        let row_ptr = unsafe { suffix.img.as_ptr().add(row_start) };
+        if suffix.pf_rows && ry + super::prefetch::PHASE_B_ROW_LOOKAHEAD < th {
+            // SAFETY: `ry + PHASE_B_ROW_LOOKAHEAD < th`, so the lookahead row
+            // lies inside `rect` within `img`.
+            unsafe {
+                super::prefetch::row_t0(
+                    row_ptr
+                        .add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                        .cast::<u8>(),
+                    tw * 4,
+                );
+            }
         }
-        *n1 -= 1;
-        if *n1 == 0 {
-            *c1 = 0;
+        let x_start = if ry == suffix.ovf_ry { suffix.ovf_x } else { 0 };
+        for x in x_start..tw {
+            // SAFETY: `x < tw` and `row_ptr` is valid for `tw` `Vec4u8` reads.
+            let c = unsafe { load_pixel_le(row_ptr, x) } | 0xFF00_0000;
+            state.push(c);
         }
+        state.normalize();
+        if state.n0 >= threshold {
+            return true;
+        }
+    }
+    false
+}
+
+/// Counts exact suffix occurrences of `c0` (and `c1` when `check1` is true)
+/// over `(ovf_ry, ovf_x)..end`, returning `(suffix0, suffix1)`.
+///
+/// Uses `u32` accumulators (`n_px <= u32::MAX`) with `check1` hoisted outside
+/// the inner pixel loop so LLVM auto-vectorizes both paths while sharing one
+/// row/prefetch loop.
+///
+/// # Safety
+/// Same `# Safety` preconditions on `suffix` as [`mg_pass1_scalar`].
+#[inline]
+unsafe fn mg_count_suffix(suffix: MgSuffix<'_>, c0: u32, c1: u32, check1: bool) -> (u32, u32) {
+    let x0 = suffix.rect.x as usize;
+    let y0 = suffix.rect.y as usize;
+    let tw = suffix.rect.w as usize;
+    let th = suffix.rect.h as usize;
+    let stride_px = suffix.img.stride();
+    let mut exact0 = 0u32;
+    let mut exact1 = 0u32;
+    for ry in suffix.ovf_ry..th {
+        let row_start = (y0 + ry) * stride_px + x0;
+        // SAFETY: By this function's `# Safety` contract, `ry < th` and every
+        // row of `rect` lies within `img` at stride `stride_px`.
+        let row_ptr = unsafe { suffix.img.as_ptr().add(row_start) };
+        if suffix.pf_rows && ry + super::prefetch::PHASE_B_ROW_LOOKAHEAD < th {
+            // SAFETY: `ry + PHASE_B_ROW_LOOKAHEAD < th`, so the lookahead row
+            // lies inside `rect` within `img`.
+            unsafe {
+                super::prefetch::row_t0(
+                    row_ptr
+                        .add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                        .cast::<u8>(),
+                    tw * 4,
+                );
+            }
+        }
+        let x_start = if ry == suffix.ovf_ry { suffix.ovf_x } else { 0 };
+        if check1 {
+            for x in x_start..tw {
+                // SAFETY: `x < tw` and `row_ptr` is valid for `tw` `Vec4u8` reads.
+                let c = unsafe { load_pixel_le(row_ptr, x) } | 0xFF00_0000;
+                exact0 += u32::from(c == c0);
+                exact1 += u32::from(c == c1);
+            }
+        } else {
+            for x in x_start..tw {
+                // SAFETY: `x < tw` and `row_ptr` is valid for `tw` `Vec4u8` reads.
+                let c = unsafe { load_pixel_le(row_ptr, x) } | 0xFF00_0000;
+                exact0 += u32::from(c == c0);
+            }
+        }
+    }
+    (exact0, exact1)
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod mg_avx2 {
+    use std::arch::x86_64::__m256i;
+    use std::arch::x86_64::_mm_add_epi32;
+    use std::arch::x86_64::_mm_cvtsi128_si32;
+    use std::arch::x86_64::_mm_shuffle_epi32;
+    use std::arch::x86_64::_mm256_add_epi32;
+    use std::arch::x86_64::_mm256_and_si256;
+    use std::arch::x86_64::_mm256_andnot_si256;
+    use std::arch::x86_64::_mm256_castsi256_si128;
+    use std::arch::x86_64::_mm256_cmpeq_epi32;
+    use std::arch::x86_64::_mm256_extracti128_si256;
+    use std::arch::x86_64::_mm256_loadu_si256;
+    use std::arch::x86_64::_mm256_or_si256;
+    use std::arch::x86_64::_mm256_set1_epi32;
+    use std::arch::x86_64::_mm256_setzero_si256;
+    use std::arch::x86_64::_mm256_storeu_si256;
+    use std::arch::x86_64::_mm256_sub_epi32;
+
+    use crate::filtering::palette::MgState;
+    use crate::filtering::palette::MgSuffix;
+    use crate::filtering::palette::load_pixel_le;
+    use crate::filtering::prefetch;
+
+    #[derive(Copy, Clone)]
+    struct Lanes8 {
+        c0: __m256i,
+        n0: __m256i,
+        c1: __m256i,
+        n1: __m256i,
+    }
+
+    impl Lanes8 {
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn zero(zero: __m256i) -> Self {
+            Self {
+                c0: zero,
+                n0: zero,
+                c1: zero,
+                n1: zero,
+            }
+        }
+
+        /// Branchless 8-lane 2-slot Misra-Gries step over non-zero RGB pixels
+        /// `v` (`v | 0xFF00_0000`).
+        ///
+        /// Lazily clears stale `c0`/`c1` at entry via `z0`/`z1` (`n == 0 => c = 0`),
+        /// so `m0 & z0 == 0` and `m1 & z1 == 0` (since `v != 0`). Exploiting
+        /// those disjointness identities removes `hit = m0 | m1`, keeps peak
+        /// scratch pressure to 6 YMMs (zero spills across 2x8-lane streams),
+        /// and uses zero `vpblendvb` instructions.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn step(&mut self, v: __m256i, zero: __m256i) {
+            let z0 = _mm256_cmpeq_epi32(self.n0, zero);
+            let c0_clean = _mm256_andnot_si256(z0, self.c0);
+            let m0 = _mm256_cmpeq_epi32(v, c0_clean);
+
+            let z1 = _mm256_cmpeq_epi32(self.n1, zero);
+            let c1_clean = _mm256_andnot_si256(z1, self.c1);
+            let m1 = _mm256_cmpeq_epi32(v, c1_clean);
+
+            let ins0 = _mm256_andnot_si256(m1, z0);
+            let m0z0 = _mm256_or_si256(m0, z0);
+            self.n0 = _mm256_sub_epi32(self.n0, _mm256_or_si256(m0, ins0));
+            self.c0 = _mm256_or_si256(c0_clean, _mm256_and_si256(v, ins0));
+
+            let ins1 = _mm256_andnot_si256(m0z0, z1);
+            self.c1 = _mm256_or_si256(c1_clean, _mm256_and_si256(v, ins1));
+            let m1z1 = _mm256_or_si256(m1, z1);
+            let dec = _mm256_cmpeq_epi32(_mm256_or_si256(m0z0, m1z1), zero);
+            self.n0 = _mm256_add_epi32(self.n0, dec);
+            self.n1 = _mm256_sub_epi32(_mm256_add_epi32(self.n1, dec), _mm256_or_si256(m1, ins1));
+        }
+    }
+
+    /// Sums the lower-bound frequency of `cand` (`cand != 0`) across all 16
+    /// independent 2-slot Misra-Gries lanes without modifying lane state.
+    ///
+    /// Masking by `n0`/`n1` automatically zeroes any lane with a stale `c`
+    /// where `n == 0`, and `n0 > 0 && n1 > 0 => c0 != c1` guarantees each lane
+    /// contributes at most one slot.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn count_cand_16(cand: u32, a: Lanes8, b: Lanes8) -> usize {
+        let vc = _mm256_set1_epi32(cand.cast_signed());
+        let s0a = _mm256_and_si256(_mm256_cmpeq_epi32(a.c0, vc), a.n0);
+        let s1a = _mm256_and_si256(_mm256_cmpeq_epi32(a.c1, vc), a.n1);
+        let s0b = _mm256_and_si256(_mm256_cmpeq_epi32(b.c0, vc), b.n0);
+        let s1b = _mm256_and_si256(_mm256_cmpeq_epi32(b.c1, vc), b.n1);
+        let sum = _mm256_add_epi32(_mm256_add_epi32(s0a, s1a), _mm256_add_epi32(s0b, s1b));
+        let hi = _mm256_extracti128_si256::<1>(sum);
+        let lo = _mm256_castsi256_si128(sum);
+        let s1 = _mm_add_epi32(lo, hi);
+        let s2 = _mm_add_epi32(s1, _mm_shuffle_epi32::<0b01_00_11_10>(s1));
+        let s3 = _mm_add_epi32(s2, _mm_shuffle_epi32::<0b10_11_00_01>(s2));
+        _mm_cvtsi128_si32(s3).cast_unsigned() as usize
+    }
+
+    /// Branchless dual-stream 16-lane AVX2 Misra-Gries Pass-1 suffix scan.
+    ///
+    /// Processes 16 pixels per iteration across two independent 8-lane YMM
+    /// streams (zero scalar tail on 128/256-px rows), performs a cheap
+    /// non-destructive early-exit check every 8 rows, and merges all 16 lanes
+    /// into `state` via [`MgState::merge_weighted`] at the end.
+    ///
+    /// Returns `true` on early exit when a color is proven to reach `threshold`.
+    ///
+    /// # Safety
+    /// Caller must ensure AVX2 is supported on the current CPU and satisfy all
+    /// `# Safety` preconditions of [`super::mg_pass1_scalar`] on `suffix`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn pass1(
+        suffix: MgSuffix<'_>,
+        threshold: usize,
+        state: &mut MgState,
+    ) -> bool {
+        let x0 = suffix.rect.x as usize;
+        let y0 = suffix.rect.y as usize;
+        let tw = suffix.rect.w as usize;
+        let th = suffix.rect.h as usize;
+        let stride_px = suffix.img.stride();
+
+        let mut local = *state;
+        let zero = _mm256_setzero_si256();
+        let alpha = _mm256_set1_epi32(0xFF00_0000u32.cast_signed());
+        let mut a = Lanes8::zero(zero);
+        let mut b = Lanes8::zero(zero);
+
+        for ry in suffix.ovf_ry..th {
+            let row_start = (y0 + ry) * stride_px + x0;
+            // SAFETY: By this function's `# Safety` contract, `ry < th` and every
+            // row of `rect` lies within `img` at stride `stride_px`.
+            let row_ptr = unsafe { suffix.img.as_ptr().add(row_start) };
+            if suffix.pf_rows && ry + prefetch::PHASE_B_ROW_LOOKAHEAD < th {
+                // SAFETY: `ry + PHASE_B_ROW_LOOKAHEAD < th`, so the lookahead row
+                // lies inside `rect` within `img`.
+                unsafe {
+                    prefetch::row_t0(
+                        row_ptr
+                            .add(prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                            .cast::<u8>(),
+                        tw * 4,
+                    );
+                }
+            }
+            let mut x = if ry == suffix.ovf_ry { suffix.ovf_x } else { 0 };
+            while x + 16 <= tw {
+                // SAFETY: `x + 16 <= tw` and `row_ptr` is valid for `tw` initialized
+                // `Vec4u8` reads (64 contiguous bytes at `row_ptr.add(x)`).
+                let p = unsafe { row_ptr.add(x).cast::<__m256i>() };
+                // SAFETY: `p` points to 32 readable bytes within the 64-byte valid span.
+                let va = _mm256_or_si256(unsafe { _mm256_loadu_si256(p) }, alpha);
+                a.step(va, zero);
+                // Load `vb` after `a.step` so `vb` does not occupy a 7th scratch
+                // YMM register across stream A (keeps inner loop at 0 spills).
+                // SAFETY: `p.add(1)` points to the upper 32 readable bytes within the
+                // same 64-byte valid pixel span.
+                let vb = _mm256_or_si256(unsafe { _mm256_loadu_si256(p.add(1)) }, alpha);
+                b.step(vb, zero);
+                x += 16;
+            }
+            while x < tw {
+                // SAFETY: `x < tw` and `row_ptr` is valid for `tw` `Vec4u8` reads.
+                let c = unsafe { load_pixel_le(row_ptr, x) } | 0xFF00_0000;
+                local.push(c);
+                x += 1;
+            }
+
+            // Periodic non-destructive early exit: checks both the prefix/tail
+            // leader `local.c0` and lane 8 (`b.c0[0]`, avoiding left-gutter column 0).
+            if (ry & 7) == 7 && ry + 1 < th {
+                if local.c0 != 0 && local.n0 + count_cand_16(local.c0, a, b) >= threshold {
+                    return true;
+                }
+                let cand = _mm_cvtsi128_si32(_mm256_castsi256_si128(b.c0)).cast_unsigned();
+                if cand != 0 && cand != local.c0 {
+                    let mut sum = count_cand_16(cand, a, b);
+                    if cand == local.c1 {
+                        sum += local.n1;
+                    }
+                    if sum >= threshold {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        let mut lane_c0 = [0u32; 16];
+        let mut lane_n0 = [0u32; 16];
+        let mut lane_c1 = [0u32; 16];
+        let mut lane_n1 = [0u32; 16];
+        // SAFETY: Each `lane_*` is a 64-byte (`[u32; 16]`) stack array exclusively
+        // owned by this function; offsets `0` and `8` each point to 32 writable bytes
+        // satisfying `_mm256_storeu_si256`.
+        unsafe {
+            _mm256_storeu_si256(lane_c0.as_mut_ptr().cast(), a.c0);
+            _mm256_storeu_si256(lane_c0.as_mut_ptr().add(8).cast(), b.c0);
+            _mm256_storeu_si256(lane_n0.as_mut_ptr().cast(), a.n0);
+            _mm256_storeu_si256(lane_n0.as_mut_ptr().add(8).cast(), b.n0);
+            _mm256_storeu_si256(lane_c1.as_mut_ptr().cast(), a.c1);
+            _mm256_storeu_si256(lane_c1.as_mut_ptr().add(8).cast(), b.c1);
+            _mm256_storeu_si256(lane_n1.as_mut_ptr().cast(), a.n1);
+            _mm256_storeu_si256(lane_n1.as_mut_ptr().add(8).cast(), b.n1);
+        }
+
+        for i in 0..16 {
+            local.merge_weighted(lane_c0[i], lane_n0[i] as usize);
+            local.merge_weighted(lane_c1[i], lane_n1[i] as usize);
+        }
+        *state = local;
+        false
     }
 }
 
@@ -644,10 +940,10 @@ impl ColorTable {
     /// 257th unique RGB color sits at `(ovf_ry, ovf_x)`.
     ///
     /// Bulk-seeds 2-slot Misra-Gries from the exact prefix counts in O(256),
-    /// scans only the remaining suffix `(ovf_ry, ovf_x)..end` using algebraic
-    /// triple cancellation (`n0 + n1 + 3 * decrements == n_px`), and runs an
-    /// exact count verification over the suffix only in the narrow uncertain
-    /// band.
+    /// scans the remaining suffix `(ovf_ry, ovf_x)..end` across 16 independent
+    /// branchless AVX2 Misra-Gries lanes (or the scalar fallback) merged back
+    /// into 2 slots (`n0 + n1 + 3 * decrements == n_px`), and runs an exact
+    /// suffix count verification only in the narrow uncertain band.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn finish_misra_gries_from_counts(
@@ -665,158 +961,79 @@ impl ColorTable {
         let tw = rect.w as usize;
         let th = rect.h as usize;
         let n_px = tw * th;
+        assert!(
+            tw > 0
+                && th > 0
+                && ovf_ry < th
+                && ovf_x < tw
+                && n_px <= u32::MAX as usize
+                && x0 + tw <= img.width()
+                && y0 + th <= img.height()
+        );
 
-        let mut c0 = 0u32;
-        let mut n0 = 0usize;
-        let mut c1 = 0u32;
-        let mut n1 = 0usize;
-
+        let mut state = MgState::default();
         for (&c, &cnt) in rgb_palette.iter().zip(self.counts.iter()) {
             let cnt = cnt as usize;
             if cnt >= threshold {
                 return HybridScan::TextSafeNoPalette;
             }
-            if n0 == 0 {
-                c0 = c;
-                n0 = cnt;
-            } else if n1 == 0 {
-                c1 = c;
-                n1 = cnt;
-            } else {
-                let d = cnt.min(n0).min(n1);
-                n0 -= d;
-                n1 -= d;
-                if n0 == 0 {
-                    c0 = 0;
-                }
-                if n1 == 0 {
-                    c1 = 0;
-                }
-                let rem = cnt - d;
-                if rem > 0 {
-                    if n0 == 0 {
-                        c0 = c;
-                        n0 = rem;
-                    } else {
-                        c1 = c;
-                        n1 = rem;
-                    }
-                }
-            }
+            state.merge_weighted(c, cnt);
         }
-        if n1 > n0 {
-            std::mem::swap(&mut c0, &mut c1);
-            std::mem::swap(&mut n0, &mut n1);
-        }
+        state.normalize();
 
         let stride_px = img.stride();
-        let pf_rows = stride_px > tw && stride_px * 4 >= super::prefetch::MIN_PAGE_STRIDE_BYTES;
-        assert!(x0 + tw <= img.width() && y0 + th <= img.height());
-        for ry in ovf_ry..th {
-            let row_ptr = img.sub_row(y0 + ry, x0, tw).ptr();
-            if pf_rows && ry + super::prefetch::PHASE_B_ROW_LOOKAHEAD < th {
-                // SAFETY: Asserted `x0 + tw <= img.width() && y0 + th <= img.height()` above
-                // and `ry + PHASE_B_ROW_LOOKAHEAD < th`.
-                unsafe {
-                    super::prefetch::row_t0(
-                        row_ptr
-                            .add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
-                            .cast::<u8>(),
-                        tw * 4,
-                    );
-                }
-            }
-            let mut x = if ry == ovf_ry { ovf_x } else { 0 };
-
-            // Process 24 pixels at a time as 8 disjoint triples
-            // `(p[x+i], p[x+8+i], p[x+16+i])`: any triple of 3 pairwise-distinct
-            // colors cancels out in 2-slot Misra-Gries without altering
-            // `(c0, n0, c1, n1)`, and all-`c0` background spans add 24 in O(1).
-            while x + 24 <= tw {
-                // SAFETY: `x + 24 <= tw` and `row_ptr` is valid for `tw` reads.
-                match unsafe { classify_mg_chunk_24(row_ptr, x, c0) } {
-                    MgChunk24::AllDistinctTriples => {},
-                    MgChunk24::AllMatchC0 => {
-                        n0 += 24;
-                    },
-                    MgChunk24::Mixed(mut mask) => {
-                        while mask != 0 {
-                            let i = mask.trailing_zeros() as usize;
-                            mask &= mask - 1;
-                            // SAFETY: `i < 8`, `x + 24 <= tw`, and `row_ptr` is valid for `tw` reads.
-                            let a = unsafe { load_pixel_le(row_ptr, x + i) } | 0xFF00_0000;
-                            // SAFETY: `i < 8`, `x + 24 <= tw`, and `row_ptr` is valid for `tw` reads.
-                            let b = unsafe { load_pixel_le(row_ptr, x + 8 + i) } | 0xFF00_0000;
-                            // SAFETY: `i < 8`, `x + 24 <= tw`, and `row_ptr` is valid for `tw` reads.
-                            let c = unsafe { load_pixel_le(row_ptr, x + 16 + i) } | 0xFF00_0000;
-                            mg_push(a, &mut c0, &mut n0, &mut c1, &mut n1);
-                            mg_push(b, &mut c0, &mut n0, &mut c1, &mut n1);
-                            mg_push(c, &mut c0, &mut n0, &mut c1, &mut n1);
-                        }
-                    },
-                }
-                x += 24;
-            }
-            while x < tw {
-                // SAFETY: `x < tw` and `row_ptr` is valid for `tw` reads.
-                let c = unsafe { load_pixel_le(row_ptr, x) } | 0xFF00_0000;
-                mg_push(c, &mut c0, &mut n0, &mut c1, &mut n1);
-                x += 1;
-            }
-            if n1 > n0 {
-                std::mem::swap(&mut c0, &mut c1);
-                std::mem::swap(&mut n0, &mut n1);
-            }
-            if n0 >= threshold {
-                return HybridScan::TextSafeNoPalette;
-            }
+        let suffix = MgSuffix {
+            img,
+            rect,
+            ovf_ry,
+            ovf_x,
+            pf_rows: stride_px > tw && stride_px * 4 >= super::prefetch::MIN_PAGE_STRIDE_BYTES,
+        };
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        let early_ts = if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: `is_x86_feature_detected!("avx2")` verified AVX2 support;
+            // the hoisted `assert!` above verified non-empty `rect`, in-bounds
+            // `(ovf_ry, ovf_x)`, and `rect` within `img`.
+            unsafe { mg_avx2::pass1(suffix, threshold, &mut state) }
+        } else {
+            // SAFETY: The hoisted `assert!` above verified `rect` lies within
+            // `img` and `(ovf_ry, ovf_x)` is in bounds.
+            unsafe { mg_pass1_scalar(suffix, threshold, &mut state) }
+        };
+        #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+        // SAFETY: The hoisted `assert!` above verified `rect` lies within
+        // `img` and `(ovf_ry, ovf_x)` is in bounds.
+        let early_ts = unsafe { mg_pass1_scalar(suffix, threshold, &mut state) };
+        if early_ts {
+            return HybridScan::TextSafeNoPalette;
         }
 
-        debug_assert!(n0 + n1 <= n_px && (n_px - n0 - n1).is_multiple_of(3));
-        let decrements = (n_px - n0 - n1) / 3;
-        let check0 = n0 > 0 && n0 + decrements >= threshold;
-        let check1 = n1 > 0 && n1 + decrements >= threshold;
-        if !check0 && !check1 {
+        state.normalize();
+        if state.n0 >= threshold {
+            return HybridScan::TextSafeNoPalette;
+        }
+
+        assert!(state.n0 + state.n1 <= n_px && (n_px - state.n0 - state.n1).is_multiple_of(3));
+        let decrements = (n_px - state.n0 - state.n1) / 3;
+        let check0 = state.n0 > 0 && state.n0 + decrements >= threshold;
+        let check1 = state.n1 > 0 && state.n1 + decrements >= threshold;
+        // Since `state.n0 >= state.n1`, `check1` implies `check0`.
+        if !check0 {
             return HybridScan::Photo;
         }
 
-        let mut exact0 = if check0 {
-            self.prefix_count(cur_epoch, c0)
+        let prefix0 = self.prefix_count(cur_epoch, state.c0) as u32;
+        let prefix1 = if check1 {
+            self.prefix_count(cur_epoch, state.c1) as u32
         } else {
             0
         };
-        let mut exact1 = if check1 {
-            self.prefix_count(cur_epoch, c1)
-        } else {
-            0
-        };
-        for ry in ovf_ry..th {
-            let row_ptr = img.sub_row(y0 + ry, x0, tw).ptr();
-            if pf_rows && ry + super::prefetch::PHASE_B_ROW_LOOKAHEAD < th {
-                // SAFETY: Asserted `x0 + tw <= img.width() && y0 + th <= img.height()` above
-                // and `ry + PHASE_B_ROW_LOOKAHEAD < th`.
-                unsafe {
-                    super::prefetch::row_t0(
-                        row_ptr
-                            .add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
-                            .cast::<u8>(),
-                        tw * 4,
-                    );
-                }
-            }
-            let x_start = if ry == ovf_ry { ovf_x } else { 0 };
-            for x in x_start..tw {
-                // SAFETY: `x < tw` and `row_ptr` is valid for `tw` reads.
-                let c = unsafe { load_pixel_le(row_ptr, x) } | 0xFF00_0000;
-                if check0 && c == c0 {
-                    exact0 += 1;
-                } else if check1 && c == c1 {
-                    exact1 += 1;
-                }
-            }
-        }
-
-        if exact0 >= threshold || exact1 >= threshold {
+        // SAFETY: The hoisted `assert!` above verified `rect` lies within
+        // `img` and `(ovf_ry, ovf_x)` is in bounds.
+        let (suf0, suf1) = unsafe { mg_count_suffix(suffix, state.c0, state.c1, check1) };
+        if (prefix0 + suf0) as usize >= threshold
+            || (check1 && (prefix1 + suf1) as usize >= threshold)
+        {
             HybridScan::TextSafeNoPalette
         } else {
             HybridScan::Photo

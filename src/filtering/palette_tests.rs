@@ -583,6 +583,331 @@ fn test_is_text_safe_thresholds_and_misra_gries_adversarial() {
     }
 }
 
+#[test]
+fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
+    let mut scratch = PaletteScratch::new();
+    let mut ref_scratch = PaletteScratch::new();
+    let unique_color = |i: usize| -> Vec4u8 {
+        Vec4u8(
+            (i & 0xFF) as u8,
+            ((i >> 8) & 0xFF) as u8,
+            ((i >> 16) & 0xFF) as u8,
+            0xFF,
+        )
+    };
+    let dom = Vec4u8(0xFA, 0xFB, 0xFC, 0xFF);
+    let threshold_for = |n: usize| (n * TEXT_SAFE_DOMINANT_BG_PCT).div_ceil(100);
+
+    // 1. Every column stripe modulo 16 (`0..16`) at exact `threshold - 1`,
+    //    `threshold`, and `threshold + 1`: concentrates `dom` into 8 stripes
+    //    starting at `(col + k) % 16` after an overflow prefix so all 16
+    //    AVX2 lanes are exercised as leading, interior, and trailing lanes.
+    let (sw, sh) = (32usize, 40usize);
+    let sn = sw * sh;
+    let sth = threshold_for(sn);
+    let srect = TileRect {
+        x: 0,
+        y: 0,
+        w: sw as u32,
+        h: sh as u32,
+    };
+    for col in 0..16usize {
+        for (cnt, expected) in [(sth - 1, false), (sth, true), (sth + 1, true)] {
+            let mut buf: Vec<Vec4u8> = (0..sn).map(|i| unique_color(i + 1)).collect();
+            let mut placed = 0usize;
+            for y in 9..sh {
+                for x in 0..sw {
+                    if placed < cnt && (x + 16 - col) % 16 < 8 {
+                        buf[y * sw + x] = dom;
+                        placed += 1;
+                    }
+                }
+            }
+            assert_eq!(placed, cnt);
+            let scan =
+                assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &buf, sw, srect, false);
+            assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &buf, sw, srect, true);
+            assert_eq!(scan.is_text_safe(), expected, "stripe col={col} cnt={cnt}");
+        }
+    }
+
+    // 2. Single-lane suffix heavy hitter + prefix merge (`col in 0..16`):
+    //    forces `MgState::merge_weighted` to combine prefix counts with a
+    //    single surviving AVX2 lane `col` without self-cancellation.
+    for col in 0..16usize {
+        let (w, h) = (16usize, 48usize);
+        let n = w * h;
+        let th = threshold_for(n);
+        let rect = TileRect {
+            x: 0,
+            y: 0,
+            w: w as u32,
+            h: h as u32,
+        };
+        for (cnt, expected) in [(th - 1, false), (th, true)] {
+            let mut buf = vec![Vec4u8(0, 0, 0, 0xFF); n];
+            // Fill prefix with `cnt - 22` copies of `dom` + 255 other colors so
+            // overflow triggers cleanly, then put the remaining 22 copies
+            // exclusively in column `col`.
+            let suf_dom = 22usize;
+            let pre_dom = cnt - suf_dom;
+            buf[..pre_dom].fill(dom);
+            for (u, px) in (1usize..).zip(&mut buf[pre_dom..]) {
+                *px = unique_color(u);
+            }
+            for ry in (h - suf_dom)..h {
+                buf[ry * w + col] = dom;
+            }
+            let scan =
+                assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &buf, w, rect, false);
+            assert_eq!(
+                scan.is_text_safe(),
+                expected,
+                "single-lane merge col={col} cnt={cnt}"
+            );
+        }
+    }
+
+    // 3. All boundary/odd tile widths `tw = 1..=33` with padded stride,
+    //    non-zero `(x0, y0)`, and non-zero `ovf_x` across row boundaries.
+    for tw in 1..=33usize {
+        let th = (520usize).div_ceil(tw).max(12);
+        let n = tw * th;
+        let thresh = threshold_for(n);
+        let stride = tw + 13;
+        let (x0, y0) = (5usize, 3usize);
+        let rect = TileRect {
+            x: x0 as u32,
+            y: y0 as u32,
+            w: tw as u32,
+            h: th as u32,
+        };
+        for (cnt, expected) in [(thresh - 1, false), (thresh, true)] {
+            // Fill outer padding with `dom` so out-of-rect reads would corrupt result.
+            let mut padded = vec![dom; stride * (y0 + th + 4)];
+            let mut idx = 0usize;
+            for ry in 0..th {
+                for rx in 0..tw {
+                    let px = if idx >= n - cnt {
+                        dom
+                    } else {
+                        unique_color(idx + 1)
+                    };
+                    padded[(y0 + ry) * stride + x0 + rx] = px;
+                    idx += 1;
+                }
+            }
+            let scan = assert_scan_matches_oracle(
+                &mut scratch,
+                &mut ref_scratch,
+                &padded,
+                stride,
+                rect,
+                false,
+            );
+            assert_eq!(scan.is_text_safe(), expected, "tw={tw} th={th} cnt={cnt}");
+        }
+    }
+
+    // 4. Periodic early-exit edge cases:
+    //    (a) Left-gutter column 0 minority + lane-8 (`b.c0[0]`) dominant fill.
+    //    (b) Stale `b.c0[0]` decremented to `n0 == 0` right before `(ry & 7) == 7`
+    //        while total `dom == threshold - 1` (must NOT false-positive).
+    //    (c) Translucent `finish_translucent_rgb -> finish_misra_gries_from_counts`
+    //        handoff with dominant RGB split across 16 alpha values.
+    {
+        let (w, h) = (64usize, 24usize);
+        let n = w * h;
+        let th = threshold_for(n);
+        let rect = TileRect {
+            x: 0,
+            y: 0,
+            w: w as u32,
+            h: h as u32,
+        };
+        let gutter = Vec4u8(1, 2, 3, 0xFF);
+        // (a) Gutter on col 0, `dom` on cols 1..64 starting row 5 (exceeds `th` by row 15).
+        let mut buf: Vec<Vec4u8> = (0..n).map(|i| unique_color(i + 10)).collect();
+        for ry in 0..h {
+            buf[ry * w] = gutter;
+        }
+        let mut placed = 0usize;
+        for ry in 5..h {
+            for rx in 1..w {
+                if placed < th {
+                    buf[ry * w + rx] = dom;
+                    placed += 1;
+                }
+            }
+        }
+        assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &buf, w, rect, false);
+
+        // (b) Stale `b.c0[0]` with `n0 == 0` on row 7: put `dom` in lane 8 on row 5,
+        //     a distinct color in lane 8 on row 6, and a 3rd distinct color in lane 8
+        //     on row 7 (decrementing both slots in lane 8 to 0 while leaving stale `c0`).
+        let mut stale: Vec<Vec4u8> = (0..n).map(|i| unique_color(i + 100)).collect();
+        stale[5 * w + 8] = dom;
+        stale[6 * w + 8] = Vec4u8(9, 8, 7, 0xFF);
+        stale[7 * w + 8] = Vec4u8(6, 5, 4, 0xFF);
+        let mut need = th - 2; // total `dom` = `th - 1`!
+        for ry in 8..h {
+            for rx in 0..w {
+                if rx != 8 && need > 0 {
+                    stale[ry * w + rx] = dom;
+                    need -= 1;
+                }
+            }
+        }
+        let stale_scan =
+            assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &stale, w, rect, false);
+        assert_eq!(stale_scan, HybridScan::Photo);
+
+        // (c) Translucent Argb8888 handoff: `th - 1` vs `th` with varying alpha.
+        for (cnt, expected) in [(th - 1, false), (th, true)] {
+            let mut tr: Vec<Vec4u8> = (0..n)
+                .map(|i| {
+                    let mut c = unique_color(i + 50);
+                    c.3 = 0x80 + (i & 0x7F) as u8;
+                    c
+                })
+                .collect();
+            for i in 0..cnt {
+                let mut c = dom;
+                c.3 = 0x40 + (i & 15) as u8;
+                tr[n - 1 - i] = c;
+            }
+            let scan =
+                assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &tr, w, rect, true);
+            assert_eq!(scan.is_text_safe(), expected);
+        }
+    }
+
+    // 5. Full `128x128` and `256x256` (`TILE_PIXELS = 65536`) boundary sweep
+    //    (skipped under Miri to keep Miri runtime bounded).
+    #[cfg(not(miri))]
+    for side in [128usize, 256usize] {
+        let n = side * side;
+        let th = threshold_for(n);
+        let rect = TileRect {
+            x: 0,
+            y: 0,
+            w: side as u32,
+            h: side as u32,
+        };
+        for (cnt, expected) in [(th - 1, false), (th, true), (th + 1, true)] {
+            let mut buf: Vec<Vec4u8> = (0..n).map(|i| unique_color(i + 1)).collect();
+            for px in &mut buf[n - cnt..] {
+                *px = dom;
+            }
+            let p = buf.as_ptr();
+            // SAFETY: `buf` outlives `bp` for the duration of this assertion.
+            let bp = unsafe { BufferPointer::new(&p, buf.len()) };
+            let img = ImagePointer::new(bp, side, side, side);
+            assert_eq!(
+                scratch.scan_hybrid_leaf::<false>(img, rect).is_text_safe(),
+                expected,
+                "side={side} cnt={cnt}"
+            );
+        }
+    }
+
+    // 6. Direct `mg_avx2::pass1` vs `mg_pass1_scalar` invariant and decision
+    //    parity across widths `1..=33`, `64`, and `128` with non-zero `ovf_x`.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        let mut rng = 0xCAFE_BABE_1616_2026u64;
+        for &(tw, th) in &[
+            (1usize, 40usize),
+            (7, 30),
+            (15, 24),
+            (16, 24),
+            (17, 24),
+            (31, 24),
+            (32, 24),
+            (33, 24),
+            (64, 24),
+            (128, 16),
+        ] {
+            let n = tw * th;
+            let thresh = threshold_for(n);
+            let mut buf = Vec::with_capacity(n);
+            for i in 0..n {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let v = (rng >> 32) as usize;
+                buf.push(if v % 100 < 36 {
+                    dom
+                } else {
+                    unique_color(1 + (v ^ i) % 4000)
+                });
+            }
+            let ovf_ry = 2usize.min(th - 1);
+            let ovf_x = (tw * 3 / 5).min(tw - 1);
+            let prefix_len = ovf_ry * tw + ovf_x;
+            let mut init = MgState::default();
+            let mut pre_counts = std::collections::HashMap::<u32, usize>::new();
+            for &px in &buf[..prefix_len] {
+                let c = u32::from_le_bytes([px.0, px.1, px.2, 0xFF]);
+                init.push(c);
+                *pre_counts.entry(c).or_insert(0) += 1;
+            }
+            init.normalize();
+            let p = buf.as_ptr();
+            // SAFETY: `buf` outlives `bp` for the duration of this loop iteration.
+            let bp = unsafe { BufferPointer::new(&p, buf.len()) };
+            let img = ImagePointer::new(bp, tw, th, tw);
+            let suffix = MgSuffix {
+                img,
+                rect: TileRect {
+                    x: 0,
+                    y: 0,
+                    w: tw as u32,
+                    h: th as u32,
+                },
+                ovf_ry,
+                ovf_x,
+                pf_rows: false,
+            };
+            let mut st_scalar = init;
+            let mut st_avx2 = init;
+            // SAFETY: `suffix.rect` matches `img` (`tw x th`) and `(ovf_ry, ovf_x)` is in bounds.
+            let early_s = unsafe { mg_pass1_scalar(suffix, thresh, &mut st_scalar) };
+            // SAFETY: AVX2 support checked above and `suffix` satisfies all bounds preconditions.
+            let early_a = unsafe { mg_avx2::pass1(suffix, thresh, &mut st_avx2) };
+
+            let resolve = |early: bool, mut st: MgState| -> bool {
+                if early {
+                    return true;
+                }
+                st.normalize();
+                if st.n0 >= thresh {
+                    return true;
+                }
+                assert!(st.n0 + st.n1 <= n && (n - st.n0 - st.n1).is_multiple_of(3));
+                let dec = (n - st.n0 - st.n1) / 3;
+                let c0 = st.n0 > 0 && st.n0 + dec >= thresh;
+                let c1 = st.n1 > 0 && st.n1 + dec >= thresh;
+                if !c0 {
+                    return false;
+                }
+                // SAFETY: `suffix` satisfies all bounds preconditions checked above.
+                let (s0, s1) = unsafe { mg_count_suffix(suffix, st.c0, st.c1, c1) };
+                pre_counts.get(&st.c0).copied().unwrap_or(0) + s0 as usize >= thresh
+                    || (c1 && pre_counts.get(&st.c1).copied().unwrap_or(0) + s1 as usize >= thresh)
+            };
+            let mut all_counts = std::collections::HashMap::<u32, usize>::new();
+            for &px in &buf {
+                let c = u32::from_le_bytes([px.0, px.1, px.2, 0xFF]);
+                *all_counts.entry(c).or_insert(0) += 1;
+            }
+            let expected = all_counts.values().copied().max().unwrap_or(0) >= thresh;
+            assert_eq!(resolve(early_s, st_scalar), expected, "scalar tw={tw}");
+            assert_eq!(resolve(early_a, st_avx2), expected, "avx2 tw={tw}");
+        }
+    }
+}
+
 fn colors_hashing_to(slot: usize, count: usize, alpha: u8) -> Vec<Vec4u8> {
     let mut out = Vec::with_capacity(count);
     let mut i = 0u32;

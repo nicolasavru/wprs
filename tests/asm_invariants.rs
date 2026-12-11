@@ -861,6 +861,54 @@ mod tests {
 
     #[test]
     #[cfg_attr(debug_assertions, ignore)]
+    fn misra_gries_pass1_avx2_invariants() {
+        let bin = wprsd_asm();
+        let finishers =
+            bin.require_matching("ColorTable::finish_misra_gries_from_counts", 1, |f| {
+                f.name.contains("finish_misra_gries_from_counts")
+            });
+        let pass1_out_of_line = bin.find_matching(|f| f.name.contains("palette::mg_avx2::pass1"));
+        let dispatch_trampolines = bin.find_matching(|f| {
+            f.name.contains("arch::dispatch_unsafe_avx") && f.name.contains("MisraGriesPass1")
+        });
+
+        for func in finishers
+            .iter()
+            .chain(pass1_out_of_line.iter())
+            .chain(dispatch_trampolines.iter())
+        {
+            assert_no_stack_probes(func);
+            let blends = func.matching_insns(|insn| insn.mnemonic == "vpblendvb");
+            assert!(
+                blends.is_empty(),
+                "Unexpected `vpblendvb` in `{}` (breaks zero-spill 16-lane Misra-Gries Pass 1):\n  {}",
+                func.name,
+                blends.join("\n  "),
+            );
+        }
+
+        // `mg_avx2::pass1` is either shared out-of-line or inlined into the
+        // AVX2 dispatcher / `finish_misra_gries_from_counts`. Verify whichever
+        // symbols hold the AVX2 Pass 1 loop.
+        let simd_holders = if !pass1_out_of_line.is_empty() {
+            &pass1_out_of_line
+        } else if !dispatch_trampolines.is_empty() {
+            &dispatch_trampolines
+        } else {
+            &finishers
+        };
+        for func in simd_holders {
+            assert_no_forbidden_calls(func, &["wprs::filtering::"]);
+            assert!(
+                func.has_register("%ymm"),
+                "Expected `%ymm` AVX2 instructions in `{}`.",
+                func.name,
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore)]
     fn decode_hot_workers_inlined_and_probe_free() {
         let bin = wprsc_asm();
 
