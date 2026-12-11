@@ -120,7 +120,7 @@ struct TagWireHarness {
     display: Display<WprsServerState>,
     _event_loop: EventLoop<'static, WprsServerState>,
     state: WprsServerState,
-    rx: crossbeam_channel::Receiver<SendType<Request>>,
+    rx: crate::serialization::PriorityReceiver<SendType<Request>>,
     conn_id: u64,
     conn: Connection,
     queue: EventQueue<TagWireClientData>,
@@ -147,7 +147,7 @@ impl TagWireHarness {
             state.handle_event(conn_id, RecvType::Connected);
             (conn_id, rx)
         } else {
-            (0, crossbeam_channel::unbounded().1)
+            (0, crate::serialization::PriorityReceiver::empty())
         };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();

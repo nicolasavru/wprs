@@ -1880,10 +1880,13 @@ impl WprsServerState {
         let serial = self
             .active_session()
             .and_then(|session| session.last_pointer_enter_serial);
+        let seq = self.next_cursor_seq;
+        self.next_cursor_seq += 1;
         self.serializer
             .writer()
             .send(SendType::Object(Request::CursorImage(CursorImage {
                 serial,
+                seq,
                 status: cursor_image_status,
             })));
     }

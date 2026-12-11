@@ -456,7 +456,9 @@ struct KsiWireHarness {
     display: smithay::reexports::wayland_server::Display<crate::server::WprsServerState>,
     _event_loop: smithay::reexports::calloop::EventLoop<'static, crate::server::WprsServerState>,
     state: crate::server::WprsServerState,
-    rx: crossbeam_channel::Receiver<crate::serialization::SendType<crate::serialization::Request>>,
+    rx: crate::serialization::PriorityReceiver<
+        crate::serialization::SendType<crate::serialization::Request>,
+    >,
     conn_id: u64,
     conn: smithay_client_toolkit::reexports::client::Connection,
     queue: smithay_client_toolkit::reexports::client::EventQueue<KsiWireClientData>,
@@ -496,7 +498,7 @@ impl KsiWireHarness {
             state.handle_event(conn_id, RecvType::Connected);
             (conn_id, rx)
         } else {
-            (0, crossbeam_channel::unbounded().1)
+            (0, crate::serialization::PriorityReceiver::empty())
         };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();

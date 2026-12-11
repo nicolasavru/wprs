@@ -1608,8 +1608,7 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
-    use crossbeam_channel::Receiver;
-
+    use crate::serialization::PriorityReceiver;
     use crate::serialization::wayland::CursorImage;
     use crate::serialization::wayland::CursorImageStatus;
     use crate::serialization::wayland::CursorShape;
@@ -1658,7 +1657,7 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     let wid = server_surface_id(&state, &surf);
 
-    let drain_cursors = |rx: &Receiver<SendType<Request>>| -> Vec<CursorImage> {
+    let drain_cursors = |rx: &PriorityReceiver<SendType<Request>>| -> Vec<CursorImage> {
         let mut out = Vec::new();
         while let Ok(msg) = rx.try_recv() {
             if let SendType::Object(Request::CursorImage(img)) = msg {

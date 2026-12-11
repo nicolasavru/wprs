@@ -12,10 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::Duration;
-
-use crossbeam_channel::TryRecvError;
-
 use super::*;
 
 #[test]
@@ -133,7 +129,7 @@ fn test_connection_slot_session_gating() {
     assert!(!writer.send(SendType::Object(10)));
 
     // 2. Pending session keeps `is_connected() == false` and discards pre-activation sends.
-    let (tx1, rx1) = crossbeam_channel::unbounded();
+    let (tx1, rx1) = priority_channel();
     let c1 = slot.begin_connection(tx1, None);
     assert_eq!(c1, 1);
     assert!(!slot.is_connected());
@@ -149,7 +145,7 @@ fn test_connection_slot_session_gating() {
     assert!(!slot.is_connected());
 
     // 4. Activating `c2` delivers messages once and rejects duplicate activation.
-    let (tx2, rx2) = crossbeam_channel::unbounded();
+    let (tx2, rx2) = priority_channel();
     let c2 = slot.begin_connection(tx2, None);
     assert_eq!(c2, 2);
     assert!(slot.activate_connection(c2));
@@ -166,7 +162,7 @@ fn test_connection_slot_session_gating() {
 
     // 5. Rapid reconnect `c3` immediately closes `rx2`, ignores stale `c2`
     // calls, and buffers nothing until `c3` activates.
-    let (tx3, rx3) = crossbeam_channel::unbounded();
+    let (tx3, rx3) = priority_channel();
     let c3 = slot.begin_connection(tx3, None);
     assert_eq!(c3, 3);
     assert!(!slot.is_connected());
@@ -181,6 +177,7 @@ fn test_connection_slot_session_gating() {
     slot.end_connection(c2);
     assert!(slot.is_connected());
     assert!(slot.is_active_connection(c3));
+    assert!(!writer.send_on_connection(c2, SendType::Object(49)));
     assert!(writer.send(SendType::Object(50)));
     assert!(matches!(rx3.try_recv(), Ok(SendType::Object(50))));
 
@@ -191,16 +188,19 @@ fn test_connection_slot_session_gating() {
     assert!(matches!(rx3.try_recv(), Err(TryRecvError::Disconnected)));
     assert!(!writer.send(SendType::Object(60)));
 
-    // 7. Client slot starts active immediately.
-    let (tx_client, rx_client) = crossbeam_channel::unbounded();
+    // 7. Client slot starts active immediately and supports `disconnect_active`.
+    let (tx_client, rx_client) = priority_channel();
     let client_slot: Arc<ConnectionSlot<SendType<u32>>> =
         ConnectionSlot::new_client(tx_client, None);
     let client_writer = SerializerWriter(client_slot.clone());
     assert!(client_slot.is_connected());
     assert!(client_slot.is_active_connection(1));
     assert!(!client_slot.is_active_connection(2));
+    assert_eq!(client_writer.active_conn_id(), Some(1));
     assert!(client_writer.send(SendType::Object(70)));
     assert!(matches!(rx_client.try_recv(), Ok(SendType::Object(70))));
+    assert!(client_slot.disconnect_active());
+    assert!(!client_slot.disconnect_active());
 }
 
 #[test]
@@ -236,4 +236,645 @@ fn test_event_session_locked_wire_roundtrip() {
         let decoded = rkyv::from_bytes::<Event, RancorError>(&bytes).unwrap();
         assert_eq!(decoded, event);
     }
+}
+
+#[test]
+fn test_priority_queue_ordering_fast_path_and_shutdown() {
+    let (tx, rx) = priority_channel::<&'static str>();
+    assert_eq!(rx.try_recv_high(), None);
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_millis(2)),
+        Err(RecvTimeoutError::Timeout)
+    ));
+
+    // Interleave sends across all three lanes; strict High > Normal > Bulk
+    // dequeue order and FIFO within each lane must hold.
+    assert!(tx.send(OutboundPriority::Bulk, "b1"));
+    assert!(tx.send(OutboundPriority::Normal, "n1"));
+    assert!(tx.send(OutboundPriority::Bulk, "b2"));
+    assert!(tx.send(OutboundPriority::High, "h1"));
+    assert!(tx.send(OutboundPriority::Normal, "n2"));
+    assert!(tx.send(OutboundPriority::High, "h2"));
+
+    // `try_recv_high` drains only the High lane and returns None once empty
+    // (leaving Normal and Bulk untouched and resetting `high_len` to 0).
+    assert_eq!(rx.try_recv_high(), Some("h1"));
+    assert_eq!(rx.try_recv_high(), Some("h2"));
+    assert_eq!(rx.try_recv_high(), None);
+
+    // Queue another High item and verify strict dequeue order.
+    assert!(tx.send(OutboundPriority::High, "h3"));
+    assert_eq!(rx.try_recv().unwrap(), "h3");
+    assert_eq!(rx.try_recv().unwrap(), "n1");
+    assert_eq!(rx.try_recv().unwrap(), "n2");
+    assert_eq!(rx.try_recv().unwrap(), "b1");
+    assert_eq!(rx.try_recv().unwrap(), "b2");
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+    // Blocking `recv()` wakes on send and exits cleanly after sender drops
+    // (draining queued items first).
+    let (tx2, rx2) = priority_channel::<u32>();
+    let producer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(5));
+        assert!(tx2.send(OutboundPriority::Normal, 11));
+        assert!(tx2.send(OutboundPriority::Bulk, 22));
+        drop(tx2);
+    });
+    assert_eq!(rx2.recv(), Some(11));
+    assert_eq!(rx2.recv(), Some(22));
+    assert_eq!(rx2.recv(), None);
+    assert!(matches!(rx2.try_recv(), Err(TryRecvError::Disconnected)));
+    assert!(matches!(
+        rx2.recv_timeout(Duration::from_millis(5)),
+        Err(RecvTimeoutError::Disconnected)
+    ));
+    producer.join().unwrap();
+
+    // Dropping receiver causes subsequent `send()` calls to return `false`.
+    let (tx3, rx3) = priority_channel::<u32>();
+    drop(rx3);
+    assert!(!tx3.send(OutboundPriority::High, 1));
+    assert!(!tx3.send(OutboundPriority::Normal, 2));
+    assert!(!tx3.send(OutboundPriority::Bulk, 3));
+}
+
+#[test]
+fn test_request_and_event_priority_classification() {
+    let client_surface = wayland::ClientSurface {
+        client: ClientId(1),
+        surface: wayland::WlSurfaceId(2),
+    };
+    assert_eq!(
+        Request::HeartbeatAck { seq: 1 }.priority(),
+        OutboundPriority::High
+    );
+    assert_eq!(
+        Request::CursorImage(wayland::CursorImage {
+            serial: None,
+            seq: 1,
+            status: wayland::CursorImageStatus::Hidden,
+        })
+        .priority(),
+        OutboundPriority::High
+    );
+    assert_eq!(
+        Request::CursorImage(wayland::CursorImage {
+            serial: None,
+            seq: 2,
+            status: wayland::CursorImageStatus::Named(wayland::CursorShape::Pointer),
+        })
+        .priority(),
+        OutboundPriority::High
+    );
+    assert_eq!(
+        Request::CursorImage(wayland::CursorImage {
+            serial: None,
+            seq: 3,
+            status: wayland::CursorImageStatus::Surface {
+                client_surface,
+                hotspot: (0, 0).into(),
+            },
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Request::Surface(wayland::SurfaceRequest {
+            surface: client_surface,
+            payload: wayland::SurfaceRequestPayload::Destroyed,
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Request::Toplevel(xdg_shell::ToplevelRequest {
+            surface: client_surface,
+            payload: xdg_shell::ToplevelRequestPayload::SetMaximized,
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Request::Popup(xdg_shell::PopupRequest {
+            surface: client_surface,
+            payload: xdg_shell::PopupRequestPayload::Destroyed,
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Request::ClientDisconnected(ClientId(1)).priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Request::Capabilities(Capabilities { xwayland: false }).priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Request::Selection(wayland::SelectionMessage::Offer {
+            kind: wayland::SelectionKind::Clipboard,
+            selection_id: wayland::SelectionId(1),
+            serial: None,
+            mime_types: Vec::new(),
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Request::Selection(wayland::SelectionMessage::Read {
+            kind: wayland::SelectionKind::Clipboard,
+            selection_id: wayland::SelectionId(1),
+            transfer_id: wayland::TransferId(1),
+            mime_type: "text/plain".to_string(),
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Request::Selection(wayland::SelectionMessage::Data {
+            transfer_id: wayland::TransferId(1),
+            chunk: wayland::DataToTransfer::empty_eof(),
+        })
+        .priority(),
+        OutboundPriority::Bulk
+    );
+    assert_eq!(
+        Request::Data(wayland::DataRequest::SourceRequest(
+            wayland::DataSourceRequest::CancelDrag(1),
+        ))
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Request::Data(wayland::DataRequest::DestinationRequest(
+            wayland::DataDestinationRequest::DnDFinish { offer_id: 1 },
+        ))
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Request::Data(wayland::DataRequest::TransferData(
+            wayland::TransferId(1),
+            wayland::DataToTransfer::empty_eof(),
+        ))
+        .priority(),
+        OutboundPriority::Bulk
+    );
+
+    let (_tx, rx) = crossbeam_channel::unbounded();
+    let raw_buf = SendType::<Request>::RawBuffer(StreamingCompressedTiles {
+        header: framing::RawBufferHeader {
+            frame_seq: 1,
+            client: ClientId(1),
+            surface: wayland::WlSurfaceId(2),
+            metadata: wayland::BufferMetadata {
+                width: 16,
+                height: 16,
+                stride: 64,
+                format: wayland::BufferFormat::Xrgb8888,
+            },
+            incremental: false,
+            copy_rects: Vec::new(),
+            reset_tile_cache: None,
+            tile_rects: Vec::new(),
+        },
+        tiles: rx,
+    });
+    assert_eq!(raw_buf.priority(), OutboundPriority::Normal);
+
+    assert_eq!(
+        Event::Selection(wayland::SelectionMessage::Data {
+            transfer_id: wayland::TransferId(1),
+            chunk: wayland::DataToTransfer::empty_eof(),
+        })
+        .priority(),
+        OutboundPriority::Bulk
+    );
+    assert_eq!(
+        Event::Data(wayland::DataEvent::TransferData(
+            wayland::TransferId(1),
+            wayland::DataToTransfer::empty_eof(),
+        ))
+        .priority(),
+        OutboundPriority::Bulk
+    );
+    assert_eq!(
+        Event::Output(wayland::OutputEvent::Destroy(wayland::OutputInfo {
+            id: 1,
+            model: String::new(),
+            make: String::new(),
+            location: (0, 0).into(),
+            physical_size: (0, 0).into(),
+            subpixel: wayland::Subpixel::Unknown,
+            transform: wayland::Transform::Normal,
+            scale_factor: 1,
+            mode: wayland::Mode {
+                dimensions: (1920, 1080).into(),
+                refresh_rate: 60_000,
+                current: true,
+                preferred: true,
+            },
+            logical_position: None,
+            logical_size: None,
+            name: None,
+            description: None,
+        }))
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::PointerFrame(Vec::new()).priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::KeyboardEvent(wayland::KeyboardEvent::Leave { serial: 1 }).priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::FrameAck { seq: 1 }.priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::Heartbeat { seq: 1 }.priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::SessionLocked(false).priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::SetCompressionMode(CompressionMode::Lossless).priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::SetTileCacheConfig(TileCacheConfig::DISABLED).priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::Surface(wayland::SurfaceEvent {
+            surface_id: wayland::WlSurfaceId(2),
+            payload: wayland::SurfaceEventPayload::BufferResyncRequested,
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::Toplevel(xdg_shell::ToplevelEvent::Close(xdg_shell::ToplevelClose {
+            surface_id: wayland::WlSurfaceId(2),
+        }))
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::Popup(xdg_shell::PopupEvent::Done(wayland::WlSurfaceId(2))).priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::Selection(wayland::SelectionMessage::Offer {
+            kind: wayland::SelectionKind::Clipboard,
+            selection_id: wayland::SelectionId(1),
+            serial: None,
+            mime_types: Vec::new(),
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::Data(wayland::DataEvent::SourceEvent(
+            wayland::DataSourceEvent::DnDFinished { source_id: 1 },
+        ))
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::Data(wayland::DataEvent::DestinationEvent(
+            wayland::DataDestinationEvent::DnDLeave { offer_id: 1 },
+        ))
+        .priority(),
+        OutboundPriority::Normal
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_live_write_read_loop_tile_boundary_interleaving() {
+    let (write_sock, read_sock) = UnixStream::pair().unwrap();
+    read_sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (tx, rx) = priority_channel::<SendType<Request>>();
+    let (read_tx, read_rx): (
+        channel::SyncSender<(u64, RecvType<Request>)>,
+        Channel<(u64, RecvType<Request>)>,
+    ) = channel::sync_channel(CHANNEL_SIZE);
+
+    let write_handle = thread::spawn(move || write_loop(write_sock, rx));
+    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+
+    let tile_rects = vec![
+        framing::TileRect {
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 16,
+        },
+        framing::TileRect {
+            x: 16,
+            y: 0,
+            w: 16,
+            h: 16,
+        },
+        framing::TileRect {
+            x: 32,
+            y: 0,
+            w: 16,
+            h: 16,
+        },
+    ];
+    let tile0 = framing::CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: framing::TilePayload::Leaf(framing::LeafPayload::Solid([10, 20, 30, 0xFF])),
+    };
+    let tile1 = framing::CompressedTile {
+        tile_idx: 1,
+        cache_put: None,
+        payload: framing::TilePayload::Leaf(framing::LeafPayload::Solid([40, 50, 60, 0xFF])),
+    };
+    let tile2 = framing::CompressedTile {
+        tile_idx: 2,
+        cache_put: None,
+        payload: framing::TilePayload::Leaf(framing::LeafPayload::Solid([70, 80, 90, 0xFF])),
+    };
+    let header = framing::RawBufferHeader {
+        frame_seq: 9,
+        client: ClientId(3),
+        surface: wayland::WlSurfaceId(4),
+        metadata: wayland::BufferMetadata {
+            width: 48,
+            height: 16,
+            stride: 48 * 4,
+            format: wayland::BufferFormat::Xrgb8888,
+        },
+        incremental: false,
+        copy_rects: Vec::new(),
+        reset_tile_cache: None,
+        tile_rects,
+    };
+
+    // Send only tile 0 initially so write_loop blocks waiting for tile 1.
+    let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+    tiles_tx.send(tile0.clone()).unwrap();
+    assert!(tx.send(
+        OutboundPriority::Normal,
+        SendType::RawBuffer(StreamingCompressedTiles {
+            header: header.clone(),
+            tiles: tiles_rx,
+        }),
+    ));
+
+    let (conn_id, first_msg) = read_rx.recv().unwrap();
+    assert_eq!(conn_id, 1);
+    let tile_stream = match first_msg {
+        RecvType::RawBuffer(ts) => ts,
+        other => panic!("expected RawBuffer, got {other:?}"),
+    };
+    assert_eq!(tile_stream.header, header);
+    assert_eq!(
+        tile_stream
+            .tiles
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap(),
+        tile0
+    );
+
+    // With tile 1 STILL blocked (never sent yet), enqueue Bulk + two High
+    // requests. Both High requests MUST arrive on `read_rx` BEFORE tile 1
+    // is even sent!
+    let bulk_req = Request::Data(wayland::DataRequest::TransferData(
+        wayland::TransferId(55),
+        wayland::DataToTransfer::final_chunk(b"bulk-after-frame".to_vec()),
+    ));
+    let high_hb = Request::HeartbeatAck { seq: 77 };
+    let high_cursor = Request::CursorImage(wayland::CursorImage {
+        serial: None,
+        seq: 1,
+        status: wayland::CursorImageStatus::Named(wayland::CursorShape::Pointer),
+    });
+    assert!(tx.send(bulk_req.priority(), SendType::Object(bulk_req.clone())));
+    assert!(tx.send(high_hb.priority(), SendType::Object(high_hb.clone())));
+    assert!(tx.send(
+        high_cursor.priority(),
+        SendType::Object(high_cursor.clone()),
+    ));
+
+    let (_, msg_a) = read_rx.recv().unwrap();
+    assert!(matches!(msg_a, RecvType::Object(req) if req == high_hb));
+    let (_, msg_b) = read_rx.recv().unwrap();
+    assert!(matches!(msg_b, RecvType::Object(req) if req == high_cursor));
+
+    // Now send the remaining two tiles and close the sender; the RawBuffer
+    // must complete bit-exact, followed by the Bulk TransferData.
+    tiles_tx.send(tile1.clone()).unwrap();
+    tiles_tx.send(tile2.clone()).unwrap();
+    drop(tiles_tx);
+
+    assert_eq!(
+        tile_stream
+            .tiles
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap(),
+        tile1
+    );
+    assert_eq!(
+        tile_stream
+            .tiles
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap(),
+        tile2
+    );
+    assert!(tile_stream.tiles.recv().is_err());
+
+    let (_, msg_c) = read_rx.recv().unwrap();
+    assert!(matches!(msg_c, RecvType::Object(req) if req == bulk_req));
+
+    drop(tx);
+    write_handle.join().unwrap().unwrap();
+    // Peer write end closed cleanly -> read_loop returns EOF error and exits.
+    assert!(read_handle.join().unwrap().is_err());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_live_write_read_loop_strict_surface_fifo_ordering() {
+    let (write_sock, read_sock) = UnixStream::pair().unwrap();
+    read_sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (tx, rx) = priority_channel::<SendType<Request>>();
+    let (read_tx, read_rx): (
+        channel::SyncSender<(u64, RecvType<Request>)>,
+        Channel<(u64, RecvType<Request>)>,
+    ) = channel::sync_channel(CHANNEL_SIZE);
+
+    let client = ClientId(7);
+    let surface = wayland::WlSurfaceId(11);
+    let bulk0 = Request::Data(wayland::DataRequest::TransferData(
+        wayland::TransferId(1),
+        wayland::DataToTransfer::chunk(b"chunk0".to_vec(), false),
+    ));
+    let bulk1 = Request::Data(wayland::DataRequest::TransferData(
+        wayland::TransferId(1),
+        wayland::DataToTransfer::final_chunk(b"chunk1".to_vec()),
+    ));
+    let client_surface = wayland::ClientSurface { client, surface };
+    let surf_destroy_1 = Request::Surface(wayland::SurfaceRequest {
+        surface: client_surface,
+        payload: wayland::SurfaceRequestPayload::Destroyed,
+    });
+    let cursor_surface = Request::CursorImage(wayland::CursorImage {
+        serial: None,
+        seq: 1,
+        status: wayland::CursorImageStatus::Surface {
+            client_surface,
+            hotspot: (1, 2).into(),
+        },
+    });
+    let toplevel_req = Request::Toplevel(xdg_shell::ToplevelRequest {
+        surface: client_surface,
+        payload: xdg_shell::ToplevelRequestPayload::SetMaximized,
+    });
+    let client_disc = Request::ClientDisconnected(client);
+    let high_ack = Request::HeartbeatAck { seq: 99 };
+
+    let rect = framing::TileRect {
+        x: 0,
+        y: 0,
+        w: 16,
+        h: 16,
+    };
+    let tile = framing::CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: framing::TilePayload::Leaf(framing::LeafPayload::Solid([1, 2, 3, 0xFF])),
+    };
+    let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+    tiles_tx.send(tile.clone()).unwrap();
+    drop(tiles_tx);
+    let raw_buf = SendType::RawBuffer(StreamingCompressedTiles {
+        header: framing::RawBufferHeader {
+            frame_seq: 1,
+            client,
+            surface,
+            metadata: wayland::BufferMetadata {
+                width: 16,
+                height: 16,
+                stride: 64,
+                format: wayland::BufferFormat::Xrgb8888,
+            },
+            incremental: false,
+            copy_rects: Vec::new(),
+            reset_tile_cache: None,
+            tile_rects: vec![rect],
+        },
+        tiles: tiles_rx,
+    });
+
+    // Pre-populate all lanes BEFORE spawning `write_loop` so priority
+    // arbitration is 100% deterministic.
+    assert!(tx.send(bulk0.priority(), SendType::Object(bulk0.clone())));
+    assert!(tx.send(
+        toplevel_req.priority(),
+        SendType::Object(toplevel_req.clone()),
+    ));
+    assert!(tx.send(raw_buf.priority(), raw_buf));
+    assert!(tx.send(
+        cursor_surface.priority(),
+        SendType::Object(cursor_surface.clone()),
+    ));
+    assert!(tx.send(
+        surf_destroy_1.priority(),
+        SendType::Object(surf_destroy_1.clone()),
+    ));
+    assert!(tx.send(
+        client_disc.priority(),
+        SendType::Object(client_disc.clone()),
+    ));
+    assert!(tx.send(bulk1.priority(), SendType::Object(bulk1.clone())));
+    assert!(tx.send(high_ack.priority(), SendType::Object(high_ack.clone())));
+    drop(tx);
+
+    let write_handle = thread::spawn(move || write_loop(write_sock, rx));
+    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+
+    // 1. High preempts everything.
+    assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == high_ack));
+    // 2. Normal lane arrives in EXACT FIFO order (Toplevel -> RawBuffer ->
+    //    CursorImage(Surface) -> Surface(Destroyed) -> ClientDisconnected).
+    assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == toplevel_req));
+    match read_rx.recv().unwrap().1 {
+        RecvType::RawBuffer(ts) => {
+            let got: Vec<_> = ts.tiles.into_iter().collect::<Result<Vec<_>>>().unwrap();
+            assert_eq!(got, vec![tile]);
+        },
+        other => panic!("expected RawBuffer, got {other:?}"),
+    }
+    assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == cursor_surface));
+    assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == surf_destroy_1));
+    assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == client_disc));
+    // 3. Bulk chunks arrive last in EXACT FIFO order.
+    assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == bulk0));
+    assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == bulk1));
+
+    write_handle.join().unwrap().unwrap();
+    assert!(read_handle.join().unwrap().is_err());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_live_write_read_loop_event_normal_preempts_bulk_chunks() {
+    let (write_sock, read_sock) = UnixStream::pair().unwrap();
+    read_sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (tx, rx) = priority_channel::<SendType<Event>>();
+    let (read_tx, read_rx): (
+        channel::SyncSender<(u64, RecvType<Event>)>,
+        Channel<(u64, RecvType<Event>)>,
+    ) = channel::sync_channel(CHANNEL_SIZE);
+
+    let bulk0 = Event::Data(wayland::DataEvent::TransferData(
+        wayland::TransferId(5),
+        wayland::DataToTransfer::chunk(vec![0xAA; wayland::DATA_TRANSFER_CHUNK_BYTES], false),
+    ));
+    let bulk1 = Event::Data(wayland::DataEvent::TransferData(
+        wayland::TransferId(5),
+        wayland::DataToTransfer::final_chunk(b"tail".to_vec()),
+    ));
+    let ptr_ev = Event::PointerFrame(Vec::new());
+    let ack_ev = Event::FrameAck { seq: 12 };
+    let hb_ev = Event::Heartbeat { seq: 3 };
+
+    assert!(tx.send(bulk0.priority(), SendType::Object(bulk0.clone())));
+    assert!(tx.send(bulk1.priority(), SendType::Object(bulk1.clone())));
+    assert!(tx.send(ptr_ev.priority(), SendType::Object(ptr_ev.clone())));
+    assert!(tx.send(ack_ev.priority(), SendType::Object(ack_ev.clone())));
+    assert!(tx.send(hb_ev.priority(), SendType::Object(hb_ev.clone())));
+    drop(tx);
+
+    let write_handle = thread::spawn(move || write_loop(write_sock, rx));
+    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+
+    assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == ptr_ev));
+    assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == ack_ev));
+    assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == hb_ev));
+    assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == bulk0));
+    assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == bulk1));
+
+    write_handle.join().unwrap().unwrap();
+    assert!(read_handle.join().unwrap().is_err());
 }

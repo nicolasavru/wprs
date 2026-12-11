@@ -2197,6 +2197,99 @@ impl CompressedTiles {
 
 const MAX_COALESCED_TILE_BYTES: usize = 256 * 1024;
 
+/// Per-tile stream marker framing items inside a `RawBuffer` tile stream.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+pub enum TileStreamMarker {
+    /// Next item is a framed `CompressedTile`.
+    Tile = 0,
+    /// Interleaved high-priority compressed `Object` payload precedes the next
+    /// tile in the `RawBuffer` stream.
+    InterleavedObject = 1,
+}
+
+impl Framed for TileStreamMarker {
+    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        u8::from(*self).framed_write(stream)
+    }
+
+    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
+        read_tag(stream, "TileStreamMarker").location(loc!())
+    }
+}
+
+fn write_stream_tile<W: Write>(
+    tile: &CompressedTile,
+    tile_rects: &[TileRect],
+    has_alpha: bool,
+    stream: &mut W,
+) -> Result<usize> {
+    let rect = *tile_rects
+        .get(tile.tile_idx as usize)
+        .with_context(loc!(), || {
+            format!(
+                "tile_idx {} out of bounds for {} tiles",
+                tile.tile_idx,
+                tile_rects.len()
+            )
+        })?;
+    TileStreamMarker::Tile
+        .framed_write(stream)
+        .location(loc!())?;
+    tile.write_framed(rect, has_alpha, stream)
+        .location(loc!())?;
+    Ok(tile.compressed_len())
+}
+
+fn recv_tile_or_interleave<W, F>(
+    tiles: &Receiver<CompressedTile>,
+    stream: &mut W,
+    high_notify: &mut Option<&Receiver<()>>,
+    drain_high: &mut F,
+) -> Result<CompressedTile>
+where
+    W: Write,
+    F: FnMut(&mut W) -> Result<bool>,
+{
+    loop {
+        let Some(notify_rx) = *high_notify else {
+            return tiles
+                .recv()
+                .context(loc!(), "tile sender dropped before sending all tiles");
+        };
+        // Clear any stale notification token, then re-check `drain_high`
+        // before blocking in `select!` so a concurrent high-priority send
+        // cannot be missed.
+        match notify_rx.try_recv() {
+            Ok(()) | Err(crossbeam_channel::TryRecvError::Empty) => {},
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                *high_notify = None;
+                if drain_high(stream).location(loc!())? {
+                    stream.flush().location(loc!())?;
+                }
+                continue;
+            },
+        }
+        if drain_high(stream).location(loc!())? {
+            stream.flush().location(loc!())?;
+        }
+        crossbeam_channel::select! {
+            recv(tiles) -> tile_res => {
+                return tile_res
+                    .context(loc!(), "tile sender dropped before sending all tiles");
+            },
+            recv(notify_rx) -> notify_res => {
+                if notify_res.is_err() {
+                    *high_notify = None;
+                }
+                if drain_high(stream).location(loc!())? {
+                    stream.flush().location(loc!())?;
+                }
+            },
+        }
+    }
+}
+
 pub struct StreamingCompressedTiles {
     pub header: RawBufferHeader,
     pub tiles: Receiver<CompressedTile>,
@@ -2218,6 +2311,26 @@ impl StreamingCompressedTiles {
     }
 
     pub fn framed_write<W: Write>(self, stream: &mut W) -> Result<usize> {
+        self.framed_write_with_interleave(stream, None, |_| Ok(false))
+    }
+
+    /// Streams `RawBufferHeader` followed by marker-framed tiles, invoking
+    /// `drain_high` at every tile boundary (and while waiting for tiles when
+    /// `high_notify` is provided) so high-priority objects can interleave
+    /// immediately with [`TileStreamMarker::InterleavedObject`].
+    ///
+    /// `drain_high` returns `Ok(true)` if it wrote one or more interleaved
+    /// objects that should be flushed to `stream` immediately.
+    pub fn framed_write_with_interleave<W, F>(
+        self,
+        stream: &mut W,
+        mut high_notify: Option<&Receiver<()>>,
+        mut drain_high: F,
+    ) -> Result<usize>
+    where
+        W: Write,
+        F: FnMut(&mut W) -> Result<bool>,
+    {
         let has_alpha = self.header.metadata.format == BufferFormat::Argb8888;
         self.header.framed_write(stream).location(loc!())?;
         // Flush the header immediately so `wprsc` can prepare the destination
@@ -2230,43 +2343,47 @@ impl StreamingCompressedTiles {
         let mut total_compressed_size = 0;
 
         while remaining > 0 {
-            let tile = self
-                .tiles
-                .recv()
-                .context(loc!(), "tile sender dropped before sending all tiles")?;
-            let rect = *tile_rects
-                .get(tile.tile_idx as usize)
-                .with_context(loc!(), || {
-                    format!(
-                        "tile_idx {} out of bounds for {} tiles",
-                        tile.tile_idx,
-                        tile_rects.len()
+            if drain_high(stream).location(loc!())? {
+                stream.flush().location(loc!())?;
+            }
+
+            let tile = match self.tiles.try_recv() {
+                Ok(tile) => tile,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    bail!("tile sender dropped before sending all tiles");
+                },
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    let tile = recv_tile_or_interleave(
+                        &self.tiles,
+                        stream,
+                        &mut high_notify,
+                        &mut drain_high,
                     )
-                })?;
-            let mut batch_bytes = tile.compressed_len();
+                    .location(loc!())?;
+                    if drain_high(stream).location(loc!())? {
+                        stream.flush().location(loc!())?;
+                    }
+                    tile
+                },
+            };
+
+            let mut batch_bytes =
+                write_stream_tile(&tile, tile_rects, has_alpha, stream).location(loc!())?;
             total_compressed_size += batch_bytes;
-            tile.write_framed(rect, has_alpha, stream)
-                .location(loc!())?;
             remaining -= 1;
 
-            while remaining > 0
-                && batch_bytes < MAX_COALESCED_TILE_BYTES
-                && let Ok(tile) = self.tiles.try_recv()
-            {
-                let rect = *tile_rects
-                    .get(tile.tile_idx as usize)
-                    .with_context(loc!(), || {
-                        format!(
-                            "tile_idx {} out of bounds for {} tiles",
-                            tile.tile_idx,
-                            tile_rects.len()
-                        )
-                    })?;
-                let tile_len = tile.compressed_len();
+            while remaining > 0 && batch_bytes < MAX_COALESCED_TILE_BYTES {
+                if drain_high(stream).location(loc!())? {
+                    stream.flush().location(loc!())?;
+                    batch_bytes = 0;
+                }
+                let Ok(tile) = self.tiles.try_recv() else {
+                    break;
+                };
+                let tile_len =
+                    write_stream_tile(&tile, tile_rects, has_alpha, stream).location(loc!())?;
                 batch_bytes += tile_len;
                 total_compressed_size += tile_len;
-                tile.write_framed(rect, has_alpha, stream)
-                    .location(loc!())?;
                 remaining -= 1;
             }
 
@@ -2287,6 +2404,20 @@ impl CompressedTileStream {
     where
         F: FnOnce(Self) -> Result<()>,
     {
+        Self::read_from_stream_with_interleave(stream, on_stream, |_| {
+            bail!("unexpected interleaved object in raw CompressedTileStream")
+        })
+    }
+
+    pub fn read_from_stream_with_interleave<R: Read, F, G>(
+        stream: &mut R,
+        on_stream: F,
+        mut on_interleaved_object: G,
+    ) -> Result<()>
+    where
+        F: FnOnce(Self) -> Result<()>,
+        G: FnMut(&mut R) -> Result<()>,
+    {
         let header = RawBufferHeader::framed_read(stream).location(loc!())?;
         let has_alpha = header.metadata.format == BufferFormat::Argb8888;
         let tile_rects = header.tile_rects.clone();
@@ -2298,20 +2429,34 @@ impl CompressedTileStream {
         })
         .location(loc!())?;
 
+        let forward_err = |err: anyhow::Error| {
+            _ = tiles_tx.send(Err(anyhow!("{err:#}")));
+            err
+        };
+
         for _ in 0..n_tiles {
-            match CompressedTile::read_framed(&tile_rects, has_alpha, stream) {
-                Ok(tile) => {
-                    // Drain all `n_tiles` off `stream` even if the consumer dropped
-                    // `tiles_rx` early (e.g. when `handle_buffer` fails to decode) so
-                    // unread tile bytes cannot desynchronize the next `MessageType` on
-                    // the socket.
-                    _ = tiles_tx.send(Ok(tile));
-                },
-                Err(err) => {
-                    _ = tiles_tx.send(Err(anyhow!("{err:#}")));
-                    return Err(err).location(loc!());
-                },
-            }
+            let tile = loop {
+                match TileStreamMarker::framed_read(stream)
+                    .map_err(forward_err)
+                    .location(loc!())?
+                {
+                    TileStreamMarker::Tile => {
+                        break CompressedTile::read_framed(&tile_rects, has_alpha, stream)
+                            .map_err(forward_err)
+                            .location(loc!())?;
+                    },
+                    TileStreamMarker::InterleavedObject => {
+                        on_interleaved_object(stream)
+                            .map_err(forward_err)
+                            .location(loc!())?;
+                    },
+                }
+            };
+            // Drain all `n_tiles` off `stream` even if the consumer dropped
+            // `tiles_rx` early (e.g. when `handle_buffer` fails to decode) so
+            // unread tile bytes cannot desynchronize the next `MessageType` on
+            // the socket.
+            _ = tiles_tx.send(Ok(tile));
         }
         Ok(())
     }

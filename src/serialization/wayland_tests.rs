@@ -529,18 +529,22 @@ fn test_cursor_shape_v1_fallback_and_wire_roundtrip() {
     let cursor_images = [
         CursorImage {
             serial: None,
+            seq: 1,
             status: CursorImageStatus::Hidden,
         },
         CursorImage {
             serial: Some(42),
+            seq: 2,
             status: CursorImageStatus::Named(CursorShape::Text),
         },
         CursorImage {
             serial: Some(43),
+            seq: 3,
             status: CursorImageStatus::Named(CursorShape::DndAsk),
         },
         CursorImage {
             serial: Some(44),
+            seq: 4,
             status: CursorImageStatus::Surface {
                 client_surface: ClientSurface {
                     client: ClientId(7),

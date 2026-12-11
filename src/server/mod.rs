@@ -816,6 +816,7 @@ pub struct WprsServerState {
 
     pub seat: Seat<Self>,
     pub(crate) cursor_status: Option<SmithayCursorImageStatus>,
+    next_cursor_seq: u64,
 
     pub serializer: Serializer<Request, Event>,
     pub compressor: ShardingCompressor,
@@ -925,6 +926,7 @@ impl WprsServerState {
             pipe_pump,
             seat,
             cursor_status: None,
+            next_cursor_seq: 1,
             serializer,
             // TODO: try tuning this based on the number of cpus the machine has.
             compressor: ShardingCompressor::new(NonZeroUsize::new(16).unwrap(), 1).unwrap(),

@@ -971,6 +971,7 @@ pub(crate) struct InputState {
     pub(crate) touch: TouchTracker<SctkObjectId>,
     pub(crate) touch_capability_advertised: bool,
     pub(crate) current_cursor_image: Option<CursorImage>,
+    pub(crate) last_cursor_seq: u64,
 }
 
 impl InputState {

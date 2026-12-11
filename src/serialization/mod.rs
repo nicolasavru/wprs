@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Debug;
 use std::io::BufReader;
@@ -27,18 +28,28 @@ use std::path::Path;
 use std::process;
 use std::str;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::thread::Scope;
 use std::thread::ScopedJoinHandle;
+#[cfg(test)]
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use calloop::channel;
 use calloop::channel::Channel;
 use crossbeam_channel::Receiver;
+#[cfg(test)]
+use crossbeam_channel::RecvTimeoutError;
 use crossbeam_channel::Sender;
+#[cfg(test)]
+use crossbeam_channel::TryRecvError;
 use nix::sys::socket;
 use nix::sys::socket::sockopt::RcvBuf;
 use nix::sys::socket::sockopt::SndBuf;
@@ -76,6 +87,7 @@ use framing::ObjectCompressor;
 use framing::ObjectDecompressor;
 use framing::StreamingCompressedTiles;
 pub use framing::TileCacheConfig;
+use framing::TileStreamMarker;
 
 #[derive(Archive, Deserialize, Serialize, Debug, Copy, Clone, Hash, Eq, PartialEq)]
 pub struct ClientId(pub u64);
@@ -154,6 +166,30 @@ pub enum Event {
 
 const CHANNEL_SIZE: usize = 1024;
 
+/// Maximum number of `High`-priority objects interleaved inside a single
+/// `RawBuffer` tile stream. Keeping this strictly below `CHANNEL_SIZE` ensures
+/// `read_loop` can never block on `output_channel` while `wprsc`'s main thread
+/// is inside `handle_buffer` waiting for the remaining tiles of that frame.
+const MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER: usize = CHANNEL_SIZE / 2;
+
+/// Outbound scheduling priority lane for `write_loop`.
+///
+/// Messages dequeue strictly in `High > Normal > Bulk` order, preserving FIFO
+/// ordering within each lane.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum OutboundPriority {
+    /// Latency-critical messages with zero surface/cache ordering dependency
+    /// on `Normal` traffic; eligible to interleave at tile boundaries inside
+    /// `RawBuffer` streams.
+    High,
+    /// Ordered input, surface, cache, frame (`RawBuffer`), and control protocol
+    /// stream. Preempts `Bulk` transfers at every `<= 64 KiB` chunk boundary.
+    Normal,
+    /// Large chunked clipboard/DnD transfers (`DataToTransfer`). Yields to
+    /// both `High` and `Normal` traffic at every chunk boundary.
+    Bulk,
+}
+
 pub trait Serializable:
     Debug
     + Send
@@ -161,15 +197,95 @@ pub trait Serializable:
     + for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RancorError>>
     + 'static
 {
+    fn priority(&self) -> OutboundPriority;
 }
 
-impl<T> Serializable for T where
-    T: Debug
-        + Send
-        + Archive
-        + for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RancorError>>
-        + 'static
-{
+impl Serializable for Request {
+    fn priority(&self) -> OutboundPriority {
+        match self {
+            Self::HeartbeatAck { .. }
+            | Self::CursorImage(wayland::CursorImage {
+                status: wayland::CursorImageStatus::Hidden | wayland::CursorImageStatus::Named(_),
+                ..
+            }) => OutboundPriority::High,
+            Self::Selection(wayland::SelectionMessage::Data { .. })
+            | Self::Data(wayland::DataRequest::TransferData(..)) => OutboundPriority::Bulk,
+            Self::Surface(_)
+            | Self::CursorImage(wayland::CursorImage {
+                status: wayland::CursorImageStatus::Surface { .. },
+                ..
+            })
+            | Self::Toplevel(_)
+            | Self::Popup(_)
+            | Self::Selection(
+                wayland::SelectionMessage::Offer { .. } | wayland::SelectionMessage::Read { .. },
+            )
+            | Self::Data(
+                wayland::DataRequest::SourceRequest(_)
+                | wayland::DataRequest::DestinationRequest(_),
+            )
+            | Self::Activation(_)
+            | Self::PointerConstraint(_)
+            | Self::PointerWarp(_)
+            | Self::TextInput(_)
+            | Self::IdleInhibit(_)
+            | Self::IdleNotify(_)
+            | Self::KeyboardShortcutsInhibit(_)
+            | Self::SystemBell(_)
+            | Self::Tablet(_)
+            | Self::ClientDisconnected(_)
+            | Self::Capabilities(_) => OutboundPriority::Normal,
+        }
+    }
+}
+
+impl Serializable for Event {
+    fn priority(&self) -> OutboundPriority {
+        match self {
+            Self::Selection(wayland::SelectionMessage::Data { .. })
+            | Self::Data(wayland::DataEvent::TransferData(..)) => OutboundPriority::Bulk,
+            // `wprsc` never sends `RawBuffer`s, so keeping all non-`Data` /
+            // non-`TransferData` client->server events in `Normal` gives a
+            // single strict-FIFO lane that preempts `Bulk` clipboard chunks
+            // every `<= 64 KiB` without triggering `High`'s tile-interleave
+            // atomic/notify path (`High` stays strictly reserved for messages
+            // eligible to preempt mid-`RawBuffer` at tile boundaries).
+            Self::Output(_)
+            | Self::PointerFrame(_)
+            | Self::PointerRelativeMotion(_)
+            | Self::PointerGesture(_)
+            | Self::PointerConstraint(_)
+            | Self::Touch(_)
+            | Self::Tablet(_)
+            | Self::TextInput(_)
+            | Self::IdleNotify(_)
+            | Self::KeyboardShortcutsInhibit(_)
+            | Self::KeyboardEvent(_)
+            | Self::Toplevel(_)
+            | Self::Popup(_)
+            | Self::Selection(
+                wayland::SelectionMessage::Offer { .. } | wayland::SelectionMessage::Read { .. },
+            )
+            | Self::Data(
+                wayland::DataEvent::SourceEvent(_) | wayland::DataEvent::DestinationEvent(_),
+            )
+            | Self::Surface(_)
+            | Self::ToplevelIconSizes(_)
+            | Self::ActivationTokenDone { .. }
+            | Self::FrameAck { .. }
+            | Self::Heartbeat { .. }
+            | Self::SessionLocked(_)
+            | Self::SetCompressionMode(_)
+            | Self::SetTileCacheConfig(_) => OutboundPriority::Normal,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Serializable for u32 {
+    fn priority(&self) -> OutboundPriority {
+        OutboundPriority::Normal
+    }
 }
 
 fn socket_buffer_limits() -> Result<(usize, usize)> {
@@ -237,6 +353,20 @@ where
 {
     Object(ST),
     RawBuffer(StreamingCompressedTiles),
+}
+
+impl<ST> SendType<ST>
+where
+    ST: Serializable,
+    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    pub fn priority(&self) -> OutboundPriority {
+        match self {
+            Self::Object(obj) => obj.priority(),
+            Self::RawBuffer(_) => OutboundPriority::Normal,
+        }
+    }
 }
 
 impl<ST> fmt::Debug for SendType<ST>
@@ -309,16 +439,210 @@ impl Framed for MessageType {
     }
 }
 
+struct PriorityQueueState<T> {
+    high: VecDeque<T>,
+    normal: VecDeque<T>,
+    bulk: VecDeque<T>,
+    sender_closed: bool,
+    receiver_closed: bool,
+}
+
+struct PriorityQueueInner<T> {
+    state: Mutex<PriorityQueueState<T>>,
+    not_empty: Condvar,
+    /// Exact count of queued `High` items, updated under `state` lock and
+    /// checked lock-free in `try_recv_high()` at every tile boundary.
+    high_len: AtomicUsize,
+}
+
+fn pop_next_locked<T>(state: &mut PriorityQueueState<T>, high_len: &AtomicUsize) -> Option<T> {
+    if let Some(item) = state.high.pop_front() {
+        high_len.store(state.high.len(), Ordering::SeqCst);
+        return Some(item);
+    }
+    if let Some(item) = state.normal.pop_front() {
+        return Some(item);
+    }
+    state.bulk.pop_front()
+}
+
+struct PrioritySender<T> {
+    inner: Arc<PriorityQueueInner<T>>,
+    high_notify_tx: Sender<()>,
+}
+
+impl<T> PrioritySender<T> {
+    fn send(&self, priority: OutboundPriority, item: T) -> bool {
+        let mut state = self.inner.state.lock().unwrap();
+        if state.receiver_closed {
+            return false;
+        }
+        let notify_high = match priority {
+            OutboundPriority::High => {
+                state.high.push_back(item);
+                self.inner
+                    .high_len
+                    .store(state.high.len(), Ordering::SeqCst);
+                true
+            },
+            OutboundPriority::Normal => {
+                state.normal.push_back(item);
+                false
+            },
+            OutboundPriority::Bulk => {
+                state.bulk.push_back(item);
+                false
+            },
+        };
+        drop(state);
+        self.inner.not_empty.notify_one();
+        if notify_high {
+            _ = self.high_notify_tx.try_send(());
+        }
+        true
+    }
+}
+
+impl<T> Drop for PrioritySender<T> {
+    fn drop(&mut self) {
+        let mut state = self.inner.state.lock().unwrap();
+        state.sender_closed = true;
+        self.inner.not_empty.notify_all();
+    }
+}
+
+pub(crate) struct PriorityReceiver<T> {
+    inner: Arc<PriorityQueueInner<T>>,
+    high_notify_rx: Receiver<()>,
+}
+
+impl<T> PriorityReceiver<T> {
+    fn recv(&self) -> Option<T> {
+        let mut state = self.inner.state.lock().unwrap();
+        loop {
+            if let Some(item) = pop_next_locked(&mut state, &self.inner.high_len) {
+                return Some(item);
+            }
+            if state.sender_closed {
+                return None;
+            }
+            state = self.inner.not_empty.wait(state).unwrap();
+        }
+    }
+
+    fn try_recv_high(&self) -> Option<T> {
+        if self.inner.high_len.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        let mut state = self.inner.state.lock().unwrap();
+        let item = state.high.pop_front()?;
+        self.inner
+            .high_len
+            .store(state.high.len(), Ordering::SeqCst);
+        Some(item)
+    }
+
+    fn high_notify_rx(&self) -> &Receiver<()> {
+        &self.high_notify_rx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        priority_channel().1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_iter(&self) -> impl Iterator<Item = T> + '_ {
+        std::iter::from_fn(|| self.try_recv().ok())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_recv(&self) -> std::result::Result<T, TryRecvError> {
+        let mut state = self.inner.state.lock().unwrap();
+        if let Some(item) = pop_next_locked(&mut state, &self.inner.high_len) {
+            return Ok(item);
+        }
+        if state.sender_closed {
+            Err(TryRecvError::Disconnected)
+        } else {
+            Err(TryRecvError::Empty)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<T, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.inner.state.lock().unwrap();
+        loop {
+            if let Some(item) = pop_next_locked(&mut state, &self.inner.high_len) {
+                return Ok(item);
+            }
+            if state.sender_closed {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(RecvTimeoutError::Timeout);
+            };
+            let (guard, wait_res) = self.inner.not_empty.wait_timeout(state, remaining).unwrap();
+            state = guard;
+            if wait_res.timed_out() {
+                if let Some(item) = pop_next_locked(&mut state, &self.inner.high_len) {
+                    return Ok(item);
+                }
+                if state.sender_closed {
+                    return Err(RecvTimeoutError::Disconnected);
+                }
+                return Err(RecvTimeoutError::Timeout);
+            }
+        }
+    }
+}
+
+impl<T> Drop for PriorityReceiver<T> {
+    fn drop(&mut self) {
+        let mut state = self.inner.state.lock().unwrap();
+        state.receiver_closed = true;
+    }
+}
+
+fn priority_channel<T>() -> (PrioritySender<T>, PriorityReceiver<T>) {
+    let inner = Arc::new(PriorityQueueInner {
+        state: Mutex::new(PriorityQueueState {
+            high: VecDeque::new(),
+            normal: VecDeque::new(),
+            bulk: VecDeque::new(),
+            sender_closed: false,
+            receiver_closed: false,
+        }),
+        not_empty: Condvar::new(),
+        high_len: AtomicUsize::new(0),
+    });
+    let (high_notify_tx, high_notify_rx) = crossbeam_channel::bounded(1);
+    (
+        PrioritySender {
+            inner: inner.clone(),
+            high_notify_tx,
+        },
+        PriorityReceiver {
+            inner,
+            high_notify_rx,
+        },
+    )
+}
+
 enum ConnectionSession<T> {
     Disconnected,
     Pending {
         conn_id: u64,
-        sender: Sender<T>,
+        sender: PrioritySender<T>,
         stream: Option<UnixStream>,
     },
     Active {
         conn_id: u64,
-        sender: Sender<T>,
+        sender: PrioritySender<T>,
         stream: Option<UnixStream>,
     },
 }
@@ -342,7 +666,7 @@ impl<T> ConnectionSlot<T> {
         })
     }
 
-    fn new_client(sender: Sender<T>, stream: Option<UnixStream>) -> Arc<Self> {
+    fn new_client(sender: PrioritySender<T>, stream: Option<UnixStream>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(ConnectionState {
                 next_conn_id: 1,
@@ -355,7 +679,7 @@ impl<T> ConnectionSlot<T> {
         })
     }
 
-    fn begin_connection(&self, sender: Sender<T>, stream: Option<UnixStream>) -> u64 {
+    fn begin_connection(&self, sender: PrioritySender<T>, stream: Option<UnixStream>) -> u64 {
         let (conn_id, _old_session) = {
             let mut guard = self.state.lock().unwrap();
             guard.next_conn_id += 1;
@@ -483,7 +807,8 @@ where
     pub fn send(&self, msg: SendType<ST>) -> bool {
         let guard = self.0.state.lock().unwrap();
         if let ConnectionSession::Active { sender, .. } = &guard.session {
-            return sender.send(msg).is_ok();
+            let priority = msg.priority();
+            return sender.send(priority, msg);
         }
         false
     }
@@ -499,14 +824,15 @@ where
         } = &guard.session
             && *conn_id == expected_conn_id
         {
-            return sender.send(msg).is_ok();
+            let priority = msg.priority();
+            return sender.send(priority, msg);
         }
         false
     }
 
     #[cfg(test)]
-    pub(crate) fn new_test_writer() -> (Self, Receiver<SendType<ST>>) {
-        let (tx, rx) = crossbeam_channel::unbounded();
+    pub(crate) fn new_test_writer() -> (Self, PriorityReceiver<SendType<ST>>) {
+        let (tx, rx) = priority_channel();
         (Self(ConnectionSlot::new_client(tx, None)), rx)
     }
 }
@@ -520,6 +846,36 @@ where
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
+}
+
+fn read_and_forward_object<R, RT>(
+    conn_id: u64,
+    stream: &mut R,
+    decompressor: &mut ObjectDecompressor,
+    output_channel: &channel::SyncSender<(u64, RecvType<RT>)>,
+) -> Result<()>
+where
+    R: Read,
+    RT: Serializable,
+    RT::Archived: Deserialize<RT, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    decompressor
+        .read_framed_with(stream, |buf| {
+            let obj = RecvType::Object(
+                debug_span!("deserialize")
+                    .in_scope(|| rkyv::from_bytes(buf))
+                    .location(loc!())?,
+            );
+            debug!("read obj: {obj:?}");
+            output_channel
+                .send((conn_id, obj))
+                // The error type is not Send + Sync, which anyhow requires.
+                .map_err(|e| anyhow!("{e}"))
+                .location(loc!())?;
+            Ok(())
+        })
+        .location(loc!())
 }
 
 fn read_loop<R, RT>(
@@ -547,41 +903,42 @@ where
 
         match message_type {
             MessageType::Object => {
-                object_decompressor
-                    .read_framed_with(&mut stream, |buf| {
-                        let obj = RecvType::Object(
-                            debug_span!("deserialize")
-                                .in_scope(|| rkyv::from_bytes(buf))
-                                .location(loc!())?,
-                        );
+                read_and_forward_object(
+                    conn_id,
+                    &mut stream,
+                    &mut object_decompressor,
+                    &output_channel,
+                )
+                .location(loc!())?;
+            },
+            MessageType::RawBuffer => {
+                CompressedTileStream::read_from_stream_with_interleave(
+                    &mut stream,
+                    |tile_stream| {
+                        let obj = RecvType::RawBuffer(tile_stream);
                         debug!("read obj: {obj:?}");
                         output_channel
                             .send((conn_id, obj))
                             // The error type is not Send + Sync, which anyhow requires.
                             .map_err(|e| anyhow!("{e}"))
-                            .location(loc!())?;
-                        Ok(())
-                    })
-                    .location(loc!())?;
-            },
-            MessageType::RawBuffer => {
-                CompressedTileStream::read_from_stream(&mut stream, |tile_stream| {
-                    let obj = RecvType::RawBuffer(tile_stream);
-                    debug!("read obj: {obj:?}");
-                    output_channel
-                        .send((conn_id, obj))
-                        // The error type is not Send + Sync, which anyhow requires.
-                        .map_err(|e| anyhow!("{e}"))
-                        .location(loc!())?;
-                    Ok(())
-                })
+                            .location(loc!())
+                    },
+                    |stream| {
+                        read_and_forward_object(
+                            conn_id,
+                            stream,
+                            &mut object_decompressor,
+                            &output_channel,
+                        )
+                    },
+                )
                 .location(loc!())?;
             },
         }
     }
 }
 
-fn write_loop<W, ST>(stream: W, input_channel: Receiver<SendType<ST>>) -> Result<()>
+fn write_loop<W, ST>(stream: W, input_channel: PriorityReceiver<SendType<ST>>) -> Result<()>
 where
     W: Write,
     ST: Serializable,
@@ -599,7 +956,7 @@ where
     Version::new().framed_write(&mut stream).location(loc!())?;
     stream.flush().location(loc!())?;
 
-    while let Ok(obj) = input_channel.recv() {
+    while let Some(obj) = input_channel.recv() {
         debug!("sending obj: {:?}", obj);
 
         // recv blocks while waiting for data, so start the span afterward.
@@ -628,7 +985,41 @@ where
                 MessageType::RawBuffer
                     .framed_write(&mut stream)
                     .location(loc!())?;
-                let compressed_size = streaming_tiles.framed_write(&mut stream).location(loc!())?;
+                let mut interleaved_count = 0usize;
+                let compressed_size = streaming_tiles
+                    .framed_write_with_interleave(
+                        &mut stream,
+                        Some(input_channel.high_notify_rx()),
+                        |stream| {
+                            let mut wrote_any = false;
+                            while interleaved_count < MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER
+                                && let Some(high_msg) = input_channel.try_recv_high()
+                            {
+                                match high_msg {
+                                    SendType::Object(high_obj) => {
+                                        let serialized_data =
+                                            rkyv::to_bytes::<RancorError>(&high_obj)
+                                                .location(loc!())?;
+                                        TileStreamMarker::InterleavedObject
+                                            .framed_write(stream)
+                                            .location(loc!())?;
+                                        object_compressor
+                                            .write_framed(&serialized_data, stream)
+                                            .location(loc!())?;
+                                        interleaved_count += 1;
+                                        wrote_any = true;
+                                    },
+                                    SendType::RawBuffer(_) => {
+                                        unreachable!(
+                                            "RawBuffer is always enqueued at Normal priority"
+                                        );
+                                    },
+                                }
+                            }
+                            Ok(wrote_any)
+                        },
+                    )
+                    .location(loc!())?;
                 (uncompressed_size, compressed_size)
             },
         };
@@ -672,7 +1063,7 @@ fn spawn_rw_loops<'scope, ST, RT>(
     conn_id: u64,
     stream: UnixStream,
     read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
-    write_channel_rx: Receiver<SendType<ST>>,
+    write_channel_rx: PriorityReceiver<SendType<ST>>,
 ) -> Result<(
     ScopedJoinHandle<'scope, Result<()>>,
     ScopedJoinHandle<'scope, Result<()>>,
@@ -711,7 +1102,7 @@ fn accept_loop<ST, RT>(
             debug!("waiting for client connection");
             let (stream, _) = listener.accept().unwrap();
             info!("wprs client connected");
-            let (conn_tx, conn_rx) = crossbeam_channel::unbounded();
+            let (conn_tx, conn_rx) = priority_channel();
             let conn_id = slot.begin_connection(conn_tx, stream.try_clone().ok());
             // Notify the server event loop immediately on `accept()` rather than
             // waiting for a client-initiated packet: over `ssh -L`, OpenSSH holds
@@ -755,7 +1146,7 @@ fn accept_loop<ST, RT>(
 fn client_loop<ST, RT>(
     stream: UnixStream,
     read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
-    write_channel_rx: Receiver<SendType<ST>>,
+    write_channel_rx: PriorityReceiver<SendType<ST>>,
     slot: Arc<ConnectionSlot<SendType<ST>>>,
     local_disconnect: Arc<AtomicBool>,
 ) -> Result<()>
@@ -857,8 +1248,7 @@ where
             channel::SyncSender<(u64, RecvType<RT>)>,
             Channel<(u64, RecvType<RT>)>,
         ) = channel::sync_channel(CHANNEL_SIZE);
-        let (writer_tx, writer_rx): (Sender<SendType<ST>>, Receiver<SendType<ST>>) =
-            crossbeam_channel::unbounded();
+        let (writer_tx, writer_rx) = priority_channel();
         let slot = ConnectionSlot::new_client(writer_tx, Some(client_stream));
         let local_disconnect = Arc::new(AtomicBool::new(false));
 
@@ -925,8 +1315,8 @@ where
         }
     }
 
-    pub(crate) fn new_test_client() -> (Self, Receiver<SendType<ST>>) {
-        let (tx, rx) = crossbeam_channel::unbounded();
+    pub(crate) fn new_test_client() -> (Self, PriorityReceiver<SendType<ST>>) {
+        let (tx, rx) = priority_channel();
         (
             Self {
                 read_handle: None,
@@ -937,8 +1327,8 @@ where
         )
     }
 
-    pub(crate) fn connect_test_client(&mut self) -> (u64, Receiver<SendType<ST>>) {
-        let (tx, rx) = crossbeam_channel::unbounded();
+    pub(crate) fn connect_test_client(&mut self) -> (u64, PriorityReceiver<SendType<ST>>) {
+        let (tx, rx) = priority_channel();
         let conn_id = self.slot.begin_connection(tx, None);
         (conn_id, rx)
     }

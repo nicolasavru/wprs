@@ -51,7 +51,9 @@ use crate::server::proto_conv::ClientIdExt;
 use crate::server::proto_conv::ClientSurfaceExt;
 use crate::server::proto_conv::WlSurfaceIdExt;
 
-fn drain_requests_from(rx: &crossbeam_channel::Receiver<SendType<Request>>) -> Vec<Request> {
+fn drain_requests_from(
+    rx: &crate::serialization::PriorityReceiver<SendType<Request>>,
+) -> Vec<Request> {
     let mut out = Vec::new();
     while let Ok(msg) = rx.try_recv() {
         if let SendType::Object(req) = msg {
@@ -62,7 +64,7 @@ fn drain_requests_from(rx: &crossbeam_channel::Receiver<SendType<Request>>) -> V
 }
 
 fn drain_messages_from(
-    rx: &crossbeam_channel::Receiver<SendType<Request>>,
+    rx: &crate::serialization::PriorityReceiver<SendType<Request>>,
 ) -> Vec<SendType<Request>> {
     let mut out = Vec::new();
     while let Ok(msg) = rx.try_recv() {
@@ -2421,7 +2423,7 @@ fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire(
             state.handle_event(conn_id, RecvType::Connected);
             (conn_id, rx)
         } else {
-            (0, crossbeam_channel::unbounded().1)
+            (0, crate::serialization::PriorityReceiver::empty())
         };
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         display
@@ -3486,7 +3488,7 @@ fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire()
             state.handle_event(conn_id, RecvType::Connected);
             (conn_id, rx)
         } else {
-            (0, crossbeam_channel::unbounded().1)
+            (0, crate::serialization::PriorityReceiver::empty())
         };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -6148,7 +6150,7 @@ struct AlphaWireHarness {
     display: Display<WprsServerState>,
     event_loop: smithay::reexports::calloop::EventLoop<'static, WprsServerState>,
     state: WprsServerState,
-    rx: crossbeam_channel::Receiver<SendType<Request>>,
+    rx: crate::serialization::PriorityReceiver<SendType<Request>>,
     conn_id: u64,
     conn: Connection,
     queue: smithay_client_toolkit::reexports::client::EventQueue<AlphaWireClientData>,
@@ -6176,7 +6178,7 @@ impl AlphaWireHarness {
             state.handle_event(conn_id, crate::serialization::RecvType::Connected);
             (conn_id, rx)
         } else {
-            (0, crossbeam_channel::unbounded().1)
+            (0, crate::serialization::PriorityReceiver::empty())
         };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();

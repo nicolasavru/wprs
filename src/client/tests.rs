@@ -762,6 +762,7 @@ fn test_input_state_clear_cursor_for_surface_and_client() {
     let mut input = InputState::new();
     let surface_cursor = |client, surface| CursorImage {
         serial: Some(1),
+        seq: 1,
         status: CursorImageStatus::Surface {
             client_surface: ClientSurface {
                 client: ClientId(client),
@@ -774,6 +775,7 @@ fn test_input_state_clear_cursor_for_surface_and_client() {
     // Named and Hidden cursors are never cleared by surface or client teardown.
     let named = CursorImage {
         serial: Some(1),
+        seq: 2,
         status: CursorImageStatus::Named(CursorShape::Default),
     };
     input.current_cursor_image = Some(named);

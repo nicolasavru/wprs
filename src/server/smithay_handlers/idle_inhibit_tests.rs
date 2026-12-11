@@ -255,7 +255,7 @@ struct IiWireHarness {
     display: smithay::reexports::wayland_server::Display<WprsServerState>,
     _event_loop: smithay::reexports::calloop::EventLoop<'static, WprsServerState>,
     state: WprsServerState,
-    rx: crossbeam_channel::Receiver<SendType<Request>>,
+    rx: crate::serialization::PriorityReceiver<SendType<Request>>,
     conn_id: u64,
     conn: smithay_client_toolkit::reexports::client::Connection,
     queue: smithay_client_toolkit::reexports::client::EventQueue<IiClientData>,
@@ -294,7 +294,7 @@ impl IiWireHarness {
             state.handle_event(conn_id, RecvType::Connected);
             (conn_id, rx)
         } else {
-            (0, crossbeam_channel::unbounded().1)
+            (0, crate::serialization::PriorityReceiver::empty())
         };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
