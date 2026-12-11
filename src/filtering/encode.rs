@@ -37,6 +37,7 @@ use crate::filtering::palette::SUBTILE_PIXELS;
 use crate::filtering::phase_a::BaseScanEntry;
 use crate::filtering::phase_a::MAX_AFFINITY_WORKERS;
 use crate::filtering::phase_a::MAX_STACK_OWNERS;
+use crate::filtering::phase_a::MotionBypassTracker;
 use crate::filtering::phase_a::PhaseAQuadHashes;
 use crate::filtering::phase_a::PhaseASchedule;
 use crate::filtering::phase_a::SCREEN_1T_MIN_BYTES;
@@ -64,6 +65,7 @@ use crate::filtering::scroll::FrameHints;
 use crate::filtering::scroll::LastCopyRects;
 use crate::filtering::tile_cache::ColdSubQuads;
 use crate::filtering::tile_cache::ColdTileOutcome;
+use crate::filtering::tile_cache::FrameCachePlan;
 use crate::filtering::tile_cache::ServerTileCache;
 use crate::filtering::tile_cache::SlotScans;
 use crate::filtering::tile_cache::SyncColdOutcomes;
@@ -1917,6 +1919,96 @@ fn run_phase_b_exact_affinity(
     });
 }
 
+/// Minimum dirty non-solid pixel fraction (`%` of total surface pixels)
+/// required to classify an incremental frame as full-motion churn.
+const MOTION_BYPASS_DIRTY_PCT: u64 = 80;
+
+/// Maximum tile-cache hit pixel fraction (`%` of dirty non-solid pixels)
+/// allowed to classify an incremental frame as churn.
+const MOTION_BYPASS_HIT_PCT: u64 = 5;
+
+/// Computes total dirty pixel area across `base_entries` from Phase-A
+/// `dirty_slots`. Only called when a surface is already in motion bypass to
+/// detect settle frames (`< MOTION_BYPASS_DIRTY_PCT`) before `plan_frame`.
+#[inline]
+fn dirty_slots_pixel_area(base_entries: &[BaseScanEntry], dirty_slots: &[AtomicU32]) -> u64 {
+    let mut dirty_px = 0u64;
+    for entry in base_entries {
+        match *entry {
+            BaseScanEntry::Strip1D { rect, slot_idx } => {
+                if dirty_slots[slot_idx].load(Ordering::Relaxed) != SlotDirty::CLEAN_RAW {
+                    dirty_px += u64::from(rect.w) * u64::from(rect.h);
+                }
+            },
+            BaseScanEntry::Tile2D {
+                rect,
+                quad_slots,
+                n_quads,
+            } => {
+                let (quads, _) = tile_quadrants(rect);
+                for (q, &slot) in quad_slots[..n_quads].iter().enumerate() {
+                    match SlotDirty::decode(dirty_slots[slot].load(Ordering::Relaxed)) {
+                        SlotDirty::Clean => {},
+                        SlotDirty::Full => {
+                            let qr = quads[q];
+                            dirty_px += u64::from(qr.w) * u64::from(qr.h);
+                        },
+                        SlotDirty::Cropped {
+                            min_x,
+                            max_x,
+                            min_y,
+                            max_y,
+                            ..
+                        } => {
+                            dirty_px += u64::from(max_x - min_x) * u64::from(max_y - min_y);
+                        },
+                    }
+                }
+            },
+        }
+    }
+    dirty_px
+}
+
+/// Updates `tracker` from `plan`'s dirty non-solid area and cache-hit ratio.
+///
+/// Short-circuits in O(1) whenever `plan.tile_rects.len() * TILE_PIXELS` is
+/// already below the `MOTION_BYPASS_DIRTY_PCT` threshold so partial UI edits,
+/// typing, cursor blinks, and smooth scrolls never scan `plan.tile_rects`.
+#[inline]
+fn update_motion_bypass(tracker: &mut MotionBypassTracker, plan: &FrameCachePlan, surface_px: u64) {
+    let max_possible_px = (plan.tile_rects.len() as u64).saturating_mul(TILE_PIXELS as u64);
+    let dirty_threshold = surface_px.saturating_mul(MOTION_BYPASS_DIRTY_PCT);
+    if max_possible_px.saturating_mul(100) < dirty_threshold {
+        tracker.reset();
+        return;
+    }
+
+    let mut non_solid_px = 0u64;
+    let mut hit_px = 0u64;
+    for (rect, action) in plan.tile_rects.iter().zip(plan.actions.iter()) {
+        let px = u64::from(rect.w) * u64::from(rect.h);
+        match action {
+            TileCacheAction::Solid(_) => {},
+            TileCacheAction::Hit(_) => {
+                non_solid_px += px;
+                hit_px += px;
+            },
+            TileCacheAction::Put(_) | TileCacheAction::Uncached => {
+                non_solid_px += px;
+            },
+        }
+    }
+    if non_solid_px > 0
+        && non_solid_px.saturating_mul(100) >= dirty_threshold
+        && hit_px.saturating_mul(100) < non_solid_px.saturating_mul(MOTION_BYPASS_HIT_PCT)
+    {
+        tracker.record_churn();
+    } else {
+        tracker.reset();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn filter_and_compress_incremental_streaming_impl(
     tier: arch::Tier,
@@ -1947,6 +2039,7 @@ pub(crate) fn filter_and_compress_incremental_streaming_impl(
     let (sub_bands, base_entries, total_slots) =
         plan_incremental_scan(&metadata, bands).expect("server generated invalid row bands");
     if sub_bands.is_empty() {
+        shadow.motion_bypass.reset();
         return IncrementalFrameResult {
             copy_rects: Vec::new(),
             dirty_tiles: Vec::new(),
@@ -1972,6 +2065,7 @@ pub(crate) fn filter_and_compress_incremental_streaming_impl(
                 compressor,
             )
         {
+            shadow.motion_bypass.reset();
             return IncrementalFrameResult {
                 copy_rects: Vec::new(),
                 dirty_tiles: Vec::new(),
@@ -2199,6 +2293,7 @@ pub(crate) fn filter_and_compress_incremental_streaming_impl(
     }
 
     if copy_rects.is_empty() && !any_dirty {
+        shadow.motion_bypass.reset();
         return IncrementalFrameResult {
             copy_rects,
             dirty_tiles: Vec::new(),
@@ -2207,14 +2302,26 @@ pub(crate) fn filter_and_compress_incremental_streaming_impl(
     shadow.incompressible = false;
 
     if let Some(cache) = active_tile_cache {
+        let surface_px = (width as u64) * (height as u64);
+        if cache.is_cold() {
+            shadow.motion_bypass.reset();
+        } else if shadow.motion_bypass.is_bypassing() {
+            let dirty_px = dirty_slots_pixel_area(&base_entries, &dirty_slots);
+            if dirty_px.saturating_mul(100) < surface_px.saturating_mul(MOTION_BYPASS_DIRTY_PCT) {
+                shadow.motion_bypass.reset();
+            }
+        }
+        let allow_admit = !shadow.motion_bypass.is_bypassing();
         let mut slot_scans = slot_scans.unwrap();
-        let plan = cache.plan_frame(
+        let plan = cache.plan_frame_with_admission(
             &base_entries,
             Some(&dirty_slots),
             slot_scans.as_slice(),
             has_alpha,
             mode,
+            allow_admit,
         );
+        update_motion_bypass(&mut shadow.motion_bypass, &plan, surface_px);
         let n_tiles = plan.tile_rects.len();
         let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
         let header = RawBufferHeader {
@@ -2306,6 +2413,7 @@ pub(crate) fn filter_and_compress_incremental_streaming_impl(
 
         if disconnected.load(Ordering::Relaxed) {
             cache.reset_for_peer();
+            shadow.motion_bypass.reset();
         } else {
             cache.commit_frame(&plan, &put_results, has_alpha, mode);
         }
@@ -2316,6 +2424,7 @@ pub(crate) fn filter_and_compress_incremental_streaming_impl(
         };
     }
 
+    shadow.motion_bypass.reset();
     let mut dirty_tiles = Vec::new();
     for entry in &base_entries {
         match *entry {

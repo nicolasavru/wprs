@@ -1689,6 +1689,10 @@ impl ServerTileCache {
     /// Resolves an inter-frame miss via intra-frame dedup (`self.frame_dedup`),
     /// checks `self.ghost` for `admit_main`, and allocates a fresh headroom
     /// `slot_id` without touching any live slot or `self.index`.
+    ///
+    /// When `allow_admit` is `false` (motion/churn admission bypass), misses
+    /// emit uncached tiles directly without touching `self.frame_dedup`,
+    /// `self.ghost`, or slot allocation.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn plan_miss(
@@ -1701,7 +1705,12 @@ impl ServerTileCache {
         has_alpha: bool,
         has_ghost: bool,
         max_frame_puts: usize,
+        allow_admit: bool,
     ) {
+        if !allow_admit {
+            plan.push_uncached(rect, meta);
+            return;
+        }
         let seed = self.hash_seed;
         let fh = hash_frame_dedup_key(seed, hash, rect.w, rect.h);
         if !self.frame_dedup.is_empty()
@@ -1856,7 +1865,6 @@ impl ServerTileCache {
     /// must invoke [`Self::commit_frame`] (or [`Self::reset_for_peer`] on
     /// disconnect) once Phase B finishes encoding and reports exact compressed
     /// `l2_bytes`.
-    #[instrument(skip_all, level = "debug")]
     pub fn plan_frame(
         &mut self,
         base_entries: &[BaseScanEntry],
@@ -1864,6 +1872,23 @@ impl ServerTileCache {
         slot_scans: &[TileHashResult],
         has_alpha: bool,
         mode: CompressionMode,
+    ) -> FrameCachePlan {
+        self.plan_frame_with_admission(base_entries, dirty_slots, slot_scans, has_alpha, mode, true)
+    }
+
+    /// Like [`Self::plan_frame`], with explicit control over whether cache
+    /// misses admit new `CachePut` slots into L2 (`allow_admit = false` keeps
+    /// all inter-frame `CacheHit` lookups and `Solid` fast paths active while
+    /// emitting misses uncached to stop sustained full-motion churn).
+    #[instrument(skip_all, level = "debug")]
+    pub fn plan_frame_with_admission(
+        &mut self,
+        base_entries: &[BaseScanEntry],
+        dirty_slots: Option<&[AtomicU32]>,
+        slot_scans: &[TileHashResult],
+        has_alpha: bool,
+        mode: CompressionMode,
+        allow_admit: bool,
     ) -> FrameCachePlan {
         enum QuadGridItem {
             Hit {
@@ -1897,7 +1922,7 @@ impl ServerTileCache {
             planned_puts: Vec::new(),
         };
         let max_frame_puts = self.config.max_frame_puts();
-        let has_ghost = !self.ghost.is_empty();
+        let has_ghost = allow_admit && !self.ghost.is_empty();
 
         for entry in base_entries {
             match *entry {
@@ -1925,6 +1950,7 @@ impl ServerTileCache {
                             has_alpha,
                             has_ghost,
                             max_frame_puts,
+                            allow_admit,
                         );
                     }
                 },
@@ -1975,6 +2001,7 @@ impl ServerTileCache {
                                     has_alpha,
                                     has_ghost,
                                     max_frame_puts,
+                                    allow_admit,
                                 );
                             }
                             continue;
@@ -2043,6 +2070,7 @@ impl ServerTileCache {
                                         has_alpha,
                                         has_ghost,
                                         max_frame_puts,
+                                        allow_admit,
                                     );
                                 }
                             }
@@ -2063,6 +2091,7 @@ impl ServerTileCache {
                                 has_alpha,
                                 has_ghost,
                                 max_frame_puts,
+                                allow_admit,
                             );
                         }
                     } else {
@@ -2198,6 +2227,7 @@ impl ServerTileCache {
                                             has_alpha,
                                             has_ghost,
                                             max_frame_puts,
+                                            allow_admit,
                                         );
                                     },
                                 }

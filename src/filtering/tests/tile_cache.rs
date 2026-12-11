@@ -37,6 +37,7 @@ use crate::filtering::encode::select_and_filter_row;
 use crate::filtering::filter_and_compress_full_streaming;
 use crate::filtering::filter_and_compress_incremental_streaming;
 use crate::filtering::phase_a::BaseScanEntry;
+use crate::filtering::phase_a::MOTION_BYPASS_STREAK_THRESHOLD;
 use crate::filtering::phase_a::copy_rect_to_shadow;
 use crate::filtering::phase_a::plan_incremental_scan;
 use crate::filtering::phase_a::zero_shadow_row_padding;
@@ -62,6 +63,7 @@ use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::MAX_TILE_CACHE_SLOTS;
 use crate::serialization::framing::RawBufferHeader;
+use crate::serialization::framing::SUBTILE_H;
 use crate::serialization::framing::StreamingCompressedTiles;
 use crate::serialization::framing::SubTile;
 use crate::serialization::framing::TileCacheConfig;
@@ -3694,6 +3696,859 @@ fn test_in_register_solid_cache_non_pollution_and_argb_opaque_roundtrip() {
                     assert_eq!(got[3], exp[3]);
                 }
             }
+        }
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_motion_bypass_triggers_after_k_and_settles_immediately() {
+    with_test_codec(|compressor, decompressor| {
+        let w = 512usize;
+        let h = 512usize;
+        let stride = w * 4;
+        let len = h * stride;
+        let meta = BufferMetadata {
+            width: w as i32,
+            height: h as i32,
+            stride: stride as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+
+        let make_unique_frame = |seed: u32| -> Vec<u8> {
+            let mut frame = vec![0u8; len];
+            let mut st = seed.wrapping_mul(0x9E37_79B9).wrapping_add(1);
+            for y in 0..h {
+                for x in 0..w {
+                    // High-entropy non-solid, non-repeating pattern so every
+                    // tile misses and CopyRect never matches.
+                    st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let off = y * stride + x * 4;
+                    frame[off] = ((x as u32).wrapping_mul(3) ^ (st >> 24)) as u8;
+                    frame[off + 1] = ((y as u32).wrapping_mul(5) ^ (st >> 16)) as u8;
+                    frame[off + 2] = (seed.wrapping_mul(29) ^ (st >> 8)) as u8;
+                    frame[off + 3] = 0xFF;
+                }
+            }
+            frame
+        };
+
+        let roundtrip = |stream: StreamingCompressedTiles,
+                         decomp: &mut ShardingDecompressor,
+                         canvas: &mut [u8],
+                         cli: &mut ClientTileCache|
+         -> (usize, usize) {
+            let mut wire = Vec::new();
+            stream.framed_write(&mut wire).unwrap();
+            let mut rdr = wire.as_slice();
+            let mut rx_stream = None;
+            CompressedTileStream::read_from_stream(&mut rdr, |s| {
+                rx_stream = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let stream = rx_stream.unwrap();
+            let header = stream.header.clone();
+            let tiles: Vec<CompressedTile> = stream
+                .tiles
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            let hits = tiles
+                .iter()
+                .filter(|t| matches!(t.payload, TilePayload::CacheHit(_)))
+                .count();
+            let puts = tiles.iter().filter(|t| t.cache_put.is_some()).count();
+            let (tx, rx) = crossbeam_channel::unbounded();
+            for t in tiles {
+                tx.send(Ok(t)).unwrap();
+            }
+            drop(tx);
+            let validated =
+                ValidatedTileStream::new(CompressedTileStream { header, tiles: rx }).unwrap();
+            decompress_and_unfilter_streaming(validated, decomp, canvas, Some(cli)).unwrap();
+            (hits, puts)
+        };
+
+        for mode in [
+            CompressionMode::Lossless,
+            CompressionMode::Hybrid {
+                quality: 85,
+                subsamp: JpegSubsamp::Sub420,
+            },
+        ] {
+            let mut srv = ServerTileCache::new();
+            let mut cli = ClientTileCache::new();
+            let mut shadow = ShadowBuffer::new();
+            let mut canvas = vec![0u8; len];
+
+            // Frame 0: full frame initializes shadow and seeds quad_hashes.
+            let f0 = make_unique_frame(0);
+            let mut s0 = None;
+            let p0 = f0.as_ptr();
+            // SAFETY: `f0` outlives `bp0`.
+            let bp0 = unsafe { BufferPointer::new(&p0, len) };
+            filter_and_compress_full_streaming(
+                bp0,
+                ClientId(1),
+                WlSurfaceId(1),
+                meta,
+                mode,
+                Some(&mut shadow),
+                Some(&mut srv),
+                compressor,
+                |s| s0 = Some(s),
+            );
+            let (_, puts0) = roundtrip(s0.unwrap(), decompressor, &mut canvas, &mut cli);
+            assert_eq!(puts0, 4);
+            assert!(!shadow.is_cache_admission_bypassed());
+            assert_eq!(shadow.valid_band_count(), h.div_ceil(SUBTILE_H));
+
+            // Incremental churn frames 1..=K: all K frames admit into L2;
+            // bypass activates strictly after the K-th consecutive churn frame.
+            let k = usize::from(MOTION_BYPASS_STREAK_THRESHOLD);
+            for f in 1..=k {
+                let frame = make_unique_frame(f as u32);
+                let mut st = None;
+                let ptr = frame.as_ptr();
+                // SAFETY: `frame` outlives `bp`.
+                let bp = unsafe { BufferPointer::new(&ptr, len) };
+                filter_and_compress_incremental_streaming(
+                    bp,
+                    ClientId(1),
+                    WlSurfaceId(1),
+                    meta,
+                    mode,
+                    None,
+                    &mut shadow,
+                    Some(&mut srv),
+                    compressor,
+                    |s| st = Some(s),
+                );
+                let (hits, puts) = roundtrip(st.unwrap(), decompressor, &mut canvas, &mut cli);
+                assert_eq!(hits, 0, "frame {f} mode {mode:?}");
+                assert_eq!(puts, 4, "frame {f} should still admit before bypass");
+                assert_eq!(
+                    shadow.is_cache_admission_bypassed(),
+                    f == k,
+                    "bypass flag mismatch at frame {f}"
+                );
+                if mode == CompressionMode::Lossless {
+                    assert_canvas_matches_frame(&canvas, &frame, meta, 0);
+                }
+            }
+
+            let occ_at_bypass = srv.occupied_slots();
+            let bytes_at_bypass = srv.used_bytes();
+            let ghost_at_bypass = srv.ghost_len();
+
+            // Frames K+1..=K+12: bypassed -> zero CachePuts, flat L2 occupancy
+            // and bytes, zero ghost growth, exact lockstep, valid quad_hashes.
+            let mut last_frame = Vec::new();
+            for f in (k + 1)..=(k + 12) {
+                let frame = make_unique_frame(f as u32);
+                let mut st = None;
+                let ptr = frame.as_ptr();
+                // SAFETY: `frame` outlives `bp`.
+                let bp = unsafe { BufferPointer::new(&ptr, len) };
+                filter_and_compress_incremental_streaming(
+                    bp,
+                    ClientId(1),
+                    WlSurfaceId(1),
+                    meta,
+                    mode,
+                    None,
+                    &mut shadow,
+                    Some(&mut srv),
+                    compressor,
+                    |s| st = Some(s),
+                );
+                let (hits, puts) = roundtrip(st.unwrap(), decompressor, &mut canvas, &mut cli);
+                assert_eq!(hits, 0);
+                assert_eq!(puts, 0, "bypassed frame {f} must emit 0 CachePuts");
+                assert!(shadow.is_cache_admission_bypassed());
+                assert_eq!(srv.occupied_slots(), occ_at_bypass);
+                assert_eq!(srv.used_bytes(), bytes_at_bypass);
+                assert_eq!(srv.ghost_len(), ghost_at_bypass);
+                assert_eq!(srv.occupied_slots(), cli.occupied_slots());
+                assert_eq!(srv.used_bytes(), cli.used_bytes());
+                assert_eq!(srv.l2_slot_states(), cli.l2_slot_states());
+                if mode == CompressionMode::Lossless {
+                    assert_canvas_matches_frame(&canvas, &frame, meta, 0);
+                }
+                last_frame = frame;
+            }
+            // `ShadowQuadHashes` stays synchronized throughout bypass on hw-AES tiers.
+            let expected_valid_bands = if tile_hash::has_hw_aes() {
+                h.div_ceil(SUBTILE_H)
+            } else {
+                0
+            };
+            assert_eq!(shadow.valid_band_count(), expected_valid_bands);
+
+            // First calm/settle frame (1 quadrant modified = 6.25% < 80% dirty):
+            // immediately clears bypass BEFORE plan_frame and admits into L2.
+            let mut settle = last_frame.clone();
+            for y in 0..128 {
+                for x in 0..128 {
+                    let off = y * stride + x * 4;
+                    settle[off] ^= 0x5A;
+                    settle[off + 1] = settle[off + 1].wrapping_add(77);
+                }
+            }
+            let mut s_settle = None;
+            let ps = settle.as_ptr();
+            // SAFETY: `settle` outlives `bps`.
+            let bps = unsafe { BufferPointer::new(&ps, len) };
+            filter_and_compress_incremental_streaming(
+                bps,
+                ClientId(1),
+                WlSurfaceId(1),
+                meta,
+                mode,
+                None,
+                &mut shadow,
+                Some(&mut srv),
+                compressor,
+                |s| s_settle = Some(s),
+            );
+            let (_, puts_settle) =
+                roundtrip(s_settle.unwrap(), decompressor, &mut canvas, &mut cli);
+            assert!(
+                !shadow.is_cache_admission_bypassed(),
+                "first calm frame must immediately clear bypass"
+            );
+            assert_eq!(
+                puts_settle, 1,
+                "first calm frame must immediately admit settled tile into L2"
+            );
+            assert_eq!(srv.occupied_slots(), occ_at_bypass + 1);
+            assert_eq!(srv.occupied_slots(), cli.occupied_slots());
+            assert_eq!(srv.used_bytes(), cli.used_bytes());
+            assert_eq!(shadow.valid_band_count(), expected_valid_bands);
+
+            // Subsequent unchanged frame screened against `ShadowQuadHashes` emits 0 tiles.
+            let mut s_unch = None;
+            let res_unch = filter_and_compress_incremental_streaming(
+                bps,
+                ClientId(1),
+                WlSurfaceId(1),
+                meta,
+                mode,
+                None,
+                &mut shadow,
+                Some(&mut srv),
+                compressor,
+                |s| s_unch = Some(s),
+            );
+            assert!(res_unch.is_unchanged());
+            assert!(s_unch.is_none());
+        }
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_motion_bypass_protects_background_tab_mixed_overlay_and_8tab_switching() {
+    with_test_codec(|compressor, decompressor| {
+        // 512x768 surface: 128px top static chrome (16.7%) + 640px animated
+        // interior (83.3% >= 80%), 6 full 256x256 tiles per frame.
+        let w = 512usize;
+        let h = 768usize;
+        let stride = w * 4;
+        let len = h * stride;
+        let meta = BufferMetadata {
+            width: w as i32,
+            height: h as i32,
+            stride: stride as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+
+        let make_frame = |seed: u32| -> Vec<u8> {
+            let mut frame = vec![0u8; len];
+            let mut st = seed.wrapping_mul(0x85EB_CA6B).wrapping_add(17);
+            for y in 0..h {
+                for x in 0..w {
+                    st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let off = y * stride + x * 4;
+                    frame[off] = ((x as u32).wrapping_mul(7) ^ (st >> 24)) as u8;
+                    frame[off + 1] = ((y as u32).wrapping_mul(11) ^ (st >> 16)) as u8;
+                    frame[off + 2] = (seed.wrapping_mul(37) ^ (st >> 8)) as u8;
+                    frame[off + 3] = 0xFF;
+                }
+            }
+            frame
+        };
+
+        let roundtrip = |stream: StreamingCompressedTiles,
+                         decomp: &mut ShardingDecompressor,
+                         canvas: &mut [u8],
+                         cli: &mut ClientTileCache|
+         -> (usize, usize) {
+            let mut wire = Vec::new();
+            stream.framed_write(&mut wire).unwrap();
+            let mut rdr = wire.as_slice();
+            let mut rx_stream = None;
+            CompressedTileStream::read_from_stream(&mut rdr, |s| {
+                rx_stream = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let stream = rx_stream.unwrap();
+            let header = stream.header.clone();
+            let tiles: Vec<CompressedTile> = stream
+                .tiles
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            let hits = tiles
+                .iter()
+                .filter(|t| matches!(t.payload, TilePayload::CacheHit(_)))
+                .count();
+            let puts = tiles.iter().filter(|t| t.cache_put.is_some()).count();
+            let (tx, rx) = crossbeam_channel::unbounded();
+            for t in tiles {
+                tx.send(Ok(t)).unwrap();
+            }
+            drop(tx);
+            let validated =
+                ValidatedTileStream::new(CompressedTileStream { header, tiles: rx }).unwrap();
+            decompress_and_unfilter_streaming(validated, decomp, canvas, Some(cli)).unwrap();
+            (hits, puts)
+        };
+
+        // 1. Multi-window `Small` protection & same-surface return to cached tab:
+        //    Budget fits ~12 frames (72 slots) so 30 unbypassed motion frames
+        //    would overflow L2 and evict 1-visit Tab A, while bypass caps motion
+        //    at 1 full + 8 inc = 9 frames (54 slots), keeping Tab A 100% resident!
+        let tight_cfg = TileCacheConfig::new(64 * 1024 * 1024, 72).unwrap();
+        let mut srv = ServerTileCache::with_config(tight_cfg);
+        let mut cli = ClientTileCache::with_budgets(0, tight_cfg);
+        let mut sh_a = ShadowBuffer::new();
+        let mut sh_b = ShadowBuffer::new();
+        let mut canvas_a = vec![0u8; len];
+        let mut canvas_b = vec![0u8; len];
+
+        let tab_a = make_frame(100);
+        let mut sa = None;
+        let pa = tab_a.as_ptr();
+        // SAFETY: `tab_a` outlives `bpa`.
+        let bpa = unsafe { BufferPointer::new(&pa, len) };
+        filter_and_compress_full_streaming(
+            bpa,
+            ClientId(1),
+            WlSurfaceId(10),
+            meta,
+            CompressionMode::Lossless,
+            Some(&mut sh_a),
+            Some(&mut srv),
+            compressor,
+            |s| sa = Some(s),
+        );
+        roundtrip(sa.unwrap(), decompressor, &mut canvas_a, &mut cli);
+
+        // Window B streams 30 full-motion frames (1 full + 29 incremental).
+        let m0 = make_frame(200);
+        let mut sb0 = None;
+        let pm0 = m0.as_ptr();
+        // SAFETY: `m0` outlives `bpm0`.
+        let bpm0 = unsafe { BufferPointer::new(&pm0, len) };
+        filter_and_compress_full_streaming(
+            bpm0,
+            ClientId(1),
+            WlSurfaceId(20),
+            meta,
+            CompressionMode::Lossless,
+            Some(&mut sh_b),
+            Some(&mut srv),
+            compressor,
+            |s| sb0 = Some(s),
+        );
+        roundtrip(sb0.unwrap(), decompressor, &mut canvas_b, &mut cli);
+        for i in 1..30u32 {
+            let mf = make_frame(200 + i);
+            let mut sb = None;
+            let pm = mf.as_ptr();
+            // SAFETY: `mf` outlives `bpm`.
+            let bpm = unsafe { BufferPointer::new(&pm, len) };
+            filter_and_compress_incremental_streaming(
+                bpm,
+                ClientId(1),
+                WlSurfaceId(20),
+                meta,
+                CompressionMode::Lossless,
+                None,
+                &mut sh_b,
+                Some(&mut srv),
+                compressor,
+                |s| sb = Some(s),
+            );
+            let (_, puts) = roundtrip(sb.unwrap(), decompressor, &mut canvas_b, &mut cli);
+            if i as usize > usize::from(MOTION_BYPASS_STREAK_THRESHOLD) {
+                assert_eq!(puts, 0, "Window B frame {i} should be bypassed");
+            }
+        }
+        assert!(sh_b.is_cache_admission_bypassed());
+        assert_eq!(srv.ghost_len(), 0);
+        assert!(srv.occupied_slots() <= 60);
+
+        // Returning to Tab A on the SAME bypassed surface `sh_b` STILL hits 100%
+        // and immediately clears bypass!
+        let mut s_ret = None;
+        filter_and_compress_incremental_streaming(
+            bpa,
+            ClientId(1),
+            WlSurfaceId(20),
+            meta,
+            CompressionMode::Lossless,
+            None,
+            &mut sh_b,
+            Some(&mut srv),
+            compressor,
+            |s| s_ret = Some(s),
+        );
+        let (ret_hits, ret_puts) = roundtrip(s_ret.unwrap(), decompressor, &mut canvas_b, &mut cli);
+        assert_eq!(ret_hits, 6, "Tab A must survive in Small and hit 100%");
+        assert_eq!(ret_puts, 0);
+        assert!(
+            !sh_b.is_cache_admission_bypassed(),
+            "100% cache hit return must immediately exit bypass"
+        );
+        assert_canvas_matches_frame(&canvas_b, &tab_a, meta, 0);
+
+        // 2. Mixed window (16.7% static chrome + 83.3% animated interior) with
+        //    re-appearing cached overlay tiles during active bypass.
+        let mut srv_m = ServerTileCache::new();
+        let mut cli_m = ClientTileCache::new();
+        let mut sh_m = ShadowBuffer::new();
+        let mut canvas_m = vec![0u8; len];
+        let chrome = make_frame(500);
+        let overlay_band_start = 512 * stride;
+        let overlay_band_end = 768 * stride;
+        let overlay_src = make_frame(501);
+        let compose_mixed = |seed: u32, with_overlay: bool| -> Vec<u8> {
+            let mut f = make_frame(seed);
+            f[..128 * stride].copy_from_slice(&chrome[..128 * stride]);
+            if with_overlay {
+                f[overlay_band_start..overlay_band_end]
+                    .copy_from_slice(&overlay_src[overlay_band_start..overlay_band_end]);
+            }
+            f
+        };
+        let mf0 = compose_mixed(600, true);
+        let mut sm0 = None;
+        let pmf0 = mf0.as_ptr();
+        // SAFETY: `mf0` outlives `bpmf0`.
+        let bpmf0 = unsafe { BufferPointer::new(&pmf0, len) };
+        filter_and_compress_full_streaming(
+            bpmf0,
+            ClientId(1),
+            WlSurfaceId(30),
+            meta,
+            CompressionMode::Lossless,
+            Some(&mut sh_m),
+            Some(&mut srv_m),
+            compressor,
+            |s| sm0 = Some(s),
+        );
+        roundtrip(sm0.unwrap(), decompressor, &mut canvas_m, &mut cli_m);
+        for i in 1..=(u32::from(MOTION_BYPASS_STREAK_THRESHOLD) + 3) {
+            let mf = compose_mixed(600 + i, false);
+            let mut sm = None;
+            let pm = mf.as_ptr();
+            // SAFETY: `mf` outlives `bpm`.
+            let bpm = unsafe { BufferPointer::new(&pm, len) };
+            let res = filter_and_compress_incremental_streaming(
+                bpm,
+                ClientId(1),
+                WlSurfaceId(30),
+                meta,
+                CompressionMode::Lossless,
+                None,
+                &mut sh_m,
+                Some(&mut srv_m),
+                compressor,
+                |s| sm = Some(s),
+            );
+            // Top 128px static chrome must stay clean (0 tiles intersecting y < 128).
+            assert!(
+                res.dirty_tiles.iter().all(|r| r.y >= 128),
+                "static chrome unexpectedly marked dirty"
+            );
+            roundtrip(sm.unwrap(), decompressor, &mut canvas_m, &mut cli_m);
+        }
+        assert!(
+            sh_m.is_cache_admission_bypassed(),
+            "83.3% motion mixed window must engage admission bypass"
+        );
+        // Re-show cached overlay tiles while bypass is active: overlay tiles hit!
+        let mf_ov = compose_mixed(700, true);
+        let mut sm_ov = None;
+        let pov = mf_ov.as_ptr();
+        // SAFETY: `mf_ov` outlives `bpov`.
+        let bpov = unsafe { BufferPointer::new(&pov, len) };
+        filter_and_compress_incremental_streaming(
+            bpov,
+            ClientId(1),
+            WlSurfaceId(30),
+            meta,
+            CompressionMode::Lossless,
+            None,
+            &mut sh_m,
+            Some(&mut srv_m),
+            compressor,
+            |s| sm_ov = Some(s),
+        );
+        let (ov_hits, ov_puts) = roundtrip(sm_ov.unwrap(), decompressor, &mut canvas_m, &mut cli_m);
+        assert_eq!(
+            ov_hits, 2,
+            "cached overlay tiles must still hit during active bypass"
+        );
+        assert_eq!(ov_puts, 0, "miss tiles on bypassed frame emit 0 puts");
+        assert_canvas_matches_frame(&canvas_m, &mf_ov, meta, 0);
+
+        // 3. Multi-tab safety: 8 completely disjoint 0%-overlap incremental tabs
+        //    must ALL admit on Pass 1 and hit 100% on Pass 2!
+        let mut srv_t = ServerTileCache::new();
+        let mut cli_t = ClientTileCache::new();
+        let mut sh_t = ShadowBuffer::new();
+        let mut canvas_t = vec![0u8; len];
+        let init_tab = make_frame(900);
+        let mut st0 = None;
+        let pit = init_tab.as_ptr();
+        // SAFETY: `init_tab` outlives `bpit`.
+        let bpit = unsafe { BufferPointer::new(&pit, len) };
+        filter_and_compress_full_streaming(
+            bpit,
+            ClientId(1),
+            WlSurfaceId(40),
+            meta,
+            CompressionMode::Lossless,
+            Some(&mut sh_t),
+            Some(&mut srv_t),
+            compressor,
+            |s| st0 = Some(s),
+        );
+        roundtrip(st0.unwrap(), decompressor, &mut canvas_t, &mut cli_t);
+
+        let tabs: Vec<Vec<u8>> = (0..8u32).map(|i| make_frame(1000 + i)).collect();
+        for (i, tab) in tabs.iter().enumerate() {
+            let mut st = None;
+            let ptr = tab.as_ptr();
+            // SAFETY: `tab` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&ptr, len) };
+            filter_and_compress_incremental_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(40),
+                meta,
+                CompressionMode::Lossless,
+                None,
+                &mut sh_t,
+                Some(&mut srv_t),
+                compressor,
+                |s| st = Some(s),
+            );
+            let (_, puts) = roundtrip(st.unwrap(), decompressor, &mut canvas_t, &mut cli_t);
+            assert_eq!(puts, 6, "tab {i} must be admitted on Pass 1");
+        }
+        // Pass 2: every single one of the 8 tabs hits 100%!
+        for (i, tab) in tabs.iter().enumerate() {
+            let mut st = None;
+            let ptr = tab.as_ptr();
+            // SAFETY: `tab` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&ptr, len) };
+            filter_and_compress_incremental_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(40),
+                meta,
+                CompressionMode::Lossless,
+                None,
+                &mut sh_t,
+                Some(&mut srv_t),
+                compressor,
+                |s| st = Some(s),
+            );
+            let (hits, puts) = roundtrip(st.unwrap(), decompressor, &mut canvas_t, &mut cli_t);
+            assert_eq!(hits, 6, "tab {i} must hit 100% on Pass 2");
+            assert_eq!(puts, 0);
+            assert_canvas_matches_frame(&canvas_t, tab, meta, 0);
+        }
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_motion_bypass_guards_padded_stride_and_lifecycle_resets() {
+    with_test_codec(|compressor, _decompressor| {
+        // Over-padded stride (`2 * width * 4`) to verify dirty ratio uses
+        // visible `width * height` rather than padded `stride / 4 * height`.
+        let w = 256usize;
+        let h = 256usize;
+        let stride = w * 8;
+        let len = h * stride;
+        let meta = BufferMetadata {
+            width: w as i32,
+            height: h as i32,
+            stride: stride as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+
+        let make_padded = |seed: u32, solid: Option<[u8; 4]>| -> Vec<u8> {
+            let mut frame = vec![0u8; len];
+            let mut st = seed.wrapping_mul(0x9E37_79B9).wrapping_add(3);
+            for y in 0..h {
+                for x in 0..w {
+                    let off = y * stride + x * 4;
+                    if let Some(px) = solid {
+                        frame[off..off + 4].copy_from_slice(&px);
+                    } else {
+                        st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        frame[off] = (st >> 24) as u8;
+                        frame[off + 1] = (st >> 16) as u8;
+                        frame[off + 2] = (st >> 8) as u8;
+                        frame[off + 3] = 0xFF;
+                    }
+                }
+            }
+            frame
+        };
+
+        let mut srv = ServerTileCache::new();
+        let mut shadow = ShadowBuffer::new();
+        let f0 = make_padded(0, None);
+        let p0 = f0.as_ptr();
+        // SAFETY: `f0` outlives `bp0`.
+        let bp0 = unsafe { BufferPointer::new(&p0, len) };
+        let mut s0 = None;
+        filter_and_compress_full_streaming(
+            bp0,
+            ClientId(1),
+            WlSurfaceId(50),
+            meta,
+            CompressionMode::Lossless,
+            Some(&mut shadow),
+            Some(&mut srv),
+            compressor,
+            |s| s0 = Some(s),
+        );
+        let _: Vec<_> = s0.unwrap().tiles.into_iter().collect();
+
+        // 1. Solid-only full-screen color flashes NEVER trigger bypass.
+        for i in 1..=(u32::from(MOTION_BYPASS_STREAK_THRESHOLD) + 4) {
+            let f = make_padded(i, Some([i as u8, 20, 30, 255]));
+            let ptr = f.as_ptr();
+            // SAFETY: `f` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&ptr, len) };
+            let mut st = None;
+            filter_and_compress_incremental_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(50),
+                meta,
+                CompressionMode::Lossless,
+                None,
+                &mut shadow,
+                Some(&mut srv),
+                compressor,
+                |s| st = Some(s),
+            );
+            let _: Vec<_> = st.unwrap().tiles.into_iter().collect();
+            assert!(!shadow.is_cache_admission_bypassed());
+        }
+
+        // 2. Padded stride still engages bypass after K unique churn frames.
+        for i in 1..=u32::from(MOTION_BYPASS_STREAK_THRESHOLD) {
+            let f = make_padded(100 + i, None);
+            let ptr = f.as_ptr();
+            // SAFETY: `f` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&ptr, len) };
+            let mut st = None;
+            filter_and_compress_incremental_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(50),
+                meta,
+                CompressionMode::Lossless,
+                None,
+                &mut shadow,
+                Some(&mut srv),
+                compressor,
+                |s| st = Some(s),
+            );
+            let _: Vec<_> = st.unwrap().tiles.into_iter().collect();
+        }
+        assert!(
+            shadow.is_cache_admission_bypassed(),
+            "over-padded stride must still measure dirty area against visible width*height"
+        );
+
+        // 3. `pixels_mut()` and `clear()` and `reset_for_peer()` reset bypass.
+        let mut clone1 = shadow.clone();
+        assert!(clone1.is_cache_admission_bypassed());
+        let _ = clone1.pixels_mut();
+        assert!(!clone1.is_cache_admission_bypassed());
+
+        let mut clone2 = shadow.clone();
+        clone2.clear();
+        assert!(!clone2.is_cache_admission_bypassed());
+
+        // 4. `ServerTileCache::reset_for_peer()` clears cache to cold -> next
+        //    frame resets bypass and admits into the fresh cache.
+        srv.reset_for_peer();
+        let f_after_reset = make_padded(500, None);
+        let ptr = f_after_reset.as_ptr();
+        // SAFETY: `f_after_reset` outlives `bp`.
+        let bp = unsafe { BufferPointer::new(&ptr, len) };
+        let mut st_reset = None;
+        filter_and_compress_incremental_streaming(
+            bp,
+            ClientId(1),
+            WlSurfaceId(50),
+            meta,
+            CompressionMode::Lossless,
+            None,
+            &mut shadow,
+            Some(&mut srv),
+            compressor,
+            |s| st_reset = Some(s),
+        );
+        let puts_after_reset = st_reset
+            .unwrap()
+            .tiles
+            .into_iter()
+            .filter(|t| t.cache_put.is_some())
+            .count();
+        assert_eq!(puts_after_reset, 1);
+        assert!(!shadow.is_cache_admission_bypassed());
+
+        // 5. Dormant shadow compression resets active bypass.
+        let big_w = 512usize;
+        let big_h = 512usize;
+        let big_stride = big_w * 4;
+        let big_len = big_h * big_stride;
+        let big_meta = BufferMetadata {
+            width: big_w as i32,
+            height: big_h as i32,
+            stride: big_stride as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+        let mut sh_big = ShadowBuffer::new();
+        let mut srv_big = ServerTileCache::new();
+        // Compressible (text-like repeated rows) unique frames >= 1 MiB.
+        let make_compressible = |seed: u8| -> Vec<u8> {
+            let mut f = vec![0u8; big_len];
+            for y in 0..big_h {
+                let row = &mut f[y * big_stride..(y + 1) * big_stride];
+                for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let v = seed.wrapping_add(((x / 8) ^ (y / 16)) as u8);
+                    *px = [v, v.wrapping_add(13), seed, 0xFF];
+                }
+            }
+            f
+        };
+        let bf0 = make_compressible(0);
+        let pbf0 = bf0.as_ptr();
+        // SAFETY: `bf0` outlives `bpbf0`.
+        let bpbf0 = unsafe { BufferPointer::new(&pbf0, big_len) };
+        let mut sbf0 = None;
+        filter_and_compress_full_streaming(
+            bpbf0,
+            ClientId(1),
+            WlSurfaceId(60),
+            big_meta,
+            CompressionMode::Lossless,
+            Some(&mut sh_big),
+            Some(&mut srv_big),
+            compressor,
+            |s| sbf0 = Some(s),
+        );
+        let _: Vec<_> = sbf0.unwrap().tiles.into_iter().collect();
+        for i in 1..=MOTION_BYPASS_STREAK_THRESHOLD {
+            let bf = make_compressible(i.wrapping_mul(17));
+            let ptr = bf.as_ptr();
+            // SAFETY: `bf` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&ptr, big_len) };
+            let mut st = None;
+            filter_and_compress_incremental_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(60),
+                big_meta,
+                CompressionMode::Lossless,
+                None,
+                &mut sh_big,
+                Some(&mut srv_big),
+                compressor,
+                |s| st = Some(s),
+            );
+            let _: Vec<_> = st.unwrap().tiles.into_iter().collect();
+        }
+        assert!(sh_big.is_cache_admission_bypassed());
+        assert!(sh_big.compress_dormant(compressor));
+        assert!(!sh_big.is_cache_admission_bypassed());
+
+        // 6. Vertical scrolling (`CopyRect` leaving < 80% dirty strip) NEVER
+        //    triggers bypass even across > K consecutive scroll frames.
+        let scroll_w = 512usize;
+        let scroll_h = 512usize;
+        let scroll_stride = scroll_w * 4;
+        let scroll_len = scroll_h * scroll_stride;
+        let scroll_meta = BufferMetadata {
+            width: scroll_w as i32,
+            height: scroll_h as i32,
+            stride: scroll_stride as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+        let tall_h = scroll_h + 16 * 32;
+        let tall = make_textured_document(scroll_w, tall_h, scroll_stride, BufferFormat::Xrgb8888);
+        let mut sh_sc = ShadowBuffer::new();
+        let mut srv_sc = ServerTileCache::new();
+        let p_sc0 = tall.as_ptr();
+        // SAFETY: `tall` outlives `bp_sc0`.
+        let bp_sc0 = unsafe { BufferPointer::new(&p_sc0, scroll_len) };
+        let mut ssc0 = None;
+        filter_and_compress_full_streaming(
+            bp_sc0,
+            ClientId(1),
+            WlSurfaceId(70),
+            scroll_meta,
+            CompressionMode::Lossless,
+            Some(&mut sh_sc),
+            Some(&mut srv_sc),
+            compressor,
+            |s| ssc0 = Some(s),
+        );
+        let _: Vec<_> = ssc0.unwrap().tiles.into_iter().collect();
+        for step in 1..=(usize::from(MOTION_BYPASS_STREAK_THRESHOLD) + 4) {
+            let start = step * 32 * scroll_stride;
+            let view = &tall[start..start + scroll_len];
+            let ptr = view.as_ptr();
+            // SAFETY: `view` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&ptr, scroll_len) };
+            let mut st = None;
+            let res = filter_and_compress_incremental_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(70),
+                scroll_meta,
+                CompressionMode::Lossless,
+                None,
+                &mut sh_sc,
+                Some(&mut srv_sc),
+                compressor,
+                |s| st = Some(s),
+            );
+            let _: Vec<_> = st.unwrap().tiles.into_iter().collect();
+            assert!(
+                !res.copy_rects.is_empty(),
+                "scroll step {step} expected CopyRect"
+            );
+            assert!(
+                !sh_sc.is_cache_admission_bypassed(),
+                "scroll step {step} must never trigger motion bypass"
+            );
         }
     });
 }

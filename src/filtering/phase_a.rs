@@ -512,12 +512,50 @@ impl Default for ShadowStorage {
 /// Dormant large surfaces (`>= MIN_DORMANT_COMPRESS_BYTES`) can be compressed
 /// in place via [`Self::compress_dormant`] while preserving cached quadrant
 /// hashes intact across sleep/wake cycles. Mutating raw pixels via
+/// Consecutive high-dirty, low-hit incremental frames required on a surface
+/// before `ServerTileCache` admission (`CachePut`) is bypassed.
+///
+/// Admitting the first 8 consecutive incremental frames guarantees multi-tab
+/// switching across up to 8 completely disjoint tabs never false-triggers
+/// bypass while still engaging within ~133 ms at 60 fps.
+pub(crate) const MOTION_BYPASS_STREAK_THRESHOLD: u8 = 8;
+
+/// Per-surface sustained-motion tracker controlling `ClientTileCache` L2
+/// admission bypass on [`ShadowBuffer`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MotionBypassTracker {
+    churn_streak: u8,
+    bypass_active: bool,
+}
+
+impl MotionBypassTracker {
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.churn_streak = 0;
+        self.bypass_active = false;
+    }
+
+    #[inline]
+    pub(crate) const fn is_bypassing(self) -> bool {
+        self.bypass_active
+    }
+
+    #[inline]
+    pub(crate) fn record_churn(&mut self) {
+        self.churn_streak = self.churn_streak.saturating_add(1);
+        if self.churn_streak >= MOTION_BYPASS_STREAK_THRESHOLD {
+            self.bypass_active = true;
+        }
+    }
+}
+
 /// [`Self::pixels_mut`] automatically invalidates all cached quadrant hashes so
 /// hashes can never desync from pixel contents.
 #[derive(Clone, Default)]
 pub struct ShadowBuffer {
     storage: ShadowStorage,
     pub(crate) quad_hashes: ShadowQuadHashes,
+    pub(crate) motion_bypass: MotionBypassTracker,
     pub(crate) incompressible: bool,
 }
 
@@ -532,8 +570,17 @@ impl ShadowBuffer {
         Self {
             storage: ShadowStorage::Raw(pixels),
             quad_hashes: ShadowQuadHashes::default(),
+            motion_bypass: MotionBypassTracker::default(),
             incompressible: false,
         }
+    }
+
+    /// Returns `true` when sustained high-dirty, low-hit motion on this surface
+    /// has temporarily bypassed L2 `CachePut` admission (while keeping cache
+    /// hit lookups active).
+    #[inline]
+    pub fn is_cache_admission_bypassed(&self) -> bool {
+        self.motion_bypass.is_bypassing()
     }
 
     /// Returns raw shadow pixels.
@@ -570,6 +617,7 @@ impl ShadowBuffer {
     #[inline]
     pub fn pixels_mut(&mut self) -> &mut [u8] {
         self.quad_hashes.invalidate_all();
+        self.motion_bypass.reset();
         self.incompressible = false;
         match &mut self.storage {
             ShadowStorage::Raw(pixels) => pixels,
@@ -630,6 +678,7 @@ impl ShadowBuffer {
             ShadowStorage::Compressed(_) => self.storage = ShadowStorage::Raw(Vec::new()),
         }
         self.quad_hashes.invalidate_all();
+        self.motion_bypass.reset();
         self.incompressible = false;
     }
 
@@ -643,6 +692,7 @@ impl ShadowBuffer {
             _ => self.storage.clone_from(&other.storage),
         }
         self.quad_hashes.clone_from(&other.quad_hashes);
+        self.motion_bypass = other.motion_bypass;
         self.incompressible = other.incompressible;
     }
 
@@ -710,6 +760,7 @@ impl ShadowBuffer {
         match compressed {
             Some(compressed) => {
                 self.storage = ShadowStorage::Compressed(compressed);
+                self.motion_bypass.reset();
                 true
             },
             None => {
@@ -755,6 +806,7 @@ impl ShadowBuffer {
     /// compressed payload without decompressing it.
     pub(crate) fn prepare_raw_for_full(&mut self, byte_len: usize) {
         self.quad_hashes.invalidate_all();
+        self.motion_bypass.reset();
         self.incompressible = false;
         match &mut self.storage {
             ShadowStorage::Raw(pixels) => {
