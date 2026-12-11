@@ -594,6 +594,7 @@ impl ToplevelConfigureExt for ToplevelConfigure {
             suggested_bounds: configure.suggested_bounds.map(Into::into),
             decoration_mode: DecorationMode::from_sctk(configure.decoration_mode),
             state: WindowState::from_sctk(configure.state),
+            session_restored: false,
         }
     }
 }

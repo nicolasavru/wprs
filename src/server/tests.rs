@@ -221,6 +221,10 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
     ));
     assert!(matches!(
         rx1.try_recv().unwrap(),
+        SendType::Object(Request::ActiveAppSessionKeys(_))
+    ));
+    assert!(matches!(
+        rx1.try_recv().unwrap(),
         SendType::Object(Request::InitialSyncComplete)
     ));
 
@@ -241,6 +245,10 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
     assert!(matches!(
         rx2.try_recv().unwrap(),
         SendType::Object(Request::Capabilities(_))
+    ));
+    assert!(matches!(
+        rx2.try_recv().unwrap(),
+        SendType::Object(Request::ActiveAppSessionKeys(_))
     ));
     assert!(matches!(
         rx2.try_recv().unwrap(),

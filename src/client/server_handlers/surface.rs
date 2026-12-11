@@ -27,6 +27,7 @@ use crate::client::WprsClientState;
 use crate::client::proto_conv::IntoSctk;
 use crate::client::subsurface;
 use crate::client::subsurface::RemoteSubSurface;
+use crate::client::xdg_session::HostXdgToplevelSession;
 use crate::fallible_entry::FallibleEntryExt;
 use crate::prelude::*;
 use crate::serialization::ClientId;
@@ -46,6 +47,7 @@ use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell::ToplevelClose;
 use crate::serialization::xdg_shell::ToplevelEvent;
+use crate::state_dir::is_app_session_key;
 
 fn roles_compatible(existing: Option<&Role>, incoming: Option<&wayland::Role>) -> bool {
     matches!(
@@ -230,12 +232,21 @@ impl WprsClientState {
             } else {
                 (None, None)
             };
+        let incoming_session_binding =
+            if let Some(wayland::Role::XdgToplevel(toplevel_state)) = &surface_state.role {
+                toplevel_state.session_binding.clone()
+            } else {
+                None
+            };
         let had_toplevel_role_before = self
             .remote_display
             .clients
             .get(&client_id)
             .and_then(|c| c.surfaces.get(&surface_id))
             .is_some_and(|s| matches!(s.role, Some(Role::XdgToplevel(_))));
+        if !had_toplevel_role_before && let Some(binding) = &incoming_session_binding {
+            self.release_active_app_session_holder(&binding.key, Some((client_id, surface_id)));
+        }
         if self.preserved_server_instance_id.is_some() {
             for child in &surface_state.z_ordered_children {
                 if child.id != surface_id {
@@ -469,7 +480,33 @@ impl WprsClientState {
                     .on_commit(buffer_assignment.as_ref(), now)
             });
         if let Some(session_key) = registered_session_key {
-            self.record_host_session_surface_key(session_key);
+            self.record_host_session_key(session_key);
+        } else if was_preserved && had_toplevel_role_before {
+            let needs_session_reconcile = self
+                .remote_display
+                .clients
+                .get(&client_id)
+                .and_then(|c| c.surfaces.get(&surface_id))
+                .and_then(|s| s.role.as_ref())
+                .and_then(Role::as_xdg_toplevel)
+                .is_some_and(|toplevel| {
+                    let current = toplevel
+                        .host_toplevel_session()
+                        .map(HostXdgToplevelSession::name);
+                    match (&incoming_session_binding, current) {
+                        (Some(binding), Some(cur)) => cur != binding.key,
+                        (Some(_), None) => true,
+                        (None, Some(cur)) => is_app_session_key(cur),
+                        (None, None) => false,
+                    }
+                });
+            if needs_session_reconcile {
+                self.apply_toplevel_session_binding(
+                    client_id,
+                    surface_id,
+                    incoming_session_binding,
+                );
+            }
         }
         if let Some(paused) = withheld_transition {
             self.send_surface_paused(surface_id, paused);
@@ -546,7 +583,7 @@ impl WprsClientState {
             .and_then(Role::as_xdg_toplevel_mut)
             .and_then(RemoteXdgToplevel::clear_host_toplevel_session);
         if let Some(name) = removed_session_key {
-            self.remove_host_session_toplevel_keys(&[name]);
+            self.on_remote_toplevel_session_detached(&[name]);
         }
         self.object_bimap.remove_by_left(&surface);
         if let Some(client) = self.remote_display.clients.get_mut(&surface.client) {

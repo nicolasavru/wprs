@@ -602,6 +602,7 @@ impl ToplevelDragWireHarness {
                     suggested_bounds: None,
                     decoration_mode: DecorationMode::Client,
                     state: WindowState::EMPTY,
+                    session_restored: false,
                 },
             ))),
         );

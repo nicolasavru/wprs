@@ -105,28 +105,38 @@ fn test_host_session_store_json_roundtrip_separate_keys_and_reconcile() {
 
     assert_eq!(key_a_gnome.desktop_env, "ubuntu:GNOME");
 
-    let initial_keys: BTreeSet<String> = [
+    let initial_surf_keys: BTreeSet<String> = [
         "surf:11111111111111111111111111111111:1".to_owned(),
         "surf:11111111111111111111111111111111:2".to_owned(),
         "app:com.example.App:main".to_owned(),
     ]
     .into_iter()
     .collect();
+    let initial_app_keys: BTreeSet<String> = [
+        "app:0123456789abcdeffedcba9876543210:editor".to_owned(),
+        "app:0123456789abcdeffedcba9876543210:scratch".to_owned(),
+        "surf:99999999999999999999999999999999:9".to_owned(),
+    ]
+    .into_iter()
+    .collect();
     store.record_created(
         key_a_gnome.clone(),
         "sess-a-gnome".to_owned(),
-        initial_keys,
+        initial_surf_keys,
+        initial_app_keys,
         1_000,
     );
     store.record_created(
         key_a_kde.clone(),
         "sess-a-kde".to_owned(),
         BTreeSet::new(),
+        BTreeSet::new(),
         1_010,
     );
     store.record_created(
         key_b_gnome.clone(),
         "sess-b-gnome".to_owned(),
+        BTreeSet::new(),
         BTreeSet::new(),
         1_020,
     );
@@ -168,6 +178,46 @@ fn test_host_session_store_json_roundtrip_separate_keys_and_reconcile() {
             .tracked_surf_keys
             .contains("surf:11111111111111111111111111111111:2")
     );
+
+    // Reconcile `app:` keys against authoritative server keys without touching `surf:`.
+    let auth_app: HashSet<String> = [
+        "app:0123456789abcdeffedcba9876543210:editor".to_owned(),
+        "app:0123456789abcdeffedcba9876543210:new_win".to_owned(),
+    ]
+    .into_iter()
+    .collect();
+    let live_app: HashSet<String> = ["app:0123456789abcdeffedcba9876543210:new_win".to_owned()]
+        .into_iter()
+        .collect();
+    let (stale_app, app_modified) =
+        store.reconcile_app_keys(&key_a_gnome, &auth_app, &live_app, 3_000);
+    assert!(app_modified);
+    assert_eq!(
+        stale_app,
+        vec!["app:0123456789abcdeffedcba9876543210:scratch"],
+    );
+    let entry = store.get(&key_a_gnome).unwrap();
+    assert_eq!(entry.last_used_epoch_secs, 3_000);
+    assert!(
+        entry
+            .tracked_app_keys
+            .contains("app:0123456789abcdeffedcba9876543210:editor")
+    );
+    assert!(
+        entry
+            .tracked_app_keys
+            .contains("app:0123456789abcdeffedcba9876543210:new_win")
+    );
+    assert!(
+        !entry
+            .tracked_app_keys
+            .contains("app:0123456789abcdeffedcba9876543210:scratch")
+    );
+    assert!(
+        entry
+            .tracked_app_keys
+            .contains("surf:99999999999999999999999999999999:9")
+    );
 }
 
 #[test]
@@ -183,6 +233,7 @@ fn test_host_session_store_ttl_expiration_and_lru_cap_preserve_active_key() {
             session_id: "active-session".to_owned(),
             last_used_epoch_secs: now - HOST_SESSION_TTL_SECS - 10_000,
             tracked_surf_keys: BTreeSet::new(),
+            tracked_app_keys: BTreeSet::new(),
         },
     );
 
@@ -194,6 +245,7 @@ fn test_host_session_store_ttl_expiration_and_lru_cap_preserve_active_key() {
             session_id: "expired-session".to_owned(),
             last_used_epoch_secs: now - HOST_SESSION_TTL_SECS - 1,
             tracked_surf_keys: BTreeSet::new(),
+            tracked_app_keys: BTreeSet::new(),
         },
     );
     let boundary = HostSessionKey::new(host_id_n(3), "GNOME");
@@ -203,6 +255,7 @@ fn test_host_session_store_ttl_expiration_and_lru_cap_preserve_active_key() {
             session_id: "boundary-session".to_owned(),
             last_used_epoch_secs: now - HOST_SESSION_TTL_SECS,
             tracked_surf_keys: BTreeSet::new(),
+            tracked_app_keys: BTreeSet::new(),
         },
     );
 
@@ -221,6 +274,7 @@ fn test_host_session_store_ttl_expiration_and_lru_cap_preserve_active_key() {
                 session_id: format!("sess-{i}"),
                 last_used_epoch_secs: now - 1000 + u64::from(i),
                 tracked_surf_keys: BTreeSet::new(),
+                tracked_app_keys: BTreeSet::new(),
             },
         );
     }
@@ -256,7 +310,16 @@ fn test_host_session_store_disk_atomic_save_load_permissions_and_corruption() {
     let keys: BTreeSet<String> = ["surf:abcdef0123456789abcdef0123456789:5".to_owned()]
         .into_iter()
         .collect();
-    store.record_created(key.clone(), "sess-hypr-1".to_owned(), keys, 50_000);
+    let app_keys: BTreeSet<String> = ["app:abcdef0123456789abcdef0123456789:main".to_owned()]
+        .into_iter()
+        .collect();
+    store.record_created(
+        key.clone(),
+        "sess-hypr-1".to_owned(),
+        keys,
+        app_keys,
+        50_000,
+    );
     store
         .save_to_dir(Some(&state_dir))
         .expect("atomic save must succeed");

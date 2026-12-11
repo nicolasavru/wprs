@@ -442,9 +442,12 @@ impl XdgShellHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn toplevel_destroyed(&mut self, toplevel: ToplevelSurface) {
-        self.on_xdg_foreign_surface_destroyed(WlSurfaceId::from_surface(toplevel.wl_surface()));
+        let surface_id = WlSurfaceId::from_surface(toplevel.wl_surface());
+        let client_still_alive = toplevel.wl_surface().client().is_some();
+        self.on_xdg_foreign_surface_destroyed(surface_id);
         self.on_xdg_dialog_toplevel_destroyed(toplevel.xdg_toplevel());
         self.on_xdg_toplevel_drag_toplevel_destroyed(toplevel.xdg_toplevel());
+        self.on_session_toplevel_destroyed(surface_id, client_still_alive);
         let surface_obj_id = toplevel.wl_surface().id();
         if self
             .toplevel_surfaces
@@ -465,36 +468,35 @@ impl XdgShellHandler for WprsServerState {
         // If client() returns None, the surface was already destroyed and an
         // appropriate message would have been sent to the client, so we don't
         // need to worry about destroying the toplevel.
-        if let Some(client) = toplevel.wl_surface().client() {
-            let surface_id = WlSurfaceId::from_surface(toplevel.wl_surface());
-            if let Some(removed) = self.reset_xdg_role(
+        if let Some(client) = toplevel.wl_surface().client()
+            && let Some(removed) = self.reset_xdg_role(
                 toplevel.wl_surface(),
                 "LockedSurfaceState inserted in new_toplevel",
-            ) {
-                if removed.was_committed && self.is_connected() {
-                    self.serializer
-                        .writer()
-                        .send(SendType::Object(Request::Toplevel(ToplevelRequest {
-                            surface: ClientSurface {
-                                client: serialization::ClientId::from_client(&client),
-                                surface: surface_id,
-                            },
-                            payload: ToplevelRequestPayload::Destroyed,
-                        })));
-                }
-                if let Some(held) = removed.held_frame_callbacks {
-                    self.schedule_or_fire_frame_callbacks(
-                        held.surface,
-                        surface_id,
-                        held.callbacks,
-                        held.ready_at,
-                    );
-                }
-                if removed.was_deferred {
-                    self.flush_ready_deferred_sync_ancestors();
-                }
-                self.maybe_emit_initial_sync_complete();
+            )
+        {
+            if removed.was_committed && self.is_connected() {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Request::Toplevel(ToplevelRequest {
+                        surface: ClientSurface {
+                            client: serialization::ClientId::from_client(&client),
+                            surface: surface_id,
+                        },
+                        payload: ToplevelRequestPayload::Destroyed,
+                    })));
             }
+            if let Some(held) = removed.held_frame_callbacks {
+                self.schedule_or_fire_frame_callbacks(
+                    held.surface,
+                    surface_id,
+                    held.callbacks,
+                    held.ready_at,
+                );
+            }
+            if removed.was_deferred {
+                self.flush_ready_deferred_sync_ancestors();
+            }
+            self.maybe_emit_initial_sync_complete();
         }
     }
 

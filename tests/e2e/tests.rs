@@ -54,6 +54,9 @@ use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::
 use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ClientDecoMode;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel as client_xdg_toplevel;
+use wayland_protocols_experimental::session_management::v1::client::xx_session_manager_v1::Error as ClientXxSessionManagerError;
+use wayland_protocols_experimental::session_management::v1::client::xx_session_manager_v1::Reason as ClientXxSessionReason;
+use wayland_protocols_experimental::session_management::v1::client::xx_session_v1::Error as ClientXxSessionError;
 use wprs::args::AdaptiveHybridConfig;
 use wprs::args::FramerateSetting;
 use wprs::args::VideoModeConfig;
@@ -91,6 +94,7 @@ use wprs::time::BootTime;
 use wprs::video::tracker::ActiveVideoRegion;
 #[cfg(feature = "av1")]
 use wprs::video::tracker::VideoRect;
+use wprs::xdg_session_protocol::client::xdg_session_manager_v1::Reason as ClientXdgSessionReason;
 use wprs::xdg_session_protocol::server::xdg_session_manager_v1::Reason as HostSessionReason;
 
 use crate::harness::DEFAULT_TIMEOUT;
@@ -112,6 +116,8 @@ use crate::remote_app::AppPointerGestureEvent;
 use crate::remote_app::AppRegistryEvent;
 use crate::remote_app::AppRelativePointerEvent;
 use crate::remote_app::AppSelectionFocusEvent;
+use crate::remote_app::AppSessionConfigureTrace;
+use crate::remote_app::AppSessionEvent;
 use crate::remote_app::AppShmBuffer;
 use crate::remote_app::AppTabletEvent;
 use crate::remote_app::AppTextInputEvent;
@@ -17439,4 +17445,1041 @@ fn e2e_xdg_session_manager_v1_missing_global_and_replaced_session() {
         assert_eq!(h.host.state.xdg_session_removed_count, 0);
         assert_eq!(h.host.total_xdg_session_protocol_errors(), 0);
     }
+}
+
+/// Maps an uncommitted `AppToplevel` by committing initial state, waiting for
+/// the initial configure, acking it, and attaching a frame buffer.
+fn commit_and_map_uncommitted_toplevel(
+    h: &mut E2eHarness,
+    extra_idx: Option<usize>,
+    toplevel: &AppToplevel,
+    width: i32,
+    height: i32,
+    pixels: &[u8],
+    expected_host_count: usize,
+) -> AppShmBuffer {
+    let xdg_id = toplevel.xdg_surface.id();
+    toplevel.surface.commit();
+    match extra_idx {
+        Some(idx) => h.extra_apps[idx].flush(),
+        None => h.app.flush(),
+    }
+    h.pump_until(DEFAULT_TIMEOUT, "initial configure arrives", |h| {
+        let app = extra_idx.map_or(&h.app, |idx| &h.extra_apps[idx]);
+        app.state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == xdg_id)
+    });
+    let serial = {
+        let app = extra_idx.map_or(&h.app, |idx| &h.extra_apps[idx]);
+        app.state
+            .toplevel_configures
+            .iter()
+            .rfind(|cfg| cfg.xdg_surface_id == xdg_id)
+            .expect("Initial configure must be recorded.")
+            .serial
+    };
+    let buf = {
+        let app = extra_idx.map_or(&h.app, |idx| &h.extra_apps[idx]);
+        app.create_shm_buffer(width, height, wl_shm::Format::Argb8888, pixels)
+    };
+    toplevel.xdg_surface.ack_configure(serial);
+    toplevel
+        .xdg_surface
+        .set_window_geometry(0, 0, width, height);
+    toplevel.surface.attach(Some(&buf.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, width, height);
+    toplevel.surface.commit();
+    match extra_idx {
+        Some(idx) => h.extra_apps[idx].flush(),
+        None => h.app.flush(),
+    }
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "uncommitted toplevel mapped on host",
+        |h| {
+            h.host.toplevel_count() == expected_host_count
+                && h.host
+                    .toplevel_buffer(expected_host_count - 1)
+                    .is_some_and(|b| b.pixels == pixels)
+        },
+    );
+    buf
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wprsd_xdg_session_manager_v1_app_restore_rename_and_reconcile() {
+    let state_root = IsolatedStateDir::new("wprsd-xdg-app-session");
+    let server_state_dir = state_root.path().join("wprsd-state");
+    let client_state_dir = state_root.path().join("wprsc-state");
+
+    let make_client_options = || ClientOptions {
+        state_dir: Some(client_state_dir.clone()),
+        desktop_env: "GNOME".to_owned(),
+        ..ClientOptions::default()
+    };
+
+    let app_sid_1;
+    {
+        let mut h = E2eHarness::with_mock_host_and_server_state_dir(
+            "wprsd-xdg-app-session",
+            make_client_options(),
+            MockHost::new(),
+            Some(server_state_dir.clone()),
+        );
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "wprsc #1 receives xdg_session_v1.created",
+            |h| {
+                h.client
+                    .as_ref()
+                    .and_then(|c| c.state.host_session_id())
+                    .is_some()
+            },
+        );
+        let host_sid = h
+            .client
+            .as_ref()
+            .unwrap()
+            .state
+            .host_session_id()
+            .unwrap()
+            .to_owned();
+        assert_eq!(h.app.xdg_session_manager_version(), Some(1));
+        assert_eq!(h.app.xx_session_manager_version(), Some(1));
+
+        // 1. App #1 obtains a new `xdg_session_v1`.
+        let app_sess_1 = h.app.xdg_get_session(ClientXdgSessionReason::Launch, None);
+        let app_sess_1_id = app_sess_1.id();
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "App #1 receives xdg_session_v1.created",
+            |h| {
+                h.app.state.xdg_session_events.iter().any(|(oid, ev)| {
+                    *oid == app_sess_1_id && matches!(ev, AppSessionEvent::Created(_))
+                })
+            },
+        );
+        app_sid_1 = h
+            .app
+            .state
+            .xdg_session_events
+            .iter()
+            .find_map(|(oid, ev)| match ev {
+                AppSessionEvent::Created(id) if *oid == app_sess_1_id => Some(id.clone()),
+                _ => None,
+            })
+            .expect("Missing xdg_session_v1.created.");
+        assert!(state_dir::is_valid_app_session_id(&app_sid_1));
+
+        // 2. Late `add_toplevel` AFTER initial commit: pre-seed a stale
+        //    `"app:<sid>:main"` entry on `MockHost` to verify cross-laptop
+        //    `remove_toplevel` + `rename("surf:..." -> "app:<sid>:main")` with
+        //    zero protocol errors and NO spurious `restored` event.
+        let frame_a = make_pattern_frame(160, 112, 17);
+        let (win_a, _buf_a) = map_initial_toplevel(
+            &mut h,
+            "App Win A",
+            "org.wprs.e2e.app_sess.a",
+            None,
+            160,
+            112,
+            &frame_a,
+        );
+        let win_a_surf_key = h.host.state.xdg_session_restore_toplevel_calls[0].0.clone();
+        assert!(win_a_surf_key.starts_with("surf:"));
+
+        let app_main_key = state_dir::format_app_session_key(&app_sid_1, "main");
+        let app_editor_key = state_dir::format_app_session_key(&app_sid_1, "editor");
+        let app_scratch_key = state_dir::format_app_session_key(&app_sid_1, "scratch");
+        h.host
+            .set_saved_toplevel_placement(&host_sid, &app_main_key, Some((500, 400)), false);
+
+        let ts_a = h.app.xdg_add_toplevel(&app_sess_1, &win_a, "main");
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "MockHost removes stale key and renames surf:... -> app:<sid>:main",
+            |h| {
+                h.host
+                    .state
+                    .xdg_session_remove_toplevel_calls
+                    .contains(&app_main_key)
+                    && h.host
+                        .state
+                        .xdg_toplevel_session_rename_calls
+                        .contains(&(win_a_surf_key.clone(), app_main_key.clone()))
+            },
+        );
+        assert_eq!(h.host.total_xdg_session_protocol_errors(), 0);
+        assert!(h.app.state.xdg_toplevel_restored.is_empty());
+        assert_eq!(
+            h.host.persisted_session_toplevel_names(&host_sid),
+            vec![app_main_key.clone()],
+        );
+
+        // 3. Live `xdg_toplevel_session_v1.rename("editor")` moves host saved
+        //    placement (800x600 Maximized) onto `"app:<sid>:editor"`.
+        h.host
+            .set_saved_toplevel_placement(&host_sid, &app_main_key, Some((800, 600)), true);
+        ts_a.rename("editor".to_owned());
+        h.app.flush();
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "MockHost renames app:<sid>:main -> app:<sid>:editor",
+            |h| {
+                h.host
+                    .state
+                    .xdg_toplevel_session_rename_calls
+                    .contains(&(app_main_key.clone(), app_editor_key.clone()))
+            },
+        );
+        assert_eq!(
+            h.host.saved_toplevel_placement(&host_sid, &app_editor_key),
+            Some((Some((800, 600)), true)),
+        );
+        assert_eq!(
+            h.host.saved_toplevel_placement(&host_sid, &app_main_key),
+            None
+        );
+        assert_eq!(h.host.total_xdg_session_protocol_errors(), 0);
+
+        // 4. Pre-commit `add_toplevel(B, "scratch")`, map Window B, then clean
+        //    app exit (`destroy()` + close windows): both `"app:..."` keys MUST
+        //    survive in BOTH `wprsd` (`app-sessions.json`) and `MockHost`.
+        let win_b = h
+            .app
+            .create_toplevel_uncommitted("App Win B", "org.wprs.e2e.app_sess.b", None);
+        let ts_b = h.app.xdg_add_toplevel(&app_sess_1, &win_b, "scratch");
+        let frame_b = make_pattern_frame(160, 112, 29);
+        let _buf_b =
+            commit_and_map_uncommitted_toplevel(&mut h, None, &win_b, 160, 112, &frame_b, 2);
+        assert!(
+            h.host
+                .state
+                .xdg_session_add_toplevel_calls
+                .contains(&(app_scratch_key.clone(), true)),
+            "Pre-commit add_toplevel must arrive before initial wl_surface.commit: {:?}",
+            h.host.state.xdg_session_add_toplevel_calls,
+        );
+        assert!(h.app.state.xdg_toplevel_restored.is_empty());
+
+        ts_a.destroy();
+        ts_b.destroy();
+        app_sess_1.destroy();
+        win_a.destroy();
+        win_b.destroy();
+        h.app.flush();
+        h.pump_until(DEFAULT_TIMEOUT, "App #1 windows torn down on host", |h| {
+            h.host.toplevel_count() == 0
+        });
+        h.roundtrip_app();
+
+        let mut expected_keys = vec![app_editor_key.clone(), app_scratch_key.clone()];
+        expected_keys.sort();
+        assert_eq!(
+            h.host.persisted_session_toplevel_names(&host_sid),
+            expected_keys,
+        );
+        let app_sessions_json = fs::read_to_string(server_state_dir.join("app-sessions.json"))
+            .expect("wprsd must persist app-sessions.json.");
+        assert!(app_sessions_json.contains(&app_sid_1));
+        assert!(app_sessions_json.contains("editor"));
+        assert!(app_sessions_json.contains("scratch"));
+
+        // 5. Detach `wprsc` #1 and reconnect `wprsc` #2 on SAME `MockHost` +
+        //    SAME `client_state_dir`. App #2 restores `app_sid_1` and calls
+        //    `restore_toplevel(A2, "editor")` before commit -> verify
+        //    `XdgToplevelSessionRestored` arrives STRICTLY BEFORE initial
+        //    `XdgToplevelConfigure(800, 600)` + `Maximized`.
+        h.disconnect_client();
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "wprsd observes wprsc #1 detach and MockHost sees session.destroy()",
+            |h| {
+                !h.server.state().serializer.other_end_connected()
+                    && h.host.state.xdg_session_destroyed_count == 1
+            },
+        );
+        h.reconnect_client_on_same_host(make_client_options());
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "wprsc #2 restores host session and preserves app keys",
+            |h| {
+                h.client
+                    .as_ref()
+                    .is_some_and(|c| c.state.initial_sync_completed_sessions() >= 1)
+                    && h.host.state.xdg_session_restored_count == 1
+            },
+        );
+        assert_eq!(
+            h.host.persisted_session_toplevel_names(&host_sid),
+            expected_keys,
+        );
+
+        let app2_idx = h.add_extra_remote_app();
+        let app_sess_2 = h.extra_apps[app2_idx]
+            .xdg_get_session(ClientXdgSessionReason::SessionRestore, Some(&app_sid_1));
+        let app_sess_2_id = app_sess_2.id();
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "App #2 receives xdg_session_v1.restored",
+            |h| {
+                h.extra_apps[app2_idx]
+                    .state
+                    .xdg_session_events
+                    .iter()
+                    .any(|(oid, ev)| *oid == app_sess_2_id && *ev == AppSessionEvent::Restored)
+            },
+        );
+
+        let win_a2 = h.extra_apps[app2_idx].create_toplevel_uncommitted(
+            "App Win A Restored",
+            "org.wprs.e2e.app_sess.a",
+            None,
+        );
+        let win_a2_xdg_id = win_a2.xdg_surface.id();
+        h.extra_apps[app2_idx]
+            .state
+            .session_and_configure_trace
+            .clear();
+        let ts_a2 = h.extra_apps[app2_idx].xdg_restore_toplevel(&app_sess_2, &win_a2, "editor");
+        let ts_a2_id = ts_a2.id();
+        win_a2.surface.commit();
+        h.extra_apps[app2_idx].flush();
+
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "App #2 receives truthful restored event strictly before restored 800x600 Maximized configure",
+            |h| {
+                let st = &h.extra_apps[app2_idx].state;
+                st.xdg_toplevel_restored.contains(&ts_a2_id)
+                    && st.toplevel_configures.iter().any(|cfg| {
+                        cfg.xdg_surface_id == win_a2_xdg_id
+                            && cfg.width == 800
+                            && cfg.height == 600
+                            && cfg.states.contains(&client_xdg_toplevel::State::Maximized)
+                    })
+            },
+        );
+
+        let trace = &h.extra_apps[app2_idx].state.session_and_configure_trace;
+        let restored_pos = trace
+            .iter()
+            .position(|ev| {
+                matches!(
+                    ev,
+                    AppSessionConfigureTrace::XdgToplevelSessionRestored(id) if *id == ts_a2_id
+                )
+            })
+            .expect("Missing XdgToplevelSessionRestored in trace.");
+        let toplevel_cfg_pos = trace
+            .iter()
+            .position(|ev| {
+                *ev == AppSessionConfigureTrace::XdgToplevelConfigure {
+                    xdg_surface_id: win_a2_xdg_id.clone(),
+                    width: 800,
+                    height: 600,
+                }
+            })
+            .expect("Missing restored XdgToplevelConfigure(800, 600) in trace.");
+        let surface_cfg_pos = trace
+            .iter()
+            .position(|ev| {
+                matches!(
+                    ev,
+                    AppSessionConfigureTrace::XdgSurfaceConfigure { xdg_surface_id, .. }
+                        if *xdg_surface_id == win_a2_xdg_id
+                )
+            })
+            .expect("Missing initial XdgSurfaceConfigure in trace.");
+        assert!(
+            restored_pos < toplevel_cfg_pos && toplevel_cfg_pos < surface_cfg_pos,
+            "xdg_toplevel_session_v1.restored MUST precede initial xdg_toplevel.configure and xdg_surface.configure: {trace:?}",
+        );
+
+        // Complete initial mapping of Window A2 so it stays live across the
+        // next detach/reconnect too.
+        let a2_serial = h.extra_apps[app2_idx]
+            .state
+            .toplevel_configures
+            .iter()
+            .rfind(|cfg| cfg.xdg_surface_id == win_a2_xdg_id)
+            .unwrap()
+            .serial;
+        let frame_a2 = make_pattern_frame(160, 112, 31);
+        let buf_a2 =
+            h.extra_apps[app2_idx].create_shm_buffer(160, 112, wl_shm::Format::Argb8888, &frame_a2);
+        win_a2.xdg_surface.ack_configure(a2_serial);
+        win_a2.xdg_surface.set_window_geometry(0, 0, 160, 112);
+        win_a2.surface.attach(Some(&buf_a2.wl_buffer), 0, 0);
+        win_a2.surface.damage_buffer(0, 0, 160, 112);
+        win_a2.surface.commit();
+        h.extra_apps[app2_idx].flush();
+        h.pump_until(DEFAULT_TIMEOUT, "Window A2 mapped on host", |h| {
+            h.host.toplevel_count() == 1
+        });
+
+        // 6. Truthfulness: `restore_toplevel` for an unknown name MUST NOT emit
+        //    `restored` (equivalent to `add_toplevel` per spec).
+        let win_c = h.extra_apps[app2_idx].create_toplevel_uncommitted(
+            "Never Existed",
+            "org.wprs.e2e.app_sess.c",
+            None,
+        );
+        let win_c_xdg_id = win_c.xdg_surface.id();
+        let ts_c =
+            h.extra_apps[app2_idx].xdg_restore_toplevel(&app_sess_2, &win_c, "never_existed");
+        let ts_c_id = ts_c.id();
+        win_c.surface.commit();
+        h.extra_apps[app2_idx].flush();
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "Window C receives initial configure",
+            |h| {
+                h.extra_apps[app2_idx]
+                    .state
+                    .toplevel_configures
+                    .iter()
+                    .any(|cfg| cfg.xdg_surface_id == win_c_xdg_id)
+            },
+        );
+        assert!(
+            !h.extra_apps[app2_idx]
+                .state
+                .xdg_toplevel_restored
+                .contains(&ts_c_id),
+            "restore_toplevel for unknown name must NOT emit restored.",
+        );
+        ts_c.destroy();
+        win_c.destroy();
+        h.extra_apps[app2_idx].flush();
+        h.pump_until(DEFAULT_TIMEOUT, "Window C closed cleanly", |h| {
+            h.host.toplevel_count() == 1
+        });
+
+        // 7. Create a second session `app_sid_2` with `"temp"`, then detach
+        //    `wprsc` #2. While detached, remove `"scratch"` via
+        //    `remove_toplevel` AND delete `app_sid_2` via `session.remove()`.
+        //    Reconnect `wprsc` #3 and verify `ActiveAppSessionKeys` set-diff
+        //    reconciliation purges BOTH `"app:<sid1>:scratch"` and
+        //    `"app:<sid2>:temp"` from `MockHost` while keeping `"editor"` and
+        //    emitting zero duplicate `restored` events on live `win_a2`.
+        let app_sess_temp = h.app.xdg_get_session(ClientXdgSessionReason::Launch, None);
+        let app_sess_temp_id = app_sess_temp.id();
+        h.pump_until(DEFAULT_TIMEOUT, "second xdg session created", |h| {
+            h.app.state.xdg_session_events.iter().any(|(oid, ev)| {
+                *oid == app_sess_temp_id && matches!(ev, AppSessionEvent::Created(_))
+            })
+        });
+        let app_sid_2 = h
+            .app
+            .state
+            .xdg_session_events
+            .iter()
+            .find_map(|(oid, ev)| match ev {
+                AppSessionEvent::Created(id) if *oid == app_sess_temp_id => Some(id.clone()),
+                _ => None,
+            })
+            .expect("Missing second xdg_session_v1.created.");
+        let app_temp_key = state_dir::format_app_session_key(&app_sid_2, "temp");
+
+        let win_d = h
+            .app
+            .create_toplevel_uncommitted("Temp Win", "org.wprs.e2e.app_sess.d", None);
+        let ts_d = h.app.xdg_add_toplevel(&app_sess_temp, &win_d, "temp");
+        let frame_d = make_pattern_frame(160, 112, 37);
+        let _buf_d =
+            commit_and_map_uncommitted_toplevel(&mut h, None, &win_d, 160, 112, &frame_d, 2);
+        ts_d.destroy();
+        win_d.destroy();
+        h.app.flush();
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "Temp window closes while keeping app:<sid2>:temp persisted on host",
+            |h| {
+                h.host.toplevel_count() == 1
+                    && h.host
+                        .persisted_session_toplevel_names(&host_sid)
+                        .contains(&app_temp_key)
+            },
+        );
+
+        h.disconnect_client();
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "wprsd observes wprsc #2 detach before detached removals",
+            |h| {
+                !h.server.state().serializer.other_end_connected()
+                    && h.host.state.xdg_session_destroyed_count == 2
+            },
+        );
+
+        app_sess_2.remove_toplevel("scratch".to_owned());
+        h.extra_apps[app2_idx].flush();
+        app_sess_temp.remove();
+        h.app.flush();
+        h.roundtrip_app();
+        let sync2 = h.extra_apps[app2_idx].start_sync();
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "App #2 sync after detached remove_toplevel",
+            |_| sync2.load(Ordering::Acquire),
+        );
+
+        h.reconnect_client_on_same_host(make_client_options());
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "wprsc #3 reconciles detached remove_toplevel and session.remove keys on InitialSyncComplete",
+            |h| {
+                h.client
+                    .as_ref()
+                    .is_some_and(|c| c.state.initial_sync_completed_sessions() >= 1)
+                    && h.host.toplevel_count() == 1
+                    && h.host
+                        .state
+                        .xdg_session_remove_toplevel_calls
+                        .contains(&app_scratch_key)
+                    && h.host
+                        .state
+                        .xdg_session_remove_toplevel_calls
+                        .contains(&app_temp_key)
+            },
+        );
+        let remaining_host_keys = h.host.persisted_session_toplevel_names(&host_sid);
+        assert!(remaining_host_keys.contains(&app_editor_key));
+        assert!(!remaining_host_keys.contains(&app_scratch_key));
+        assert!(!remaining_host_keys.contains(&app_temp_key));
+        assert_eq!(
+            h.extra_apps[app2_idx].state.xdg_toplevel_restored,
+            vec![ts_a2_id],
+            "Reconnecting wprsc must not emit a duplicate restored event on already-restored toplevel.",
+        );
+        assert_eq!(h.host.total_xdg_session_protocol_errors(), 0);
+        assert!(h.app.protocol_error().is_none());
+        assert!(h.extra_apps[app2_idx].protocol_error().is_none());
+
+        // Destroying `xdg_session_v1` while `win_a2` stays open must detach the
+        // host `"app:..."` handle via `destroy()` (switching `win_a2` back to
+        // `"surf:..."` so subsequent moves don't mutate the frozen session
+        // state) WITHOUT calling `remove_toplevel` on `app_editor_key`.
+        let surf_adds_before = h
+            .host
+            .state
+            .xdg_session_add_toplevel_calls
+            .iter()
+            .filter(|(k, _)| k.starts_with("surf:"))
+            .count();
+        let editor_removes_before = h
+            .host
+            .state
+            .xdg_session_remove_toplevel_calls
+            .iter()
+            .filter(|k| *k == &app_editor_key)
+            .count();
+        ts_a2.destroy();
+        app_sess_2.destroy();
+        h.extra_apps[app2_idx].flush();
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "xdg_session_v1.destroy detaches open toplevel onto surf:... while preserving app_editor_key",
+            |h| {
+                h.host
+                    .state
+                    .xdg_session_add_toplevel_calls
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("surf:"))
+                    .count()
+                    > surf_adds_before
+                    && h.host.toplevel_count() == 1
+            },
+        );
+        assert!(
+            h.host
+                .persisted_session_toplevel_names(&host_sid)
+                .contains(&app_editor_key),
+            "xdg_session_v1.destroy() while window is open must preserve persisted app_editor_key on host.",
+        );
+        let editor_removes_after = h
+            .host
+            .state
+            .xdg_session_remove_toplevel_calls
+            .iter()
+            .filter(|k| *k == &app_editor_key)
+            .count();
+        assert_eq!(
+            editor_removes_after, editor_removes_before,
+            "xdg_session_v1.destroy() must never call remove_toplevel on app_editor_key.",
+        );
+        win_a2.destroy();
+        h.extra_apps[app2_idx].flush();
+        h.pump_until(DEFAULT_TIMEOUT, "Window A2 torn down cleanly", |h| {
+            h.host.toplevel_count() == 0
+        });
+    }
+
+    // 8. Truthfulness without host `xdg_session_manager_v1`: even when `wprsd`
+    //    has `"editor"` persisted on disk for `app_sid_1`, `restore_toplevel`
+    //    MUST NOT emit a fake `restored` event because the host compositor does
+    //    not advertise `xdg_session_manager_v1`.
+    {
+        let mut h_no_host = E2eHarness::with_mock_host_and_server_state_dir(
+            "wprsd-xdg-app-session-no-host-mgr",
+            ClientOptions::default(),
+            MockHost::with_xdg_session_manager(false),
+            Some(server_state_dir),
+        );
+        let sess = h_no_host
+            .app
+            .xdg_get_session(ClientXdgSessionReason::SessionRestore, Some(&app_sid_1));
+        let sess_id = sess.id();
+        h_no_host.pump_until(
+            DEFAULT_TIMEOUT,
+            "wprsd restores persisted app session even without host manager",
+            |h| {
+                h.app
+                    .state
+                    .xdg_session_events
+                    .iter()
+                    .any(|(oid, ev)| *oid == sess_id && *ev == AppSessionEvent::Restored)
+            },
+        );
+        let win = h_no_host.app.create_toplevel_uncommitted(
+            "No Host Mgr",
+            "org.wprs.e2e.app_sess.nohost",
+            None,
+        );
+        let win_xdg_id = win.xdg_surface.id();
+        let ts = h_no_host.app.xdg_restore_toplevel(&sess, &win, "editor");
+        win.surface.commit();
+        h_no_host.app.flush();
+        h_no_host.pump_until(
+            DEFAULT_TIMEOUT,
+            "initial configure arrives without host xdg_session_manager_v1",
+            |h| {
+                h.app
+                    .state
+                    .toplevel_configures
+                    .iter()
+                    .any(|cfg| cfg.xdg_surface_id == win_xdg_id)
+            },
+        );
+        assert!(
+            h_no_host.app.state.xdg_toplevel_restored.is_empty(),
+            "Must never fake xdg_toplevel_session_v1.restored when host lacks xdg_session_manager_v1.",
+        );
+        ts.destroy();
+        sess.destroy();
+        win.destroy();
+        h_no_host.app.flush();
+        h_no_host.roundtrip_app();
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wprsd_xx_session_manager_v1_chrome_restore_crash_vs_close() {
+    let state_root = IsolatedStateDir::new("wprsd-xx-app-session");
+    let server_state_dir = state_root.path().join("wprsd-state");
+    let client_state_dir = state_root.path().join("wprsc-state");
+
+    let make_client_options = || ClientOptions {
+        state_dir: Some(client_state_dir.clone()),
+        desktop_env: "GNOME".to_owned(),
+        ..ClientOptions::default()
+    };
+
+    let mut h = E2eHarness::with_mock_host_and_server_state_dir(
+        "wprsd-xx-app-session",
+        make_client_options(),
+        MockHost::new(),
+        Some(server_state_dir.clone()),
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc #1 receives xdg_session_v1.created",
+        |h| {
+            h.client
+                .as_ref()
+                .and_then(|c| c.state.host_session_id())
+                .is_some()
+        },
+    );
+    let host_sid = h
+        .client
+        .as_ref()
+        .unwrap()
+        .state
+        .host_session_id()
+        .unwrap()
+        .to_owned();
+
+    // 1. Chrome-style App #1 binds `xx_session_manager_v1`, gets a new session,
+    //    and maps `"win1"` and `"win2"` via `xx_add_toplevel`.
+    let chrome1_idx = h.add_extra_remote_app();
+    assert_eq!(
+        h.extra_apps[chrome1_idx].xx_session_manager_version(),
+        Some(1),
+    );
+    let xx_sess_1 = h.extra_apps[chrome1_idx].xx_get_session(ClientXxSessionReason::Launch, None);
+    let xx_sess_1_id = xx_sess_1.id();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "Chrome App #1 receives xx_session_v1.created",
+        |h| {
+            h.extra_apps[chrome1_idx]
+                .state
+                .xx_session_events
+                .iter()
+                .any(|(oid, ev)| *oid == xx_sess_1_id && matches!(ev, AppSessionEvent::Created(_)))
+        },
+    );
+    let xx_sid = h.extra_apps[chrome1_idx]
+        .state
+        .xx_session_events
+        .iter()
+        .find_map(|(oid, ev)| match ev {
+            AppSessionEvent::Created(id) if *oid == xx_sess_1_id => Some(id.clone()),
+            _ => None,
+        })
+        .expect("Missing xx_session_v1.created.");
+    assert!(state_dir::is_valid_app_session_id(&xx_sid));
+
+    let app_win1_key = state_dir::format_app_session_key(&xx_sid, "win1");
+    let app_win2_key = state_dir::format_app_session_key(&xx_sid, "win2");
+
+    let w1 = h.extra_apps[chrome1_idx].create_toplevel_uncommitted(
+        "Chrome Win 1",
+        "org.chromium.Chromium",
+        None,
+    );
+    let ts1 = h.extra_apps[chrome1_idx].xx_add_toplevel(&xx_sess_1, &w1, "win1");
+    let frame1 = make_pattern_frame(160, 112, 41);
+    let buf1 =
+        commit_and_map_uncommitted_toplevel(&mut h, Some(chrome1_idx), &w1, 160, 112, &frame1, 1);
+
+    let w2 = h.extra_apps[chrome1_idx].create_toplevel_uncommitted(
+        "Chrome Win 2",
+        "org.chromium.Chromium",
+        None,
+    );
+    let ts2 = h.extra_apps[chrome1_idx].xx_add_toplevel(&xx_sess_1, &w2, "win2");
+    let frame2 = make_pattern_frame(160, 112, 43);
+    let buf2 =
+        commit_and_map_uncommitted_toplevel(&mut h, Some(chrome1_idx), &w2, 160, 112, &frame2, 2);
+    assert!(
+        h.extra_apps[chrome1_idx]
+            .state
+            .xx_toplevel_restored
+            .is_empty()
+    );
+
+    let mut both_keys = vec![app_win1_key.clone(), app_win2_key.clone()];
+    both_keys.sort();
+    assert_eq!(
+        h.host.persisted_session_toplevel_names(&host_sid),
+        both_keys,
+    );
+    h.host
+        .set_saved_toplevel_placement(&host_sid, &app_win1_key, Some((1024, 700)), true);
+
+    // 2. Explicit `xdg_toplevel.destroy()` on Window 2 (live close) MUST auto-
+    //    remove `"win2"` per `xx-session-management-v1` and notify `MockHost`.
+    w2.destroy();
+    h.extra_apps[chrome1_idx].flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "explicit xdg_toplevel.destroy removes win2 from wprsd and MockHost",
+        |h| {
+            h.host.toplevel_count() == 1
+                && h.host
+                    .state
+                    .xdg_session_remove_toplevel_calls
+                    .contains(&app_win2_key)
+        },
+    );
+    assert_eq!(
+        h.host.persisted_session_toplevel_names(&host_sid),
+        vec![app_win1_key.clone()],
+    );
+    let json_after_close = fs::read_to_string(server_state_dir.join("app-sessions.json"))
+        .expect("app-sessions.json must exist after explicit close.");
+    assert!(json_after_close.contains("win1"));
+    assert!(!json_after_close.contains("win2"));
+
+    // 3. Abrupt Chrome crash/disconnect (drop proxies + close Wayland socket
+    //    WITHOUT sending `xdg_toplevel.destroy()`) MUST PRESERVE `"win1"` in
+    //    BOTH `wprsd` and `MockHost`.
+    drop(buf1);
+    drop(buf2);
+    drop(ts1);
+    drop(ts2);
+    drop(xx_sess_1);
+    drop(w1);
+    h.extra_apps.clear();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host tears down crashed Chrome Window 1 while preserving app:<sid>:win1",
+        |h| h.host.toplevel_count() == 0,
+    );
+    assert_eq!(
+        h.host.persisted_session_toplevel_names(&host_sid),
+        vec![app_win1_key.clone()],
+    );
+    let json_after_crash = fs::read_to_string(server_state_dir.join("app-sessions.json"))
+        .expect("app-sessions.json must survive Chrome crash.");
+    assert!(json_after_crash.contains("win1"));
+
+    // 4. Restart `wprsd` with SAME `server_state_dir` and reconnect `wprsc` #2
+    //    on SAME `MockHost` + SAME `client_state_dir`. Chrome App #2 recovers
+    //    `xx_sid` and calls `xx_restore_toplevel("win1")` before commit ->
+    //    verify `xx_toplevel_session_v1.restored(w1_new.xdg_toplevel)` arrives
+    //    STRICTLY BEFORE initial `xdg_toplevel.configure(1024, 700)` +
+    //    `Maximized`.
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives wprsc #1 session.destroy() before wprsd restart",
+        |h| h.host.state.xdg_session_destroyed_count == 1,
+    );
+    h.stop_server();
+    h.start_restarted_server_with_state_dir(
+        ServerOptions::default(),
+        Some(server_state_dir.clone()),
+    );
+    h.reconnect_client_on_same_host(make_client_options());
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc #2 reconnects to restarted wprsd and preserves app:<sid>:win1",
+        |h| {
+            h.client
+                .as_ref()
+                .is_some_and(|c| c.state.initial_sync_completed_sessions() >= 1)
+                && h.host.state.xdg_session_restored_count == 1
+        },
+    );
+    assert_eq!(
+        h.host.saved_toplevel_placement(&host_sid, &app_win1_key),
+        Some((Some((1024, 700)), true)),
+    );
+
+    let chrome2_idx = h.add_extra_remote_app();
+    let xx_sess_2 =
+        h.extra_apps[chrome2_idx].xx_get_session(ClientXxSessionReason::Recover, Some(&xx_sid));
+    let xx_sess_2_id = xx_sess_2.id();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "Chrome App #2 receives xx_session_v1.restored",
+        |h| {
+            h.extra_apps[chrome2_idx]
+                .state
+                .xx_session_events
+                .iter()
+                .any(|(oid, ev)| *oid == xx_sess_2_id && *ev == AppSessionEvent::Restored)
+        },
+    );
+
+    let w1_new = h.extra_apps[chrome2_idx].create_toplevel_uncommitted(
+        "Chrome Win 1 Recovered",
+        "org.chromium.Chromium",
+        None,
+    );
+    let w1_new_xdg_id = w1_new.xdg_surface.id();
+    let w1_new_toplevel_id = w1_new.xdg_toplevel.id();
+    h.extra_apps[chrome2_idx]
+        .state
+        .session_and_configure_trace
+        .clear();
+    let ts1_new = h.extra_apps[chrome2_idx].xx_restore_toplevel(&xx_sess_2, &w1_new, "win1");
+    let ts1_new_id = ts1_new.id();
+    w1_new.surface.commit();
+    h.extra_apps[chrome2_idx].flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "Chrome App #2 receives xx_toplevel_session_v1.restored before 1024x700 Maximized configure",
+        |h| {
+            let st = &h.extra_apps[chrome2_idx].state;
+            st.xx_toplevel_restored
+                .contains(&(ts1_new_id.clone(), w1_new_toplevel_id.clone()))
+                && st.toplevel_configures.iter().any(|cfg| {
+                    cfg.xdg_surface_id == w1_new_xdg_id
+                        && cfg.width == 1024
+                        && cfg.height == 700
+                        && cfg.states.contains(&client_xdg_toplevel::State::Maximized)
+                })
+        },
+    );
+
+    let trace = &h.extra_apps[chrome2_idx].state.session_and_configure_trace;
+    let restored_pos = trace
+        .iter()
+        .position(|ev| {
+            *ev == AppSessionConfigureTrace::XxToplevelSessionRestored {
+                session_id: ts1_new_id.clone(),
+                toplevel_id: w1_new_toplevel_id.clone(),
+            }
+        })
+        .expect("Missing XxToplevelSessionRestored in trace.");
+    let toplevel_cfg_pos = trace
+        .iter()
+        .position(|ev| {
+            *ev == AppSessionConfigureTrace::XdgToplevelConfigure {
+                xdg_surface_id: w1_new_xdg_id.clone(),
+                width: 1024,
+                height: 700,
+            }
+        })
+        .expect("Missing restored XdgToplevelConfigure(1024, 700) in trace.");
+    let surface_cfg_pos = trace
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                AppSessionConfigureTrace::XdgSurfaceConfigure { xdg_surface_id, .. }
+                    if *xdg_surface_id == w1_new_xdg_id
+            )
+        })
+        .expect("Missing initial XdgSurfaceConfigure in trace.");
+    assert!(
+        restored_pos < toplevel_cfg_pos && toplevel_cfg_pos < surface_cfg_pos,
+        "xx_toplevel_session_v1.restored MUST precede initial xdg_toplevel.configure and xdg_surface.configure: {trace:?}",
+    );
+
+    // Map recovered Window 1 on host, then call `xx_toplevel_session_v1.remove()`
+    // and verify immediate deletion from both `wprsd` and `MockHost`.
+    let w1_serial = h.extra_apps[chrome2_idx]
+        .state
+        .toplevel_configures
+        .iter()
+        .rfind(|cfg| cfg.xdg_surface_id == w1_new_xdg_id)
+        .unwrap()
+        .serial;
+    let frame_rec = make_pattern_frame(160, 112, 47);
+    let buf_rec =
+        h.extra_apps[chrome2_idx].create_shm_buffer(160, 112, wl_shm::Format::Argb8888, &frame_rec);
+    w1_new.xdg_surface.ack_configure(w1_serial);
+    w1_new.xdg_surface.set_window_geometry(0, 0, 160, 112);
+    w1_new.surface.attach(Some(&buf_rec.wl_buffer), 0, 0);
+    w1_new.surface.damage_buffer(0, 0, 160, 112);
+    w1_new.surface.commit();
+    h.extra_apps[chrome2_idx].flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "recovered Chrome Window 1 mapped on host",
+        |h| h.host.toplevel_count() == 1,
+    );
+
+    ts1_new.remove();
+    h.extra_apps[chrome2_idx].flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "xx_toplevel_session_v1.remove deletes app:<sid>:win1 from MockHost",
+        |h| {
+            h.host
+                .state
+                .xdg_session_remove_toplevel_calls
+                .contains(&app_win1_key)
+                && !h
+                    .host
+                    .persisted_session_toplevel_names(&host_sid)
+                    .contains(&app_win1_key)
+        },
+    );
+    let json_after_remove = fs::read_to_string(server_state_dir.join("app-sessions.json"))
+        .expect("app-sessions.json readable after xx_toplevel_session_v1.remove.");
+    assert!(!json_after_remove.contains("win1"));
+
+    xx_sess_2.destroy();
+    w1_new.destroy();
+    h.extra_apps[chrome2_idx].flush();
+    h.pump_until(DEFAULT_TIMEOUT, "recovered Chrome Window 1 closed", |h| {
+        h.host.toplevel_count() == 0
+    });
+
+    // 5. Verify `xx` protocol errors using dedicated extra apps:
+    //    (a) Same-client `get_session` -> `xx_session_manager_v1::Error::InUse`.
+    let err_in_use_idx = h.add_extra_remote_app();
+    h.extra_apps[err_in_use_idx].allow_protocol_error = true;
+    let dup_s1 = h.extra_apps[err_in_use_idx].xx_get_session(ClientXxSessionReason::Launch, None);
+    let dup_s1_id = dup_s1.id();
+    h.pump_until(DEFAULT_TIMEOUT, "dup_s1 created", |h| {
+        h.extra_apps[err_in_use_idx]
+            .state
+            .xx_session_events
+            .iter()
+            .any(|(oid, ev)| *oid == dup_s1_id && matches!(ev, AppSessionEvent::Created(_)))
+    });
+    let dup_sid = h.extra_apps[err_in_use_idx]
+        .state
+        .xx_session_events
+        .iter()
+        .find_map(|(oid, ev)| match ev {
+            AppSessionEvent::Created(id) if *oid == dup_s1_id => Some(id.clone()),
+            _ => None,
+        })
+        .expect("Missing dup_s1 created.");
+    let _dup_s2 =
+        h.extra_apps[err_in_use_idx].xx_get_session(ClientXxSessionReason::Recover, Some(&dup_sid));
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "same-client duplicate xx get_session triggers InUse protocol error",
+        |h| h.extra_apps[err_in_use_idx].protocol_error.is_some(),
+    );
+    assert_eq!(
+        h.extra_apps[err_in_use_idx]
+            .protocol_error
+            .as_ref()
+            .unwrap()
+            .code,
+        ClientXxSessionManagerError::InUse as u32,
+    );
+
+    //    (b) Post-commit `restore_toplevel` -> `xx_session_v1::Error::AlreadyMapped`.
+    let err_mapped_idx = h.add_extra_remote_app();
+    h.extra_apps[err_mapped_idx].allow_protocol_error = true;
+    let mapped_sess =
+        h.extra_apps[err_mapped_idx].xx_get_session(ClientXxSessionReason::Launch, None);
+    let mapped_sess_id = mapped_sess.id();
+    h.pump_until(DEFAULT_TIMEOUT, "mapped_sess created", |h| {
+        h.extra_apps[err_mapped_idx]
+            .state
+            .xx_session_events
+            .iter()
+            .any(|(oid, ev)| *oid == mapped_sess_id && matches!(ev, AppSessionEvent::Created(_)))
+    });
+    let committed_tl = h.extra_apps[err_mapped_idx].create_toplevel(
+        "Already Committed",
+        "org.chromium.Chromium",
+        None,
+    );
+    let committed_xdg_id = committed_tl.xdg_surface.id();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "committed_tl receives initial configure before bad restore_toplevel",
+        |h| {
+            h.extra_apps[err_mapped_idx]
+                .state
+                .toplevel_configures
+                .iter()
+                .any(|cfg| cfg.xdg_surface_id == committed_xdg_id)
+        },
+    );
+    let _bad_ts =
+        h.extra_apps[err_mapped_idx].xx_restore_toplevel(&mapped_sess, &committed_tl, "too-late");
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "post-commit xx restore_toplevel triggers AlreadyMapped protocol error",
+        |h| h.extra_apps[err_mapped_idx].protocol_error.is_some(),
+    );
+    assert_eq!(
+        h.extra_apps[err_mapped_idx]
+            .protocol_error
+            .as_ref()
+            .unwrap()
+            .code,
+        ClientXxSessionError::AlreadyMapped as u32,
+    );
+    assert_eq!(h.host.total_xdg_session_protocol_errors(), 0);
 }

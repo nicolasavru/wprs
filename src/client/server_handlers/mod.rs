@@ -170,7 +170,7 @@ impl WprsClientState {
                     removed_session_keys.push(name);
                 }
             }
-            self.remove_host_session_toplevel_keys(&removed_session_keys);
+            self.on_remote_toplevel_session_detached(&removed_session_keys);
             subsurface::detach_all_subsurfaces(&mut remote_client.surfaces);
         }
         self.object_bimap.retain(|cs, _| cs.client != client);
@@ -485,6 +485,14 @@ impl WprsClientState {
                 self.handle_client_disconnected(client)
             },
             RecvType::Object(Request::Capabilities(caps)) => self.handle_capabilities(caps),
+            RecvType::Object(Request::RemoveAppSessionKeys(keys)) => {
+                self.handle_remove_app_session_keys(keys);
+                Ok(())
+            },
+            RecvType::Object(Request::ActiveAppSessionKeys(keys)) => {
+                self.handle_active_app_session_keys(keys);
+                Ok(())
+            },
             RecvType::Object(Request::InitialSyncComplete) => self.handle_initial_sync_complete(),
             RecvType::Object(Request::HeartbeatAck { seq: _ }) => Ok(()),
             RecvType::RawBuffer(buffer) => self.dispatch_raw_buffer(buffer),

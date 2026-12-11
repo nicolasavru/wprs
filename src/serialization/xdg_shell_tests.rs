@@ -163,10 +163,77 @@ fn test_window_state_suspended_wire_roundtrip() {
         suggested_bounds: Some(Size { w: 1920, h: 1080 }),
         decoration_mode: DecorationMode::Server,
         state: combined,
+        session_restored: true,
     };
     let cfg_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&configure).unwrap();
     let decoded_cfg =
         rkyv::from_bytes::<ToplevelConfigure, rkyv::rancor::Error>(&cfg_bytes).unwrap();
     assert_eq!(decoded_cfg, configure);
     assert!(decoded_cfg.state.is_suspended());
+    assert!(decoded_cfg.session_restored);
+}
+
+// `rkyv` 0.8 `String` deserialization uses raw-pointer reborrows that violate
+// Miri's default Stacked Borrows model; this roundtrip test runs under Tree
+// Borrows via `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn test_toplevel_session_binding_and_app_session_requests_wire_roundtrip() {
+    use crate::serialization::OutboundPriority;
+    use crate::serialization::Request;
+    use crate::serialization::Serializable;
+
+    let add_binding = ToplevelSessionBinding {
+        key: "app:0123456789abcdeffedcba9876543210:main".to_owned(),
+        mode: ToplevelSessionMode::Add,
+    };
+    let restore_binding = ToplevelSessionBinding {
+        key: "app:0123456789abcdeffedcba9876543210:editor:1".to_owned(),
+        mode: ToplevelSessionMode::Restore,
+    };
+
+    let state = XdgToplevelState {
+        title: Some("Editor".to_owned()),
+        session_binding: Some(restore_binding.clone()),
+        ..Default::default()
+    };
+    let state_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&state).unwrap();
+    let decoded_state =
+        rkyv::from_bytes::<XdgToplevelState, rkyv::rancor::Error>(&state_bytes).unwrap();
+    assert_eq!(decoded_state, state);
+
+    let surface = ClientSurface {
+        client: ClientId(4),
+        surface: WlSurfaceId(12),
+    };
+    let reqs = [
+        Request::Toplevel(ToplevelRequest {
+            surface,
+            payload: ToplevelRequestPayload::SetSessionBinding(Some(add_binding)),
+        }),
+        Request::Toplevel(ToplevelRequest {
+            surface,
+            payload: ToplevelRequestPayload::SetSessionBinding(Some(restore_binding)),
+        }),
+        Request::Toplevel(ToplevelRequest {
+            surface,
+            payload: ToplevelRequestPayload::SetSessionBinding(None),
+        }),
+        Request::RemoveAppSessionKeys(vec![
+            "app:0123456789abcdeffedcba9876543210:scratch".to_owned(),
+        ]),
+        Request::ActiveAppSessionKeys(vec![
+            "app:0123456789abcdeffedcba9876543210:editor".to_owned(),
+            "app:0123456789abcdeffedcba9876543210:main".to_owned(),
+        ]),
+    ];
+
+    for req in &reqs {
+        assert_eq!(req.priority(), OutboundPriority::Normal);
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(&decoded, req);
+    }
+
+    assert!(!reqs[3].can_coalesce_with(&reqs[4]));
 }

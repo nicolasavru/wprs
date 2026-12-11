@@ -2564,6 +2564,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-scanner",
+ "wayland-server",
 ]
 
 [[package]]
@@ -2844,6 +2845,7 @@ dependencies = [
  "trybuild",
  "turbojpeg",
  "turbojpeg-sys",
+ "wayland-protocols-experimental",
  "wayland-scanner",
  "whoami",
  "x11rb",

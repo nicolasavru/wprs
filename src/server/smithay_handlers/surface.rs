@@ -354,6 +354,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
         if let Some(toplevel) = state.toplevel_surfaces.get(&surface.id()).cloned()
             && !toplevel.is_initial_configure_sent()
         {
+            state.clear_toplevel_pending_restore_ack(surface_id);
             state.send_detached_toplevel_configure(&toplevel);
         } else if let Some(popup) = state.popup_surfaces.get(&surface.id()).cloned()
             && !popup.is_initial_configure_sent()
@@ -1719,6 +1720,11 @@ pub fn commit_impl(
         .is_some_and(|session| session.is_toplevel_icon_dirty(surface_id));
     if let Some(Role::XdgToplevel(toplevel_state)) = &mut surface_state_to_send.role {
         toplevel_state.icon = tracked.pending_icon_update(was_committed, icon_dirty);
+        if !was_committed {
+            toplevel_state.session_binding = state
+                .session_management_state
+                .binding_for_wire(surface_id, true);
+        }
     }
     if buffer_removed {
         surface_state_to_send.buffer = Some(BufferAssignment::Removed);
