@@ -21,13 +21,16 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use zstd::bulk::Compressor;
+
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::AosKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
 use crate::filtering::arch::WithRowKernel;
 use crate::filtering::ensure_len;
-use crate::filtering::palette::TextSafeClass;
+use crate::filtering::palette::HybridScan;
+use crate::filtering::palette::SUBTILE_PIXELS;
 use crate::filtering::phase_a::BaseScanEntry;
 use crate::filtering::phase_a::SlotDirty;
 use crate::filtering::phase_a::copy_and_scan_rect_to_shadow;
@@ -87,7 +90,7 @@ use crate::vec4u8::Vec4u8;
 /// Minimum width and height (pixels) for a tile or sub-tile to use TurboJPEG
 /// in [`CompressionMode::Hybrid`]; smaller regions stay lossless where JPEG
 /// headers would bloat the payload.
-const MIN_JPEG_DIM: usize = 16;
+pub(crate) const MIN_JPEG_DIM: usize = 16;
 
 /// Selects the minimum-SAD row predictor (`0=None, 1=Sub, 2=Up, 3=SubUp`) for
 /// `cur_raw` (using `prev_raw` when `ry > 0`), writes the winning filtered
@@ -139,37 +142,49 @@ pub(crate) fn select_and_filter_row<K: AosKernel>(
     best_p
 }
 
-fn try_encode_palette_leaf<const HAS_ALPHA: bool>(
+fn encode_palette_from_parts<const HAS_ALPHA: bool>(
+    palette: &[u32],
+    packed: &[u8],
+    all_opaque: bool,
+    compressor: &mut Compressor<'static>,
+    zstd_scratch: &mut Vec<u8>,
+) -> LeafPayload {
+    let n_colors = palette.len();
+    debug_assert!((2..=256).contains(&n_colors));
+    let pal_has_alpha = HAS_ALPHA && !all_opaque && palette.iter().any(|&c| (c >> 24) != 0xFF);
+    let entry_bytes = if pal_has_alpha { 4 } else { 3 };
+    let mut palette_bytes = Vec::with_capacity(n_colors * entry_bytes);
+    for &c in palette {
+        let b = c.to_le_bytes();
+        palette_bytes.extend_from_slice(if pal_has_alpha { &b[..] } else { &b[..3] });
+    }
+    let data = compress_bytes(compressor, zstd_scratch, packed);
+    LeafPayload::Palette {
+        has_alpha: pal_has_alpha,
+        palette: palette_bytes,
+        data,
+    }
+}
+
+pub(crate) fn try_encode_palette_leaf<const HAS_ALPHA: bool>(
     img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
     all_opaque: bool,
     state: &mut CompressorWorkerState,
 ) -> Option<LeafPayload> {
-    let (n_colors, packed_len) = state.palette.try_encode_2d::<HAS_ALPHA>(img, rect)?;
+    let Ok((n_colors, packed_len)) = state.palette.try_encode_2d::<HAS_ALPHA>(img, rect) else {
+        return None;
+    };
     if n_colors == 1 {
         return Some(LeafPayload::Solid(state.palette.palette[0].to_le_bytes()));
     }
-    let pal_has_alpha = HAS_ALPHA
-        && !all_opaque
-        && state.palette.palette[..n_colors]
-            .iter()
-            .any(|&c| (c >> 24) != 0xFF);
-    let entry_bytes = if pal_has_alpha { 4 } else { 3 };
-    let mut palette_bytes = Vec::with_capacity(n_colors * entry_bytes);
-    for &c in &state.palette.palette[..n_colors] {
-        let b = c.to_le_bytes();
-        palette_bytes.extend_from_slice(if pal_has_alpha { &b[..] } else { &b[..3] });
-    }
-    let data = compress_bytes(
+    Some(encode_palette_from_parts::<HAS_ALPHA>(
+        &state.palette.palette[..n_colors],
+        &state.palette.packed[..packed_len],
+        all_opaque,
         &mut state.compressor,
         &mut state.zstd_scratch,
-        &state.palette.packed[..packed_len],
-    );
-    Some(LeafPayload::Palette {
-        has_alpha: pal_has_alpha,
-        palette: palette_bytes,
-        data,
-    })
+    ))
 }
 
 #[inline(always)]
@@ -318,7 +333,7 @@ impl<const HAS_ALPHA: bool> WithRowKernel for FilterAosZstdLeaf<'_, '_, HAS_ALPH
     }
 }
 
-fn filter_aos_zstd_leaf<const HAS_ALPHA: bool>(
+pub(crate) fn filter_aos_zstd_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
     img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
@@ -327,7 +342,7 @@ fn filter_aos_zstd_leaf<const HAS_ALPHA: bool>(
     tier.dispatch_out_of_line(FilterAosZstdLeaf::<HAS_ALPHA> { img, rect, state })
 }
 
-fn filter_lossless_leaf<const HAS_ALPHA: bool>(
+pub(crate) fn filter_lossless_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
     img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
@@ -347,7 +362,7 @@ fn filter_lossless_leaf<const HAS_ALPHA: bool>(
     }
 }
 
-fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
+pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
     img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
@@ -393,7 +408,7 @@ fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn filter_hybrid_tile<const HAS_ALPHA: bool>(
+pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     tier: arch::Tier,
     img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
@@ -417,46 +432,99 @@ fn filter_hybrid_tile<const HAS_ALPHA: bool>(
         ));
     }
 
-    // Fast path: if the whole tile fits in `<= 256` unique colors, every
-    // quadrant is guaranteed `TextSafe` — emit the encoded `Solid`/`Palette`
-    // leaf directly without re-scanning.
-    if let Some(leaf) = try_encode_palette_leaf::<HAS_ALPHA>(img, rect, meta.tile.all_opaque, state)
-    {
-        return TilePayload::Leaf(leaf);
-    }
-
-    // Non-splittable (`<= 128x128`): classify directly (`try_encode_palette_leaf`
-    // already ran above, so `TextSafe` goes straight to `AosZstd`).
+    // Non-splittable (`<= 128x128`): single-pass fused palette + text-safe
+    // classification — never scans pixels twice on overflow.
     if tw <= SUBTILE_W && th <= SUBTILE_H {
-        return TilePayload::Leaf(
-            if state.palette.classify_text_safe(img, rect).is_text_safe() {
+        let scan = if HAS_ALPHA && !meta.tile.all_opaque {
+            state.palette.scan_hybrid_leaf::<true>(img, rect)
+        } else {
+            state.palette.scan_hybrid_leaf::<false>(img, rect)
+        };
+        return TilePayload::Leaf(match scan {
+            HybridScan::Solid(px) => LeafPayload::Solid(px),
+            HybridScan::Palette { n_colors } => {
+                let packed_len = state.palette.pack_indices_range(0, tw * th, n_colors);
+                encode_palette_from_parts::<HAS_ALPHA>(
+                    &state.palette.palette[..n_colors],
+                    &state.palette.packed[..packed_len],
+                    meta.tile.all_opaque,
+                    &mut state.compressor,
+                    &mut state.zstd_scratch,
+                )
+            },
+            HybridScan::TextSafeNoPalette => {
                 if HAS_ALPHA && !meta.tile.all_opaque {
                     filter_aos_zstd_leaf::<true>(tier, img, rect, state)
                 } else {
                     filter_aos_zstd_leaf::<false>(tier, img, rect, state)
                 }
-            } else if HAS_ALPHA && !meta.tile.all_opaque {
-                encode_jpeg_leaf::<true>(tier, img, rect, quality, subsamp, state)
-            } else {
-                encode_jpeg_leaf::<false>(tier, img, rect, quality, subsamp, state)
             },
-        );
+            HybridScan::Photo => {
+                if HAS_ALPHA && !meta.tile.all_opaque {
+                    encode_jpeg_leaf::<true>(tier, img, rect, quality, subsamp, state)
+                } else {
+                    encode_jpeg_leaf::<false>(tier, img, rect, quality, subsamp, state)
+                }
+            },
+        });
     }
 
-    // Splittable (`> 128` wide or tall): classify each `128x128` quadrant and
-    // merge uniform tiles into a single leaf or emit a non-recursive `Split`.
+    // Splittable (`> 128` wide or tall): fast path if the whole tile fits in
+    // `<= 256` unique colors — every quadrant is guaranteed `TextSafe`, so emit
+    // the encoded `Solid`/`Palette` leaf directly without re-scanning.
+    let ovf_ry = match state.palette.try_encode_2d::<HAS_ALPHA>(img, rect) {
+        Ok((n_colors, packed_len)) => {
+            if n_colors == 1 {
+                return TilePayload::Leaf(LeafPayload::Solid(
+                    state.palette.palette[0].to_le_bytes(),
+                ));
+            }
+            return TilePayload::Leaf(encode_palette_from_parts::<HAS_ALPHA>(
+                &state.palette.palette[..n_colors],
+                &state.palette.packed[..packed_len],
+                meta.tile.all_opaque,
+                &mut state.compressor,
+                &mut state.zstd_scratch,
+            ));
+        },
+        Err(ry) => ry,
+    };
+
+    // Classify each `128x128` quadrant in a single pass while retaining built
+    // per-quadrant palettes/indices in worker scratch so mixed `Split` tiles
+    // never re-scan palette quadrants.
+    //
+    // If the whole-tile scan already cleared all `SUBTILE_H` top rows before
+    // hitting color #257 (`ovf_ry >= SUBTILE_H`), every top-row quadrant is
+    // guaranteed `<= 256` unique colors (`TextSafe`); skip classifying them so
+    // all-`TextSafe` tiles emit `AosZstd` directly without re-scanning the top
+    // half, and build their quadrant palettes only if a split occurs.
     let (quads, n_quads) = tile_quadrants(rect);
-    let mut classes = [TextSafeClass::Photo; 4];
+    let top_row_known_palette = ovf_ry >= SUBTILE_H;
+    let mut scans = [HybridScan::Photo; 4];
+    let mut top_deferred = [false; 4];
     let mut text_safe_count = 0usize;
     for q in 0..n_quads {
         let qmeta = meta.quads[q];
-        let cls = if qmeta.solid_px.is_some() {
-            TextSafeClass::PaletteCandidate
+        if let Some(px) = qmeta.solid_px {
+            scans[q] = HybridScan::Solid(px);
+            text_safe_count += 1;
+            continue;
+        }
+        if top_row_known_palette && quads[q].y == rect.y {
+            top_deferred[q] = true;
+            text_safe_count += 1;
+            continue;
+        }
+        let scan = if HAS_ALPHA && !qmeta.all_opaque {
+            state.palette.scan_hybrid_quadrant::<true>(q, img, quads[q])
         } else {
-            state.palette.classify_text_safe(img, quads[q])
+            state
+                .palette
+                .scan_hybrid_quadrant::<false>(q, img, quads[q])
         };
-        classes[q] = cls;
-        text_safe_count += usize::from(cls.is_text_safe());
+        scans[q] = scan;
+        text_safe_count += usize::from(scan.is_text_safe());
     }
 
     if text_safe_count == n_quads {
@@ -476,21 +544,38 @@ fn filter_hybrid_tile<const HAS_ALPHA: bool>(
         for q in 0..n_quads {
             let qrect = quads[q];
             let qmeta = meta.quads[q];
-            let payload = if let Some(px) = qmeta.solid_px {
-                LeafPayload::Solid(px)
+            let payload = if top_deferred[q] {
+                // Top-row quadrants (`q < 2`, `q_px <= SUBTILE_PIXELS`) were
+                // deferred; `try_encode_2d` writes only `indices[..q_px]` and
+                // `self.palette`, leaving bottom-row quadrant indices
+                // (`>= SUBTILE_PIXELS`) and `quad_palettes` untouched.
+                debug_assert!((qrect.w as usize) * (qrect.h as usize) <= SUBTILE_PIXELS);
+                filter_lossless_leaf::<HAS_ALPHA>(tier, img, qrect, qmeta, state)
             } else {
-                match classes[q] {
-                    TextSafeClass::PaletteCandidate => {
-                        filter_lossless_leaf::<HAS_ALPHA>(tier, img, qrect, qmeta, state)
+                match scans[q] {
+                    HybridScan::Solid(px) => LeafPayload::Solid(px),
+                    HybridScan::Palette { n_colors } => {
+                        let q_px = qrect.w as usize * qrect.h as usize;
+                        let packed_len =
+                            state
+                                .palette
+                                .pack_indices_range(q * SUBTILE_PIXELS, q_px, n_colors);
+                        encode_palette_from_parts::<HAS_ALPHA>(
+                            &state.palette.quad_palette(q)[..n_colors],
+                            &state.palette.packed[..packed_len],
+                            qmeta.all_opaque,
+                            &mut state.compressor,
+                            &mut state.zstd_scratch,
+                        )
                     },
-                    TextSafeClass::DominantBg => {
+                    HybridScan::TextSafeNoPalette => {
                         if HAS_ALPHA && !qmeta.all_opaque {
                             filter_aos_zstd_leaf::<true>(tier, img, qrect, state)
                         } else {
                             filter_aos_zstd_leaf::<false>(tier, img, qrect, state)
                         }
                     },
-                    TextSafeClass::Photo => {
+                    HybridScan::Photo => {
                         if (qrect.w as usize) < MIN_JPEG_DIM || (qrect.h as usize) < MIN_JPEG_DIM {
                             if HAS_ALPHA && !qmeta.all_opaque {
                                 filter_aos_zstd_leaf::<true>(tier, img, qrect, state)
