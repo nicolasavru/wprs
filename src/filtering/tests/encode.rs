@@ -1242,12 +1242,15 @@ fn test_tight_bbox_crop_odd_shapes_alpha_hybrid_and_cross_tier_parity() {
 #[cfg_attr(miri, ignore)]
 fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
     // Exact oracle for RGB `is_text_safe` matching the reference two-pass
-    // hybrid classifier (`<= 256` unique RGB colors OR `>= 35%` dominant RGB).
+    // hybrid classifier (`<= 256` unique RGB colors, `>= 35%` dominant RGB,
+    // or bimodal smooth-gradient + multi-stroke sharp edges).
     fn ref_is_text_safe(frame: &[u8], stride_px: usize, rect: TileRect) -> bool {
         let mut counts = std::collections::HashMap::<u32, usize>::new();
-        let n_px = rect.w as usize * rect.h as usize;
-        for ry in 0..rect.h as usize {
-            for rx in 0..rect.w as usize {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let n_px = tw * th;
+        for ry in 0..th {
+            for rx in 0..tw {
                 let off = ((rect.y as usize + ry) * stride_px + rect.x as usize + rx) * 4;
                 let rgb = u32::from_le_bytes([frame[off], frame[off + 1], frame[off + 2], 0xFF]);
                 *counts.entry(rgb).or_insert(0) += 1;
@@ -1256,7 +1259,48 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         if counts.len() <= 256 {
             return true;
         }
-        counts.values().copied().max().unwrap_or(0) * 100 >= n_px * 35
+        if counts.values().copied().max().unwrap_or(0) * 100 >= n_px * 35 {
+            return true;
+        }
+        if tw < 2 || th < 6 {
+            return false;
+        }
+        let n_pairs = th * (tw - 1);
+        let mut smooth = 0usize;
+        let mut sharp = 0usize;
+        let mut text_rows = 0usize;
+        for ry in 0..th {
+            let mut prev_sharp = false;
+            let mut runs = 0usize;
+            for rx in 1..tw {
+                let o1 = ((rect.y as usize + ry) * stride_px + rect.x as usize + rx) * 4;
+                let o0 = o1 - 4;
+                let d = frame[o1]
+                    .abs_diff(frame[o0])
+                    .max(frame[o1 + 1].abs_diff(frame[o0 + 1]))
+                    .max(frame[o1 + 2].abs_diff(frame[o0 + 2]));
+                if d <= 3 {
+                    smooth += 1;
+                    prev_sharp = false;
+                } else if d >= 40 {
+                    sharp += 1;
+                    if !prev_sharp {
+                        runs += 1;
+                    }
+                    prev_sharp = true;
+                } else {
+                    prev_sharp = false;
+                }
+            }
+            if runs >= 6 {
+                text_rows += 1;
+            }
+        }
+        let mid = n_pairs - smooth - sharp;
+        smooth * 100 >= n_pairs * 60
+            && sharp * 100 >= n_pairs
+            && mid * 100 <= n_pairs * 12
+            && text_rows >= 6
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1645,6 +1689,176 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
     fill_n_colors(&mut buf, stride, tr(0, 0, 256, 128), 20, 0, |_| 0xFF);
     fill_n_colors(&mut buf, stride, tr(0, 128, 256, 8), 2000, 0, |_| 0xFF);
     check_case("edge_256x136_thin_bottom_photo", &buf, re);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_hybrid_bimodal_protects_gradient_text_and_keeps_photos_jpeg() {
+    let mut comp = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+    let hybrid = CompressionMode::Hybrid {
+        quality: 90,
+        subsamp: JpegSubsamp::Sub444,
+    };
+    let encode_and_check = |label: &str,
+                            frame: &[u8],
+                            w: usize,
+                            h: usize,
+                            expect_lossless: bool,
+                            comp: &mut ShardingCompressor,
+                            decomp: &mut ShardingDecompressor| {
+        let meta = BufferMetadata {
+            width: w as i32,
+            height: h as i32,
+            stride: (w * 4) as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+        let ptr = frame.as_ptr();
+        // SAFETY: `frame` outlives `bp` for the duration of `filter_and_compress`.
+        let bp = unsafe { BufferPointer::new(&ptr, frame.len()) };
+        let ct = filter_and_compress(bp, meta, hybrid, comp);
+        assert_eq!(ct.tiles.len(), 1, "{label}: expected 1 tile");
+        let mut decoded = vec![0u8; frame.len()];
+        decompress_and_unfilter(&ct, decomp, &mut decoded).unwrap();
+        if expect_lossless {
+            assert!(
+                matches!(
+                    ct.tiles[0].payload,
+                    TilePayload::Leaf(LeafPayload::AosZstd { .. })
+                ),
+                "{label}: expected bimodal TextSafe AosZstd, got {:?}",
+                ct.tiles[0].payload
+            );
+            assert_eq!(decoded, frame, "{label}: lossless decode must be bit-exact");
+        } else {
+            assert!(
+                matches!(
+                    ct.tiles[0].payload,
+                    TilePayload::Leaf(LeafPayload::Jpeg { .. })
+                ),
+                "{label}: expected Photo Jpeg, got {:?}",
+                ct.tiles[0].payload
+            );
+        }
+    };
+
+    let (w, h) = (128usize, 128usize);
+
+    // 1. Positive: crisp white glyph strokes over smooth 2D gradient (>256 colors, <2% dom).
+    let mut grad_text = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let off = (y * w + x) * 4;
+            let stroke = (16..40).contains(&y) && (x % 8) < 2 && (10..110).contains(&x);
+            if stroke {
+                grad_text[off..off + 4].copy_from_slice(&[255, 255, 255, 0xFF]);
+            } else {
+                grad_text[off] = (180 - x / 2) as u8;
+                grad_text[off + 1] = (55 + y / 2) as u8;
+                grad_text[off + 2] = (90 + (x + y) / 2) as u8;
+                grad_text[off + 3] = 0xFF;
+            }
+        }
+    }
+    encode_and_check("grad_text", &grad_text, w, h, true, &mut comp, &mut decomp);
+
+    // 2. Positive: multi-band syntax diff (5 bands <25% each + AA strokes, >256 colors).
+    let bands: [[u8; 3]; 5] = [
+        [255, 242, 232],
+        [230, 228, 255],
+        [228, 248, 224],
+        [250, 248, 246],
+        [212, 242, 255],
+    ];
+    let mut multiband = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let band = bands[(y * 5) / h];
+        for x in 0..w {
+            let off = (y * w + x) * 4;
+            let phase = x % 7;
+            // Add slight horizontal tint across gutter/body so unique RGB > 256.
+            let bg = [
+                band[0].saturating_sub((x / 16) as u8),
+                band[1].saturating_sub((y % 8) as u8),
+                band[2],
+            ];
+            let px = if (y % 16) < 10 && phase < 2 && (8..120).contains(&x) {
+                [35, 30, 160]
+            } else if (y % 16) < 10 && phase == 2 && (8..120).contains(&x) {
+                // 1-px AA blend
+                [(bg[0] / 2) + 17, (bg[1] / 2) + 15, (bg[2] / 2) + 80]
+            } else {
+                bg
+            };
+            multiband[off..off + 4].copy_from_slice(&[px[0], px[1], px[2], 0xFF]);
+        }
+    }
+    encode_and_check(
+        "multiband_diff",
+        &multiband,
+        w,
+        h,
+        true,
+        &mut comp,
+        &mut decomp,
+    );
+
+    // 3. Negative: pure smooth 2D gradient (>256 colors, 0 sharp edges) -> Jpeg.
+    let mut pure_grad = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let off = (y * w + x) * 4;
+            pure_grad[off] = (40 + x) as u8;
+            pure_grad[off + 1] = (60 + y) as u8;
+            pure_grad[off + 2] = (80 + (x + y) / 2) as u8;
+            pure_grad[off + 3] = 0xFF;
+        }
+    }
+    encode_and_check("pure_grad", &pure_grad, w, h, false, &mut comp, &mut decomp);
+
+    // 4. Negative: bokeh + single glossy diagonal specular ribbon (2 runs/row) -> Jpeg.
+    let mut ribbon = pure_grad.clone();
+    for y in 0..h {
+        let cx = 24 + y / 2;
+        for x in cx.saturating_sub(2)..=(cx + 2).min(w - 1) {
+            let off = (y * w + x) * 4;
+            ribbon[off..off + 4].copy_from_slice(&[252, 252, 252, 0xFF]);
+        }
+    }
+    encode_and_check(
+        "glossy_ribbon_2runs",
+        &ribbon,
+        w,
+        h,
+        false,
+        &mut comp,
+        &mut decomp,
+    );
+
+    // 5. Negative: broadband natural-like texture (`mid` steps 8..30) -> Jpeg.
+    let mut rng = 0x1234_5678_9ABC_DEF0u64;
+    let mut photo = vec![0u8; w * h * 4];
+    let mut cur = [120u8; 3];
+    for y in 0..h {
+        for x in 0..w {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            for (c, ch) in cur.iter_mut().enumerate() {
+                let delta = ((rng >> (40 + c * 6)) & 31) as i16 - 16;
+                *ch = (i16::from(*ch) + delta).clamp(10, 245) as u8;
+            }
+            let off = (y * w + x) * 4;
+            photo[off..off + 4].copy_from_slice(&[cur[0], cur[1], cur[2], 0xFF]);
+        }
+    }
+    encode_and_check(
+        "broadband_photo",
+        &photo,
+        w,
+        h,
+        false,
+        &mut comp,
+        &mut decomp,
+    );
 }
 
 /// Generates a deterministic high-entropy photographic frame guaranteed to
