@@ -268,6 +268,7 @@ impl WprsClientState {
     #[instrument(
         skip_all,
         fields(
+            session_gen = result.session_gen,
             client = result.client_id.0,
             surface = result.surface_id.0,
             frame_seq = result.frame_seq,
@@ -275,13 +276,17 @@ impl WprsClientState {
         level = "debug"
     )]
     pub fn handle_decode_result(&mut self, result: DecodeResult) {
-        self.decode_pipeline.finish_in_flight();
         let DecodeResult {
+            session_gen,
             client_id,
             surface_id,
             frame_seq,
             outcome,
         } = result;
+        if !self.decode_pipeline.finish_in_flight(session_gen) {
+            debug!("Discarding stale decode result from a disconnected session.");
+            return;
+        }
 
         let apply_res: Result<()> = match outcome {
             Ok(decoded) => (|| -> Result<()> {

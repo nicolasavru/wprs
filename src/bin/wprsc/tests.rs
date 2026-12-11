@@ -192,3 +192,47 @@ fn test_wprsc_config_force_ron_and_cli() {
             .is_err()
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_config_auto_reconnect_ron_and_cli() {
+    let default_cfg = WprscConfig::default();
+    assert!(default_cfg.auto_reconnect);
+
+    // RON `auto_reconnect: false` applies and is preserved when CLI omits the flags.
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let ron_disabled: OptionalWprscConfig = opts.from_str("(auto_reconnect: false)").unwrap();
+    let mut cfg = WprscConfig::default();
+    ron_disabled.apply_to(&mut cfg);
+    let empty: &[&str] = &[];
+    let empty_cli = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(empty)
+        .unwrap();
+    assert_eq!(empty_cli.auto_reconnect, None);
+    empty_cli.apply_to(&mut cfg);
+    assert!(!cfg.auto_reconnect);
+
+    // CLI `--auto-reconnect` overrides RON `false`, and `--no-auto-reconnect`
+    // overrides default `true`.
+    let cli_enable = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--auto-reconnect"][..])
+        .unwrap();
+    cli_enable.apply_to(&mut cfg);
+    assert!(cfg.auto_reconnect);
+
+    let cli_disable = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--no-auto-reconnect"][..])
+        .unwrap();
+    cli_disable.apply_to(&mut cfg);
+    assert!(!cfg.auto_reconnect);
+
+    assert!(
+        OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(&["--auto-reconnect", "--no-auto-reconnect"][..])
+            .is_err()
+    );
+}

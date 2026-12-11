@@ -1732,6 +1732,17 @@ impl WprsServerState {
                 .is_some_and(ClientSession::has_frame_credit)
     }
 
+    /// Returns the active session's negotiated [`CompressionMode`], or
+    /// [`CompressionMode::Lossless`] when detached.
+    #[inline]
+    pub fn compression_mode(&self) -> CompressionMode {
+        self.session
+            .as_ref()
+            .map_or(CompressionMode::Lossless, |session| {
+                session.compression_mode
+            })
+    }
+
     /// Returns the logical negotiated [`TileCacheConfig`], even while
     /// `self.tile_cache` is checked out to `"wprsd-encode"`.
     #[inline]

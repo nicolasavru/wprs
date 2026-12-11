@@ -688,6 +688,7 @@ impl RemoteXdgToplevel {
 #[derive(Debug)]
 pub struct RemoteXdgPopup {
     pub local_popup: popup::Popup,
+    pub(crate) parent: WlSurfaceId,
     pub configured: bool,
     window_geometry: WindowGeometryTracker,
     pub positioner: XdgPositioner,
@@ -786,6 +787,7 @@ impl RemoteXdgPopup {
 
         let new_popup = Self {
             local_popup,
+            parent: popup_state.parent_surface_id,
             configured: false,
             window_geometry: WindowGeometryTracker::default(),
             positioner: popup_state.positioner,

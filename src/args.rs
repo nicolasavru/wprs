@@ -1456,6 +1456,18 @@ pub fn force() -> impl Parser<Option<bool>> {
     bpaf::construct!([force, no_force]).optional()
 }
 
+pub fn auto_reconnect() -> impl Parser<Option<bool>> {
+    let enable = bpaf::long("auto-reconnect")
+        .help("Automatically reconnect to wprsd after transient disconnects or startup unavailability (default).")
+        .req_flag(true);
+    let disable = bpaf::long("no-auto-reconnect")
+        .help(
+            "Exit immediately instead of reconnecting when the connection to wprsd drops or fails.",
+        )
+        .req_flag(false);
+    bpaf::construct!([enable, disable]).optional()
+}
+
 pub fn allow_force_disconnect() -> impl Parser<Option<bool>> {
     let allow = bpaf::long("force-disconnect")
         .help("Allow incoming wprsc clients to disconnect an already-connected client (default).")

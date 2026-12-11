@@ -565,6 +565,9 @@ impl SeatHandler for WprsClientState {
                     if k.version() >= 3 {
                         k.release();
                     }
+                    if self.input.seat_objects.iter().all(|s| s.keyboard.is_none()) {
+                        self.input.clear_cached_keyboard_state();
+                    }
                 },
                 Capability::Pointer => {
                     if let Some(host_pointer) = seat_obj.pointer.take() {
@@ -635,6 +638,9 @@ impl SeatHandler for WprsClientState {
         }
         if self.input.seat_objects.iter().all(|s| s.pointer.is_none()) {
             self.input.last_enter_serial = None;
+        }
+        if self.input.seat_objects.iter().all(|s| s.keyboard.is_none()) {
+            self.input.clear_cached_keyboard_state();
         }
     }
 }
@@ -806,10 +812,12 @@ impl KeyboardHandler for WprsClientState {
         _keyboard: &WlKeyboard,
         info: RepeatInfo,
     ) {
+        let repeat_info = SerRepeatInfo::from_sctk(info);
+        self.input.last_repeat_info = Some(repeat_info);
         self.serializer
             .writer()
             .send(SendType::Object(Event::KeyboardEvent(
-                KeyboardEvent::RepeatInfo(SerRepeatInfo::from_sctk(info)),
+                KeyboardEvent::RepeatInfo(repeat_info),
             )));
     }
 
@@ -821,10 +829,12 @@ impl KeyboardHandler for WprsClientState {
         _keyboard: &WlKeyboard,
         keymap: Keymap<'_>,
     ) {
+        let keymap_str = keymap.as_string();
+        self.input.last_keymap = Some(keymap_str.clone());
         self.serializer
             .writer()
             .send(SendType::Object(Event::KeyboardEvent(
-                KeyboardEvent::Keymap(keymap.as_string()),
+                KeyboardEvent::Keymap(keymap_str),
             )));
     }
 
@@ -842,12 +852,14 @@ impl KeyboardHandler for WprsClientState {
         if self.is_session_locked() {
             return;
         }
+        let raw_modifiers = SerRawModifiers::from_sctk(raw_modifiers);
+        self.input.last_modifiers = Some((serial, raw_modifiers, variant));
         self.serializer
             .writer()
             .send(SendType::Object(Event::KeyboardEvent(
                 KeyboardEvent::Modifiers {
                     serial,
-                    raw_modifiers: SerRawModifiers::from_sctk(raw_modifiers),
+                    raw_modifiers,
                     layout_index: variant,
                 },
             )));

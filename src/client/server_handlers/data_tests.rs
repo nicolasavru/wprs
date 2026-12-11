@@ -16,6 +16,8 @@
 mod async_decode;
 #[path = "commit_diff_tests.rs"]
 mod commit_diff;
+#[path = "reconnect_tests.rs"]
+mod reconnect;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -16459,7 +16461,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
         )
         .unwrap();
     let res1 = pipeline.recv_result_for_test().unwrap();
-    pipeline.finish_in_flight();
+    pipeline.finish_in_flight(res1.session_gen);
     let buf = res1.outcome.unwrap().buffer;
     let stride = buf.active_buffer.stride() as usize;
 
@@ -16491,7 +16493,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
         )
         .unwrap();
     let res_err = pipeline.recv_result_for_test().unwrap();
-    pipeline.finish_in_flight();
+    pipeline.finish_in_flight(res_err.session_gen);
     assert!(res_err.outcome.is_err());
 
     // Frame 2: interior sub-rect while `active_buffer` is compositor-held ->
@@ -16513,7 +16515,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
         )
         .unwrap();
     let res2 = pipeline.recv_result_for_test().unwrap();
-    pipeline.finish_in_flight();
+    pipeline.finish_in_flight(res2.session_gen);
     let frame2 = res2.outcome.unwrap();
     assert_eq!(
         frame2.damage,
@@ -16556,7 +16558,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
         )
         .unwrap();
     let res3 = pipeline.recv_result_for_test().unwrap();
-    pipeline.finish_in_flight();
+    pipeline.finish_in_flight(res3.session_gen);
     let frame3 = res3.outcome.unwrap();
     assert_eq!(
         frame3.damage,
@@ -16597,7 +16599,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
         )
         .unwrap();
     let res4 = pipeline.recv_result_for_test().unwrap();
-    pipeline.finish_in_flight();
+    pipeline.finish_in_flight(res4.session_gen);
     let frame4 = res4.outcome.unwrap();
     assert_eq!(
         frame4.damage,
