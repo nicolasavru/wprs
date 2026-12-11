@@ -30,6 +30,7 @@ pub mod server;
 pub mod sharding_compression;
 pub mod utils;
 pub mod vec4u8;
+pub mod video;
 pub mod xwayland_xdg_shell;
 
 #[cfg(feature = "tracy-allocator")]

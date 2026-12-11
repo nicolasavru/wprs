@@ -1026,6 +1026,261 @@ impl TryFrom<AdaptiveHybridConfigRaw> for AdaptiveHybridConfig {
     }
 }
 
+/// Minimum pixel width or height eligible for AV1 video mode (`128` px).
+pub const MIN_VIDEO_MODE_DIM: u32 = 128;
+
+/// Minimum SVT-AV1 RTC preset allowed in [`VideoModeConfig::preset`].
+pub const MIN_SVT_AV1_RTC_PRESET: i8 = 9;
+
+/// Maximum SVT-AV1 RTC preset allowed in [`VideoModeConfig::preset`].
+pub const MAX_SVT_AV1_RTC_PRESET: i8 = 13;
+
+/// Default SVT-AV1 RTC preset (`11` balances real-time speed and compression).
+pub const DEFAULT_SVT_AV1_RTC_PRESET: i8 = 11;
+
+/// Minimum AV1 ABR bitrate in kbps (`100` kbps).
+pub const MIN_VIDEO_BITRATE_KBPS: u32 = 100;
+
+/// Maximum AV1 ABR bitrate in kbps (`100_000` kbps = 100 Mbps, SVT-AV1 CBR cap).
+pub const MAX_VIDEO_BITRATE_KBPS: u32 = 100_000;
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct VideoModeConfigRaw {
+    enabled: bool,
+    min_area_px: u64,
+    min_dirty_pct: u8,
+    min_photo_pct: u8,
+    min_fps: u32,
+    enter_frames: u32,
+    exit_idle_ms: u32,
+    max_bandwidth_bps: u64,
+    min_queue_delay_ms: u32,
+    max_encode_budget_ms: u32,
+    downscale_threshold_px: u64,
+    max_encoder_threads: u32,
+    preset: i8,
+    min_bitrate_kbps: u32,
+    max_bitrate_kbps: u32,
+}
+
+impl Default for VideoModeConfigRaw {
+    fn default() -> Self {
+        let cfg = VideoModeConfig::default();
+        Self {
+            enabled: cfg.enabled,
+            min_area_px: cfg.min_area_px,
+            min_dirty_pct: cfg.min_dirty_pct,
+            min_photo_pct: cfg.min_photo_pct,
+            min_fps: cfg.min_fps,
+            enter_frames: cfg.enter_frames,
+            exit_idle_ms: cfg.exit_idle_ms,
+            max_bandwidth_bps: cfg.max_bandwidth_bps,
+            min_queue_delay_ms: cfg.min_queue_delay_ms,
+            max_encode_budget_ms: cfg.max_encode_budget_ms,
+            downscale_threshold_px: cfg.downscale_threshold_px,
+            max_encoder_threads: cfg.max_encoder_threads,
+            preset: cfg.preset,
+            min_bitrate_kbps: cfg.min_bitrate_kbps,
+            max_bitrate_kbps: cfg.max_bitrate_kbps,
+        }
+    }
+}
+
+/// RON-configurable per-surface AV1 video mode settings for `wprsd`.
+///
+/// Engages independently per `wl_surface` / `wl_subsurface` when the client
+/// negotiated `CompressionMode::Hybrid` and both content classification
+/// (sustained high-area non-`TextSafe` motion or `wp_content_type_v1::Video`,
+/// opaque, non-scrolling) and `LinkEstimator` link pressure qualify.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "VideoModeConfigRaw")]
+pub struct VideoModeConfig {
+    /// Master switch for automatic per-surface AV1 video mode.
+    pub enabled: bool,
+    /// Minimum surface pixel area (`width * height`) eligible for video mode.
+    pub min_area_px: u64,
+    /// Minimum dirty pixel percentage (`1..=100`) per frame required to enter.
+    pub min_dirty_pct: u8,
+    /// Minimum percentage (`1..=100`) of dirty pixels classified as non-`TextSafe`
+    /// photo tiles required for untagged surfaces (`wp_content_type_v1::Video`
+    /// bypasses this check).
+    pub min_photo_pct: u8,
+    /// Minimum sustained frame rate (FPS) required to enter video mode.
+    pub min_fps: u32,
+    /// Consecutive qualifying frames required before switching to AV1.
+    pub enter_frames: u32,
+    /// Idle duration (ms) without commits before exiting AV1, tearing down the
+    /// encoder, and sending a native-resolution lossless refresh.
+    pub exit_idle_ms: u32,
+    /// Link bandwidth ceiling (bits/s) below which AV1 may engage (`0` bypasses
+    /// the link-pressure gate so video mode can engage at any link speed).
+    pub max_bandwidth_bps: u64,
+    /// Minimum queuing delay (`ack_rtt - min_rtt`, ms) treated as link pressure.
+    pub min_queue_delay_ms: u32,
+    /// Per-frame CPU encode time budget (ms) before engaging 2x auto-downscale
+    /// on surfaces larger than `downscale_threshold_px`.
+    pub max_encode_budget_ms: u32,
+    /// Surface pixel area strictly above which 2x auto-downscale is permitted
+    /// (`0` disables auto-downscale; default `1920 * 1080`).
+    pub downscale_threshold_px: u64,
+    /// Maximum worker threads allotted to an active per-surface SVT-AV1 encoder.
+    pub max_encoder_threads: u32,
+    /// SVT-AV1 low-delay RTC preset (`9..=13`, higher is faster).
+    pub preset: i8,
+    /// Minimum ABR target bitrate (kbps).
+    pub min_bitrate_kbps: u32,
+    /// Maximum ABR target bitrate (kbps).
+    pub max_bitrate_kbps: u32,
+}
+
+impl Default for VideoModeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_area_px: 256 * 256,
+            min_dirty_pct: 35,
+            min_photo_pct: 50,
+            min_fps: 15,
+            enter_frames: 8,
+            exit_idle_ms: 500,
+            max_bandwidth_bps: 100_000_000,
+            min_queue_delay_ms: 15,
+            max_encode_budget_ms: 16,
+            downscale_threshold_px: 1920 * 1080,
+            max_encoder_threads: 6,
+            preset: DEFAULT_SVT_AV1_RTC_PRESET,
+            min_bitrate_kbps: 500,
+            max_bitrate_kbps: 20_000,
+        }
+    }
+}
+
+impl VideoModeConfig {
+    /// Validates all thresholds, bounds, and hysteresis invariants.
+    pub fn validate(&self) -> Result<()> {
+        let min_area_floor = u64::from(MIN_VIDEO_MODE_DIM) * u64::from(MIN_VIDEO_MODE_DIM);
+        if self.min_area_px < min_area_floor {
+            bail!(
+                "Invalid video_mode.min_area_px {}: expected >= {min_area_floor}.",
+                self.min_area_px
+            );
+        }
+        if self.min_dirty_pct == 0 || self.min_dirty_pct > 100 {
+            bail!(
+                "Invalid video_mode.min_dirty_pct {}: expected 1..=100.",
+                self.min_dirty_pct
+            );
+        }
+        if self.min_photo_pct == 0 || self.min_photo_pct > 100 {
+            bail!(
+                "Invalid video_mode.min_photo_pct {}: expected 1..=100.",
+                self.min_photo_pct
+            );
+        }
+        if self.min_fps == 0 || self.min_fps > AUTO_FRAMERATE_MAX_HZ {
+            bail!(
+                "Invalid video_mode.min_fps {}: expected 1..={AUTO_FRAMERATE_MAX_HZ}.",
+                self.min_fps
+            );
+        }
+        if self.enter_frames == 0 || self.enter_frames > 300 {
+            bail!(
+                "Invalid video_mode.enter_frames {}: expected 1..=300.",
+                self.enter_frames
+            );
+        }
+        if self.exit_idle_ms < 50 || self.exit_idle_ms > 60_000 {
+            bail!(
+                "Invalid video_mode.exit_idle_ms {}: expected 50..=60_000.",
+                self.exit_idle_ms
+            );
+        }
+        if self.min_queue_delay_ms == 0 || self.min_queue_delay_ms > 5_000 {
+            bail!(
+                "Invalid video_mode.min_queue_delay_ms {}: expected 1..=5_000.",
+                self.min_queue_delay_ms
+            );
+        }
+        if self.max_encode_budget_ms == 0 || self.max_encode_budget_ms > 500 {
+            bail!(
+                "Invalid video_mode.max_encode_budget_ms {}: expected 1..=500.",
+                self.max_encode_budget_ms
+            );
+        }
+        if self.max_encoder_threads == 0 || self.max_encoder_threads > 64 {
+            bail!(
+                "Invalid video_mode.max_encoder_threads {}: expected 1..=64.",
+                self.max_encoder_threads
+            );
+        }
+        if !(MIN_SVT_AV1_RTC_PRESET..=MAX_SVT_AV1_RTC_PRESET).contains(&self.preset) {
+            bail!(
+                "Invalid video_mode.preset {}: expected {MIN_SVT_AV1_RTC_PRESET}..={MAX_SVT_AV1_RTC_PRESET}.",
+                self.preset
+            );
+        }
+        if !(MIN_VIDEO_BITRATE_KBPS..=MAX_VIDEO_BITRATE_KBPS).contains(&self.min_bitrate_kbps) {
+            bail!(
+                "Invalid video_mode.min_bitrate_kbps {}: expected {MIN_VIDEO_BITRATE_KBPS}..={MAX_VIDEO_BITRATE_KBPS}.",
+                self.min_bitrate_kbps
+            );
+        }
+        if self.max_bitrate_kbps < self.min_bitrate_kbps
+            || self.max_bitrate_kbps > MAX_VIDEO_BITRATE_KBPS
+        {
+            bail!(
+                "Invalid video_mode.max_bitrate_kbps {}: expected {}..={MAX_VIDEO_BITRATE_KBPS}.",
+                self.max_bitrate_kbps,
+                self.min_bitrate_kbps
+            );
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub const fn exit_idle_duration(&self) -> Duration {
+        Duration::from_millis(self.exit_idle_ms as u64)
+    }
+}
+
+impl TryFrom<VideoModeConfigRaw> for VideoModeConfig {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: VideoModeConfigRaw) -> Result<Self> {
+        let cfg = Self {
+            enabled: raw.enabled,
+            min_area_px: raw.min_area_px,
+            min_dirty_pct: raw.min_dirty_pct,
+            min_photo_pct: raw.min_photo_pct,
+            min_fps: raw.min_fps,
+            enter_frames: raw.enter_frames,
+            exit_idle_ms: raw.exit_idle_ms,
+            max_bandwidth_bps: raw.max_bandwidth_bps,
+            min_queue_delay_ms: raw.min_queue_delay_ms,
+            max_encode_budget_ms: raw.max_encode_budget_ms,
+            downscale_threshold_px: raw.downscale_threshold_px,
+            max_encoder_threads: raw.max_encoder_threads,
+            preset: raw.preset,
+            min_bitrate_kbps: raw.min_bitrate_kbps,
+            max_bitrate_kbps: raw.max_bitrate_kbps,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+pub fn video_mode() -> impl Parser<Option<VideoModeConfig>> {
+    bpaf::long("video-mode")
+        .argument::<bool>("BOOL")
+        .help("Enable or disable automatic per-surface AV1 video mode (default true; tune thresholds in wprsd.ron).")
+        .map(|enabled| VideoModeConfig {
+            enabled,
+            ..VideoModeConfig::default()
+        })
+        .optional()
+}
+
 /// Validated tile cache size in MiB (`0..=MAX_MIB`, where `0` disables the
 /// tier), serialized as a plain `u32` in RON config files.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

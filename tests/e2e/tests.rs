@@ -49,12 +49,14 @@ use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel as client_xdg_toplevel;
 use wprs::args::AdaptiveHybridConfig;
 use wprs::args::FramerateSetting;
+use wprs::args::VideoModeConfig;
 use wprs::client::ClientOptions;
 use wprs::client::HOST_FRAME_WITHHELD_THRESHOLD;
 use wprs::client::HeartbeatTickAction;
 use wprs::selection::DataControlProtocol;
 use wprs::serialization::CompressionMode;
 use wprs::serialization::TileCacheConfig;
+use wprs::serialization::VideoCodec;
 use wprs::serialization::geometry::Rectangle as WireRectangle;
 use wprs::serialization::wayland::BufferFormat;
 use wprs::serialization::wayland::ContentType;
@@ -13430,4 +13432,605 @@ fn e2e_tight_host_damage_buffer_on_full_app_damage_and_scroll() {
         "Scroll damage must still cover both scrolled viewport and newly revealed rows: {:?}",
         snap4.buffer_damage,
     );
+}
+
+fn make_opaque_video_frame(width: usize, height: usize, frame_idx: usize) -> Vec<u8> {
+    let tri = |v: usize| -> u8 {
+        let p = v % 510;
+        if p <= 255 { p as u8 } else { (510 - p) as u8 }
+    };
+    let mut pixels = vec![0u8; width * height * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let off = (y * width + x) * 4;
+            let wave = ((x * 3 + y * 5 + frame_idx * 17) / 4) & 0x3F;
+            let b = tri(x * 220 / width.max(1) + frame_idx * 15 + wave);
+            let g = tri(y * 220 / height.max(1) + frame_idx * 11 + wave / 2);
+            let r = tri((x + y) * 180 / (width + height).max(1) + frame_idx * 19 + wave / 3);
+            pixels[off] = b;
+            pixels[off + 1] = g;
+            pixels[off + 2] = r;
+            pixels[off + 3] = 0xFF;
+        }
+    }
+    pixels
+}
+
+fn rgb_psnr(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let mut sse = 0.0f64;
+    let mut samples = 0.0f64;
+    for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+        for c in 0..3 {
+            let d = f64::from(pa[c]) - f64::from(pb[c]);
+            sse += d * d;
+        }
+        samples += 3.0;
+    }
+    let mse = sse / samples.max(1.0);
+    if mse <= 1e-12 {
+        99.0
+    } else {
+        10.0 * (255.0 * 255.0 / mse).log10()
+    }
+}
+
+#[cfg(feature = "av1")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_subsurface_scoped_av1_video_mode_and_idle_lossless_refresh() {
+    let options = ClientOptions {
+        compression_mode: CompressionMode::hybrid_default(),
+        tile_cache_l2: TileCacheConfig::DEFAULT,
+        ..ClientOptions::default()
+    };
+    let mut h = E2eHarness::new("subsurface-av1-video-mode", options);
+    assert!(h.server.state().peer_supports_av1());
+    let caps = h
+        .client
+        .as_ref()
+        .unwrap()
+        .state
+        .capabilities
+        .get(Duration::ZERO)
+        .expect("Capabilities must be received after handshake.");
+    assert_eq!(caps.supported_video_codecs, vec![VideoCodec::Av1]);
+
+    // Disable adaptive Hybrid idle refresh to prove AV1's idle lossless refresh
+    // works independently, and bypass the localhost bandwidth ceiling so AV1
+    // engages deterministically over the local Unix socket.
+    h.server
+        .state_mut()
+        .set_adaptive_hybrid_config(AdaptiveHybridConfig {
+            enabled: false,
+            ..AdaptiveHybridConfig::default()
+        })
+        .unwrap();
+    h.server
+        .state_mut()
+        .set_video_mode_config(VideoModeConfig {
+            enabled: true,
+            enter_frames: 4,
+            min_fps: 1,
+            // Leave comfortable headroom over sibling 512x512 parent commits
+            // under ASan + UBSan on contended runners while keeping the pause
+            // phase fast.
+            exit_idle_ms: 1_000,
+            max_bandwidth_bps: 0,
+            max_encoder_threads: 2,
+            preset: 12,
+            ..VideoModeConfig::default()
+        })
+        .unwrap();
+
+    // Parent toplevel: crisp 2-color TextSafe UI (must stay 100% lossless speshka).
+    let (pw, ph) = (512usize, 512usize);
+    let parent_frame0 = make_adaptive_mixed_frame(pw, ph, pw, 1);
+    let (parent, _parent_buf0) = map_initial_toplevel(
+        &mut h,
+        "Browser With Video Subsurface",
+        "org.wprs.e2e.video",
+        None,
+        pw as i32,
+        ph as i32,
+        &parent_frame0,
+    );
+    let host_parent_id = h.host.toplevel_surface(0).id();
+
+    // Child desynchronized `<video>` subsurface (`384x256` at `(64, 128)`).
+    let (cw, ch) = (384usize, 256usize);
+    let child = h.app.create_subsurface(&parent.surface, 64, 128, false);
+    child.subsurface.place_above(&parent.surface);
+
+    let mut held_bufs: Vec<AppShmBuffer> = Vec::new();
+    let video0 = make_opaque_video_frame(cw, ch, 0);
+    let child_buf0 =
+        h.app
+            .create_shm_buffer(cw as i32, ch as i32, wl_shm::Format::Xrgb8888, &video0);
+    child.surface.attach(Some(&child_buf0.wl_buffer), 0, 0);
+    child.surface.damage_buffer(0, 0, cw as i32, ch as i32);
+    child.surface.commit();
+    parent.surface.commit();
+    h.app.flush();
+    held_bufs.push(child_buf0);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "child video subsurface mapped on mock host",
+        |h| {
+            let z = h.host.toplevel_z_order(0);
+            z.len() == 2
+                && z.iter().all(|id| {
+                    h.host
+                        .surface_record(id)
+                        .is_some_and(|rec| rec.buffer.is_some())
+                })
+                && h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+        },
+    );
+
+    let z_order = h.host.toplevel_z_order(0).to_vec();
+    let host_child_id = z_order
+        .into_iter()
+        .find(|id| *id != host_parent_id)
+        .expect("Expected child subsurface ID in host z-order.");
+
+    // Stream 8 video frames on the child subsurface while also updating crisp
+    // text UI on the parent toplevel. Child enters AV1 after `enter_frames = 4`
+    // while parent stays 100% lossless `speshka`.
+    let mut child_commits = h
+        .host
+        .surface_record(&host_child_id)
+        .unwrap()
+        .buffer
+        .as_ref()
+        .unwrap()
+        .commit_count;
+    let mut parent_commits = h.host.toplevel_buffer(0).unwrap().commit_count;
+    let mut last_video_pixels = video0;
+    let mut last_parent_pixels = parent_frame0;
+
+    for idx in 1..=8usize {
+        last_video_pixels = make_opaque_video_frame(cw, ch, idx);
+        let cbuf = h.app.create_shm_buffer(
+            cw as i32,
+            ch as i32,
+            wl_shm::Format::Xrgb8888,
+            &last_video_pixels,
+        );
+        child.surface.attach(Some(&cbuf.wl_buffer), 0, 0);
+        child.surface.damage_buffer(0, 0, cw as i32, ch as i32);
+        child.surface.commit();
+        held_bufs.push(cbuf);
+        child_commits += 1;
+
+        if idx % 2 == 0 {
+            last_parent_pixels = make_adaptive_mixed_frame(pw, ph, pw, (idx as u8) + 10);
+            let pbuf = h.app.create_shm_buffer(
+                pw as i32,
+                ph as i32,
+                wl_shm::Format::Argb8888,
+                &last_parent_pixels,
+            );
+            parent.surface.attach(Some(&pbuf.wl_buffer), 0, 0);
+            parent.surface.damage_buffer(0, 0, pw as i32, ph as i32);
+            parent.surface.commit();
+            held_bufs.push(pbuf);
+            parent_commits += 1;
+        }
+        h.app.flush();
+
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            &format!("video subsurface frame {idx} delivered and ACKed"),
+            |h| {
+                h.host
+                    .surface_record(&host_child_id)
+                    .and_then(|rec| rec.buffer.as_ref())
+                    .is_some_and(|b| b.commit_count >= child_commits)
+                    && h.host
+                        .toplevel_buffer(0)
+                        .is_some_and(|b| b.commit_count >= parent_commits)
+                    && h.server.state().in_flight_frame_count() == 0
+                    && !h.server.state().has_encode_in_flight()
+            },
+        );
+    }
+
+    // Verify child entered AV1 video mode and encoded multiple AV1 frames,
+    // while parent toplevel never entered AV1 and remained bit-exact lossless.
+    let encoded_av1_frames = h.server.state().video_frames_encoded();
+    assert!(
+        encoded_av1_frames >= 4,
+        "Expected >= 4 AV1 frames on child subsurface after enter_frames=4, got {encoded_av1_frames}."
+    );
+    let server_surface_ids: Vec<_> = h.server.state().object_map.keys().copied().collect();
+    let active_video_surfaces: Vec<_> = server_surface_ids
+        .iter()
+        .copied()
+        .filter(|&sid| h.server.state().is_surface_in_video_mode(sid))
+        .collect();
+    assert_eq!(
+        active_video_surfaces.len(),
+        1,
+        "Exactly the child video subsurface (and NOT the parent UI toplevel) must be in AV1 mode: {active_video_surfaces:?}"
+    );
+    let child_server_id = active_video_surfaces[0];
+
+    let snap_parent = h.host.toplevel_buffer(0).expect("Missing parent buffer.");
+    assert_eq!(
+        snap_parent.pixels, last_parent_pixels,
+        "Parent crisp-UI toplevel must remain 100% bit-exact lossless while child streams AV1."
+    );
+
+    let snap_child_av1 = h
+        .host
+        .surface_record(&host_child_id)
+        .unwrap()
+        .buffer
+        .as_ref()
+        .expect("Missing child AV1 buffer.");
+    assert_eq!(
+        snap_child_av1.buffer_damage,
+        vec![Rectangle::new((0, 0).into(), (i32::MAX, i32::MAX).into())],
+        "Decoded AV1 frame must emit full buffer_damage on MockHost."
+    );
+    let av1_psnr = rgb_psnr(&last_video_pixels, &snap_child_av1.pixels);
+    assert!(
+        av1_psnr > 28.0,
+        "Decoded AV1 subsurface PSNR must be > 28 dB, got {av1_psnr:.2} dB."
+    );
+    assert!(
+        snap_child_av1
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px[3] == 0xFF),
+        "Decoded AV1 pixels must set alpha to 0xFF."
+    );
+
+    // Pause video updates: after `exit_idle_ms` (1000 ms), wprsd must exit AV1,
+    // drop the encoder, and snap the child subsurface to bit-exact native lossless!
+    let expected_idle_child_commits = child_commits + 1;
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "idle native-resolution lossless refresh after AV1 pause",
+        |h| {
+            h.server.state().video_idle_lossless_refreshes() == 1
+                && !h.server.state().is_surface_in_video_mode(child_server_id)
+                && h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+                && h.host
+                    .surface_record(&host_child_id)
+                    .and_then(|rec| rec.buffer.as_ref())
+                    .is_some_and(|b| b.commit_count >= expected_idle_child_commits)
+        },
+    );
+
+    let snap_child_lossless = h
+        .host
+        .surface_record(&host_child_id)
+        .unwrap()
+        .buffer
+        .as_ref()
+        .expect("Missing child buffer after idle lossless refresh.");
+    assert_eq!(
+        snap_child_lossless.pixels, last_video_pixels,
+        "Idle lossless refresh after AV1 pause must restore 100% bit-exact native pixels."
+    );
+
+    // Follow-up tiny edit on the child subsurface after idle refresh must diff
+    // incrementally against the coherent ShadowBuffer with 100% bit-exact pixels.
+    let mut edited_video = last_video_pixels;
+    patch_ui_rect(
+        &mut edited_video,
+        cw,
+        32,
+        32,
+        16,
+        16,
+        [0x10, 0xF0, 0x20, 0xFF],
+        [0xF0, 0x10, 0xE0, 0xFF],
+    );
+    let edit_buf = h.app.create_shm_buffer(
+        cw as i32,
+        ch as i32,
+        wl_shm::Format::Xrgb8888,
+        &edited_video,
+    );
+    child.surface.attach(Some(&edit_buf.wl_buffer), 0, 0);
+    child.surface.damage_buffer(32, 32, 16, 16);
+    child.surface.commit();
+    h.app.flush();
+    held_bufs.push(edit_buf);
+    let expected_edit_commits = expected_idle_child_commits + 1;
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "post-idle incremental speshka edit on child subsurface",
+        |h| {
+            h.host
+                .surface_record(&host_child_id)
+                .and_then(|rec| rec.buffer.as_ref())
+                .is_some_and(|b| b.commit_count >= expected_edit_commits)
+                && h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+        },
+    );
+
+    let snap_child_edit = h
+        .host
+        .surface_record(&host_child_id)
+        .unwrap()
+        .buffer
+        .as_ref()
+        .expect("Missing child buffer after post-idle edit.");
+    assert_eq!(
+        snap_child_edit.pixels, edited_video,
+        "Incremental speshka diff after AV1 idle lossless refresh must be 100% bit-exact."
+    );
+    assert_eq!(
+        h.server.state().video_frames_encoded(),
+        encoded_av1_frames,
+        "Post-idle small UI edit must not re-enter AV1 video mode."
+    );
+
+    drop(held_bufs);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_video_codec_negotiation_empty_client_codecs_stays_on_speshka() {
+    let options = ClientOptions {
+        compression_mode: CompressionMode::hybrid_default(),
+        tile_cache_l2: TileCacheConfig::DEFAULT,
+        supported_video_codecs: Vec::new(),
+        ..ClientOptions::default()
+    };
+    let mut h = E2eHarness::new("video-codec-negotiation-empty", options);
+
+    assert!(
+        !h.server.state().peer_supports_av1(),
+        "wprsd must disable AV1 when client advertises empty supported_video_codecs."
+    );
+    let caps = h
+        .client
+        .as_ref()
+        .unwrap()
+        .state
+        .capabilities
+        .get(Duration::ZERO)
+        .expect("Capabilities must be received after handshake.");
+    assert_eq!(
+        caps.supported_video_codecs,
+        wprs::video::supported_video_codecs(),
+        "Capabilities.supported_video_codecs must advertise server build codecs."
+    );
+
+    // Enable aggressive video_mode thresholds that would immediately enter AV1
+    // if the client had advertised AV1 support.
+    h.server
+        .state_mut()
+        .set_adaptive_hybrid_config(AdaptiveHybridConfig {
+            enabled: false,
+            ..AdaptiveHybridConfig::default()
+        })
+        .unwrap();
+    h.server
+        .state_mut()
+        .set_video_mode_config(VideoModeConfig {
+            enabled: true,
+            enter_frames: 4,
+            min_fps: 1,
+            exit_idle_ms: 500,
+            max_bandwidth_bps: 0,
+            max_encoder_threads: 2,
+            preset: 12,
+            ..VideoModeConfig::default()
+        })
+        .unwrap();
+
+    let (pw, ph) = (512usize, 512usize);
+    let parent_frame0 = make_adaptive_mixed_frame(pw, ph, pw, 1);
+    let (parent, _parent_buf0) = map_initial_toplevel(
+        &mut h,
+        "No-AV1 Client Video Subsurface",
+        "org.wprs.e2e.video.no_av1",
+        None,
+        pw as i32,
+        ph as i32,
+        &parent_frame0,
+    );
+    let host_parent_id = h.host.toplevel_surface(0).id();
+
+    let (cw, ch) = (384usize, 256usize);
+    let child = h.app.create_subsurface(&parent.surface, 64, 128, false);
+    child.subsurface.place_above(&parent.surface);
+
+    let mut held_bufs: Vec<AppShmBuffer> = Vec::new();
+    let video0 = make_opaque_video_frame(cw, ch, 0);
+    let child_buf0 =
+        h.app
+            .create_shm_buffer(cw as i32, ch as i32, wl_shm::Format::Xrgb8888, &video0);
+    child.surface.attach(Some(&child_buf0.wl_buffer), 0, 0);
+    child.surface.damage_buffer(0, 0, cw as i32, ch as i32);
+    child.surface.commit();
+    parent.surface.commit();
+    h.app.flush();
+    held_bufs.push(child_buf0);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "child video subsurface mapped without AV1",
+        |h| {
+            let z = h.host.toplevel_z_order(0);
+            z.len() == 2
+                && z.iter().all(|id| {
+                    h.host
+                        .surface_record(id)
+                        .is_some_and(|rec| rec.buffer.is_some())
+                })
+                && h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+        },
+    );
+
+    let host_child_id = h
+        .host
+        .toplevel_z_order(0)
+        .iter()
+        .find(|id| **id != host_parent_id)
+        .cloned()
+        .expect("Expected child subsurface ID in host z-order.");
+
+    let base_child_commits = h
+        .host
+        .surface_record(&host_child_id)
+        .unwrap()
+        .buffer
+        .as_ref()
+        .unwrap()
+        .commit_count;
+    let mut last_video_pixels = video0;
+    for idx in 1..=8usize {
+        last_video_pixels = make_opaque_video_frame(cw, ch, idx);
+        let cbuf = h.app.create_shm_buffer(
+            cw as i32,
+            ch as i32,
+            wl_shm::Format::Xrgb8888,
+            &last_video_pixels,
+        );
+        child.surface.attach(Some(&cbuf.wl_buffer), 0, 0);
+        child.surface.damage_buffer(0, 0, cw as i32, ch as i32);
+        child.surface.commit();
+        h.app.flush();
+        held_bufs.push(cbuf);
+        let expected_commits = base_child_commits + idx;
+
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            &format!("speshka frame {idx} delivered and ACKed"),
+            |h| {
+                h.host
+                    .surface_record(&host_child_id)
+                    .and_then(|rec| rec.buffer.as_ref())
+                    .is_some_and(|b| b.commit_count >= expected_commits)
+                    && h.server.state().in_flight_frame_count() == 0
+                    && !h.server.state().has_encode_in_flight()
+            },
+        );
+    }
+
+    assert_eq!(
+        h.server.state().video_frames_encoded(),
+        0,
+        "wprsd must stay on speshka when client advertised no video codecs."
+    );
+    assert!(
+        h.server
+            .state()
+            .object_map
+            .keys()
+            .all(|&sid| !h.server.state().is_surface_in_video_mode(sid)),
+        "No surface may enter AV1 video mode when client did not advertise VideoCodec::Av1."
+    );
+    let snap = h
+        .host
+        .surface_record(&host_child_id)
+        .unwrap()
+        .buffer
+        .as_ref()
+        .expect("Missing child speshka buffer.");
+    let psnr = rgb_psnr(&last_video_pixels, &snap.pixels);
+    assert!(
+        psnr > 28.0,
+        "Speshka fallback frames must render cleanly with PSNR > 28 dB, got {psnr:.2} dB."
+    );
+
+    drop(held_bufs);
+}
+
+#[cfg(not(feature = "av1"))]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_server_without_av1_ignores_client_av1_advertisement() {
+    let options = ClientOptions {
+        compression_mode: CompressionMode::hybrid_default(),
+        tile_cache_l2: TileCacheConfig::DEFAULT,
+        supported_video_codecs: vec![VideoCodec::Av1],
+        ..ClientOptions::default()
+    };
+    let mut h = E2eHarness::new("server-without-av1-ignores-client-av1", options);
+
+    assert!(
+        !h.server.state().peer_supports_av1(),
+        "wprsd compiled without `av1` must never enable AV1 even when a client advertises VideoCodec::Av1."
+    );
+    let caps = h
+        .client
+        .as_ref()
+        .unwrap()
+        .state
+        .capabilities
+        .get(Duration::ZERO)
+        .expect("Capabilities must be received after handshake.");
+    assert!(
+        caps.supported_video_codecs.is_empty(),
+        "wprsd compiled without `av1` must advertise empty video codecs."
+    );
+
+    h.server
+        .state_mut()
+        .set_video_mode_config(VideoModeConfig {
+            enabled: true,
+            enter_frames: 4,
+            min_fps: 1,
+            max_bandwidth_bps: 0,
+            ..VideoModeConfig::default()
+        })
+        .unwrap();
+
+    let (w, ht) = (384usize, 256usize);
+    let mut last_pixels = make_opaque_video_frame(w, ht, 0);
+    let (win, _buf0) = map_initial_toplevel(
+        &mut h,
+        "Server Without AV1",
+        "org.wprs.e2e.video.server_no_av1",
+        None,
+        w as i32,
+        ht as i32,
+        &last_pixels,
+    );
+    let mut held_bufs: Vec<AppShmBuffer> = Vec::new();
+    let base_commits = h.host.toplevel_buffer(0).unwrap().commit_count;
+    for idx in 1..=6usize {
+        last_pixels = make_opaque_video_frame(w, ht, idx);
+        let buf =
+            h.app
+                .create_shm_buffer(w as i32, ht as i32, wl_shm::Format::Xrgb8888, &last_pixels);
+        win.surface.attach(Some(&buf.wl_buffer), 0, 0);
+        win.surface.damage_buffer(0, 0, w as i32, ht as i32);
+        win.surface.commit();
+        h.app.flush();
+        held_bufs.push(buf);
+        let expected_commits = base_commits + idx;
+        h.pump_until(DEFAULT_TIMEOUT, "speshka frame delivered", |h| {
+            h.host
+                .toplevel_buffer(0)
+                .is_some_and(|b| b.commit_count >= expected_commits)
+                && h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+        });
+    }
+
+    assert_eq!(h.server.state().video_frames_encoded(), 0);
+    let snap = h.host.toplevel_buffer(0).expect("Missing toplevel buffer.");
+    let psnr = rgb_psnr(&last_pixels, &snap.pixels);
+    assert!(
+        psnr > 28.0,
+        "Non-AV1 server must keep delivering clean speshka frames, got PSNR {psnr:.2} dB."
+    );
+    drop(held_bufs);
 }

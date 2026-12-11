@@ -76,6 +76,7 @@ fn test_client_session_remove_surface_and_state_isolation() {
         CompressionMode::Lossless,
         4,
         60,
+        false,
     );
     let s1 = WlSurfaceId(10);
     let s2 = WlSurfaceId(20);
@@ -130,6 +131,7 @@ fn test_client_session_remove_surface_and_state_isolation() {
         CompressionMode::Lossless,
         4,
         60,
+        false,
     );
     assert!(fresh.surfaces.is_empty());
     assert!(fresh.pressed_keys.is_empty());
@@ -145,6 +147,7 @@ fn test_client_session_is_surface_paused_combines_session_locked_and_surface_pau
         CompressionMode::Lossless,
         4,
         60,
+        false,
     );
     let s_visible = WlSurfaceId(1);
     let s_suspended = WlSurfaceId(2);
@@ -2357,9 +2360,9 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
     assert_eq!(bp.in_flight_count(), 0);
     assert_eq!(bp.in_flight_wire_bytes(), 0);
 
-    let seq1 = bp.allocate_seq(t0);
-    let seq2 = bp.allocate_seq(t0 + Duration::from_millis(5));
-    let seq3 = bp.allocate_seq(t0 + Duration::from_millis(10));
+    let seq1 = bp.allocate_seq(s1, t0);
+    let seq2 = bp.allocate_seq(s2, t0 + Duration::from_millis(5));
+    let seq3 = bp.allocate_seq(s3, t0 + Duration::from_millis(10));
     assert_eq!((seq1, seq2, seq3), (1, 2, 3));
     assert!(!bp.has_credit(None));
     assert_eq!(bp.in_flight_count(), 3);
@@ -2397,12 +2400,15 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
     let ack2_at = t0 + Duration::from_millis(30);
     assert_eq!(
         bp.ack(seq2, ack2_at),
-        AckOutcome::Acked(Some(FrameDeliverySample {
-            sent_at: enc2_done,
-            ack_at: ack2_at,
-            wire_bytes: 42_000,
-            in_flight_before_ack: 3,
-        }))
+        AckOutcome::Acked {
+            surface_id: s2,
+            sample: Some(FrameDeliverySample {
+                sent_at: enc2_done,
+                ack_at: ack2_at,
+                wire_bytes: 42_000,
+                in_flight_before_ack: 3,
+            }),
+        }
     );
     assert!(bp.has_credit(None));
     assert_eq!(bp.in_flight_count(), 2);
@@ -2412,7 +2418,13 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
 
     // Ordering B (fast localhost): `FrameAck` arrives before `EncodeJobDone::wire_bytes`.
     let ack1_at = t0 + Duration::from_millis(35);
-    assert_eq!(bp.ack(seq1, ack1_at), AckOutcome::Acked(None));
+    assert_eq!(
+        bp.ack(seq1, ack1_at),
+        AckOutcome::Acked {
+            surface_id: s1,
+            sample: None,
+        }
+    );
     assert_eq!(bp.in_flight_count(), 1);
     let enc1_done = t0 + Duration::from_millis(2);
     assert_eq!(
@@ -2437,7 +2449,7 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
         bp.ack(seq3, t0 + Duration::from_millis(40)),
         AckOutcome::Unknown
     );
-    assert!(bp.allocate_seq(t0 + Duration::from_millis(45)) > seq3);
+    assert!(bp.allocate_seq(s1, t0 + Duration::from_millis(45)) > seq3);
 }
 
 #[test]
@@ -2541,6 +2553,7 @@ fn test_frame_backpressure_starvation_prevention() {
 fn test_frame_backpressure_wire_byte_cap_and_non_deadlock() {
     let t0 = Instant::now();
     let mut bp = FrameBackpressure::new(3);
+    let sid = WlSurfaceId(1);
     let wan_budget = Some(40_000u64); // 10 Mbps * 32 ms
 
     // Min-1-frame invariant: empty `in_flight` ALWAYS has credit even under a
@@ -2550,7 +2563,7 @@ fn test_frame_backpressure_wire_byte_cap_and_non_deadlock() {
 
     // Dispatch a 2 MiB frame: once `wire_bytes` is recorded, a 2nd frame is
     // blocked even though `in_flight_count == 1 < max_in_flight (3)`.
-    let seq1 = bp.allocate_seq(t0);
+    let seq1 = bp.allocate_seq(sid, t0);
     assert_eq!(
         bp.record_wire_bytes(seq1, 2_000_000, t0 + Duration::from_millis(5)),
         None
@@ -2565,20 +2578,23 @@ fn test_frame_backpressure_wire_byte_cap_and_non_deadlock() {
     // Acking the 2 MiB frame releases credit immediately.
     assert!(matches!(
         bp.ack(seq1, t0 + Duration::from_millis(200)),
-        AckOutcome::Acked(Some(_))
+        AckOutcome::Acked {
+            surface_id,
+            sample: Some(_),
+        } if surface_id == sid
     ));
     assert_eq!(bp.in_flight_wire_bytes(), 0);
     assert!(bp.has_credit(wan_budget));
 
     // Small frames under the byte budget pipeline up to `max_in_flight` (3).
-    let s1 = bp.allocate_seq(t0 + Duration::from_millis(210));
+    let s1 = bp.allocate_seq(sid, t0 + Duration::from_millis(210));
     let _ = bp.record_wire_bytes(s1, 15_000, t0 + Duration::from_millis(211));
     assert!(bp.has_credit(wan_budget));
-    let s2 = bp.allocate_seq(t0 + Duration::from_millis(212));
+    let s2 = bp.allocate_seq(sid, t0 + Duration::from_millis(212));
     let _ = bp.record_wire_bytes(s2, 15_000, t0 + Duration::from_millis(213));
     assert_eq!(bp.in_flight_wire_bytes(), 30_000);
     assert!(bp.has_credit(wan_budget));
-    let s3 = bp.allocate_seq(t0 + Duration::from_millis(214));
+    let s3 = bp.allocate_seq(sid, t0 + Duration::from_millis(214));
     let _ = bp.record_wire_bytes(s3, 5_000, t0 + Duration::from_millis(215));
     // Still under byte budget (35_000 < 40_000), but `max_in_flight == 3` caps it.
     assert!(!bp.has_credit(wan_budget));
@@ -2588,13 +2604,16 @@ fn test_frame_backpressure_wire_byte_cap_and_non_deadlock() {
     for seq in [s1, s2, s3] {
         assert!(matches!(
             bp.ack(seq, t0 + Duration::from_millis(230)),
-            AckOutcome::Acked(Some(_))
+            AckOutcome::Acked {
+                surface_id,
+                sample: Some(_),
+            } if surface_id == sid
         ));
     }
-    let small = bp.allocate_seq(t0 + Duration::from_millis(240));
+    let small = bp.allocate_seq(sid, t0 + Duration::from_millis(240));
     let _ = bp.record_wire_bytes(small, 15_000, t0 + Duration::from_millis(241));
     assert!(bp.has_credit(wan_budget));
-    let big = bp.allocate_seq(t0 + Duration::from_millis(242));
+    let big = bp.allocate_seq(sid, t0 + Duration::from_millis(242));
     let _ = bp.record_wire_bytes(big, 60_000, t0 + Duration::from_millis(243));
     assert_eq!(bp.in_flight_wire_bytes(), 75_000);
     assert!(!bp.has_credit(wan_budget));
@@ -2606,6 +2625,56 @@ fn test_frame_backpressure_wire_byte_cap_and_non_deadlock() {
     let _ = bp.ack(big, t0 + Duration::from_millis(320));
     assert_eq!(bp.in_flight_wire_bytes(), 0);
     assert!(bp.has_credit(wan_budget));
+}
+
+#[test]
+fn test_frame_backpressure_per_surface_in_flight_tracking() {
+    let t0 = Instant::now();
+    let mut bp = FrameBackpressure::new(3);
+    let s1 = WlSurfaceId(10);
+    let s2 = WlSurfaceId(20);
+    let s3 = WlSurfaceId(30);
+
+    assert!(!bp.has_in_flight_for_surface(s1));
+    assert!(!bp.has_in_flight_for_surface(s2));
+    assert!(!bp.has_in_flight_for_surface(s3));
+
+    let seq1 = bp.allocate_seq(s1, t0);
+    let seq2 = bp.allocate_seq(s1, t0 + Duration::from_millis(5));
+    let seq3 = bp.allocate_seq(s2, t0 + Duration::from_millis(10));
+    assert!(bp.has_in_flight_for_surface(s1));
+    assert!(bp.has_in_flight_for_surface(s2));
+    assert!(!bp.has_in_flight_for_surface(s3));
+
+    // Acknowledging one of two frames for `s1` leaves `s1` in flight.
+    assert_eq!(
+        bp.ack(seq1, t0 + Duration::from_millis(20)),
+        AckOutcome::Acked {
+            surface_id: s1,
+            sample: None,
+        }
+    );
+    assert!(bp.has_in_flight_for_surface(s1));
+    assert!(bp.has_in_flight_for_surface(s2));
+
+    // Cancelling the remaining failed encode clears `s1` without affecting `s2`.
+    bp.cancel_seq(seq2);
+    assert!(!bp.has_in_flight_for_surface(s1));
+    assert!(bp.has_in_flight_for_surface(s2));
+
+    // Acknowledging `s2`'s frame clears `s2`.
+    assert_eq!(
+        bp.ack(seq3, t0 + Duration::from_millis(30)),
+        AckOutcome::Acked {
+            surface_id: s2,
+            sample: None,
+        }
+    );
+    assert!(!bp.has_in_flight_for_surface(s2));
+    assert_eq!(
+        bp.ack(seq3, t0 + Duration::from_millis(35)),
+        AckOutcome::Unknown
+    );
 }
 
 #[test]
@@ -2848,6 +2917,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
         CompressionMode::Lossless,
         4,
         60,
+        false,
     ));
 
     let big_meta = BufferMetadata {
@@ -2983,4 +3053,71 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
     assert_eq!(state.compress_dormant_shadows(t2), 1);
     assert!(synced(&state, s_fresh).shadow.is_compressed());
     assert!(!synced(&state, s_tiny).shadow.is_compressed());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_server_negotiates_supported_video_codecs_across_reconnects() {
+    use crate::serialization::VideoCodec;
+
+    let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+
+    // 1. Fresh connect emits server Capabilities and starts fail-closed (`!peer_supports_av1`),
+    //    then client advertising AV1 negotiates AV1 iff the server has the `av1` feature.
+    let (conn1, rx1) = state.serializer.connect_test_client();
+    state.handle_event(conn1, RecvType::Connected);
+    let mut caps1 = None;
+    while let Ok(msg) = rx1.try_recv() {
+        if let SendType::Object(Request::Capabilities(c)) = msg {
+            caps1 = Some(c);
+        }
+    }
+    let caps1 = caps1.expect("Connect must emit Capabilities");
+    assert_eq!(
+        caps1.supported_video_codecs,
+        crate::video::supported_video_codecs()
+    );
+    assert!(!state.peer_supports_av1());
+
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::SetSupportedVideoCodecs(vec![VideoCodec::Av1])),
+    );
+    assert_eq!(state.peer_supports_av1(), cfg!(feature = "av1"));
+
+    // 2. Disconnect clears session state; reconnect with empty codecs disables AV1.
+    state.handle_event(conn1, RecvType::Disconnected);
+    assert!(!state.peer_supports_av1());
+
+    let (conn2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn2, RecvType::Connected);
+    let mut caps2 = None;
+    while let Ok(msg) = rx2.try_recv() {
+        if let SendType::Object(Request::Capabilities(c)) = msg {
+            caps2 = Some(c);
+        }
+    }
+    let caps2 = caps2.expect("Reconnect must emit Capabilities");
+    assert_eq!(
+        caps2.supported_video_codecs,
+        crate::video::supported_video_codecs()
+    );
+    assert!(!state.peer_supports_av1());
+
+    state.handle_event(
+        conn2,
+        RecvType::Object(Event::SetSupportedVideoCodecs(Vec::new())),
+    );
+    assert!(!state.peer_supports_av1());
 }

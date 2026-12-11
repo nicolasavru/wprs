@@ -1267,6 +1267,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
     h.client
         .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
             xwayland: true,
+            ..Capabilities::default()
         })));
     assert_eq!(
         h.client.capabilities.get(Duration::ZERO),
@@ -1285,7 +1286,10 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
     assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 4 }]);
     assert_eq!(
         h.client.capabilities.get(Duration::ZERO),
-        Some(Capabilities { xwayland: true })
+        Some(Capabilities {
+            xwayland: true,
+            ..Capabilities::default()
+        })
     );
     assert_eq!(
         h.client

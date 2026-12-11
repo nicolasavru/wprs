@@ -187,6 +187,7 @@ pub use phase_a::compute_partial_row_bands;
 pub use phase_a::finalize_full_frame;
 pub use phase_a::finalize_incremental_frame;
 pub(crate) use phase_a::merge_row_bands;
+pub use phase_a::prepare_shadow_full_frame;
 pub use phase_a::prepare_shadow_refresh_frame;
 pub use phase_a::snapshot_full_frame;
 pub use phase_a::snapshot_incremental_frame;

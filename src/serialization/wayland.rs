@@ -81,6 +81,51 @@ pub enum BufferFormat {
     Xrgb8888 = 1,
 }
 
+/// Wire video codec identifier for [`crate::serialization::framing::VideoFrame`].
+///
+/// Explicit numeric discriminants allow adding hardware-accelerated codecs
+/// (such as H.264/H.265) without altering the surrounding framing layout.
+#[derive(
+    Archive,
+    Deserialize,
+    Serialize,
+    serde_derive::Serialize,
+    Debug,
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    IntoPrimitive,
+    TryFromPrimitive,
+)]
+#[repr(u8)]
+pub enum VideoCodec {
+    Av1 = 1,
+}
+
+/// Color matrix and quantization range carried by [`crate::serialization::framing::VideoFrame`].
+#[derive(
+    Archive,
+    Deserialize,
+    Serialize,
+    Debug,
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Default,
+    IntoPrimitive,
+    TryFromPrimitive,
+)]
+#[repr(u8)]
+pub enum VideoColorSpace {
+    Bt709Limited = 0,
+    #[default]
+    Bt709Full = 1,
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct BufferMetadata {
     pub width: i32,

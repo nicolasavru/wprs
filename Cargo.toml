@@ -39,6 +39,7 @@ home = "0.5.12"
 nix = { version = "0.31.3", features = ["fs", "socket", "user"] }
 num_enum = "0.7.6"
 optional_struct = "0.5.2"
+rav1d = { package = "glycin-ng-rav1d", version = "1.1.1", optional = true, default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 rkyv = { version = "0.8.18" }
 ron = "0.12.3"
 sctk-adwaita = { version = "0.12.0", default-features = false, features = ["skrifa"] }
@@ -67,17 +68,24 @@ turbojpeg = { version = "1.5.1", default-features = false, features = ["cmake", 
 turbojpeg-sys = { version = "1.2.0", default-features = false, features = ["cmake", "require-simd"] }
 whoami = "2.1.3"
 x11rb = { version = "0.14.0", features = ["shape"] }
+yuv = { version = "0.8.21", optional = true }
 zbus = { version = "5.19.0", optional = true, default-features = false, features = ["async-io", "blocking-api"] }
 zstd = { version = "0.14.4", features = ["experimental"] }
 
 [build-dependencies]
 cc = "1.11.2"
+cmake = { version = "0.1.58", optional = true }
+hwcodec-svt-av1-src = { version = "0.1.0", optional = true }
 proc-macro2 = { version = "1.0.107", default-features = false }
 quote = { version = "1.0.47", default-features = false }
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing"] }
 
 [features]
-default = ["dbus"]
+default = ["av1", "rav1d-asm", "dbus"]
+# Enables per-surface AV1 video mode (SVT-AV1 encoder + rav1d decoder + yuv).
+av1 = ["dep:rav1d", "dep:yuv", "dep:hwcodec-svt-av1-src", "dep:cmake"]
+# Enables hand-tuned x86/ARM64 assembly kernels inside rav1d.
+rav1d-asm = ["av1", "rav1d/asm", "rav1d/asm_arm64_dotprod", "rav1d/asm_arm64_i8mm"]
 # Enables host D-Bus session lock/unlock monitoring via zbus.
 dbus = ["dep:zbus"]
 # Enables exporting data to the Tracy profiler.

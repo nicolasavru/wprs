@@ -368,16 +368,34 @@ fn test_capabilities_latch_single_assignment() {
     let latch = CapabilitiesLatch::default();
     assert_eq!(latch.get(Duration::ZERO), None);
 
-    latch.set(Capabilities { xwayland: true }).unwrap();
+    latch
+        .set(Capabilities {
+            xwayland: true,
+            ..Capabilities::default()
+        })
+        .unwrap();
     assert_eq!(
         latch.get(Duration::ZERO),
-        Some(Capabilities { xwayland: true })
+        Some(Capabilities {
+            xwayland: true,
+            ..Capabilities::default()
+        })
     );
 
-    assert!(latch.set(Capabilities { xwayland: false }).is_err());
+    assert!(
+        latch
+            .set(Capabilities {
+                xwayland: false,
+                ..Capabilities::default()
+            })
+            .is_err()
+    );
     assert_eq!(
         latch.get(Duration::ZERO),
-        Some(Capabilities { xwayland: true })
+        Some(Capabilities {
+            xwayland: true,
+            ..Capabilities::default()
+        })
     );
 }
 

@@ -40,6 +40,7 @@ use crate::serialization::Event;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::SendType;
+use crate::serialization::VideoFrame;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
@@ -51,6 +52,9 @@ use crate::serialization::wayland::WlSurfaceId;
 
 impl WprsClientState {
     fn request_buffer_resync(&mut self, client_id: ClientId, surface_id: WlSurfaceId) {
+        self.decode_pipeline
+            .drop_video_decoder(client_id, surface_id)
+            .log_and_ignore(loc!());
         if let Some(client) = self.remote_display.clients.get_mut(&client_id)
             && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
         {
@@ -66,6 +70,9 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     fn handle_client_disconnected(&mut self, client: ClientId) -> Result<()> {
+        self.decode_pipeline
+            .drop_client_video_decoders(client)
+            .log_and_ignore(loc!());
         self.cancel_pointer_gestures_for_client(client);
         self.on_touch_client_disconnected(client);
         self.on_tablet_client_disconnected(client);
@@ -119,6 +126,50 @@ impl WprsClientState {
             surface_id,
             frame_seq,
             buffer_stream,
+            prev_buffer,
+        ) {
+            if let Some(client) = self.remote_display.clients.get_mut(&client_id)
+                && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
+            {
+                remote_surface.decoding = false;
+            }
+            self.request_buffer_resync(client_id, surface_id);
+            self.serializer
+                .writer()
+                .send(SendType::Object(Event::FrameAck { seq: frame_seq }));
+            return Err(err).location(loc!());
+        }
+        Ok(())
+    }
+
+    #[instrument(
+        skip_all,
+        fields(
+            client = video_frame.client.0,
+            surface = video_frame.surface.0,
+            frame_seq = video_frame.frame_seq,
+        ),
+        level = "debug"
+    )]
+    fn dispatch_video_frame(&mut self, video_frame: VideoFrame) -> Result<()> {
+        let client_id = video_frame.client;
+        let surface_id = video_frame.surface;
+        let frame_seq = video_frame.frame_seq;
+
+        let prev_buffer = if let Some(client) = self.remote_display.clients.get_mut(&client_id)
+            && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
+        {
+            remote_surface.decoding = true;
+            remote_surface.buffer.take()
+        } else {
+            None
+        };
+
+        if let Err(err) = self.decode_pipeline.decode_video_frame(
+            client_id,
+            surface_id,
+            frame_seq,
+            video_frame,
             prev_buffer,
         ) {
             if let Some(client) = self.remote_display.clients.get_mut(&client_id)
@@ -203,6 +254,7 @@ impl WprsClientState {
             RecvType::Object(Request::Capabilities(caps)) => self.handle_capabilities(caps),
             RecvType::Object(Request::HeartbeatAck { seq: _ }) => Ok(()),
             RecvType::RawBuffer(buffer) => self.dispatch_raw_buffer(buffer),
+            RecvType::VideoFrame(frame) => self.dispatch_video_frame(frame),
         }
     }
 

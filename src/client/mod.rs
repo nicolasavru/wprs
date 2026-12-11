@@ -126,6 +126,7 @@ use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
 use crate::serialization::TileCacheConfig;
+use crate::serialization::VideoCodec;
 use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::DEFAULT_TILE_CACHE_L1_BYTES;
 use crate::serialization::framing::TileRect;
@@ -320,6 +321,8 @@ pub struct ClientOptions {
     pub compression_mode: CompressionMode,
     pub tile_cache_l1_bytes: usize,
     pub tile_cache_l2: TileCacheConfig,
+    /// Video codecs the client advertises as decodable to `wprsd`.
+    pub supported_video_codecs: Vec<VideoCodec>,
 }
 
 impl Default for ClientOptions {
@@ -329,6 +332,7 @@ impl Default for ClientOptions {
             compression_mode: CompressionMode::default(),
             tile_cache_l1_bytes: DEFAULT_TILE_CACHE_L1_BYTES,
             tile_cache_l2: TileCacheConfig::DEFAULT,
+            supported_video_codecs: crate::video::supported_video_codecs(),
         }
     }
 }
@@ -1441,6 +1445,12 @@ impl WprsClientState {
             .writer()
             .send(SendType::Object(Event::SetTileCacheConfig(
                 options.tile_cache_l2,
+            )));
+        state
+            .serializer
+            .writer()
+            .send(SendType::Object(Event::SetSupportedVideoCodecs(
+                options.supported_video_codecs,
             )));
         Ok(state)
     }

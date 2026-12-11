@@ -111,6 +111,7 @@ fn main() -> Result<()> {
         compression_mode,
         tile_cache_l1_bytes,
         tile_cache_l2,
+        supported_video_codecs: wprs::video::supported_video_codecs(),
     };
     let mut state = WprsClientState::new(
         event_queue.handle(),

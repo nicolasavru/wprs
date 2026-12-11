@@ -778,10 +778,12 @@ pub struct ObjectCompressor {
         for (rel_path, full_path) in files {
             let source = fs::read_to_string(&full_path)
                 .unwrap_or_else(|err| panic!("failed to read {}: {err}", full_path.display()));
-            assert!(
-                !source.contains("\"dbus\""),
-                "src/serialization/{rel_path} must not reference feature \"dbus\""
-            );
+            for forbidden in ["\"av1\"", "\"rav1d-asm\"", "\"dbus\""] {
+                assert!(
+                    !source.contains(forbidden),
+                    "src/serialization/{rel_path} must not reference feature {forbidden}"
+                );
+            }
             let parsed = syn::parse_file(&source)
                 .unwrap_or_else(|err| panic!("failed to parse {rel_path}: {err}"));
             check_items(&parsed.items, &rel_path);

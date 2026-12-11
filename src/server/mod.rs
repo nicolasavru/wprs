@@ -62,6 +62,7 @@ use smithay::wayland::xdg_toplevel_tag::XdgToplevelTagManager;
 
 use crate::args::AdaptiveHybridConfig;
 use crate::args::FramerateSetting;
+use crate::args::VideoModeConfig;
 use crate::compositor_utils;
 use crate::constants;
 use crate::filtering::ServerTileCache;
@@ -91,6 +92,12 @@ use crate::server::proto_conv::WlSurfaceIdExt;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::default_worker_count;
 use crate::utils::SerialMap;
+#[cfg(feature = "av1")]
+use crate::video::svt_av1::Av1Encoder;
+#[cfg(feature = "av1")]
+use crate::video::tracker::SpeshkaFrameObservation;
+#[cfg(feature = "av1")]
+use crate::video::tracker::VideoModeTracker;
 
 pub mod client_handlers;
 pub mod data_device;
@@ -105,6 +112,8 @@ mod touch;
 
 use data_device::WprsDataDeviceState;
 use encode_worker::EncodeJobDone;
+#[cfg(feature = "av1")]
+use encode_worker::EncodeJobOutcome;
 use encode_worker::EncodePipeline;
 use link_estimator::AdaptiveHybridStatus;
 use link_estimator::DegradedQuads;
@@ -280,6 +289,7 @@ const MAX_AWAITING_WIRE_BYTES: usize = 16;
 
 #[derive(Debug, Copy, Clone)]
 struct InFlightFrame {
+    surface_id: WlSurfaceId,
     sent_at: Instant,
     encoded: Option<(u64, Instant)>,
 }
@@ -296,11 +306,15 @@ struct AwaitingWireBytes {
 pub(crate) enum AckOutcome {
     /// Stale or duplicate `frame_seq` not currently in flight.
     Unknown,
-    /// Valid `frame_seq` acknowledged; carries a complete [`FrameDeliverySample`]
-    /// when `EncodeJobDone` already recorded `wire_bytes`, or `None` when
-    /// `FrameAck` arrived before `EncodeJobDone` (the sample will emit once
-    /// [`FrameBackpressure::record_wire_bytes`] arrives).
-    Acked(Option<FrameDeliverySample>),
+    /// Valid `frame_seq` acknowledged; carries the acknowledged surface and a
+    /// complete [`FrameDeliverySample`] when `EncodeJobDone` already recorded
+    /// `wire_bytes`, or `None` when `FrameAck` arrived before `EncodeJobDone`
+    /// (the sample will emit once [`FrameBackpressure::record_wire_bytes`]
+    /// arrives).
+    Acked {
+        surface_id: WlSurfaceId,
+        sample: Option<FrameDeliverySample>,
+    },
 }
 
 /// Maximum number of times a deferred surface may be skipped by higher-priority
@@ -373,6 +387,12 @@ impl FrameBackpressure {
         self.in_flight.len()
     }
 
+    pub(crate) fn has_in_flight_for_surface(&self, surface_id: WlSurfaceId) -> bool {
+        self.in_flight
+            .values()
+            .any(|frame| frame.surface_id == surface_id)
+    }
+
     pub(crate) fn in_flight_wire_bytes(&self) -> u64 {
         self.in_flight
             .values()
@@ -387,17 +407,27 @@ impl FrameBackpressure {
             .max()
     }
 
-    pub(crate) fn allocate_seq(&mut self, sent_at: Instant) -> u64 {
+    pub(crate) fn allocate_seq(&mut self, surface_id: WlSurfaceId, sent_at: Instant) -> u64 {
         self.next_frame_seq += 1;
         let seq = self.next_frame_seq;
         self.in_flight.insert(
             seq,
             InFlightFrame {
+                surface_id,
                 sent_at,
                 encoded: None,
             },
         );
         seq
+    }
+
+    /// Releases an unacknowledged `frame_seq` whose off-thread encode failed
+    /// before anything was written to the socket so frame credits never leak.
+    pub(crate) fn cancel_seq(&mut self, seq: u64) {
+        self.in_flight.remove(&seq);
+        if let Some(pos) = self.awaiting_wire_bytes.iter().position(|(s, _)| *s == seq) {
+            self.awaiting_wire_bytes.remove(pos);
+        }
     }
 
     /// Records the serialized wire byte count and Phase-B completion timestamp
@@ -431,13 +461,13 @@ impl FrameBackpressure {
         let Some(frame) = self.in_flight.remove(&seq) else {
             return AckOutcome::Unknown;
         };
-        if let Some((wire_bytes, encode_done_at)) = frame.encoded {
-            AckOutcome::Acked(Some(FrameDeliverySample {
+        let sample = if let Some((wire_bytes, encode_done_at)) = frame.encoded {
+            Some(FrameDeliverySample {
                 sent_at: encode_done_at.max(frame.sent_at),
                 ack_at,
                 wire_bytes,
                 in_flight_before_ack,
-            }))
+            })
         } else {
             if self.awaiting_wire_bytes.len() >= MAX_AWAITING_WIRE_BYTES {
                 self.awaiting_wire_bytes.pop_front();
@@ -450,7 +480,11 @@ impl FrameBackpressure {
                     in_flight_before_ack,
                 },
             ));
-            AckOutcome::Acked(None)
+            None
+        };
+        AckOutcome::Acked {
+            surface_id: frame.surface_id,
+            sample,
         }
     }
 
@@ -641,11 +675,22 @@ pub(crate) struct SessionSurfaceState {
     /// minimized (`SurfaceEventPayload::Paused(true)`), so `wprsd` skips
     /// encoding buffers and withholds frame callbacks until resumed.
     pub(crate) paused: bool,
+    /// Per-surface AV1 video-mode classification, ABR, and auto-downscale state.
+    #[cfg(feature = "av1")]
+    pub(crate) video_tracker: VideoModeTracker,
+    /// Lazily initialized per-surface SVT-AV1 encoder (dropped immediately on
+    /// idle exit, pause, destroy, or switch back to `speshka`).
+    #[cfg(feature = "av1")]
+    pub(crate) video_encoder: Option<Av1Encoder>,
 }
 
 impl SessionSurfaceState {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
+        #[cfg(feature = "av1")]
+        let video_empty = self.video_tracker.is_empty() && self.video_encoder.is_none();
+        #[cfg(not(feature = "av1"))]
+        let video_empty = true;
         self.synced_buffer.is_none()
             && self.pending_pointer_hint.is_none()
             && !self.committed
@@ -653,6 +698,7 @@ impl SessionSurfaceState {
             && self.preferred_fractional_scale.is_none()
             && !self.toplevel_icon_dirty
             && !self.paused
+            && video_empty
     }
 }
 
@@ -687,6 +733,8 @@ pub(crate) struct ClientSession {
     pub(crate) link_estimator: LinkEstimator,
     pub(crate) idle_refresh_frames: u64,
     pub(crate) idle_refresh_tiles: u64,
+    pub(crate) video_frames_encoded: u64,
+    pub(crate) video_idle_lossless_refreshes: u64,
     pub(crate) heartbeat: ServerHeartbeatState,
     pub(crate) last_pointer_pos: Option<(WlSurfaceId, (f64, f64))>,
     /// Host `wl_pointer.enter` serial for the currently focused pointer
@@ -701,6 +749,7 @@ pub(crate) struct ClientSession {
     /// (`Event::SessionLocked(true)`), pausing all surfaces and blocking
     /// clipboard/input exposure until unlocked.
     pub(crate) session_locked: bool,
+    pub(crate) peer_supports_av1: bool,
     /// Per-session frame compression mode negotiated via
     /// [`Event::SetCompressionMode`]; resets to [`CompressionMode::Lossless`]
     /// on every new client session.
@@ -715,6 +764,7 @@ impl ClientSession {
         base_mode: CompressionMode,
         worker_count: usize,
         base_framerate_hz: u32,
+        peer_supports_av1: bool,
     ) -> Self {
         Self {
             conn_id,
@@ -730,6 +780,8 @@ impl ClientSession {
             ),
             idle_refresh_frames: 0,
             idle_refresh_tiles: 0,
+            video_frames_encoded: 0,
+            video_idle_lossless_refreshes: 0,
             heartbeat: ServerHeartbeatState::new(constants::STALL_TIMEOUT, connected_at),
             last_pointer_pos: None,
             last_pointer_enter_serial: None,
@@ -739,6 +791,7 @@ impl ClientSession {
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             session_locked: false,
+            peer_supports_av1,
             compression_mode: base_mode,
         }
     }
@@ -755,6 +808,80 @@ impl ClientSession {
                 synced.degraded_quads.clear();
             }
         }
+    }
+
+    #[cfg(feature = "av1")]
+    pub(crate) fn drop_all_video_encoders(&mut self) {
+        let mut dropped_any = false;
+        self.surfaces.retain(|_, surface_state| {
+            surface_state.video_tracker.exit_to_speshka();
+            if surface_state.video_encoder.take().is_some() {
+                dropped_any = true;
+            }
+            !surface_state.is_empty()
+        });
+        if dropped_any {
+            release_freed_heap_memory();
+        }
+    }
+
+    #[cfg(not(feature = "av1"))]
+    pub(crate) fn drop_all_video_encoders(&mut self) {}
+
+    #[cfg(feature = "av1")]
+    pub(crate) fn reset_all_video_state(&mut self) {
+        let mut dropped_any = false;
+        self.surfaces.retain(|_, surface_state| {
+            surface_state.video_tracker.reset_all();
+            if surface_state.video_encoder.take().is_some() {
+                dropped_any = true;
+            }
+            !surface_state.is_empty()
+        });
+        if dropped_any {
+            release_freed_heap_memory();
+        }
+    }
+
+    #[cfg(not(feature = "av1"))]
+    pub(crate) fn reset_all_video_state(&mut self) {}
+
+    #[cfg(feature = "av1")]
+    pub(crate) fn clear_surface_video_state(&mut self, surface_id: WlSurfaceId) {
+        let dropped = self
+            .clear_surface_field(surface_id, |s| {
+                s.video_tracker.reset_all();
+                s.video_encoder.take().is_some()
+            })
+            .unwrap_or(false);
+        if dropped {
+            release_freed_heap_memory();
+        }
+    }
+
+    #[cfg(not(feature = "av1"))]
+    pub(crate) fn clear_surface_video_state(&mut self, _surface_id: WlSurfaceId) {}
+
+    #[cfg(feature = "av1")]
+    pub(crate) fn drop_surface_video_encoder(&mut self, surface_id: WlSurfaceId) {
+        let dropped = self
+            .clear_surface_field(surface_id, |s| {
+                s.video_tracker.exit_to_speshka();
+                s.video_encoder.take().is_some()
+            })
+            .unwrap_or(false);
+        if dropped {
+            release_freed_heap_memory();
+        }
+    }
+
+    #[cfg(not(feature = "av1"))]
+    pub(crate) fn drop_surface_video_encoder(&mut self, _surface_id: WlSurfaceId) {}
+
+    #[cfg(feature = "av1")]
+    pub(crate) fn take_video_encoder(&mut self, surface_id: WlSurfaceId) -> Option<Av1Encoder> {
+        self.clear_surface_field(surface_id, |s| s.video_encoder.take())
+            .flatten()
     }
 
     fn clear_surface_field<T>(
@@ -1054,8 +1181,20 @@ pub(crate) struct InFlightEncode {
     pub(crate) surface_id: WlSurfaceId,
     pub(crate) generation: u64,
     pub(crate) discard_shadow: bool,
+    #[cfg(feature = "av1")]
+    pub(crate) discard_video_encoder: bool,
     pub(crate) clear_degraded_on_return: bool,
     pub(crate) pending_cache_op: Option<PendingTileCacheOp>,
+}
+
+impl InFlightEncode {
+    #[inline]
+    pub(crate) fn mark_discard_video_encoder(&mut self) {
+        #[cfg(feature = "av1")]
+        {
+            self.discard_video_encoder = true;
+        }
+    }
 }
 
 pub struct WprsServerState {
@@ -1066,6 +1205,9 @@ pub struct WprsServerState {
     pub frame_interval: Duration,
     framerate_setting: FramerateSetting,
     adaptive_hybrid: AdaptiveHybridConfig,
+    pub(crate) video_mode: VideoModeConfig,
+    #[cfg(not(feature = "av1"))]
+    logged_av1_unavailable: bool,
     worker_count: usize,
     pub(crate) idle_refresh_timer_deadline: Option<Instant>,
     pub(crate) idle_refresh_timer_gen: u64,
@@ -1229,6 +1371,9 @@ impl WprsServerState {
             frame_interval,
             framerate_setting,
             adaptive_hybrid: AdaptiveHybridConfig::default(),
+            video_mode: VideoModeConfig::default(),
+            #[cfg(not(feature = "av1"))]
+            logged_av1_unavailable: false,
             worker_count: workers.get(),
             idle_refresh_timer_deadline: None,
             idle_refresh_timer_gen: 0,
@@ -1338,6 +1483,85 @@ impl WprsServerState {
             in_flight.clear_degraded_on_return = true;
         }
         Ok(())
+    }
+
+    /// Validates and installs a new [`VideoModeConfig`], tearing down any
+    /// active per-surface AV1 encoders immediately when disabled.
+    pub fn set_video_mode_config(&mut self, config: VideoModeConfig) -> Result<()> {
+        config.validate().location(loc!())?;
+        #[cfg(not(feature = "av1"))]
+        if config.enabled && !self.logged_av1_unavailable {
+            self.logged_av1_unavailable = true;
+            info!(
+                "Video mode is enabled in configuration, but this wprsd build does not include the `av1` feature; staying on speshka encoding."
+            );
+        }
+        let disabled = !config.enabled;
+        self.video_mode = config;
+        if disabled {
+            if let Some(session) = self.session.as_mut() {
+                session.drop_all_video_encoders();
+            }
+            if let Some(in_flight) = &mut self.encode_in_flight {
+                in_flight.mark_discard_video_encoder();
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns whether both this `wprsd` build and the active connected `wprsc`
+    /// client support AV1 video mode.
+    pub fn peer_supports_av1(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.peer_supports_av1)
+    }
+
+    /// Returns whether `surface_id` is currently streaming in AV1 video mode.
+    pub fn is_surface_in_video_mode(&self, surface_id: WlSurfaceId) -> bool {
+        #[cfg(feature = "av1")]
+        {
+            self.session
+                .as_ref()
+                .and_then(|session| session.surfaces.get(&surface_id))
+                .is_some_and(|surface| surface.video_tracker.is_active())
+        }
+        #[cfg(not(feature = "av1"))]
+        {
+            let _ = surface_id;
+            false
+        }
+    }
+
+    /// Returns whether `surface_id` is currently 2x auto-downscaled in AV1 video mode.
+    pub fn is_surface_video_downscaled(&self, surface_id: WlSurfaceId) -> bool {
+        #[cfg(feature = "av1")]
+        {
+            self.session
+                .as_ref()
+                .and_then(|session| session.surfaces.get(&surface_id))
+                .is_some_and(|surface| surface.video_tracker.is_downscaled())
+        }
+        #[cfg(not(feature = "av1"))]
+        {
+            let _ = surface_id;
+            false
+        }
+    }
+
+    /// Returns the total number of AV1 video frames encoded in the active session.
+    pub fn video_frames_encoded(&self) -> u64 {
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.video_frames_encoded)
+    }
+
+    /// Returns the total number of native-resolution idle lossless refreshes
+    /// sent after AV1 video pauses in the active session.
+    pub fn video_idle_lossless_refreshes(&self) -> u64 {
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.video_idle_lossless_refreshes)
     }
 
     /// Returns a read-only diagnostic snapshot of the active session's adaptive
@@ -1493,14 +1717,17 @@ impl WprsServerState {
             && in_flight.surface_id == surface_id
         {
             in_flight.discard_shadow = true;
+            in_flight.mark_discard_video_encoder();
         }
     }
 
-    /// Removes `surface_id`'s cached shadow buffer and marks any active
-    /// in-flight encode for `surface_id` to discard its returned shadow.
+    /// Removes `surface_id`'s cached shadow buffer and video encoder state and
+    /// marks any active in-flight encode for `surface_id` to discard its
+    /// returned shadow and encoder.
     pub(crate) fn invalidate_surface_shadow(&mut self, surface_id: WlSurfaceId) {
         if let Some(session) = self.session.as_mut() {
             session.clear_synced_buffer(surface_id);
+            session.clear_surface_video_state(surface_id);
         }
         self.discard_in_flight_shadow_for(surface_id);
     }
@@ -1577,15 +1804,27 @@ impl WprsServerState {
         self.tile_cache = Some(tile_cache);
 
         let now = Instant::now();
+        #[cfg(feature = "av1")]
+        let display_w = done.synced.metadata.width as u32;
+        #[cfg(feature = "av1")]
+        let display_h = done.synced.metadata.height as u32;
+        #[cfg(feature = "av1")]
+        let video_failed = matches!(done.outcome, EncodeJobOutcome::Video { failed: true, .. });
+        #[cfg(not(feature = "av1"))]
+        let video_failed = false;
+
         if let Some(session) = self.session.as_mut()
             && session.conn_id == in_flight.conn_id
-            && let Some(sample) = session.frame_backpressure.record_wire_bytes(
+        {
+            if video_failed {
+                session.frame_backpressure.cancel_seq(done.frame_seq);
+            } else if let Some(sample) = session.frame_backpressure.record_wire_bytes(
                 done.frame_seq,
                 done.wire_bytes,
                 done.encode_done_at,
-            )
-        {
-            session.link_estimator.record_delivery(sample);
+            ) {
+                session.link_estimator.record_delivery(sample);
+            }
         }
 
         if !in_flight.discard_shadow
@@ -1603,6 +1842,77 @@ impl WprsServerState {
             session.set_synced_buffer(done.surface_id, done.synced);
         }
 
+        #[cfg(feature = "av1")]
+        if let Some(session) = self.session.as_mut()
+            && session.conn_id == in_flight.conn_id
+        {
+            match done.outcome {
+                EncodeJobOutcome::Tiles {
+                    dirty_pixels,
+                    photo_pixels,
+                    had_copy_rects,
+                    has_translucent_alpha,
+                    content_type,
+                } => {
+                    if !in_flight.discard_shadow
+                        && matches!(session.compression_mode, CompressionMode::Hybrid { .. })
+                        && self.video_mode.enabled
+                        && session.peer_supports_av1
+                    {
+                        let link = session
+                            .link_estimator
+                            .video_link_snapshot(session.frame_backpressure.in_flight_count());
+                        if let Some(surface_state) = session.surfaces.get_mut(&done.surface_id) {
+                            surface_state.video_tracker.observe_speshka_frame(
+                                &self.video_mode,
+                                SpeshkaFrameObservation {
+                                    width: display_w,
+                                    height: display_h,
+                                    dirty_pixels,
+                                    photo_pixels,
+                                    had_copy_rects,
+                                    has_translucent_alpha,
+                                    content_type,
+                                    now,
+                                },
+                                link,
+                            );
+                        }
+                    }
+                },
+                EncodeJobOutcome::Video {
+                    encoder,
+                    encode_duration,
+                    failed,
+                } => {
+                    if failed {
+                        if let Some(surface_state) = session.surfaces.get_mut(&done.surface_id) {
+                            surface_state.video_tracker.exit_to_speshka();
+                            surface_state.video_encoder = None;
+                        }
+                    } else {
+                        session.video_frames_encoded += 1;
+                        if !in_flight.discard_shadow
+                            && !in_flight.discard_video_encoder
+                            && self.video_mode.enabled
+                            && session.peer_supports_av1
+                            && let Some(surface_state) = session.surfaces.get_mut(&done.surface_id)
+                        {
+                            if let Some(enc) = encoder {
+                                surface_state.video_encoder = Some(enc);
+                            }
+                            surface_state.video_tracker.record_encode_duration(
+                                &self.video_mode,
+                                display_w,
+                                display_h,
+                                encode_duration,
+                                now,
+                            );
+                        }
+                    }
+                },
+            }
+        }
         self.flush_deferred_surfaces();
         self.maybe_schedule_or_run_idle_refresh(now);
     }

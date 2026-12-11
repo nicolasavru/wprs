@@ -368,7 +368,7 @@ fn test_request_and_event_priority_classification() {
         OutboundPriority::Normal
     );
     assert_eq!(
-        Request::Capabilities(Capabilities { xwayland: false }).priority(),
+        Request::Capabilities(Capabilities::default()).priority(),
         OutboundPriority::Normal
     );
     assert_eq!(
@@ -1510,4 +1510,100 @@ fn test_live_write_read_loop_pointer_motion_coalescing_and_batching() {
     assert!(read_handle.join().unwrap().is_err());
     // 1 Version handshake write + 1 batched write for all 4 surviving events!
     assert_eq!(write_calls.load(Ordering::Relaxed), 2);
+}
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedVec` (for
+// `Capabilities.supported_video_codecs` and `Event::SetSupportedVideoCodecs`)
+// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag; run under Tree
+// Borrows via `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn test_capabilities_wire_roundtrip() {
+    let requests = [
+        Request::Capabilities(Capabilities::default()),
+        Request::Capabilities(Capabilities {
+            xwayland: true,
+            supported_video_codecs: vec![VideoCodec::Av1],
+        }),
+    ];
+    for req in &requests {
+        let req_bytes = rkyv::to_bytes::<RancorError>(req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, RancorError>(&req_bytes).unwrap();
+        assert_eq!(&decoded, req);
+    }
+
+    for codecs in [Vec::new(), vec![VideoCodec::Av1]] {
+        let ev = Event::SetSupportedVideoCodecs(codecs);
+        assert_eq!(ev.priority(), OutboundPriority::Normal);
+        let ev_bytes = rkyv::to_bytes::<RancorError>(&ev).unwrap();
+        let decoded = rkyv::from_bytes::<Event, RancorError>(&ev_bytes).unwrap();
+        assert_eq!(decoded, ev);
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_video_frame_wire_roundtrip_and_high_priority_preemption() {
+    let (write_sock, read_sock) = UnixStream::pair().unwrap();
+    read_sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (tx, rx) = priority_channel::<SendType<Request>>();
+    let (read_tx, read_rx): (
+        channel::SyncSender<(u64, RecvType<Request>)>,
+        Channel<(u64, RecvType<Request>)>,
+    ) = channel::sync_channel(CHANNEL_SIZE);
+
+    let write_handle = thread::spawn(move || write_loop(write_sock, rx));
+    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+
+    let (video_tx, video_rx) = crossbeam_channel::bounded(1);
+    assert!(tx.send(
+        OutboundPriority::Normal,
+        SendType::VideoFrame(PendingVideoFrame {
+            uncompressed_size: 320 * 240 * 3,
+            frame: video_rx,
+        }),
+    ));
+    let trailing_normal = Request::Capabilities(Capabilities::default());
+    assert!(tx.send(
+        trailing_normal.priority(),
+        SendType::Object(trailing_normal.clone()),
+    ));
+
+    // While the off-thread encoder has not yet delivered the VideoFrame, a
+    // High-priority HeartbeatAck must preempt and arrive immediately.
+    let high_hb = Request::HeartbeatAck { seq: 555 };
+    assert!(tx.send(high_hb.priority(), SendType::Object(high_hb.clone())));
+    let (_, msg_high) = read_rx.recv().unwrap();
+    assert!(matches!(msg_high, RecvType::Object(req) if req == high_hb));
+
+    // Now deliver the VideoFrame; VideoFrame and trailing Normal object arrive
+    // strictly in order.
+    let frame = VideoFrame {
+        frame_seq: 17,
+        client: ClientId(4),
+        surface: wayland::WlSurfaceId(11),
+        metadata: wayland::BufferMetadata {
+            width: 320,
+            height: 240,
+            stride: 320 * 4,
+            format: wayland::BufferFormat::Xrgb8888,
+        },
+        codec: VideoCodec::Av1,
+        color_space: VideoColorSpace::Bt709Full,
+        encoded_width: 320,
+        encoded_height: 240,
+        is_keyframe: true,
+        payload: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42],
+    };
+    video_tx.send(Some(frame.clone())).unwrap();
+    drop(tx);
+
+    let (_, msg_video) = read_rx.recv().unwrap();
+    assert!(matches!(msg_video, RecvType::VideoFrame(v) if v == frame));
+    let (_, msg_normal) = read_rx.recv().unwrap();
+    assert!(matches!(msg_normal, RecvType::Object(req) if req == trailing_normal));
+
+    write_handle.join().unwrap().unwrap();
+    assert!(read_handle.join().unwrap().is_err());
 }

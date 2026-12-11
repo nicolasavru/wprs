@@ -19,6 +19,8 @@
 //! frame decodes never stall `wprsc`'s main Wayland `calloop` thread while
 //! preserving strict wire commit order and connection-wide tile-cache lockstep.
 
+#[cfg(feature = "av1")]
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::thread;
 
@@ -39,10 +41,18 @@ use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
+use crate::serialization::VideoCodec;
+use crate::serialization::VideoFrame;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::wayland::BufferFormat;
+#[cfg(feature = "av1")]
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingDecompressor;
+#[cfg(feature = "av1")]
+use crate::sharding_compression::default_worker_count;
+#[cfg(feature = "av1")]
+use crate::video::rav1d_dec::Av1Decoder;
 
 pub(crate) struct DecodedFrame {
     pub(crate) buffer: RemoteBuffer,
@@ -71,6 +81,20 @@ enum DecodeCommand {
         format: BufferFormat,
         prev_buffer: Option<(BufferFormat, [u8; 4], ShmBuffer)>,
         reply_tx: Sender<Result<ShmBuffer>>,
+    },
+    DecodeVideoFrame {
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+        frame_seq: u64,
+        video_frame: VideoFrame,
+        prev_buffer: Option<RemoteBuffer>,
+    },
+    DropVideoDecoder {
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    },
+    DropClientVideoDecoders {
+        client_id: ClientId,
     },
     ClearTileCache,
     #[cfg(test)]
@@ -166,6 +190,167 @@ fn decode_frame(
     Ok(DecodedFrame { buffer, damage })
 }
 
+#[cfg(feature = "av1")]
+struct VideoDecoderMap {
+    decoders: HashMap<ClientSurface, (u32, u32, Av1Decoder)>,
+}
+
+#[cfg(feature = "av1")]
+impl VideoDecoderMap {
+    fn new() -> Self {
+        Self {
+            decoders: HashMap::new(),
+        }
+    }
+
+    fn remove(&mut self, client: ClientId, surface: WlSurfaceId) {
+        self.decoders.remove(&ClientSurface { client, surface });
+    }
+
+    fn drop_client(&mut self, client: ClientId) {
+        self.decoders.retain(|cs, _| cs.client != client);
+    }
+
+    fn clear(&mut self) {
+        self.decoders.clear();
+    }
+}
+
+#[cfg(not(feature = "av1"))]
+struct VideoDecoderMap;
+
+#[cfg(not(feature = "av1"))]
+impl VideoDecoderMap {
+    fn new() -> Self {
+        Self
+    }
+
+    fn remove(&mut self, _client: ClientId, _surface: WlSurfaceId) {}
+
+    fn drop_client(&mut self, _client: ClientId) {}
+
+    fn clear(&mut self) {}
+}
+
+#[cfg(feature = "av1")]
+#[instrument(
+    skip_all,
+    fields(
+        client = video_frame.client.0,
+        surface = video_frame.surface.0,
+        frame_seq = video_frame.frame_seq,
+        encoded_w = video_frame.encoded_width,
+        encoded_h = video_frame.encoded_height,
+        payload_len = video_frame.payload.len(),
+    ),
+    level = "debug"
+)]
+fn decode_video_frame(
+    video_frame: VideoFrame,
+    prev_buffer: Option<RemoteBuffer>,
+    pool: &mut ShmSlotPool,
+    decompressor: &mut ShardingDecompressor,
+    video_decoders: &mut VideoDecoderMap,
+) -> Result<DecodedFrame> {
+    video_frame.validate().location(loc!())?;
+    let key = ClientSurface {
+        client: video_frame.client,
+        surface: video_frame.surface,
+    };
+    let metadata = video_frame.metadata;
+    let display_w = metadata.width as u32;
+    let display_h = metadata.height as u32;
+
+    let mut buffer = match prev_buffer {
+        Some(mut buffer) if buffer.metadata == metadata => {
+            buffer.state = RemoteBufferState::Prepared;
+            buffer
+        },
+        other => {
+            drop(other);
+            RemoteBuffer::new(metadata, pool).location(loc!())?
+        },
+    };
+
+    let (canvas, canvas_stride) = buffer
+        .canvas(None, &[], pool, decompressor)
+        .location(loc!())?;
+
+    let decode_res = match video_frame.codec {
+        VideoCodec::Av1 => {
+            let needs_new = video_decoders
+                .decoders
+                .get(&key)
+                .is_none_or(|&(ew, eh, _)| {
+                    ew != video_frame.encoded_width || eh != video_frame.encoded_height
+                });
+            if needs_new {
+                let n_threads = default_worker_count().get().min(4) as u32;
+                let decoder = Av1Decoder::new(n_threads).location(loc!())?;
+                video_decoders.decoders.insert(
+                    key,
+                    (
+                        video_frame.encoded_width,
+                        video_frame.encoded_height,
+                        decoder,
+                    ),
+                );
+            }
+            let (_, _, decoder) = video_decoders
+                .decoders
+                .get_mut(&key)
+                .expect("video decoder inserted above");
+            decoder.decode_to_bgra(
+                &video_frame.payload,
+                video_frame.encoded_width,
+                video_frame.encoded_height,
+                video_frame.color_space,
+                canvas,
+                canvas_stride,
+                display_w,
+                display_h,
+            )
+        },
+    };
+    if let Err(err) = decode_res {
+        video_decoders.decoders.remove(&key);
+        return Err(err).location(loc!());
+    }
+
+    Ok(DecodedFrame {
+        buffer,
+        damage: DecodedDamage::full(),
+    })
+}
+
+#[cfg(not(feature = "av1"))]
+#[instrument(
+    skip_all,
+    fields(
+        client = video_frame.client.0,
+        surface = video_frame.surface.0,
+        frame_seq = video_frame.frame_seq,
+        encoded_w = video_frame.encoded_width,
+        encoded_h = video_frame.encoded_height,
+        payload_len = video_frame.payload.len(),
+    ),
+    level = "debug"
+)]
+fn decode_video_frame(
+    video_frame: VideoFrame,
+    _prev_buffer: Option<RemoteBuffer>,
+    _pool: &mut ShmSlotPool,
+    _decompressor: &mut ShardingDecompressor,
+    _video_decoders: &mut VideoDecoderMap,
+) -> Result<DecodedFrame> {
+    video_frame.validate().location(loc!())?;
+    match video_frame.codec {
+        VideoCodec::Av1 => bail!(
+            "Received unexpected AV1 VideoFrame, but this wprsc build does not include the `av1` feature."
+        ),
+    }
+}
+
 #[instrument(skip_all, level = "debug")]
 fn fill_single_pixel_shm_buffer(
     bgra: [u8; 4],
@@ -201,6 +386,7 @@ fn decode_worker_loop(
     mut decompressor: ShardingDecompressor,
     mut tile_cache: filtering::ClientTileCache,
 ) {
+    let mut video_decoders = VideoDecoderMap::new();
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             DecodeCommand::DecodeFrame {
@@ -210,6 +396,8 @@ fn decode_worker_loop(
                 buffer_stream,
                 prev_buffer,
             } => {
+                // Switching back to `speshka` reclaims the per-surface AV1 decoder immediately.
+                video_decoders.remove(client_id, surface_id);
                 let outcome = decode_frame(
                     buffer_stream,
                     prev_buffer,
@@ -238,8 +426,44 @@ fn decode_worker_loop(
                 let outcome = fill_single_pixel_shm_buffer(bgra, format, prev_buffer, &mut pool);
                 let _ = reply_tx.send(outcome);
             },
+            DecodeCommand::DecodeVideoFrame {
+                client_id,
+                surface_id,
+                frame_seq,
+                video_frame,
+                prev_buffer,
+            } => {
+                let outcome = decode_video_frame(
+                    video_frame,
+                    prev_buffer,
+                    &mut pool,
+                    &mut decompressor,
+                    &mut video_decoders,
+                );
+                if result_tx
+                    .send(DecodeResult {
+                        client_id,
+                        surface_id,
+                        frame_seq,
+                        outcome,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            },
+            DecodeCommand::DropVideoDecoder {
+                client_id,
+                surface_id,
+            } => {
+                video_decoders.remove(client_id, surface_id);
+            },
+            DecodeCommand::DropClientVideoDecoders { client_id } => {
+                video_decoders.drop_client(client_id);
+            },
             DecodeCommand::ClearTileCache => {
                 tile_cache.clear_and_trim();
+                video_decoders.clear();
             },
             #[cfg(test)]
             DecodeCommand::Inspect(f) => {
@@ -378,6 +602,59 @@ impl DecodePipeline {
             .recv()
             .map_err(|_| anyhow!("wprsc-decode worker exited before replying"))
             .location(loc!())?
+    }
+
+    pub(crate) fn decode_video_frame(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+        frame_seq: u64,
+        video_frame: VideoFrame,
+        prev_buffer: Option<RemoteBuffer>,
+    ) -> Result<()> {
+        assert!(
+            !self.in_flight,
+            "Cannot dispatch a second decode while one is already in flight.",
+        );
+        self.cmd_tx
+            .as_ref()
+            .context(loc!(), "decode worker command channel closed")?
+            .send(DecodeCommand::DecodeVideoFrame {
+                client_id,
+                surface_id,
+                frame_seq,
+                video_frame,
+                prev_buffer,
+            })
+            .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
+            .location(loc!())?;
+        self.in_flight = true;
+        Ok(())
+    }
+
+    pub(crate) fn drop_video_decoder(
+        &self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    ) -> Result<()> {
+        self.cmd_tx
+            .as_ref()
+            .context(loc!(), "decode worker command channel closed")?
+            .send(DecodeCommand::DropVideoDecoder {
+                client_id,
+                surface_id,
+            })
+            .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
+            .location(loc!())
+    }
+
+    pub(crate) fn drop_client_video_decoders(&self, client_id: ClientId) -> Result<()> {
+        self.cmd_tx
+            .as_ref()
+            .context(loc!(), "decode worker command channel closed")?
+            .send(DecodeCommand::DropClientVideoDecoders { client_id })
+            .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
+            .location(loc!())
     }
 
     pub(crate) fn clear_tile_cache(&self) -> Result<()> {

@@ -245,6 +245,11 @@ impl WprsClientState {
             },
         }
 
+        if buffer_removed || matches!(buffer_assignment, Some(BufferAssignment::SinglePixel(_))) {
+            self.decode_pipeline
+                .drop_video_decoder(client_id, surface_id)
+                .log_and_ignore(loc!());
+        }
         if buffer_removed {
             self.selection
                 .clear_pending_toplevel_drag_attach_for(target);
@@ -341,6 +346,9 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     pub(super) fn handle_surface_destroy(&mut self, surface: ClientSurface) {
+        self.decode_pipeline
+            .drop_video_decoder(surface.client, surface.surface)
+            .log_and_ignore(loc!());
         self.cancel_pointer_gestures_for_surface(surface.client, surface.surface);
         self.on_touch_surface_destroyed(surface.client, surface.surface);
         self.on_tablet_surface_destroyed(surface.client, surface.surface);

@@ -792,6 +792,30 @@ impl ShadowBuffer {
         self.raw_pixels()
     }
 
+    /// Ensures pixel storage is decompressed and sized to `byte_len`,
+    /// invalidating cached quadrant hashes and scroll/bypass metadata so the
+    /// caller can write updated raw pixels directly into the shadow buffer.
+    #[inline]
+    pub fn ensure_raw_mut(
+        &mut self,
+        compressor: &mut ShardingCompressor,
+        byte_len: usize,
+    ) -> &mut [u8] {
+        if self.is_compressed() {
+            self.decompress_cold(compressor);
+        }
+        self.quad_hashes.invalidate_all();
+        self.motion_bypass.reset();
+        self.incompressible = false;
+        let ShadowStorage::Raw(pixels) = &mut self.storage else {
+            unreachable!("decompress_cold always produces Raw storage");
+        };
+        if pixels.len() != byte_len {
+            pixels.resize(byte_len, 0);
+        }
+        pixels
+    }
+
     #[cold]
     #[inline(never)]
     #[instrument(skip_all, level = "debug")]
@@ -4953,5 +4977,40 @@ pub fn prepare_shadow_refresh_frame(
         uncached_metas: Vec::new(),
         affinity: None,
     };
+    (header, prepared)
+}
+
+/// Prepares a full (`incremental = false`) native-resolution frame directly
+/// from an existing [`ShadowBuffer`] in the requested `mode`, used both for
+/// idle video-to-lossless sharp refreshes and seamless active video-to-`speshka`
+/// exits without re-reading `wl_shm`.
+pub fn prepare_shadow_full_frame(
+    shadow: &mut ShadowBuffer,
+    client: ClientId,
+    surface: WlSurfaceId,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    tile_cache: Option<&mut ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+) -> (RawBufferHeader, PreparedFrame) {
+    let width = metadata.width as u32;
+    let height = metadata.height as u32;
+    let mut tile_rects = Vec::new();
+    let mut y = 0u32;
+    while y < height {
+        let h = (height - y).min(TILE_H as u32);
+        let mut x = 0u32;
+        while x < width {
+            let w = (width - x).min(TILE_W as u32);
+            tile_rects.push(TileRect { x, y, w, h });
+            x += w;
+        }
+        y += h;
+    }
+    let (mut header, mut prepared) = prepare_shadow_refresh_frame(
+        shadow, client, surface, metadata, mode, tile_rects, tile_cache, compressor,
+    );
+    header.incremental = false;
+    prepared.incremental = false;
     (header, prepared)
 }
