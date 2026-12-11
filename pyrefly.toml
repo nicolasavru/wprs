@@ -1,0 +1,5 @@
+# Type-check the extensionless `wprs` launcher script and any Python files.
+project-includes = ["wprs", "**/*.py"]
+search-path = ["."]
+python-version = "3.10"
+python-platform = "linux"
