@@ -17,11 +17,12 @@
 //! Detects vertical scrolls, horizontal scrolls, sidebar shifts, 2D diagonal
 //! pans, dragged floating panels, and up to [`MAX_COPY_RECTS`] pairwise-disjoint
 //! pane translations before 2D sub-tile diffing:
-//! - **Fast-path 0**: verifies pixel-space [`TranslationHint`]s in
-//!   sub-microsecond time before falling back to general detection.
-//! - **Tier 0**: compact 16-pixel (`64 B`) activity screen (`272 B` bitmask
-//!   summary) with instant exit on clean frames.
-//! - **Stage 1 (vertical)** & **Stage 2 (horizontal)**: stateless 1 KiB
+//! - **Fast-path 0**: verifies per-surface `last_copy_rects` (exact, drag
+//!   continuation, nearby 1D smooth-scroll deltas) or pixel-space
+//!   [`TranslationHint`]s in sub-microsecond time.
+//! - **Tier 0**: stack-probe-free 16-pixel (`64 B`) SIMD activity screen
+//!   (`272 B` bitmask summary) with instant exit on clean frames.
+//! - **Stage 1 (vertical)** & **Stage 2 (horizontal)**: stateless SIMD / 1 KiB
 //!   single-row rulers with dominant-pane early exit (`>= 65%` band footprint).
 //! - **Stage 3 (2D diagonal / dragged panels)**: hint-gated 8 KiB L1d-resident
 //!   2D ruler paired with unified 2D Kadane + 1 px refinement + 16x16 verify.
@@ -34,6 +35,11 @@ use std::sync::atomic::Ordering;
 use tracing::instrument;
 
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::RowDiffKernel;
+use crate::filtering::RowKernel;
+use crate::filtering::arch;
+use crate::filtering::arch::UnsafeWithRowKernel;
+use crate::filtering::arch::WithRowKernel;
 use crate::filtering::view::DisjointImageMut;
 use crate::filtering::view::ImagePointer;
 use crate::filtering::view::SyncConstBuf;
@@ -75,6 +81,8 @@ const X_BLOCK_W: usize = 16;
 const STACK_SCORE_CAP: usize = 512;
 
 const PARALLEL_SCROLL_MIN_BYTES: usize = 512 * 1024;
+const STREAM_SCROLL_MIN_BYTES: usize = 12 * 1024 * 1024;
+const STREAM_OVERLAP_MIN_REUSE_BYTES: usize = 512 * 1024;
 const MIN_VERTICAL_STRIPE_BYTES: usize = 512;
 
 /// Pure-pixel-space advisory translation hint for incremental copy-rect
@@ -152,9 +160,9 @@ impl LastCopyRects {
     }
 }
 
-/// Compact `272 B` Tier-0 activity summary passed from the Tier-0 activity
-/// screen into the out-of-line multi-stage detector.
-struct Tier0Grid {
+/// Compact `272 B` Tier-0 activity summary passed from the stack-probe-free
+/// Tier-0 SIMD loop into the out-of-line multi-stage detector.
+pub(crate) struct Tier0Grid {
     n_strips: u32,
     n_rows: u32,
     step_y: u32,
@@ -396,8 +404,8 @@ impl ExcludedRects {
 }
 
 /// 16 distinct odd 32-bit lane multipliers (MSB set) for 16-pixel (`64 B`)
-/// strip hashing.
-const STRIP_HASH_MULS: [u32; STRIP_W] = [
+/// strip hashing across scalar and SIMD tiers.
+pub(crate) const STRIP_HASH_MULS: [u32; STRIP_W] = [
     0x9E37_79B1,
     0x85EB_CA77,
     0xC2B2_AE3D,
@@ -420,153 +428,11 @@ const HASH_MUL1: u64 = 0x517c_c1b7_2722_0a95;
 const HASH_MUL2: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// Finalizes the two folded 64-bit strip hash lanes `(x0, x1)` into a 64-bit
-/// row hash.
+/// row hash shared identically across scalar and SIMD tiers.
 #[inline(always)]
-fn finalize_strip_hash(x0: u64, x1: u64) -> u64 {
+pub(crate) fn finalize_strip_hash(x0: u64, x1: u64) -> u64 {
     let h = (x0.wrapping_mul(HASH_MUL1) ^ x1.rotate_left(29)).wrapping_mul(HASH_MUL2);
     h ^ (h >> 32)
-}
-
-#[inline(always)]
-fn hash_strip_words(p: &[u32; STRIP_W]) -> u64 {
-    let m = &STRIP_HASH_MULS;
-    let mut t = [0u64; 4];
-    for (l, slot) in t.iter_mut().enumerate() {
-        let a0 = u64::from(p[2 * l]).wrapping_mul(u64::from(m[2 * l]));
-        let a1 = u64::from(p[2 * l + 1]).wrapping_mul(u64::from(m[2 * l + 1]));
-        let b0 = u64::from(p[8 + 2 * l]).wrapping_mul(u64::from(m[8 + 2 * l]));
-        let b1 = u64::from(p[8 + 2 * l + 1]).wrapping_mul(u64::from(m[8 + 2 * l + 1]));
-        *slot = (a0 ^ b0).wrapping_add(a1 ^ b1);
-    }
-    finalize_strip_hash(t[0] ^ t[2], t[1] ^ t[3])
-}
-
-/// Checks whether a 16-pixel strip changed relative to `prev` and, if so,
-/// whether the current strip is non-uniform (`Some(non_uniform)`).
-///
-/// # Safety
-/// Caller must ensure both `curr` and `prev` are readable for `STRIP_W`
-/// consecutive `Vec4u8` pixels.
-#[inline(always)]
-unsafe fn probe_strip_activity<const HAS_ALPHA: bool>(
-    curr: *const Vec4u8,
-    prev: *const Vec4u8,
-) -> Option<bool> {
-    let mask = if HAS_ALPHA { u32::MAX } else { 0x00FF_FFFF };
-    let mut c_words = [0u32; STRIP_W];
-    let mut changed_diff = 0u32;
-    for (i, slot) in c_words.iter_mut().enumerate() {
-        // SAFETY: Caller guarantees `curr` and `prev` are readable for 16 pixels.
-        let (cpx, ppx) = unsafe { (curr.add(i).read(), prev.add(i).read()) };
-        let cw = u32::from_le_bytes([cpx.0, cpx.1, cpx.2, cpx.3]) & mask;
-        let pw = u32::from_le_bytes([ppx.0, ppx.1, ppx.2, ppx.3]) & mask;
-        *slot = cw;
-        changed_diff |= cw ^ pw;
-    }
-    if changed_diff == 0 {
-        return None;
-    }
-    let c0 = c_words[0];
-    let mut uniform_diff = 0u32;
-    for &cw in &c_words[1..] {
-        uniform_diff |= cw ^ c0;
-    }
-    Some(uniform_diff != 0)
-}
-
-/// Probes a 16-pixel `curr` strip against `prev`, returning `(changed, hash)`
-/// where `hash` is `Some` iff the strip changed and is non-uniform.
-///
-/// # Safety
-/// Caller must ensure both `curr` and `prev` are readable for `STRIP_W`
-/// consecutive `Vec4u8` pixels.
-#[inline(always)]
-unsafe fn probe_curr_strip_hash<const HAS_ALPHA: bool>(
-    curr: *const Vec4u8,
-    prev: *const Vec4u8,
-) -> (bool, Option<u64>) {
-    let mask = if HAS_ALPHA { u32::MAX } else { 0x00FF_FFFF };
-    let mut c_words = [0u32; STRIP_W];
-    let mut changed_diff = 0u32;
-    for (i, slot) in c_words.iter_mut().enumerate() {
-        // SAFETY: Caller guarantees `curr` and `prev` are readable for 16 pixels.
-        let (cpx, ppx) = unsafe { (curr.add(i).read(), prev.add(i).read()) };
-        let cw = u32::from_le_bytes([cpx.0, cpx.1, cpx.2, cpx.3]) & mask;
-        let pw = u32::from_le_bytes([ppx.0, ppx.1, ppx.2, ppx.3]) & mask;
-        *slot = cw;
-        changed_diff |= cw ^ pw;
-    }
-    if changed_diff == 0 {
-        return (false, None);
-    }
-    let c0 = c_words[0];
-    let mut uniform_diff = 0u32;
-    for &cw in &c_words[1..] {
-        uniform_diff |= cw ^ c0;
-    }
-    if uniform_diff == 0 {
-        return (true, None);
-    }
-    (true, Some(hash_strip_words(&c_words)))
-}
-
-/// Hashes a 16-pixel `prev` strip, returning `None` if all 16 pixels are equal.
-///
-/// # Safety
-/// Caller must ensure `prev` is readable for `STRIP_W` consecutive `Vec4u8`
-/// pixels.
-#[inline(always)]
-unsafe fn hash_prev_strip_non_uniform<const HAS_ALPHA: bool>(prev: *const Vec4u8) -> Option<u64> {
-    let mask = if HAS_ALPHA { u32::MAX } else { 0x00FF_FFFF };
-    let mut p_words = [0u32; STRIP_W];
-    for (i, slot) in p_words.iter_mut().enumerate() {
-        // SAFETY: Caller guarantees `prev` is readable for 16 pixels.
-        let ppx = unsafe { prev.add(i).read() };
-        *slot = u32::from_le_bytes([ppx.0, ppx.1, ppx.2, ppx.3]) & mask;
-    }
-    let p0 = p_words[0];
-    let mut uniform_diff = 0u32;
-    for &pw in &p_words[1..] {
-        uniform_diff |= pw ^ p0;
-    }
-    (uniform_diff != 0).then(|| hash_strip_words(&p_words))
-}
-
-/// Scores a 16-pixel strip on a candidate row (`+3` moved match, `0` neutral
-/// unchanged match, `-4` mismatch).
-///
-/// # Safety
-/// Caller must ensure `curr`, `prev_src`, and `prev_dst` are each readable for
-/// `STRIP_W` consecutive `Vec4u8` pixels.
-#[inline(always)]
-unsafe fn score_strip_row<const HAS_ALPHA: bool>(
-    curr: *const Vec4u8,
-    prev_src: *const Vec4u8,
-    prev_dst: *const Vec4u8,
-) -> i32 {
-    let mask = if HAS_ALPHA { u32::MAX } else { 0x00FF_FFFF };
-    let mut ok = 0usize;
-    let mut moved = 0usize;
-    for i in 0..STRIP_W {
-        // SAFETY: Caller guarantees `curr`, `prev_src`, `prev_dst` are readable for 16 pixels.
-        let (cpx, pspx) = unsafe { (curr.add(i).read(), prev_src.add(i).read()) };
-        let c = u32::from_le_bytes([cpx.0, cpx.1, cpx.2, cpx.3]) & mask;
-        let ps = u32::from_le_bytes([pspx.0, pspx.1, pspx.2, pspx.3]) & mask;
-        if c == ps {
-            ok += 1;
-            // SAFETY: Caller guarantees `prev_dst` is readable for 16 pixels.
-            let p0px = unsafe { prev_dst.add(i).read() };
-            let p0 = u32::from_le_bytes([p0px.0, p0px.1, p0px.2, p0px.3]) & mask;
-            if c != p0 {
-                moved += 1;
-            }
-        }
-    }
-    if ok * 4 >= STRIP_W * 3 {
-        if moved > 0 { 3 } else { 0 }
-    } else {
-        -4
-    }
 }
 
 /// Applies a validated [`CopyRect`] in place on a pixel buffer of `stride`
@@ -639,7 +505,7 @@ fn copy_row_plan(
 /// non-overlapping (with inter-row order safe for any aliasing between `src`
 /// and `dst`).
 #[inline(never)]
-unsafe fn copy_strided_rows_temporal(
+pub(super) unsafe fn copy_strided_rows_temporal(
     mut src: *const u8,
     mut dst: *mut u8,
     rows: usize,
@@ -659,15 +525,103 @@ unsafe fn copy_strided_rows_temporal(
     }
 }
 
+/// Copies `rows` strided rows of `row_len` bytes from `src` to `dst`, advancing
+/// pointers by `step` bytes per row, using non-temporal streaming stores and a
+/// single trailing [`RowDiffKernel::fence_stream`].
+///
+/// # Safety
+/// Caller must uphold [`copy_strided_rows_temporal`] invariants.
+#[inline(always)]
+unsafe fn copy_strided_rows_stream_with<K: RowDiffKernel>(
+    kernel: K,
+    mut src: *const u8,
+    mut dst: *mut u8,
+    rows: usize,
+    row_len: usize,
+    step: isize,
+) {
+    if rows == 0 || row_len == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees bounds and non-overlapping per-row copies.
+    unsafe {
+        for _ in 0..rows {
+            kernel.copy_bytes_stream(src, dst, row_len);
+            src = src.wrapping_offset(step);
+            dst = dst.wrapping_offset(step);
+        }
+    }
+    kernel.fence_stream();
+}
+
+struct CopyStridedRowsStream {
+    src: *const u8,
+    dst: *mut u8,
+    rows: usize,
+    row_len: usize,
+    step: isize,
+}
+
+impl UnsafeWithRowKernel for CopyStridedRowsStream {
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        if K::STREAM_ALIGN == 1 {
+            // SAFETY: Caller upholds `copy_strided_rows_temporal` invariants.
+            unsafe {
+                copy_strided_rows_temporal(self.src, self.dst, self.rows, self.row_len, self.step);
+            }
+        } else {
+            // SAFETY: Caller upholds `copy_strided_rows_stream_with` invariants.
+            unsafe {
+                copy_strided_rows_stream_with(
+                    kernel,
+                    self.src,
+                    self.dst,
+                    self.rows,
+                    self.row_len,
+                    self.step,
+                );
+            }
+        }
+    }
+}
+
+/// Dispatches [`copy_strided_rows_stream_with`] out-of-line on `tier`.
+///
+/// # Safety
+/// Caller must uphold [`copy_strided_rows_temporal`] invariants.
+#[inline(always)]
+unsafe fn copy_strided_rows_stream(
+    tier: arch::Tier,
+    src: *const u8,
+    dst: *mut u8,
+    rows: usize,
+    row_len: usize,
+    step: isize,
+) {
+    // SAFETY: Caller upholds `copy_strided_rows_temporal` invariants.
+    unsafe {
+        tier.dispatch_unsafe_out_of_line(CopyStridedRowsStream {
+            src,
+            dst,
+            rows,
+            row_len,
+            step,
+        });
+    }
+}
+
 /// Copies `copy_h` rows of `row_bytes` from `(src_x, src_y0)` in `src_base` to
-/// `(dst_x, dst_y0)` in `dst_base`.
+/// `(dst_x, dst_y0)` in `dst_base`, dispatching to streaming or temporal copy.
 ///
 /// # Safety
 /// Caller must uphold [`copy_strided_rows_temporal`] invariants, and when
 /// `disjoint` is `true`, the full `src` and `dst` rectangles must not overlap.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-unsafe fn copy_rect_rows(
+pub(super) unsafe fn copy_rect_rows(
     src_base: *const u8,
     dst_base: *mut u8,
     stride: usize,
@@ -679,6 +633,8 @@ unsafe fn copy_rect_rows(
     copy_h: usize,
     rev: bool,
     disjoint: bool,
+    tier: arch::Tier,
+    use_stream: bool,
 ) {
     if copy_h == 0 || row_bytes == 0 {
         return;
@@ -690,7 +646,11 @@ unsafe fn copy_rect_rows(
     unsafe {
         let s = src_base.add(first_src_row * stride + src_x);
         let d = dst_base.add(first_dst_row * stride + dst_x);
-        copy_strided_rows_temporal(s, d, rows, row_len, step);
+        if use_stream {
+            copy_strided_rows_stream(tier, s, d, rows, row_len, step);
+        } else {
+            copy_strided_rows_temporal(s, d, rows, row_len, step);
+        }
     }
 }
 
@@ -705,6 +665,8 @@ struct BlitSpec<'a> {
     src_y0: usize,
     dst_y0: usize,
     copy_h: usize,
+    tier: arch::Tier,
+    use_stream: bool,
 }
 
 impl BlitSpec<'_> {
@@ -734,6 +696,8 @@ impl BlitSpec<'_> {
                 rows,
                 rev,
                 disjoint,
+                self.tier,
+                self.use_stream,
             );
         }
     }
@@ -866,13 +830,15 @@ fn run_blit_worker(spec: &BlitSpec<'_>, work: &BlitWork<'_>, next: &AtomicUsize)
     }
 }
 
-/// Applies a validated [`CopyRect`] in place using `pool` via a shared
-/// non-generic worker body.
-fn apply_copy_rect_in_place_pool<S: Send + 'static>(
+/// Applies a validated [`CopyRect`] in place using `pool`, `tier`, and optional
+/// non-temporal streaming stores via a single shared non-generic worker body.
+pub(super) fn apply_copy_rect_in_place_pool_with<S: Send + 'static>(
     buf: &mut [u8],
     stride: usize,
     cr: CopyRect,
     pool: &mut WorkerPool<S>,
+    tier: arch::Tier,
+    stream: bool,
 ) {
     let (src_x, dst_x, row_bytes) = (
         cr.src_x as usize * 4,
@@ -907,6 +873,8 @@ fn apply_copy_rect_in_place_pool<S: Send + 'static>(
         src_y0,
         dst_y0,
         copy_h,
+        tier,
+        use_stream: stream && tier.stream_align() > 1,
     };
     let run = |pool: &mut WorkerPool<S>, n_tasks: usize, work: BlitWork<'_>| {
         let next = AtomicUsize::new(0);
@@ -1009,6 +977,8 @@ fn run_full_copy_worker(
     dst: DisjointImageMut<'_, u8>,
     byte_len: usize,
     n_bands: usize,
+    tier: arch::Tier,
+    use_stream: bool,
     next: &AtomicUsize,
 ) {
     while let Some(b) = claim_next(next, n_bands) {
@@ -1023,9 +993,16 @@ fn run_full_copy_worker(
             (((b + 1) * byte_len) / n_bands) & !63
         };
         if end > start {
+            let len = end - start;
             // SAFETY: Disjoint `[start, end)` ranges within `src` and `dst`.
             unsafe {
-                ptr::copy_nonoverlapping(src.add(start), dst.row_ptr(0, start), end - start);
+                let s = src.add(start);
+                let d = dst.row_ptr(0, start);
+                if use_stream {
+                    copy_strided_rows_stream(tier, s, d, 1, len, 0);
+                } else {
+                    ptr::copy_nonoverlapping(s, d, len);
+                }
             }
         }
     }
@@ -1041,6 +1018,8 @@ fn run_rects_copy_worker(
     min_y: usize,
     span_h: usize,
     n_bands: usize,
+    tier: arch::Tier,
+    use_stream: bool,
     next: &AtomicUsize,
 ) {
     while let Some(b) = claim_next(next, n_bands) {
@@ -1072,6 +1051,8 @@ fn run_rects_copy_worker(
                     ry1 - ry0,
                     false,
                     true,
+                    tier,
+                    use_stream,
                 );
             }
         }
@@ -1080,30 +1061,49 @@ fn run_rects_copy_worker(
 
 /// Copies `region` directly from `src` into disjoint `dst` across `pool`,
 /// returning total bytes copied.
-fn copy_frame_region_pool<S: Send + 'static>(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn copy_frame_region_pool_with<S: Send + 'static>(
     src: &[u8],
     dst: &mut [u8],
     byte_len: usize,
     stride: usize,
     region: SlotCopyRegion<'_>,
     pool: &mut WorkerPool<S>,
+    tier: arch::Tier,
+    allow_stream: bool,
 ) -> usize {
     let n_threads = pool.parallelism();
+    let can_stream = allow_stream && tier.stream_align() > 1;
     match region {
         SlotCopyRegion::Full => {
             assert!(byte_len <= src.len() && byte_len <= dst.len());
             if byte_len == 0 {
                 return 0;
             }
+            let use_stream = can_stream && byte_len >= STREAM_SCROLL_MIN_BYTES;
             if n_threads <= 1 || byte_len < PARALLEL_SCROLL_MIN_BYTES {
-                dst[..byte_len].copy_from_slice(&src[..byte_len]);
+                if use_stream {
+                    // SAFETY: Bounds asserted above; `src` and `dst` are distinct slices.
+                    unsafe {
+                        copy_strided_rows_stream(
+                            tier,
+                            src.as_ptr(),
+                            dst.as_mut_ptr(),
+                            1,
+                            byte_len,
+                            0,
+                        );
+                    }
+                } else {
+                    dst[..byte_len].copy_from_slice(&src[..byte_len]);
+                }
             } else {
                 let n_bands = (n_threads * 4).min(byte_len / (64 * 1024)).max(1);
                 let src_p = SyncConstBuf::from_slice(src);
                 let dst_p = DisjointImageMut::from_slice(dst, 1);
                 let next = AtomicUsize::new(0);
                 pool.execute(n_threads.min(n_bands), |_| {
-                    run_full_copy_worker(src_p, dst_p, byte_len, n_bands, &next);
+                    run_full_copy_worker(src_p, dst_p, byte_len, n_bands, tier, use_stream, &next);
                 });
             }
             byte_len
@@ -1133,6 +1133,7 @@ fn copy_frame_region_pool<S: Send + 'static>(
             if total_bytes == 0 {
                 return 0;
             }
+            let use_stream = can_stream && total_bytes >= STREAM_SCROLL_MIN_BYTES;
             let span_h = max_y - min_y;
             if n_threads <= 1 || total_bytes < PARALLEL_SCROLL_MIN_BYTES || span_h <= 1 {
                 for &rect in rects {
@@ -1157,6 +1158,8 @@ fn copy_frame_region_pool<S: Send + 'static>(
                             h,
                             false,
                             true,
+                            tier,
+                            use_stream,
                         );
                     }
                 }
@@ -1167,7 +1170,8 @@ fn copy_frame_region_pool<S: Send + 'static>(
                 let next = AtomicUsize::new(0);
                 pool.execute(n_threads.min(n_bands), |_| {
                     run_rects_copy_worker(
-                        src_p, dst_p, stride, rects, min_y, span_h, n_bands, &next,
+                        src_p, dst_p, stride, rects, min_y, span_h, n_bands, tier, use_stream,
+                        &next,
                     );
                 });
             }
@@ -1196,6 +1200,7 @@ fn copy_frame_region_pool<S: Send + 'static>(
             if total_bytes == 0 {
                 return 0;
             }
+            let use_stream = can_stream && total_bytes >= STREAM_SCROLL_MIN_BYTES;
             let src_buf = SyncConstBuf::from_slice(src);
             let dst_buf = DisjointImageMut::from_slice(dst, stride);
             for &cr in copy_rects {
@@ -1219,6 +1224,8 @@ fn copy_frame_region_pool<S: Send + 'static>(
                     src_y0,
                     dst_y0,
                     copy_h,
+                    tier,
+                    use_stream,
                 };
                 if n_threads > 1 && copy_bytes >= PARALLEL_SCROLL_MIN_BYTES && copy_h > 1 {
                     let n_bands = (n_threads * 4).min(copy_h);
@@ -1238,7 +1245,8 @@ fn copy_frame_region_pool<S: Send + 'static>(
 }
 
 /// Copies `region` directly from `src` into disjoint `dst`, parallelizing
-/// medium/large copies across `decompressor`'s worker pool.
+/// medium/large copies across `decompressor`'s worker pool with gated
+/// non-temporal streaming stores.
 #[instrument(skip_all, level = "debug")]
 pub fn copy_frame_region_parallel(
     src: &[u8],
@@ -1248,7 +1256,42 @@ pub fn copy_frame_region_parallel(
     region: SlotCopyRegion<'_>,
     decompressor: &mut ShardingDecompressor,
 ) -> usize {
-    copy_frame_region_pool(src, dst, byte_len, stride, region, &mut decompressor.pool)
+    copy_frame_region_pool_with(
+        src,
+        dst,
+        byte_len,
+        stride,
+        region,
+        &mut decompressor.pool,
+        arch::Tier::detect(),
+        true,
+    )
+}
+
+#[inline]
+fn should_stream_copy_rect(cr: CopyRect, n_threads: usize) -> bool {
+    let (row_bytes, copy_h) = (cr.w as usize * 4, cr.h as usize);
+    let copy_bytes = copy_h.saturating_mul(row_bytes);
+    if copy_bytes < STREAM_SCROLL_MIN_BYTES {
+        return false;
+    }
+    if !cr.src_rect().overlaps(cr.dst_rect()) {
+        return true;
+    }
+    if cr.src_y == cr.dst_y {
+        return false;
+    }
+    let shift_y = cr.dst_y.abs_diff(cr.src_y) as usize;
+    let stripe_bytes = if cr.src_x != cr.dst_x
+        || n_threads <= 1
+        || copy_bytes < PARALLEL_SCROLL_MIN_BYTES
+        || row_bytes < MIN_VERTICAL_STRIPE_BYTES * 2
+    {
+        row_bytes
+    } else {
+        row_bytes / n_threads.min(row_bytes / MIN_VERTICAL_STRIPE_BYTES).max(1)
+    };
+    shift_y.saturating_mul(stripe_bytes) >= STREAM_OVERLAP_MIN_REUSE_BYTES
 }
 
 #[inline(never)]
@@ -1257,14 +1300,30 @@ pub(super) fn apply_copy_rects_in_place_pool<S: Send + 'static>(
     stride: usize,
     copy_rects: &[CopyRect],
     pool: &mut WorkerPool<S>,
+    tier: arch::Tier,
+    allow_stream: bool,
 ) {
+    let n_threads = pool.parallelism();
     for &cr in copy_rects {
-        apply_copy_rect_in_place_pool(buf, stride, cr, pool);
+        let stream = allow_stream && should_stream_copy_rect(cr, n_threads);
+        apply_copy_rect_in_place_pool_with(buf, stride, cr, pool, tier, stream);
     }
 }
 
+#[cfg(test)]
+pub(super) fn apply_copy_rect_in_place_parallel_with(
+    buf: &mut [u8],
+    stride: usize,
+    cr: CopyRect,
+    decompressor: &mut ShardingDecompressor,
+    tier: arch::Tier,
+    use_stream: bool,
+) {
+    apply_copy_rect_in_place_pool_with(buf, stride, cr, &mut decompressor.pool, tier, use_stream);
+}
+
 /// Applies a single validated [`CopyRect`] in place using `decompressor`'s
-/// worker pool.
+/// worker pool and adaptive non-temporal streaming stores.
 pub fn apply_copy_rect_in_place_parallel(
     buf: &mut [u8],
     stride: usize,
@@ -1275,7 +1334,8 @@ pub fn apply_copy_rect_in_place_parallel(
 }
 
 /// Applies validated pairwise-footprint-disjoint [`CopyRect`]s in place,
-/// parallelizing large blits across `decompressor`'s worker pool.
+/// parallelizing large blits across `decompressor`'s worker pool with gated
+/// non-temporal streaming stores on large `wl_shm` payloads.
 #[instrument(skip_all, level = "debug")]
 pub fn apply_copy_rects_in_place_parallel(
     buf: &mut [u8],
@@ -1283,7 +1343,14 @@ pub fn apply_copy_rects_in_place_parallel(
     copy_rects: &[CopyRect],
     decompressor: &mut ShardingDecompressor,
 ) {
-    apply_copy_rects_in_place_pool(buf, stride, copy_rects, &mut decompressor.pool);
+    apply_copy_rects_in_place_pool(
+        buf,
+        stride,
+        copy_rects,
+        &mut decompressor.pool,
+        arch::Tier::detect(),
+        true,
+    );
 }
 
 #[inline(always)]
@@ -2049,9 +2116,10 @@ fn pick_two_strips(
     Some((first, second))
 }
 
-/// Coarse vertical seed on strip `seed_sx` for Stage 1 round 0.
+/// SIMD coarse vertical seed on strip `seed_sx` for Stage 1 round 0.
 #[inline(always)]
-fn vertical_seed<const HAS_ALPHA: bool>(
+fn simd_vertical_seed<K: RowDiffKernel, const HAS_ALPHA: bool>(
+    kernel: K,
     view: FrameView<'_>,
     band_y0: usize,
     band_y1: usize,
@@ -2084,7 +2152,7 @@ fn vertical_seed<const HAS_ALPHA: bool>(
         let prev_src = view.prev_strip_ptr(src_y, seed_sx);
         let prev_dst = view.prev_strip_ptr(dst_y, seed_sx);
         // SAFETY: `strip_ptr` and `prev_strip_ptr` validated `STRIP_W == 16` readable pixels.
-        *slot = unsafe { score_strip_row::<HAS_ALPHA>(curr_strip, prev_src, prev_dst) };
+        *slot = unsafe { kernel.score_strip_row::<HAS_ALPHA>(curr_strip, prev_src, prev_dst) };
     }
     let (i0, i1) = kadane_best_range(scores)?;
     Some((
@@ -2093,11 +2161,12 @@ fn vertical_seed<const HAS_ALPHA: bool>(
     ))
 }
 
-/// Unified Stage 1 (vertical `dx == 0, dy != 0`): stateless 7-row burst ruler
-/// for both round 0 and disjoint multi-pane vertical follow-up rounds.
+/// Unified Stage 1 (vertical `dx == 0, dy != 0`): stateless SIMD 7-row burst
+/// ruler for both round 0 and disjoint multi-pane vertical follow-up rounds.
 /// Returns `true` on dominant vertical scroll (`>= 65%` band footprint).
 #[inline(always)]
-fn stage1_vertical<const HAS_ALPHA: bool>(
+fn stage1_vertical<K: RowDiffKernel, const HAS_ALPHA: bool>(
+    kernel: K,
     view: FrameView<'_>,
     band_y0: usize,
     band_y1: usize,
@@ -2159,8 +2228,9 @@ fn stage1_vertical<const HAS_ALPHA: bool>(
                     let curr_strip = view.curr.strip_ptr(ry, sx);
                     let prev_strip = view.prev_strip_ptr(ry, sx);
                     // SAFETY: `strip_ptr` and `prev_strip_ptr` validated `STRIP_W == 16` readable pixels.
-                    let (changed, hash_opt) =
-                        unsafe { probe_curr_strip_hash::<HAS_ALPHA>(curr_strip, prev_strip) };
+                    let (changed, hash_opt) = unsafe {
+                        kernel.probe_curr_strip_hash::<HAS_ALPHA>(curr_strip, prev_strip)
+                    };
                     if changed {
                         curr_min_y = curr_min_y.min(ry);
                         curr_max_y = curr_max_y.max(ry);
@@ -2187,7 +2257,8 @@ fn stage1_vertical<const HAS_ALPHA: bool>(
                 if is_round0 || !excluded.contains_pt(sx, yp) {
                     let prev_strip = view.prev_strip_ptr(yp, sx);
                     // SAFETY: `prev_strip_ptr` validated `STRIP_W == 16` readable pixels.
-                    if let Some(h) = unsafe { hash_prev_strip_non_uniform::<HAS_ALPHA>(prev_strip) }
+                    if let Some(h) =
+                        unsafe { kernel.hash_prev_strip_non_uniform::<HAS_ALPHA>(prev_strip) }
                         && let Some(y_off) = table.lookup_unique(h)
                     {
                         let yc = band_y0 + usize::from(y_off);
@@ -2203,20 +2274,19 @@ fn stage1_vertical<const HAS_ALPHA: bool>(
             let (top, n_top) = votes.top_two(MIN_VOTES);
             if is_round0 {
                 for cand in &top[..n_top] {
-                    if let Some(seed) =
-                        vertical_seed::<HAS_ALPHA>(view, band_y0, band_y1, sx, cand.dy)
-                        && let Some(cr) = expand_and_verify_copy_rect(
-                            view,
-                            band_y0,
-                            band_y1,
-                            sx,
-                            cand.seed_y as usize,
-                            0,
-                            cand.dy,
-                            excluded,
-                            Some(seed),
-                        )
-                        && found.is_none_or(|b| cr.area() > b.area())
+                    if let Some(seed) = simd_vertical_seed::<K, HAS_ALPHA>(
+                        kernel, view, band_y0, band_y1, sx, cand.dy,
+                    ) && let Some(cr) = expand_and_verify_copy_rect(
+                        view,
+                        band_y0,
+                        band_y1,
+                        sx,
+                        cand.seed_y as usize,
+                        0,
+                        cand.dy,
+                        excluded,
+                        Some(seed),
+                    ) && found.is_none_or(|b| cr.area() > b.area())
                     {
                         found = Some(cr);
                     }
@@ -2597,8 +2667,10 @@ fn detect_stages_2_and_3(
 
 /// Out-of-line multi-stage detector invoked ONLY after Tier 0 detects at least
 /// one changed probe strip in `[band_y0, band_y1)`.
-#[inline(never)]
-fn detect_copy_rects_after_tier0<const HAS_ALPHA: bool>(
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn detect_copy_rects_after_tier0_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
+    kernel: K,
     curr: ImagePointer<'_, Vec4u8>,
     prev: &[Vec4u8],
     band_y0: usize,
@@ -2609,16 +2681,19 @@ fn detect_copy_rects_after_tier0<const HAS_ALPHA: bool>(
 ) {
     let view = FrameView::new(curr, prev, HAS_ALPHA);
     let mut excluded = ExcludedRects::from_copy_rects(out);
-    let dominant = stage1_vertical::<HAS_ALPHA>(view, band_y0, band_y1, grid, out, &mut excluded);
+    let dominant =
+        stage1_vertical::<K, HAS_ALPHA>(kernel, view, band_y0, band_y1, grid, out, &mut excluded);
     if !dominant {
         detect_stages_2_and_3(view, band_y0, band_y1, grid, hints, out, &mut excluded);
     }
 }
 
 /// Detects profitable 2D [`CopyRect`]s within `[band_y0, band_y1)`, keeping the
-/// Tier-0 clean-frame fast path compact (`272 B` grid) before handing off to
-/// [`detect_copy_rects_after_tier0`].
-fn detect_copy_rects_in_band<const HAS_ALPHA: bool>(
+/// Tier-0 clean-frame fast path compact (`272 B` grid, zero stack probes) before
+/// handing off to [`RowDiffKernel::detect_copy_rects_after_tier0`].
+#[inline(always)]
+fn detect_copy_rects_in_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
+    kernel: K,
     curr: ImagePointer<'_, Vec4u8>,
     prev: &[Vec4u8],
     band_y0: usize,
@@ -2666,7 +2741,7 @@ fn detect_copy_rects_in_band<const HAS_ALPHA: bool>(
             let off_x = si * STRIP_STEP_X;
             // SAFETY: `STRIP_START_X + off_x + STRIP_W <= width <= stride_px`.
             if let Some(non_uniform) = unsafe {
-                probe_strip_activity::<HAS_ALPHA>(row_curr.add(off_x), row_prev.add(off_x))
+                kernel.probe_strip_activity::<HAS_ALPHA>(row_curr.add(off_x), row_prev.add(off_x))
             } {
                 let bit = 1u32 << si;
                 row_cm |= bit;
@@ -2690,7 +2765,35 @@ fn detect_copy_rects_in_band<const HAS_ALPHA: bool>(
         return;
     }
 
-    detect_copy_rects_after_tier0::<HAS_ALPHA>(curr, prev, band_y0, band_y1, &grid, hints, out);
+    kernel.detect_copy_rects_after_tier0::<HAS_ALPHA>(
+        curr, prev, band_y0, band_y1, &grid, hints, out,
+    );
+}
+
+struct DetectCopyRectsInBand<'a, const HAS_ALPHA: bool> {
+    curr: ImagePointer<'a, Vec4u8>,
+    prev: &'a [Vec4u8],
+    band_y0: usize,
+    band_y1: usize,
+    hints: &'a FrameHints,
+    out: &'a mut Vec<CopyRect>,
+}
+
+impl<const HAS_ALPHA: bool> WithRowKernel for DetectCopyRectsInBand<'_, HAS_ALPHA> {
+    type Output = ();
+
+    #[inline(always)]
+    fn call<K: RowKernel>(self, kernel: K) {
+        detect_copy_rects_in_band_with::<K, HAS_ALPHA>(
+            kernel,
+            self.curr,
+            self.prev,
+            self.band_y0,
+            self.band_y1,
+            self.hints,
+            self.out,
+        );
+    }
 }
 
 #[inline]
@@ -2972,16 +3075,17 @@ fn try_translation_hint(
     false
 }
 
-/// Detects profitable 2D copy-rect blits using optional per-surface
-/// `last_copy_rects` memory and advisory `hints`.
+/// Detects profitable 2D copy-rect blits using an explicit SIMD `tier`,
+/// optional per-surface `last_copy_rects` memory, and advisory `hints`.
 #[inline(never)]
-pub(super) fn detect_copy_rects_with_last_and_hints(
+pub(super) fn detect_copy_rects_with_last_hints_and_tier(
     curr: BufferPointer<u8>,
     prev_shadow: &[u8],
     metadata: BufferMetadata,
     bands: Option<&[RowBand]>,
     last_copy_rects: Option<&LastCopyRects>,
     hints: FrameHints,
+    tier: arch::Tier,
 ) -> Vec<CopyRect> {
     let Some(byte_len) = metadata.validate().ok().and_then(|p| p.checked_mul(4)) else {
         return Vec::new();
@@ -3028,9 +3132,23 @@ pub(super) fn detect_copy_rects_with_last_and_hints(
                 continue;
             }
             if has_alpha {
-                detect_copy_rects_in_band::<true>(curr_img, prev, y0, y1, &hints, &mut copy_rects);
+                tier.dispatch_out_of_line(DetectCopyRectsInBand::<true> {
+                    curr: curr_img,
+                    prev,
+                    band_y0: y0,
+                    band_y1: y1,
+                    hints: &hints,
+                    out: &mut copy_rects,
+                });
             } else {
-                detect_copy_rects_in_band::<false>(curr_img, prev, y0, y1, &hints, &mut copy_rects);
+                tier.dispatch_out_of_line(DetectCopyRectsInBand::<false> {
+                    curr: curr_img,
+                    prev,
+                    band_y0: y0,
+                    band_y1: y1,
+                    hints: &hints,
+                    out: &mut copy_rects,
+                });
             }
             if copy_rects.len() >= MAX_COPY_RECTS {
                 break;
@@ -3043,6 +3161,48 @@ pub(super) fn detect_copy_rects_with_last_and_hints(
         "detector emitted invalid CopyRects: {copy_rects:?}"
     );
     copy_rects
+}
+
+#[cfg(all(test, not(miri)))]
+pub(super) fn detect_copy_rects_with_tier(
+    curr: BufferPointer<u8>,
+    prev_shadow: &[u8],
+    metadata: BufferMetadata,
+    bands: Option<&[RowBand]>,
+    hints: FrameHints,
+    tier: arch::Tier,
+) -> Vec<CopyRect> {
+    detect_copy_rects_with_last_hints_and_tier(
+        curr,
+        prev_shadow,
+        metadata,
+        bands,
+        None,
+        hints,
+        tier,
+    )
+}
+
+/// Detects profitable 2D copy-rect blits using optional per-surface
+/// `last_copy_rects` memory and advisory `hints`.
+#[inline(never)]
+pub(super) fn detect_copy_rects_with_last_and_hints(
+    curr: BufferPointer<u8>,
+    prev_shadow: &[u8],
+    metadata: BufferMetadata,
+    bands: Option<&[RowBand]>,
+    last_copy_rects: Option<&LastCopyRects>,
+    hints: FrameHints,
+) -> Vec<CopyRect> {
+    detect_copy_rects_with_last_hints_and_tier(
+        curr,
+        prev_shadow,
+        metadata,
+        bands,
+        last_copy_rects,
+        hints,
+        arch::Tier::detect(),
+    )
 }
 
 /// Detects profitable 2D copy-rect blits between `prev_shadow` and `curr`

@@ -35,8 +35,41 @@ use crate::filtering::palette::decode_palette_4bpp_scalar;
 use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::validate_palette_indices_scalar;
+use crate::filtering::scroll;
 use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
 use crate::vec4u8::Vec4u8;
+
+#[cfg_attr(
+    not(any(
+        test,
+        miri,
+        all(
+            target_arch = "x86_64",
+            not(target_feature = "ssse3"),
+            not(target_feature = "avx2"),
+            not(all(
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+                target_feature = "avx512vbmi",
+            )),
+        ),
+        not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    )),
+    allow(dead_code)
+)]
+#[inline(always)]
+fn hash_strip_words_scalar(p: &[u32; scroll::STRIP_W]) -> u64 {
+    let m = &scroll::STRIP_HASH_MULS;
+    let mut t = [0u64; 4];
+    for (l, slot) in t.iter_mut().enumerate() {
+        let a0 = u64::from(p[2 * l]).wrapping_mul(u64::from(m[2 * l]));
+        let a1 = u64::from(p[2 * l + 1]).wrapping_mul(u64::from(m[2 * l + 1]));
+        let b0 = u64::from(p[8 + 2 * l]).wrapping_mul(u64::from(m[8 + 2 * l]));
+        let b1 = u64::from(p[8 + 2 * l + 1]).wrapping_mul(u64::from(m[8 + 2 * l + 1]));
+        *slot = (a0 ^ b0).wrapping_add(a1 ^ b1);
+    }
+    scroll::finalize_strip_hash(t[0] ^ t[2], t[1] ^ t[3])
+}
 
 #[cfg_attr(
     not(any(
@@ -74,6 +107,12 @@ impl RowDiffKernel for ScalarKernel {
         unsafe {
             ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<Vec4u8>(), src.len());
         }
+    }
+
+    #[inline(always)]
+    unsafe fn copy_bytes_stream(self, src: *const u8, dst: *mut u8, len: usize) {
+        // SAFETY: Caller guarantees non-overlapping readable `src` and writable `dst`.
+        unsafe { ptr::copy_nonoverlapping(src, dst, len) };
     }
 
     #[inline(always)]
@@ -140,6 +179,117 @@ impl RowDiffKernel for ScalarKernel {
             diff == 0,
             !HAS_ALPHA || (alpha_and & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32,
         )
+    }
+
+    #[inline(always)]
+    unsafe fn probe_strip_activity<const HAS_ALPHA: bool>(
+        self,
+        curr: *const Vec4u8,
+        prev: *const Vec4u8,
+    ) -> Option<bool> {
+        let mask = if HAS_ALPHA { u32::MAX } else { 0x00FF_FFFF };
+        let mut c_words = [0u32; scroll::STRIP_W];
+        let mut changed_diff = 0u32;
+        for (i, slot) in c_words.iter_mut().enumerate() {
+            // SAFETY: Caller guarantees `curr` and `prev` are readable for 16 pixels.
+            let (cpx, ppx) = unsafe { (curr.add(i).read(), prev.add(i).read()) };
+            let cw = u32::from_le_bytes([cpx.0, cpx.1, cpx.2, cpx.3]) & mask;
+            let pw = u32::from_le_bytes([ppx.0, ppx.1, ppx.2, ppx.3]) & mask;
+            *slot = cw;
+            changed_diff |= cw ^ pw;
+        }
+        if changed_diff == 0 {
+            return None;
+        }
+        let c0 = c_words[0];
+        let mut uniform_diff = 0u32;
+        for &cw in &c_words[1..] {
+            uniform_diff |= cw ^ c0;
+        }
+        Some(uniform_diff != 0)
+    }
+
+    #[inline(always)]
+    unsafe fn probe_curr_strip_hash<const HAS_ALPHA: bool>(
+        self,
+        curr: *const Vec4u8,
+        prev: *const Vec4u8,
+    ) -> (bool, Option<u64>) {
+        let mask = if HAS_ALPHA { u32::MAX } else { 0x00FF_FFFF };
+        let mut c_words = [0u32; scroll::STRIP_W];
+        let mut changed_diff = 0u32;
+        for (i, slot) in c_words.iter_mut().enumerate() {
+            // SAFETY: Caller guarantees `curr` and `prev` are readable for 16 pixels.
+            let (cpx, ppx) = unsafe { (curr.add(i).read(), prev.add(i).read()) };
+            let cw = u32::from_le_bytes([cpx.0, cpx.1, cpx.2, cpx.3]) & mask;
+            let pw = u32::from_le_bytes([ppx.0, ppx.1, ppx.2, ppx.3]) & mask;
+            *slot = cw;
+            changed_diff |= cw ^ pw;
+        }
+        if changed_diff == 0 {
+            return (false, None);
+        }
+        let c0 = c_words[0];
+        let mut uniform_diff = 0u32;
+        for &cw in &c_words[1..] {
+            uniform_diff |= cw ^ c0;
+        }
+        if uniform_diff == 0 {
+            return (true, None);
+        }
+        (true, Some(hash_strip_words_scalar(&c_words)))
+    }
+
+    #[inline(always)]
+    unsafe fn hash_prev_strip_non_uniform<const HAS_ALPHA: bool>(
+        self,
+        prev: *const Vec4u8,
+    ) -> Option<u64> {
+        let mask = if HAS_ALPHA { u32::MAX } else { 0x00FF_FFFF };
+        let mut p_words = [0u32; scroll::STRIP_W];
+        for (i, slot) in p_words.iter_mut().enumerate() {
+            // SAFETY: Caller guarantees `prev` is readable for 16 pixels.
+            let ppx = unsafe { prev.add(i).read() };
+            *slot = u32::from_le_bytes([ppx.0, ppx.1, ppx.2, ppx.3]) & mask;
+        }
+        let p0 = p_words[0];
+        let mut uniform_diff = 0u32;
+        for &pw in &p_words[1..] {
+            uniform_diff |= pw ^ p0;
+        }
+        (uniform_diff != 0).then(|| hash_strip_words_scalar(&p_words))
+    }
+
+    #[inline(always)]
+    unsafe fn score_strip_row<const HAS_ALPHA: bool>(
+        self,
+        curr: *const Vec4u8,
+        prev_src: *const Vec4u8,
+        prev_dst: *const Vec4u8,
+    ) -> i32 {
+        let mask = if HAS_ALPHA { u32::MAX } else { 0x00FF_FFFF };
+        let mut ok = 0usize;
+        let mut moved = 0usize;
+        for i in 0..scroll::STRIP_W {
+            // SAFETY: Caller guarantees `curr`, `prev_src`, `prev_dst` are readable for 16 pixels.
+            let (cpx, pspx) = unsafe { (curr.add(i).read(), prev_src.add(i).read()) };
+            let c = u32::from_le_bytes([cpx.0, cpx.1, cpx.2, cpx.3]) & mask;
+            let ps = u32::from_le_bytes([pspx.0, pspx.1, pspx.2, pspx.3]) & mask;
+            if c == ps {
+                ok += 1;
+                // SAFETY: Caller guarantees `prev_dst` is readable for 16 pixels.
+                let p0px = unsafe { prev_dst.add(i).read() };
+                let p0 = u32::from_le_bytes([p0px.0, p0px.1, p0px.2, p0px.3]) & mask;
+                if c != p0 {
+                    moved += 1;
+                }
+            }
+        }
+        if ok * 4 >= scroll::STRIP_W * 3 {
+            if moved > 0 { 3 } else { 0 }
+        } else {
+            -4
+        }
     }
 
     #[inline(always)]

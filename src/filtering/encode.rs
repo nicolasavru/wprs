@@ -1507,6 +1507,8 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
                 stride,
                 &copy_rects,
                 &mut compressor.pool,
+                tier,
+                false,
             );
         }
         let shadow_rows = DisjointImageMut::from_slice(&mut shadow[..byte_len], stride);

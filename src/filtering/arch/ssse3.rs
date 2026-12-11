@@ -21,6 +21,7 @@ use std::arch::x86_64::_mm_add_epi8;
 use std::arch::x86_64::_mm_add_epi64;
 use std::arch::x86_64::_mm_alignr_epi8;
 use std::arch::x86_64::_mm_and_si128;
+use std::arch::x86_64::_mm_castsi128_ps;
 use std::arch::x86_64::_mm_cmpeq_epi32;
 use std::arch::x86_64::_mm_cvtsi32_si128;
 use std::arch::x86_64::_mm_cvtsi128_si32;
@@ -30,6 +31,8 @@ use std::arch::x86_64::_mm_loadu_si128;
 use std::arch::x86_64::_mm_madd_epi16;
 use std::arch::x86_64::_mm_maddubs_epi16;
 use std::arch::x86_64::_mm_movemask_epi8;
+use std::arch::x86_64::_mm_movemask_ps;
+use std::arch::x86_64::_mm_mul_epu32;
 use std::arch::x86_64::_mm_or_si128;
 use std::arch::x86_64::_mm_packus_epi16;
 use std::arch::x86_64::_mm_sad_epu8;
@@ -43,9 +46,11 @@ use std::arch::x86_64::_mm_setr_epi32;
 use std::arch::x86_64::_mm_setzero_si128;
 use std::arch::x86_64::_mm_sfence;
 use std::arch::x86_64::_mm_shuffle_epi8;
+use std::arch::x86_64::_mm_shuffle_epi32;
 use std::arch::x86_64::_mm_slli_epi16;
 use std::arch::x86_64::_mm_slli_si128;
 use std::arch::x86_64::_mm_srli_epi16;
+use std::arch::x86_64::_mm_srli_epi64;
 use std::arch::x86_64::_mm_srli_si128;
 use std::arch::x86_64::_mm_storel_epi64;
 use std::arch::x86_64::_mm_storeu_si128;
@@ -760,6 +765,210 @@ impl Kernel {
     }
 }
 
+#[target_feature(enable = "ssse3")]
+#[inline]
+fn ssse3_any_nonzero<const HAS_ALPHA: bool>(v: __m128i, rgb_mask: __m128i, zero: __m128i) -> bool {
+    let masked = if HAS_ALPHA {
+        v
+    } else {
+        _mm_and_si128(v, rgb_mask)
+    };
+    _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(masked, zero))) != 0xF
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn hash_strip_ssse3<const HAS_ALPHA: bool>(
+    v0: __m128i,
+    v1: __m128i,
+    v2: __m128i,
+    v3: __m128i,
+    rgb_mask: __m128i,
+) -> u64 {
+    const M: [u32; 16] = crate::filtering::scroll::STRIP_HASH_MULS;
+    const ME0: [u64; 2] = [M[0] as u64, M[2] as u64];
+    const MO0: [u64; 2] = [M[1] as u64, M[3] as u64];
+    const ME1: [u64; 2] = [M[4] as u64, M[6] as u64];
+    const MO1: [u64; 2] = [M[5] as u64, M[7] as u64];
+    const ME2: [u64; 2] = [M[8] as u64, M[10] as u64];
+    const MO2: [u64; 2] = [M[9] as u64, M[11] as u64];
+    const ME3: [u64; 2] = [M[12] as u64, M[14] as u64];
+    const MO3: [u64; 2] = [M[13] as u64, M[15] as u64];
+    // SAFETY: SSE2 is mandatory on x86_64.
+    unsafe {
+        let (c0, c1, c2, c3) = if HAS_ALPHA {
+            (v0, v1, v2, v3)
+        } else {
+            (
+                _mm_and_si128(v0, rgb_mask),
+                _mm_and_si128(v1, rgb_mask),
+                _mm_and_si128(v2, rgb_mask),
+                _mm_and_si128(v3, rgb_mask),
+            )
+        };
+        let a0_lo = _mm_mul_epu32(c0, _mm_loadu_si128(ME0.as_ptr().cast::<__m128i>()));
+        let a1_lo = _mm_mul_epu32(
+            _mm_srli_epi64::<32>(c0),
+            _mm_loadu_si128(MO0.as_ptr().cast::<__m128i>()),
+        );
+        let b0_lo = _mm_mul_epu32(c2, _mm_loadu_si128(ME2.as_ptr().cast::<__m128i>()));
+        let b1_lo = _mm_mul_epu32(
+            _mm_srli_epi64::<32>(c2),
+            _mm_loadu_si128(MO2.as_ptr().cast::<__m128i>()),
+        );
+        let t_lo = _mm_add_epi64(_mm_xor_si128(a0_lo, b0_lo), _mm_xor_si128(a1_lo, b1_lo));
+
+        let a0_hi = _mm_mul_epu32(c1, _mm_loadu_si128(ME1.as_ptr().cast::<__m128i>()));
+        let a1_hi = _mm_mul_epu32(
+            _mm_srli_epi64::<32>(c1),
+            _mm_loadu_si128(MO1.as_ptr().cast::<__m128i>()),
+        );
+        let b0_hi = _mm_mul_epu32(c3, _mm_loadu_si128(ME3.as_ptr().cast::<__m128i>()));
+        let b1_hi = _mm_mul_epu32(
+            _mm_srli_epi64::<32>(c3),
+            _mm_loadu_si128(MO3.as_ptr().cast::<__m128i>()),
+        );
+        let t_hi = _mm_add_epi64(_mm_xor_si128(a0_hi, b0_hi), _mm_xor_si128(a1_hi, b1_hi));
+
+        let v128 = _mm_xor_si128(t_lo, t_hi);
+        let x0 = _mm_cvtsi128_si64(v128) as u64;
+        let x1 = _mm_cvtsi128_si64(_mm_unpackhi_epi64(v128, v128)) as u64;
+        crate::filtering::scroll::finalize_strip_hash(x0, x1)
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn probe_strip_activity_impl<const HAS_ALPHA: bool>(
+    curr: *const Vec4u8,
+    prev: *const Vec4u8,
+) -> Option<bool> {
+    // SAFETY: Caller guarantees SSSE3 and 16 readable pixels.
+    unsafe {
+        let rgb_mask = _mm_set1_epi32(0x00FF_FFFFu32 as i32);
+        let zero = _mm_setzero_si128();
+        let c0 = _mm_loadu_si128(curr.cast::<__m128i>());
+        let c1 = _mm_loadu_si128(curr.add(4).cast::<__m128i>());
+        let c2 = _mm_loadu_si128(curr.add(8).cast::<__m128i>());
+        let c3 = _mm_loadu_si128(curr.add(12).cast::<__m128i>());
+        let d0 = _mm_xor_si128(c0, _mm_loadu_si128(prev.cast::<__m128i>()));
+        let d1 = _mm_xor_si128(c1, _mm_loadu_si128(prev.add(4).cast::<__m128i>()));
+        let d2 = _mm_xor_si128(c2, _mm_loadu_si128(prev.add(8).cast::<__m128i>()));
+        let d3 = _mm_xor_si128(c3, _mm_loadu_si128(prev.add(12).cast::<__m128i>()));
+        let diff = _mm_or_si128(_mm_or_si128(d0, d1), _mm_or_si128(d2, d3));
+        if !ssse3_any_nonzero::<HAS_ALPHA>(diff, rgb_mask, zero) {
+            return None;
+        }
+        let first = _mm_shuffle_epi32::<0x00>(c0);
+        let u = _mm_or_si128(
+            _mm_or_si128(_mm_xor_si128(c0, first), _mm_xor_si128(c1, first)),
+            _mm_or_si128(_mm_xor_si128(c2, first), _mm_xor_si128(c3, first)),
+        );
+        Some(ssse3_any_nonzero::<HAS_ALPHA>(u, rgb_mask, zero))
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn probe_curr_strip_hash_impl<const HAS_ALPHA: bool>(
+    curr: *const Vec4u8,
+    prev: *const Vec4u8,
+) -> (bool, Option<u64>) {
+    // SAFETY: Caller guarantees SSSE3 and 16 readable pixels.
+    unsafe {
+        let rgb_mask = _mm_set1_epi32(0x00FF_FFFFu32 as i32);
+        let zero = _mm_setzero_si128();
+        let c0 = _mm_loadu_si128(curr.cast::<__m128i>());
+        let c1 = _mm_loadu_si128(curr.add(4).cast::<__m128i>());
+        let c2 = _mm_loadu_si128(curr.add(8).cast::<__m128i>());
+        let c3 = _mm_loadu_si128(curr.add(12).cast::<__m128i>());
+        let d0 = _mm_xor_si128(c0, _mm_loadu_si128(prev.cast::<__m128i>()));
+        let d1 = _mm_xor_si128(c1, _mm_loadu_si128(prev.add(4).cast::<__m128i>()));
+        let d2 = _mm_xor_si128(c2, _mm_loadu_si128(prev.add(8).cast::<__m128i>()));
+        let d3 = _mm_xor_si128(c3, _mm_loadu_si128(prev.add(12).cast::<__m128i>()));
+        let diff = _mm_or_si128(_mm_or_si128(d0, d1), _mm_or_si128(d2, d3));
+        if !ssse3_any_nonzero::<HAS_ALPHA>(diff, rgb_mask, zero) {
+            return (false, None);
+        }
+        let first = _mm_shuffle_epi32::<0x00>(c0);
+        let u = _mm_or_si128(
+            _mm_or_si128(_mm_xor_si128(c0, first), _mm_xor_si128(c1, first)),
+            _mm_or_si128(_mm_xor_si128(c2, first), _mm_xor_si128(c3, first)),
+        );
+        if !ssse3_any_nonzero::<HAS_ALPHA>(u, rgb_mask, zero) {
+            return (true, None);
+        }
+        (
+            true,
+            Some(hash_strip_ssse3::<HAS_ALPHA>(c0, c1, c2, c3, rgb_mask)),
+        )
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn hash_prev_strip_non_uniform_impl<const HAS_ALPHA: bool>(
+    prev: *const Vec4u8,
+) -> Option<u64> {
+    // SAFETY: Caller guarantees SSSE3 and 16 readable pixels.
+    unsafe {
+        let rgb_mask = _mm_set1_epi32(0x00FF_FFFFu32 as i32);
+        let zero = _mm_setzero_si128();
+        let p0 = _mm_loadu_si128(prev.cast::<__m128i>());
+        let p1 = _mm_loadu_si128(prev.add(4).cast::<__m128i>());
+        let p2 = _mm_loadu_si128(prev.add(8).cast::<__m128i>());
+        let p3 = _mm_loadu_si128(prev.add(12).cast::<__m128i>());
+        let first = _mm_shuffle_epi32::<0x00>(p0);
+        let u = _mm_or_si128(
+            _mm_or_si128(_mm_xor_si128(p0, first), _mm_xor_si128(p1, first)),
+            _mm_or_si128(_mm_xor_si128(p2, first), _mm_xor_si128(p3, first)),
+        );
+        if !ssse3_any_nonzero::<HAS_ALPHA>(u, rgb_mask, zero) {
+            return None;
+        }
+        Some(hash_strip_ssse3::<HAS_ALPHA>(p0, p1, p2, p3, rgb_mask))
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn score_strip_row_impl<const HAS_ALPHA: bool>(
+    curr: *const Vec4u8,
+    prev_src: *const Vec4u8,
+    prev_dst: *const Vec4u8,
+) -> i32 {
+    // SAFETY: Caller guarantees SSSE3 and 16 readable pixels.
+    unsafe {
+        let rgb_mask = _mm_set1_epi32(0x00FF_FFFFu32 as i32);
+        let zero = _mm_setzero_si128();
+        let c0 = _mm_loadu_si128(curr.cast::<__m128i>());
+        let c1 = _mm_loadu_si128(curr.add(4).cast::<__m128i>());
+        let c2 = _mm_loadu_si128(curr.add(8).cast::<__m128i>());
+        let c3 = _mm_loadu_si128(curr.add(12).cast::<__m128i>());
+        let eq4 = |a: __m128i, b: __m128i| -> u32 {
+            let d = _mm_xor_si128(a, b);
+            let dm = if HAS_ALPHA {
+                d
+            } else {
+                _mm_and_si128(d, rgb_mask)
+            };
+            _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(dm, zero))) as u32
+        };
+        let eq_ps = eq4(c0, _mm_loadu_si128(prev_src.cast::<__m128i>()))
+            | (eq4(c1, _mm_loadu_si128(prev_src.add(4).cast::<__m128i>())) << 4)
+            | (eq4(c2, _mm_loadu_si128(prev_src.add(8).cast::<__m128i>())) << 8)
+            | (eq4(c3, _mm_loadu_si128(prev_src.add(12).cast::<__m128i>())) << 12);
+        if eq_ps.count_ones() < 12 {
+            return -4;
+        }
+        let eq_p0 = eq4(c0, _mm_loadu_si128(prev_dst.cast::<__m128i>()))
+            | (eq4(c1, _mm_loadu_si128(prev_dst.add(4).cast::<__m128i>())) << 4)
+            | (eq4(c2, _mm_loadu_si128(prev_dst.add(8).cast::<__m128i>())) << 8)
+            | (eq4(c3, _mm_loadu_si128(prev_dst.add(12).cast::<__m128i>())) << 12);
+        if (eq_ps & !eq_p0) != 0 { 3 } else { 0 }
+    }
+}
+
 impl RowDiffKernel for Kernel {
     const STREAM_ALIGN: usize = 16;
 
@@ -773,6 +982,12 @@ impl RowDiffKernel for Kernel {
     unsafe fn copy_row_stream(self, src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
         // SAFETY: `Kernel` witnesses SSSE3 support and caller upholds alignment.
         unsafe { copy_row_stream_impl(src, dst) };
+    }
+
+    #[inline(always)]
+    unsafe fn copy_bytes_stream(self, src: *const u8, dst: *mut u8, len: usize) {
+        // SAFETY: `self` witnesses SSSE3; caller guarantees non-overlapping ranges.
+        unsafe { simd_bytes::copy_bytes_stream::<Ssse3Bytes>(src, dst, len) };
     }
 
     #[inline(always)]
@@ -797,6 +1012,65 @@ impl RowDiffKernel for Kernel {
         // bounds and non-overlapping invariants.
         unsafe {
             simd_bytes::copy_and_scan_row::<Ssse3Bytes, HAS_ALPHA>(src, dst, n_px, first_word)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn probe_strip_activity<const HAS_ALPHA: bool>(
+        self,
+        curr: *const Vec4u8,
+        prev: *const Vec4u8,
+    ) -> Option<bool> {
+        // SAFETY: `self` witnesses SSSE3; caller guarantees 16 readable pixels.
+        unsafe { probe_strip_activity_impl::<HAS_ALPHA>(curr, prev) }
+    }
+
+    #[inline(always)]
+    unsafe fn probe_curr_strip_hash<const HAS_ALPHA: bool>(
+        self,
+        curr: *const Vec4u8,
+        prev: *const Vec4u8,
+    ) -> (bool, Option<u64>) {
+        // SAFETY: `self` witnesses SSSE3; caller guarantees 16 readable pixels.
+        unsafe { probe_curr_strip_hash_impl::<HAS_ALPHA>(curr, prev) }
+    }
+
+    #[inline(always)]
+    unsafe fn hash_prev_strip_non_uniform<const HAS_ALPHA: bool>(
+        self,
+        prev: *const Vec4u8,
+    ) -> Option<u64> {
+        // SAFETY: `self` witnesses SSSE3; caller guarantees 16 readable pixels.
+        unsafe { hash_prev_strip_non_uniform_impl::<HAS_ALPHA>(prev) }
+    }
+
+    #[inline(always)]
+    unsafe fn score_strip_row<const HAS_ALPHA: bool>(
+        self,
+        curr: *const Vec4u8,
+        prev_src: *const Vec4u8,
+        prev_dst: *const Vec4u8,
+    ) -> i32 {
+        // SAFETY: `self` witnesses SSSE3; caller guarantees 16 readable pixels.
+        unsafe { score_strip_row_impl::<HAS_ALPHA>(curr, prev_src, prev_dst) }
+    }
+
+    #[inline(always)]
+    fn detect_copy_rects_after_tier0<const HAS_ALPHA: bool>(
+        self,
+        curr: crate::filtering::view::ImagePointer<'_, Vec4u8>,
+        prev: &[Vec4u8],
+        band_y0: usize,
+        band_y1: usize,
+        grid: &crate::filtering::scroll::Tier0Grid,
+        hints: &crate::filtering::scroll::FrameHints,
+        out: &mut Vec<crate::serialization::framing::CopyRect>,
+    ) {
+        // SAFETY: `self` witnesses SSSE3.
+        unsafe {
+            detect_copy_rects_after_tier0_impl::<HAS_ALPHA>(
+                self, curr, prev, band_y0, band_y1, grid, hints, out,
+            );
         }
     }
 

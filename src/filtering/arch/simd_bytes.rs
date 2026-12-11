@@ -60,6 +60,16 @@ pub(super) unsafe trait SimdBytes: Copy {
     /// to `Self::BYTES`.
     unsafe fn store_stream(self, ptr: *mut u8);
 
+    /// Copies `1..64` non-overlapping bytes from `src` to `dst`.
+    ///
+    /// # Safety
+    /// Caller must run under the implementor's required target features and
+    /// guarantee `1 <= len < 64`, `src` is readable for `len` bytes, `dst` is
+    /// writable for `len` bytes, and `[src, src + len)` does not overlap
+    /// `[dst, dst + len)`.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn copy_lt64(src: *const u8, dst: *mut u8, len: usize);
+
     /// # Safety
     /// Caller must run under the implementor's required target features.
     unsafe fn zero() -> Self;
@@ -351,6 +361,115 @@ pub(super) unsafe fn copy_row_stream<V: SimdBytes>(
     }
 }
 
+/// Shared cache-line-aligned streaming byte copy (`4 * V::BYTES` unrolled
+/// interior burst with unaligned head/tail handling) for `x86_64` tiers.
+///
+/// # Safety
+/// Caller must run under `V`'s required target features and guarantee `src` is
+/// readable for `len` bytes, `dst` is writable for `len` bytes, and
+/// `[src, src + len)` does not overlap `[dst, dst + len)`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(super) unsafe fn copy_bytes_stream<V: SimdBytes>(src: *const u8, dst: *mut u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `V`'s target features and valid non-overlapping
+    // `[src, src + len)` / `[dst, dst + len)` ranges.
+    unsafe {
+        if len < 128 {
+            if len < 64 {
+                V::copy_lt64(src, dst, len);
+            } else {
+                // Overlapping front + back 64-byte copies (load all before
+                // storing) cover `64..128` with zero masked byte memory ops.
+                let tail_off = len - 64;
+                match V::BYTES {
+                    64 => {
+                        let a = V::loadu(src);
+                        let b = V::loadu(src.add(tail_off));
+                        a.storeu(dst);
+                        b.storeu(dst.add(tail_off));
+                    },
+                    32 => {
+                        let a = V::loadu(src);
+                        let b = V::loadu(src.add(32));
+                        let c = V::loadu(src.add(tail_off));
+                        let d = V::loadu(src.add(tail_off + 32));
+                        a.storeu(dst);
+                        b.storeu(dst.add(32));
+                        c.storeu(dst.add(tail_off));
+                        d.storeu(dst.add(tail_off + 32));
+                    },
+                    16 => {
+                        let a = V::loadu(src);
+                        let b = V::loadu(src.add(16));
+                        let c = V::loadu(src.add(32));
+                        let d = V::loadu(src.add(48));
+                        let e = V::loadu(src.add(tail_off));
+                        let f = V::loadu(src.add(tail_off + 16));
+                        let g = V::loadu(src.add(tail_off + 32));
+                        let h = V::loadu(src.add(tail_off + 48));
+                        a.storeu(dst);
+                        b.storeu(dst.add(16));
+                        c.storeu(dst.add(32));
+                        d.storeu(dst.add(48));
+                        e.storeu(dst.add(tail_off));
+                        f.storeu(dst.add(tail_off + 16));
+                        g.storeu(dst.add(tail_off + 32));
+                        h.storeu(dst.add(tail_off + 48));
+                    },
+                    _ => unreachable!("SimdBytes::BYTES must be 16, 32, or 64"),
+                }
+            }
+            return;
+        }
+        let head = (64 - (dst as usize & 63)) & 63;
+        if head != 0 {
+            V::copy_lt64(src, dst, head);
+        }
+        let s = src.add(head);
+        let d = dst.add(head);
+        let rem = len - head;
+        let stride4 = 4 * V::BYTES;
+        let lim4 = rem & !(stride4 - 1);
+        let lim64 = rem & !63;
+        let mut i = 0usize;
+        while i < lim4 {
+            let v0 = V::loadu(s.add(i));
+            let v1 = V::loadu(s.add(i + V::BYTES));
+            let v2 = V::loadu(s.add(i + 2 * V::BYTES));
+            let v3 = V::loadu(s.add(i + 3 * V::BYTES));
+            v0.store_stream(d.add(i));
+            v1.store_stream(d.add(i + V::BYTES));
+            v2.store_stream(d.add(i + 2 * V::BYTES));
+            v3.store_stream(d.add(i + 3 * V::BYTES));
+            i += stride4;
+        }
+        while i < lim64 {
+            match V::BYTES {
+                64 => {
+                    let v0 = V::loadu(s.add(i));
+                    v0.store_stream(d.add(i));
+                },
+                32 => {
+                    let v0 = V::loadu(s.add(i));
+                    let v1 = V::loadu(s.add(i + 32));
+                    v0.store_stream(d.add(i));
+                    v1.store_stream(d.add(i + 32));
+                },
+                16 => unreachable!("16-byte tier already drains to 64-byte alignment in lim4"),
+                _ => unreachable!("SimdBytes::BYTES must be 16, 32, or 64"),
+            }
+            i += 64;
+        }
+        let tail = rem - lim64;
+        if tail != 0 {
+            V::copy_lt64(s.add(i), d.add(i), tail);
+        }
+    }
+}
+
 /// Shared TOCTOU-safe row diff and shadow update with tight horizontal span
 /// extraction.
 ///
@@ -595,6 +714,8 @@ mod x86_avx512 {
     use std::arch::x86_64::_mm512_cmpeq_epi8_mask;
     use std::arch::x86_64::_mm512_cmpneq_epi8_mask;
     use std::arch::x86_64::_mm512_loadu_si512;
+    use std::arch::x86_64::_mm512_mask_storeu_epi8;
+    use std::arch::x86_64::_mm512_maskz_loadu_epi8;
     use std::arch::x86_64::_mm512_max_epu8;
     use std::arch::x86_64::_mm512_or_si512;
     use std::arch::x86_64::_mm512_permutex2var_epi8;
@@ -651,6 +772,18 @@ mod x86_avx512 {
         unsafe fn store_stream(self, ptr: *mut u8) {
             // SAFETY: Caller guarantees `ptr` is 64-byte aligned and writable for 64 bytes.
             unsafe { _mm512_stream_si512(ptr.cast::<__m512i>(), self.0) };
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn copy_lt64(src: *const u8, dst: *mut u8, len: usize) {
+            let mask = (1u64 << len) - 1;
+            // SAFETY: Caller guarantees `1 <= len < 64` and non-overlapping
+            // readable `src` / writable `dst`; `mask` enables strictly `0..len`.
+            unsafe {
+                let v = _mm512_maskz_loadu_epi8(mask, src.cast());
+                _mm512_mask_storeu_epi8(dst.cast(), mask, v);
+            }
         }
 
         #[inline]
@@ -788,7 +921,10 @@ pub(super) use x86_avx512::Avx512Bytes;
     )),
 ))]
 mod x86_avx2 {
+    use std::arch::x86_64::__m128i;
     use std::arch::x86_64::__m256i;
+    use std::arch::x86_64::_mm_loadu_si128;
+    use std::arch::x86_64::_mm_storeu_si128;
     use std::arch::x86_64::_mm256_add_epi8;
     use std::arch::x86_64::_mm256_alignr_epi8;
     use std::arch::x86_64::_mm256_and_si256;
@@ -842,6 +978,45 @@ mod x86_avx2 {
         unsafe fn store_stream(self, ptr: *mut u8) {
             // SAFETY: Caller guarantees `ptr` is 32-byte aligned and writable for 32 bytes.
             unsafe { _mm256_stream_si256(ptr.cast::<__m256i>(), self.0) };
+        }
+
+        #[cold]
+        #[inline(never)]
+        #[target_feature(enable = "avx2")]
+        unsafe fn copy_lt64(src: *const u8, dst: *mut u8, len: usize) {
+            // SAFETY: Caller guarantees `1 <= len < 64` and non-overlapping
+            // readable `src` / writable `dst`; each branch accesses strictly
+            // inside `[0..len)`.
+            unsafe {
+                if len >= 32 {
+                    let a = _mm256_loadu_si256(src.cast::<__m256i>());
+                    let b = _mm256_loadu_si256(src.add(len - 32).cast::<__m256i>());
+                    _mm256_storeu_si256(dst.cast::<__m256i>(), a);
+                    _mm256_storeu_si256(dst.add(len - 32).cast::<__m256i>(), b);
+                } else if len >= 16 {
+                    let a = _mm_loadu_si128(src.cast::<__m128i>());
+                    let b = _mm_loadu_si128(src.add(len - 16).cast::<__m128i>());
+                    _mm_storeu_si128(dst.cast::<__m128i>(), a);
+                    _mm_storeu_si128(dst.add(len - 16).cast::<__m128i>(), b);
+                } else if len >= 8 {
+                    let a = src.cast::<u64>().read_unaligned();
+                    let b = src.add(len - 8).cast::<u64>().read_unaligned();
+                    dst.cast::<u64>().write_unaligned(a);
+                    dst.add(len - 8).cast::<u64>().write_unaligned(b);
+                } else if len >= 4 {
+                    let a = src.cast::<u32>().read_unaligned();
+                    let b = src.add(len - 4).cast::<u32>().read_unaligned();
+                    dst.cast::<u32>().write_unaligned(a);
+                    dst.add(len - 4).cast::<u32>().write_unaligned(b);
+                } else if len >= 2 {
+                    let a = src.cast::<u16>().read_unaligned();
+                    let b = src.add(len - 2).cast::<u16>().read_unaligned();
+                    dst.cast::<u16>().write_unaligned(a);
+                    dst.add(len - 2).cast::<u16>().write_unaligned(b);
+                } else {
+                    *dst = *src;
+                }
+            }
         }
 
         #[inline]
@@ -1045,6 +1220,47 @@ mod x86_ssse3 {
         unsafe fn store_stream(self, ptr: *mut u8) {
             // SAFETY: Caller guarantees `ptr` is 16-byte aligned and writable for 16 bytes.
             unsafe { _mm_stream_si128(ptr.cast::<__m128i>(), self.0) };
+        }
+
+        #[cold]
+        #[inline(never)]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn copy_lt64(src: *const u8, dst: *mut u8, len: usize) {
+            // SAFETY: Caller guarantees `1 <= len < 64` and non-overlapping
+            // readable `src` / writable `dst`; each branch accesses strictly
+            // inside `[0..len)`.
+            unsafe {
+                let mut off = 0usize;
+                while off + 16 <= len {
+                    let v = _mm_loadu_si128(src.add(off).cast::<__m128i>());
+                    _mm_storeu_si128(dst.add(off).cast::<__m128i>(), v);
+                    off += 16;
+                }
+                let rem = len - off;
+                if rem != 0 {
+                    if len >= 16 {
+                        let v = _mm_loadu_si128(src.add(len - 16).cast::<__m128i>());
+                        _mm_storeu_si128(dst.add(len - 16).cast::<__m128i>(), v);
+                    } else if rem >= 8 {
+                        let a = src.cast::<u64>().read_unaligned();
+                        let b = src.add(rem - 8).cast::<u64>().read_unaligned();
+                        dst.cast::<u64>().write_unaligned(a);
+                        dst.add(rem - 8).cast::<u64>().write_unaligned(b);
+                    } else if rem >= 4 {
+                        let a = src.cast::<u32>().read_unaligned();
+                        let b = src.add(rem - 4).cast::<u32>().read_unaligned();
+                        dst.cast::<u32>().write_unaligned(a);
+                        dst.add(rem - 4).cast::<u32>().write_unaligned(b);
+                    } else if rem >= 2 {
+                        let a = src.cast::<u16>().read_unaligned();
+                        let b = src.add(rem - 2).cast::<u16>().read_unaligned();
+                        dst.cast::<u16>().write_unaligned(a);
+                        dst.add(rem - 2).cast::<u16>().write_unaligned(b);
+                    } else {
+                        *dst = *src;
+                    }
+                }
+            }
         }
 
         #[inline]

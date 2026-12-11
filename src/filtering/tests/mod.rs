@@ -1225,6 +1225,283 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
     // (including streaming and unaligned `idx_pos` offsets) must match
     // `ScalarKernel` bit-for-bit.
     verify_palette_kernel_matches_scalar(kernel, tier_name);
+
+    // Scroll detection 64B probes, strip scoring, and aligned non-temporal
+    // byte copy must match `ScalarKernel` bit-for-bit across all alignments
+    // and edge cases.
+    verify_scroll_kernel_matches_scalar(kernel, tier_name);
+}
+
+#[inline(always)]
+fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str) {
+    // 1. 16-pixel (`64 B`) scroll strip activity, curr hash, prev hash, and
+    //    `score_strip_row` parity across `HAS_ALPHA = false / true`, unaligned
+    //    offsets, solid/uniform, alpha-only, single-pixel diff, and `ok`
+    //    threshold boundaries (`11` vs `12`).
+    let mut curr_raw = vec![0u8; 256];
+    let mut prev_raw = vec![0u8; 256];
+    let mut prev_dst_raw = vec![0u8; 256];
+    let textured: [Vec4u8; 16] = std::array::from_fn(|i| {
+        let k = (i * 37 + 13) as u8;
+        Vec4u8(
+            k.wrapping_mul(3),
+            k.wrapping_add(71),
+            k.wrapping_mul(11),
+            0x80u8.wrapping_add((i * 7) as u8),
+        )
+    });
+    let solid = [Vec4u8(0x2A, 0x54, 0x7E, 0xFF); 16];
+
+    let check_probes = |curr_px: &[Vec4u8; 16], prev_px: &[Vec4u8; 16], off: usize, tag: &str| {
+        let mut cbuf = [0u8; 128];
+        let mut pbuf = [0u8; 128];
+        cbuf[off..off + 64].copy_from_slice(bytemuck::bytes_of(curr_px));
+        pbuf[off..off + 64].copy_from_slice(bytemuck::bytes_of(prev_px));
+        let cp = cbuf.as_ptr().wrapping_add(off).cast::<Vec4u8>();
+        let pp = pbuf.as_ptr().wrapping_add(off).cast::<Vec4u8>();
+
+        let (act_s0, act_k0) = unsafe {
+            (
+                ScalarKernel.probe_strip_activity::<false>(cp, pp),
+                kernel.probe_strip_activity::<false>(cp, pp),
+            )
+        };
+        assert_eq!(
+            act_k0, act_s0,
+            "[{tier_name}] probe_strip_activity<false> {tag} off={off}"
+        );
+
+        let (act_s1, act_k1) = unsafe {
+            (
+                ScalarKernel.probe_strip_activity::<true>(cp, pp),
+                kernel.probe_strip_activity::<true>(cp, pp),
+            )
+        };
+        assert_eq!(
+            act_k1, act_s1,
+            "[{tier_name}] probe_strip_activity<true> {tag} off={off}"
+        );
+
+        let (ch_s0, ch_k0) = unsafe {
+            (
+                ScalarKernel.probe_curr_strip_hash::<false>(cp, pp),
+                kernel.probe_curr_strip_hash::<false>(cp, pp),
+            )
+        };
+        assert_eq!(
+            ch_k0, ch_s0,
+            "[{tier_name}] probe_curr_strip_hash<false> {tag} off={off}"
+        );
+
+        let (ch_s1, ch_k1) = unsafe {
+            (
+                ScalarKernel.probe_curr_strip_hash::<true>(cp, pp),
+                kernel.probe_curr_strip_hash::<true>(cp, pp),
+            )
+        };
+        assert_eq!(
+            ch_k1, ch_s1,
+            "[{tier_name}] probe_curr_strip_hash<true> {tag} off={off}"
+        );
+
+        let (ph_s0, ph_k0) = unsafe {
+            (
+                ScalarKernel.hash_prev_strip_non_uniform::<false>(cp),
+                kernel.hash_prev_strip_non_uniform::<false>(cp),
+            )
+        };
+        assert_eq!(
+            ph_k0, ph_s0,
+            "[{tier_name}] hash_prev_strip_non_uniform<false> {tag} off={off}"
+        );
+        if ch_k0.0 {
+            assert_eq!(
+                ph_k0, ch_k0.1,
+                "[{tier_name}] curr vs prev hash<false> mismatch {tag} off={off}"
+            );
+        } else {
+            assert_eq!(
+                ch_k0.1, None,
+                "[{tier_name}] unchanged curr hash<false> must be None {tag} off={off}"
+            );
+        }
+
+        let (ph_s1, ph_k1) = unsafe {
+            (
+                ScalarKernel.hash_prev_strip_non_uniform::<true>(cp),
+                kernel.hash_prev_strip_non_uniform::<true>(cp),
+            )
+        };
+        assert_eq!(
+            ph_k1, ph_s1,
+            "[{tier_name}] hash_prev_strip_non_uniform<true> {tag} off={off}"
+        );
+        if ch_k1.0 {
+            assert_eq!(
+                ph_k1, ch_k1.1,
+                "[{tier_name}] curr vs prev hash<true> mismatch {tag} off={off}"
+            );
+        } else {
+            assert_eq!(
+                ch_k1.1, None,
+                "[{tier_name}] unchanged curr hash<true> must be None {tag} off={off}"
+            );
+        }
+    };
+
+    let probe_offs: &[usize] = if cfg!(miri) {
+        &[0, 1, 16, 60]
+    } else {
+        &[0, 1, 3, 4, 7, 12, 16, 28, 32, 60]
+    };
+    for &off in probe_offs {
+        check_probes(&textured, &textured, off, "identical_textured");
+        check_probes(&solid, &solid, off, "identical_solid");
+        check_probes(&solid, &textured, off, "solid_vs_textured");
+        check_probes(&textured, &solid, off, "textured_vs_solid");
+    }
+    // Per-lane alpha-only, single-pixel RGB diff, and single-pixel non-uniformity.
+    let probe_lanes: &[usize] = if cfg!(miri) {
+        &[0, 1, 7, 8, 15]
+    } else {
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    };
+    for &lane in probe_lanes {
+        let mut alpha_only = textured;
+        alpha_only[lane].3 ^= 0x55;
+        check_probes(&alpha_only, &textured, lane * 4, "alpha_only_textured");
+
+        let mut solid_alpha_diff = solid;
+        solid_alpha_diff[lane].3 ^= 0x33;
+        check_probes(&solid_alpha_diff, &solid, 4, "alpha_only_solid");
+
+        let mut rgb_diff = textured;
+        rgb_diff[lane].1 ^= 0x01;
+        check_probes(&rgb_diff, &textured, 8, "single_px_rgb_diff");
+
+        let mut almost_solid = solid;
+        almost_solid[lane].2 ^= 0x10;
+        check_probes(&almost_solid, &solid, 12, "almost_solid_non_uniform");
+    }
+
+    // `score_strip_row`: sweep matching counts `ok = 0..=16` (including the
+    // exact `11` vs `12` boundary), `moved = 0` vs `moved = 1` at each lane,
+    // and alpha-only diffs under `HAS_ALPHA = false / true`.
+    let ok_counts: &[usize] = if cfg!(miri) {
+        &[0, 11, 12, 16]
+    } else {
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    };
+    let move_lanes: &[usize] = if cfg!(miri) {
+        &[0, 11, 15]
+    } else {
+        &[0, 1, 7, 8, 11, 12, 15]
+    };
+    for &ok in ok_counts {
+        let mut curr = textured;
+        for px in curr.iter_mut().skip(ok) {
+            px.0 ^= 0xFF;
+        }
+        let prev_src = textured;
+        let prev_dst_static = curr;
+        curr_raw[4..68].copy_from_slice(bytemuck::bytes_of(&curr));
+        prev_raw[8..72].copy_from_slice(bytemuck::bytes_of(&prev_src));
+        prev_dst_raw[12..76].copy_from_slice(bytemuck::bytes_of(&prev_dst_static));
+        let cp = curr_raw.as_ptr().wrapping_add(4).cast::<Vec4u8>();
+        let psp = prev_raw.as_ptr().wrapping_add(8).cast::<Vec4u8>();
+        let pdp = prev_dst_raw.as_ptr().wrapping_add(12).cast::<Vec4u8>();
+        let s0 = unsafe { ScalarKernel.score_strip_row::<false>(cp, psp, pdp) };
+        let k0 = unsafe { kernel.score_strip_row::<false>(cp, psp, pdp) };
+        assert_eq!(
+            k0, s0,
+            "[{tier_name}] score_strip_row<false> static ok={ok}"
+        );
+        let s1 = unsafe { ScalarKernel.score_strip_row::<true>(cp, psp, pdp) };
+        let k1 = unsafe { kernel.score_strip_row::<true>(cp, psp, pdp) };
+        assert_eq!(k1, s1, "[{tier_name}] score_strip_row<true> static ok={ok}");
+
+        for &move_lane in move_lanes {
+            let mut pd_rgb = curr;
+            pd_rgb[move_lane].2 ^= 0x7F;
+            prev_dst_raw[12..76].copy_from_slice(bytemuck::bytes_of(&pd_rgb));
+            let s0 = unsafe { ScalarKernel.score_strip_row::<false>(cp, psp, pdp) };
+            let k0 = unsafe { kernel.score_strip_row::<false>(cp, psp, pdp) };
+            assert_eq!(
+                k0, s0,
+                "[{tier_name}] score_strip_row<false> moved ok={ok} lane={move_lane}"
+            );
+            let s1 = unsafe { ScalarKernel.score_strip_row::<true>(cp, psp, pdp) };
+            let k1 = unsafe { kernel.score_strip_row::<true>(cp, psp, pdp) };
+            assert_eq!(
+                k1, s1,
+                "[{tier_name}] score_strip_row<true> moved ok={ok} lane={move_lane}"
+            );
+
+            let mut pd_alpha = curr;
+            pd_alpha[move_lane].3 ^= 0x44;
+            prev_dst_raw[12..76].copy_from_slice(bytemuck::bytes_of(&pd_alpha));
+            let s0 = unsafe { ScalarKernel.score_strip_row::<false>(cp, psp, pdp) };
+            let k0 = unsafe { kernel.score_strip_row::<false>(cp, psp, pdp) };
+            assert_eq!(
+                k0, s0,
+                "[{tier_name}] score_strip_row<false> alpha_move ok={ok} lane={move_lane}"
+            );
+            let s1 = unsafe { ScalarKernel.score_strip_row::<true>(cp, psp, pdp) };
+            let k1 = unsafe { kernel.score_strip_row::<true>(cp, psp, pdp) };
+            assert_eq!(
+                k1, s1,
+                "[{tier_name}] score_strip_row<true> alpha_move ok={ok} lane={move_lane}"
+            );
+        }
+    }
+
+    // 2. `copy_bytes_stream` across lengths `0..=65, 127, 128, 129, 255, 256, 300`
+    //    and 64B-relative destination alignments with sentinel guard bytes.
+    let mut src_buf = vec![0u8; 512];
+    for (i, b) in src_buf.iter_mut().enumerate() {
+        *b = ((i * 53 + 17) & 0xFF) as u8;
+    }
+    let mut dst_buf = vec![0xA5u8; 640];
+    let base_align = (64 - (dst_buf.as_ptr() as usize & 63)) & 63;
+    let lengths: Vec<usize> = if cfg!(miri) {
+        vec![0, 1, 7, 16, 31, 63, 64, 65, 128, 256, 300]
+    } else {
+        (0..=65).chain([127, 128, 129, 255, 256, 300]).collect()
+    };
+    let align_offsets: &[usize] = if cfg!(miri) {
+        &[0, 1, 16, 33, 63]
+    } else {
+        &[0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63]
+    };
+    for &dst_misalign in align_offsets {
+        let dst_off = 64 + base_align + dst_misalign;
+        let src_off = (dst_misalign * 7) % 61;
+        for &len in &lengths {
+            dst_buf.fill(0xA5);
+            // SAFETY: `src_off + len <= 512`, `dst_off + len <= 640`, non-overlapping.
+            unsafe {
+                kernel.copy_bytes_stream(
+                    src_buf.as_ptr().add(src_off),
+                    dst_buf.as_mut_ptr().add(dst_off),
+                    len,
+                );
+            }
+            kernel.fence_stream();
+            assert!(
+                dst_buf[..dst_off].iter().all(|&b| b == 0xA5),
+                "[{tier_name}] copy_bytes_stream clobbered prefix len={len} misalign={dst_misalign}"
+            );
+            assert_eq!(
+                &dst_buf[dst_off..dst_off + len],
+                &src_buf[src_off..src_off + len],
+                "[{tier_name}] copy_bytes_stream payload mismatch len={len} misalign={dst_misalign}"
+            );
+            assert!(
+                dst_buf[dst_off + len..].iter().all(|&b| b == 0xA5),
+                "[{tier_name}] copy_bytes_stream clobbered suffix len={len} misalign={dst_misalign}"
+            );
+        }
+    }
 }
 
 #[inline(always)]

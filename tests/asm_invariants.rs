@@ -652,6 +652,44 @@ mod tests {
                     );
                 }
             }
+
+            let avx2_copy = bin.require_matching(
+                "dispatch_unsafe_avx2_out_of_line::<CopyStridedRowsStream>",
+                1,
+                |f| {
+                    f.name.contains("arch::dispatch_unsafe_avx2_out_of_line::<")
+                        && f.name.contains("CopyStridedRowsStream")
+                },
+            );
+            for func in avx2_copy {
+                assert_no_stack_probes(func);
+                assert_no_legacy_movntdq(func);
+                assert!(
+                    func.has_register("%ymm") && func.has_mnemonic("vmovntdq"),
+                    "Expected `%ymm` and `vmovntdq` in `{}`.",
+                    func.name,
+                );
+            }
+
+            let avx2_detect = bin.require_matching(
+                "dispatch_avx2_out_of_line::<DetectCopyRectsInBand>",
+                2,
+                |f| {
+                    f.name.contains("arch::dispatch_avx2_out_of_line::<")
+                        && f.name.contains("DetectCopyRectsInBand<")
+                },
+            );
+            for func in avx2_detect {
+                assert_no_stack_probes(func);
+                assert_no_legacy_movntdq(func);
+                assert!(
+                    func.calls
+                        .iter()
+                        .any(|c| c.target.contains("detect_copy_rects_after_tier0_impl")),
+                    "Expected cold out-of-line `detect_copy_rects_after_tier0_impl` call in `{}`.",
+                    func.name,
+                );
+            }
         }
 
         let avx512_leaves =
@@ -711,6 +749,45 @@ mod tests {
             assert!(
                 func.has_register("%zmm"),
                 "Expected `%zmm` SIMD instructions in `{}`.",
+                func.name,
+            );
+        }
+
+        let avx512_copy = bin.require_matching(
+            "dispatch_unsafe_avx512_out_of_line::<CopyStridedRowsStream>",
+            1,
+            |f| {
+                f.name
+                    .contains("arch::dispatch_unsafe_avx512_out_of_line::<")
+                    && f.name.contains("CopyStridedRowsStream")
+            },
+        );
+        for func in avx512_copy {
+            assert_no_stack_probes(func);
+            assert_no_legacy_movntdq(func);
+            assert!(
+                func.has_register("%zmm") && func.has_mnemonic("vmovntdq"),
+                "Expected `%zmm` and `vmovntdq` in `{}`.",
+                func.name,
+            );
+        }
+
+        let avx512_detect = bin.require_matching(
+            "dispatch_avx512_out_of_line::<DetectCopyRectsInBand>",
+            2,
+            |f| {
+                f.name.contains("arch::dispatch_avx512_out_of_line::<")
+                    && f.name.contains("DetectCopyRectsInBand<")
+            },
+        );
+        for func in avx512_detect {
+            assert_no_stack_probes(func);
+            assert_no_legacy_movntdq(func);
+            assert!(
+                func.calls
+                    .iter()
+                    .any(|c| c.target.contains("detect_copy_rects_after_tier0_impl")),
+                "Expected cold out-of-line `detect_copy_rects_after_tier0_impl` call in `{}`.",
                 func.name,
             );
         }
@@ -847,6 +924,24 @@ mod tests {
                     func.name,
                 );
             }
+
+            let avx2_copy = bin.require_matching(
+                "dispatch_unsafe_avx2_out_of_line::<CopyStridedRowsStream>",
+                1,
+                |f| {
+                    f.name.contains("arch::dispatch_unsafe_avx2_out_of_line::<")
+                        && f.name.contains("CopyStridedRowsStream")
+                },
+            );
+            for func in avx2_copy {
+                assert_no_stack_probes(func);
+                assert_no_legacy_movntdq(func);
+                assert!(
+                    func.has_register("%ymm") && func.has_mnemonic("vmovntdq"),
+                    "Expected `%ymm` and `vmovntdq` in `{}`.",
+                    func.name,
+                );
+            }
         }
 
         let avx512_rows = bin.require_matching(
@@ -929,6 +1024,25 @@ mod tests {
             assert!(
                 func.has_register("%zmm"),
                 "Expected `%zmm` SIMD instructions in `{}`.",
+                func.name,
+            );
+        }
+
+        let avx512_copy = bin.require_matching(
+            "dispatch_unsafe_avx512_out_of_line::<CopyStridedRowsStream>",
+            1,
+            |f| {
+                f.name
+                    .contains("arch::dispatch_unsafe_avx512_out_of_line::<")
+                    && f.name.contains("CopyStridedRowsStream")
+            },
+        );
+        for func in avx512_copy {
+            assert_no_stack_probes(func);
+            assert_no_legacy_movntdq(func);
+            assert!(
+                func.has_register("%zmm") && func.has_mnemonic("vmovntdq"),
+                "Expected `%zmm` and `vmovntdq` in `{}`.",
                 func.name,
             );
         }

@@ -790,3 +790,375 @@ fn test_copy_rects_full_pipeline_last_memory_smooth_hints_and_parallel_blits() {
         assert_eq!(dst_cr, exp_cr);
     });
 }
+
+#[test]
+fn test_scroll_probes_and_row_blit_cross_tier_parity() {
+    let tiers = arch::Tier::supported_tiers();
+    assert!(!tiers.is_empty());
+
+    // 1. `detect_copy_rects_with_tier` parity across all supported tiers for
+    //    scrolling (`Xrgb8888`/`Argb8888`, up/down, split-pane) and
+    //    non-scrolling (unchanged, alpha-only XRGB, typing, solid fill, tab
+    //    switch) frames.
+    #[cfg(not(miri))]
+    {
+        let width = 512usize;
+        let height = 400usize;
+        let stride = width * 4 + 16;
+        let doc = make_textured_doc(width, height + 160, 0x1122_3344, true);
+        let mut prev = vec![0u8; height * stride];
+        blit_doc_sub(
+            &mut prev,
+            stride,
+            &doc,
+            width,
+            (0, 0),
+            (width, height),
+            (0, 0),
+        );
+
+        let make_split_scroll = |base: &[u8], dy: i32| -> Vec<u8> {
+            let mut curr = base.to_vec();
+            let sx = 69usize;
+            let sw = 365usize;
+            let sy0 = 24usize;
+            let sh = 352usize;
+            let shift = dy.unsigned_abs() as usize;
+            let copy_h = sh - shift;
+            if dy < 0 {
+                for ry in 0..copy_h {
+                    let s = (sy0 + shift + ry) * stride + sx * 4;
+                    let d = (sy0 + ry) * stride + sx * 4;
+                    curr[d..d + sw * 4].copy_from_slice(&base[s..s + sw * 4]);
+                }
+                for ry in copy_h..sh {
+                    let s = (height + ry - copy_h) * width * 4 + sx * 4;
+                    let d = (sy0 + ry) * stride + sx * 4;
+                    curr[d..d + sw * 4].copy_from_slice(&doc[s..s + sw * 4]);
+                }
+            } else {
+                for ry in 0..copy_h {
+                    let s = (sy0 + ry) * stride + sx * 4;
+                    let d = (sy0 + shift + ry) * stride + sx * 4;
+                    curr[d..d + sw * 4].copy_from_slice(&base[s..s + sw * 4]);
+                }
+                for ry in 0..shift {
+                    let s = (height + ry) * width * 4 + sx * 4;
+                    let d = (sy0 + ry) * stride + sx * 4;
+                    curr[d..d + sw * 4].copy_from_slice(&doc[s..s + sw * 4]);
+                }
+            }
+            curr
+        };
+
+        let mut curr_up = vec![0u8; height * stride];
+        blit_doc_sub(
+            &mut curr_up,
+            stride,
+            &doc,
+            width,
+            (0, 0),
+            (width, height),
+            (0, 48),
+        );
+        let mut curr_down = prev.clone();
+        curr_down[52 * stride..height * stride].copy_from_slice(&prev[..(height - 52) * stride]);
+        blit_doc_sub(
+            &mut curr_down,
+            stride,
+            &doc,
+            width,
+            (0, 0),
+            (width, 52),
+            (0, height),
+        );
+        let curr_split_up = make_split_scroll(&prev, -37);
+        let curr_split_down = make_split_scroll(&prev, 43);
+
+        let mut curr_alpha_only = prev.clone();
+        for y in 0..height {
+            for x in 0..width {
+                curr_alpha_only[y * stride + x * 4 + 3] ^= 0x77;
+            }
+        }
+        let mut curr_typing = prev.clone();
+        for y in 100..118 {
+            for x in 80..220 {
+                curr_typing[y * stride + x * 4] ^= 0x5A;
+            }
+        }
+        let curr_solid = vec![0x42u8; height * stride];
+        let curr_tab_switch: Vec<u8> = prev.iter().map(|&b| b.wrapping_add(0x6D) ^ 0x3C).collect();
+
+        for format in [BufferFormat::Xrgb8888, BufferFormat::Argb8888] {
+            let meta = BufferMetadata {
+                width: width as i32,
+                height: height as i32,
+                stride: stride as i32,
+                format,
+            };
+            let cases: [(&str, &[u8], Option<i32>); 9] = [
+                ("full_up", &curr_up, Some(-48)),
+                ("full_down", &curr_down, Some(52)),
+                ("split_up", &curr_split_up, Some(-37)),
+                ("split_down", &curr_split_down, Some(43)),
+                ("unchanged", &prev, None),
+                ("alpha_only", &curr_alpha_only, None),
+                ("typing", &curr_typing, None),
+                ("solid", &curr_solid, None),
+                ("tab_switch", &curr_tab_switch, None),
+            ];
+            for (name, curr_bytes, expected_dy) in cases {
+                let p = curr_bytes.as_ptr();
+                // SAFETY: `curr_bytes` stays live for the detection calls below.
+                let bp = unsafe { BufferPointer::new(&p, curr_bytes.len()) };
+                let baseline = crate::filtering::scroll::detect_copy_rects_with_tier(
+                    bp,
+                    &prev,
+                    meta,
+                    None,
+                    FrameHints::default(),
+                    tiers[0],
+                );
+                match expected_dy {
+                    Some(dy) => {
+                        assert_eq!(
+                            baseline.len(),
+                            1,
+                            "expected 1 CopyRect dy={dy} on {name} ({format:?}), got {baseline:?}"
+                        );
+                        assert_eq!(
+                            baseline[0].dy(),
+                            i64::from(dy),
+                            "unexpected dy on {name} ({format:?})"
+                        );
+                    },
+                    None => assert!(
+                        baseline.is_empty(),
+                        "false positive CopyRect on {name} ({format:?}): {baseline:?}"
+                    ),
+                }
+                for &tier in &tiers[1..] {
+                    let got = crate::filtering::scroll::detect_copy_rects_with_tier(
+                        bp,
+                        &prev,
+                        meta,
+                        None,
+                        FrameHints::default(),
+                        tier,
+                    );
+                    assert_eq!(
+                        got, baseline,
+                        "tier={tier:?} vs {:?} mismatch on {name} ({format:?})",
+                        tiers[0]
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Direct `copy_rect_rows` temporal vs streaming parity across all
+    //    supported tiers, odd widths, aligned/unaligned `rect.x`, padded
+    //    strides, and every `dy` overlap/disjoint boundary.
+    let rect_xs: &[u32] = if cfg!(miri) {
+        &[0, 1, 16]
+    } else {
+        &[0, 1, 3, 7, 8, 15, 16, 17]
+    };
+    let widths: Vec<u32> = if cfg!(miri) {
+        vec![1, 7, 16, 17, 65]
+    } else {
+        (1u32..=65).chain([127, 128, 129, 255, 256]).collect()
+    };
+    let scroll_h = 36u32;
+    let dys: &[i32] = if cfg!(miri) {
+        &[-1, 1, -18, 25, -35]
+    } else {
+        &[-1, 1, -7, 7, -12, 12, -15, 15, -18, 18, -25, 25, -35, 35]
+    };
+    let pads: &[usize] = if cfg!(miri) {
+        &[0, 20]
+    } else {
+        &[0, 4, 20, 64]
+    };
+    for &stride_pad in pads {
+        for &rx in rect_xs {
+            for &rw in &widths {
+                let frame_w = rx as usize + rw as usize + 3;
+                let frame_h = scroll_h as usize + 4;
+                let st = frame_w * 4 + stride_pad;
+                let base: Vec<u8> = (0..frame_h * st)
+                    .map(|i| ((i * 29 + rw as usize * 7 + rx as usize) & 0xFF) as u8)
+                    .collect();
+
+                let active_dys: &[i32] = if matches!(
+                    rw,
+                    1 | 7
+                        | 15
+                        | 16
+                        | 17
+                        | 31
+                        | 32
+                        | 33
+                        | 63
+                        | 64
+                        | 65
+                        | 127
+                        | 128
+                        | 129
+                        | 255
+                        | 256
+                ) {
+                    dys
+                } else {
+                    &[-1, 1, -12, 18, -25, 35]
+                };
+                for &dy in active_dys {
+                    let shift = dy.unsigned_abs();
+                    let copy_h = scroll_h - shift;
+                    let move_up = dy < 0;
+                    let src_y0 = if move_up { 2 + shift } else { 2 };
+                    let dst_y0 = if move_up { 2 } else { 2 + shift };
+                    let cr = CopyRect {
+                        src_x: rx,
+                        src_y: src_y0,
+                        dst_x: rx,
+                        dst_y: dst_y0,
+                        w: rw,
+                        h: copy_h,
+                    };
+                    let mut expected = base.clone();
+                    apply_copy_rect_in_place(&mut expected, st, cr);
+                    let disjoint = shift >= copy_h;
+                    for &tier in &tiers {
+                        for use_stream in [false, true] {
+                            let mut buf = base.clone();
+                            // SAFETY: `cr` is strictly in-bounds of `buf`, and `!move_up`
+                            // orders overlapping rows away from overwritten sources.
+                            unsafe {
+                                crate::filtering::scroll::copy_rect_rows(
+                                    buf.as_ptr(),
+                                    buf.as_mut_ptr(),
+                                    st,
+                                    rx as usize * 4,
+                                    rx as usize * 4,
+                                    rw as usize * 4,
+                                    src_y0 as usize,
+                                    dst_y0 as usize,
+                                    copy_h as usize,
+                                    !move_up,
+                                    disjoint,
+                                    tier,
+                                    use_stream,
+                                );
+                            }
+                            assert_eq!(
+                                buf, expected,
+                                "copy_rect_rows mismatch tier={tier:?} stream={use_stream} cr={cr:?} pad={stride_pad}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_scroll_parallel_blit_cross_tier_parity() {
+    let tiers = arch::Tier::supported_tiers();
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(4).unwrap()).unwrap();
+
+    // Full-width and partial-pane parallel blits (`>= 512 KiB`) across
+    // 64B-aligned and unaligned `x`, padded strides (`stride % 64 == 0` and
+    // `stride % 64 != 0`), `3840`-wide 4K width, and every overlap/disjoint
+    // `dy` regime.
+    let geometries: &[(usize, usize, &[(u32, u32, u32, u32)])] = &[
+        (
+            320,
+            1024 * 4,
+            &[
+                (0, 0, 1024, 320),
+                (1, 8, 1007, 300),
+                (3, 8, 993, 300),
+                (7, 8, 977, 300),
+                (8, 8, 960, 300),
+                (15, 8, 945, 300),
+                (16, 8, 944, 300),
+                (17, 8, 943, 300),
+            ],
+        ),
+        (
+            320,
+            1024 * 4 + 20, // `stride % 64 != 0`
+            &[(0, 0, 1024, 320), (17, 12, 929, 296)],
+        ),
+        (
+            160,
+            3840 * 4, // 4K width, `2.46 MiB` (`>= 512 KiB`)
+            &[(0, 0, 3840, 160), (773, 12, 3051, 140)],
+        ),
+    ];
+
+    for &(fh, stride, rects) in geometries {
+        let base: Vec<u8> = (0..fh * stride)
+            .map(|i| ((i * 31 + (i >> 8) * 17) & 0xFF) as u8)
+            .collect();
+        for &(rx, ry, rw, rh) in rects {
+            let h = rh as i32;
+            let dys = [
+                -1,
+                1,
+                -(h / 4),
+                h / 4,
+                -(h / 3),
+                h / 3,
+                -(h * 2 / 5),
+                h * 2 / 5,
+                -(h / 2),
+                h / 2,
+                -(h * 3 / 5),
+                h * 3 / 5,
+                -(h - 1),
+                h - 1,
+            ];
+            for dy in dys {
+                let shift = dy.unsigned_abs();
+                let copy_h = rh - shift;
+                let (src_y, dst_y) = if dy < 0 {
+                    (ry + shift, ry)
+                } else {
+                    (ry, ry + shift)
+                };
+                let cr = CopyRect {
+                    src_x: rx,
+                    src_y,
+                    dst_x: rx,
+                    dst_y,
+                    w: rw,
+                    h: copy_h,
+                };
+                let mut expected = base.clone();
+                apply_copy_rect_in_place(&mut expected, stride, cr);
+                for &tier in &tiers {
+                    for use_stream in [false, true] {
+                        let mut got = base.clone();
+                        crate::filtering::scroll::apply_copy_rect_in_place_parallel_with(
+                            &mut got,
+                            stride,
+                            cr,
+                            &mut decomp,
+                            tier,
+                            use_stream,
+                        );
+                        assert_eq!(
+                            got, expected,
+                            "parallel scroll mismatch tier={tier:?} stream={use_stream} cr={cr:?} stride={stride}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

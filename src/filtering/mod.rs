@@ -99,6 +99,7 @@ use crate::filtering::palette::MAX_PALETTE_COLORS;
 use crate::filtering::palette::PaletteLut4;
 use crate::filtering::phase_a::ActiveRowBandCtx;
 use crate::filtering::phase_a::QuadBbox;
+use crate::serialization::framing::CopyRect;
 use crate::vec4u8::Vec4u8;
 
 /// Minimum band height (rows) to partition into `256x256` 2D tiles. Bands
@@ -125,6 +126,16 @@ pub(crate) trait RowDiffKernel: Copy {
     /// Caller must ensure `src.len() == dst.len()`, `dst.len().is_multiple_of(16)`,
     /// and `dst.as_mut_ptr()` is aligned to `Self::STREAM_ALIGN`.
     unsafe fn copy_row_stream(self, src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]);
+
+    /// Copies `len` non-overlapping bytes from `src` to `dst` using
+    /// cache-line-aligned non-temporal streaming stores on the interior (and
+    /// regular stores on unaligned head/tail bytes). Caller must execute
+    /// [`Self::fence_stream`] once after all streaming copies complete.
+    ///
+    /// # Safety
+    /// `src` must be readable for `len` bytes, `dst` must be writable for `len`
+    /// bytes, and `[src, src + len)` must not overlap `[dst, dst + len)`.
+    unsafe fn copy_bytes_stream(self, src: *const u8, dst: *mut u8, len: usize);
 
     /// Compares `src` against `shadow` (`HAS_ALPHA == false` ignores byte 3).
     /// Returns `None` without writing to `shadow` when all compared pixels
@@ -154,6 +165,85 @@ pub(crate) trait RowDiffKernel: Copy {
         n_px: usize,
         first_word: u32,
     ) -> (bool, bool);
+
+    /// Zero-hash Tier-0 16-pixel (`64 B`) scroll strip activity probe.
+    ///
+    /// Reads `curr` strictly once through raw loads (TOCTOU-safe over `wl_shm`)
+    /// and compares against `prev` (`BGRA` when `HAS_ALPHA`, ignoring byte 3
+    /// when `!HAS_ALPHA`). Returns `None` when all 16 pixels match `prev`, or
+    /// `Some(non_uniform)` when at least one pixel differs (`non_uniform` is
+    /// `true` iff the 16 canonical `curr` pixels are not all identical).
+    ///
+    /// # Safety
+    /// `curr` and `prev` must each be readable for at least 16 `Vec4u8` pixels.
+    unsafe fn probe_strip_activity<const HAS_ALPHA: bool>(
+        self,
+        curr: *const Vec4u8,
+        prev: *const Vec4u8,
+    ) -> Option<bool>;
+
+    /// Phase-1b 16-pixel (`64 B`) `curr` scroll strip probe returning
+    /// `(changed, Option<hash>)`.
+    ///
+    /// Reads `curr` strictly once (TOCTOU-safe over `wl_shm`). Returns
+    /// `(false, None)` when all 16 pixels match `prev`, `(true, None)` when
+    /// changed but uniform, or `(true, Some(hash))` with the canonical 64-bit
+    /// strip hash matching [`Self::hash_prev_strip_non_uniform`].
+    ///
+    /// # Safety
+    /// `curr` and `prev` must each be readable for at least 16 `Vec4u8` pixels.
+    unsafe fn probe_curr_strip_hash<const HAS_ALPHA: bool>(
+        self,
+        curr: *const Vec4u8,
+        prev: *const Vec4u8,
+    ) -> (bool, Option<u64>);
+
+    /// Phase-1b 16-pixel (`64 B`) `prev` scroll strip probe returning `None` on
+    /// uniform solid-color strips and `Some(hash)` otherwise, producing the
+    /// exact same 64-bit hash as [`Self::probe_curr_strip_hash`] across all tiers.
+    ///
+    /// # Safety
+    /// `prev` must be readable for at least 16 `Vec4u8` pixels.
+    unsafe fn hash_prev_strip_non_uniform<const HAS_ALPHA: bool>(
+        self,
+        prev: *const Vec4u8,
+    ) -> Option<u64>;
+
+    /// Phase-2a 16-pixel (`64 B`) scroll strip match score comparing `curr`
+    /// (`dst_y`) against `prev_src` (`src_y`) and `prev_dst` (`dst_y`).
+    ///
+    /// Reads `curr` strictly once (TOCTOU-safe). Returns `3` when `>= 12/16`
+    /// pixels match `prev_src` and at least one matching pixel differs from
+    /// `prev_dst`, `0` when `>= 12/16` match `prev_src` with zero moved pixels,
+    /// and `-4` otherwise.
+    ///
+    /// # Safety
+    /// `curr`, `prev_src`, and `prev_dst` must each be readable for at least 16
+    /// `Vec4u8` pixels.
+    unsafe fn score_strip_row<const HAS_ALPHA: bool>(
+        self,
+        curr: *const Vec4u8,
+        prev_src: *const Vec4u8,
+        prev_dst: *const Vec4u8,
+    ) -> i32;
+
+    /// Runs multi-stage 2D copy-rect detection out-of-line from Tier 0 so
+    /// unchanged frames never allocate hash tables or trigger stack probes.
+    #[inline(never)]
+    fn detect_copy_rects_after_tier0<const HAS_ALPHA: bool>(
+        self,
+        curr: view::ImagePointer<'_, Vec4u8>,
+        prev: &[Vec4u8],
+        band_y0: usize,
+        band_y1: usize,
+        grid: &scroll::Tier0Grid,
+        hints: &scroll::FrameHints,
+        out: &mut Vec<CopyRect>,
+    ) {
+        scroll::detect_copy_rects_after_tier0_with::<Self, HAS_ALPHA>(
+            self, curr, prev, band_y0, band_y1, grid, hints, out,
+        );
+    }
 
     fn fence_stream(self);
 

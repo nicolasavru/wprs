@@ -44,21 +44,26 @@ use std::arch::x86_64::_mm_stream_si128;
 use std::arch::x86_64::_mm_sub_epi8;
 use std::arch::x86_64::_mm_unpacklo_epi32;
 use std::arch::x86_64::_mm_unpacklo_epi64;
+use std::arch::x86_64::_mm_xor_si128;
 use std::arch::x86_64::_mm256_abs_epi8;
 use std::arch::x86_64::_mm256_add_epi8;
 use std::arch::x86_64::_mm256_add_epi64;
 use std::arch::x86_64::_mm256_alignr_epi8;
 use std::arch::x86_64::_mm256_and_si256;
 use std::arch::x86_64::_mm256_blendv_ps;
+use std::arch::x86_64::_mm256_broadcastd_epi32;
 use std::arch::x86_64::_mm256_broadcastsi128_si256;
 use std::arch::x86_64::_mm256_castps_si256;
 use std::arch::x86_64::_mm256_castsi256_ps;
 use std::arch::x86_64::_mm256_castsi256_si128;
+use std::arch::x86_64::_mm256_cmpeq_epi32;
 use std::arch::x86_64::_mm256_extracti128_si256;
 use std::arch::x86_64::_mm256_loadu_si256;
 use std::arch::x86_64::_mm256_madd_epi16;
 use std::arch::x86_64::_mm256_maddubs_epi16;
 use std::arch::x86_64::_mm256_movemask_epi8;
+use std::arch::x86_64::_mm256_movemask_ps;
+use std::arch::x86_64::_mm256_mul_epu32;
 use std::arch::x86_64::_mm256_or_si256;
 use std::arch::x86_64::_mm256_packus_epi16;
 use std::arch::x86_64::_mm256_permute2x128_si256;
@@ -79,16 +84,19 @@ use std::arch::x86_64::_mm256_slli_epi16;
 use std::arch::x86_64::_mm256_slli_si256;
 use std::arch::x86_64::_mm256_sllv_epi32;
 use std::arch::x86_64::_mm256_srli_epi16;
+use std::arch::x86_64::_mm256_srli_epi64;
 use std::arch::x86_64::_mm256_srlv_epi32;
 use std::arch::x86_64::_mm256_storeu_si256;
 use std::arch::x86_64::_mm256_stream_si256;
 use std::arch::x86_64::_mm256_sub_epi8;
+use std::arch::x86_64::_mm256_testz_si256;
 use std::arch::x86_64::_mm256_unpackhi_epi8;
 use std::arch::x86_64::_mm256_unpackhi_epi16;
 use std::arch::x86_64::_mm256_unpackhi_epi64;
 use std::arch::x86_64::_mm256_unpacklo_epi8;
 use std::arch::x86_64::_mm256_unpacklo_epi16;
 use std::arch::x86_64::_mm256_unpacklo_epi64;
+use std::arch::x86_64::_mm256_xor_si256;
 use std::arch::x86_64::_mm256_zextsi128_si256;
 use std::mem::MaybeUninit;
 
@@ -1249,6 +1257,183 @@ impl Kernel {
     }
 }
 
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hash_strip_avx2<const HAS_ALPHA: bool>(
+    c0: __m256i,
+    c1: __m256i,
+    rgb_mask: __m256i,
+) -> u64 {
+    const M: [u32; 16] = crate::filtering::scroll::STRIP_HASH_MULS;
+    const MUL_EVEN_LO: [u64; 4] = [M[0] as u64, M[2] as u64, M[4] as u64, M[6] as u64];
+    const MUL_ODD_LO: [u64; 4] = [M[1] as u64, M[3] as u64, M[5] as u64, M[7] as u64];
+    const MUL_EVEN_HI: [u64; 4] = [M[8] as u64, M[10] as u64, M[12] as u64, M[14] as u64];
+    const MUL_ODD_HI: [u64; 4] = [M[9] as u64, M[11] as u64, M[13] as u64, M[15] as u64];
+    // SAFETY: Caller guarantees AVX2.
+    unsafe {
+        let (cm0, cm1) = if HAS_ALPHA {
+            (c0, c1)
+        } else {
+            (
+                _mm256_and_si256(c0, rgb_mask),
+                _mm256_and_si256(c1, rgb_mask),
+            )
+        };
+        let me_lo = _mm256_loadu_si256(MUL_EVEN_LO.as_ptr().cast::<__m256i>());
+        let mo_lo = _mm256_loadu_si256(MUL_ODD_LO.as_ptr().cast::<__m256i>());
+        let me_hi = _mm256_loadu_si256(MUL_EVEN_HI.as_ptr().cast::<__m256i>());
+        let mo_hi = _mm256_loadu_si256(MUL_ODD_HI.as_ptr().cast::<__m256i>());
+        let a0 = _mm256_mul_epu32(cm0, me_lo);
+        let a1 = _mm256_mul_epu32(_mm256_srli_epi64::<32>(cm0), mo_lo);
+        let b0 = _mm256_mul_epu32(cm1, me_hi);
+        let b1 = _mm256_mul_epu32(_mm256_srli_epi64::<32>(cm1), mo_hi);
+        let t = _mm256_add_epi64(_mm256_xor_si256(a0, b0), _mm256_xor_si256(a1, b1));
+        let v128 = _mm_xor_si128(_mm256_castsi256_si128(t), _mm256_extracti128_si256::<1>(t));
+        let x0 = _mm_cvtsi128_si64(v128) as u64;
+        let x1 = _mm_extract_epi64::<1>(v128) as u64;
+        crate::filtering::scroll::finalize_strip_hash(x0, x1)
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn probe_strip_activity_impl<const HAS_ALPHA: bool>(
+    curr: *const Vec4u8,
+    prev: *const Vec4u8,
+) -> Option<bool> {
+    // SAFETY: Caller guarantees AVX2 and 16 readable pixels.
+    unsafe {
+        let rgb_mask = _mm256_set1_epi32(0x00FF_FFFFu32 as i32);
+        let c0 = _mm256_loadu_si256(curr.cast::<__m256i>());
+        let c1 = _mm256_loadu_si256(curr.add(8).cast::<__m256i>());
+        let d0 = _mm256_xor_si256(c0, _mm256_loadu_si256(prev.cast::<__m256i>()));
+        let d1 = _mm256_xor_si256(c1, _mm256_loadu_si256(prev.add(8).cast::<__m256i>()));
+        let diff = _mm256_or_si256(d0, d1);
+        let changed = if HAS_ALPHA {
+            _mm256_testz_si256(diff, diff) == 0
+        } else {
+            _mm256_testz_si256(diff, rgb_mask) == 0
+        };
+        if !changed {
+            return None;
+        }
+        let first = _mm256_broadcastd_epi32(_mm256_castsi256_si128(c0));
+        let u = _mm256_or_si256(_mm256_xor_si256(c0, first), _mm256_xor_si256(c1, first));
+        let non_uniform = if HAS_ALPHA {
+            _mm256_testz_si256(u, u) == 0
+        } else {
+            _mm256_testz_si256(u, rgb_mask) == 0
+        };
+        Some(non_uniform)
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn probe_curr_strip_hash_impl<const HAS_ALPHA: bool>(
+    curr: *const Vec4u8,
+    prev: *const Vec4u8,
+) -> (bool, Option<u64>) {
+    // SAFETY: Caller guarantees AVX2 and 16 readable pixels.
+    unsafe {
+        let rgb_mask = _mm256_set1_epi32(0x00FF_FFFFu32 as i32);
+        let c0 = _mm256_loadu_si256(curr.cast::<__m256i>());
+        let c1 = _mm256_loadu_si256(curr.add(8).cast::<__m256i>());
+        let d0 = _mm256_xor_si256(c0, _mm256_loadu_si256(prev.cast::<__m256i>()));
+        let d1 = _mm256_xor_si256(c1, _mm256_loadu_si256(prev.add(8).cast::<__m256i>()));
+        let diff = _mm256_or_si256(d0, d1);
+        let changed = if HAS_ALPHA {
+            _mm256_testz_si256(diff, diff) == 0
+        } else {
+            _mm256_testz_si256(diff, rgb_mask) == 0
+        };
+        if !changed {
+            return (false, None);
+        }
+        let first = _mm256_broadcastd_epi32(_mm256_castsi256_si128(c0));
+        let u = _mm256_or_si256(_mm256_xor_si256(c0, first), _mm256_xor_si256(c1, first));
+        let non_uniform = if HAS_ALPHA {
+            _mm256_testz_si256(u, u) == 0
+        } else {
+            _mm256_testz_si256(u, rgb_mask) == 0
+        };
+        if !non_uniform {
+            return (true, None);
+        }
+        (true, Some(hash_strip_avx2::<HAS_ALPHA>(c0, c1, rgb_mask)))
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hash_prev_strip_non_uniform_impl<const HAS_ALPHA: bool>(
+    prev: *const Vec4u8,
+) -> Option<u64> {
+    // SAFETY: Caller guarantees AVX2 and 16 readable pixels.
+    unsafe {
+        let rgb_mask = _mm256_set1_epi32(0x00FF_FFFFu32 as i32);
+        let p0 = _mm256_loadu_si256(prev.cast::<__m256i>());
+        let p1 = _mm256_loadu_si256(prev.add(8).cast::<__m256i>());
+        let first = _mm256_broadcastd_epi32(_mm256_castsi256_si128(p0));
+        let u = _mm256_or_si256(_mm256_xor_si256(p0, first), _mm256_xor_si256(p1, first));
+        let non_uniform = if HAS_ALPHA {
+            _mm256_testz_si256(u, u) == 0
+        } else {
+            _mm256_testz_si256(u, rgb_mask) == 0
+        };
+        if !non_uniform {
+            return None;
+        }
+        Some(hash_strip_avx2::<HAS_ALPHA>(p0, p1, rgb_mask))
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn score_strip_row_impl<const HAS_ALPHA: bool>(
+    curr: *const Vec4u8,
+    prev_src: *const Vec4u8,
+    prev_dst: *const Vec4u8,
+) -> i32 {
+    // SAFETY: Caller guarantees AVX2 and 16 readable pixels.
+    unsafe {
+        let rgb_mask = _mm256_set1_epi32(0x00FF_FFFFu32 as i32);
+        let zero = _mm256_setzero_si256();
+        let c0 = _mm256_loadu_si256(curr.cast::<__m256i>());
+        let c1 = _mm256_loadu_si256(curr.add(8).cast::<__m256i>());
+        let d0 = _mm256_xor_si256(c0, _mm256_loadu_si256(prev_src.cast::<__m256i>()));
+        let d1 = _mm256_xor_si256(c1, _mm256_loadu_si256(prev_src.add(8).cast::<__m256i>()));
+        let (dm0, dm1) = if HAS_ALPHA {
+            (d0, d1)
+        } else {
+            (
+                _mm256_and_si256(d0, rgb_mask),
+                _mm256_and_si256(d1, rgb_mask),
+            )
+        };
+        let eq0 = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(dm0, zero))) as u32;
+        let eq1 = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(dm1, zero))) as u32;
+        let eq_ps = eq0 | (eq1 << 8);
+        if eq_ps.count_ones() < 12 {
+            return -4;
+        }
+        let e0 = _mm256_xor_si256(c0, _mm256_loadu_si256(prev_dst.cast::<__m256i>()));
+        let e1 = _mm256_xor_si256(c1, _mm256_loadu_si256(prev_dst.add(8).cast::<__m256i>()));
+        let (em0, em1) = if HAS_ALPHA {
+            (e0, e1)
+        } else {
+            (
+                _mm256_and_si256(e0, rgb_mask),
+                _mm256_and_si256(e1, rgb_mask),
+            )
+        };
+        let eq_p0_0 = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(em0, zero))) as u32;
+        let eq_p0_1 = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(em1, zero))) as u32;
+        let eq_p0 = eq_p0_0 | (eq_p0_1 << 8);
+        if (eq_ps & !eq_p0) != 0 { 3 } else { 0 }
+    }
+}
+
 impl RowDiffKernel for Kernel {
     const STREAM_ALIGN: usize = 32;
 
@@ -1262,6 +1447,12 @@ impl RowDiffKernel for Kernel {
     unsafe fn copy_row_stream(self, src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
         // SAFETY: `Kernel` witnesses AVX2 support and caller upholds alignment.
         unsafe { copy_row_stream_impl(src, dst) };
+    }
+
+    #[inline(always)]
+    unsafe fn copy_bytes_stream(self, src: *const u8, dst: *mut u8, len: usize) {
+        // SAFETY: `self` witnesses AVX2; caller guarantees non-overlapping ranges.
+        unsafe { simd_bytes::copy_bytes_stream::<Avx2Bytes>(src, dst, len) };
     }
 
     #[inline(always)]
@@ -1285,6 +1476,65 @@ impl RowDiffKernel for Kernel {
         // SAFETY: `Kernel` witnesses `avx2` support, and caller upholds pointer
         // bounds and non-overlapping invariants.
         unsafe { simd_bytes::copy_and_scan_row::<Avx2Bytes, HAS_ALPHA>(src, dst, n_px, first_word) }
+    }
+
+    #[inline(always)]
+    unsafe fn probe_strip_activity<const HAS_ALPHA: bool>(
+        self,
+        curr: *const Vec4u8,
+        prev: *const Vec4u8,
+    ) -> Option<bool> {
+        // SAFETY: `self` witnesses AVX2; caller guarantees 16 readable pixels.
+        unsafe { probe_strip_activity_impl::<HAS_ALPHA>(curr, prev) }
+    }
+
+    #[inline(always)]
+    unsafe fn probe_curr_strip_hash<const HAS_ALPHA: bool>(
+        self,
+        curr: *const Vec4u8,
+        prev: *const Vec4u8,
+    ) -> (bool, Option<u64>) {
+        // SAFETY: `self` witnesses AVX2; caller guarantees 16 readable pixels.
+        unsafe { probe_curr_strip_hash_impl::<HAS_ALPHA>(curr, prev) }
+    }
+
+    #[inline(always)]
+    unsafe fn hash_prev_strip_non_uniform<const HAS_ALPHA: bool>(
+        self,
+        prev: *const Vec4u8,
+    ) -> Option<u64> {
+        // SAFETY: `self` witnesses AVX2; caller guarantees 16 readable pixels.
+        unsafe { hash_prev_strip_non_uniform_impl::<HAS_ALPHA>(prev) }
+    }
+
+    #[inline(always)]
+    unsafe fn score_strip_row<const HAS_ALPHA: bool>(
+        self,
+        curr: *const Vec4u8,
+        prev_src: *const Vec4u8,
+        prev_dst: *const Vec4u8,
+    ) -> i32 {
+        // SAFETY: `self` witnesses AVX2; caller guarantees 16 readable pixels.
+        unsafe { score_strip_row_impl::<HAS_ALPHA>(curr, prev_src, prev_dst) }
+    }
+
+    #[inline(always)]
+    fn detect_copy_rects_after_tier0<const HAS_ALPHA: bool>(
+        self,
+        curr: crate::filtering::view::ImagePointer<'_, Vec4u8>,
+        prev: &[Vec4u8],
+        band_y0: usize,
+        band_y1: usize,
+        grid: &crate::filtering::scroll::Tier0Grid,
+        hints: &crate::filtering::scroll::FrameHints,
+        out: &mut Vec<crate::serialization::framing::CopyRect>,
+    ) {
+        // SAFETY: `self` witnesses AVX2.
+        unsafe {
+            detect_copy_rects_after_tier0_impl::<HAS_ALPHA>(
+                self, curr, prev, band_y0, band_y1, grid, hints, out,
+            );
+        }
     }
 
     #[inline(always)]

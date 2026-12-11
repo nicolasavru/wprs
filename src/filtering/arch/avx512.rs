@@ -26,29 +26,40 @@ use std::arch::x86_64::__m128i;
 use std::arch::x86_64::__m256i;
 use std::arch::x86_64::__m512i;
 use std::arch::x86_64::_mm_add_epi8;
+use std::arch::x86_64::_mm_cvtsi128_si64;
+use std::arch::x86_64::_mm_extract_epi64;
 use std::arch::x86_64::_mm_loadl_epi64;
 use std::arch::x86_64::_mm_loadu_si128;
 use std::arch::x86_64::_mm_sfence;
 use std::arch::x86_64::_mm_srli_epi16;
 use std::arch::x86_64::_mm_storeu_si128;
 use std::arch::x86_64::_mm_unpacklo_epi8;
+use std::arch::x86_64::_mm_xor_si128;
 use std::arch::x86_64::_mm256_add_epi8;
+use std::arch::x86_64::_mm256_add_epi64;
+use std::arch::x86_64::_mm256_castsi256_si128;
+use std::arch::x86_64::_mm256_extracti128_si256;
 use std::arch::x86_64::_mm256_loadu_si256;
 use std::arch::x86_64::_mm256_setr_epi32;
 use std::arch::x86_64::_mm256_storeu_si256;
+use std::arch::x86_64::_mm256_xor_si256;
 use std::arch::x86_64::_mm512_abs_epi8;
 use std::arch::x86_64::_mm512_add_epi8;
 use std::arch::x86_64::_mm512_add_epi64;
 use std::arch::x86_64::_mm512_alignr_epi32;
 use std::arch::x86_64::_mm512_and_si512;
 use std::arch::x86_64::_mm512_broadcast_i32x4;
+use std::arch::x86_64::_mm512_broadcastd_epi32;
 use std::arch::x86_64::_mm512_bslli_epi128;
 use std::arch::x86_64::_mm512_castsi256_si512;
+use std::arch::x86_64::_mm512_castsi512_si128;
 use std::arch::x86_64::_mm512_castsi512_si256;
+use std::arch::x86_64::_mm512_cmpeq_epi32_mask;
 use std::arch::x86_64::_mm512_cvtepi16_epi8;
 use std::arch::x86_64::_mm512_cvtepi32_epi8;
 use std::arch::x86_64::_mm512_cvtepu8_epi32;
 use std::arch::x86_64::_mm512_extracti32x4_epi32;
+use std::arch::x86_64::_mm512_extracti64x4_epi64;
 use std::arch::x86_64::_mm512_inserti32x4;
 use std::arch::x86_64::_mm512_inserti64x4;
 use std::arch::x86_64::_mm512_loadu_si512;
@@ -56,10 +67,13 @@ use std::arch::x86_64::_mm512_madd_epi16;
 use std::arch::x86_64::_mm512_maddubs_epi16;
 use std::arch::x86_64::_mm512_mask_alignr_epi32;
 use std::arch::x86_64::_mm512_mask_blend_epi32;
+use std::arch::x86_64::_mm512_mask_cmpneq_epi32_mask;
 use std::arch::x86_64::_mm512_mask_storeu_epi8;
+use std::arch::x86_64::_mm512_mask_test_epi8_mask;
 use std::arch::x86_64::_mm512_maskz_loadu_epi8;
 use std::arch::x86_64::_mm512_maskz_permutexvar_epi8;
 use std::arch::x86_64::_mm512_maskz_sub_epi8;
+use std::arch::x86_64::_mm512_mul_epu32;
 use std::arch::x86_64::_mm512_permutex2var_epi8;
 use std::arch::x86_64::_mm512_permutexvar_epi8;
 use std::arch::x86_64::_mm512_permutexvar_epi32;
@@ -70,12 +84,14 @@ use std::arch::x86_64::_mm512_set1_epi16;
 use std::arch::x86_64::_mm512_set1_epi32;
 use std::arch::x86_64::_mm512_setzero_si512;
 use std::arch::x86_64::_mm512_shuffle_epi8;
+use std::arch::x86_64::_mm512_srli_epi64;
 use std::arch::x86_64::_mm512_srlv_epi32;
 use std::arch::x86_64::_mm512_storeu_si512;
 use std::arch::x86_64::_mm512_stream_si512;
 use std::arch::x86_64::_mm512_sub_epi8;
 use std::arch::x86_64::_mm512_ternarylogic_epi32;
 use std::arch::x86_64::_mm512_test_epi8_mask;
+use std::arch::x86_64::_mm512_xor_si512;
 use std::arch::x86_64::_mm512_zextsi128_si512;
 use std::arch::x86_64::_mm512_zextsi256_si512;
 use std::mem::MaybeUninit;
@@ -1207,6 +1223,161 @@ impl Kernel {
     }
 }
 
+/// Opmask selecting B, G, R bytes (`0, 1, 2`) of every 4-byte pixel while ignoring byte `3`.
+const MASK_RGB: u64 = 0x7777_7777_7777_7777;
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn avx512_diff_mask<const HAS_ALPHA: bool>(diff: __m512i) -> u64 {
+    if HAS_ALPHA {
+        _mm512_test_epi8_mask(diff, diff)
+    } else {
+        _mm512_mask_test_epi8_mask(MASK_RGB, diff, diff)
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn hash_strip_avx512<const HAS_ALPHA: bool>(c: __m512i) -> u64 {
+    const M: [u32; 16] = crate::filtering::scroll::STRIP_HASH_MULS;
+    const MUL_EVEN: [u64; 8] = [
+        M[0] as u64,
+        M[2] as u64,
+        M[4] as u64,
+        M[6] as u64,
+        M[8] as u64,
+        M[10] as u64,
+        M[12] as u64,
+        M[14] as u64,
+    ];
+    const MUL_ODD: [u64; 8] = [
+        M[1] as u64,
+        M[3] as u64,
+        M[5] as u64,
+        M[7] as u64,
+        M[9] as u64,
+        M[11] as u64,
+        M[13] as u64,
+        M[15] as u64,
+    ];
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI.
+    unsafe {
+        let cm = if HAS_ALPHA {
+            c
+        } else {
+            _mm512_and_si512(c, _mm512_set1_epi32(0x00FF_FFFFu32 as i32))
+        };
+        let me = _mm512_loadu_si512(MUL_EVEN.as_ptr().cast());
+        let mo = _mm512_loadu_si512(MUL_ODD.as_ptr().cast());
+        let even = _mm512_mul_epu32(cm, me);
+        let odd = _mm512_mul_epu32(_mm512_srli_epi64::<32>(cm), mo);
+        let a0 = _mm512_castsi512_si256(even);
+        let b0 = _mm512_extracti64x4_epi64::<1>(even);
+        let a1 = _mm512_castsi512_si256(odd);
+        let b1 = _mm512_extracti64x4_epi64::<1>(odd);
+        let t = _mm256_add_epi64(_mm256_xor_si256(a0, b0), _mm256_xor_si256(a1, b1));
+        let v128 = _mm_xor_si128(_mm256_castsi256_si128(t), _mm256_extracti128_si256::<1>(t));
+        let x0 = _mm_cvtsi128_si64(v128) as u64;
+        let x1 = _mm_extract_epi64::<1>(v128) as u64;
+        crate::filtering::scroll::finalize_strip_hash(x0, x1)
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn probe_strip_activity_impl<const HAS_ALPHA: bool>(
+    curr: *const Vec4u8,
+    prev: *const Vec4u8,
+) -> Option<bool> {
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI and 16 readable pixels.
+    unsafe {
+        let c = _mm512_loadu_si512(curr.cast());
+        let p = _mm512_loadu_si512(prev.cast());
+        let diff = _mm512_xor_si512(c, p);
+        if avx512_diff_mask::<HAS_ALPHA>(diff) == 0 {
+            return None;
+        }
+        let first = _mm512_broadcastd_epi32(_mm512_castsi512_si128(c));
+        let uniform = _mm512_xor_si512(c, first);
+        Some(avx512_diff_mask::<HAS_ALPHA>(uniform) != 0)
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn probe_curr_strip_hash_impl<const HAS_ALPHA: bool>(
+    curr: *const Vec4u8,
+    prev: *const Vec4u8,
+) -> (bool, Option<u64>) {
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI and 16 readable pixels.
+    unsafe {
+        let c = _mm512_loadu_si512(curr.cast());
+        let p = _mm512_loadu_si512(prev.cast());
+        let diff = _mm512_xor_si512(c, p);
+        if avx512_diff_mask::<HAS_ALPHA>(diff) == 0 {
+            return (false, None);
+        }
+        let first = _mm512_broadcastd_epi32(_mm512_castsi512_si128(c));
+        let uniform = _mm512_xor_si512(c, first);
+        if avx512_diff_mask::<HAS_ALPHA>(uniform) == 0 {
+            return (true, None);
+        }
+        (true, Some(hash_strip_avx512::<HAS_ALPHA>(c)))
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn hash_prev_strip_non_uniform_impl<const HAS_ALPHA: bool>(
+    prev: *const Vec4u8,
+) -> Option<u64> {
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI and 16 readable pixels.
+    unsafe {
+        let p = _mm512_loadu_si512(prev.cast());
+        let first = _mm512_broadcastd_epi32(_mm512_castsi512_si128(p));
+        let uniform = _mm512_xor_si512(p, first);
+        if avx512_diff_mask::<HAS_ALPHA>(uniform) == 0 {
+            return None;
+        }
+        Some(hash_strip_avx512::<HAS_ALPHA>(p))
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn score_strip_row_impl<const HAS_ALPHA: bool>(
+    curr: *const Vec4u8,
+    prev_src: *const Vec4u8,
+    prev_dst: *const Vec4u8,
+) -> i32 {
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI and 16 readable pixels.
+    unsafe {
+        let rgb_mask = _mm512_set1_epi32(0x00FF_FFFFu32 as i32);
+        let c_raw = _mm512_loadu_si512(curr.cast());
+        let ps_raw = _mm512_loadu_si512(prev_src.cast());
+        let (cm, psm) = if HAS_ALPHA {
+            (c_raw, ps_raw)
+        } else {
+            (
+                _mm512_and_si512(c_raw, rgb_mask),
+                _mm512_and_si512(ps_raw, rgb_mask),
+            )
+        };
+        let eq_ps = _mm512_cmpeq_epi32_mask(cm, psm);
+        if eq_ps.count_ones() < 12 {
+            return -4;
+        }
+        let p0_raw = _mm512_loadu_si512(prev_dst.cast());
+        let p0m = if HAS_ALPHA {
+            p0_raw
+        } else {
+            _mm512_and_si512(p0_raw, rgb_mask)
+        };
+        let moved = _mm512_mask_cmpneq_epi32_mask(eq_ps, cm, p0m);
+        if moved != 0 { 3 } else { 0 }
+    }
+}
+
 impl RowDiffKernel for Kernel {
     const STREAM_ALIGN: usize = 64;
 
@@ -1220,6 +1391,12 @@ impl RowDiffKernel for Kernel {
     unsafe fn copy_row_stream(self, src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
         // SAFETY: `Kernel` witnesses AVX-512 support and caller upholds alignment.
         unsafe { copy_row_stream_impl(src, dst) };
+    }
+
+    #[inline(always)]
+    unsafe fn copy_bytes_stream(self, src: *const u8, dst: *mut u8, len: usize) {
+        // SAFETY: `self` witnesses AVX-512BW/VL/VBMI; caller guarantees non-overlapping ranges.
+        unsafe { simd_bytes::copy_bytes_stream::<Avx512Bytes>(src, dst, len) };
     }
 
     #[inline(always)]
@@ -1244,6 +1421,65 @@ impl RowDiffKernel for Kernel {
         // and caller upholds pointer bounds and non-overlapping invariants.
         unsafe {
             simd_bytes::copy_and_scan_row::<Avx512Bytes, HAS_ALPHA>(src, dst, n_px, first_word)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn probe_strip_activity<const HAS_ALPHA: bool>(
+        self,
+        curr: *const Vec4u8,
+        prev: *const Vec4u8,
+    ) -> Option<bool> {
+        // SAFETY: `self` witnesses AVX-512BW/VL/VBMI; caller guarantees 16 readable pixels.
+        unsafe { probe_strip_activity_impl::<HAS_ALPHA>(curr, prev) }
+    }
+
+    #[inline(always)]
+    unsafe fn probe_curr_strip_hash<const HAS_ALPHA: bool>(
+        self,
+        curr: *const Vec4u8,
+        prev: *const Vec4u8,
+    ) -> (bool, Option<u64>) {
+        // SAFETY: `self` witnesses AVX-512BW/VL/VBMI; caller guarantees 16 readable pixels.
+        unsafe { probe_curr_strip_hash_impl::<HAS_ALPHA>(curr, prev) }
+    }
+
+    #[inline(always)]
+    unsafe fn hash_prev_strip_non_uniform<const HAS_ALPHA: bool>(
+        self,
+        prev: *const Vec4u8,
+    ) -> Option<u64> {
+        // SAFETY: `self` witnesses AVX-512BW/VL/VBMI; caller guarantees 16 readable pixels.
+        unsafe { hash_prev_strip_non_uniform_impl::<HAS_ALPHA>(prev) }
+    }
+
+    #[inline(always)]
+    unsafe fn score_strip_row<const HAS_ALPHA: bool>(
+        self,
+        curr: *const Vec4u8,
+        prev_src: *const Vec4u8,
+        prev_dst: *const Vec4u8,
+    ) -> i32 {
+        // SAFETY: `self` witnesses AVX-512BW/VL/VBMI; caller guarantees 16 readable pixels.
+        unsafe { score_strip_row_impl::<HAS_ALPHA>(curr, prev_src, prev_dst) }
+    }
+
+    #[inline(always)]
+    fn detect_copy_rects_after_tier0<const HAS_ALPHA: bool>(
+        self,
+        curr: crate::filtering::view::ImagePointer<'_, Vec4u8>,
+        prev: &[Vec4u8],
+        band_y0: usize,
+        band_y1: usize,
+        grid: &crate::filtering::scroll::Tier0Grid,
+        hints: &crate::filtering::scroll::FrameHints,
+        out: &mut Vec<crate::serialization::framing::CopyRect>,
+    ) {
+        // SAFETY: `self` witnesses AVX-512BW/VL/VBMI.
+        unsafe {
+            detect_copy_rects_after_tier0_impl::<HAS_ALPHA>(
+                self, curr, prev, band_y0, band_y1, grid, hints, out,
+            );
         }
     }
 

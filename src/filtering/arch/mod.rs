@@ -483,6 +483,23 @@ macro_rules! impl_finish_active_row_band_aes {
                 }
             }
         }
+
+        #[inline(never)]
+        #[target_feature(enable = $base_feat)]
+        unsafe fn detect_copy_rects_after_tier0_impl<const HAS_ALPHA: bool>(
+            kernel: Kernel,
+            curr: crate::filtering::view::ImagePointer<'_, crate::vec4u8::Vec4u8>,
+            prev: &[crate::vec4u8::Vec4u8],
+            band_y0: usize,
+            band_y1: usize,
+            grid: &crate::filtering::scroll::Tier0Grid,
+            hints: &crate::filtering::scroll::FrameHints,
+            out: &mut Vec<crate::serialization::framing::CopyRect>,
+        ) {
+            crate::filtering::scroll::detect_copy_rects_after_tier0_with::<Kernel, HAS_ALPHA>(
+                kernel, curr, prev, band_y0, band_y1, grid, hints, out,
+            );
+        }
     };
 }
 
