@@ -16,6 +16,7 @@ use std::any::Any;
 use std::cell::UnsafeCell;
 use std::ffi::CStr;
 use std::ffi::c_int;
+use std::ffi::c_void;
 use std::hint;
 use std::num::NonZeroUsize;
 use std::panic;
@@ -35,9 +36,9 @@ use std::thread::JoinHandle;
 #[cfg(not(miri))]
 use std::time::Instant;
 
-use zstd::bulk::Compressor;
 use zstd::bulk::Decompressor;
 use zstd::zstd_safe;
+use zstd::zstd_safe::zstd_sys;
 
 use crate::filtering::palette::PaletteScratch;
 use crate::prelude::*;
@@ -936,8 +937,214 @@ impl RawJpegDecompressor {
     }
 }
 
+fn zstd_error(code: usize) -> anyhow::Error {
+    // SAFETY: `ZSTD_getErrorName` returns a valid static NUL-terminated string.
+    let msg = unsafe { CStr::from_ptr(zstd_sys::ZSTD_getErrorName(code)) };
+    anyhow!("zstd: {}", msg.to_string_lossy())
+}
+
+/// Trailing initialized padding required past `litSize` by
+/// `ZSTD_compressSequencesAndLiterals` (`litCapacity >= litSize + 8`).
+pub(crate) const LITERAL_ONLY_ZSTD_PAD_BYTES: usize = 8;
+
+/// Maximum literal-only single-block payload (`128 KiB - 16`). Keeping every
+/// block strictly below `ZSTD_BLOCKSIZE_MAX` (`128 KiB`) guarantees that even
+/// raw-literal fallback plus sequence header stays below `ZSTD_BLOCKSIZE_MAX`
+/// (compatible with libzstd decoders older than v1.5.4) and avoids
+/// `cannotProduce_uncompressedBlock`.
+const LITERAL_ONLY_SINGLE_BLOCK_MAX: usize = 128 * 1024 - 16;
+
+/// Single per-worker `ZSTD_CCtx` supporting both standard `ZSTD_compress2` and
+/// zero-LZ77 literal-only 4-way Huffman compression via
+/// `ZSTD_compressSequencesAndLiterals` (`Nb_Sequences = 0`).
+///
+/// Sharing one `ZSTD_CCtx` adds zero extra workspace memory per worker:
+/// `ZSTD_c_stableInBuffer`/`ZSTD_c_stableOutBuffer` avoid streaming buffer
+/// allocation, while `ZSTD_c_blockDelimiters`, `ZSTD_c_validateSequences`, and
+/// `ZSTD_c_repcodeResolution` are read exclusively by the external-sequences
+/// API and ignored by `ZSTD_compress2`. Both paths emit standard RFC 8878 Zstd
+/// frames decoded verbatim by `ZSTD_decompressDCtx`.
+pub(crate) struct WorkerZstdCompressor {
+    cctx: *mut zstd_sys::ZSTD_CCtx,
+    literal_only_enabled: bool,
+}
+
+// SAFETY: Each `ZSTD_CCtx` owns independent compression state and is moved
+// into a single worker thread slot (never shared concurrently).
+unsafe impl Send for WorkerZstdCompressor {}
+
+impl Drop for WorkerZstdCompressor {
+    fn drop(&mut self) {
+        // SAFETY: `self.cctx` was allocated by `ZSTD_createCCtx` and is freed once.
+        unsafe { zstd_sys::ZSTD_freeCCtx(self.cctx) };
+    }
+}
+
+impl WorkerZstdCompressor {
+    fn new(compression_level: i32) -> Result<Self> {
+        // SAFETY: `ZSTD_createCCtx` takes no arguments and returns NULL on OOM.
+        let cctx = unsafe { zstd_sys::ZSTD_createCCtx() };
+        if cctx.is_null() {
+            bail!("zstd: ZSTD_createCCtx failed");
+        }
+        let literal_only_enabled = compression_level == 1;
+        let mut this = Self {
+            cctx,
+            literal_only_enabled,
+        };
+        this.set_param(
+            zstd_sys::ZSTD_cParameter::ZSTD_c_compressionLevel,
+            compression_level as c_int,
+        )?;
+        if literal_only_enabled {
+            // Raising minMatch from Zstd L1's default 6 to 7 avoids short hash
+            // collisions on peaked image residuals, improving both ratio and speed.
+            this.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_minMatch, 7)?;
+            // Configure external-sequence parameters on the statically linked
+            // `zstd-sys` CCtx for zero-LZ77 literal-only 4-way Huffman framing:
+            // `ZSTD_c_stableInBuffer = 1` (skip 256 KiB streaming inBuff)
+            this.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam9, 1)?;
+            // `ZSTD_c_stableOutBuffer = 1` (skip 128 KiB streaming outBuff)
+            this.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam10, 1)?;
+            // `ZSTD_c_blockDelimiters = ZSTD_sf_explicitBlockDelimiters`
+            this.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam11, 1)?;
+            // `ZSTD_c_validateSequences = 0`
+            this.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam12, 0)?;
+            // `ZSTD_c_repcodeResolution = ZSTD_ps_disable`
+            this.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam19, 2)?;
+        }
+        Ok(this)
+    }
+
+    fn set_param(&mut self, param: zstd_sys::ZSTD_cParameter, value: c_int) -> Result<()> {
+        // SAFETY: `self.cctx` is a valid live `ZSTD_CCtx`.
+        let rc = unsafe { zstd_sys::ZSTD_CCtx_setParameter(self.cctx, param, value) };
+        // SAFETY: `ZSTD_isError` inspects a libzstd status code.
+        if unsafe { zstd_sys::ZSTD_isError(rc) } != 0 {
+            return Err(zstd_error(rc));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn literal_only_enabled(&self) -> bool {
+        self.literal_only_enabled
+    }
+
+    /// Compresses `src` into `dst`'s spare capacity via `ZSTD_compress2`,
+    /// advancing `dst.len()` by the written byte count.
+    pub(crate) fn compress_to_buffer(&mut self, src: &[u8], dst: &mut Vec<u8>) -> Result<usize> {
+        let start = dst.len();
+        let spare = dst.capacity() - start;
+        // SAFETY: `self.cctx` is valid, `src` is readable for `src.len()`, and
+        // `dst.as_mut_ptr().add(start)` is writable for `spare` bytes.
+        let rc = unsafe {
+            zstd_sys::ZSTD_compress2(
+                self.cctx,
+                dst.as_mut_ptr().add(start).cast::<c_void>(),
+                spare,
+                src.as_ptr().cast::<c_void>(),
+                src.len(),
+            )
+        };
+        // SAFETY: `ZSTD_isError` inspects a libzstd status code.
+        if unsafe { zstd_sys::ZSTD_isError(rc) } != 0 || rc > spare {
+            // SAFETY: Abandon failed frame so subsequent calls start clean.
+            unsafe {
+                zstd_sys::ZSTD_CCtx_reset(
+                    self.cctx,
+                    zstd_sys::ZSTD_ResetDirective::ZSTD_reset_session_only,
+                );
+            }
+            return Err(zstd_error(rc));
+        }
+        // SAFETY: `ZSTD_compress2` initialized `rc <= spare` bytes at `start`.
+        unsafe { dst.set_len(start + rc) };
+        Ok(rc)
+    }
+
+    /// Compresses `padded_src[..src_len]` as 1 or 2 literal-only Huffman Zstd
+    /// blocks (`Nb_Sequences = 0`). Returns `None` if libzstd reports an error
+    /// so the caller can fall back to standard Zstd compression.
+    fn compress_literal_only(
+        &mut self,
+        padded_src: &[u8],
+        src_len: usize,
+        zstd_scratch: &mut Vec<u8>,
+    ) -> Option<EncodedBytes> {
+        debug_assert!(self.literal_only_enabled);
+        debug_assert!(src_len <= 2 * LITERAL_ONLY_SINGLE_BLOCK_MAX);
+        debug_assert!(padded_src.len() >= src_len + LITERAL_ONLY_ZSTD_PAD_BYTES);
+        if !self.literal_only_enabled
+            || src_len == 0
+            || src_len > 2 * LITERAL_ONLY_SINGLE_BLOCK_MAX
+            || padded_src.len() < src_len + LITERAL_ONLY_ZSTD_PAD_BYTES
+        {
+            return None;
+        }
+
+        let mut seqs = [zstd_sys::ZSTD_Sequence {
+            offset: 0,
+            litLength: 0,
+            matchLength: 0,
+            rep: 0,
+        }; 2];
+        let n_seqs = if src_len <= LITERAL_ONLY_SINGLE_BLOCK_MAX {
+            seqs[0].litLength = src_len as u32;
+            1
+        } else {
+            // Balanced 2-block split (`96 KiB + 96 KiB` for `256x256` BGR tiles)
+            // improves cross-block Huffman table reuse over `128 KiB + 64 KiB`.
+            let first = src_len / 2;
+            seqs[0].litLength = first as u32;
+            seqs[1].litLength = (src_len - first) as u32;
+            2
+        };
+
+        let bound = zstd_safe::compress_bound(src_len);
+        zstd_scratch.clear();
+        zstd_scratch.reserve(bound);
+        let cap = zstd_scratch.capacity();
+        // SAFETY: `self.cctx` is valid, `seqs[..n_seqs]` are valid explicit
+        // block delimiters whose `litLength` sums to `src_len`, `padded_src`
+        // has `padded_src.len() >= src_len + 8` initialized readable bytes,
+        // and `zstd_scratch` has `cap >= bound` writable bytes.
+        let n = unsafe {
+            zstd_sys::ZSTD_compressSequencesAndLiterals(
+                self.cctx,
+                zstd_scratch.as_mut_ptr().cast::<c_void>(),
+                cap,
+                seqs.as_ptr(),
+                n_seqs,
+                padded_src.as_ptr().cast::<c_void>(),
+                src_len,
+                padded_src.len(),
+                src_len,
+            )
+        };
+        // SAFETY: `ZSTD_isError` inspects a libzstd status code.
+        if unsafe { zstd_sys::ZSTD_isError(n) } != 0 || n > cap {
+            // SAFETY: Abandon failed frame so subsequent calls start clean.
+            unsafe {
+                zstd_sys::ZSTD_CCtx_reset(
+                    self.cctx,
+                    zstd_sys::ZSTD_ResetDirective::ZSTD_reset_session_only,
+                );
+            }
+            return None;
+        }
+        if n < src_len {
+            // SAFETY: `ZSTD_compressSequencesAndLiterals` initialized `n <= cap` bytes.
+            let out = unsafe { std::slice::from_raw_parts(zstd_scratch.as_ptr(), n) };
+            Some(EncodedBytes::Zstd(out.to_vec()))
+        } else {
+            Some(EncodedBytes::Uncompressed(padded_src[..src_len].to_vec()))
+        }
+    }
+}
+
 pub(crate) struct CompressorWorkerState {
-    pub(crate) compressor: Compressor<'static>,
+    pub(crate) compressor: WorkerZstdCompressor,
     pub(crate) zstd_scratch: Vec<u8>,
     pub(crate) filt_bgr: Vec<u8>,
     pub(crate) raw_row_a: Vec<u8>,
@@ -956,19 +1163,12 @@ pub(crate) struct CompressorWorkerState {
 
 impl CompressorWorkerState {
     fn new(worker_idx: usize, compression_level: i32) -> Result<Self> {
-        let mut compressor = Compressor::new(compression_level).location(loc!())?;
-        if compression_level == 1 {
-            // Raising minMatch from Zstd L1's default 6 to 7 avoids short hash
-            // collisions on peaked image residuals, improving both ratio and speed.
-            compressor
-                .set_parameter(zstd_safe::CParameter::MinMatch(7))
-                .location(loc!())?;
-        }
+        let compressor = WorkerZstdCompressor::new(compression_level).location(loc!())?;
         let max_bgr = TILE_PIXELS * 3;
         Ok(Self {
             compressor,
             zstd_scratch: Vec::with_capacity(zstd_safe::compress_bound(max_bgr)),
-            filt_bgr: vec![0u8; max_bgr],
+            filt_bgr: vec![0u8; max_bgr + LITERAL_ONLY_ZSTD_PAD_BYTES],
             raw_row_a: vec![0u8; TILE_W * 3],
             raw_row_b: vec![0u8; TILE_W * 3],
             raw_alpha: Vec::new(),
@@ -982,6 +1182,34 @@ impl CompressorWorkerState {
             worker_idx,
             shadow_decompressor: None,
         })
+    }
+
+    #[inline]
+    pub(crate) fn literal_only_enabled(&self) -> bool {
+        self.compressor.literal_only_enabled()
+    }
+
+    /// Compresses `self.filt_bgr[..len]` using either literal-only 4-way
+    /// Huffman Zstd framing (when `literal_only` is requested at level 1) or
+    /// the standard Zstd compressor, falling back transparently on error or
+    /// incompressible tiles.
+    pub(crate) fn compress_aos_bgr(&mut self, len: usize, literal_only: bool) -> EncodedBytes {
+        if literal_only
+            && self.compressor.literal_only_enabled()
+            && len > MIN_SIZE_TO_COMPRESS
+            && let Some(encoded) = self.compressor.compress_literal_only(
+                &self.filt_bgr[..len + LITERAL_ONLY_ZSTD_PAD_BYTES],
+                len,
+                &mut self.zstd_scratch,
+            )
+        {
+            return encoded;
+        }
+        compress_bytes(
+            &mut self.compressor,
+            &mut self.zstd_scratch,
+            &self.filt_bgr[..len],
+        )
     }
 
     /// Returns this worker's lazily allocated Zstd decompressor for waking
@@ -1100,10 +1328,10 @@ impl CompressorWorkerState {
 
 /// Maximum payload length sent uncompressed without attempting zstd (`512 B`
 /// compresses ~4.4x in ~4.4 us at level 1, ~730 Mbps breakeven).
-const MIN_SIZE_TO_COMPRESS: usize = 512;
+pub(crate) const MIN_SIZE_TO_COMPRESS: usize = 512;
 
 pub(crate) fn compress_bytes(
-    compressor: &mut Compressor<'static>,
+    compressor: &mut WorkerZstdCompressor,
     zstd_scratch: &mut Vec<u8>,
     data: &[u8],
 ) -> EncodedBytes {

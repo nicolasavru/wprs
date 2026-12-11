@@ -408,3 +408,154 @@ fn test_worker_pool_many_workers() {
     });
     assert_eq!(ran.load(Ordering::SeqCst), THREADS);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_compress_aos_bgr_literal_only_roundtrip_and_edges() {
+    let mut state = CompressorWorkerState::new(0, 1).unwrap();
+    assert!(state.literal_only_enabled());
+
+    // Non-level-1 workers keep literal-only disabled.
+    let mut state_l3 = CompressorWorkerState::new(0, 3).unwrap();
+    assert!(!state_l3.literal_only_enabled());
+    state_l3.filt_bgr[..4096].fill(7);
+    let enc_l3 = state_l3.compress_aos_bgr(4096, true);
+    let EncodedBytes::Zstd(z_l3) = enc_l3 else {
+        panic!("expected Zstd for compressible L3 input");
+    };
+    assert_eq!(
+        zstd::bulk::decompress(&z_l3, 4096).unwrap(),
+        vec![7u8; 4096]
+    );
+
+    // Test sizes across: <= MIN_SIZE_TO_COMPRESS, small, 48 KiB (128x128),
+    // single-block threshold boundary (128 KiB - 16, - 15, 128 KiB), and
+    // full 192 KiB (256x256) balanced 2-block split.
+    let max_len = TILE_PIXELS * 3;
+    let mut prng = 0x517C_C1B7_2722_0A95u64;
+    let mut peaked = vec![0u8; max_len];
+    for b in &mut peaked {
+        prng = prng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        // Peaked residual distribution (~45% zeros, mostly small +/-1..3).
+        let r = (prng >> 56) as u8;
+        *b = if r < 115 {
+            0
+        } else if r < 180 {
+            1
+        } else if r < 230 {
+            255
+        } else {
+            (r & 7).wrapping_sub(3)
+        };
+    }
+
+    // Verify shared CCtx `ZSTD_compress2` stays bit-for-bit identical to
+    // vanilla `zstd::bulk::Compressor` (`MinMatch(7)`) before and after
+    // `compress_literal_only` calls.
+    let mut vanilla = zstd::bulk::Compressor::new(1).unwrap();
+    vanilla
+        .set_parameter(zstd_safe::CParameter::MinMatch(7))
+        .unwrap();
+    let mut van_scratch = Vec::with_capacity(zstd_safe::compress_bound(max_len));
+    let van_n = vanilla
+        .compress_to_buffer(&peaked, &mut van_scratch)
+        .unwrap();
+    let EncodedBytes::Zstd(shared_before) =
+        compress_bytes(&mut state.compressor, &mut state.zstd_scratch, &peaked)
+    else {
+        panic!("expected Zstd for peaked input");
+    };
+    assert_eq!(shared_before, van_scratch[..van_n]);
+
+    for len in [
+        MIN_SIZE_TO_COMPRESS,
+        MIN_SIZE_TO_COMPRESS + 1,
+        48 * 1024,
+        LITERAL_ONLY_SINGLE_BLOCK_MAX,
+        LITERAL_ONLY_SINGLE_BLOCK_MAX + 1,
+        128 * 1024,
+        max_len,
+    ] {
+        state.filt_bgr[..len].copy_from_slice(&peaked[..len]);
+        let enc = state.compress_aos_bgr(len, true);
+        if len <= MIN_SIZE_TO_COMPRESS {
+            assert_eq!(enc, EncodedBytes::Uncompressed(peaked[..len].to_vec()));
+        } else {
+            let EncodedBytes::Zstd(z) = enc else {
+                panic!("expected Zstd for peaked len={len}");
+            };
+            assert!(z.len() < len);
+            assert_eq!(zstd::bulk::decompress(&z, len).unwrap(), peaked[..len]);
+        }
+    }
+
+    let EncodedBytes::Zstd(shared_after) =
+        compress_bytes(&mut state.compressor, &mut state.zstd_scratch, &peaked)
+    else {
+        panic!("expected Zstd for peaked input after literal-only");
+    };
+    assert_eq!(shared_after, van_scratch[..van_n]);
+
+    // Pure PRNG noise (incompressible) -> Uncompressed, no error/panic.
+    let mut noise = vec![0u8; max_len];
+    for chunk in noise.as_chunks_mut::<8>().0 {
+        prng = prng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = prng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes());
+    }
+    state.filt_bgr[..max_len].copy_from_slice(&noise);
+    assert_eq!(
+        state.compress_aos_bgr(max_len, true),
+        EncodedBytes::Uncompressed(noise.clone())
+    );
+
+    // Mixed 2-block tile: first half peaked/compressible, second half PRNG
+    // noise -> still produces valid RFC 8878 Zstd frame smaller than raw!
+    let half = max_len / 2;
+    state.filt_bgr[..half].copy_from_slice(&peaked[..half]);
+    state.filt_bgr[half..max_len].copy_from_slice(&noise[..max_len - half]);
+    let expected_mixed = state.filt_bgr[..max_len].to_vec();
+    let EncodedBytes::Zstd(z_mixed) = state.compress_aos_bgr(max_len, true) else {
+        panic!("expected Zstd for half-compressible 2-block tile");
+    };
+    assert!(z_mixed.len() < max_len);
+    assert_eq!(
+        zstd::bulk::decompress(&z_mixed, max_len).unwrap(),
+        expected_mixed
+    );
+
+    // Edge & error-recovery checks: zero-length input and undersized dst
+    // error recovery leave the shared CCtx clean for subsequent calls.
+    assert_eq!(
+        state.compress_aos_bgr(0, true),
+        EncodedBytes::Uncompressed(Vec::new())
+    );
+    assert!(
+        state
+            .compressor
+            .compress_literal_only(
+                &[0u8; LITERAL_ONLY_ZSTD_PAD_BYTES],
+                0,
+                &mut state.zstd_scratch
+            )
+            .is_none()
+    );
+    let mut tiny_dst = Vec::with_capacity(4);
+    assert!(
+        state
+            .compressor
+            .compress_to_buffer(&peaked, &mut tiny_dst)
+            .is_err()
+    );
+    let EncodedBytes::Zstd(recovered) =
+        compress_bytes(&mut state.compressor, &mut state.zstd_scratch, &peaked)
+    else {
+        panic!("expected Zstd after error recovery");
+    };
+    assert_eq!(recovered, van_scratch[..van_n]);
+}
