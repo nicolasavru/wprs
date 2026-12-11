@@ -564,7 +564,12 @@ mod tests {
             "simd_bytes::is_constant_plane",
         ]);
 
-        let forbidden_leaf_calls = ["::row_", "bgra_to_subgreen", "select_and_filter_row"];
+        let forbidden_leaf_calls = [
+            "::row_",
+            "bgra_to_subgreen",
+            "select_and_filter_row",
+            "filter_alpha_from_bgra",
+        ];
 
         #[cfg(not(all(
             target_feature = "avx512bw",
