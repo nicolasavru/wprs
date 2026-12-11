@@ -17,12 +17,13 @@ use std::sync::atomic::Ordering;
 
 use super::test_vec;
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::arch;
 use crate::filtering::compute_partial_row_bands;
 use crate::filtering::phase_a::BaseScanEntry;
 use crate::filtering::phase_a::ShadowRows;
 use crate::filtering::phase_a::copy_rect_to_shadow;
-use crate::filtering::phase_a::diff_and_update_row_band_2d;
-use crate::filtering::phase_a::diff_and_update_strip;
+use crate::filtering::phase_a::diff_and_update_row_band_2d_with_tier;
+use crate::filtering::phase_a::diff_and_update_strip_with_tier;
 use crate::filtering::phase_a::plan_incremental_scan;
 use crate::filtering::phase_a::tile_quadrants;
 use crate::filtering::validate_tile_rects;
@@ -285,165 +286,174 @@ fn test_validate_tile_rects_sweep_line() {
 #[test]
 fn test_shadow_diff_and_copy_miri_safe() {
     // Exercises `copy_rect_to_shadow`, `diff_and_update_strip`, and
-    // `diff_and_update_row_band_2d` (both packed and padded strides,
-    // partial-dirty and bulk-all-dirty fast paths, Xrgb vs Argb).
-    for pad_bytes in [0usize, 12usize] {
-        let width = 160usize;
-        let height = 20usize;
-        let stride = width * 4 + pad_bytes;
-        let stride_px = stride / 4;
-        let len = stride * height;
+    // `diff_and_update_row_band_2d` across every compiled, host-supported tier
+    // (both packed and padded strides, partial-dirty and bulk-all-dirty fast
+    // paths, Xrgb vs Argb).
+    for tier in arch::Tier::supported_tiers() {
+        for pad_bytes in [0usize, 12usize] {
+            let width = 160usize;
+            let height = 20usize;
+            let stride = width * 4 + pad_bytes;
+            let stride_px = stride / 4;
+            let len = stride * height;
 
-        let mut src = test_vec(len);
-        let mut shadow = vec![0xAAu8; len];
+            let mut src = test_vec(len);
+            let mut shadow = vec![0xAAu8; len];
 
-        let src_ptr = src.as_ptr();
-        // SAFETY: `src` outlives `bp` and `aos`.
-        let bp = unsafe { BufferPointer::new(&src_ptr, len) };
-        // SAFETY: `Vec4u8` is `repr(C, packed)` wrapping `[u8; 4]`.
-        let aos = unsafe { bp.cast::<Vec4u8>() };
-        let shadow_rows = ShadowRows {
-            base: shadow.as_mut_ptr(),
-            stride,
-        };
-        let rect_band = TileRect {
-            x: 0,
-            y: 0,
-            w: width as u32,
-            h: 12,
-        };
-        let rect_strip = TileRect {
-            x: 0,
-            y: 12,
-            w: width as u32,
-            h: 4,
-        };
-
-        // SAFETY: Both rects lie inside `shadow` and are accessed single-threaded.
-        unsafe {
-            copy_rect_to_shadow(bp, &shadow_rows, stride, rect_band);
-            copy_rect_to_shadow(bp, &shadow_rows, stride, rect_strip);
-            assert!(!diff_and_update_strip::<true>(
-                aos,
-                &shadow_rows,
-                stride_px,
-                rect_strip
-            ));
-            assert!(!diff_and_update_strip::<false>(
-                aos,
-                &shadow_rows,
-                stride_px,
-                rect_strip
-            ));
-        }
-
-        // Flip only byte 3 (X/alpha) in quadrant 0 of `[0..12)` -> ignored
-        // on Xrgb, caught on Argb.
-        let a_off = 5 * stride + 10 * 4 + 3;
-        src[a_off] ^= 0xFF;
-        let src_ptr = src.as_ptr();
-        // SAFETY: `src` outlives `bp` and `aos`.
-        let bp = unsafe { BufferPointer::new(&src_ptr, len) };
-        // SAFETY: `Vec4u8` is `repr(C, packed)` wrapping `[u8; 4]`.
-        let aos = unsafe { bp.cast::<Vec4u8>() };
-        let slots_xrgb = [AtomicBool::new(false), AtomicBool::new(false)];
-        // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
-        unsafe {
-            diff_and_update_row_band_2d::<false>(
-                bp,
-                aos,
-                &shadow_rows,
-                width,
+            let src_ptr = src.as_ptr();
+            // SAFETY: `src` outlives `bp` and `aos`.
+            let bp = unsafe { BufferPointer::new(&src_ptr, len) };
+            // SAFETY: `Vec4u8` is `repr(C, packed)` wrapping `[u8; 4]`.
+            let aos = unsafe { bp.cast::<Vec4u8>() };
+            let shadow_rows = ShadowRows {
+                base: shadow.as_mut_ptr(),
                 stride,
-                0,
-                12,
-                &slots_xrgb,
-            );
-        }
-        assert!(!slots_xrgb[0].load(Ordering::Relaxed));
-        assert!(!slots_xrgb[1].load(Ordering::Relaxed));
-        assert_ne!(shadow[a_off], src[a_off]);
+            };
+            let rect_band = TileRect {
+                x: 0,
+                y: 0,
+                w: width as u32,
+                h: 12,
+            };
+            let rect_strip = TileRect {
+                x: 0,
+                y: 12,
+                w: width as u32,
+                h: 4,
+            };
 
-        let slots_argb = [AtomicBool::new(false), AtomicBool::new(false)];
-        // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
-        unsafe {
-            diff_and_update_row_band_2d::<true>(
-                bp,
-                aos,
-                &shadow_rows,
-                width,
-                stride,
-                0,
-                12,
-                &slots_argb,
-            );
-        }
-        assert!(slots_argb[0].load(Ordering::Relaxed));
-        assert!(!slots_argb[1].load(Ordering::Relaxed));
-        assert_eq!(shadow[a_off], src[a_off]);
+            // SAFETY: Both rects lie inside `shadow` and are accessed single-threaded.
+            unsafe {
+                copy_rect_to_shadow(bp, &shadow_rows, stride, rect_band);
+                copy_rect_to_shadow(bp, &shadow_rows, stride, rect_strip);
+                assert!(!diff_and_update_strip_with_tier::<true>(
+                    tier,
+                    aos,
+                    &shadow_rows,
+                    stride_px,
+                    rect_strip
+                ));
+                assert!(!diff_and_update_strip_with_tier::<false>(
+                    tier,
+                    aos,
+                    &shadow_rows,
+                    stride_px,
+                    rect_strip
+                ));
+            }
 
-        // Flip RGB in BOTH quadrants on row 0 AND another pixel on row 11
-        // to exercise the all-quadrants-dirty bulk copy fast path.
-        let q0_off = 2 * 4;
-        let q1_off = 140 * 4;
-        let last_off = 11 * stride + 150 * 4;
-        src[q0_off] ^= 0x11;
-        src[q1_off] ^= 0x22;
-        src[last_off] ^= 0x33;
-        let src_ptr = src.as_ptr();
-        // SAFETY: `src` outlives `bp` and `aos`.
-        let bp = unsafe { BufferPointer::new(&src_ptr, len) };
-        // SAFETY: `Vec4u8` is `repr(C, packed)` wrapping `[u8; 4]`.
-        let aos = unsafe { bp.cast::<Vec4u8>() };
-        let slots_all = [AtomicBool::new(false), AtomicBool::new(false)];
-        // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
-        unsafe {
-            diff_and_update_row_band_2d::<false>(
-                bp,
-                aos,
-                &shadow_rows,
-                width,
-                stride,
-                0,
-                12,
-                &slots_all,
-            );
-        }
-        assert!(slots_all[0].load(Ordering::Relaxed));
-        assert!(slots_all[1].load(Ordering::Relaxed));
-        assert_eq!(shadow[q0_off], src[q0_off]);
-        assert_eq!(shadow[q1_off], src[q1_off]);
-        assert_eq!(shadow[last_off], src[last_off]);
-
-        // Flip RGB in `rect_strip` (row 13 + trailing row 15).
-        let strip_off = 13 * stride + 150 * 4;
-        let strip_last = 15 * stride + 10 * 4;
-        src[strip_off] ^= 0x5A;
-        src[strip_last] ^= 0x3C;
-        let src_ptr = src.as_ptr();
-        // SAFETY: `src` outlives `bp` and `aos`.
-        let bp = unsafe { BufferPointer::new(&src_ptr, len) };
-        // SAFETY: `Vec4u8` is `repr(C, packed)` wrapping `[u8; 4]`.
-        let aos = unsafe { bp.cast::<Vec4u8>() };
-        // SAFETY: `rect_strip` lies inside `shadow` and is accessed single-threaded.
-        unsafe {
-            assert!(diff_and_update_strip::<false>(
-                aos,
-                &shadow_rows,
-                stride_px,
-                rect_strip
-            ));
-        }
-        assert_eq!(shadow[strip_off], src[strip_off]);
-        assert_eq!(shadow[strip_last], src[strip_last]);
-
-        // Stride padding on every row must stay untouched (`0xAA`).
-        if pad_bytes > 0 {
-            for y in 0..height {
-                assert_eq!(
-                    &shadow[y * stride + width * 4..(y + 1) * stride],
-                    &vec![0xAAu8; pad_bytes][..]
+            // Flip only byte 3 (X/alpha) in quadrant 0 of `[0..12)` -> ignored
+            // on Xrgb, caught on Argb.
+            let a_off = 5 * stride + 10 * 4 + 3;
+            src[a_off] ^= 0xFF;
+            let src_ptr = src.as_ptr();
+            // SAFETY: `src` outlives `bp` and `aos`.
+            let bp = unsafe { BufferPointer::new(&src_ptr, len) };
+            // SAFETY: `Vec4u8` is `repr(C, packed)` wrapping `[u8; 4]`.
+            let aos = unsafe { bp.cast::<Vec4u8>() };
+            let slots_xrgb = [AtomicBool::new(false), AtomicBool::new(false)];
+            // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
+            unsafe {
+                diff_and_update_row_band_2d_with_tier::<false>(
+                    tier,
+                    bp,
+                    aos,
+                    &shadow_rows,
+                    width,
+                    stride,
+                    0,
+                    12,
+                    &slots_xrgb,
                 );
+            }
+            assert!(!slots_xrgb[0].load(Ordering::Relaxed));
+            assert!(!slots_xrgb[1].load(Ordering::Relaxed));
+            assert_ne!(shadow[a_off], src[a_off]);
+
+            let slots_argb = [AtomicBool::new(false), AtomicBool::new(false)];
+            // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
+            unsafe {
+                diff_and_update_row_band_2d_with_tier::<true>(
+                    tier,
+                    bp,
+                    aos,
+                    &shadow_rows,
+                    width,
+                    stride,
+                    0,
+                    12,
+                    &slots_argb,
+                );
+            }
+            assert!(slots_argb[0].load(Ordering::Relaxed));
+            assert!(!slots_argb[1].load(Ordering::Relaxed));
+            assert_eq!(shadow[a_off], src[a_off]);
+
+            // Flip RGB in BOTH quadrants on row 0 AND another pixel on row 11
+            // to exercise the all-quadrants-dirty bulk copy fast path.
+            let q0_off = 2 * 4;
+            let q1_off = 140 * 4;
+            let last_off = 11 * stride + 150 * 4;
+            src[q0_off] ^= 0x11;
+            src[q1_off] ^= 0x22;
+            src[last_off] ^= 0x33;
+            let src_ptr = src.as_ptr();
+            // SAFETY: `src` outlives `bp` and `aos`.
+            let bp = unsafe { BufferPointer::new(&src_ptr, len) };
+            // SAFETY: `Vec4u8` is `repr(C, packed)` wrapping `[u8; 4]`.
+            let aos = unsafe { bp.cast::<Vec4u8>() };
+            let slots_all = [AtomicBool::new(false), AtomicBool::new(false)];
+            // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
+            unsafe {
+                diff_and_update_row_band_2d_with_tier::<false>(
+                    tier,
+                    bp,
+                    aos,
+                    &shadow_rows,
+                    width,
+                    stride,
+                    0,
+                    12,
+                    &slots_all,
+                );
+            }
+            assert!(slots_all[0].load(Ordering::Relaxed));
+            assert!(slots_all[1].load(Ordering::Relaxed));
+            assert_eq!(shadow[q0_off], src[q0_off]);
+            assert_eq!(shadow[q1_off], src[q1_off]);
+            assert_eq!(shadow[last_off], src[last_off]);
+
+            // Flip RGB in `rect_strip` (row 13 + trailing row 15).
+            let strip_off = 13 * stride + 150 * 4;
+            let strip_last = 15 * stride + 10 * 4;
+            src[strip_off] ^= 0x5A;
+            src[strip_last] ^= 0x3C;
+            let src_ptr = src.as_ptr();
+            // SAFETY: `src` outlives `bp` and `aos`.
+            let bp = unsafe { BufferPointer::new(&src_ptr, len) };
+            // SAFETY: `Vec4u8` is `repr(C, packed)` wrapping `[u8; 4]`.
+            let aos = unsafe { bp.cast::<Vec4u8>() };
+            // SAFETY: `rect_strip` lies inside `shadow` and is accessed single-threaded.
+            unsafe {
+                assert!(diff_and_update_strip_with_tier::<false>(
+                    tier,
+                    aos,
+                    &shadow_rows,
+                    stride_px,
+                    rect_strip
+                ));
+            }
+            assert_eq!(shadow[strip_off], src[strip_off]);
+            assert_eq!(shadow[strip_last], src[strip_last]);
+
+            // Stride padding on every row must stay untouched (`0xAA`).
+            if pad_bytes > 0 {
+                for y in 0..height {
+                    assert_eq!(
+                        &shadow[y * stride + width * 4..(y + 1) * stride],
+                        &vec![0xAAu8; pad_bytes][..]
+                    );
+                }
             }
         }
     }

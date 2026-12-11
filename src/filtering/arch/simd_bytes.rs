@@ -1,0 +1,648 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Minimal lane-agnostic SIMD byte vector abstraction and shared elementwise
+//! row kernels for `x86_64` (SSSE3 / AVX2) and `aarch64` (NEON).
+//!
+//! Only genuinely lane-agnostic elementwise loops live here; byte-shuffle,
+//! prefix-sum, and SAD kernels stay hand-written per architecture.
+
+use crate::buffer_pointer::BufferPointer;
+use crate::vec4u8::Vec4u8;
+
+/// Lane-agnostic fixed-width byte vector implemented by `Avx2Bytes` (32 B),
+/// `Ssse3Bytes` (16 B), and `NeonBytes` (16 B).
+///
+/// # Safety
+/// Implementors must guarantee:
+/// - `Self::BYTES` is a power of two `>= 16` divisible by `4`.
+/// - Every method's hardware instructions are valid whenever the calling tier's
+///   `#[target_feature]` context is active.
+/// - `loadu(ptr)` reads strictly `Self::BYTES` bytes at alignment 1 without
+///   forming an intermediate `&[u8]` reference (preserving `BufferPointer` /
+///   `wl_shm` TOCTOU safety).
+/// - `storeu(self, ptr)` writes strictly `Self::BYTES` bytes at alignment 1.
+/// - `store_stream(self, ptr)` writes strictly `Self::BYTES` bytes when `ptr`
+///   is aligned to `Self::BYTES` (or `1` on backends without streaming stores).
+pub(super) unsafe trait SimdBytes: Copy {
+    const BYTES: usize;
+    const PIXELS: usize = Self::BYTES / 4;
+
+    /// # Safety
+    /// Caller must run under the implementor's required target features and
+    /// guarantee `ptr` is valid for reads of `Self::BYTES` initialized bytes.
+    unsafe fn loadu(ptr: *const u8) -> Self;
+
+    /// # Safety
+    /// Caller must run under the implementor's required target features and
+    /// guarantee `ptr` is valid for writes of `Self::BYTES` bytes.
+    unsafe fn storeu(self, ptr: *mut u8);
+
+    /// # Safety
+    /// Caller must run under the implementor's required target features and
+    /// guarantee `ptr` is valid for writes of `Self::BYTES` bytes and aligned
+    /// to `Self::BYTES`.
+    unsafe fn store_stream(self, ptr: *mut u8);
+
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn zero() -> Self;
+
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn splat_u8(v: u8) -> Self;
+
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn splat_u32(v: u32) -> Self;
+
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn add_u8(self, rhs: Self) -> Self;
+
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn sub_u8(self, rhs: Self) -> Self;
+
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn xor(self, rhs: Self) -> Self;
+
+    /// Prepends `prev[Self::BYTES - 1]` into lane 0 and shifts `self` up by 1
+    /// byte (`out[0] = prev[BYTES - 1]`, `out[k] = self[k - 1]`).
+    ///
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn shift_in_last_byte(self, prev: Self) -> Self;
+
+    /// Returns `true` iff every byte of `self` equals the corresponding byte
+    /// of `other`.
+    ///
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn all_eq(self, other: Self) -> bool;
+
+    /// Returns `true` iff any 4-byte pixel lane in `self` is non-zero
+    /// (ignoring byte 3 when `!HAS_ALPHA`).
+    ///
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn any_px_nonzero<const HAS_ALPHA: bool>(self) -> bool;
+}
+
+/// Cold helper copying the remaining pixels of a dirty row from `wl_shm` into
+/// `shadow` after the first differing pixel/vector. Keeping this out-of-line
+/// prevents `BufferPointer` overlap checks from bloating the hot scan loop so
+/// LLVM inlines `diff_and_update_row` cleanly into every worker wrapper.
+#[cold]
+#[inline(never)]
+fn copy_dirty_tail(src: BufferPointer<Vec4u8>, shadow: &mut [Vec4u8], start: usize) {
+    src.split_at(start)
+        .1
+        .copy_to_nonoverlapping(&mut shadow[start..]);
+}
+
+/// Shared elementwise `Up` forward filter (`dst[i] = cur[i].wrapping_sub(prev[i])`).
+///
+/// # Safety
+/// Caller must run under `V`'s required target features.
+#[inline(always)]
+pub(super) unsafe fn row_up_forward<V: SimdBytes>(cur: &[u8], prev: &[u8], dst: &mut [u8]) {
+    let len = cur.len().min(prev.len()).min(dst.len());
+    let lim = len & !(V::BYTES - 1);
+    let mut i = 0usize;
+    while i < lim {
+        // SAFETY: `i + V::BYTES <= lim <= len <= min(cur.len(), prev.len(), dst.len())`,
+        // `SimdBytes` requires `V::BYTES` to be a power of two, and caller runs
+        // under `V`'s required target features.
+        unsafe {
+            let c = V::loadu(cur.as_ptr().add(i));
+            let u = V::loadu(prev.as_ptr().add(i));
+            c.sub_u8(u).storeu(dst.as_mut_ptr().add(i));
+        }
+        i += V::BYTES;
+    }
+    for j in lim..len {
+        dst[j] = cur[j].wrapping_sub(prev[j]);
+    }
+}
+
+/// Shared elementwise `Up` inverse filter (`dst[i] = src[i].wrapping_add(prev[i])`).
+///
+/// # Safety
+/// Caller must run under `V`'s required target features.
+#[inline(always)]
+pub(super) unsafe fn row_up_inverse<V: SimdBytes>(src: &[u8], prev: &[u8], dst: &mut [u8]) {
+    let len = src.len().min(prev.len()).min(dst.len());
+    let lim = len & !(V::BYTES - 1);
+    let mut i = 0usize;
+    while i < lim {
+        // SAFETY: `i + V::BYTES <= lim <= len <= min(src.len(), prev.len(), dst.len())`,
+        // `SimdBytes` requires `V::BYTES` to be a power of two, and caller runs
+        // under `V`'s required target features.
+        unsafe {
+            let d = V::loadu(src.as_ptr().add(i));
+            let u = V::loadu(prev.as_ptr().add(i));
+            d.add_u8(u).storeu(dst.as_mut_ptr().add(i));
+        }
+        i += V::BYTES;
+    }
+    for j in lim..len {
+        dst[j] = src[j].wrapping_add(prev[j]);
+    }
+}
+
+/// Shared elementwise `Sub1` forward filter (`dst[i] = src[i].wrapping_sub(src[i - 1])`).
+///
+/// # Safety
+/// Caller must run under `V`'s required target features.
+#[inline(always)]
+pub(super) unsafe fn row_sub1_forward<V: SimdBytes>(src: &[u8], dst: &mut [u8]) {
+    let len = src.len().min(dst.len());
+    let lim = len & !(V::BYTES - 1);
+    // SAFETY: Caller runs under `V`'s required target features, and
+    // `i + V::BYTES <= lim <= len <= min(src.len(), dst.len())` on every iteration.
+    unsafe {
+        let mut prev = V::zero();
+        let mut i = 0usize;
+        while i < lim {
+            let v = V::loadu(src.as_ptr().add(i));
+            let shifted = v.shift_in_last_byte(prev);
+            v.sub_u8(shifted).storeu(dst.as_mut_ptr().add(i));
+            prev = v;
+            i += V::BYTES;
+        }
+    }
+    let mut p = if lim > 0 { src[lim - 1] } else { 0 };
+    for j in lim..len {
+        let cur = src[j];
+        dst[j] = cur.wrapping_sub(p);
+        p = cur;
+    }
+}
+
+/// Shared constant-plane detector returning `Some(b)` iff every byte in `data`
+/// equals `b` (and `data` is non-empty).
+///
+/// # Safety
+/// Caller must run under `V`'s required target features.
+#[inline(always)]
+pub(super) unsafe fn is_constant_plane<V: SimdBytes>(data: &[u8]) -> Option<u8> {
+    let first = *data.first()?;
+    let lim = data.len() & !(V::BYTES - 1);
+    // SAFETY: Caller runs under `V`'s required target features, and
+    // `i + V::BYTES <= lim <= data.len()` on every iteration.
+    unsafe {
+        let target = V::splat_u8(first);
+        let mut i = 0usize;
+        while i < lim {
+            let v = V::loadu(data.as_ptr().add(i));
+            if !v.all_eq(target) {
+                return None;
+            }
+            i += V::BYTES;
+        }
+    }
+    data[lim..].iter().all(|&b| b == first).then_some(first)
+}
+
+/// Shared solid-pixel row fill with optional non-temporal streaming stores.
+///
+/// # Safety
+/// Caller must run under `V`'s required target features, and when `STREAM` is
+/// `true`, `dst.as_mut_ptr()` must be aligned to `V::BYTES`.
+#[inline(always)]
+pub(super) unsafe fn splat_row<V: SimdBytes, const STREAM: bool>(
+    dst: &mut [Vec4u8],
+    pixel: Vec4u8,
+) {
+    let lim = dst.len() & !(V::PIXELS - 1);
+    let word = u32::from_ne_bytes([pixel.0, pixel.1, pixel.2, pixel.3]);
+    // SAFETY: Caller runs under `V`'s required target features; each iteration
+    // writes `V::PIXELS` (`V::BYTES` bytes) strictly inside `dst`, and `dst`
+    // alignment (`V::BYTES`) is preserved across `V::PIXELS * 4 == V::BYTES`
+    // increments when `STREAM` is `true`.
+    unsafe {
+        let vec = V::splat_u32(word);
+        let base = dst.as_mut_ptr().cast::<u8>();
+        let mut x = 0usize;
+        while x < lim {
+            let p = base.add(x * 4);
+            if STREAM {
+                vec.store_stream(p);
+            } else {
+                vec.storeu(p);
+            }
+            x += V::PIXELS;
+        }
+    }
+    dst[lim..].fill(pixel);
+}
+
+/// Shared TOCTOU-safe row diff and shadow update.
+///
+/// Keeps the loaded source vector `s` in a register so a mismatch commits that
+/// exact single read into `shadow` without re-reading `src` (`wl_shm`), and
+/// delegates the trailing copy to cold out-of-line [`copy_dirty_tail`].
+///
+/// # Safety
+/// Caller must run under `V`'s required target features.
+#[inline(always)]
+pub(super) unsafe fn diff_and_update_row<V: SimdBytes, const HAS_ALPHA: bool>(
+    src: BufferPointer<Vec4u8>,
+    shadow: &mut [Vec4u8],
+) -> bool {
+    let n = src.len();
+    assert_eq!(shadow.len(), n);
+    let src_p = src.ptr();
+    let dst_p = shadow.as_mut_ptr();
+    let lim = n & !(V::PIXELS - 1);
+    // SAFETY: Caller runs under `V`'s required target features; `src_p` and
+    // `dst_p` are valid for `n` `Vec4u8` pixels (`n * 4` bytes) and
+    // non-overlapping (`shadow` is exclusively borrowed), and `lim <= n` keeps
+    // every vector load/store strictly in bounds.
+    unsafe {
+        let mut i = 0usize;
+        while i < lim {
+            let s = V::loadu(src_p.add(i).cast::<u8>());
+            let d = V::loadu(dst_p.add(i).cast::<u8>());
+            if s.xor(d).any_px_nonzero::<HAS_ALPHA>() {
+                s.storeu(dst_p.add(i).cast::<u8>());
+                if i + V::PIXELS < n {
+                    copy_dirty_tail(src, shadow, i + V::PIXELS);
+                }
+                return true;
+            }
+            i += V::PIXELS;
+        }
+        for j in lim..n {
+            let s = src_p.add(j).read();
+            let d = dst_p.add(j).read();
+            let differs = if HAS_ALPHA {
+                s != d
+            } else {
+                s.0 != d.0 || s.1 != d.1 || s.2 != d.2
+            };
+            if differs {
+                dst_p.add(j).write(s);
+                if j + 1 < n {
+                    copy_dirty_tail(src, shadow, j + 1);
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86_avx2 {
+    use std::arch::x86_64::__m256i;
+    use std::arch::x86_64::_mm256_add_epi8;
+    use std::arch::x86_64::_mm256_alignr_epi8;
+    use std::arch::x86_64::_mm256_loadu_si256;
+    use std::arch::x86_64::_mm256_permute2x128_si256;
+    use std::arch::x86_64::_mm256_set1_epi8;
+    use std::arch::x86_64::_mm256_set1_epi32;
+    use std::arch::x86_64::_mm256_setzero_si256;
+    use std::arch::x86_64::_mm256_storeu_si256;
+    use std::arch::x86_64::_mm256_stream_si256;
+    use std::arch::x86_64::_mm256_sub_epi8;
+    use std::arch::x86_64::_mm256_testz_si256;
+    use std::arch::x86_64::_mm256_xor_si256;
+
+    use super::SimdBytes;
+
+    #[derive(Copy, Clone)]
+    #[repr(transparent)]
+    pub(in crate::filtering::arch) struct Avx2Bytes(__m256i);
+
+    // SAFETY: `BYTES == 32` satisfies all power-of-two/alignment invariants;
+    // every method carries `#[target_feature(enable = "avx2")]` and honors
+    // `loadu`/`storeu`/`store_stream` contracts.
+    unsafe impl SimdBytes for Avx2Bytes {
+        const BYTES: usize = 32;
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn loadu(ptr: *const u8) -> Self {
+            // SAFETY: Caller guarantees `ptr` is readable for 32 bytes.
+            Self(unsafe { _mm256_loadu_si256(ptr.cast::<__m256i>()) })
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn storeu(self, ptr: *mut u8) {
+            // SAFETY: Caller guarantees `ptr` is writable for 32 bytes.
+            unsafe { _mm256_storeu_si256(ptr.cast::<__m256i>(), self.0) };
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn store_stream(self, ptr: *mut u8) {
+            // SAFETY: Caller guarantees `ptr` is 32-byte aligned and writable for 32 bytes.
+            unsafe { _mm256_stream_si256(ptr.cast::<__m256i>(), self.0) };
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn zero() -> Self {
+            Self(_mm256_setzero_si256())
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn splat_u8(v: u8) -> Self {
+            Self(_mm256_set1_epi8(v.cast_signed()))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn splat_u32(v: u32) -> Self {
+            Self(_mm256_set1_epi32(v.cast_signed()))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn add_u8(self, rhs: Self) -> Self {
+            Self(_mm256_add_epi8(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn sub_u8(self, rhs: Self) -> Self {
+            Self(_mm256_sub_epi8(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn xor(self, rhs: Self) -> Self {
+            Self(_mm256_xor_si256(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn shift_in_last_byte(self, prev: Self) -> Self {
+            let prev_lane = _mm256_permute2x128_si256::<0x21>(prev.0, self.0);
+            Self(_mm256_alignr_epi8::<15>(self.0, prev_lane))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn all_eq(self, other: Self) -> bool {
+            let diff = _mm256_xor_si256(self.0, other.0);
+            _mm256_testz_si256(diff, diff) != 0
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn any_px_nonzero<const HAS_ALPHA: bool>(self) -> bool {
+            if HAS_ALPHA {
+                _mm256_testz_si256(self.0, self.0) == 0
+            } else {
+                _mm256_testz_si256(self.0, _mm256_set1_epi32(0x00FF_FFFFu32.cast_signed())) == 0
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) use x86_avx2::Avx2Bytes;
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+mod x86_ssse3 {
+    use std::arch::x86_64::__m128i;
+    use std::arch::x86_64::_mm_add_epi8;
+    use std::arch::x86_64::_mm_alignr_epi8;
+    use std::arch::x86_64::_mm_and_si128;
+    use std::arch::x86_64::_mm_cmpeq_epi8;
+    use std::arch::x86_64::_mm_loadu_si128;
+    use std::arch::x86_64::_mm_movemask_epi8;
+    use std::arch::x86_64::_mm_set1_epi8;
+    use std::arch::x86_64::_mm_set1_epi32;
+    use std::arch::x86_64::_mm_setzero_si128;
+    use std::arch::x86_64::_mm_storeu_si128;
+    use std::arch::x86_64::_mm_stream_si128;
+    use std::arch::x86_64::_mm_sub_epi8;
+    use std::arch::x86_64::_mm_xor_si128;
+
+    use super::SimdBytes;
+
+    #[derive(Copy, Clone)]
+    #[repr(transparent)]
+    pub(in crate::filtering::arch) struct Ssse3Bytes(__m128i);
+
+    // SAFETY: `BYTES == 16` satisfies all power-of-two/alignment invariants;
+    // every method carries `#[target_feature(enable = "ssse3")]` and honors
+    // `loadu`/`storeu`/`store_stream` contracts.
+    unsafe impl SimdBytes for Ssse3Bytes {
+        const BYTES: usize = 16;
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn loadu(ptr: *const u8) -> Self {
+            // SAFETY: Caller guarantees `ptr` is readable for 16 bytes.
+            Self(unsafe { _mm_loadu_si128(ptr.cast::<__m128i>()) })
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn storeu(self, ptr: *mut u8) {
+            // SAFETY: Caller guarantees `ptr` is writable for 16 bytes.
+            unsafe { _mm_storeu_si128(ptr.cast::<__m128i>(), self.0) };
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn store_stream(self, ptr: *mut u8) {
+            // SAFETY: Caller guarantees `ptr` is 16-byte aligned and writable for 16 bytes.
+            unsafe { _mm_stream_si128(ptr.cast::<__m128i>(), self.0) };
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn zero() -> Self {
+            Self(_mm_setzero_si128())
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn splat_u8(v: u8) -> Self {
+            Self(_mm_set1_epi8(v.cast_signed()))
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn splat_u32(v: u32) -> Self {
+            Self(_mm_set1_epi32(v.cast_signed()))
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn add_u8(self, rhs: Self) -> Self {
+            Self(_mm_add_epi8(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn sub_u8(self, rhs: Self) -> Self {
+            Self(_mm_sub_epi8(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn xor(self, rhs: Self) -> Self {
+            Self(_mm_xor_si128(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn shift_in_last_byte(self, prev: Self) -> Self {
+            Self(_mm_alignr_epi8::<15>(self.0, prev.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn all_eq(self, other: Self) -> bool {
+            _mm_movemask_epi8(_mm_cmpeq_epi8(self.0, other.0)) == 0xFFFF
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn any_px_nonzero<const HAS_ALPHA: bool>(self) -> bool {
+            let masked = if HAS_ALPHA {
+                self.0
+            } else {
+                _mm_and_si128(self.0, _mm_set1_epi32(0x00FF_FFFFu32.cast_signed()))
+            };
+            _mm_movemask_epi8(_mm_cmpeq_epi8(masked, _mm_setzero_si128())) != 0xFFFF
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+pub(super) use x86_ssse3::Ssse3Bytes;
+
+#[cfg(target_arch = "aarch64")]
+mod aarch64_neon {
+    use std::arch::aarch64::uint8x16_t;
+    use std::arch::aarch64::vaddq_u8;
+    use std::arch::aarch64::vandq_u8;
+    use std::arch::aarch64::vdupq_n_u8;
+    use std::arch::aarch64::vdupq_n_u32;
+    use std::arch::aarch64::veorq_u8;
+    use std::arch::aarch64::vextq_u8;
+    use std::arch::aarch64::vld1q_u8;
+    use std::arch::aarch64::vmaxvq_u8;
+    use std::arch::aarch64::vmaxvq_u32;
+    use std::arch::aarch64::vreinterpretq_u8_u32;
+    use std::arch::aarch64::vreinterpretq_u32_u8;
+    use std::arch::aarch64::vst1q_u8;
+    use std::arch::aarch64::vsubq_u8;
+
+    use super::SimdBytes;
+
+    #[derive(Copy, Clone)]
+    #[repr(transparent)]
+    pub(in crate::filtering::arch) struct NeonBytes(uint8x16_t);
+
+    // SAFETY: `BYTES == 16` satisfies all power-of-two/alignment invariants;
+    // NEON is architecturally mandatory on AArch64 and honors
+    // `loadu`/`storeu`/`store_stream` contracts.
+    unsafe impl SimdBytes for NeonBytes {
+        const BYTES: usize = 16;
+
+        #[inline(always)]
+        unsafe fn loadu(ptr: *const u8) -> Self {
+            // SAFETY: NEON is mandatory on AArch64; caller guarantees `ptr` is readable for 16 bytes.
+            Self(unsafe { vld1q_u8(ptr) })
+        }
+
+        #[inline(always)]
+        unsafe fn storeu(self, ptr: *mut u8) {
+            // SAFETY: NEON is mandatory on AArch64; caller guarantees `ptr` is writable for 16 bytes.
+            unsafe { vst1q_u8(ptr, self.0) };
+        }
+
+        #[inline(always)]
+        unsafe fn store_stream(self, ptr: *mut u8) {
+            // SAFETY: NEON is mandatory on AArch64; caller guarantees `ptr` is writable for 16 bytes.
+            unsafe { vst1q_u8(ptr, self.0) };
+        }
+
+        #[inline(always)]
+        unsafe fn zero() -> Self {
+            // SAFETY: NEON is mandatory on AArch64.
+            Self(unsafe { vdupq_n_u8(0) })
+        }
+
+        #[inline(always)]
+        unsafe fn splat_u8(v: u8) -> Self {
+            // SAFETY: NEON is mandatory on AArch64.
+            Self(unsafe { vdupq_n_u8(v) })
+        }
+
+        #[inline(always)]
+        unsafe fn splat_u32(v: u32) -> Self {
+            // SAFETY: NEON is mandatory on AArch64.
+            Self(unsafe { vreinterpretq_u8_u32(vdupq_n_u32(v)) })
+        }
+
+        #[inline(always)]
+        unsafe fn add_u8(self, rhs: Self) -> Self {
+            // SAFETY: NEON is mandatory on AArch64.
+            Self(unsafe { vaddq_u8(self.0, rhs.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn sub_u8(self, rhs: Self) -> Self {
+            // SAFETY: NEON is mandatory on AArch64.
+            Self(unsafe { vsubq_u8(self.0, rhs.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn xor(self, rhs: Self) -> Self {
+            // SAFETY: NEON is mandatory on AArch64.
+            Self(unsafe { veorq_u8(self.0, rhs.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn shift_in_last_byte(self, prev: Self) -> Self {
+            // SAFETY: NEON is mandatory on AArch64.
+            Self(unsafe { vextq_u8::<15>(prev.0, self.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn all_eq(self, other: Self) -> bool {
+            // SAFETY: NEON is mandatory on AArch64.
+            unsafe { vmaxvq_u8(veorq_u8(self.0, other.0)) == 0 }
+        }
+
+        #[inline(always)]
+        unsafe fn any_px_nonzero<const HAS_ALPHA: bool>(self) -> bool {
+            // SAFETY: NEON is mandatory on AArch64.
+            unsafe {
+                let m = if HAS_ALPHA {
+                    self.0
+                } else {
+                    vandq_u8(self.0, vreinterpretq_u8_u32(vdupq_n_u32(0x00FF_FFFF)))
+                };
+                vmaxvq_u32(vreinterpretq_u32_u8(m)) != 0
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(super) use aarch64_neon::NeonBytes;

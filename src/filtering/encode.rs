@@ -19,16 +19,16 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::AosKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
+use crate::filtering::arch::WithRowKernel;
 use crate::filtering::ensure_len;
 use crate::filtering::palette::TextSafeClass;
 use crate::filtering::phase_a::BaseScanEntry;
-use crate::filtering::phase_a::ScanSubBand;
 use crate::filtering::phase_a::ShadowRows;
 use crate::filtering::phase_a::copy_rect_to_shadow;
-use crate::filtering::phase_a::diff_and_update_row_band_2d;
-use crate::filtering::phase_a::diff_and_update_strip;
+use crate::filtering::phase_a::diff_and_update_worker;
 use crate::filtering::phase_a::plan_incremental_scan;
 use crate::filtering::phase_a::tile_quadrants;
 use crate::prelude::*;
@@ -66,8 +66,9 @@ const MIN_JPEG_DIM: usize = 16;
 /// Selects the minimum-SAD row predictor (`0=None, 1=Sub, 2=Up, 3=SubUp`) for
 /// `cur_raw` (using `prev_raw` when `ry > 0`), writes the winning filtered
 /// bytes into `filt_row`, and returns the chosen 2-bit predictor tag.
-#[inline]
-fn select_and_filter_row<K: RowKernel>(
+#[inline(always)]
+fn select_and_filter_row<K: AosKernel>(
+    kernel: K,
     ry: usize,
     cur_raw: &[u8],
     prev_raw: &[u8],
@@ -76,7 +77,7 @@ fn select_and_filter_row<K: RowKernel>(
 ) -> u8 {
     let row_b = cur_raw.len();
     let mut best_p = 0u8;
-    let mut best_cost = K::sad_signed_bytes(cur_raw);
+    let mut best_cost = kernel.sad_signed_bytes(cur_raw);
 
     if row_b <= TILE_W * 3 {
         // Common 2D tile path (`row_b <= 768 B`): evaluate candidates in L1d
@@ -89,19 +90,20 @@ fn select_and_filter_row<K: RowKernel>(
         let mut cand_up = [0u8; TILE_W * 3];
         let mut cand_su = [0u8; TILE_W * 3];
 
-        let cost_sub = K::row_sub3_forward_sad(cur_raw, &mut cand_sub[..row_b]);
+        let cost_sub = kernel.row_sub3_forward_sad(cur_raw, &mut cand_sub[..row_b]);
         if cost_sub < best_cost {
             best_cost = cost_sub;
             best_p = 1;
         }
         if ry > 0 && best_cost > 0 {
-            let cost_up = K::row_up_forward_sad(cur_raw, prev_raw, &mut cand_up[..row_b]);
+            let cost_up = kernel.row_up_forward_sad(cur_raw, prev_raw, &mut cand_up[..row_b]);
             if cost_up < best_cost {
                 best_cost = cost_up;
                 best_p = 2;
             }
             if best_cost > 0 {
-                let cost_su = K::row_subup3_forward_sad(cur_raw, prev_raw, &mut cand_su[..row_b]);
+                let cost_su =
+                    kernel.row_subup3_forward_sad(cur_raw, prev_raw, &mut cand_su[..row_b]);
                 if cost_su < best_cost {
                     best_p = 3;
                 }
@@ -122,21 +124,21 @@ fn select_and_filter_row<K: RowKernel>(
     if best_cost == 0 {
         return 0;
     }
-    let cost_sub = K::row_sub3_forward_sad(cur_raw, &mut cand_row[..row_b]);
+    let cost_sub = kernel.row_sub3_forward_sad(cur_raw, &mut cand_row[..row_b]);
     if cost_sub < best_cost {
         best_cost = cost_sub;
         best_p = 1;
         filt_row.copy_from_slice(&cand_row[..row_b]);
     }
     if ry > 0 && best_cost > 0 {
-        let cost_up = K::row_up_forward_sad(cur_raw, prev_raw, &mut cand_row[..row_b]);
+        let cost_up = kernel.row_up_forward_sad(cur_raw, prev_raw, &mut cand_row[..row_b]);
         if cost_up < best_cost {
             best_cost = cost_up;
             best_p = 2;
             filt_row.copy_from_slice(&cand_row[..row_b]);
         }
         if best_cost > 0 {
-            let cost_su = K::row_subup3_forward_sad(cur_raw, prev_raw, &mut cand_row[..row_b]);
+            let cost_su = kernel.row_subup3_forward_sad(cur_raw, prev_raw, &mut cand_row[..row_b]);
             if cost_su < best_cost {
                 best_p = 3;
                 filt_row.copy_from_slice(&cand_row[..row_b]);
@@ -180,21 +182,23 @@ fn try_encode_palette_leaf<const HAS_ALPHA: bool>(
     })
 }
 
-fn encode_alpha_plane<K: RowKernel>(
+#[inline(always)]
+fn encode_alpha_plane_with<K: AosKernel>(
+    kernel: K,
     state: &mut CompressorWorkerState,
     tw: usize,
     th: usize,
 ) -> AlphaChannel {
     let n_px = tw * th;
     let raw_alpha = &state.raw_alpha[..n_px];
-    match K::is_constant_plane(raw_alpha) {
+    match kernel.is_constant_plane(raw_alpha) {
         Some(0xFF) => AlphaChannel::Omitted,
         Some(a) => AlphaChannel::Constant(a),
         None => {
             ensure_len(&mut state.filt_alpha, TILE_PIXELS);
-            K::row_sub1_forward(&raw_alpha[..tw], &mut state.filt_alpha[..tw]);
+            kernel.row_sub1_forward(&raw_alpha[..tw], &mut state.filt_alpha[..tw]);
             for ry in 1..th {
-                K::row_up_forward(
+                kernel.row_up_forward(
                     &raw_alpha[ry * tw..(ry + 1) * tw],
                     &raw_alpha[(ry - 1) * tw..ry * tw],
                     &mut state.filt_alpha[ry * tw..(ry + 1) * tw],
@@ -212,7 +216,24 @@ fn encode_alpha_plane<K: RowKernel>(
     }
 }
 
-fn filter_aos_zstd_leaf<K: RowKernel, const HAS_ALPHA: bool>(
+struct EncodeAlphaPlane<'a> {
+    state: &'a mut CompressorWorkerState,
+    tw: usize,
+    th: usize,
+}
+
+impl WithRowKernel for EncodeAlphaPlane<'_> {
+    type Output = AlphaChannel;
+
+    #[inline(always)]
+    fn call<K: RowKernel>(self, kernel: K) -> AlphaChannel {
+        encode_alpha_plane_with(kernel, self.state, self.tw, self.th)
+    }
+}
+
+#[inline(always)]
+fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
+    kernel: K,
     aos: BufferPointer<Vec4u8>,
     stride_px: usize,
     rect: TileRect,
@@ -256,18 +277,18 @@ fn filter_aos_zstd_leaf<K: RowKernel, const HAS_ALPHA: bool>(
         };
 
         if HAS_ALPHA {
-            K::bgra_to_subgreen_bgr3::<true>(
+            kernel.bgra_to_subgreen_bgr3::<true>(
                 row_ptr,
                 cur_raw,
                 &mut state.raw_alpha[ry * tw..(ry + 1) * tw],
             );
         } else {
-            K::bgra_to_subgreen_bgr3::<false>(row_ptr, cur_raw, &mut []);
+            kernel.bgra_to_subgreen_bgr3::<false>(row_ptr, cur_raw, &mut []);
         }
 
         let filt_row = &mut state.filt_bgr[ry * row_b..(ry + 1) * row_b];
         let best_p =
-            select_and_filter_row::<K>(ry, cur_raw, prev_raw, filt_row, &mut state.cand_row);
+            select_and_filter_row(kernel, ry, cur_raw, prev_raw, filt_row, &mut state.cand_row);
         predictors[ry >> 2] |= best_p << ((ry & 3) * 2);
         use_a = !use_a;
     }
@@ -278,7 +299,7 @@ fn filter_aos_zstd_leaf<K: RowKernel, const HAS_ALPHA: bool>(
         &state.filt_bgr[..total_b],
     );
     let alpha = if HAS_ALPHA {
-        encode_alpha_plane::<K>(state, tw, th)
+        encode_alpha_plane_with(kernel, state, tw, th)
     } else {
         AlphaChannel::Omitted
     };
@@ -290,7 +311,45 @@ fn filter_aos_zstd_leaf<K: RowKernel, const HAS_ALPHA: bool>(
     }
 }
 
-fn filter_lossless_leaf<K: RowKernel, const HAS_ALPHA: bool>(
+struct FilterAosZstdLeaf<'a, 'b, const HAS_ALPHA: bool> {
+    aos: BufferPointer<'b, Vec4u8>,
+    stride_px: usize,
+    rect: TileRect,
+    state: &'a mut CompressorWorkerState,
+}
+
+impl<const HAS_ALPHA: bool> WithRowKernel for FilterAosZstdLeaf<'_, '_, HAS_ALPHA> {
+    type Output = LeafPayload;
+
+    #[inline(always)]
+    fn call<K: RowKernel>(self, kernel: K) -> LeafPayload {
+        filter_aos_zstd_leaf_with::<K, HAS_ALPHA>(
+            kernel,
+            self.aos,
+            self.stride_px,
+            self.rect,
+            self.state,
+        )
+    }
+}
+
+fn filter_aos_zstd_leaf<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    aos: BufferPointer<Vec4u8>,
+    stride_px: usize,
+    rect: TileRect,
+    state: &mut CompressorWorkerState,
+) -> LeafPayload {
+    tier.dispatch_out_of_line(FilterAosZstdLeaf::<HAS_ALPHA> {
+        aos,
+        stride_px,
+        rect,
+        state,
+    })
+}
+
+fn filter_lossless_leaf<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
     aos: BufferPointer<Vec4u8>,
     stride_px: usize,
     rect: TileRect,
@@ -299,10 +358,11 @@ fn filter_lossless_leaf<K: RowKernel, const HAS_ALPHA: bool>(
     if let Some(leaf) = try_encode_palette_leaf::<HAS_ALPHA>(aos, stride_px, rect, state) {
         return leaf;
     }
-    filter_aos_zstd_leaf::<K, HAS_ALPHA>(aos, stride_px, rect, state)
+    filter_aos_zstd_leaf::<HAS_ALPHA>(tier, aos, stride_px, rect, state)
 }
 
-fn encode_jpeg_leaf<K: RowKernel, const HAS_ALPHA: bool>(
+fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
     aos: BufferPointer<Vec4u8>,
     stride_px: usize,
     rect: TileRect,
@@ -342,14 +402,15 @@ fn encode_jpeg_leaf<K: RowKernel, const HAS_ALPHA: bool>(
         .compress_jpeg(tw, th, quality, subsamp)
         .expect("turbojpeg compression failed for valid tile");
     let alpha = if HAS_ALPHA {
-        encode_alpha_plane::<K>(state, tw, th)
+        tier.dispatch(EncodeAlphaPlane { state, tw, th })
     } else {
         AlphaChannel::Omitted
     };
     LeafPayload::Jpeg { data, alpha }
 }
 
-fn filter_hybrid_tile<K: RowKernel, const HAS_ALPHA: bool>(
+fn filter_hybrid_tile<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
     aos: BufferPointer<Vec4u8>,
     stride_px: usize,
     rect: TileRect,
@@ -363,8 +424,8 @@ fn filter_hybrid_tile<K: RowKernel, const HAS_ALPHA: bool>(
     // Small/thin tiles (`< 16` px in either dimension, including `< 8`-row 1D
     // strips) always stay lossless where JPEG headers would bloat the payload.
     if tw < MIN_JPEG_DIM || th < MIN_JPEG_DIM {
-        return TilePayload::Leaf(filter_lossless_leaf::<K, HAS_ALPHA>(
-            aos, stride_px, rect, state,
+        return TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
+            tier, aos, stride_px, rect, state,
         ));
     }
 
@@ -384,9 +445,9 @@ fn filter_hybrid_tile<K: RowKernel, const HAS_ALPHA: bool>(
                 .classify_text_safe(aos, stride_px, rect)
                 .is_text_safe()
             {
-                filter_aos_zstd_leaf::<K, HAS_ALPHA>(aos, stride_px, rect, state)
+                filter_aos_zstd_leaf::<HAS_ALPHA>(tier, aos, stride_px, rect, state)
             } else {
-                encode_jpeg_leaf::<K, HAS_ALPHA>(aos, stride_px, rect, quality, subsamp, state)
+                encode_jpeg_leaf::<HAS_ALPHA>(tier, aos, stride_px, rect, quality, subsamp, state)
             },
         );
     }
@@ -403,12 +464,12 @@ fn filter_hybrid_tile<K: RowKernel, const HAS_ALPHA: bool>(
     }
 
     if text_safe_count == n_quads {
-        TilePayload::Leaf(filter_aos_zstd_leaf::<K, HAS_ALPHA>(
-            aos, stride_px, rect, state,
+        TilePayload::Leaf(filter_aos_zstd_leaf::<HAS_ALPHA>(
+            tier, aos, stride_px, rect, state,
         ))
     } else if text_safe_count == 0 {
-        TilePayload::Leaf(encode_jpeg_leaf::<K, HAS_ALPHA>(
-            aos, stride_px, rect, quality, subsamp, state,
+        TilePayload::Leaf(encode_jpeg_leaf::<HAS_ALPHA>(
+            tier, aos, stride_px, rect, quality, subsamp, state,
         ))
     } else {
         let mut sub_tiles = Vec::with_capacity(n_quads);
@@ -416,17 +477,17 @@ fn filter_hybrid_tile<K: RowKernel, const HAS_ALPHA: bool>(
             let qrect = quads[q];
             let payload = match classes[q] {
                 TextSafeClass::PaletteCandidate => {
-                    filter_lossless_leaf::<K, HAS_ALPHA>(aos, stride_px, qrect, state)
+                    filter_lossless_leaf::<HAS_ALPHA>(tier, aos, stride_px, qrect, state)
                 },
                 TextSafeClass::DominantBg => {
-                    filter_aos_zstd_leaf::<K, HAS_ALPHA>(aos, stride_px, qrect, state)
+                    filter_aos_zstd_leaf::<HAS_ALPHA>(tier, aos, stride_px, qrect, state)
                 },
                 TextSafeClass::Photo => {
                     if (qrect.w as usize) < MIN_JPEG_DIM || (qrect.h as usize) < MIN_JPEG_DIM {
-                        filter_aos_zstd_leaf::<K, HAS_ALPHA>(aos, stride_px, qrect, state)
+                        filter_aos_zstd_leaf::<HAS_ALPHA>(tier, aos, stride_px, qrect, state)
                     } else {
-                        encode_jpeg_leaf::<K, HAS_ALPHA>(
-                            aos, stride_px, qrect, quality, subsamp, state,
+                        encode_jpeg_leaf::<HAS_ALPHA>(
+                            tier, aos, stride_px, qrect, quality, subsamp, state,
                         )
                     }
                 },
@@ -440,7 +501,8 @@ fn filter_hybrid_tile<K: RowKernel, const HAS_ALPHA: bool>(
     }
 }
 
-fn filter_tile<K: RowKernel, const HAS_ALPHA: bool>(
+fn filter_tile<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
     aos: BufferPointer<Vec4u8>,
     stride_px: usize,
     rect: TileRect,
@@ -448,21 +510,18 @@ fn filter_tile<K: RowKernel, const HAS_ALPHA: bool>(
     state: &mut CompressorWorkerState,
 ) -> TilePayload {
     match mode {
-        CompressionMode::Lossless => TilePayload::Leaf(filter_lossless_leaf::<K, HAS_ALPHA>(
-            aos, stride_px, rect, state,
+        CompressionMode::Lossless => TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
+            tier, aos, stride_px, rect, state,
         )),
         CompressionMode::Hybrid { quality, subsamp } => {
-            filter_hybrid_tile::<K, HAS_ALPHA>(aos, stride_px, rect, quality, subsamp, state)
+            filter_hybrid_tile::<HAS_ALPHA>(tier, aos, stride_px, rect, quality, subsamp, state)
         },
     }
 }
 
-/// Streams a full (`incremental = false`) frame covering the entire buffer.
-/// When `shadow_out` is `Some`, each worker copies its tile from `data` into
-/// `shadow_out` and encodes from that L2-hot copy so `shadow_out` always
-/// matches the transmitted pixels even if shared memory mutates concurrently.
-#[instrument(skip_all, level = "debug")]
-pub fn filter_and_compress_full_streaming(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn filter_and_compress_full_streaming_with_tier(
+    tier: arch::Tier,
     data: BufferPointer<u8>,
     client: ClientId,
     surface: WlSurfaceId,
@@ -550,9 +609,9 @@ pub fn filter_and_compress_full_streaming(
                 aos
             };
             let payload = if has_alpha {
-                filter_tile::<arch::Kernel, true>(encode_aos, stride_px, rect, mode, state)
+                filter_tile::<true>(tier, encode_aos, stride_px, rect, mode, state)
             } else {
-                filter_tile::<arch::Kernel, false>(encode_aos, stride_px, rect, mode, state)
+                filter_tile::<false>(tier, encode_aos, stride_px, rect, mode, state)
             };
 
             if tiles_tx
@@ -572,17 +631,38 @@ pub fn filter_and_compress_full_streaming(
     });
 }
 
-/// Diffs `data` against `shadow` across `bands` (or the full frame when `bands`
-/// is `None`), updates `shadow` for every changed `128x128` quadrant or
-/// `< 8`-row 1D strip, and streams only the dirty tiles (`incremental = true`)
-/// from `shadow`.
-///
-/// Returns the transmitted dirty [`TileRect`]s in deterministic raster order.
-/// When no pixels changed, returns an empty `Vec` without invoking
-/// `on_stream_ready`.
+/// Streams a full (`incremental = false`) frame covering the entire buffer.
+/// When `shadow_out` is `Some`, each worker copies its tile from `data` into
+/// `shadow_out` and encodes from that L2-hot copy so `shadow_out` always
+/// matches the transmitted pixels even if shared memory mutates concurrently.
 #[instrument(skip_all, level = "debug")]
 #[allow(clippy::too_many_arguments)]
-pub fn filter_and_compress_incremental_streaming(
+pub fn filter_and_compress_full_streaming(
+    data: BufferPointer<u8>,
+    client: ClientId,
+    surface: WlSurfaceId,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    shadow_out: Option<&mut Vec<u8>>,
+    compressor: &mut ShardingCompressor,
+    on_stream_ready: impl FnOnce(StreamingCompressedTiles),
+) {
+    filter_and_compress_full_streaming_with_tier(
+        arch::Tier::detect(),
+        data,
+        client,
+        surface,
+        metadata,
+        mode,
+        shadow_out,
+        compressor,
+        on_stream_ready,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
+    tier: arch::Tier,
     data: BufferPointer<u8>,
     client: ClientId,
     surface: WlSurfaceId,
@@ -627,61 +707,22 @@ pub fn filter_and_compress_incremental_streaming(
         };
         let next_sub = AtomicUsize::new(0);
         compressor.pool.execute(n_sub, |_| {
-            loop {
-                let idx = next_sub.fetch_add(1, Ordering::Relaxed);
-                if idx >= n_sub {
-                    break;
-                }
-                match sub_bands[idx] {
-                    ScanSubBand::Strip1D { rect, slot_idx } => {
-                        let dirty = if has_alpha {
-                            // SAFETY: `sub_bands` cover disjoint regions in `shadow`.
-                            unsafe {
-                                diff_and_update_strip::<true>(aos, &shadow_rows, stride_px, rect)
-                            }
-                        } else {
-                            // SAFETY: `sub_bands` cover disjoint regions in `shadow`.
-                            unsafe {
-                                diff_and_update_strip::<false>(aos, &shadow_rows, stride_px, rect)
-                            }
-                        };
-                        if dirty {
-                            dirty_flags[slot_idx].store(true, Ordering::Relaxed);
-                        }
-                    },
-                    ScanSubBand::RowBand2D { y0, y1, slot_base } => {
-                        let slots = &dirty_flags[slot_base..slot_base + n_qx];
-                        if has_alpha {
-                            // SAFETY: `sub_bands` cover disjoint row ranges in `shadow`.
-                            unsafe {
-                                diff_and_update_row_band_2d::<true>(
-                                    data,
-                                    aos,
-                                    &shadow_rows,
-                                    width,
-                                    stride,
-                                    y0 as usize,
-                                    y1 as usize,
-                                    slots,
-                                );
-                            }
-                        } else {
-                            // SAFETY: `sub_bands` cover disjoint row ranges in `shadow`.
-                            unsafe {
-                                diff_and_update_row_band_2d::<false>(
-                                    data,
-                                    aos,
-                                    &shadow_rows,
-                                    width,
-                                    stride,
-                                    y0 as usize,
-                                    y1 as usize,
-                                    slots,
-                                );
-                            }
-                        }
-                    },
-                }
+            // SAFETY: `sub_bands` cover disjoint regions in `shadow`.
+            unsafe {
+                diff_and_update_worker(
+                    tier,
+                    has_alpha,
+                    data,
+                    aos,
+                    &shadow_rows,
+                    width,
+                    stride,
+                    stride_px,
+                    n_qx,
+                    &sub_bands,
+                    &dirty_flags,
+                    &next_sub,
+                );
             }
         });
     }
@@ -757,9 +798,9 @@ pub fn filter_and_compress_incremental_streaming(
             }
             let rect = dirty_tiles[tile_idx];
             let payload = if has_alpha {
-                filter_tile::<arch::Kernel, true>(shadow_aos, stride_px, rect, mode, state)
+                filter_tile::<true>(tier, shadow_aos, stride_px, rect, mode, state)
             } else {
-                filter_tile::<arch::Kernel, false>(shadow_aos, stride_px, rect, mode, state)
+                filter_tile::<false>(tier, shadow_aos, stride_px, rect, mode, state)
             };
 
             if tiles_tx
@@ -775,6 +816,41 @@ pub fn filter_and_compress_incremental_streaming(
     });
 
     dirty_tiles
+}
+
+/// Diffs `data` against `shadow` across `bands` (or the full frame when `bands`
+/// is `None`), updates `shadow` for every changed `128x128` quadrant or
+/// `< 8`-row 1D strip, and streams only the dirty tiles (`incremental = true`)
+/// from `shadow`.
+///
+/// Returns the transmitted dirty [`TileRect`]s in deterministic raster order.
+/// When no pixels changed, returns an empty `Vec` without invoking
+/// `on_stream_ready`.
+#[instrument(skip_all, level = "debug")]
+#[allow(clippy::too_many_arguments)]
+pub fn filter_and_compress_incremental_streaming(
+    data: BufferPointer<u8>,
+    client: ClientId,
+    surface: WlSurfaceId,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    bands: Option<&[RowBand]>,
+    shadow: &mut [u8],
+    compressor: &mut ShardingCompressor,
+    on_stream_ready: impl FnOnce(StreamingCompressedTiles),
+) -> Vec<TileRect> {
+    filter_and_compress_incremental_streaming_with_tier(
+        arch::Tier::detect(),
+        data,
+        client,
+        surface,
+        metadata,
+        mode,
+        bands,
+        shadow,
+        compressor,
+        on_stream_ready,
+    )
 }
 
 #[instrument(skip_all, level = "debug")]

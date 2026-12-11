@@ -37,9 +37,13 @@
 //!   separate alpha on translucent `Argb8888` tiles.
 //!
 //! Architecture-specific backends under [`arch`]:
-//! - `x86_64`: native AVX2 (256-bit) and SSSE3 (128-bit) with scalar fallback
-//!   on baseline SSE2 / Miri
-//! - `aarch64`: NEON structure load/store (`vld4q`/`vst3q`, `vld3q`/`vst4q`)
+//! - `x86_64` (non-Miri): `cfg`-pruned runtime dispatch across AVX2 (256-bit),
+//!   SSSE3 (128-bit), and scalar (`ScalarKernel`), pruning tiers strictly below
+//!   the compile-time target baseline and folding away runtime dispatch when
+//!   compiled statically with AVX2.
+//! - `aarch64` (non-Miri): NEON structure load/store (`vld4q`/`vst3q`,
+//!   `vld3q`/`vst4q`).
+//! - Fallback / Miri: portable scalar reference backend (`ScalarKernel`).
 
 pub(crate) mod arch;
 mod decode;
@@ -69,63 +73,82 @@ use crate::vec4u8::Vec4u8;
 /// `TILE_PIXELS`) to avoid shattering 1-row updates into many tiny tile headers.
 pub(crate) const MIN_2D_BAND_HEIGHT: u32 = 8;
 
-/// Architecture-specific row kernels operating on exact-length slices (no slack
-/// bytes required).
-pub(crate) trait RowKernel {
+/// Row-level shadow diffing, solid-row splat, and non-temporal store fencing
+/// kernels.
+///
+/// Implementors are zero-sized capability tokens (`Copy`) constructed only
+/// inside runtime-verified `#[target_feature]` dispatch trampolines.
+pub(crate) trait RowDiffKernel: Copy {
     const STREAM_ALIGN: usize;
 
-    fn bgra_to_subgreen_bgr3<const HAS_ALPHA: bool>(
-        src: BufferPointer<Vec4u8>,
-        dst_bgr: &mut [u8],
-        dst_alpha: &mut [u8],
-    );
-
-    fn sad_signed_bytes(data: &[u8]) -> u64;
-
-    fn row_sub3_forward_sad(src: &[u8], dst: &mut [u8]) -> u64;
-
-    fn row_up_forward_sad(cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64;
-
-    fn row_subup3_forward_sad(cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64;
-
-    fn row_sub3_inverse(src: &[u8], dst: &mut [u8]);
-
-    fn row_up_inverse(src: &[u8], prev: &[u8], dst: &mut [u8]);
-
-    fn row_subup3_inverse(src: &[u8], prev: &[u8], dst: &mut [u8]);
-
     /// # Safety
-    /// When `STREAM` is `true`, `dst.as_mut_ptr()` must be aligned to `Self::STREAM_ALIGN`.
-    unsafe fn subgreen_bgr3_to_bgra<const STREAM: bool, const CONST_ALPHA: bool>(
-        src_bgr: &[u8],
-        alpha_row: &[u8],
-        const_alpha: u8,
-        dst: &mut [Vec4u8],
-    );
-
-    /// # Safety
-    /// When `STREAM` is `true`, `dst.as_mut_ptr()` must be aligned to `Self::STREAM_ALIGN`.
-    unsafe fn splat_row<const STREAM: bool>(dst: &mut [Vec4u8], pixel: Vec4u8);
-
-    fn is_constant_plane(data: &[u8]) -> Option<u8>;
-
-    fn row_sub1_forward(src: &[u8], dst: &mut [u8]);
-
-    fn row_up_forward(cur: &[u8], prev: &[u8], dst: &mut [u8]);
-
-    fn row_sub1_inverse(src: &[u8], dst: &mut [u8]);
+    /// When `STREAM` is `true`, `dst.as_mut_ptr()` must be aligned to
+    /// `Self::STREAM_ALIGN`.
+    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [Vec4u8], pixel: Vec4u8);
 
     /// Compares `src` against `shadow` (`HAS_ALPHA == false` ignores byte 3).
     /// Returns `false` without writing to `shadow` when all compared pixels
     /// match; on the first difference, updates `shadow` from that pixel onward
     /// and returns `true`.
     fn diff_and_update_row<const HAS_ALPHA: bool>(
+        self,
         src: BufferPointer<Vec4u8>,
         shadow: &mut [Vec4u8],
     ) -> bool;
 
-    fn fence_stream();
+    fn fence_stream(self);
 }
+
+/// Architecture-specific 3-byte `SubGreen(BGR)` AoS and 1-byte alpha row
+/// filtering kernels operating on exact-length slices (no slack bytes
+/// required).
+pub(crate) trait AosKernel: Copy {
+    fn bgra_to_subgreen_bgr3<const HAS_ALPHA: bool>(
+        self,
+        src: BufferPointer<Vec4u8>,
+        dst_bgr: &mut [u8],
+        dst_alpha: &mut [u8],
+    );
+
+    fn sad_signed_bytes(self, data: &[u8]) -> u64;
+
+    fn row_sub3_forward_sad(self, src: &[u8], dst: &mut [u8]) -> u64;
+
+    fn row_up_forward_sad(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64;
+
+    fn row_subup3_forward_sad(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64;
+
+    fn row_sub3_inverse(self, src: &[u8], dst: &mut [u8]);
+
+    fn row_up_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]);
+
+    fn row_subup3_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]);
+
+    /// # Safety
+    /// When `STREAM` is `true`, `dst.as_mut_ptr()` must be aligned to
+    /// [`RowDiffKernel::STREAM_ALIGN`].
+    unsafe fn subgreen_bgr3_to_bgra<const STREAM: bool, const CONST_ALPHA: bool>(
+        self,
+        src_bgr: &[u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [Vec4u8],
+    );
+
+    fn is_constant_plane(self, data: &[u8]) -> Option<u8>;
+
+    fn row_sub1_forward(self, src: &[u8], dst: &mut [u8]);
+
+    fn row_up_forward(self, cur: &[u8], prev: &[u8], dst: &mut [u8]);
+
+    fn row_sub1_inverse(self, src: &[u8], dst: &mut [u8]);
+}
+
+/// Unified architecture row-kernel supertrait combining [`RowDiffKernel`] and
+/// [`AosKernel`].
+pub(crate) trait RowKernel: RowDiffKernel + AosKernel {}
+
+impl<T: RowDiffKernel + AosKernel> RowKernel for T {}
 
 #[inline]
 pub(crate) fn predictor_at(predictors: &[u8], ry: usize) -> u8 {

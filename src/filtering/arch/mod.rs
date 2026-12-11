@@ -12,45 +12,349 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Architecture-specific row kernel dispatch.
+//! Architecture-specific SIMD backends and runtime tier selection for pixel
+//! filtering, tile unfiltering, and shadow diffing.
+//!
+//! Platform selection:
+//! - `x86_64` (non-Miri): `cfg`-pruned runtime dispatch across `avx2`
+//!   (256-bit), `ssse3` (128-bit), and `scalar` (`ScalarKernel`), pruning tiers
+//!   strictly below the compile-time target baseline and folding away runtime
+//!   dispatch completely when compiled statically with AVX2. Runtime feature
+//!   detection caches CPUID in a relaxed `AtomicU8` after the first call. Each
+//!   SIMD kernel is a private zero-sized capability token constructed
+//!   exclusively inside runtime-verified `#[target_feature]` dispatch
+//!   trampolines (`WithRowKernel` / `UnsafeWithRowKernel`) so every `RowKernel`
+//!   method inlines directly into the loop with zero per-row calls and zero ISA
+//!   leakage into baseline code.
+//! - `aarch64` (non-Miri): AArch64 NEON backend in `neon`.
+//! - Fallback / Miri: portable scalar backend in `scalar`.
 
-pub(crate) mod scalar;
+use crate::filtering::RowKernel;
 
-#[cfg(test)]
+mod scalar;
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+mod simd_bytes;
+
+#[cfg(any(
+    test,
+    all(
+        target_arch = "x86_64",
+        not(miri),
+        not(target_feature = "ssse3"),
+        not(target_feature = "avx2"),
+    ),
+))]
 pub(crate) use scalar::ScalarKernel;
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(miri)))]
-mod avx2;
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(miri)))]
-pub(crate) use avx2::Kernel;
-
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "ssse3",
-    not(target_feature = "avx2"),
-    not(miri)
-))]
-mod ssse3;
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "ssse3",
-    not(target_feature = "avx2"),
-    not(miri)
-))]
-pub(crate) use ssse3::Kernel;
+#[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+pub(super) use scalar::Tier;
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 mod neon;
+
 #[cfg(all(target_arch = "aarch64", not(miri)))]
-pub(crate) use neon::Kernel;
-#[cfg(not(any(
-    all(target_arch = "x86_64", target_feature = "avx2", not(miri)),
-    all(
-        target_arch = "x86_64",
-        target_feature = "ssse3",
-        not(target_feature = "avx2"),
-        not(miri)
-    ),
-    all(target_arch = "aarch64", not(miri)),
-)))]
-pub(crate) use scalar::ScalarKernel as Kernel;
+pub(super) use neon::Tier;
+
+/// Visitor executed inside a verified architecture tier's `#[target_feature]`
+/// context with that tier's zero-sized [`RowKernel`] token.
+pub(crate) trait WithRowKernel {
+    type Output;
+
+    fn call<K: RowKernel>(self, kernel: K) -> Self::Output;
+}
+
+/// Unsafe visitor executed inside a verified architecture tier's
+/// `#[target_feature]` context when `call` carries caller-upheld memory safety
+/// preconditions.
+pub(crate) trait UnsafeWithRowKernel {
+    type Output;
+
+    /// # Safety
+    /// Callers of [`Tier::dispatch_unsafe`] and
+    /// [`Tier::dispatch_unsafe_out_of_line`] must uphold all memory-safety
+    /// preconditions required by `Self::call`.
+    unsafe fn call<K: RowKernel>(self, kernel: K) -> Self::Output;
+}
+
+/// Compiled x86_64 SIMD execution tier, pruned to tiers at or above the
+/// compile-time baseline target features.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(super) enum X86Tier {
+    #[cfg(all(not(target_feature = "ssse3"), not(target_feature = "avx2")))]
+    Scalar,
+    #[cfg(not(target_feature = "avx2"))]
+    Ssse3,
+    Avx2,
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+pub(super) use X86Tier as Tier;
+
+#[cfg(all(target_arch = "x86_64", not(miri), not(target_feature = "avx2")))]
+mod detect {
+    use std::arch::is_x86_feature_detected;
+    use std::sync::atomic::AtomicU8;
+    use std::sync::atomic::Ordering;
+
+    use super::X86Tier;
+
+    #[cfg(not(target_feature = "ssse3"))]
+    const TIER_SCALAR: u8 = 1;
+    const TIER_SSSE3: u8 = 2;
+    const TIER_AVX2: u8 = 3;
+
+    static CACHED_TIER: AtomicU8 = AtomicU8::new(0);
+
+    #[cold]
+    #[inline(never)]
+    fn detect_uncached() -> X86Tier {
+        let (tier, code) = if is_x86_feature_detected!("avx2") {
+            (X86Tier::Avx2, TIER_AVX2)
+        } else {
+            cfg_select! {
+                target_feature = "ssse3" => (X86Tier::Ssse3, TIER_SSSE3),
+                _ => {
+                    if is_x86_feature_detected!("ssse3") {
+                        (X86Tier::Ssse3, TIER_SSSE3)
+                    } else {
+                        (X86Tier::Scalar, TIER_SCALAR)
+                    }
+                },
+            }
+        };
+        CACHED_TIER.store(code, Ordering::Relaxed);
+        tier
+    }
+
+    #[inline(always)]
+    pub(super) fn detect_tier() -> X86Tier {
+        match CACHED_TIER.load(Ordering::Relaxed) {
+            #[cfg(not(target_feature = "ssse3"))]
+            TIER_SCALAR => X86Tier::Scalar,
+            TIER_SSSE3 => X86Tier::Ssse3,
+            TIER_AVX2 => X86Tier::Avx2,
+            _ => detect_uncached(),
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod avx2;
+
+#[cfg(all(target_arch = "x86_64", not(miri), not(target_feature = "avx2")))]
+mod ssse3;
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+macro_rules! define_tier_dispatch {
+    (
+        dispatch: $dispatch_fn:ident,
+        dispatch_ool: $dispatch_ool_fn:ident,
+        dispatch_unsafe: $dispatch_unsafe_fn:ident,
+        dispatch_unsafe_ool: $dispatch_unsafe_ool_fn:ident,
+        tier_mod: $tier_mod:ident,
+        feature: $feat:literal,
+    ) => {
+        #[inline]
+        #[target_feature(enable = $feat)]
+        unsafe fn $dispatch_fn<V: WithRowKernel>(visitor: V) -> V::Output {
+            // SAFETY: Caller verified `$feat` CPU support via `X86Tier`.
+            let kernel = unsafe { $tier_mod::Kernel::new_unchecked() };
+            visitor.call(kernel)
+        }
+
+        #[inline(never)]
+        #[target_feature(enable = $feat)]
+        unsafe fn $dispatch_ool_fn<V: WithRowKernel>(visitor: V) -> V::Output {
+            // SAFETY: Caller verified `$feat` CPU support via `X86Tier`.
+            let kernel = unsafe { $tier_mod::Kernel::new_unchecked() };
+            visitor.call(kernel)
+        }
+
+        #[inline]
+        #[target_feature(enable = $feat)]
+        unsafe fn $dispatch_unsafe_fn<V: UnsafeWithRowKernel>(visitor: V) -> V::Output {
+            // SAFETY: Caller verified `$feat` CPU support via `X86Tier` and
+            // upholds all safety preconditions required by `V::call`.
+            unsafe { visitor.call($tier_mod::Kernel::new_unchecked()) }
+        }
+
+        #[inline(never)]
+        #[target_feature(enable = $feat)]
+        unsafe fn $dispatch_unsafe_ool_fn<V: UnsafeWithRowKernel>(visitor: V) -> V::Output {
+            // SAFETY: Caller verified `$feat` CPU support via `X86Tier` and
+            // upholds all safety preconditions required by `V::call`.
+            unsafe { visitor.call($tier_mod::Kernel::new_unchecked()) }
+        }
+    };
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(miri),
+    not(target_feature = "ssse3"),
+    not(target_feature = "avx2"),
+))]
+#[inline(never)]
+fn dispatch_scalar_out_of_line<V: WithRowKernel>(visitor: V) -> V::Output {
+    visitor.call(ScalarKernel)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(miri),
+    not(target_feature = "ssse3"),
+    not(target_feature = "avx2"),
+))]
+#[inline(never)]
+unsafe fn dispatch_unsafe_scalar_out_of_line<V: UnsafeWithRowKernel>(visitor: V) -> V::Output {
+    // SAFETY: Caller upholds all safety preconditions required by `V::call`.
+    unsafe { visitor.call(ScalarKernel) }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+define_tier_dispatch! {
+    dispatch: dispatch_avx2,
+    dispatch_ool: dispatch_avx2_out_of_line,
+    dispatch_unsafe: dispatch_unsafe_avx2,
+    dispatch_unsafe_ool: dispatch_unsafe_avx2_out_of_line,
+    tier_mod: avx2,
+    feature: "avx2",
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri), not(target_feature = "avx2")))]
+define_tier_dispatch! {
+    dispatch: dispatch_ssse3,
+    dispatch_ool: dispatch_ssse3_out_of_line,
+    dispatch_unsafe: dispatch_unsafe_ssse3,
+    dispatch_unsafe_ool: dispatch_unsafe_ssse3_out_of_line,
+    tier_mod: ssse3,
+    feature: "ssse3",
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+impl X86Tier {
+    /// Returns the highest compiled x86_64 SIMD tier supported by the current
+    /// host CPU, caching CPUID in a relaxed atomic after first detection (or
+    /// folding to static [`Self::Avx2`] when compiled with AVX2).
+    #[inline(always)]
+    pub(super) fn detect() -> Self {
+        cfg_select! {
+            target_feature = "avx2" => Self::Avx2,
+            _ => detect::detect_tier(),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn dispatch<V: WithRowKernel>(self, visitor: V) -> V::Output {
+        match self {
+            #[cfg(all(not(target_feature = "ssse3"), not(target_feature = "avx2")))]
+            Self::Scalar => visitor.call(ScalarKernel),
+            #[cfg(not(target_feature = "avx2"))]
+            // SAFETY: `self` was produced by `Self::detect()` / `supported_tiers()`.
+            Self::Ssse3 => unsafe { dispatch_ssse3(visitor) },
+            // SAFETY: `self` was produced by `Self::detect()` / `supported_tiers()`.
+            Self::Avx2 => unsafe { dispatch_avx2(visitor) },
+        }
+    }
+
+    #[inline]
+    pub(super) fn dispatch_out_of_line<V: WithRowKernel>(self, visitor: V) -> V::Output {
+        match self {
+            #[cfg(all(not(target_feature = "ssse3"), not(target_feature = "avx2")))]
+            Self::Scalar => dispatch_scalar_out_of_line(visitor),
+            #[cfg(not(target_feature = "avx2"))]
+            // SAFETY: `self` was produced by `Self::detect()` / `supported_tiers()`.
+            Self::Ssse3 => unsafe { dispatch_ssse3_out_of_line(visitor) },
+            // SAFETY: `self` was produced by `Self::detect()` / `supported_tiers()`.
+            Self::Avx2 => unsafe { dispatch_avx2_out_of_line(visitor) },
+        }
+    }
+
+    /// # Safety
+    /// Caller must uphold all safety preconditions required by `V::call`.
+    #[inline(always)]
+    pub(super) unsafe fn dispatch_unsafe<V: UnsafeWithRowKernel>(self, visitor: V) -> V::Output {
+        // SAFETY: `self` was produced by `Self::detect()` / `supported_tiers()`,
+        // and caller upholds all `V::call` preconditions.
+        unsafe {
+            match self {
+                #[cfg(all(not(target_feature = "ssse3"), not(target_feature = "avx2")))]
+                Self::Scalar => visitor.call(ScalarKernel),
+                #[cfg(not(target_feature = "avx2"))]
+                Self::Ssse3 => dispatch_unsafe_ssse3(visitor),
+                Self::Avx2 => dispatch_unsafe_avx2(visitor),
+            }
+        }
+    }
+
+    /// # Safety
+    /// Caller must uphold all safety preconditions required by `V::call`.
+    #[inline]
+    pub(super) unsafe fn dispatch_unsafe_out_of_line<V: UnsafeWithRowKernel>(
+        self,
+        visitor: V,
+    ) -> V::Output {
+        // SAFETY: `self` was produced by `Self::detect()` / `supported_tiers()`,
+        // and caller upholds all `V::call` preconditions.
+        unsafe {
+            match self {
+                #[cfg(all(not(target_feature = "ssse3"), not(target_feature = "avx2")))]
+                Self::Scalar => dispatch_unsafe_scalar_out_of_line(visitor),
+                #[cfg(not(target_feature = "avx2"))]
+                Self::Ssse3 => dispatch_unsafe_ssse3_out_of_line(visitor),
+                Self::Avx2 => dispatch_unsafe_avx2_out_of_line(visitor),
+            }
+        }
+    }
+
+    /// Returns every compiled x86_64 tier supported by the current host CPU in
+    /// ascending order of ISA width.
+    #[cfg(test)]
+    pub(super) fn supported_tiers() -> Vec<Self> {
+        let mut tiers = Vec::new();
+        #[cfg(all(not(target_feature = "ssse3"), not(target_feature = "avx2")))]
+        tiers.push(Self::Scalar);
+
+        #[cfg(not(target_feature = "avx2"))]
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            tiers.push(Self::Ssse3);
+        }
+
+        if std::arch::is_x86_feature_detected!("avx2") {
+            tiers.push(Self::Avx2);
+        }
+
+        tiers
+    }
+
+    #[cfg(test)]
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            #[cfg(all(not(target_feature = "ssse3"), not(target_feature = "avx2")))]
+            Self::Scalar => "scalar",
+            #[cfg(not(target_feature = "avx2"))]
+            Self::Ssse3 => "ssse3",
+            Self::Avx2 => "avx2",
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn verify_all_supported_kernels() -> Vec<Tier> {
+    struct VerifyKernel(&'static str);
+
+    impl WithRowKernel for VerifyKernel {
+        type Output = ();
+
+        #[inline(always)]
+        fn call<K: RowKernel>(self, kernel: K) {
+            crate::filtering::tests::verify_kernel_matches_scalar(kernel, self.0);
+        }
+    }
+
+    let tiers = Tier::supported_tiers();
+    for &tier in &tiers {
+        tier.dispatch(VerifyKernel(tier.label()));
+    }
+    tiers
+}

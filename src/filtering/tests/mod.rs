@@ -12,15 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::num::NonZeroUsize;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use super::*;
+use crate::filtering::decode::unfilter_tiles_parallel_with_tier;
+use crate::filtering::encode::filter_and_compress_full_streaming_with_tier;
+use crate::filtering::encode::filter_and_compress_incremental_streaming_with_tier;
+use crate::prelude::*;
+use crate::serialization::ClientId;
+use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressedTiles;
 use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::TileRect;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
+use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::ShardingDecompressor;
 
@@ -57,8 +67,8 @@ pub(super) fn assert_decodes_at_both_alignments(
     expected: &[u8],
     decompressor: &mut ShardingDecompressor,
 ) {
-    let mut buf = vec![0xAAu8; expected.len() + 36];
-    let aligned_off = (32 - (buf.as_ptr() as usize & 31)) & 31;
+    let mut buf = vec![0xAAu8; expected.len() + 68];
+    let aligned_off = (64 - (buf.as_ptr() as usize & 63)) & 63;
     decompress_and_unfilter(
         tiles,
         decompressor,
@@ -175,10 +185,9 @@ pub(super) fn rect_psnr_rgb(orig: &[u8], dec: &[u8], stride_px: usize, rect: Til
     10.0 * (255.0 * 255.0 / (sse as f64 / n_ch as f64)).log10()
 }
 
-/// Compares `arch::Kernel` bit-for-bit against [`ScalarKernel`] across all
-/// edge widths (`1..=65`, `255`, `256`, `300`) for every row primitive.
-#[test]
-fn test_arch_kernel_matches_scalar_reference() {
+/// Compares `kernel` bit-for-bit against [`ScalarKernel`] across all edge
+/// widths (`1..=65`, `127..=129`, `255`, `256`, `300`) for every row primitive.
+pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str) {
     let widths: Vec<usize> = (1..=65).chain([127, 128, 129, 255, 256, 300]).collect();
     for tw in widths {
         let row_b = tw * 3;
@@ -217,143 +226,173 @@ fn test_arch_kernel_matches_scalar_reference() {
         let (mut alp0_s, mut alp0_a) = (vec![0u8; tw], vec![0u8; tw]);
         let (mut alp1_s, mut alp1_a) = (vec![0u8; tw], vec![0u8; tw]);
 
-        ScalarKernel::bgra_to_subgreen_bgr3::<true>(bp0, &mut bgr0_s, &mut alp0_s);
-        arch::Kernel::bgra_to_subgreen_bgr3::<true>(bp0, &mut bgr0_a, &mut alp0_a);
-        assert_eq!(bgr0_a, bgr0_s, "bgra_to_subgreen_bgr3<true> tw={tw}");
-        assert_eq!(alp0_a, alp0_s, "alpha extract tw={tw}");
+        ScalarKernel.bgra_to_subgreen_bgr3::<true>(bp0, &mut bgr0_s, &mut alp0_s);
+        kernel.bgra_to_subgreen_bgr3::<true>(bp0, &mut bgr0_a, &mut alp0_a);
+        assert_eq!(
+            bgr0_a, bgr0_s,
+            "[{tier_name}] bgra_to_subgreen_bgr3<true> tw={tw}"
+        );
+        assert_eq!(alp0_a, alp0_s, "[{tier_name}] alpha extract tw={tw}");
 
         let mut bgr0_noalpha = vec![0u8; row_b];
-        arch::Kernel::bgra_to_subgreen_bgr3::<false>(bp0, &mut bgr0_noalpha, &mut []);
-        assert_eq!(bgr0_noalpha, bgr0_s, "bgra_to_subgreen_bgr3<false> tw={tw}");
+        kernel.bgra_to_subgreen_bgr3::<false>(bp0, &mut bgr0_noalpha, &mut []);
+        assert_eq!(
+            bgr0_noalpha, bgr0_s,
+            "[{tier_name}] bgra_to_subgreen_bgr3<false> tw={tw}"
+        );
 
-        ScalarKernel::bgra_to_subgreen_bgr3::<true>(bp1, &mut bgr1_s, &mut alp1_s);
-        arch::Kernel::bgra_to_subgreen_bgr3::<true>(bp1, &mut bgr1_a, &mut alp1_a);
-        assert_eq!(bgr1_a, bgr1_s);
+        ScalarKernel.bgra_to_subgreen_bgr3::<true>(bp1, &mut bgr1_s, &mut alp1_s);
+        kernel.bgra_to_subgreen_bgr3::<true>(bp1, &mut bgr1_a, &mut alp1_a);
+        assert_eq!(bgr1_a, bgr1_s, "[{tier_name}] bgra1 tw={tw}");
 
         assert_eq!(
-            arch::Kernel::sad_signed_bytes(&bgr0_a),
-            ScalarKernel::sad_signed_bytes(&bgr0_s),
-            "sad_signed_bytes tw={tw}"
+            kernel.sad_signed_bytes(&bgr0_a),
+            ScalarKernel.sad_signed_bytes(&bgr0_s),
+            "[{tier_name}] sad_signed_bytes tw={tw}"
         );
 
         // Sub3 forward + inverse
         let (mut f_s, mut f_a) = (vec![0u8; row_b], vec![0u8; row_b]);
         assert_eq!(
-            arch::Kernel::row_sub3_forward_sad(&bgr0_a, &mut f_a),
-            ScalarKernel::row_sub3_forward_sad(&bgr0_s, &mut f_s),
-            "sub3 sad tw={tw}"
+            kernel.row_sub3_forward_sad(&bgr0_a, &mut f_a),
+            ScalarKernel.row_sub3_forward_sad(&bgr0_s, &mut f_s),
+            "[{tier_name}] sub3 sad tw={tw}"
         );
-        assert_eq!(f_a, f_s, "sub3 fwd tw={tw}");
+        assert_eq!(f_a, f_s, "[{tier_name}] sub3 fwd tw={tw}");
         let mut inv = vec![0xAAu8; row_b];
-        arch::Kernel::row_sub3_inverse(&f_a, &mut inv);
-        assert_eq!(inv, bgr0_s, "sub3 inv tw={tw}");
+        kernel.row_sub3_inverse(&f_a, &mut inv);
+        assert_eq!(inv, bgr0_s, "[{tier_name}] sub3 inv tw={tw}");
 
         // Up forward + inverse
         assert_eq!(
-            arch::Kernel::row_up_forward_sad(&bgr1_a, &bgr0_a, &mut f_a),
-            ScalarKernel::row_up_forward_sad(&bgr1_s, &bgr0_s, &mut f_s),
-            "up sad tw={tw}"
+            kernel.row_up_forward_sad(&bgr1_a, &bgr0_a, &mut f_a),
+            ScalarKernel.row_up_forward_sad(&bgr1_s, &bgr0_s, &mut f_s),
+            "[{tier_name}] up sad tw={tw}"
         );
-        assert_eq!(f_a, f_s, "up fwd tw={tw}");
+        assert_eq!(f_a, f_s, "[{tier_name}] up fwd tw={tw}");
         inv.fill(0xAA);
-        arch::Kernel::row_up_inverse(&f_a, &bgr0_a, &mut inv);
-        assert_eq!(inv, bgr1_s, "up inv tw={tw}");
+        kernel.row_up_inverse(&f_a, &bgr0_a, &mut inv);
+        assert_eq!(inv, bgr1_s, "[{tier_name}] up inv tw={tw}");
 
         // SubUp3 forward + inverse
         assert_eq!(
-            arch::Kernel::row_subup3_forward_sad(&bgr1_a, &bgr0_a, &mut f_a),
-            ScalarKernel::row_subup3_forward_sad(&bgr1_s, &bgr0_s, &mut f_s),
-            "subup3 sad tw={tw}"
+            kernel.row_subup3_forward_sad(&bgr1_a, &bgr0_a, &mut f_a),
+            ScalarKernel.row_subup3_forward_sad(&bgr1_s, &bgr0_s, &mut f_s),
+            "[{tier_name}] subup3 sad tw={tw}"
         );
-        assert_eq!(f_a, f_s, "subup3 fwd tw={tw}");
+        assert_eq!(f_a, f_s, "[{tier_name}] subup3 fwd tw={tw}");
         inv.fill(0xAA);
-        arch::Kernel::row_subup3_inverse(&f_a, &bgr0_a, &mut inv);
-        assert_eq!(inv, bgr1_s, "subup3 inv tw={tw}");
+        kernel.row_subup3_inverse(&f_a, &bgr0_a, &mut inv);
+        assert_eq!(inv, bgr1_s, "[{tier_name}] subup3 inv tw={tw}");
 
         // Sub1 & Up on alpha plane
         let (mut af_s, mut af_a) = (vec![0u8; tw], vec![0u8; tw]);
-        ScalarKernel::row_sub1_forward(&alp0_s, &mut af_s);
-        arch::Kernel::row_sub1_forward(&alp0_a, &mut af_a);
-        assert_eq!(af_a, af_s, "sub1 fwd tw={tw}");
+        ScalarKernel.row_sub1_forward(&alp0_s, &mut af_s);
+        kernel.row_sub1_forward(&alp0_a, &mut af_a);
+        assert_eq!(af_a, af_s, "[{tier_name}] sub1 fwd tw={tw}");
         let mut a_inv = vec![0xAAu8; tw];
-        arch::Kernel::row_sub1_inverse(&af_a, &mut a_inv);
-        assert_eq!(a_inv, alp0_s, "sub1 inv tw={tw}");
+        kernel.row_sub1_inverse(&af_a, &mut a_inv);
+        assert_eq!(a_inv, alp0_s, "[{tier_name}] sub1 inv tw={tw}");
 
-        ScalarKernel::row_up_forward(&alp1_s, &alp0_s, &mut af_s);
-        arch::Kernel::row_up_forward(&alp1_a, &alp0_a, &mut af_a);
-        assert_eq!(af_a, af_s, "alpha up fwd tw={tw}");
-        arch::Kernel::row_up_inverse(&af_a, &alp0_a, &mut a_inv);
-        assert_eq!(a_inv, alp1_s, "alpha up inv tw={tw}");
+        ScalarKernel.row_up_forward(&alp1_s, &alp0_s, &mut af_s);
+        kernel.row_up_forward(&alp1_a, &alp0_a, &mut af_a);
+        assert_eq!(af_a, af_s, "[{tier_name}] alpha up fwd tw={tw}");
+        kernel.row_up_inverse(&af_a, &alp0_a, &mut a_inv);
+        assert_eq!(a_inv, alp1_s, "[{tier_name}] alpha up inv tw={tw}");
 
         // Unpack BGR3 -> BGRA (constant alpha and varying alpha, both alignments)
-        let mut dst_buf = vec![Vec4u8(0xAA, 0xAA, 0xAA, 0xAA); tw + 8];
-        let aligned_off = ((32 - (dst_buf.as_ptr() as usize & 31)) & 31) / 4;
+        let mut dst_buf = vec![Vec4u8(0xAA, 0xAA, 0xAA, 0xAA); tw + 16];
+        let aligned_off = ((64 - (dst_buf.as_ptr() as usize & 63)) & 63) / 4;
         for (stream, off) in [(true, aligned_off), (false, aligned_off + 1)] {
             let dst = &mut dst_buf[off..off + tw];
             dst.fill(Vec4u8(0, 0, 0, 0));
-            // SAFETY: `aligned_off` aligns `dst` to 32 bytes >= `STREAM_ALIGN`.
+            // SAFETY: `aligned_off` aligns `dst` to 64 bytes >= `STREAM_ALIGN`.
             unsafe {
-                if stream && arch::Kernel::STREAM_ALIGN > 1 {
-                    arch::Kernel::subgreen_bgr3_to_bgra::<true, false>(&bgr0_a, &alp0_a, 0, dst);
+                if stream && K::STREAM_ALIGN > 1 {
+                    kernel.subgreen_bgr3_to_bgra::<true, false>(&bgr0_a, &alp0_a, 0, dst);
                 } else {
-                    arch::Kernel::subgreen_bgr3_to_bgra::<false, false>(&bgr0_a, &alp0_a, 0, dst);
+                    kernel.subgreen_bgr3_to_bgra::<false, false>(&bgr0_a, &alp0_a, 0, dst);
                 }
             }
             assert_eq!(
                 dst,
                 &raw0[..],
-                "unpack varying alpha tw={tw} stream={stream}"
+                "[{tier_name}] unpack varying alpha tw={tw} stream={stream}"
             );
 
             dst.fill(Vec4u8(0, 0, 0, 0));
-            // SAFETY: `aligned_off` aligns `dst` to 32 bytes >= `STREAM_ALIGN`.
+            // SAFETY: `aligned_off` aligns `dst` to 64 bytes >= `STREAM_ALIGN`.
             unsafe {
-                if stream && arch::Kernel::STREAM_ALIGN > 1 {
-                    arch::Kernel::subgreen_bgr3_to_bgra::<true, true>(&bgr0_a, &[], 0x7E, dst);
+                if stream && K::STREAM_ALIGN > 1 {
+                    kernel.subgreen_bgr3_to_bgra::<true, true>(&bgr0_a, &[], 0x7E, dst);
                 } else {
-                    arch::Kernel::subgreen_bgr3_to_bgra::<false, true>(&bgr0_a, &[], 0x7E, dst);
+                    kernel.subgreen_bgr3_to_bgra::<false, true>(&bgr0_a, &[], 0x7E, dst);
                 }
             }
             for (got, exp) in dst.iter().zip(&raw0) {
-                assert_eq!(*got, Vec4u8(exp.0, exp.1, exp.2, 0x7E));
+                assert_eq!(
+                    *got,
+                    Vec4u8(exp.0, exp.1, exp.2, 0x7E),
+                    "[{tier_name}] unpack const alpha tw={tw}"
+                );
             }
 
             // Splat row
             let px = Vec4u8(0x11, 0x22, 0x33, 0x44);
-            // SAFETY: `aligned_off` aligns `dst` to 32 bytes >= `STREAM_ALIGN`.
+            // SAFETY: `aligned_off` aligns `dst` to 64 bytes >= `STREAM_ALIGN`.
             unsafe {
-                if stream && arch::Kernel::STREAM_ALIGN > 1 {
-                    arch::Kernel::splat_row::<true>(dst, px);
+                if stream && K::STREAM_ALIGN > 1 {
+                    kernel.splat_row::<true>(dst, px);
                 } else {
-                    arch::Kernel::splat_row::<false>(dst, px);
+                    kernel.splat_row::<false>(dst, px);
                 }
             }
-            assert!(dst.iter().all(|&p| p == px));
+            assert!(
+                dst.iter().all(|&p| p == px),
+                "[{tier_name}] splat_row tw={tw}"
+            );
         }
-        arch::Kernel::fence_stream();
+        kernel.fence_stream();
 
         // `is_constant_plane` on constant + single perturbed byte at start/mid/end.
         let mut plane = vec![0x5Au8; tw];
-        assert_eq!(arch::Kernel::is_constant_plane(&plane), Some(0x5A));
+        assert_eq!(
+            kernel.is_constant_plane(&plane),
+            Some(0x5A),
+            "[{tier_name}] const plane tw={tw}"
+        );
         plane[tw - 1] ^= 1;
         assert_eq!(
-            arch::Kernel::is_constant_plane(&plane),
-            if tw == 1 { Some(0x5B) } else { None }
+            kernel.is_constant_plane(&plane),
+            if tw == 1 { Some(0x5B) } else { None },
+            "[{tier_name}] const plane end perturb tw={tw}"
         );
         if tw > 1 {
             plane[tw - 1] = 0x5A;
             plane[tw / 2] ^= 1;
-            assert_eq!(arch::Kernel::is_constant_plane(&plane), None);
+            assert_eq!(
+                kernel.is_constant_plane(&plane),
+                None,
+                "[{tier_name}] const plane mid perturb tw={tw}"
+            );
         }
     }
     // `i8::MIN` (`0x80` = `-128`) unsigned abs must equal `128` across all backends.
-    let min_bytes = [0x80u8; 41];
-    assert_eq!(arch::Kernel::sad_signed_bytes(&min_bytes), 41 * 128);
-    assert_eq!(arch::Kernel::is_constant_plane(&[]), None);
+    let min_bytes = [0x80u8; 73];
+    assert_eq!(
+        kernel.sad_signed_bytes(&min_bytes),
+        73 * 128,
+        "[{tier_name}] i8::MIN sad"
+    );
+    assert_eq!(
+        kernel.is_constant_plane(&[]),
+        None,
+        "[{tier_name}] empty plane"
+    );
 
     // `diff_and_update_row` parity across edge widths (including alpha-only and
     // per-position RGB perturbations across SIMD vector boundaries).
-    for tw in [1usize, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 128] {
+    for tw in [1usize, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 128] {
         let base: Vec<Vec4u8> = (0..tw)
             .map(|i| Vec4u8(i as u8, (i * 3) as u8, (i * 7) as u8, (i * 11) as u8))
             .collect();
@@ -372,21 +411,329 @@ fn test_arch_kernel_matches_scalar_reference() {
                 let mut s_xrgb = base.clone();
                 let mut a_xrgb = base.clone();
                 assert_eq!(
-                    arch::Kernel::diff_and_update_row::<false>(bp, &mut a_xrgb),
-                    ScalarKernel::diff_and_update_row::<false>(bp, &mut s_xrgb),
-                    "diff_and_update_row<false> tw={tw} pos={pos} alpha_only={alpha_only}"
+                    kernel.diff_and_update_row::<false>(bp, &mut a_xrgb),
+                    ScalarKernel.diff_and_update_row::<false>(bp, &mut s_xrgb),
+                    "[{tier_name}] diff_and_update_row<false> tw={tw} pos={pos} alpha_only={alpha_only}"
                 );
-                assert_eq!(a_xrgb, s_xrgb);
+                assert_eq!(a_xrgb, s_xrgb, "[{tier_name}] xrgb shadow tw={tw}");
 
                 let mut s_argb = base.clone();
                 let mut a_argb = base.clone();
                 assert_eq!(
-                    arch::Kernel::diff_and_update_row::<true>(bp, &mut a_argb),
-                    ScalarKernel::diff_and_update_row::<true>(bp, &mut s_argb),
-                    "diff_and_update_row<true> tw={tw} pos={pos} alpha_only={alpha_only}"
+                    kernel.diff_and_update_row::<true>(bp, &mut a_argb),
+                    ScalarKernel.diff_and_update_row::<true>(bp, &mut s_argb),
+                    "[{tier_name}] diff_and_update_row<true> tw={tw} pos={pos} alpha_only={alpha_only}"
                 );
-                assert_eq!(a_argb, s_argb);
+                assert_eq!(a_argb, s_argb, "[{tier_name}] argb shadow tw={tw}");
             }
         }
     }
+}
+
+/// Compares every compiled, host-supported SIMD kernel bit-for-bit against
+/// [`ScalarKernel`] across all edge widths for every row primitive.
+#[test]
+fn test_arch_kernel_matches_scalar_reference() {
+    let tested = arch::verify_all_supported_kernels();
+    assert_eq!(tested, arch::Tier::supported_tiers());
+    assert!(!tested.is_empty());
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[test]
+fn test_x86_tier_detection_and_pruning() {
+    let supported = arch::X86Tier::supported_tiers();
+    assert!(!supported.is_empty());
+
+    let mut expected = Vec::new();
+    #[cfg(all(not(target_feature = "ssse3"), not(target_feature = "avx2")))]
+    expected.push(arch::X86Tier::Scalar);
+
+    #[cfg(not(target_feature = "avx2"))]
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        expected.push(arch::X86Tier::Ssse3);
+    }
+
+    if std::arch::is_x86_feature_detected!("avx2") {
+        expected.push(arch::X86Tier::Avx2);
+    }
+
+    assert_eq!(supported, expected);
+
+    let detected = arch::X86Tier::detect();
+    assert_eq!(detected, *supported.last().unwrap());
+    // Second call exercises the relaxed-atomic cache fast path.
+    assert_eq!(arch::X86Tier::detect(), detected);
+
+    #[cfg(target_feature = "avx2")]
+    assert_eq!(std::mem::size_of::<arch::X86Tier>(), 0);
+}
+
+fn filter_and_compress_with_tier(
+    tier: arch::Tier,
+    data: BufferPointer<u8>,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    compressor: &mut ShardingCompressor,
+) -> CompressedTiles {
+    let mut streaming_opt = None;
+    filter_and_compress_full_streaming_with_tier(
+        tier,
+        data,
+        ClientId(0),
+        WlSurfaceId(0),
+        metadata,
+        mode,
+        None,
+        compressor,
+        |streaming| {
+            streaming_opt = Some(streaming);
+        },
+    );
+    let streaming = streaming_opt.unwrap();
+    let tile_rects = streaming.header.tile_rects;
+    let mut tiles: Vec<CompressedTile> = streaming.tiles.into_iter().collect();
+    tiles.sort_by_key(|t| t.tile_idx);
+    CompressedTiles {
+        metadata,
+        tile_rects,
+        tiles,
+    }
+}
+
+fn decompress_and_unfilter_with_tier(
+    tier: arch::Tier,
+    tiles: &CompressedTiles,
+    decompressor: &mut ShardingDecompressor,
+    output_buf: &mut [u8],
+) -> Result<()> {
+    let total_pixels = tiles.metadata.validate().location(loc!())?;
+    let byte_len = total_pixels
+        .checked_mul(4)
+        .context(loc!(), "pixel count overflow")?;
+    validate_tile_rects(
+        &tiles.tile_rects,
+        tiles.metadata.width as u32,
+        tiles.metadata.height as u32,
+    )
+    .location(loc!())?;
+    let n_tiles = tiles.tiles.len();
+    let next_idx = AtomicUsize::new(0);
+    // SAFETY: Validated `tiles.metadata` and `tiles.tile_rects` above.
+    unsafe {
+        unfilter_tiles_parallel_with_tier(
+            tier,
+            decompressor,
+            tiles.metadata,
+            byte_len,
+            &tiles.tile_rects,
+            output_buf,
+            || {
+                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                (i < n_tiles).then(|| Ok(Cow::Borrowed(&tiles.tiles[i])))
+            },
+        )
+    }
+}
+
+/// Exercises cross-tier encode -> decode interoperability (every compiled,
+/// host-supported `(enc_tier, dec_tier)` pair) across lossless AoS/palette/solid
+/// and hybrid translucent JPEG tiles, plus shadow-diff incremental parity.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_cross_tier_encode_decode_and_shadow_diff_parity() {
+    let tiers = arch::Tier::supported_tiers();
+    assert!(!tiers.is_empty());
+
+    with_test_codec(|compressor, decompressor| {
+        let tr = |x, y, w, h| TileRect { x, y, w, h };
+
+        // 1. Multi-tile `300x280` frame exercising 256x256 + clipped right/bottom
+        //    edge tiles, all 4 row predictors, solid, palette, and varying alpha.
+        let (w, h) = (300i32, 280i32);
+        let mut lossless_frame = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = (y * w as usize + x) * 4;
+                let (b, g, r) = match (y / 32) % 4 {
+                    0 => (
+                        ((x * 131 + y * 59) & 0xFF) as u8,
+                        ((x * 97 + y * 173) & 0xFF) as u8,
+                        ((x * 61 + y * 211) & 0xFF) as u8,
+                    ),
+                    1 => ((x * 2) as u8, (x * 2 + 10) as u8, (x * 2 + 20) as u8),
+                    2 => (
+                        ((x * 37) & 0xFF) as u8,
+                        ((x * 53) & 0xFF) as u8,
+                        ((x * 71) & 0xFF) as u8,
+                    ),
+                    _ => ((x + y * 2) as u8, (x * 2 + y * 3) as u8, (x * 3 + y) as u8),
+                };
+                lossless_frame[off] = b;
+                lossless_frame[off + 1] = g;
+                lossless_frame[off + 2] = r;
+                lossless_frame[off + 3] = ((x * 5 + y * 11) & 0xFF) as u8;
+            }
+        }
+
+        for format in [BufferFormat::Argb8888, BufferFormat::Xrgb8888] {
+            let meta = BufferMetadata {
+                width: w,
+                height: h,
+                stride: w * 4,
+                format,
+            };
+            let mut expected = lossless_frame.clone();
+            if format == BufferFormat::Xrgb8888 {
+                for px in expected.as_chunks_mut::<4>().0 {
+                    px[3] = 0xFF;
+                }
+            }
+            let ptr = lossless_frame.as_ptr();
+            // SAFETY: `lossless_frame` outlives `bp`.
+            let bp = unsafe { BufferPointer::new(&ptr, lossless_frame.len()) };
+
+            let mut encoded_by_tier = Vec::with_capacity(tiers.len());
+            for &enc_tier in &tiers {
+                let tiles = filter_and_compress_with_tier(
+                    enc_tier,
+                    bp,
+                    meta,
+                    CompressionMode::Lossless,
+                    compressor,
+                );
+                encoded_by_tier.push((enc_tier, tiles));
+            }
+
+            // Every lossless tier must emit byte-identical wire payloads.
+            for (enc_tier, tiles) in &encoded_by_tier[1..] {
+                assert_eq!(
+                    tiles, &encoded_by_tier[0].1,
+                    "lossless tile mismatch between {:?} and {enc_tier:?} ({format:?})",
+                    encoded_by_tier[0].0
+                );
+            }
+
+            // Every `(enc_tier, dec_tier)` pair must decode bit-exact at both alignments.
+            let mut buf = vec![0xAAu8; expected.len() + 68];
+            let aligned_off = (64 - (buf.as_ptr() as usize & 63)) & 63;
+            for (enc_tier, tiles) in &encoded_by_tier {
+                for &dec_tier in &tiers {
+                    for off in [aligned_off, aligned_off + 4] {
+                        buf.fill(0xAA);
+                        decompress_and_unfilter_with_tier(
+                            dec_tier,
+                            tiles,
+                            decompressor,
+                            &mut buf[off..off + expected.len()],
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            &buf[off..off + expected.len()],
+                            expected.as_slice(),
+                            "cross-tier decode mismatch enc={enc_tier:?} dec={dec_tier:?} off={off} ({format:?})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Hybrid translucent `256x256` mixed text/photo frame with varying alpha:
+        //    cross-tier encode/decode preserves bit-exact alpha and text quadrants.
+        let meta_256 = BufferMetadata {
+            width: 256,
+            height: 256,
+            stride: 256 * 4,
+            format: BufferFormat::Argb8888,
+        };
+        let mut hybrid_frame = vec![0u8; 256 * 256 * 4];
+        fill_ui_text(&mut hybrid_frame, 256, tr(0, 0, 128, 128), true);
+        fill_smooth_photo(&mut hybrid_frame, 256, tr(128, 0, 128, 128), 0xFF);
+        fill_smooth_photo(&mut hybrid_frame, 256, tr(0, 128, 256, 128), 0xFF);
+        for y in 0..256usize {
+            for x in 0..256usize {
+                if x >= 128 || y >= 128 {
+                    hybrid_frame[(y * 256 + x) * 4 + 3] = ((x + y * 3) & 0xFF) as u8;
+                }
+            }
+        }
+        let hptr = hybrid_frame.as_ptr();
+        // SAFETY: `hybrid_frame` outlives `hbp`.
+        let hbp = unsafe { BufferPointer::new(&hptr, hybrid_frame.len()) };
+        for &enc_tier in &tiers {
+            let tiles = filter_and_compress_with_tier(
+                enc_tier,
+                hbp,
+                meta_256,
+                CompressionMode::hybrid_default(),
+                compressor,
+            );
+            for &dec_tier in &tiers {
+                let mut out = vec![0x55u8; hybrid_frame.len()];
+                decompress_and_unfilter_with_tier(dec_tier, &tiles, decompressor, &mut out)
+                    .unwrap();
+                assert!(
+                    rect_psnr_rgb(&hybrid_frame, &out, 256, tr(0, 0, 128, 128)).is_infinite(),
+                    "hybrid text quadrant mismatch enc={enc_tier:?} dec={dec_tier:?}"
+                );
+                for (i, (got, exp)) in out
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(hybrid_frame.as_chunks::<4>().0.iter())
+                    .enumerate()
+                {
+                    assert_eq!(
+                        got[3], exp[3],
+                        "hybrid alpha mismatch at px {i} enc={enc_tier:?} dec={dec_tier:?}"
+                    );
+                }
+            }
+        }
+
+        // 3. Incremental shadow diff + encode parity across all tiers.
+        let inc_meta = BufferMetadata {
+            width: 300,
+            height: 280,
+            stride: 300 * 4,
+            format: BufferFormat::Argb8888,
+        };
+        let mut edited = lossless_frame.clone();
+        edited[(10 * 300 + 20) * 4 + 3] ^= 0x40; // alpha-only change in TL quadrant
+        edited[(200 * 300 + 270) * 4] ^= 0x33; // RGB change in right clipped quadrant
+        let eptr = edited.as_ptr();
+        // SAFETY: `edited` outlives `ebp`.
+        let ebp = unsafe { BufferPointer::new(&eptr, edited.len()) };
+
+        let mut ref_dirty = None;
+        let mut ref_shadow = None;
+        for &tier in &tiers {
+            let mut shadow = lossless_frame.clone();
+            let mut streaming = None;
+            let dirty = filter_and_compress_incremental_streaming_with_tier(
+                tier,
+                ebp,
+                ClientId(1),
+                WlSurfaceId(2),
+                inc_meta,
+                CompressionMode::Lossless,
+                None,
+                &mut shadow,
+                compressor,
+                |s| streaming = Some(s),
+            );
+            assert!(streaming.is_some());
+            assert_eq!(shadow, edited, "shadow sync mismatch for {tier:?}");
+            if let Some(prev_dirty) = &ref_dirty {
+                assert_eq!(&dirty, prev_dirty, "dirty rects mismatch for {tier:?}");
+            } else {
+                ref_dirty = Some(dirty);
+            }
+            if let Some(prev_shadow) = &ref_shadow {
+                assert_eq!(&shadow, prev_shadow, "shadow parity mismatch for {tier:?}");
+            } else {
+                ref_shadow = Some(shadow);
+            }
+        }
+    });
 }

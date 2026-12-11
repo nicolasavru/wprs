@@ -33,29 +33,30 @@ use std::arch::aarch64::uint8x16x4_t;
 use std::arch::aarch64::vabsq_s8;
 use std::arch::aarch64::vaddq_u8;
 use std::arch::aarch64::vaddvq_u32;
-use std::arch::aarch64::vandq_u8;
 use std::arch::aarch64::vdupq_laneq_u8;
 use std::arch::aarch64::vdupq_n_u8;
 use std::arch::aarch64::vdupq_n_u32;
-use std::arch::aarch64::veorq_u8;
 use std::arch::aarch64::vextq_u8;
 use std::arch::aarch64::vld1q_u8;
 use std::arch::aarch64::vld3q_u8;
 use std::arch::aarch64::vld4q_u8;
-use std::arch::aarch64::vmaxvq_u8;
 use std::arch::aarch64::vpadalq_u16;
 use std::arch::aarch64::vpaddlq_u8;
 use std::arch::aarch64::vqtbl1q_u8;
 use std::arch::aarch64::vreinterpretq_s8_u8;
 use std::arch::aarch64::vreinterpretq_u8_s8;
-use std::arch::aarch64::vreinterpretq_u8_u32;
 use std::arch::aarch64::vst1q_u8;
 use std::arch::aarch64::vst3q_u8;
 use std::arch::aarch64::vst4q_u8;
 use std::arch::aarch64::vsubq_u8;
 
+use super::UnsafeWithRowKernel;
+use super::WithRowKernel;
+use super::simd_bytes;
+use super::simd_bytes::NeonBytes;
 use crate::buffer_pointer::BufferPointer;
-use crate::filtering::RowKernel;
+use crate::filtering::AosKernel;
+use crate::filtering::RowDiffKernel;
 use crate::vec4u8::Vec4u8;
 
 /// Table indices repeating pixel 3 (`bytes 9, 10, 11`) across all four 3-byte
@@ -73,20 +74,43 @@ fn abs_signed_u8(v: uint8x16_t) -> uint8x16_t {
     unsafe { vreinterpretq_u8_s8(vabsq_s8(vreinterpretq_s8_u8(v))) }
 }
 
-pub(crate) struct Kernel;
+#[derive(Copy, Clone)]
+pub(super) struct Kernel;
 
-impl RowKernel for Kernel {
+impl RowDiffKernel for Kernel {
     const STREAM_ALIGN: usize = 1;
 
+    #[inline(always)]
+    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [Vec4u8], pixel: Vec4u8) {
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { simd_bytes::splat_row::<NeonBytes, STREAM>(dst, pixel) };
+    }
+
+    #[inline(always)]
+    fn diff_and_update_row<const HAS_ALPHA: bool>(
+        self,
+        src: BufferPointer<Vec4u8>,
+        shadow: &mut [Vec4u8],
+    ) -> bool {
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { simd_bytes::diff_and_update_row::<NeonBytes, HAS_ALPHA>(src, shadow) }
+    }
+
+    #[inline(always)]
+    fn fence_stream(self) {}
+}
+
+impl AosKernel for Kernel {
     #[inline]
     fn bgra_to_subgreen_bgr3<const HAS_ALPHA: bool>(
+        self,
         src: BufferPointer<Vec4u8>,
         dst_bgr: &mut [u8],
         dst_alpha: &mut [u8],
     ) {
         let tw = src.len();
-        debug_assert_eq!(dst_bgr.len(), tw * 3);
-        debug_assert!(!HAS_ALPHA || dst_alpha.len() == tw);
+        assert_eq!(dst_bgr.len(), tw * 3);
+        assert!(!HAS_ALPHA || dst_alpha.len() == tw);
 
         let lim = (tw / 16) * 16;
         let mut x = 0usize;
@@ -125,7 +149,7 @@ impl RowKernel for Kernel {
     }
 
     #[inline]
-    fn sad_signed_bytes(data: &[u8]) -> u64 {
+    fn sad_signed_bytes(self, data: &[u8]) -> u64 {
         let mut sum = 0u64;
         for block in data.chunks(SAD_CHUNK_BYTES) {
             let lim = (block.len() / 16) * 16;
@@ -148,9 +172,9 @@ impl RowKernel for Kernel {
     }
 
     #[inline]
-    fn row_sub3_forward_sad(src: &[u8], dst: &mut [u8]) -> u64 {
+    fn row_sub3_forward_sad(self, src: &[u8], dst: &mut [u8]) -> u64 {
         let len = src.len();
-        debug_assert_eq!(dst.len(), len);
+        assert_eq!(dst.len(), len);
         let lim = (len / 16) * 16;
         let mut sum = 0u64;
         // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= len`.
@@ -182,10 +206,10 @@ impl RowKernel for Kernel {
     }
 
     #[inline]
-    fn row_up_forward_sad(cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
+    fn row_up_forward_sad(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
         let len = cur.len();
-        debug_assert_eq!(prev.len(), len);
-        debug_assert_eq!(dst.len(), len);
+        assert_eq!(prev.len(), len);
+        assert_eq!(dst.len(), len);
         let lim = (len / 16) * 16;
         let mut sum = 0u64;
         // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= len`.
@@ -214,10 +238,10 @@ impl RowKernel for Kernel {
     }
 
     #[inline]
-    fn row_subup3_forward_sad(cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
+    fn row_subup3_forward_sad(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
         let len = cur.len();
-        debug_assert_eq!(prev.len(), len);
-        debug_assert_eq!(dst.len(), len);
+        assert_eq!(prev.len(), len);
+        assert_eq!(dst.len(), len);
         let lim = (len / 16) * 16;
         let mut sum = 0u64;
         // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= len`.
@@ -256,9 +280,9 @@ impl RowKernel for Kernel {
     }
 
     #[inline]
-    fn row_sub3_inverse(src: &[u8], dst: &mut [u8]) {
+    fn row_sub3_inverse(self, src: &[u8], dst: &mut [u8]) {
         let len = src.len();
-        debug_assert_eq!(dst.len(), len);
+        assert_eq!(dst.len(), len);
         let lim = if len >= 16 { ((len - 4) / 12) * 12 } else { 0 };
         // SAFETY: NEON is mandatory on AArch64; for `i < lim`, `i + 16 <= lim + 4 <= len`.
         unsafe {
@@ -282,33 +306,19 @@ impl RowKernel for Kernel {
         }
     }
 
-    #[inline]
-    fn row_up_inverse(src: &[u8], prev: &[u8], dst: &mut [u8]) {
-        let len = src.len();
-        debug_assert_eq!(prev.len(), len);
-        debug_assert_eq!(dst.len(), len);
-        let lim = (len / 16) * 16;
-        // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= len`.
-        unsafe {
-            let mut i = 0usize;
-            while i < lim {
-                let d = vld1q_u8(src.as_ptr().add(i));
-                let u = vld1q_u8(prev.as_ptr().add(i));
-                vst1q_u8(dst.as_mut_ptr().add(i), vaddq_u8(d, u));
-                i += 16;
-            }
-        }
-        for j in lim..len {
-            dst[j] = src[j].wrapping_add(prev[j]);
-        }
+    #[inline(always)]
+    fn row_up_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]) {
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { simd_bytes::row_up_inverse::<NeonBytes>(src, prev, dst) };
     }
 
     #[inline]
-    fn row_subup3_inverse(src: &[u8], prev: &[u8], dst: &mut [u8]) {
-        let len = src.len();
-        debug_assert_eq!(prev.len(), len);
-        debug_assert_eq!(dst.len(), len);
-        debug_assert!(len.is_multiple_of(3));
+    fn row_subup3_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]) {
+        let len = src.len().min(prev.len()).min(dst.len());
+        assert_eq!(src.len(), len);
+        assert_eq!(prev.len(), len);
+        assert_eq!(dst.len(), len);
+        assert!(len.is_multiple_of(3));
         let lim = if len >= 16 { ((len - 4) / 12) * 12 } else { 0 };
         // SAFETY: NEON is mandatory on AArch64; for `i < lim`, `i + 16 <= lim + 4 <= len`.
         unsafe {
@@ -327,29 +337,30 @@ impl RowKernel for Kernel {
                 i += 12;
             }
         }
-        let mut acc = [0u8; 3];
-        if lim >= 3 {
-            for ch in 0..3 {
-                acc[ch] = dst[lim - 3 + ch].wrapping_sub(prev[lim - 3 + ch]);
-            }
-        }
+        let src = &src[..len];
+        let prev = &prev[..len];
+        let dst = &mut dst[..len];
         for j in lim..len {
-            let ch = j % 3;
-            acc[ch] = acc[ch].wrapping_add(src[j]);
-            dst[j] = acc[ch].wrapping_add(prev[j]);
+            let prev_up = if j >= 3 {
+                dst[j - 3].wrapping_sub(prev[j - 3])
+            } else {
+                0
+            };
+            dst[j] = prev_up.wrapping_add(src[j]).wrapping_add(prev[j]);
         }
     }
 
     #[inline]
     unsafe fn subgreen_bgr3_to_bgra<const STREAM: bool, const CONST_ALPHA: bool>(
+        self,
         src_bgr: &[u8],
         alpha_row: &[u8],
         const_alpha: u8,
         dst: &mut [Vec4u8],
     ) {
         let tw = dst.len();
-        debug_assert_eq!(src_bgr.len(), tw * 3);
-        debug_assert!(CONST_ALPHA || alpha_row.len() == tw);
+        assert_eq!(src_bgr.len(), tw * 3);
+        assert!(CONST_ALPHA || alpha_row.len() == tw);
 
         let lim = (tw / 16) * 16;
         let mut x = 0usize;
@@ -390,92 +401,28 @@ impl RowKernel for Kernel {
         }
     }
 
-    #[inline]
-    unsafe fn splat_row<const STREAM: bool>(dst: &mut [Vec4u8], pixel: Vec4u8) {
-        let lim = (dst.len() / 4) * 4;
-        // SAFETY: `x + 4 <= dst.len()`, so `vst1q_u8` writes 16 bytes in bounds.
-        unsafe {
-            let word = u32::from_ne_bytes([pixel.0, pixel.1, pixel.2, pixel.3]);
-            let vec = vreinterpretq_u8_u32(vdupq_n_u32(word));
-            let base = dst.as_mut_ptr().cast::<u8>();
-            let mut x = 0usize;
-            while x < lim {
-                vst1q_u8(base.add(x * 4), vec);
-                x += 4;
-            }
-        }
-        dst[lim..].fill(pixel);
+    #[inline(always)]
+    fn is_constant_plane(self, data: &[u8]) -> Option<u8> {
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { simd_bytes::is_constant_plane::<NeonBytes>(data) }
+    }
+
+    #[inline(always)]
+    fn row_sub1_forward(self, src: &[u8], dst: &mut [u8]) {
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { simd_bytes::row_sub1_forward::<NeonBytes>(src, dst) };
+    }
+
+    #[inline(always)]
+    fn row_up_forward(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) {
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { simd_bytes::row_up_forward::<NeonBytes>(cur, prev, dst) };
     }
 
     #[inline]
-    fn is_constant_plane(data: &[u8]) -> Option<u8> {
-        let first = *data.first()?;
-        let lim = (data.len() / 16) * 16;
-        // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= data.len()`.
-        unsafe {
-            let target = vdupq_n_u8(first);
-            let mut i = 0usize;
-            while i < lim {
-                let v = vld1q_u8(data.as_ptr().add(i));
-                if vmaxvq_u8(veorq_u8(v, target)) != 0 {
-                    return None;
-                }
-                i += 16;
-            }
-        }
-        data[lim..].iter().all(|&b| b == first).then_some(first)
-    }
-
-    #[inline]
-    fn row_sub1_forward(src: &[u8], dst: &mut [u8]) {
+    fn row_sub1_inverse(self, src: &[u8], dst: &mut [u8]) {
         let len = src.len();
-        debug_assert_eq!(dst.len(), len);
-        let lim = (len / 16) * 16;
-        // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= len`.
-        unsafe {
-            let mut prev = vdupq_n_u8(0);
-            let mut i = 0usize;
-            while i < lim {
-                let v = vld1q_u8(src.as_ptr().add(i));
-                let shifted = vextq_u8::<15>(prev, v);
-                vst1q_u8(dst.as_mut_ptr().add(i), vsubq_u8(v, shifted));
-                prev = v;
-                i += 16;
-            }
-        }
-        let mut p = if lim > 0 { src[lim - 1] } else { 0 };
-        for j in lim..len {
-            let cur = src[j];
-            dst[j] = cur.wrapping_sub(p);
-            p = cur;
-        }
-    }
-
-    #[inline]
-    fn row_up_forward(cur: &[u8], prev: &[u8], dst: &mut [u8]) {
-        let len = cur.len();
-        debug_assert_eq!(prev.len(), len);
-        debug_assert_eq!(dst.len(), len);
-        let lim = (len / 16) * 16;
-        // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= len`.
-        unsafe {
-            let mut i = 0usize;
-            while i < lim {
-                let c = vld1q_u8(cur.as_ptr().add(i));
-                let u = vld1q_u8(prev.as_ptr().add(i));
-                vst1q_u8(dst.as_mut_ptr().add(i), vsubq_u8(c, u));
-                i += 16;
-            }
-        }
-        for j in lim..len {
-            dst[j] = cur[j].wrapping_sub(prev[j]);
-        }
-    }
-
-    #[inline]
-    fn row_sub1_inverse(src: &[u8], dst: &mut [u8]) {
-        let len = src.len();
-        debug_assert_eq!(dst.len(), len);
+        assert_eq!(dst.len(), len);
         let lim = (len / 16) * 16;
         // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= len`.
         unsafe {
@@ -500,64 +447,59 @@ impl RowKernel for Kernel {
             dst[j] = acc;
         }
     }
+}
 
-    #[inline]
-    fn diff_and_update_row<const HAS_ALPHA: bool>(
-        src: BufferPointer<Vec4u8>,
-        shadow: &mut [Vec4u8],
-    ) -> bool {
-        let n = src.len();
-        assert_eq!(shadow.len(), n);
-        let src_p = src.ptr();
-        let dst_p = shadow.as_mut_ptr();
-        let lim = (n / 4) * 4;
-        // SAFETY: NEON is mandatory on AArch64, `src_p` and `dst_p` are valid
-        // for `n` `Vec4u8`s and non-overlapping, and `i + 4 <= n`.
-        unsafe {
-            let rgb_mask = vreinterpretq_u8_u32(vdupq_n_u32(0x00FF_FFFF));
-            let mut i = 0usize;
-            while i < lim {
-                let s = vld1q_u8(src_p.add(i).cast::<u8>());
-                let d = vld1q_u8(dst_p.add(i).cast::<u8>());
-                let diff = veorq_u8(s, d);
-                let masked = if HAS_ALPHA {
-                    diff
-                } else {
-                    vandq_u8(diff, rgb_mask)
-                };
-                if vmaxvq_u8(masked) != 0 {
-                    vst1q_u8(dst_p.add(i).cast::<u8>(), s);
-                    if i + 4 < n {
-                        src.split_at(i + 4)
-                            .1
-                            .copy_to_nonoverlapping(&mut shadow[i + 4..]);
-                    }
-                    return true;
-                }
-                i += 4;
-            }
-            for j in lim..n {
-                let s = src_p.add(j).read();
-                let d = dst_p.add(j).read();
-                let differs = if HAS_ALPHA {
-                    s != d
-                } else {
-                    s.0 != d.0 || s.1 != d.1 || s.2 != d.2
-                };
-                if differs {
-                    dst_p.add(j).write(s);
-                    if j + 1 < n {
-                        src.split_at(j + 1)
-                            .1
-                            .copy_to_nonoverlapping(&mut shadow[j + 1..]);
-                    }
-                    return true;
-                }
-            }
-        }
-        false
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(in crate::filtering) struct Tier;
+
+impl Tier {
+    #[inline(always)]
+    pub(in crate::filtering) const fn detect() -> Self {
+        Self
     }
 
-    #[inline]
-    fn fence_stream() {}
+    #[inline(always)]
+    pub(in crate::filtering) fn dispatch<V: WithRowKernel>(self, visitor: V) -> V::Output {
+        visitor.call(Kernel)
+    }
+
+    #[inline(never)]
+    pub(in crate::filtering) fn dispatch_out_of_line<V: WithRowKernel>(
+        self,
+        visitor: V,
+    ) -> V::Output {
+        visitor.call(Kernel)
+    }
+
+    /// # Safety
+    /// Caller must uphold all safety preconditions required by `V::call`.
+    #[inline(always)]
+    pub(in crate::filtering) unsafe fn dispatch_unsafe<V: UnsafeWithRowKernel>(
+        self,
+        visitor: V,
+    ) -> V::Output {
+        // SAFETY: Caller upholds all safety preconditions required by `V::call`.
+        unsafe { visitor.call(Kernel) }
+    }
+
+    /// # Safety
+    /// Caller must uphold all safety preconditions required by `V::call`.
+    #[inline(never)]
+    pub(in crate::filtering) unsafe fn dispatch_unsafe_out_of_line<V: UnsafeWithRowKernel>(
+        self,
+        visitor: V,
+    ) -> V::Output {
+        // SAFETY: Caller upholds all safety preconditions required by `V::call`.
+        unsafe { visitor.call(Kernel) }
+    }
+
+    #[cfg(test)]
+    pub(in crate::filtering) fn supported_tiers() -> Vec<Self> {
+        vec![Self]
+    }
+
+    #[cfg(test)]
+    pub(in crate::filtering) const fn label(self) -> &'static str {
+        "neon"
+    }
 }

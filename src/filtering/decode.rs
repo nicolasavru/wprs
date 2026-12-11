@@ -15,6 +15,7 @@
 //! Fused 2D tile decompression and inverse filtering.
 
 use std::borrow::Cow;
+use std::marker::PhantomData;
 use std::slice;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -23,8 +24,10 @@ use std::sync::atomic::Ordering;
 
 use zstd::bulk::Decompressor;
 
+use crate::filtering::AosKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
+use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::filtering::ensure_len;
 use crate::filtering::palette::decode_palette_row;
 use crate::filtering::palette::prepare_palette_lut;
@@ -51,14 +54,15 @@ use crate::vec4u8::Vec4u8;
 
 /// Raw pointer handle to the destination frame buffer preserving pointer
 /// provenance for disjoint per-row mutable borrows across parallel workers.
+#[derive(Copy, Clone)]
 struct FrameRows {
     base: *mut Vec4u8,
     stride_px: usize,
 }
 
-// SAFETY: `unfilter_tiles_parallel` validates every accepted `TileRect` is
-// strictly in-bounds and pairwise disjoint before any worker calls `row_ptr`,
-// so concurrent workers never alias overlapping pixels.
+// SAFETY: `unfilter_tiles_parallel_with_tier` validates every accepted
+// `TileRect` is strictly in-bounds and pairwise disjoint before any worker
+// calls `row_ptr`, so concurrent workers never alias overlapping pixels.
 unsafe impl Send for FrameRows {}
 unsafe impl Sync for FrameRows {}
 
@@ -67,7 +71,7 @@ impl FrameRows {
     /// Caller must guarantee `(y, x..x + w)` lies within the validated frame
     /// bounds.
     #[inline]
-    unsafe fn row_ptr(&self, y: usize, x: usize) -> *mut Vec4u8 {
+    unsafe fn row_ptr(self, y: usize, x: usize) -> *mut Vec4u8 {
         // SAFETY: Caller upholds in-bounds invariants.
         unsafe { self.base.add(y * self.stride_px + x) }
     }
@@ -143,14 +147,97 @@ fn prepare_alpha_decode<'a, const HAS_ALPHA: bool>(
 }
 
 /// # Safety
+/// `(x0, y0, tw, th)` must already be validated in-bounds within `frame` and
+/// disjoint from all other tiles being decoded concurrently.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn decode_jpeg_alpha_rows_with<K: AosKernel>(
+    kernel: K,
+    a_filt: &[u8],
+    jpeg_rows: &[Vec4u8],
+    frame: FrameRows,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+    alpha_row_a: &mut Vec<u8>,
+    alpha_row_b: &mut Vec<u8>,
+) {
+    ensure_len(alpha_row_a, tw);
+    if th > 1 {
+        ensure_len(alpha_row_b, tw);
+    }
+    let mut use_a = true;
+    for ry in 0..th {
+        let (a_cur, a_prev): (&mut [u8], &[u8]) = if use_a {
+            (
+                &mut alpha_row_a[..tw],
+                &alpha_row_b[..if ry > 0 { tw } else { 0 }],
+            )
+        } else {
+            (&mut alpha_row_b[..tw], &alpha_row_a[..tw])
+        };
+        if ry == 0 {
+            kernel.row_sub1_inverse(&a_filt[..tw], a_cur);
+        } else {
+            kernel.row_up_inverse(&a_filt[ry * tw..(ry + 1) * tw], a_prev, a_cur);
+        }
+        let src_row = &jpeg_rows[ry * tw..(ry + 1) * tw];
+        // SAFETY: Caller guarantees `(x0, y0, tw, th)` is in-bounds and disjoint.
+        let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
+        for ((dst, &px), &a) in dst_row.iter_mut().zip(src_row).zip(a_cur.iter()) {
+            *dst = Vec4u8(px.0, px.1, px.2, a);
+        }
+        use_a = !use_a;
+    }
+}
+
+struct DecodeJpegAlphaRows<'a> {
+    a_filt: &'a [u8],
+    jpeg_rows: &'a [Vec4u8],
+    frame: FrameRows,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+    alpha_row_a: &'a mut Vec<u8>,
+    alpha_row_b: &'a mut Vec<u8>,
+}
+
+impl UnsafeWithRowKernel for DecodeJpegAlphaRows<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        // SAFETY: Caller of `dispatch_unsafe_out_of_line` upholds
+        // `decode_jpeg_alpha_rows_with` bounds and disjointness invariants.
+        unsafe {
+            decode_jpeg_alpha_rows_with(
+                kernel,
+                self.a_filt,
+                self.jpeg_rows,
+                self.frame,
+                self.x0,
+                self.y0,
+                self.tw,
+                self.th,
+                self.alpha_row_a,
+                self.alpha_row_b,
+            );
+        }
+    }
+}
+
+/// # Safety
 /// `rect` must already be validated in-bounds within `frame` and disjoint from
 /// all other tiles being decoded concurrently.
 #[inline(never)]
-unsafe fn unfilter_jpeg_leaf<K: RowKernel, const HAS_ALPHA: bool>(
+unsafe fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
     rect: TileRect,
     data: &[u8],
     alpha: &AlphaChannel,
-    frame: &FrameRows,
+    frame: FrameRows,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
     let x0 = rect.x as usize;
@@ -191,34 +278,21 @@ unsafe fn unfilter_jpeg_leaf<K: RowKernel, const HAS_ALPHA: bool>(
                 *dst = Vec4u8(px.0, px.1, px.2, a);
             }
         }
-    } else {
+    } else if HAS_ALPHA {
         let a_filt = alpha_filt_slice.unwrap();
-        ensure_len(&mut state.alpha_row_a, tw);
-        if th > 1 {
-            ensure_len(&mut state.alpha_row_b, tw);
-        }
-        let mut use_a = true;
-        for ry in 0..th {
-            let (a_cur, a_prev): (&mut [u8], &[u8]) = if use_a {
-                (
-                    &mut state.alpha_row_a[..tw],
-                    &state.alpha_row_b[..if ry > 0 { tw } else { 0 }],
-                )
-            } else {
-                (&mut state.alpha_row_b[..tw], &state.alpha_row_a[..tw])
-            };
-            if ry == 0 {
-                K::row_sub1_inverse(&a_filt[..tw], a_cur);
-            } else {
-                K::row_up_inverse(&a_filt[ry * tw..(ry + 1) * tw], a_prev, a_cur);
-            }
-            let src_row = &jpeg_rows[ry * tw..(ry + 1) * tw];
-            // SAFETY: Caller guarantees `rect` is in-bounds and disjoint.
-            let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
-            for ((dst, &px), &a) in dst_row.iter_mut().zip(src_row).zip(a_cur.iter()) {
-                *dst = Vec4u8(px.0, px.1, px.2, a);
-            }
-            use_a = !use_a;
+        // SAFETY: Caller guarantees `rect` is in-bounds and disjoint.
+        unsafe {
+            tier.dispatch_unsafe_out_of_line(DecodeJpegAlphaRows {
+                a_filt,
+                jpeg_rows,
+                frame,
+                x0,
+                y0,
+                tw,
+                th,
+                alpha_row_a: &mut state.alpha_row_a,
+                alpha_row_b: &mut state.alpha_row_b,
+            });
         }
     }
     Ok(false)
@@ -227,10 +301,13 @@ unsafe fn unfilter_jpeg_leaf<K: RowKernel, const HAS_ALPHA: bool>(
 /// # Safety
 /// `rect` must already be validated in-bounds within `frame` and disjoint
 /// from all other tiles being decoded concurrently.
+#[inline(always)]
 unsafe fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
+    kernel: K,
+    tier: arch::Tier,
     rect: TileRect,
     payload: &LeafPayload,
-    frame: &FrameRows,
+    frame: FrameRows,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
     let x0 = rect.x as usize;
@@ -255,11 +332,11 @@ unsafe fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
                     && (dst_row.as_mut_ptr() as usize).is_multiple_of(K::STREAM_ALIGN)
                 {
                     // SAFETY: Verified `dst_row` alignment matches `K::STREAM_ALIGN`.
-                    unsafe { K::splat_row::<true>(dst_row, pixel) };
+                    unsafe { kernel.splat_row::<true>(dst_row, pixel) };
                     streamed = true;
                 } else {
                     // SAFETY: `STREAM = false` imposes no extra alignment requirement.
-                    unsafe { K::splat_row::<false>(dst_row, pixel) };
+                    unsafe { kernel.splat_row::<false>(dst_row, pixel) };
                 }
             }
             Ok(streamed)
@@ -371,15 +448,15 @@ unsafe fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
                         filt_row
                     },
                     1 => {
-                        K::row_sub3_inverse(filt_row, cur_dec);
+                        kernel.row_sub3_inverse(filt_row, cur_dec);
                         cur_dec
                     },
                     2 => {
-                        K::row_up_inverse(filt_row, prev_dec, cur_dec);
+                        kernel.row_up_inverse(filt_row, prev_dec, cur_dec);
                         cur_dec
                     },
                     _ => {
-                        K::row_subup3_inverse(filt_row, prev_dec, cur_dec);
+                        kernel.row_subup3_inverse(filt_row, prev_dec, cur_dec);
                         cur_dec
                     },
                 };
@@ -394,13 +471,18 @@ unsafe fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
                     if use_stream {
                         // SAFETY: Verified `dst_row` alignment matches `K::STREAM_ALIGN`.
                         unsafe {
-                            K::subgreen_bgr3_to_bgra::<true, true>(decoded_bgr, &[], a, dst_row)
+                            kernel.subgreen_bgr3_to_bgra::<true, true>(decoded_bgr, &[], a, dst_row)
                         };
                         streamed = true;
                     } else {
                         // SAFETY: `STREAM = false` imposes no extra alignment requirement.
                         unsafe {
-                            K::subgreen_bgr3_to_bgra::<false, true>(decoded_bgr, &[], a, dst_row);
+                            kernel.subgreen_bgr3_to_bgra::<false, true>(
+                                decoded_bgr,
+                                &[],
+                                a,
+                                dst_row,
+                            );
                         }
                     }
                 } else {
@@ -414,20 +496,25 @@ unsafe fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
                         (&mut state.alpha_row_b[..tw], &state.alpha_row_a[..tw])
                     };
                     if ry == 0 {
-                        K::row_sub1_inverse(&a_filt[..tw], a_cur);
+                        kernel.row_sub1_inverse(&a_filt[..tw], a_cur);
                     } else {
-                        K::row_up_inverse(&a_filt[ry * tw..(ry + 1) * tw], a_prev, a_cur);
+                        kernel.row_up_inverse(&a_filt[ry * tw..(ry + 1) * tw], a_prev, a_cur);
                     }
                     if use_stream {
                         // SAFETY: Verified `dst_row` alignment matches `K::STREAM_ALIGN`.
                         unsafe {
-                            K::subgreen_bgr3_to_bgra::<true, false>(decoded_bgr, a_cur, 0, dst_row);
+                            kernel.subgreen_bgr3_to_bgra::<true, false>(
+                                decoded_bgr,
+                                a_cur,
+                                0,
+                                dst_row,
+                            );
                         }
                         streamed = true;
                     } else {
                         // SAFETY: `STREAM = false` imposes no extra alignment requirement.
                         unsafe {
-                            K::subgreen_bgr3_to_bgra::<false, false>(
+                            kernel.subgreen_bgr3_to_bgra::<false, false>(
                                 decoded_bgr,
                                 a_cur,
                                 0,
@@ -443,7 +530,7 @@ unsafe fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
         },
         LeafPayload::Jpeg { data, alpha } => {
             // SAFETY: Caller guarantees `rect` is in-bounds and disjoint.
-            unsafe { unfilter_jpeg_leaf::<K, HAS_ALPHA>(rect, data, alpha, frame, state) }
+            unsafe { unfilter_jpeg_leaf::<HAS_ALPHA>(tier, rect, data, alpha, frame, state) }
         },
     }
 }
@@ -451,16 +538,19 @@ unsafe fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
 /// # Safety
 /// `rect` must already be validated in-bounds within `frame` and disjoint
 /// from all other tiles being decoded concurrently.
+#[inline(always)]
 unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
+    kernel: K,
+    tier: arch::Tier,
     rect: TileRect,
     payload: &TilePayload,
-    frame: &FrameRows,
+    frame: FrameRows,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
     match payload {
         TilePayload::Leaf(leaf) => {
             // SAFETY: Caller guarantees `rect` is in-bounds and disjoint.
-            unsafe { unfilter_leaf::<K, HAS_ALPHA>(rect, leaf, frame, state) }
+            unsafe { unfilter_leaf::<K, HAS_ALPHA>(kernel, tier, rect, leaf, frame, state) }
         },
         TilePayload::Split(sub_tiles) => {
             validate_split_rects(rect, sub_tiles).location(loc!())?;
@@ -470,8 +560,15 @@ unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
                 // `rect` (in-bounds and disjoint from other tiles) and disjoint
                 // from sibling sub-tiles (decoded sequentially on this worker).
                 streamed |= unsafe {
-                    unfilter_leaf::<K, HAS_ALPHA>(sub.rect, &sub.payload, frame, state)
-                        .location(loc!())?
+                    unfilter_leaf::<K, HAS_ALPHA>(
+                        kernel,
+                        tier,
+                        sub.rect,
+                        &sub.payload,
+                        frame,
+                        state,
+                    )
+                    .location(loc!())?
                 };
             }
             Ok(streamed)
@@ -479,12 +576,122 @@ unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
     }
 }
 
-/// Decodes a validated set of pairwise-disjoint `tile_rects` in parallel.
+/// # Safety
+/// Caller must have validated `tile_rects` in-bounds within `frame` and
+/// pairwise disjoint.
+#[inline(always)]
+unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
+    kernel: K,
+    tier: arch::Tier,
+    item: Result<Cow<'a, CompressedTile>>,
+    tile_rects: &[TileRect],
+    frame: FrameRows,
+    claimed: &[AtomicBool],
+    state: &mut DecompressorWorkerState,
+) -> Result<bool> {
+    let tile = item?;
+    let idx = tile.tile_idx as usize;
+    let Some(slot) = claimed.get(idx) else {
+        bail!("tile_idx {idx} out of range (n_tiles={})", tile_rects.len());
+    };
+    if slot.swap(true, Ordering::AcqRel) {
+        bail!("duplicate tile_idx {idx}");
+    }
+    let rect = tile_rects[idx];
+    // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint,
+    // and `claimed[idx]` guarantees exclusive ownership of `rect` for this worker.
+    unsafe { unfilter_tile::<K, HAS_ALPHA>(kernel, tier, rect, &tile.payload, frame, state) }
+}
+
+/// # Safety
+/// Caller must have validated `tile_rects` in-bounds within `frame` and
+/// pairwise disjoint.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn unfilter_tiles_worker_with<'a, K: RowKernel, const HAS_ALPHA: bool, F>(
+    kernel: K,
+    tier: arch::Tier,
+    tile_rects: &[TileRect],
+    frame: FrameRows,
+    claimed: &[AtomicBool],
+    completed: &AtomicUsize,
+    first_err: &Mutex<Option<anyhow::Error>>,
+    next_tile: &F,
+    state: &mut DecompressorWorkerState,
+) where
+    F: Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync,
+{
+    let mut streamed_any = false;
+    while let Some(item) = next_tile() {
+        // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint.
+        let res = unsafe {
+            decode_one_tile::<K, HAS_ALPHA>(kernel, tier, item, tile_rects, frame, claimed, state)
+        };
+        match res {
+            Ok(used_stream) => {
+                streamed_any |= used_stream;
+                completed.fetch_add(1, Ordering::Relaxed);
+            },
+            Err(err) => {
+                let mut guard = first_err.lock().unwrap();
+                if guard.is_none() {
+                    *guard = Some(err);
+                }
+                break;
+            },
+        }
+    }
+    if streamed_any {
+        kernel.fence_stream();
+    }
+}
+
+struct UnfilterTilesWorker<'a, 'b, const HAS_ALPHA: bool, F> {
+    tier: arch::Tier,
+    tile_rects: &'b [TileRect],
+    frame: FrameRows,
+    claimed: &'b [AtomicBool],
+    completed: &'b AtomicUsize,
+    first_err: &'b Mutex<Option<anyhow::Error>>,
+    next_tile: &'b F,
+    state: &'b mut DecompressorWorkerState,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl<'a, const HAS_ALPHA: bool, F> UnsafeWithRowKernel for UnfilterTilesWorker<'a, '_, HAS_ALPHA, F>
+where
+    F: Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync,
+{
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        // SAFETY: Caller of `dispatch_unsafe_out_of_line` validated
+        // `tile_rects` in-bounds within `frame` and pairwise disjoint.
+        unsafe {
+            unfilter_tiles_worker_with::<K, HAS_ALPHA, F>(
+                kernel,
+                self.tier,
+                self.tile_rects,
+                self.frame,
+                self.claimed,
+                self.completed,
+                self.first_err,
+                self.next_tile,
+                self.state,
+            );
+        }
+    }
+}
+
+/// Decodes a validated set of pairwise-disjoint `tile_rects` in parallel using
+/// the specified SIMD `tier`.
 ///
 /// # Safety
 /// Caller must have validated `metadata` (`byte_len = total_pixels * 4`) and
 /// verified every rect in `tile_rects` via [`validate_tile_rects`].
-unsafe fn unfilter_tiles_parallel<'a>(
+pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
+    tier: arch::Tier,
     decompressor: &mut ShardingDecompressor,
     metadata: BufferMetadata,
     byte_len: usize,
@@ -521,46 +728,33 @@ unsafe fn unfilter_tiles_parallel<'a>(
     let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
 
     decompressor.pool.execute(n_tiles, |state| {
-        let mut streamed_any = false;
-        while let Some(item) = next_tile() {
-            let res = (|| -> Result<bool> {
-                let tile = item?;
-                let idx = tile.tile_idx as usize;
-                let Some(slot) = claimed.get(idx) else {
-                    bail!("tile_idx {idx} out of range (n_tiles={n_tiles})");
-                };
-                if slot.swap(true, Ordering::AcqRel) {
-                    bail!("duplicate tile_idx {idx}");
-                }
-                let rect = tile_rects[idx];
-                // SAFETY: Caller validated `tile_rects` in-bounds and pairwise
-                // disjoint, and `claimed[idx]` guarantees each rect is written
-                // by at most one worker.
-                unsafe {
-                    if has_alpha {
-                        unfilter_tile::<arch::Kernel, true>(rect, &tile.payload, &frame, state)
-                    } else {
-                        unfilter_tile::<arch::Kernel, false>(rect, &tile.payload, &frame, state)
-                    }
-                }
-            })();
-
-            match res {
-                Ok(used_stream) => {
-                    streamed_any |= used_stream;
-                    completed.fetch_add(1, Ordering::Relaxed);
-                },
-                Err(err) => {
-                    let mut guard = first_err.lock().unwrap();
-                    if guard.is_none() {
-                        *guard = Some(err);
-                    }
-                    break;
-                },
+        // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint.
+        unsafe {
+            if has_alpha {
+                tier.dispatch_unsafe_out_of_line(UnfilterTilesWorker::<true, _> {
+                    tier,
+                    tile_rects,
+                    frame,
+                    claimed: &claimed,
+                    completed: &completed,
+                    first_err: &first_err,
+                    next_tile: &next_tile,
+                    state,
+                    _marker: PhantomData,
+                });
+            } else {
+                tier.dispatch_unsafe_out_of_line(UnfilterTilesWorker::<false, _> {
+                    tier,
+                    tile_rects,
+                    frame,
+                    claimed: &claimed,
+                    completed: &completed,
+                    first_err: &first_err,
+                    next_tile: &next_tile,
+                    state,
+                    _marker: PhantomData,
+                });
             }
-        }
-        if streamed_any {
-            arch::Kernel::fence_stream();
         }
     });
 
@@ -572,6 +766,33 @@ unsafe fn unfilter_tiles_parallel<'a>(
         bail!("received {done} tiles, expected {n_tiles}");
     }
     Ok(())
+}
+
+/// Decodes a validated set of pairwise-disjoint `tile_rects` in parallel.
+///
+/// # Safety
+/// Caller must have validated `metadata` (`byte_len = total_pixels * 4`) and
+/// verified every rect in `tile_rects` via [`validate_tile_rects`].
+unsafe fn unfilter_tiles_parallel<'a>(
+    decompressor: &mut ShardingDecompressor,
+    metadata: BufferMetadata,
+    byte_len: usize,
+    tile_rects: &[TileRect],
+    output_buf: &mut [u8],
+    next_tile: impl Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync,
+) -> Result<()> {
+    // SAFETY: Caller upholds `unfilter_tiles_parallel_with_tier` invariants.
+    unsafe {
+        unfilter_tiles_parallel_with_tier(
+            arch::Tier::detect(),
+            decompressor,
+            metadata,
+            byte_len,
+            tile_rects,
+            output_buf,
+            next_tile,
+        )
+    }
 }
 
 pub struct ValidatedTileStream {

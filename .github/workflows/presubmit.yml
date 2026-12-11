@@ -32,7 +32,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev dmz-cursor-theme cmake nasm
       - run: cargo test --all-features
-      - name: Test non-AVX2 x86 SIMD backends
+      - name: Test x86 SIMD tiers & runtime dispatch
         run: |
           for flags in \
             "-C target-cpu=x86-64" \

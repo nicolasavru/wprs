@@ -19,12 +19,15 @@ use std::collections::BTreeMap;
 use std::collections::BinaryHeap;
 use std::slice;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::MIN_2D_BAND_HEIGHT;
+use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
+use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::prelude::*;
 use crate::serialization::framing::RowBand;
 use crate::serialization::framing::SUBTILE_H;
@@ -333,7 +336,9 @@ pub(crate) fn plan_incremental_scan(
 /// # Safety
 /// `rect` must be strictly in-bounds within `shadow` and disjoint from all
 /// regions concurrently accessed by other threads.
-pub(crate) unsafe fn diff_and_update_strip<const HAS_ALPHA: bool>(
+#[inline(always)]
+unsafe fn diff_and_update_strip_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
+    kernel: K,
     aos: BufferPointer<Vec4u8>,
     shadow: &ShadowRows,
     stride_px: usize,
@@ -353,7 +358,7 @@ pub(crate) unsafe fn diff_and_update_strip<const HAS_ALPHA: bool>(
         let dst_row = unsafe {
             slice::from_raw_parts_mut(shadow.row_ptr(y0 + ry, x_bytes).cast::<Vec4u8>(), w)
         };
-        if arch::Kernel::diff_and_update_row::<HAS_ALPHA>(src_row, dst_row) {
+        if kernel.diff_and_update_row::<HAS_ALPHA>(src_row, dst_row) {
             for rem_ry in (ry + 1)..h {
                 let (_, rem_after) = aos.split_at((y0 + rem_ry) * stride_px + x0);
                 let (rem_src, _) = rem_after.split_at(w);
@@ -380,8 +385,10 @@ pub(crate) unsafe fn diff_and_update_strip<const HAS_ALPHA: bool>(
 /// # Safety
 /// Rows `[y0, y1)` must be strictly in-bounds within `shadow` and disjoint from
 /// all rows concurrently accessed by other threads.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn diff_and_update_row_band_2d<const HAS_ALPHA: bool>(
+unsafe fn diff_and_update_row_band_2d_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
+    kernel: K,
     data: BufferPointer<u8>,
     aos: BufferPointer<Vec4u8>,
     shadow: &ShadowRows,
@@ -435,7 +442,7 @@ pub(crate) unsafe fn diff_and_update_row_band_2d<const HAS_ALPHA: bool>(
             let dst_chunk = &mut dst_row[x..x + cw];
             if *is_dirty {
                 src_chunk.copy_to_nonoverlapping(dst_chunk);
-            } else if arch::Kernel::diff_and_update_row::<HAS_ALPHA>(src_chunk, dst_chunk) {
+            } else if kernel.diff_and_update_row::<HAS_ALPHA>(src_chunk, dst_chunk) {
                 *is_dirty = true;
                 dirty_count += 1;
             }
@@ -447,6 +454,258 @@ pub(crate) unsafe fn diff_and_update_row_band_2d<const HAS_ALPHA: bool>(
         if dirty {
             slot.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+/// Phase-A worker loop claiming disjoint [`ScanSubBand`]s under a single
+/// runtime-dispatched [`RowDiffKernel`] context.
+///
+/// # Safety
+/// Every entry in `sub_bands` must cover strictly in-bounds, pairwise-disjoint
+/// regions in `shadow`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
+    kernel: K,
+    data: BufferPointer<u8>,
+    aos: BufferPointer<Vec4u8>,
+    shadow: &ShadowRows,
+    width: usize,
+    stride: usize,
+    stride_px: usize,
+    n_qx: usize,
+    sub_bands: &[ScanSubBand],
+    dirty_flags: &[AtomicBool],
+    next_sub: &AtomicUsize,
+) {
+    let n_sub = sub_bands.len();
+    loop {
+        let idx = next_sub.fetch_add(1, Ordering::Relaxed);
+        if idx >= n_sub {
+            break;
+        }
+        match sub_bands[idx] {
+            ScanSubBand::Strip1D { rect, slot_idx } => {
+                // SAFETY: `sub_bands` cover disjoint regions in `shadow`.
+                if unsafe {
+                    diff_and_update_strip_with::<K, HAS_ALPHA>(kernel, aos, shadow, stride_px, rect)
+                } {
+                    dirty_flags[slot_idx].store(true, Ordering::Relaxed);
+                }
+            },
+            ScanSubBand::RowBand2D { y0, y1, slot_base } => {
+                let slots = &dirty_flags[slot_base..slot_base + n_qx];
+                // SAFETY: `sub_bands` cover disjoint row ranges in `shadow`.
+                unsafe {
+                    diff_and_update_row_band_2d_with::<K, HAS_ALPHA>(
+                        kernel,
+                        data,
+                        aos,
+                        shadow,
+                        width,
+                        stride,
+                        y0 as usize,
+                        y1 as usize,
+                        slots,
+                    );
+                }
+            },
+        }
+    }
+}
+
+struct DiffAndUpdateWorker<'a, 'b, const HAS_ALPHA: bool> {
+    data: BufferPointer<'b, u8>,
+    aos: BufferPointer<'b, Vec4u8>,
+    shadow: &'a ShadowRows,
+    width: usize,
+    stride: usize,
+    stride_px: usize,
+    n_qx: usize,
+    sub_bands: &'a [ScanSubBand],
+    dirty_flags: &'a [AtomicBool],
+    next_sub: &'a AtomicUsize,
+}
+
+impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for DiffAndUpdateWorker<'_, '_, HAS_ALPHA> {
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        // SAFETY: Caller of `diff_and_update_worker` guarantees `sub_bands`
+        // cover strictly in-bounds, pairwise-disjoint regions in `shadow`.
+        unsafe {
+            diff_and_update_worker_with::<K, HAS_ALPHA>(
+                kernel,
+                self.data,
+                self.aos,
+                self.shadow,
+                self.width,
+                self.stride,
+                self.stride_px,
+                self.n_qx,
+                self.sub_bands,
+                self.dirty_flags,
+                self.next_sub,
+            );
+        }
+    }
+}
+
+/// Dispatches the Phase-A shadow-diff worker loop under `tier`.
+///
+/// # Safety
+/// Every entry in `sub_bands` must cover strictly in-bounds, pairwise-disjoint
+/// regions in `shadow`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn diff_and_update_worker(
+    tier: arch::Tier,
+    has_alpha: bool,
+    data: BufferPointer<u8>,
+    aos: BufferPointer<Vec4u8>,
+    shadow: &ShadowRows,
+    width: usize,
+    stride: usize,
+    stride_px: usize,
+    n_qx: usize,
+    sub_bands: &[ScanSubBand],
+    dirty_flags: &[AtomicBool],
+    next_sub: &AtomicUsize,
+) {
+    // SAFETY: Caller upholds `diff_and_update_worker_with` invariants.
+    unsafe {
+        if has_alpha {
+            tier.dispatch_unsafe(DiffAndUpdateWorker::<true> {
+                data,
+                aos,
+                shadow,
+                width,
+                stride,
+                stride_px,
+                n_qx,
+                sub_bands,
+                dirty_flags,
+                next_sub,
+            });
+        } else {
+            tier.dispatch_unsafe(DiffAndUpdateWorker::<false> {
+                data,
+                aos,
+                shadow,
+                width,
+                stride,
+                stride_px,
+                n_qx,
+                sub_bands,
+                dirty_flags,
+                next_sub,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn diff_and_update_strip_with_tier<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    aos: BufferPointer<Vec4u8>,
+    shadow: &ShadowRows,
+    stride_px: usize,
+    rect: TileRect,
+) -> bool {
+    struct Visitor<'a, 'b, const HAS_ALPHA: bool> {
+        aos: BufferPointer<'b, Vec4u8>,
+        shadow: &'a ShadowRows,
+        stride_px: usize,
+        rect: TileRect,
+    }
+
+    impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for Visitor<'_, '_, HAS_ALPHA> {
+        type Output = bool;
+
+        #[inline(always)]
+        unsafe fn call<K: RowKernel>(self, kernel: K) -> bool {
+            // SAFETY: Caller upholds `diff_and_update_strip_with` invariants.
+            unsafe {
+                diff_and_update_strip_with::<K, HAS_ALPHA>(
+                    kernel,
+                    self.aos,
+                    self.shadow,
+                    self.stride_px,
+                    self.rect,
+                )
+            }
+        }
+    }
+
+    // SAFETY: Caller upholds `diff_and_update_strip_with` invariants.
+    unsafe {
+        tier.dispatch_unsafe(Visitor::<HAS_ALPHA> {
+            aos,
+            shadow,
+            stride_px,
+            rect,
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn diff_and_update_row_band_2d_with_tier<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    data: BufferPointer<u8>,
+    aos: BufferPointer<Vec4u8>,
+    shadow: &ShadowRows,
+    width: usize,
+    stride: usize,
+    y0: usize,
+    y1: usize,
+    dirty_slots: &[AtomicBool],
+) {
+    struct Visitor<'a, 'b, const HAS_ALPHA: bool> {
+        data: BufferPointer<'b, u8>,
+        aos: BufferPointer<'b, Vec4u8>,
+        shadow: &'a ShadowRows,
+        width: usize,
+        stride: usize,
+        y0: usize,
+        y1: usize,
+        dirty_slots: &'a [AtomicBool],
+    }
+
+    impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for Visitor<'_, '_, HAS_ALPHA> {
+        type Output = ();
+
+        #[inline(always)]
+        unsafe fn call<K: RowKernel>(self, kernel: K) {
+            // SAFETY: Caller upholds `diff_and_update_row_band_2d_with` invariants.
+            unsafe {
+                diff_and_update_row_band_2d_with::<K, HAS_ALPHA>(
+                    kernel,
+                    self.data,
+                    self.aos,
+                    self.shadow,
+                    self.width,
+                    self.stride,
+                    self.y0,
+                    self.y1,
+                    self.dirty_slots,
+                );
+            }
+        }
+    }
+
+    // SAFETY: Caller upholds `diff_and_update_row_band_2d_with` invariants.
+    unsafe {
+        tier.dispatch_unsafe(Visitor::<HAS_ALPHA> {
+            data,
+            aos,
+            shadow,
+            width,
+            stride,
+            y0,
+            y1,
+            dirty_slots,
+        });
     }
 }
 
