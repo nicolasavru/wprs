@@ -1514,8 +1514,9 @@ pub(crate) fn plan_incremental_scan(
 ) -> Result<(Vec<ScanSubBand>, Vec<BaseScanEntry>, usize)> {
     let width = metadata.width as u32;
     let height = metadata.height as u32;
-    let regions: Vec<RowBand> = match bands {
-        None => vec![RowBand { y0: 0, y1: height }],
+    let full_band = [RowBand { y0: 0, y1: height }];
+    let regions: &[RowBand] = match bands {
+        None => &full_band,
         Some(bands) => {
             let mut prev_y1 = 0u32;
             for band in bands {
@@ -1528,7 +1529,7 @@ pub(crate) fn plan_incremental_scan(
                 }
                 prev_y1 = band.y1;
             }
-            bands.to_vec()
+            bands
         },
     };
 
@@ -1537,7 +1538,7 @@ pub(crate) fn plan_incremental_scan(
     let mut base_entries = Vec::new();
     let mut total_slots = 0usize;
 
-    for region in regions {
+    for &region in regions {
         let band_h = region.y1 - region.y0;
         if band_h < MIN_2D_BAND_HEIGHT {
             let max_strip_w = (TILE_PIXELS as u32 / band_h).max(1);
