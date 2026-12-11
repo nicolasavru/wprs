@@ -144,6 +144,59 @@ fn test_toplevel_needs_output_reposition() {
     ));
 }
 
+#[test]
+fn test_format_xwayland_spawn_error() {
+    let addr_in_use = io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "Could not find a free socket for the XServer.",
+    );
+    let msg_display = format_xwayland_spawn_error(Some(100), &addr_in_use);
+    assert!(msg_display.contains(":100"), "message: {msg_display}");
+    assert!(
+        msg_display.contains("/tmp/.X11-unix/X100"),
+        "message: {msg_display}"
+    );
+    assert!(
+        msg_display.contains("/tmp/.X100-lock"),
+        "message: {msg_display}"
+    );
+    assert!(msg_display.contains("stale"), "message: {msg_display}");
+    assert!(
+        msg_display.contains("--display") && msg_display.contains("--xwayland-display"),
+        "message: {msg_display}"
+    );
+
+    let msg_auto_in_use = format_xwayland_spawn_error(None, &addr_in_use);
+    assert!(
+        msg_auto_in_use.contains("no free X11 display socket"),
+        "message: {msg_auto_in_use}"
+    );
+    assert!(
+        msg_auto_in_use.contains("--display") && msg_auto_in_use.contains("--xwayland-display"),
+        "message: {msg_auto_in_use}"
+    );
+
+    let not_found = io::Error::new(io::ErrorKind::NotFound, "No such file or directory");
+    let msg_other_display = format_xwayland_spawn_error(Some(105), &not_found);
+    assert!(
+        msg_other_display.contains(":105")
+            && msg_other_display.contains("No such file or directory"),
+        "message: {msg_other_display}"
+    );
+    assert!(
+        !msg_other_display.contains("already in use"),
+        "message: {msg_other_display}"
+    );
+
+    let perm_denied = io::Error::new(io::ErrorKind::PermissionDenied, "Permission denied");
+    let msg_other_none = format_xwayland_spawn_error(None, &perm_denied);
+    assert!(
+        msg_other_none.contains("Failed to start Xwayland:")
+            && msg_other_none.contains("Permission denied"),
+        "message: {msg_other_none}"
+    );
+}
+
 #[derive(Default)]
 struct TestClientState {
     compositor_state: CompositorClientState,

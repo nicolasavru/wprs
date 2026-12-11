@@ -213,7 +213,7 @@ impl IconTestHarness {
             dh.clone(),
             event_loop.handle(),
             serializer,
-            false,
+            None,
             Duration::ZERO,
             false,
             None,
