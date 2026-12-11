@@ -31,6 +31,39 @@ fn make_patterned_bytes(byte_len: usize, seed: u8, mult: u8) -> Vec<u8> {
     out
 }
 
+/// Builds a `height x width` BGRA buffer (stride `stride`) where every row and
+/// horizontal position has unique bytes using fast slice copies instead of
+/// nested per-pixel loops.
+fn make_unique_rows(width: usize, height: usize, stride: usize, seed: u8) -> Vec<u8> {
+    let mut base_row = vec![0u8; width * 4];
+    for x in 0..width {
+        let off = x * 4;
+        base_row[off] = ((x * 7 + seed as usize * 17) & 0xFF) as u8;
+        base_row[off + 1] = ((x * 3 + seed as usize * 29 + 55) & 0xFF) as u8;
+        base_row[off + 2] = ((x * 11 + seed as usize * 43 + 111) & 0xFF) as u8;
+        base_row[off + 3] = 0xFF;
+    }
+    let mut out = vec![0u8; height * stride];
+    for y in 0..height {
+        let row = &mut out[y * stride..y * stride + width * 4];
+        row.copy_from_slice(&base_row);
+        let stamp = [
+            (y & 0xFF) as u8,
+            ((y >> 8) & 0xFF) as u8,
+            seed.wrapping_add((y.wrapping_mul(37)) as u8),
+            0xFF,
+        ];
+        // Stamp every 16 pixels so every 64 B horizontal slice is unique per row.
+        for px in (0..width).step_by(16) {
+            let off = px * 4;
+            row[off] ^= stamp[0];
+            row[off + 1] ^= stamp[1];
+            row[off + 2] ^= stamp[2];
+        }
+    }
+    out
+}
+
 fn patch_rect(dst: &mut [u8], src: &[u8], stride: usize, rect: TileRect) {
     let x_bytes = rect.x as usize * 4;
     let row_bytes = rect.w as usize * 4;
@@ -1173,4 +1206,348 @@ fn test_padded_shm_stride_swapchain_scroll_and_tile_decode() {
     // Frame 4: return to f0 -> tile-cache hits blitted onto padded swapchain slot.
     let w4 = encode_inc(&f0, &mut shadow, &mut srv, &mut comp);
     assert_eq!(apply_wire(&w4, &[false, true], &f0), (1, 2));
+}
+
+#[test]
+fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
+    let width = 512usize;
+    let height = 384usize;
+    let stride = width * 4 + 16;
+    let byte_len = height * stride;
+
+    let make_frame = |seed: u8| -> Vec<u8> { make_patterned_bytes(byte_len, seed, 41) };
+    let patch = |frame: &mut [u8], seed: u8, rects: &[TileRect]| {
+        let src = make_frame(seed);
+        for &rect in rects {
+            patch_rect(frame, &src, stride, rect);
+        }
+    };
+    let make_grid = |step: u32| -> Vec<TileRect> {
+        let mut out = Vec::new();
+        let mut y = 0u32;
+        while y < height as u32 {
+            let th = (height as u32 - y).min(step);
+            let mut x = 0u32;
+            while x < width as u32 {
+                let tw = (width as u32 - x).min(step);
+                out.push(tr(x, y, tw, th));
+                x += step;
+            }
+            y += step;
+        }
+        out
+    };
+
+    let full_256 = make_grid(256);
+    let full_128 = make_grid(128);
+
+    // 1. `Allocated` 2nd slot + 100% disjoint `cur` coverage -> 0 bytes copied,
+    // `back` promoted to `None`, bit-exact canvas (overwriting 0xEE poison).
+    {
+        let mut frame = make_frame(1);
+        let mut slots = vec![frame.clone()];
+        let mut active = 0usize;
+        let mut back: Option<(usize, Option<Vec<TileRect>>)> = None;
+
+        frame = make_frame(2);
+        let (copied, alloc) = apply_remote_frame(
+            &mut active,
+            &mut back,
+            &mut slots,
+            &[false],
+            &frame,
+            Some(&full_256),
+            &[],
+            width as u32,
+            height as u32,
+            stride,
+        );
+        assert_eq!((active, slots.len(), copied, alloc), (1, 2, 0, Some(false)));
+        assert_eq!(back, Some((0, None)));
+        assert_visible_eq(&slots[active], &frame, width, height, stride);
+
+        // 2. `prev_rects == None` + 100% disjoint `cur` coverage (fine 128x128
+        // split tiles) -> 0 bytes copied, bit-exact canvas.
+        frame = make_frame(3);
+        let (copied, alloc) = apply_remote_frame(
+            &mut active,
+            &mut back,
+            &mut slots,
+            &[true, false],
+            &frame,
+            Some(&full_128),
+            &[],
+            width as u32,
+            height as u32,
+            stride,
+        );
+        assert_eq!((active, slots.len(), copied, alloc), (0, 2, 0, None));
+        assert_eq!(back, Some((1, None)));
+        assert_visible_eq(&slots[active], &frame, width, height, stride);
+
+        // 3. `prev_rects == None` + partial 75% `cur` coverage -> copies only
+        // the 25% uncovered complement pixels (not full `byte_len`).
+        let top_75: Vec<TileRect> = full_128
+            .iter()
+            .copied()
+            .filter(|r| r.y < 256 || r.x < 256)
+            .collect();
+        patch(&mut frame, 4, &top_75);
+        let expected_uncov_bytes = (width * height - 256 * 512 - 128 * 256) * 4;
+        let (copied, alloc) = apply_remote_frame(
+            &mut active,
+            &mut back,
+            &mut slots,
+            &[false, true],
+            &frame,
+            Some(&top_75),
+            &[],
+            width as u32,
+            height as u32,
+            stride,
+        );
+        assert_eq!(
+            (active, slots.len(), copied, alloc),
+            (1, 2, expected_uncov_bytes, None)
+        );
+        assert_visible_eq(&slots[active], &frame, width, height, stride);
+
+        // 4. `prev_rects == Some(prev)` (from step 3, 10 tiles covering ~83% > 75%)
+        // followed by small 1-tile edit (< 25%) upgrades to `SlotCopyRegion::Full`
+        // while remaining bit-exact.
+        let tiny = [tr(0, 0, 64, 64)];
+        patch(&mut frame, 5, &tiny);
+        let (copied, alloc) = apply_remote_frame(
+            &mut active,
+            &mut back,
+            &mut slots,
+            &[true, false],
+            &frame,
+            Some(&tiny),
+            &[],
+            width as u32,
+            height as u32,
+            stride,
+        );
+        assert_eq!((active, slots.len(), copied, alloc), (0, 2, byte_len, None));
+        assert_visible_eq(&slots[active], &frame, width, height, stride);
+
+        // 5. `prev_rects == Some(prev)` + 100% `cur` coverage (with finer tiles
+        // than `prev` so single-rect containment alone would miss) -> 0 bytes copied.
+        let coarse = [tr(0, 0, 256, 256)];
+        patch(&mut frame, 6, &coarse);
+        let _ = apply_remote_frame(
+            &mut active,
+            &mut back,
+            &mut slots,
+            &[false, true],
+            &frame,
+            Some(&coarse),
+            &[],
+            width as u32,
+            height as u32,
+            stride,
+        );
+        assert_eq!(back, Some((0, Some(coarse.to_vec()))));
+
+        frame = make_frame(7);
+        let (copied, alloc) = apply_remote_frame(
+            &mut active,
+            &mut back,
+            &mut slots,
+            &[true, false],
+            &frame,
+            Some(&full_128),
+            &[],
+            width as u32,
+            height as u32,
+            stride,
+        );
+        assert_eq!((active, slots.len(), copied, alloc), (0, 2, 0, None));
+        assert_eq!(back, Some((1, None)));
+        assert_visible_eq(&slots[active], &frame, width, height, stride);
+    }
+
+    // 6. `Allocated` 2nd slot + partial 75% `cur` coverage copies only the 25%
+    // uncovered complement and leaves zero 0xEE poison pixels.
+    {
+        let mut frame = make_frame(10);
+        let mut slots = vec![frame.clone()];
+        let mut active = 0usize;
+        let mut back: Option<(usize, Option<Vec<TileRect>>)> = None;
+
+        let mid_band: Vec<TileRect> = full_128.iter().copied().filter(|r| r.y < 256).collect();
+        patch(&mut frame, 11, &mid_band);
+        let expected_uncov_bytes = width * (height - 256) * 4;
+        let (copied, alloc) = apply_remote_frame(
+            &mut active,
+            &mut back,
+            &mut slots,
+            &[false],
+            &frame,
+            Some(&mid_band),
+            &[],
+            width as u32,
+            height as u32,
+            stride,
+        );
+        assert_eq!(
+            (active, slots.len(), copied, alloc),
+            (1, 2, expected_uncov_bytes, Some(false))
+        );
+        assert_visible_eq(&slots[active], &frame, width, height, stride);
+
+        // 7. `prev_rects == Some([coarse 256x256])` partially overwritten by 3 of
+        // its 4 `128x128` quadrants -> copies only the single uncovered quadrant.
+        let coarse = [tr(0, 0, 256, 256)];
+        patch(&mut frame, 12, &coarse);
+        let _ = apply_remote_frame(
+            &mut active,
+            &mut back,
+            &mut slots,
+            &[true, false],
+            &frame,
+            Some(&coarse),
+            &[],
+            width as u32,
+            height as u32,
+            stride,
+        );
+        let three_quads = [
+            tr(0, 0, 128, 128),
+            tr(128, 0, 128, 128),
+            tr(0, 128, 128, 128),
+        ];
+        patch(&mut frame, 13, &three_quads);
+        let (copied, _) = apply_remote_frame(
+            &mut active,
+            &mut back,
+            &mut slots,
+            &[false, true],
+            &frame,
+            Some(&three_quads),
+            &[],
+            width as u32,
+            height as u32,
+            stride,
+        );
+        assert_eq!(copied, 128 * 128 * 4);
+        assert_visible_eq(&slots[active], &frame, width, height, stride);
+    }
+
+    // 8. `prev_rects == None` + adversarial fragmented `cur` covering >= 25%
+    // that exceeds `MAX_COMPLEMENT_RECTS` falls back cleanly to `SlotCopyRegion::Full`.
+    {
+        let mut frame = make_frame(20);
+        let mut slots = vec![frame.clone()];
+        let mut active = 0usize;
+        let mut back: Option<(usize, Option<Vec<TileRect>>)> = None;
+
+        // 16x12 grid of 32x32 cells with staggered 20x20 holes covering ~37% of
+        // the canvas whose unaligned rows fragment past `MAX_COMPLEMENT_RECTS`.
+        let mut fragmented = Vec::new();
+        for ty in 0..12u32 {
+            for tx in 0..16u32 {
+                let ox = 2 + ((ty * 3 + tx) % 5) * 2;
+                let oy = 2 + ((tx * 5 + ty) % 5) * 2;
+                fragmented.push(tr(tx * 32 + ox, ty * 32 + oy, 20, 20));
+            }
+        }
+        assert!(
+            rects_complement_bounded(
+                width as u32,
+                height as u32,
+                &fragmented,
+                MAX_COMPLEMENT_RECTS,
+            )
+            .is_none(),
+            "test pattern must exceed MAX_COMPLEMENT_RECTS",
+        );
+        patch(&mut frame, 21, &fragmented);
+        let (copied, alloc) = apply_remote_frame(
+            &mut active,
+            &mut back,
+            &mut slots,
+            &[false],
+            &frame,
+            Some(&fragmented),
+            &[],
+            width as u32,
+            height as u32,
+            stride,
+        );
+        assert_eq!(
+            (active, slots.len(), copied, alloc),
+            (1, 2, byte_len, Some(false))
+        );
+        assert_visible_eq(&slots[active], &frame, width, height, stride);
+    }
+}
+
+#[test]
+fn test_remote_buffer_swapchain_variable_dy_scroll_no_double_copy() {
+    let width = 512usize;
+    let height = 384usize;
+    let stride = width * 4 + 16;
+    let byte_len = height * stride;
+    let doc_h = height + 300;
+    let doc = make_unique_rows(width, doc_h, stride, 3);
+    let slice_frame = |scroll_y: usize| -> Vec<u8> {
+        doc[scroll_y * stride..(scroll_y + height) * stride].to_vec()
+    };
+
+    let mut scroll_y = 0usize;
+    let mut slots = vec![slice_frame(scroll_y)];
+    let mut active = 0usize;
+    let mut back: Option<(usize, Option<Vec<TileRect>>)> = None;
+
+    // Variable-dy 2-slot ping-pong (`dy = 6 -> 12 -> 8 -> 128`):
+    // - Step 0 (`Allocated`, `prev == None`): exposed strip tiled into 4 x `128x6`
+    //   tiles must subtract cleanly so ONLY the `CopyRect` is copied (0 unchanged-rect bytes).
+    // - Step 1 (`dy = 12 > 6`, `prev == Some([copy_dst(0..378), ...])`): subtracting
+    //   `copy_dst(0..372)` + `cur(372..384)` must copy 0 unchanged-rect bytes (no 2x viewport copy).
+    // - Step 2 (`dy = 8 < 12`) & Step 3 (`dy = 128 > 8`): same 0 unchanged-rect bytes.
+    let steps: [(usize, [bool; 2]); 4] = [
+        (6, [false, true]),
+        (12, [true, false]),
+        (8, [false, true]),
+        (128, [true, false]),
+    ];
+    for (idx, (dy, rel_mask)) in steps.into_iter().enumerate() {
+        scroll_y += dy;
+        let frame = slice_frame(scroll_y);
+        let cr = CopyRect {
+            src_x: 0,
+            src_y: dy as u32,
+            dst_x: 0,
+            dst_y: 0,
+            w: width as u32,
+            h: (height - dy) as u32,
+        };
+        // Tile the newly exposed bottom strip into 4 narrow tiles (no single tile
+        // covers the full width, exercising multi-tile complement subtraction).
+        let exposed: Vec<TileRect> = (0..4u32)
+            .map(|tx| tr(tx * 128, (height - dy) as u32, 128, dy as u32))
+            .collect();
+        let rel = &rel_mask[..slots.len()];
+        let (copied, _) = apply_remote_frame(
+            &mut active,
+            &mut back,
+            &mut slots,
+            rel,
+            &frame,
+            Some(&exposed),
+            &[cr],
+            width as u32,
+            height as u32,
+            stride,
+        );
+        assert_visible_eq(&slots[active], &frame, width, height, stride);
+        let expected_copy_bytes = width * (height - dy) * 4;
+        assert_eq!(
+            copied, expected_copy_bytes,
+            "step {idx} (dy={dy}) copied {copied} B, expected exact CopyRect bytes {expected_copy_bytes} B",
+        );
+    }
+    assert_eq!(byte_len, height * stride);
 }
