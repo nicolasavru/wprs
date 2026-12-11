@@ -741,12 +741,13 @@ struct DndHarness {
     event_loop: EventLoop<'static, WprsServerState>,
     state: WprsServerState,
     rx: Receiver<SendType<Request>>,
+    conn_id: u64,
     connected: bool,
 }
 
 impl DndHarness {
     fn new(connected: bool) -> Self {
-        let (serializer, rx) = Serializer::new_test();
+        let serializer = Serializer::new_test_server();
         let display: Display<WprsServerState> = Display::new().unwrap();
         let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
         let state = WprsServerState::new(
@@ -758,11 +759,13 @@ impl DndHarness {
             false,
         )
         .unwrap();
+        let (_, rx) = crossbeam_channel::unbounded();
         let mut harness = Self {
             display,
             event_loop,
             state,
             rx,
+            conn_id: 0,
             connected: false,
         };
         if connected {
@@ -774,7 +777,10 @@ impl DndHarness {
 
     fn connect_wprsc(&mut self) {
         self.connected = true;
-        self.state.handle_event(RecvType::Connected);
+        let (conn_id, rx) = self.state.serializer.connect_test_client();
+        self.conn_id = conn_id;
+        self.rx = rx;
+        self.state.handle_event(conn_id, RecvType::Connected);
     }
 
     fn add_client(&mut self) -> WireClient {
@@ -783,9 +789,7 @@ impl DndHarness {
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(
-                    self.state.serializer.writer().into_inner(),
-                )),
+                Arc::new(ClientState::new(self.state.serializer.writer())),
             )
             .unwrap();
 
@@ -898,9 +902,7 @@ impl DndHarness {
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(
-                    self.state.serializer.writer().into_inner(),
-                )),
+                Arc::new(ClientState::new(self.state.serializer.writer())),
             )
             .unwrap();
 
@@ -1008,7 +1010,8 @@ impl DndHarness {
 
     fn send_event(&mut self, event: Event) {
         assert!(self.connected, "wprsc not connected");
-        self.state.handle_event(RecvType::Object(event));
+        self.state
+            .handle_event(self.conn_id, RecvType::Object(event));
     }
 
     fn drain_requests(&self) -> Vec<Request> {

@@ -483,6 +483,7 @@ struct TiWireHarness {
     _event_loop: smithay::reexports::calloop::EventLoop<'static, WprsServerState>,
     state: WprsServerState,
     rx: crossbeam_channel::Receiver<SendType<Request>>,
+    conn_id: u64,
     conn: Option<smithay_client_toolkit::reexports::client::Connection>,
     queue: Option<smithay_client_toolkit::reexports::client::EventQueue<TiClientData>>,
     qh: smithay_client_toolkit::reexports::client::QueueHandle<TiClientData>,
@@ -516,7 +517,7 @@ impl TiWireHarness {
 
         let display: Display<WprsServerState> = Display::new().unwrap();
         let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-        let (serializer, rx) = Serializer::new_test();
+        let serializer = Serializer::new_test_server();
         let mut state = WprsServerState::new(
             display.handle(),
             event_loop.handle(),
@@ -526,16 +527,20 @@ impl TiWireHarness {
             false,
         )
         .unwrap();
-        if connected {
-            state.handle_event(RecvType::Connected);
-        }
+        let (conn_id, rx) = if connected {
+            let (conn_id, rx) = state.serializer.connect_test_client();
+            state.handle_event(conn_id, RecvType::Connected);
+            (conn_id, rx)
+        } else {
+            (0, crossbeam_channel::unbounded().1)
+        };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         display
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+                Arc::new(ClientState::new(state.serializer.writer())),
             )
             .unwrap();
 
@@ -549,6 +554,7 @@ impl TiWireHarness {
             _event_loop: event_loop,
             state,
             rx,
+            conn_id,
             conn: Some(conn),
             queue: Some(queue),
             qh,
@@ -573,9 +579,7 @@ impl TiWireHarness {
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(
-                    self.state.serializer.writer().into_inner(),
-                )),
+                Arc::new(ClientState::new(self.state.serializer.writer())),
             )
             .unwrap();
         let conn = Connection::from_socket(client_sock).unwrap();
@@ -594,14 +598,18 @@ impl TiWireHarness {
     }
 
     fn connect_wprsc(&mut self) {
+        let (conn_id, rx) = self.state.serializer.connect_test_client();
+        self.conn_id = conn_id;
+        self.rx = rx;
         self.state
-            .handle_event(crate::serialization::RecvType::Connected);
+            .handle_event(conn_id, crate::serialization::RecvType::Connected);
     }
 
     fn disconnect_wprsc(&mut self) {
-        self.state.serializer.set_other_end_connected(false);
+        let conn_id = self.conn_id;
+        self.state.serializer.disconnect_test_client(conn_id);
         self.state
-            .handle_event(crate::serialization::RecvType::Disconnected);
+            .handle_event(conn_id, crate::serialization::RecvType::Disconnected);
     }
 
     fn roundtrip(&mut self) {
@@ -743,10 +751,10 @@ fn test_text_input_v1_enter_leave_multi_client_late_bind_double_buffer_and_done_
 
     // 2. Host `Enter(cs1)` sends `enter(surf1)` ONLY to Client 1; a late
     //    `get_text_input` on Client 1 immediately receives `enter(surf1)`.
-    h.state
-        .handle_event(RecvType::Object(Event::TextInput(TextInputEvent::Enter {
-            surface: cs1,
-        })));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::TextInput(TextInputEvent::Enter { surface: cs1 })),
+    );
     h.roundtrip();
     h.roundtrip_extra(&mut extra);
     assert_eq!(
@@ -846,23 +854,23 @@ fn test_text_input_v1_enter_leave_multi_client_late_bind_double_buffer_and_done_
     //    `ti1_a` (not `ti1_b` or `ti2`).
     events1_a.lock().unwrap().clear();
     events1_b.lock().unwrap().clear();
-    h.state
-        .handle_event(RecvType::Object(Event::TextInput(TextInputEvent::Done(
-            TextInputDone {
-                target_id: id1_a,
-                serial: 3,
-                preedit: Some(TextInputPreedit {
-                    text: Some("漢".to_string()),
-                    cursor_begin: 0,
-                    cursor_end: 3,
-                }),
-                commit_string: Some(TextInputCommitString(Some("字".to_string()))),
-                delete_surrounding: Some(TextInputDeleteSurrounding {
-                    before_length: 2,
-                    after_length: 1,
-                }),
-            },
-        ))));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::TextInput(TextInputEvent::Done(TextInputDone {
+            target_id: id1_a,
+            serial: 3,
+            preedit: Some(TextInputPreedit {
+                text: Some("漢".to_string()),
+                cursor_begin: 0,
+                cursor_end: 3,
+            }),
+            commit_string: Some(TextInputCommitString(Some("字".to_string()))),
+            delete_surrounding: Some(TextInputDeleteSurrounding {
+                before_length: 2,
+                after_length: 1,
+            }),
+        }))),
+    );
     h.roundtrip();
     h.roundtrip_extra(&mut extra);
     assert_eq!(
@@ -927,16 +935,16 @@ fn test_text_input_v1_enter_leave_multi_client_late_bind_double_buffer_and_done_
         other => panic!("Expected Enable Commit for ti1_b after ti1_a disabled, got {other:?}"),
     };
     events1_a.lock().unwrap().clear();
-    h.state
-        .handle_event(RecvType::Object(Event::TextInput(TextInputEvent::Done(
-            TextInputDone {
-                target_id: id1_a,
-                serial: 4,
-                preedit: None,
-                commit_string: Some(TextInputCommitString(Some("stale".to_string()))),
-                delete_surrounding: None,
-            },
-        ))));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::TextInput(TextInputEvent::Done(TextInputDone {
+            target_id: id1_a,
+            serial: 4,
+            preedit: None,
+            commit_string: Some(TextInputCommitString(Some("stale".to_string()))),
+            delete_surrounding: None,
+        }))),
+    );
     h.roundtrip();
     assert!(
         events1_a.lock().unwrap().is_empty(),
@@ -947,10 +955,10 @@ fn test_text_input_v1_enter_leave_multi_client_late_bind_double_buffer_and_done_
     //    BOTH Client 1 objects and `enter(surf2)` to Client 2.
     events1_a.lock().unwrap().clear();
     events1_b.lock().unwrap().clear();
-    h.state
-        .handle_event(RecvType::Object(Event::TextInput(TextInputEvent::Enter {
-            surface: cs2,
-        })));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::TextInput(TextInputEvent::Enter { surface: cs2 })),
+    );
     h.roundtrip();
     h.roundtrip_extra(&mut extra);
     assert_eq!(
@@ -1010,10 +1018,10 @@ fn test_text_input_disconnect_destroy_and_surface_destroy_ordering_wire() {
     let ti = mgr.get_text_input(&seat, &h.qh, Arc::clone(&events));
     h.roundtrip();
 
-    h.state
-        .handle_event(RecvType::Object(Event::TextInput(TextInputEvent::Enter {
-            surface: cs,
-        })));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::TextInput(TextInputEvent::Enter { surface: cs })),
+    );
     h.roundtrip();
     assert_eq!(
         *events.lock().unwrap(),
@@ -1041,10 +1049,10 @@ fn test_text_input_disconnect_destroy_and_surface_destroy_ordering_wire() {
     //    -> emits `TextInputRequest::Deactivate { id }`.
     h.connect_wprsc();
     h.drain_requests();
-    h.state
-        .handle_event(RecvType::Object(Event::TextInput(TextInputEvent::Enter {
-            surface: cs,
-        })));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::TextInput(TextInputEvent::Enter { surface: cs })),
+    );
     h.roundtrip();
     ti.enable();
     ti.commit();

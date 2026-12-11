@@ -200,7 +200,7 @@ impl WprsServerState {
                     surface: surface_id,
                 },
                 payload,
-            })))
+            })));
     }
 
     pub fn update_state_and_send_toplevel_request<F>(

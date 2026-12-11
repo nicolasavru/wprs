@@ -325,6 +325,7 @@ struct IdleNotifyWireHarness {
     _event_loop: smithay::reexports::calloop::EventLoop<'static, WprsServerState>,
     state: WprsServerState,
     rx: crossbeam_channel::Receiver<SendType<Request>>,
+    conn_id: u64,
     conn: smithay_client_toolkit::reexports::client::Connection,
     queue: smithay_client_toolkit::reexports::client::EventQueue<IdleNotifyWireClientData>,
     qh: smithay_client_toolkit::reexports::client::QueueHandle<IdleNotifyWireClientData>,
@@ -347,7 +348,7 @@ impl IdleNotifyWireHarness {
 
         let display: Display<WprsServerState> = Display::new().unwrap();
         let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-        let (serializer, rx) = Serializer::new_test();
+        let serializer = Serializer::new_test_server();
         let mut state = WprsServerState::new(
             display.handle(),
             event_loop.handle(),
@@ -357,16 +358,20 @@ impl IdleNotifyWireHarness {
             false,
         )
         .unwrap();
-        if connected {
-            state.handle_event(RecvType::Connected);
-        }
+        let (conn_id, rx) = if connected {
+            let (conn_id, rx) = state.serializer.connect_test_client();
+            state.handle_event(conn_id, RecvType::Connected);
+            (conn_id, rx)
+        } else {
+            (0, crossbeam_channel::unbounded().1)
+        };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         display
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+                Arc::new(ClientState::new(state.serializer.writer())),
             )
             .unwrap();
 
@@ -380,6 +385,7 @@ impl IdleNotifyWireHarness {
             _event_loop: event_loop,
             state,
             rx,
+            conn_id,
             conn,
             queue,
             qh,
@@ -407,9 +413,7 @@ impl IdleNotifyWireHarness {
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(
-                    self.state.serializer.writer().into_inner(),
-                )),
+                Arc::new(ClientState::new(self.state.serializer.writer())),
             )
             .unwrap();
         let conn = Connection::from_socket(client_sock).unwrap();
@@ -481,13 +485,18 @@ impl IdleNotifyWireHarness {
     }
 
     fn disconnect_wprsc(&mut self) {
+        let conn_id = self.conn_id;
+        self.state.serializer.disconnect_test_client(conn_id);
         self.state
-            .handle_event(crate::serialization::RecvType::Disconnected);
+            .handle_event(conn_id, crate::serialization::RecvType::Disconnected);
     }
 
     fn connect_wprsc(&mut self) {
+        let (conn_id, rx) = self.state.serializer.connect_test_client();
+        self.conn_id = conn_id;
+        self.rx = rx;
         self.state
-            .handle_event(crate::serialization::RecvType::Connected);
+            .handle_event(conn_id, crate::serialization::RecvType::Connected);
     }
 
     fn drain_requests(&self) -> Vec<Request> {
@@ -577,15 +586,18 @@ fn test_ext_idle_notify_v1_v2_refcount_dedup_notifier_destroy_and_invalid_seat_w
 
     // 3. `resumed` prior to `idled` is suppressed; `idled` delivers once;
     //    duplicate `idled` is deduplicated.
-    h.state.handle_event(RecvType::Object(Event::IdleNotify(
-        key_zero_v1.event(false),
-    )));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::IdleNotify(key_zero_v1.event(false))),
+    );
     h.roundtrip();
     assert!(events_v1_a.lock().unwrap().is_empty());
 
     for _ in 0..2 {
-        h.state
-            .handle_event(RecvType::Object(Event::IdleNotify(key_zero_v1.event(true))));
+        h.state.handle_event(
+            h.conn_id,
+            RecvType::Object(Event::IdleNotify(key_zero_v1.event(true))),
+        );
     }
     h.roundtrip();
     assert_eq!(
@@ -618,9 +630,10 @@ fn test_ext_idle_notify_v1_v2_refcount_dedup_notifier_destroy_and_invalid_seat_w
     // 5. `resumed` notifies both `notif_v1_a` and `notif_v1_b`; duplicate
     //    `resumed` is ignored.
     for _ in 0..2 {
-        h.state.handle_event(RecvType::Object(Event::IdleNotify(
-            key_zero_v1.event(false),
-        )));
+        h.state.handle_event(
+            h.conn_id,
+            RecvType::Object(Event::IdleNotify(key_zero_v1.event(false))),
+        );
     }
     h.roundtrip();
     assert_eq!(
@@ -633,11 +646,14 @@ fn test_ext_idle_notify_v1_v2_refcount_dedup_notifier_destroy_and_invalid_seat_w
     );
 
     // 6. v2 `get_input_idle_notification` delivers `idled` / `resumed` cleanly.
-    h.state
-        .handle_event(RecvType::Object(Event::IdleNotify(key_zero_v2.event(true))));
-    h.state.handle_event(RecvType::Object(Event::IdleNotify(
-        key_zero_v2.event(false),
-    )));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::IdleNotify(key_zero_v2.event(true))),
+    );
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::IdleNotify(key_zero_v2.event(false))),
+    );
     h.roundtrip();
     assert_eq!(
         *events_v2_a.lock().unwrap(),
@@ -796,8 +812,10 @@ fn test_ext_idle_notify_abrupt_client_disconnect_and_detach_reconnect_resync_wir
 
     // 3. Mark `key_shared` idle (leaving `key_active` non-idle), then detach
     //    `wprsc`: MUST NOT emit a fake `resumed` while detached!
-    h.state
-        .handle_event(RecvType::Object(Event::IdleNotify(key_shared.event(true))));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::IdleNotify(key_shared.event(true))),
+    );
     h.roundtrip();
     assert_eq!(
         *events_shared_1.lock().unwrap(),
@@ -849,8 +867,10 @@ fn test_ext_idle_notify_abrupt_client_disconnect_and_detach_reconnect_resync_wir
 
     // 6. Post-reconnect host `idled` on `key_shared` delivers cleanly to BOTH
     //    `notif_shared_1` and `notif_shared_2`.
-    h.state
-        .handle_event(RecvType::Object(Event::IdleNotify(key_shared.event(true))));
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::IdleNotify(key_shared.event(true))),
+    );
     h.roundtrip();
     assert_eq!(
         *events_shared_1.lock().unwrap(),

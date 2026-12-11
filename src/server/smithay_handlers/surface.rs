@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::mem;
+use std::sync::Arc;
 use std::time::Instant;
 
 use smithay::reexports::wayland_server::Client;
@@ -50,6 +51,7 @@ use super::ClientState;
 use super::xdg_shell::set_xdg_surface_attributes;
 use super::xdg_shell::set_xdg_toplevel_attributes;
 use crate::compositor_utils;
+use crate::filtering;
 use crate::prelude::*;
 use crate::serialization::Request;
 use crate::serialization::SendType;
@@ -664,6 +666,7 @@ pub fn commit_impl(
     debug!("buffer assignment: {:?}", &incoming_buffer);
     let mut has_new_buffer = false;
     let mut buffer_removed = false;
+    let mut raw_buffer_to_send = None;
     let single_pixel = match &incoming_buffer {
         Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
             single_pixel_buffer::get_single_pixel_buffer(buffer)
@@ -755,10 +758,8 @@ pub fn commit_impl(
         match incoming_buffer {
             Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
                 if !connected {
-                    let res = compositor_utils::with_buffer_contents(&buffer, |data, spec| {
-                        tracked
-                            .state
-                            .set_smithay_buffer(&spec, data, &mut state.compressor)
+                    let res = compositor_utils::with_buffer_contents(&buffer, |_data, spec| {
+                        tracked.state.set_smithay_external_buffer(&spec)
                     });
                     state.schedule_or_fire_frame_callbacks(
                         surface.clone(),
@@ -767,7 +768,7 @@ pub fn commit_impl(
                         frame_ready_at,
                     );
                     match res {
-                        Ok(Ok(())) => {
+                        Ok(Ok(_)) => {
                             surface_attributes.damage.clear();
                             tracked.set_committed_wl_buffer(Some(buffer));
                             has_new_buffer = true;
@@ -796,25 +797,11 @@ pub fn commit_impl(
                         Some(BufferAssignment::New(buf)) => Some(buf.metadata),
                         _ => None,
                     };
-                    let res = if is_paused {
-                        compositor_utils::with_buffer_contents(&buffer, |_data, spec| {
-                            tracked.state.set_smithay_external_buffer(&spec)
-                        })
-                        .location(loc!())
-                        .and_then(|inner| inner.location(loc!()))
-                    } else {
-                        compositor_utils::with_buffer_contents(&buffer, |data, spec| {
-                            tracked
-                                .state
-                                .set_smithay_buffer(&spec, data, &mut state.compressor)
-                        })
-                        .location(loc!())
-                        .and_then(|inner| inner.location(loc!()))
-                        .map(|()| match &tracked.state.buffer {
-                            Some(BufferAssignment::New(buf)) => buf.metadata,
-                            _ => unreachable!("set_smithay_buffer sets BufferAssignment::New"),
-                        })
-                    };
+                    let res = compositor_utils::with_buffer_contents(&buffer, |_data, spec| {
+                        tracked.state.set_smithay_external_buffer(&spec)
+                    })
+                    .location(loc!())
+                    .and_then(|inner| inner.location(loc!()));
                     let metadata = match res {
                         Ok(metadata) => metadata,
                         Err(err) => {
@@ -870,13 +857,22 @@ pub fn commit_impl(
                         frame_callbacks,
                         frame_ready_at,
                     );
-                    match compositor_utils::with_buffer_contents(&buffer, |data, spec| {
-                        tracked
-                            .state
-                            .set_smithay_buffer(&spec, data, &mut state.compressor)
-                    }) {
-                        Ok(Ok(())) => {
+                    match compositor_utils::with_buffer_contents(
+                        &buffer,
+                        |data, spec| -> Result<_> {
+                            tracked
+                                .state
+                                .set_smithay_external_buffer(&spec)
+                                .location(loc!())?;
+                            Ok(Arc::new(filtering::filter_and_compress(
+                                data,
+                                &mut state.compressor,
+                            )))
+                        },
+                    ) {
+                        Ok(Ok(shards)) => {
                             tracked.set_committed_wl_buffer(Some(buffer));
+                            raw_buffer_to_send = Some(shards);
                             has_new_buffer = true;
                         },
                         Ok(Err(err)) => {
@@ -1020,8 +1016,8 @@ pub fn commit_impl(
         });
     }
 
-    // This needs to be a clone_without_buffer, the extra copy of the buffer
-    // data arc will cause a deadlock otherwise.
+    // Clone without `buffer` so bufferless commits do not advertise an
+    // external buffer without a corresponding `RawBuffer` message.
     let mut surface_state_to_send = tracked.state.clone_without_buffer();
     surface_state_to_send.buffer_delta = tracked.pending_buffer_delta.take();
     let icon_dirty = state
@@ -1050,16 +1046,16 @@ pub fn commit_impl(
         surface_state_to_send.buffer = Some(BufferAssignment::SinglePixel(spb));
         surface_state_to_send.damage = None;
     } else {
-        if has_new_buffer {
-            let raw_buffer_to_send = surface_state_to_send
-                .update_with_external_buffer(&tracked.state.buffer)
-                .location(loc!())?;
+        if let Some(shards) = raw_buffer_to_send {
+            surface_state_to_send
+                .buffer
+                .clone_from(&tracked.state.buffer);
             let frame_seq = state.session_mut().frame_backpressure.allocate_seq();
 
-            state.serializer.writer().send(SendType::RawBuffer {
-                frame_seq,
-                shards: raw_buffer_to_send,
-            });
+            state
+                .serializer
+                .writer()
+                .send(SendType::RawBuffer { frame_seq, shards });
         }
 
         let buffer_size = tracked

@@ -94,7 +94,7 @@ fn main() -> Result<()> {
         .insert_source(
             reader,
             move |event, _metadata, state: &mut WprsClientState| match event {
-                Event::Msg(msg) => state.handle_request(msg),
+                Event::Msg((_, msg)) => state.handle_request(msg),
                 Event::Closed => {
                     reader_loop_signal.stop();
                 },

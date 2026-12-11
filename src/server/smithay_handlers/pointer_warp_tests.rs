@@ -160,6 +160,7 @@ struct PointerWarpWireHarness {
     _event_loop: EventLoop<'static, WprsServerState>,
     state: WprsServerState,
     rx: crossbeam_channel::Receiver<SendType<Request>>,
+    conn_id: u64,
     conn: Option<Connection>,
     queue: Option<EventQueue<PointerWarpWireClientData>>,
     qh: QueueHandle<PointerWarpWireClientData>,
@@ -182,7 +183,7 @@ impl PointerWarpWireHarness {
     fn new(connected: bool) -> Self {
         let display: Display<WprsServerState> = Display::new().unwrap();
         let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-        let (serializer, rx) = Serializer::new_test();
+        let serializer = Serializer::new_test_server();
         let mut state = WprsServerState::new(
             display.handle(),
             event_loop.handle(),
@@ -192,16 +193,20 @@ impl PointerWarpWireHarness {
             false,
         )
         .unwrap();
-        if connected {
-            state.handle_event(RecvType::Connected);
-        }
+        let (conn_id, rx) = if connected {
+            let (conn_id, rx) = state.serializer.connect_test_client();
+            state.handle_event(conn_id, RecvType::Connected);
+            (conn_id, rx)
+        } else {
+            (0, crossbeam_channel::unbounded().1)
+        };
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         display
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(state.serializer.writer().into_inner())),
+                Arc::new(ClientState::new(state.serializer.writer())),
             )
             .unwrap();
 
@@ -215,6 +220,7 @@ impl PointerWarpWireHarness {
             _event_loop: event_loop,
             state,
             rx,
+            conn_id,
             conn: Some(conn),
             queue: Some(queue),
             qh,
@@ -232,9 +238,7 @@ impl PointerWarpWireHarness {
             .handle()
             .insert_client(
                 server_sock,
-                Arc::new(ClientState::new(
-                    self.state.serializer.writer().into_inner(),
-                )),
+                Arc::new(ClientState::new(self.state.serializer.writer())),
             )
             .unwrap();
         let conn = Connection::from_socket(client_sock).unwrap();
@@ -311,11 +315,16 @@ impl PointerWarpWireHarness {
     }
 
     fn disconnect_wprsc(&mut self) {
-        self.state.handle_event(RecvType::Disconnected);
+        let conn_id = self.conn_id;
+        self.state.serializer.disconnect_test_client(conn_id);
+        self.state.handle_event(conn_id, RecvType::Disconnected);
     }
 
     fn connect_wprsc(&mut self) {
-        self.state.handle_event(RecvType::Connected);
+        let (conn_id, rx) = self.state.serializer.connect_test_client();
+        self.conn_id = conn_id;
+        self.rx = rx;
+        self.state.handle_event(conn_id, RecvType::Connected);
     }
 
     fn drain_requests(&self) -> Vec<Request> {
@@ -330,25 +339,29 @@ impl PointerWarpWireHarness {
 }
 
 fn send_pointer_enter(h: &mut PointerWarpWireHarness, surface_id: WlSurfaceId, host_serial: u32) {
-    h.state
-        .handle_event(RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
             surface_id,
             position: Point { x: 10.0, y: 20.0 },
             kind: PointerEventKind::Enter {
                 serial: host_serial,
             },
-        }])));
+        }])),
+    );
 }
 
 fn send_pointer_leave(h: &mut PointerWarpWireHarness, surface_id: WlSurfaceId, host_serial: u32) {
-    h.state
-        .handle_event(RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+    h.state.handle_event(
+        h.conn_id,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
             surface_id,
             position: Point { x: 10.0, y: 20.0 },
             kind: PointerEventKind::Leave {
                 serial: host_serial,
             },
-        }])));
+        }])),
+    );
 }
 
 #[test]

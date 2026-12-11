@@ -51,7 +51,6 @@ use smithay::wayland::shm::BufferData as SmithayBufferData;
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferUserData as SmithaySinglePixelBuffer;
 use smithay::wayland::viewporter::ViewportCachedState;
 
-use crate::buffer_pointer::BufferPointer;
 use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::geometry::Point;
@@ -87,7 +86,6 @@ use crate::serialization::xdg_shell::WindowState;
 use crate::serialization::xdg_shell::XdgPopupState;
 use crate::serialization::xdg_shell::XdgPositioner;
 use crate::server::smithay_handlers::ClientState;
-use crate::sharding_compression::ShardingCompressor;
 
 /// Infallible conversion from a `smithay` / `wayland-server` value into a
 /// wire protocol value.
@@ -199,12 +197,6 @@ impl ClientSurfaceExt for ClientSurface {
 /// Server-side [`SurfaceState`] helpers bridging Smithay surfaces and buffers.
 pub trait SurfaceStateExt {
     fn from_surface(surface: &WlSurface, buffer: Option<BufferAssignment>) -> Result<SurfaceState>;
-    fn set_smithay_buffer(
-        &mut self,
-        metadata: &SmithayBufferData,
-        data: BufferPointer<u8>,
-        compressor: &mut ShardingCompressor,
-    ) -> Result<()>;
     fn set_smithay_external_buffer(
         &mut self,
         metadata: &SmithayBufferData,
@@ -218,16 +210,6 @@ impl SurfaceStateExt for SurfaceState {
             WlSurfaceId::from_surface(surface),
             buffer,
         ))
-    }
-
-    fn set_smithay_buffer(
-        &mut self,
-        metadata: &SmithayBufferData,
-        data: BufferPointer<u8>,
-        compressor: &mut ShardingCompressor,
-    ) -> Result<()> {
-        let metadata = BufferMetadata::try_from_smithay(metadata).location(loc!())?;
-        self.set_buffer(metadata, data, compressor)
     }
 
     fn set_smithay_external_buffer(
