@@ -91,8 +91,6 @@ use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::XdgSurface;
 use smithay_client_toolkit::shell::xdg::window::Window;
 use smithay_client_toolkit::shm::Shm;
-use smithay_client_toolkit::shm::slot::Buffer as SlotBuffer;
-use smithay_client_toolkit::shm::slot::SlotPool;
 
 use crate::client_utils::FrameDamage;
 use crate::client_utils::HostRegistryTeardown;
@@ -164,6 +162,7 @@ pub mod proto_conv;
 mod relative_pointer;
 pub mod server_handlers;
 pub mod session_lock;
+pub mod shm_pool;
 pub mod smithay_handlers;
 mod subsurface;
 mod system_bell;
@@ -213,6 +212,8 @@ use relative_pointer::HostRelativePointer;
 use relative_pointer::HostRelativePointerManager;
 use relative_pointer::RelativePointerFrameState;
 pub use session_lock::SessionLockMonitor;
+use shm_pool::ShmBuffer;
+use shm_pool::ShmSlotPool;
 use smithay_handlers::FractionalScaleData;
 use smithay_handlers::SubCompositorData;
 use subsurface::RemoteSubSurface;
@@ -1312,7 +1313,7 @@ pub struct WprsClientState {
         ClientKeyboardShortcutsInhibitState<SctkObjectId, HostKeyboardShortcutsInhibitor>,
     tablet: ClientTabletState,
     globals: WaylandGlobals,
-    pool: SlotPool,
+    pool: ShmSlotPool,
     input: InputState,
     selection: SelectionState,
     pub(crate) pipe_pump: PipePump<Self>,
@@ -1355,7 +1356,7 @@ impl WprsClientState {
 
         // size doesn't really matter, the pool will be automatically grown as
         // necessary.
-        let pool = SlotPool::new(3840 * 2160, &globals.shm_state)
+        let pool = ShmSlotPool::new(3840 * 2160, &globals.shm_state)
             .context(loc!(), "failed to create pool")?;
 
         let mut state = Self {
@@ -3301,7 +3302,7 @@ impl Drop for SinglePixelWlBuffer {
 
 #[derive(Debug)]
 pub(crate) struct SinglePixelShmBuffer {
-    shm_buffer: SlotBuffer,
+    shm_buffer: ShmBuffer,
     bgra: [u8; 4],
     format: BufferFormat,
 }
@@ -3353,12 +3354,12 @@ pub enum RemoteBufferState {
 #[derive(Debug)]
 pub struct RemoteBuffer {
     pub metadata: BufferMetadata,
-    pub active_buffer: SlotBuffer,
+    pub active_buffer: ShmBuffer,
     pub state: RemoteBufferState,
 }
 
 impl RemoteBuffer {
-    pub fn new(metadata: BufferMetadata, pool: &mut SlotPool) -> Result<Self> {
+    pub fn new(metadata: BufferMetadata, pool: &mut ShmSlotPool) -> Result<Self> {
         metadata.validate().location(loc!())?;
         let active_buffer = pool
             .create_buffer(
@@ -3367,8 +3368,7 @@ impl RemoteBuffer {
                 metadata.stride,
                 metadata.format.into_sctk(),
             )
-            .location(loc!())?
-            .0;
+            .location(loc!())?;
 
         Ok(Self {
             metadata,
@@ -3378,14 +3378,14 @@ impl RemoteBuffer {
     }
 
     #[instrument(skip_all, level = "debug")]
-    fn canvas<'a>(&mut self, pool: &'a mut SlotPool) -> Result<&'a mut [u8]> {
-        if pool.canvas(&self.active_buffer).is_some() {
+    fn canvas<'a>(&mut self, pool: &'a mut ShmSlotPool) -> Result<&'a mut [u8]> {
+        if pool.is_released(&self.active_buffer) {
             return pool.canvas(&self.active_buffer).location(loc!());
         }
         // This should be rare, but if the compositor has not released the
         // previous buffer, allocate a fresh double-buffered slot.
         debug!("creating new buffer");
-        let (active_buffer, canvas) = pool
+        self.active_buffer = pool
             .create_buffer(
                 self.metadata.width,
                 self.metadata.height,
@@ -3393,8 +3393,7 @@ impl RemoteBuffer {
                 self.metadata.format.into_sctk(),
             )
             .location(loc!())?;
-        self.active_buffer = active_buffer;
-        Ok(canvas)
+        pool.canvas(&self.active_buffer).location(loc!())
     }
 }
 
@@ -3698,7 +3697,7 @@ impl RemoteSurface {
     pub(crate) fn prepare_buffer<'a>(
         &mut self,
         metadata: BufferMetadata,
-        pool: &'a mut SlotPool,
+        pool: &'a mut ShmSlotPool,
     ) -> Result<&'a mut [u8]> {
         metadata.validate().location(loc!())?;
         let buffer = match &mut self.buffer {
@@ -3755,7 +3754,7 @@ impl RemoteSurface {
         spb: SinglePixelBuffer,
         single_pixel_manager: Option<&WpSinglePixelBufferManagerV1>,
         qh: &QueueHandle<WprsClientState>,
-        pool: &mut SlotPool,
+        pool: &mut ShmSlotPool,
     ) -> Result<()> {
         self.buffer = None;
         self.frame_damage = FrameDamage::Empty;
@@ -3794,10 +3793,12 @@ impl RemoteSurface {
             return Ok(());
         }
         self.single_pixel_buffer = None;
-        let (shm_buffer, canvas) = pool
+        let shm_buffer = pool
             .create_buffer(1, 1, 4, format.into_sctk())
             .location(loc!())?;
-        canvas[..4].copy_from_slice(&bgra);
+        pool.canvas(&shm_buffer)
+            .expect("newly created buffer must be released")[..4]
+            .copy_from_slice(&bgra);
         self.single_pixel_buffer = Some(SinglePixelSurfaceBuffer {
             backing: SinglePixelBacking::Shm(SinglePixelShmBuffer {
                 shm_buffer,
@@ -3815,7 +3816,7 @@ impl RemoteSurface {
         new_buffer: Option<BufferAssignment>,
         single_pixel_manager: Option<&WpSinglePixelBufferManagerV1>,
         qh: &QueueHandle<WprsClientState>,
-        pool: &mut SlotPool,
+        pool: &mut ShmSlotPool,
     ) -> Result<Option<bool>> {
         match new_buffer {
             Some(BufferAssignment::New(metadata)) => {

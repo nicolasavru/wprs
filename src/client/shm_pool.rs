@@ -1,0 +1,565 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Thin `wl_shm_pool` slot allocator built on SCTK's [`RawPool`] exposing safe
+//! simultaneous read/write slices (`(&[u8], &mut [u8])`) to disjoint buffers in
+//! the same pool for zero-bounce swapchain copies.
+
+use std::fmt;
+use std::io;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::io::OwnedFd;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::sync::Weak;
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::Ordering;
+
+use smithay_client_toolkit::globals::ProvidesBoundGlobal;
+use smithay_client_toolkit::reexports::client::Proxy;
+use smithay_client_toolkit::reexports::client::backend::Backend;
+use smithay_client_toolkit::reexports::client::backend::ObjectData;
+use smithay_client_toolkit::reexports::client::backend::ObjectId;
+use smithay_client_toolkit::reexports::client::backend::protocol::Message;
+use smithay_client_toolkit::reexports::client::backend::protocol::same_interface;
+use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
+use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+use smithay_client_toolkit::reexports::client::protocol::wl_surface;
+use smithay_client_toolkit::shm::CreatePoolError;
+use smithay_client_toolkit::shm::raw::RawPool;
+use tracing::debug;
+
+/// Byte alignment for every allocated slot inside the `wl_shm_pool`, ensuring
+/// 64-byte cache-line and SIMD streaming-store alignment.
+const SLOT_ALIGN: usize = 64;
+
+/// Maximum `wl_shm_pool` byte length representable in the Wayland protocol's
+/// signed `i32` `offset` / `size` arguments.
+const MAX_POOL_LEN: usize = i32::MAX as usize;
+
+#[derive(Debug)]
+pub enum CreateBufferError {
+    Io(io::Error),
+    InvalidDimensions {
+        width: i32,
+        height: i32,
+        stride: i32,
+    },
+    PoolSizeOverflow,
+}
+
+impl fmt::Display for CreateBufferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => err.fmt(f),
+            Self::InvalidDimensions {
+                width,
+                height,
+                stride,
+            } => write!(
+                f,
+                "invalid wl_shm buffer dimensions: {width}x{height} stride={stride}"
+            ),
+            Self::PoolSizeOverflow => {
+                write!(f, "wl_shm_pool size exceeds protocol i32::MAX limit")
+            },
+        }
+    }
+}
+
+impl std::error::Error for CreateBufferError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::InvalidDimensions { .. } | Self::PoolSizeOverflow => None,
+        }
+    }
+}
+
+impl From<io::Error> for CreateBufferError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum ActivateBufferError {
+    AlreadyActive,
+}
+
+impl fmt::Display for ActivateBufferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyActive => write!(f, "wl_shm buffer is already active"),
+        }
+    }
+}
+
+impl std::error::Error for ActivateBufferError {}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+struct FreelistEntry {
+    offset: usize,
+    len: usize,
+}
+
+/// Sorted, non-empty, maximally coalesced free-space list over a `wl_shm_pool`.
+#[derive(Debug)]
+struct FreeList {
+    entries: Vec<FreelistEntry>,
+}
+
+impl FreeList {
+    fn new(initial_len: usize) -> Self {
+        let entries = if initial_len > 0 {
+            vec![FreelistEntry {
+                offset: 0,
+                len: initial_len,
+            }]
+        } else {
+            Vec::new()
+        };
+        Self { entries }
+    }
+
+    fn align_slot_len(len: usize) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        let aligned = len.checked_add(SLOT_ALIGN - 1)? & !(SLOT_ALIGN - 1);
+        (aligned <= MAX_POOL_LEN).then_some(aligned)
+    }
+
+    fn alloc_from_existing(&mut self, size: usize) -> Option<usize> {
+        let idx = self.entries.iter().position(|e| e.len >= size)?;
+        let rv = self.entries[idx].offset;
+        if self.entries[idx].len == size {
+            self.entries.remove(idx);
+        } else {
+            self.entries[idx].offset += size;
+            self.entries[idx].len -= size;
+        }
+        Some(rv)
+    }
+
+    /// Computes `(alloc_offset, target_pool_len, pop_tail)` for growing a pool
+    /// of `pool_len` bytes to satisfy `size` without mutating `self`.
+    fn plan_growth(&self, pool_len: usize, size: usize) -> Option<(usize, usize, bool)> {
+        let (rv, pop_tail) = match self.entries.last() {
+            Some(last) if last.offset + last.len == pool_len => (last.offset, true),
+            _ => (pool_len, false),
+        };
+        let needed = rv.checked_add(size)?;
+        if needed > MAX_POOL_LEN {
+            return None;
+        }
+        let doubled = pool_len.saturating_mul(2).min(MAX_POOL_LEN);
+        let target = needed.max(doubled);
+        Some((rv, target, pop_tail))
+    }
+
+    fn commit_growth(
+        &mut self,
+        alloc_offset: usize,
+        size: usize,
+        new_pool_len: usize,
+        pop_tail: bool,
+    ) {
+        if pop_tail {
+            self.entries.pop();
+        }
+        let end = alloc_offset + size;
+        if new_pool_len > end {
+            self.entries.push(FreelistEntry {
+                offset: end,
+                len: new_pool_len - end,
+            });
+        }
+    }
+
+    fn free(&mut self, offset: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let idx = self.entries.partition_point(|e| e.offset < offset);
+        let merge_left =
+            idx > 0 && self.entries[idx - 1].offset + self.entries[idx - 1].len == offset;
+        let merge_right = idx < self.entries.len() && offset + len == self.entries[idx].offset;
+        match (merge_left, merge_right) {
+            (true, true) => {
+                let right_len = self.entries[idx].len;
+                self.entries[idx - 1].len += len + right_len;
+                self.entries.remove(idx);
+            },
+            (true, false) => {
+                self.entries[idx - 1].len += len;
+            },
+            (false, true) => {
+                self.entries[idx].offset = offset;
+                self.entries[idx].len += len;
+            },
+            (false, false) => {
+                self.entries.insert(idx, FreelistEntry { offset, len });
+            },
+        }
+    }
+}
+
+/// Safe `split_at_mut` projection returning simultaneous read-only `src` and
+/// mutable `dst` slices into `mmap` when `[src_off..src_off+src_len)` and
+/// `[dst_off..dst_off+dst_len)` are in-bounds and non-overlapping.
+fn disjoint_subranges(
+    mmap: &mut [u8],
+    src_off: usize,
+    src_len: usize,
+    dst_off: usize,
+    dst_len: usize,
+) -> Option<(&[u8], &mut [u8])> {
+    let src_end = src_off.checked_add(src_len)?;
+    let dst_end = dst_off.checked_add(dst_len)?;
+    if src_end > mmap.len() || dst_end > mmap.len() {
+        return None;
+    }
+    if src_end <= dst_off {
+        let (left, right) = mmap.split_at_mut(dst_off);
+        Some((&left[src_off..src_end], &mut right[..dst_len]))
+    } else if dst_end <= src_off {
+        let (left, right) = mmap.split_at_mut(src_off);
+        Some((&right[..src_len], &mut left[dst_off..dst_end]))
+    } else {
+        None
+    }
+}
+
+/// `wl_buffer` `ObjectData` tracking 1:1 slot ownership and atomic lifecycle.
+#[derive(Debug)]
+struct BufferData {
+    free_list: Weak<Mutex<FreeList>>,
+    offset: usize,
+    slot_len: usize,
+    state: AtomicU8,
+}
+
+impl BufferData {
+    /// Held by the compositor; transitions to `INACTIVE` on `wl_buffer.release`
+    /// or `DESTROY_ON_RELEASE` on `ShmBuffer::drop`.
+    const ACTIVE: u8 = 0;
+
+    /// Released by the compositor and writable by the client.
+    const INACTIVE: u8 = 1;
+
+    /// `ShmBuffer` was dropped while held by the compositor; transitions to
+    /// `DEAD` (sending `wl_buffer.destroy` and freeing the slot) on release.
+    const DESTROY_ON_RELEASE: u8 = 2;
+
+    /// `wl_buffer` has been destroyed and the slot returned to `free_list`.
+    const DEAD: u8 = 3;
+
+    const RELEASE_SET: u8 = 1;
+    const DESTROY_SET: u8 = 2;
+
+    fn new(free_list: Weak<Mutex<FreeList>>, offset: usize, slot_len: usize) -> Self {
+        Self {
+            free_list,
+            offset,
+            slot_len,
+            state: AtomicU8::new(Self::INACTIVE),
+        }
+    }
+
+    fn is_released(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::INACTIVE
+    }
+
+    fn activate(&self) -> Result<(), ActivateBufferError> {
+        match self.state.compare_exchange(
+            Self::INACTIVE,
+            Self::ACTIVE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            Err(Self::ACTIVE) => Err(ActivateBufferError::AlreadyActive),
+            Err(other) => unreachable!("invalid BufferData state {other}"),
+        }
+    }
+
+    fn free_slot(&self) {
+        if let Some(free_list) = self.free_list.upgrade() {
+            free_list
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .free(self.offset, self.slot_len);
+        }
+    }
+
+    fn handle_drop(&self, send_destroy: impl FnOnce()) {
+        match self.state.fetch_or(Self::DESTROY_SET, Ordering::AcqRel) {
+            Self::ACTIVE => {
+                // Server is still reading this buffer; `handle_release` (or
+                // `BufferData::drop` on disconnect) will destroy and free it.
+            },
+            Self::INACTIVE => {
+                send_destroy();
+                self.free_slot();
+            },
+            other => unreachable!("invalid BufferData state {other} on ShmBuffer::drop"),
+        }
+    }
+
+    fn handle_release(&self, send_destroy: impl FnOnce()) {
+        match self.state.fetch_or(Self::RELEASE_SET, Ordering::AcqRel) {
+            Self::ACTIVE => {},
+            Self::INACTIVE => {
+                debug!("unexpected wl_buffer::release on an inactive buffer");
+            },
+            Self::DESTROY_ON_RELEASE => {
+                send_destroy();
+                self.free_slot();
+            },
+            Self::DEAD => {},
+            other => unreachable!("invalid BufferData state {other} on wl_buffer::release"),
+        }
+    }
+}
+
+impl ObjectData for BufferData {
+    fn event(
+        self: Arc<Self>,
+        handle: &Backend,
+        msg: Message<ObjectId, OwnedFd>,
+    ) -> Option<Arc<dyn ObjectData>> {
+        assert!(same_interface(
+            msg.sender_id.interface(),
+            wl_buffer::WlBuffer::interface(),
+        ));
+        assert_eq!(msg.opcode, 0);
+
+        self.handle_release(|| {
+            // `wl_buffer.destroy` shares opcode 0 and empty args with `wl_buffer.release`.
+            if let Err(err) = handle.send_request(msg.map_fd(|fd| fd.as_raw_fd()), None, None) {
+                debug!("deferred wl_buffer.destroy failed: {err:?}");
+            }
+        });
+
+        None
+    }
+
+    fn destroyed(&self, _: ObjectId) {}
+}
+
+impl Drop for BufferData {
+    fn drop(&mut self) {
+        if *self.state.get_mut() != Self::DEAD {
+            self.free_slot();
+        }
+    }
+}
+
+/// Owned `wl_buffer` backed by a 64-byte-aligned slot inside a [`ShmSlotPool`].
+///
+/// Dropping an inactive buffer destroys the `wl_buffer` and returns its slot
+/// immediately; dropping an active buffer defers both until the compositor
+/// sends `wl_buffer.release` (or the Wayland connection closes).
+#[derive(Debug)]
+pub struct ShmBuffer {
+    buffer: wl_buffer::WlBuffer,
+    height: i32,
+    stride: i32,
+    data: Arc<BufferData>,
+}
+
+impl ShmBuffer {
+    /// Marks the buffer active and attaches it to `surface` at `(0, 0)`.
+    pub fn attach_to(&self, surface: &wl_surface::WlSurface) -> Result<(), ActivateBufferError> {
+        self.activate()?;
+        surface.attach(Some(&self.buffer), 0, 0);
+        Ok(())
+    }
+
+    /// Manually marks the buffer active before attaching it to a surface.
+    pub fn activate(&self) -> Result<(), ActivateBufferError> {
+        self.data.activate()
+    }
+
+    /// Returns `true` if the compositor has released (or never held) this buffer.
+    pub fn is_released(&self) -> bool {
+        self.data.is_released()
+    }
+
+    pub fn wl_buffer(&self) -> &wl_buffer::WlBuffer {
+        &self.buffer
+    }
+
+    pub fn stride(&self) -> i32 {
+        self.stride
+    }
+
+    pub fn byte_len(&self) -> usize {
+        (self.height as usize) * (self.stride as usize)
+    }
+}
+
+impl Drop for ShmBuffer {
+    fn drop(&mut self) {
+        self.data.handle_drop(|| self.buffer.destroy());
+    }
+}
+
+/// Shared-memory pool wrapping SCTK's [`RawPool`] with a coalescing 64-byte
+/// aligned slot allocator and safe disjoint `(&[u8], &mut [u8])` slice access.
+#[derive(Debug)]
+pub struct ShmSlotPool {
+    inner: RawPool,
+    free_list: Arc<Mutex<FreeList>>,
+}
+
+impl ShmSlotPool {
+    pub fn new(
+        len: usize,
+        shm: &impl ProvidesBoundGlobal<wl_shm::WlShm, 1>,
+    ) -> Result<Self, CreatePoolError> {
+        let inner = RawPool::new(len, shm)?;
+        let free_list = Arc::new(Mutex::new(FreeList::new(inner.len())));
+        Ok(Self { inner, free_list })
+    }
+
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn owns_buffer(&self, buf: &ShmBuffer) -> bool {
+        std::ptr::eq(
+            Weak::as_ptr(&buf.data.free_list),
+            Arc::as_ptr(&self.free_list),
+        )
+    }
+
+    fn alloc(&mut self, aligned_size: usize) -> Result<usize, CreateBufferError> {
+        let mut free = self
+            .free_list
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(offset) = free.alloc_from_existing(aligned_size) {
+            return Ok(offset);
+        }
+        let (rv, target, pop_tail) = free
+            .plan_growth(self.inner.len(), aligned_size)
+            .ok_or(CreateBufferError::PoolSizeOverflow)?;
+        self.inner.resize(target)?;
+        free.commit_growth(rv, aligned_size, self.inner.len(), pop_tail);
+        Ok(rv)
+    }
+
+    /// Allocates a new 64-byte-aligned slot and creates a `wl_buffer` backed by it.
+    pub fn create_buffer(
+        &mut self,
+        width: i32,
+        height: i32,
+        stride: i32,
+        format: wl_shm::Format,
+    ) -> Result<ShmBuffer, CreateBufferError> {
+        if width <= 0 || height <= 0 || stride <= 0 {
+            return Err(CreateBufferError::InvalidDimensions {
+                width,
+                height,
+                stride,
+            });
+        }
+        let byte_len = (height as usize)
+            .checked_mul(stride as usize)
+            .ok_or(CreateBufferError::PoolSizeOverflow)?;
+        let slot_len =
+            FreeList::align_slot_len(byte_len).ok_or(CreateBufferError::PoolSizeOverflow)?;
+        let offset = self.alloc(slot_len)?;
+        let offset_i32 = i32::try_from(offset).expect("alloc bounds pool to i32::MAX");
+        let data = Arc::new(BufferData::new(
+            Arc::downgrade(&self.free_list),
+            offset,
+            slot_len,
+        ));
+        let buffer = self.inner.create_buffer_raw(
+            offset_i32,
+            width,
+            height,
+            stride,
+            format,
+            Arc::clone(&data) as Arc<dyn ObjectData>,
+        );
+        Ok(ShmBuffer {
+            buffer,
+            height,
+            stride,
+            data,
+        })
+    }
+
+    /// Returns `true` if `buf` belongs to this pool and is currently released.
+    pub fn is_released(&self, buf: &ShmBuffer) -> bool {
+        self.owns_buffer(buf) && buf.is_released()
+    }
+
+    /// Returns a writable pixel slice for `buf` if it belongs to this pool and
+    /// is not currently held by the compositor.
+    pub fn canvas(&mut self, buf: &ShmBuffer) -> Option<&mut [u8]> {
+        if !self.is_released(buf) {
+            return None;
+        }
+        let end = buf.data.offset.checked_add(buf.byte_len())?;
+        self.inner.mmap().get_mut(buf.data.offset..end)
+    }
+
+    /// Returns simultaneous read-only `src` and mutable `dst` pixel slices into
+    /// this pool for zero-bounce cross-slot copies.
+    ///
+    /// `src` may still be active (held read-only by the compositor); `dst` must
+    /// be released, distinct from `src`, and non-overlapping in pool memory.
+    pub fn disjoint_buffer_slices(
+        &mut self,
+        src: &ShmBuffer,
+        dst: &ShmBuffer,
+    ) -> Option<(&[u8], &mut [u8])> {
+        if !self.owns_buffer(src)
+            || !self.owns_buffer(dst)
+            || Arc::ptr_eq(&src.data, &dst.data)
+            || !dst.is_released()
+        {
+            return None;
+        }
+        disjoint_subranges(
+            self.inner.mmap(),
+            src.data.offset,
+            src.byte_len(),
+            dst.data.offset,
+            dst.byte_len(),
+        )
+    }
+
+    /// Returns a read-only pixel slice for `buf` (regardless of active state)
+    /// when `buf` belongs to this pool.
+    #[cfg(test)]
+    pub(crate) fn raw_data(&mut self, buf: &ShmBuffer) -> Option<&[u8]> {
+        if !self.owns_buffer(buf) {
+            return None;
+        }
+        let end = buf.data.offset.checked_add(buf.byte_len())?;
+        self.inner.mmap().get(buf.data.offset..end)
+    }
+}
+
+#[cfg(test)]
+#[path = "shm_pool_tests.rs"]
+mod tests;
