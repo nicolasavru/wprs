@@ -3117,3 +3117,83 @@ fn test_server_negotiates_supported_video_codecs_across_reconnects() {
     );
     assert!(!state.peer_supports_av1());
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_server_emits_systemd_status_on_connect_disconnect_and_stall() {
+    use std::os::unix::net::UnixDatagram;
+
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::wayland_server::Display;
+
+    use crate::serialization::RecvType;
+    use crate::systemd;
+
+    let notify_path = std::env::temp_dir().join(format!(
+        "wprs-server-status-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let receiver = UnixDatagram::bind(&notify_path).unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let recv_status = || {
+        let mut buf = [0u8; 256];
+        let n = receiver.recv(&mut buf).unwrap();
+        String::from_utf8(buf[..n].to_vec()).unwrap()
+    };
+
+    let display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let (conn1, _rx1) = serializer.connect_test_client();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    let notifier = SystemdNotifier::try_new(notify_path.as_os_str(), None).unwrap();
+    state.set_systemd_notifier(notifier);
+
+    // Connect emits attached status without a spurious detached message.
+    state.handle_event(conn1, RecvType::Connected);
+    assert_eq!(
+        recv_status(),
+        format!("STATUS={}", systemd::STATUS_ATTACHED)
+    );
+
+    // Clean disconnect emits detached status.
+    state.serializer.disconnect_test_client(conn1);
+    state.handle_event(conn1, RecvType::Disconnected);
+    assert_eq!(
+        recv_status(),
+        format!("STATUS={}", systemd::STATUS_DETACHED)
+    );
+
+    // Stall timeout also emits detached status.
+    let (conn2, _rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn2, RecvType::Connected);
+    assert_eq!(
+        recv_status(),
+        format!("STATUS={}", systemd::STATUS_ATTACHED)
+    );
+    assert!(
+        state
+            .check_client_stall(Instant::now() + constants::STALL_TIMEOUT + Duration::from_secs(1))
+    );
+    assert_eq!(
+        recv_status(),
+        format!("STATUS={}", systemd::STATUS_DETACHED)
+    );
+
+    drop(receiver);
+    _ = std::fs::remove_file(&notify_path);
+}

@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::env;
 use std::fs;
+use std::os::fd::RawFd;
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -24,6 +27,8 @@ use smithay::reexports::calloop::Mode;
 use smithay::reexports::calloop::PostAction;
 use smithay::reexports::calloop::channel::Event;
 use smithay::reexports::calloop::generic::Generic;
+use smithay::reexports::calloop::timer::TimeoutAction;
+use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::wayland_server::Display;
 use smithay::wayland::socket::ListeningSocketSource;
 use wprs::args;
@@ -37,6 +42,9 @@ use wprs::serialization::Serializer;
 use wprs::serialization::ServerOptions;
 use wprs::server::WprsServerState;
 use wprs::server::smithay_handlers::ClientState;
+use wprs::systemd;
+use wprs::systemd::InheritedSocketSource;
+use wprs::systemd::TerminationSignalSource;
 use wprs::utils;
 
 fn xwayland_display() -> impl Parser<Option<u32>> {
@@ -82,6 +90,8 @@ wprs::define_bin_config! {
     common_vis = ,
     fields = {
         wayland_display: String = "wprs-0".to_string() => args::wayland_display(),
+        #[serde(skip_serializing)]
+        wayland_fd: Option<RawFd> = None => args::wayland_fd(),
         socket: PathBuf = args::default_socket_path() => args::socket(),
         framerate: FramerateSetting = FramerateSetting::default() => args::framerate(),
         adaptive_hybrid: AdaptiveHybridConfig = AdaptiveHybridConfig::default() => bpaf::pure(None),
@@ -96,23 +106,46 @@ wprs::define_bin_config! {
     }
 }
 
+#[instrument(skip(inherited_listener, display, state, event_loop), level = "debug")]
 fn init_wayland_listener(
     wayland_display: &str,
+    inherited_listener: Option<UnixListener>,
     mut display: Display<WprsServerState>,
     state: &mut WprsServerState,
     event_loop: &EventLoop<WprsServerState>,
 ) -> Result<()> {
-    let listening_socket = ListeningSocketSource::with_name(wayland_display).location(loc!())?;
     let writer = state.serializer.writer();
     let mut dh = display.handle();
 
-    event_loop
-        .handle()
-        .insert_source(listening_socket, move |stream, _, _| {
-            dh.insert_client(stream, Arc::new(ClientState::new(writer.clone())))
-                .unwrap();
-        })
-        .location(loc!())?;
+    match inherited_listener {
+        Some(listener) => {
+            let listening_socket = InheritedSocketSource::new(listener).location(loc!())?;
+            event_loop
+                .handle()
+                .insert_source(listening_socket, move |stream, _, _| {
+                    if let Err(err) =
+                        dh.insert_client(stream, Arc::new(ClientState::new(writer.clone())))
+                    {
+                        warn!("Failed to insert Wayland client from inherited socket: {err}");
+                    }
+                })
+                .location(loc!())?;
+        },
+        None => {
+            let listening_socket =
+                ListeningSocketSource::with_name(wayland_display).location(loc!())?;
+            event_loop
+                .handle()
+                .insert_source(listening_socket, move |stream, _, _| {
+                    if let Err(err) =
+                        dh.insert_client(stream, Arc::new(ClientState::new(writer.clone())))
+                    {
+                        warn!("Failed to insert Wayland client: {err}");
+                    }
+                })
+                .location(loc!())?;
+        },
+    }
 
     event_loop
         .handle()
@@ -161,6 +194,7 @@ fn start_xwayland(config: &WprsdConfig) {
     let Some(mut cmd) = build_xwayland_command(config) else {
         return;
     };
+    systemd::scrub_child_command_env(&mut cmd);
     let backend = config.xwayland;
     let mut child = cmd
         .spawn()
@@ -175,21 +209,77 @@ fn start_xwayland(config: &WprsdConfig) {
 
 #[allow(clippy::missing_panics_doc)]
 pub fn main() -> Result<()> {
-    let config = args::init_config::<WprsdConfig, OptionalWprsdConfig>().location(loc!())?;
+    let mut config = args::init_config::<WprsdConfig, OptionalWprsdConfig>().location(loc!())?;
     config.adaptive_hybrid.validate().location(loc!())?;
     config.video_mode.validate().location(loc!())?;
+
+    #[cfg(not(feature = "tracy"))]
+    // SAFETY:
+    // Operation: `systemd::take_systemd_env()`.
+    // Contract from `take_systemd_env`: no other threads may exist or
+    // concurrently access the process environment while systemd variables are
+    // scrubbed via `std::env::remove_var`.
+    // Evidence: `tracy` is disabled in this build (so no C++ constructor
+    // threads exist), and `main()` has not yet spawned any threads.
+    let systemd_env = unsafe { systemd::take_systemd_env() };
+    #[cfg(feature = "tracy")]
+    // `tracy-client-sys` spawns C++ background threads in `init_priority`
+    // constructors before `main()` starts, so calling `env::remove_var` here
+    // would race with Tracy's `getenv` calls; capture read-only and scrub child
+    // environments explicitly in `start_xwayland`.
+    let systemd_env = systemd::capture_systemd_env();
+
     config.init_logging().location(loc!())?;
     utils::exit_on_thread_panic();
 
-    fs::create_dir_all(config.socket.parent().location(loc!())?).location(loc!())?;
-    let mut serializer = Serializer::new_server_with_options(
-        &config.socket,
-        ServerOptions {
-            allow_force_disconnect: config.allow_force_disconnect,
+    let termination_signals = TerminationSignalSource::install().location(loc!())?;
+
+    // SAFETY:
+    // Operation: `systemd::activate_from_env(&systemd_env, config.wayland_fd)`.
+    // Contract from `activate_from_env`: any inherited fds referenced by
+    // `LISTEN_FDS` or `--wayland-fd` must not be owned or concurrently closed
+    // by any other code in this process.
+    // Evidence: `wprsd` has not adopted or exposed any inherited fds above;
+    // ownership of any validated fds transfers exclusively into `activation`.
+    let activation =
+        unsafe { systemd::activate_from_env(&systemd_env, config.wayland_fd) }.location(loc!())?;
+
+    let server_options = ServerOptions {
+        allow_force_disconnect: config.allow_force_disconnect,
+    };
+    let mut serializer = match activation.transport_listener {
+        Some(transport) => {
+            info!(
+                path = ?transport.bound_path,
+                "Adopted socket-activated wprsd transport listener.",
+            );
+            Serializer::new_server_from_listener(transport.listener, server_options)
+                .location(loc!())?
         },
-    )
-    .location(loc!())?;
+        None => {
+            fs::create_dir_all(config.socket.parent().location(loc!())?).location(loc!())?;
+            Serializer::new_server_with_options(&config.socket, server_options).location(loc!())?
+        },
+    };
     let reader = serializer.reader().location(loc!())?;
+
+    let inherited_wayland_listener = match activation.wayland_listener {
+        Some(wayland) => {
+            let runtime_dir = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+            config.wayland_display = systemd::derive_wayland_display(
+                wayland.bound_path.as_deref(),
+                runtime_dir.as_deref(),
+                &config.wayland_display,
+            );
+            info!(
+                path = ?wayland.bound_path,
+                wayland_display = %config.wayland_display,
+                "Adopted inherited Wayland display listener.",
+            );
+            Some(wayland.listener)
+        },
+        None => None,
+    };
 
     let mut event_loop = EventLoop::try_new().location(loc!())?;
     let display: Display<WprsServerState> = Display::new().location(loc!())?;
@@ -206,6 +296,7 @@ pub fn main() -> Result<()> {
         config.kde_server_side_decorations,
     )
     .location(loc!())?;
+    state.set_systemd_notifier(activation.notifier.clone());
     state.set_framerate_setting(config.framerate);
     state
         .set_adaptive_hybrid_config(config.adaptive_hybrid.clone())
@@ -214,8 +305,38 @@ pub fn main() -> Result<()> {
         .set_video_mode_config(config.video_mode.clone())
         .location(loc!())?;
 
-    init_wayland_listener(&config.wayland_display, display, &mut state, &event_loop)
+    let stop_signal = event_loop.get_signal();
+    let stop_notifier = activation.notifier.clone();
+    event_loop
+        .handle()
+        .insert_source(termination_signals, move |signal, _metadata, _state| {
+            info!(?signal, "Received termination signal; shutting down wprsd.",);
+            stop_notifier.notify_stopping();
+            stop_signal.stop();
+        })
         .location(loc!())?;
+
+    if let Some(interval) = activation.notifier.watchdog_interval() {
+        let watchdog_notifier = activation.notifier.clone();
+        event_loop
+            .handle()
+            .insert_source(Timer::from_duration(interval), move |_, _, _| {
+                watchdog_notifier.notify_watchdog();
+                TimeoutAction::ToDuration(interval)
+            })
+            .map_err(|err| anyhow!("{err}"))
+            .location(loc!())?;
+        info!(?interval, "Registered systemd watchdog keepalive timer.");
+    }
+
+    init_wayland_listener(
+        &config.wayland_display,
+        inherited_wayland_listener,
+        display,
+        &mut state,
+        &event_loop,
+    )
+    .location(loc!())?;
 
     start_xwayland(&config);
 
@@ -230,11 +351,18 @@ pub fn main() -> Result<()> {
             }
         }).unwrap();
 
+    activation.notifier.notify_ready(systemd::STATUS_DETACHED);
+
     event_loop
         .run(None, &mut state, move |state| {
             state.dh.flush_clients().unwrap();
         })
         .location(loc!())?;
+
+    // Drop the calloop loop (owning the Wayland listener, display, and reader
+    // channel) before tearing down `WprsServerState` and its `Serializer`.
+    drop(event_loop);
+    drop(state);
 
     Ok(())
 }

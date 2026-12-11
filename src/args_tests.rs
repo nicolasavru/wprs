@@ -694,3 +694,24 @@ fn test_force_and_allow_force_disconnect_cli_parsing() {
             .is_err()
     );
 }
+
+#[test]
+fn test_wayland_fd_cli_parsing() {
+    let empty: &[&str] = &[];
+    let fd_opts = wayland_fd().to_options();
+    assert_eq!(fd_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        fd_opts.run_inner(&["--wayland-fd", "3"][..]).unwrap(),
+        Some(Some(3))
+    );
+    assert_eq!(
+        fd_opts.run_inner(&["--wayland-fd", "42"][..]).unwrap(),
+        Some(Some(42))
+    );
+    for bad in ["-1", "0", "1", "2", "abc", ""] {
+        assert!(
+            fd_opts.run_inner(&["--wayland-fd", bad][..]).is_err(),
+            "expected error for --wayland-fd {bad:?}"
+        );
+    }
+}

@@ -14767,3 +14767,584 @@ fn e2e_no_force_and_server_policy_reject_second_client_without_disrupting_active
         );
     }
 }
+
+#[cfg(not(miri))]
+struct ChildGuard {
+    child: Option<std::process::Child>,
+}
+
+#[cfg(not(miri))]
+impl ChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child
+            .as_ref()
+            .expect("ChildGuard child already waited.")
+            .id()
+    }
+
+    fn send_sigterm_and_wait(&mut self) -> std::process::ExitStatus {
+        let mut child = self.child.take().expect("ChildGuard child already waited.");
+        let pid = child.id() as nix::libc::pid_t;
+        // SAFETY: `pid` is a live child PID owned by this `ChildGuard`, and
+        // `libc::kill` is a standard POSIX syscall taking an integer PID and
+        // signal constant.
+        let rc = unsafe { nix::libc::kill(pid, nix::libc::SIGTERM) };
+        assert_eq!(
+            rc,
+            0,
+            "Failed to send SIGTERM to wprsd (pid {pid}): {}",
+            std::io::Error::last_os_error()
+        );
+        let deadline = Instant::now() + DEFAULT_TIMEOUT;
+        loop {
+            if let Some(status) = child.try_wait().expect("Failed waiting on wprsd child.") {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Timed out waiting for wprsd (pid {pid}) to exit after SIGTERM."
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[cfg(not(miri))]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(not(miri))]
+struct SystemdTempDir {
+    path: std::path::PathBuf,
+}
+
+#[cfg(not(miri))]
+impl SystemdTempDir {
+    fn new(tag: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicU64;
+
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        loop {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("wprs-sd-e2e-{pid}-{id}-{tag}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    // Explicit 0o700 so a concurrent `bind_user_socket` `umask(0o177)`
+                    // window in parallel test threads can never leave this dir non-traversable.
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                        .expect("Failed to chmod temp E2E dir.");
+                    return Self { path };
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("Failed to create temp dir {}: {err}", path.display()),
+            }
+        }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[cfg(not(miri))]
+impl Drop for SystemdTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(not(miri))]
+fn wait_for_notify_datagram(
+    notify_rx: &std::os::unix::net::UnixDatagram,
+    seen: &mut Vec<String>,
+    expected: &str,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 512];
+    loop {
+        if seen.iter().any(|msg| msg == expected) {
+            return;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            panic!("Timed out waiting for sd_notify {expected:?}; received datagrams: {seen:?}");
+        };
+        notify_rx
+            .set_read_timeout(Some(remaining.min(Duration::from_millis(200))))
+            .expect("Failed to set notify socket read timeout.");
+        match notify_rx.recv(&mut buf) {
+            Ok(n) => {
+                let msg = String::from_utf8(buf[..n].to_vec())
+                    .expect("sd_notify datagram must be valid UTF-8.");
+                seen.push(msg);
+            },
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {},
+            Err(err) => panic!("Error reading sd_notify datagram: {err}"),
+        }
+    }
+}
+
+#[cfg(not(miri))]
+fn verify_remote_app_frame_through_external_wprsd(
+    wayland_sock: &std::path::Path,
+    transport_sock: &std::path::Path,
+    shm_dir: &std::path::Path,
+    seed: u8,
+) -> (
+    crate::remote_app::RemoteApp,
+    crate::harness::WprscNode,
+    MockHost,
+) {
+    let app_stream = std::os::unix::net::UnixStream::connect(wayland_sock)
+        .expect("Failed to connect RemoteApp to inherited Wayland socket.");
+    let mut app = crate::remote_app::RemoteApp::from_socket(app_stream, shm_dir.to_path_buf());
+
+    let mut host = MockHost::new();
+    let (mut client, _host_client) = crate::harness::WprscNode::try_connect(
+        transport_sock,
+        &mut host,
+        ClientOptions::default(),
+        ClientConnectOptions::default(),
+    )
+    .expect("Failed to connect WprscNode to external wprsd.");
+
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !app.state.is_ready() || client.state.capabilities.get(Duration::ZERO).is_none() {
+        app.pump();
+        client.pump();
+        host.dispatch();
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for RemoteApp globals and WprscNode capabilities."
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let toplevel = app.create_toplevel("Systemd Activated Window", "org.wprs.e2e.systemd", None);
+    let xdg_id = toplevel.xdg_surface.id();
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !app
+        .state
+        .toplevel_configures
+        .iter()
+        .any(|cfg| cfg.xdg_surface_id == xdg_id)
+    {
+        app.pump();
+        client.pump();
+        host.dispatch();
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for initial xdg_surface configure from external wprsd."
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let serial = app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == xdg_id)
+        .unwrap()
+        .serial;
+    toplevel.xdg_surface.ack_configure(serial);
+
+    let pixels = make_pattern_frame(128, 96, seed);
+    let buf = app.create_shm_buffer(128, 96, wl_shm::Format::Argb8888, &pixels);
+    toplevel.surface.attach(Some(&buf.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 128, 96);
+    toplevel.surface.commit();
+    app.flush();
+
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !host
+        .toplevel_buffer(0)
+        .is_some_and(|snap| snap.width == 128 && snap.height == 96 && snap.pixels == pixels)
+    {
+        app.pump();
+        client.pump();
+        host.dispatch();
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for bit-exact frame through external wprsd."
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    drop(buf);
+    toplevel.destroy();
+    app.flush();
+    (app, client, host)
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_systemd_socket_activation_notify_watchdog_and_restart() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixDatagram;
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    let temp_dir = SystemdTempDir::new("sd-activation");
+    let transport_sock = temp_dir.path().join("wprs.sock");
+    let wayland_sock = temp_dir.path().join("wprs-activated");
+    let notify_sock = temp_dir.path().join("notify.sock");
+    let missing_cfg = temp_dir.path().join("nonexistent.ron");
+
+    // Service manager binds both sockets and retains ownership across restarts.
+    let manager_transport = UnixListener::bind(&transport_sock).unwrap();
+    let manager_wayland = UnixListener::bind(&wayland_sock).unwrap();
+    let notify_rx = UnixDatagram::bind(&notify_sock).unwrap();
+
+    // Executable probe script acting as the XWayland backend to inspect what
+    // child processes inherit from `wprsd`. Read `/proc/self/status` first with
+    // POSIX shell builtins instead of spawning `grep` against `/proc/$$/status`:
+    // across `vfork()`, `dash` blocks all catchable signals in the parent and
+    // then restores an empty mask (`rt_sigprocmask(SIG_SETMASK, [])`), so a
+    // spawned `grep` racing ahead of the restore observes a transiently
+    // non-zero `SigBlk`, and any earlier external command (`env`, `readlink`)
+    // would wipe inherited blocked signals before the probe reads them.
+    let probe_script = temp_dir.path().join("probe_xwayland.sh");
+    let probe_done = temp_dir.path().join("probe.done");
+    let probe_env = temp_dir.path().join("probe.env");
+    let probe_fds = temp_dir.path().join("probe.fds");
+    let probe_sigblk = temp_dir.path().join("probe.sigblk");
+    std::fs::write(
+        &probe_script,
+        format!(
+            concat!(
+                "#!/bin/sh\n",
+                "while IFS= read -r line; do case \"$line\" in SigBlk:*) printf '%s\\n' \"$line\" > '{}'; break ;; esac; done < /proc/self/status\n",
+                "env > '{}'\n",
+                ": > '{}'\n",
+                "for fd in 3 4; do [ -e \"/proc/$$/fd/$fd\" ] && readlink \"/proc/$$/fd/$fd\" >> '{}' || true; done\n",
+                "touch '{}'\n",
+            ),
+            probe_sigblk.display(),
+            probe_env.display(),
+            probe_fds.display(),
+            probe_fds.display(),
+            probe_done.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let spawn_activated_wprsd = |xwayland_args: &[&str]| -> ChildGuard {
+        let src_transport = manager_transport.as_raw_fd();
+        let src_wayland = manager_wayland.as_raw_fd();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("export LISTEN_PID=$$ WATCHDOG_PID=$$; exec \"$@\"")
+            .arg("--")
+            .arg(env!("CARGO_BIN_EXE_wprsd"))
+            .arg("--config-file")
+            .arg(&missing_cfg)
+            .args(xwayland_args)
+            .env("XDG_RUNTIME_DIR", temp_dir.path())
+            .env("LISTEN_FDS", "2")
+            .env("LISTEN_FDNAMES", "wprs:wayland")
+            .env("NOTIFY_SOCKET", &notify_sock)
+            .env("WATCHDOG_USEC", "200000")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // SAFETY:
+        // Operation: `CommandExt::pre_exec` with `libc::fcntl(F_DUPFD_CLOEXEC)`
+        // and `libc::dup2`.
+        // Contract: Only async-signal-safe syscalls execute in the forked child
+        // before `exec`. `fcntl` and `dup2` are async-signal-safe per POSIX
+        // `signal-safety(7)`. Moving both source fds to temporary slots `>= 10`
+        // with `FD_CLOEXEC` avoids any collision with target slots `3`/`4` and
+        // guarantees `dup2` clears `FD_CLOEXEC` on fds `3` and `4`.
+        unsafe {
+            cmd.pre_exec(move || {
+                let tmp_t = nix::libc::fcntl(src_transport, nix::libc::F_DUPFD_CLOEXEC, 10);
+                if tmp_t < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let tmp_w = nix::libc::fcntl(src_wayland, nix::libc::F_DUPFD_CLOEXEC, 10);
+                if tmp_w < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if nix::libc::dup2(tmp_t, 3) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if nix::libc::dup2(tmp_w, 4) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        ChildGuard::new(
+            cmd.spawn()
+                .expect("Failed to spawn socket-activated wprsd."),
+        )
+    };
+
+    // --- Run 1: full socket activation, notify, watchdog, child hygiene, SIGTERM ---
+    {
+        let probe_path_str = probe_script.to_str().unwrap();
+        let mut wprsd = spawn_activated_wprsd(&[
+            "--xwayland",
+            "xwayland-satellite",
+            "--xwayland-path",
+            probe_path_str,
+        ]);
+        let _pid = wprsd.pid();
+
+        let mut seen = Vec::new();
+        wait_for_notify_datagram(
+            &notify_rx,
+            &mut seen,
+            "READY=1\nSTATUS=Listening (detached)",
+            DEFAULT_TIMEOUT,
+        );
+
+        // Verify XWayland child observed scrubbed systemd env, FD_CLOEXEC on
+        // inherited listening sockets, derived WAYLAND_DISPLAY, and unblocked signals.
+        let deadline = Instant::now() + DEFAULT_TIMEOUT;
+        while !probe_done.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "Timed out waiting for XWayland probe script to complete."
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let child_env = std::fs::read_to_string(&probe_env).unwrap();
+        assert!(
+            child_env
+                .lines()
+                .any(|l| l == "WAYLAND_DISPLAY=wprs-activated"),
+            "Expected derived WAYLAND_DISPLAY=wprs-activated in child env:\n{child_env}"
+        );
+        for scrubbed in [
+            "LISTEN_PID=",
+            "LISTEN_FDS=",
+            "LISTEN_FDNAMES=",
+            "NOTIFY_SOCKET=",
+            "WATCHDOG_USEC=",
+            "WATCHDOG_PID=",
+        ] {
+            assert!(
+                !child_env.lines().any(|l| l.starts_with(scrubbed)),
+                "Child process unexpectedly inherited {scrubbed}:\n{child_env}"
+            );
+        }
+        let leaked_fds = std::fs::read_to_string(&probe_fds).unwrap();
+        assert!(
+            !leaked_fds.contains("socket:"),
+            "Child process inherited listening socket fd(s): {leaked_fds:?}"
+        );
+        let sigblk_line = std::fs::read_to_string(&probe_sigblk).unwrap();
+        let sigblk_hex = sigblk_line
+            .trim()
+            .strip_prefix("SigBlk:")
+            .expect("Missing SigBlk line.")
+            .trim();
+        let sigblk_mask = u64::from_str_radix(sigblk_hex, 16).unwrap();
+        let sigint_bit = 1u64 << (nix::libc::SIGINT as u32 - 1);
+        let sigterm_bit = 1u64 << (nix::libc::SIGTERM as u32 - 1);
+        assert_eq!(
+            sigblk_mask & (sigint_bit | sigterm_bit),
+            0,
+            "Child process inherited blocked SIGINT/SIGTERM: SigBlk={sigblk_hex}"
+        );
+
+        // Connect real RemoteApp + WprscNode over the pre-bound sockets.
+        let (app, client, host) = verify_remote_app_frame_through_external_wprsd(
+            &wayland_sock,
+            &transport_sock,
+            temp_dir.path(),
+            41,
+        );
+        wait_for_notify_datagram(
+            &notify_rx,
+            &mut seen,
+            "STATUS=Client attached",
+            DEFAULT_TIMEOUT,
+        );
+        wait_for_notify_datagram(&notify_rx, &mut seen, "WATCHDOG=1", DEFAULT_TIMEOUT);
+
+        // Detaching client updates live STATUS back to detached.
+        seen.clear();
+        client.close();
+        drop(host);
+        drop(app);
+        wait_for_notify_datagram(
+            &notify_rx,
+            &mut seen,
+            "STATUS=Listening (detached)",
+            DEFAULT_TIMEOUT,
+        );
+
+        // SIGTERM triggers STOPPING=1 and clean exit 0.
+        let status = wprsd.send_sigterm_and_wait();
+        assert!(
+            status.success(),
+            "wprsd exited non-zero on SIGTERM: {status:?}"
+        );
+        wait_for_notify_datagram(&notify_rx, &mut seen, "STOPPING=1", DEFAULT_TIMEOUT);
+    }
+
+    // Both systemd-owned sockets MUST remain bound on disk without `.lock` files.
+    assert!(transport_sock.exists());
+    assert!(wayland_sock.exists());
+    assert!(!wayland_sock.with_extension("lock").exists());
+
+    // --- Run 2: restart wprsd reusing the exact same parent-held listener fds ---
+    {
+        let mut wprsd2 = spawn_activated_wprsd(&["--xwayland", "disabled"]);
+        let mut seen = Vec::new();
+        wait_for_notify_datagram(
+            &notify_rx,
+            &mut seen,
+            "READY=1\nSTATUS=Listening (detached)",
+            DEFAULT_TIMEOUT,
+        );
+
+        let (app2, client2, host2) = verify_remote_app_frame_through_external_wprsd(
+            &wayland_sock,
+            &transport_sock,
+            temp_dir.path(),
+            83,
+        );
+        wait_for_notify_datagram(
+            &notify_rx,
+            &mut seen,
+            "STATUS=Client attached",
+            DEFAULT_TIMEOUT,
+        );
+
+        client2.close();
+        drop(host2);
+        drop(app2);
+
+        let status = wprsd2.send_sigterm_and_wait();
+        assert!(
+            status.success(),
+            "Restarted wprsd exited non-zero on SIGTERM: {status:?}"
+        );
+        wait_for_notify_datagram(&notify_rx, &mut seen, "STOPPING=1", DEFAULT_TIMEOUT);
+    }
+
+    assert!(transport_sock.exists());
+    assert!(wayland_sock.exists());
+    drop((manager_transport, manager_wayland, notify_rx));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wprsd_cli_wayland_fd_and_socket_preservation() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixDatagram;
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    let temp_dir = SystemdTempDir::new("cli-wayland-fd");
+    let transport_sock = temp_dir.path().join("wprs.sock");
+    let wayland_sock = temp_dir.path().join("custom-wl.sock");
+    let notify_sock = temp_dir.path().join("notify.sock");
+    let missing_cfg = temp_dir.path().join("nonexistent.ron");
+
+    let manager_wayland = UnixListener::bind(&wayland_sock).unwrap();
+    let notify_rx = UnixDatagram::bind(&notify_sock).unwrap();
+    let src_wayland = manager_wayland.as_raw_fd();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wprsd"));
+    cmd.arg("--config-file")
+        .arg(&missing_cfg)
+        .arg("--socket")
+        .arg(&transport_sock)
+        .arg("--wayland-fd")
+        .arg("4")
+        .arg("--xwayland")
+        .arg("disabled")
+        .env("XDG_RUNTIME_DIR", temp_dir.path())
+        .env("NOTIFY_SOCKET", &notify_sock)
+        .env_remove("LISTEN_PID")
+        .env_remove("LISTEN_FDS")
+        .env_remove("LISTEN_FDNAMES")
+        .env_remove("WATCHDOG_USEC")
+        .env_remove("WATCHDOG_PID")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY:
+    // Operation: `CommandExt::pre_exec` with `libc::fcntl(F_DUPFD_CLOEXEC)` and
+    // `libc::dup2`.
+    // Contract: Only POSIX async-signal-safe syscalls execute before `exec`;
+    // moving `src_wayland` to slot `>= 10` before `dup2(..., 4)` prevents fd
+    // collisions and clears `FD_CLOEXEC` on fd `4`.
+    unsafe {
+        cmd.pre_exec(move || {
+            let tmp_w = nix::libc::fcntl(src_wayland, nix::libc::F_DUPFD_CLOEXEC, 10);
+            if tmp_w < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if nix::libc::dup2(tmp_w, 4) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut wprsd = ChildGuard::new(
+        cmd.spawn()
+            .expect("Failed to spawn wprsd with --wayland-fd."),
+    );
+    let mut seen = Vec::new();
+    wait_for_notify_datagram(
+        &notify_rx,
+        &mut seen,
+        "READY=1\nSTATUS=Listening (detached)",
+        DEFAULT_TIMEOUT,
+    );
+
+    let (app, client, host) = verify_remote_app_frame_through_external_wprsd(
+        &wayland_sock,
+        &transport_sock,
+        temp_dir.path(),
+        97,
+    );
+    wait_for_notify_datagram(
+        &notify_rx,
+        &mut seen,
+        "STATUS=Client attached",
+        DEFAULT_TIMEOUT,
+    );
+
+    client.close();
+    drop(host);
+    drop(app);
+
+    let status = wprsd.send_sigterm_and_wait();
+    assert!(
+        status.success(),
+        "wprsd (--wayland-fd) exited non-zero on SIGTERM: {status:?}"
+    );
+    wait_for_notify_datagram(&notify_rx, &mut seen, "STOPPING=1", DEFAULT_TIMEOUT);
+
+    // Pre-bound Wayland socket passed via `--wayland-fd` MUST NOT be unlinked.
+    assert!(wayland_sock.exists());
+    assert!(!wayland_sock.with_extension("lock").exists());
+    drop((manager_wayland, notify_rx));
+}

@@ -23,8 +23,6 @@ use std::io::Write;
 use std::mem;
 use std::net::Shutdown;
 use std::os::fd::AsFd;
-use std::os::fd::AsRawFd;
-use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -41,8 +39,14 @@ use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
 
+use calloop::EventLoop;
+use calloop::Interest;
+use calloop::LoopSignal;
+use calloop::Mode;
+use calloop::PostAction;
 use calloop::channel;
 use calloop::channel::Channel;
+use calloop::generic::Generic;
 use crossbeam_channel::Receiver;
 #[cfg(test)]
 use crossbeam_channel::RecvTimeoutError;
@@ -1714,45 +1718,110 @@ fn server_accept_loop(
     control_tx: Sender<ServerControlMsg>,
     shutdown: Arc<AtomicBool>,
     server_version: Arc<str>,
+    ready_tx: Sender<Result<LoopSignal>>,
 ) {
+    let mut event_loop: EventLoop<()> = match EventLoop::try_new().location(loc!()) {
+        Ok(el) => el,
+        Err(err) => {
+            _ = ready_tx.send(Err(err));
+            return;
+        },
+    };
+    let loop_signal = event_loop.get_signal();
     let pending_handshakes = Arc::new(AtomicUsize::new(0));
-    loop {
-        if shutdown.load(Ordering::Acquire) {
+    let cb_control_tx = control_tx.clone();
+    let cb_shutdown = shutdown.clone();
+
+    if let Err(err) = event_loop
+        .handle()
+        .insert_source(
+            Generic::new(listener, Interest::READ, Mode::Level),
+            move |_, listener, _| {
+                loop {
+                    if cb_shutdown.load(Ordering::Acquire) {
+                        return Ok(PostAction::Remove);
+                    }
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            if cb_shutdown.load(Ordering::Acquire) {
+                                _ = stream.shutdown(Shutdown::Both);
+                                return Ok(PostAction::Remove);
+                            }
+                            if let Err(err) = stream.set_nonblocking(false) {
+                                warn!("Failed to configure accepted client socket blocking: {err}");
+                                _ = stream.shutdown(Shutdown::Both);
+                                continue;
+                            }
+                            let Some(guard) =
+                                PendingHandshakeGuard::try_acquire(&pending_handshakes)
+                            else {
+                                warn!(
+                                    limit = MAX_CONCURRENT_HANDSHAKES,
+                                    "Dropping incoming client connection: too many concurrent handshakes in progress.",
+                                );
+                                _ = stream.shutdown(Shutdown::Both);
+                                continue;
+                            };
+                            let control_tx = cb_control_tx.clone();
+                            let shutdown = cb_shutdown.clone();
+                            let server_version = server_version.clone();
+                            thread::spawn(move || {
+                                let _guard = guard;
+                                handle_incoming_handshake(
+                                    stream,
+                                    &server_version,
+                                    &control_tx,
+                                    &shutdown,
+                                );
+                            });
+                        },
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            return Ok(PostAction::Continue);
+                        },
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                            continue;
+                        },
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+                            ) =>
+                        {
+                            debug!("Incoming client closed before accept completed: {err}");
+                            continue;
+                        },
+                        Err(err) => {
+                            if !cb_shutdown.load(Ordering::Acquire) {
+                                warn!("UnixListener accept failed: {err}; stopping accept loop.");
+                                cb_shutdown.store(true, Ordering::Release);
+                            }
+                            return Ok(PostAction::Remove);
+                        },
+                    }
+                }
+            },
+        )
+        .location(loc!())
+    {
+        _ = ready_tx.send(Err(err));
+        return;
+    }
+
+    if ready_tx.send(Ok(loop_signal)).is_err() {
+        return;
+    }
+
+    // Drive `dispatch()` against our monotonic `shutdown` flag (rather than
+    // `EventLoop::run`, which clears calloop's internal stop flag on entry) so
+    // an early `wake_server_accept` can never be lost, and dropping `listener`
+    // closes only this process's fd without `shutdown(SHUT_RDWR)` killing a
+    // systemd-owned listening socket across restarts.
+    while !shutdown.load(Ordering::Acquire) {
+        if let Err(err) = event_loop.dispatch(None, &mut ()) {
+            if !shutdown.load(Ordering::Acquire) {
+                warn!("Server accept event loop dispatch failed: {err}");
+            }
             break;
-        }
-        debug!("waiting for client connection");
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if shutdown.load(Ordering::Acquire) {
-                    _ = stream.shutdown(Shutdown::Both);
-                    break;
-                }
-                let Some(guard) = PendingHandshakeGuard::try_acquire(&pending_handshakes) else {
-                    warn!(
-                        limit = MAX_CONCURRENT_HANDSHAKES,
-                        "Dropping incoming client connection: too many concurrent handshakes in progress.",
-                    );
-                    _ = stream.shutdown(Shutdown::Both);
-                    continue;
-                };
-                let control_tx = control_tx.clone();
-                let shutdown = shutdown.clone();
-                let server_version = server_version.clone();
-                thread::spawn(move || {
-                    let _guard = guard;
-                    handle_incoming_handshake(stream, &server_version, &control_tx, &shutdown);
-                });
-            },
-            Err(err) => {
-                if shutdown.load(Ordering::Acquire) {
-                    break;
-                }
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                warn!("UnixListener accept failed: {err}; stopping accept loop.");
-                break;
-            },
         }
     }
     _ = control_tx.send(ServerControlMsg::Shutdown);
@@ -1841,10 +1910,9 @@ where
     }
 }
 
-fn wake_server_accept(shutdown: &AtomicBool, listener_fd: &OwnedFd) {
+fn wake_server_accept(shutdown: &AtomicBool, accept_signal: &LoopSignal) {
     shutdown.store(true, Ordering::Release);
-    // Shutting down the listening AF_UNIX socket wakes `accept()` immediately.
-    _ = socket::shutdown(listener_fd.as_raw_fd(), socket::Shutdown::Both);
+    accept_signal.wakeup();
 }
 
 #[instrument(skip_all, level = "debug")]
@@ -1856,7 +1924,7 @@ fn server_coordinator_loop<ST, RT>(
     options: ServerOptions,
     server_version: Arc<str>,
     shutdown: Arc<AtomicBool>,
-    listener_fd: OwnedFd,
+    accept_signal: LoopSignal,
 ) where
     ST: Serializable,
     ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
@@ -1879,7 +1947,7 @@ fn server_coordinator_loop<ST, RT>(
                 {
                     let peer = active_peer.take().unwrap();
                     if !teardown_active_peer(peer, false, true, &slot, &read_channel_tx) {
-                        wake_server_accept(&shutdown, &listener_fd);
+                        wake_server_accept(&shutdown, &accept_signal);
                         break;
                     }
                 }
@@ -1930,7 +1998,7 @@ fn server_coordinator_loop<ST, RT>(
                             if !teardown_active_peer(old_peer, true, true, &slot, &read_channel_tx)
                             {
                                 _ = stream.shutdown(Shutdown::Both);
-                                wake_server_accept(&shutdown, &listener_fd);
+                                wake_server_accept(&shutdown, &accept_signal);
                                 break;
                             }
                         }
@@ -1972,7 +2040,7 @@ fn server_coordinator_loop<ST, RT>(
                         {
                             slot.end_connection(conn_id);
                             _ = stream.shutdown(Shutdown::Both);
-                            wake_server_accept(&shutdown, &listener_fd);
+                            wake_server_accept(&shutdown, &accept_signal);
                             break;
                         }
                         let cancelled = Arc::new(AtomicBool::new(false));
@@ -2012,7 +2080,7 @@ fn server_coordinator_loop<ST, RT>(
 
 struct ServerShutdown {
     shutdown: Arc<AtomicBool>,
-    listener_fd: OwnedFd,
+    accept_signal: LoopSignal,
     control_tx: Sender<ServerControlMsg>,
     accept_thread: Option<thread::JoinHandle<()>>,
     coordinator_thread: Option<thread::JoinHandle<()>>,
@@ -2020,7 +2088,7 @@ struct ServerShutdown {
 
 impl Drop for ServerShutdown {
     fn drop(&mut self) {
-        wake_server_accept(&self.shutdown, &self.listener_fd);
+        wake_server_accept(&self.shutdown, &self.accept_signal);
         _ = self.control_tx.send(ServerControlMsg::Shutdown);
         if let Some(handle) = self.accept_thread.take() {
             _ = handle.join();
@@ -2145,9 +2213,19 @@ where
         options: ServerOptions,
     ) -> Result<Self> {
         let listener = utils::bind_user_socket(sock_path).location(loc!())?;
+        Self::new_server_from_listener(listener, options)
+    }
+
+    /// Starts a server [`Serializer`] on a pre-bound [`UnixListener`] (such as
+    /// a systemd socket-activated descriptor) without unlinking or rebinding
+    /// the socket path on startup or shutdown.
+    #[instrument(skip(listener), fields(allow_force_disconnect = options.allow_force_disconnect), level = "debug")]
+    pub fn new_server_from_listener(
+        listener: UnixListener,
+        options: ServerOptions,
+    ) -> Result<Self> {
         enlarge_socket_buffer(&listener);
-        let coordinator_listener_fd = listener.as_fd().try_clone_to_owned().location(loc!())?;
-        let shutdown_listener_fd = listener.as_fd().try_clone_to_owned().location(loc!())?;
+        listener.set_nonblocking(true).location(loc!())?;
 
         let (reader_tx, reader_rx): (
             channel::SyncSender<(u64, RecvType<RT>)>,
@@ -2157,12 +2235,37 @@ where
         let (control_tx, control_rx) = crossbeam_channel::unbounded();
         let shutdown = Arc::new(AtomicBool::new(false));
         let server_version: Arc<str> = Arc::from(serialization_version());
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
+
+        let accept_thread = {
+            let control_tx = control_tx.clone();
+            let shutdown = shutdown.clone();
+            let server_version = server_version.clone();
+            thread::spawn(move || {
+                server_accept_loop(listener, control_tx, shutdown, server_version, ready_tx);
+            })
+        };
+
+        let accept_signal = match ready_rx.recv() {
+            Ok(Ok(signal)) => signal,
+            Ok(Err(err)) => {
+                _ = accept_thread.join();
+                return Err(err);
+            },
+            Err(err) => {
+                _ = accept_thread.join();
+                return Err(anyhow!(
+                    "Server accept thread exited before initialization: {err}"
+                ))
+                .location(loc!());
+            },
+        };
 
         let coordinator_thread = {
             let slot = slot.clone();
             let peer_ended_tx = control_tx.clone();
             let shutdown = shutdown.clone();
-            let server_version = server_version.clone();
+            let coordinator_accept_signal = accept_signal.clone();
             thread::spawn(move || {
                 server_coordinator_loop(
                     control_rx,
@@ -2172,16 +2275,8 @@ where
                     options,
                     server_version,
                     shutdown,
-                    coordinator_listener_fd,
+                    coordinator_accept_signal,
                 );
-            })
-        };
-
-        let accept_thread = {
-            let control_tx = control_tx.clone();
-            let shutdown = shutdown.clone();
-            thread::spawn(move || {
-                server_accept_loop(listener, control_tx, shutdown, server_version);
             })
         };
 
@@ -2190,7 +2285,7 @@ where
             slot,
             server_shutdown: Some(ServerShutdown {
                 shutdown,
-                listener_fd: shutdown_listener_fd,
+                accept_signal,
                 control_tx,
                 accept_thread: Some(accept_thread),
                 coordinator_thread: Some(coordinator_thread),

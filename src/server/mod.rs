@@ -91,6 +91,7 @@ use crate::server::proto_conv::SurfaceStateExt;
 use crate::server::proto_conv::WlSurfaceIdExt;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::default_worker_count;
+use crate::systemd::SystemdNotifier;
 use crate::utils::SerialMap;
 #[cfg(feature = "av1")]
 use crate::video::svt_av1::Av1Encoder;
@@ -1286,6 +1287,9 @@ pub struct WprsServerState {
     pub(crate) popup_surfaces: HashMap<ObjectId, PopupSurface>,
     pub outputs: HashMap<u32, (Output, GlobalId)>,
     pub(crate) session: Option<ClientSession>,
+    /// Optional systemd `sd_notify` handle for live `STATUS=...` updates on
+    /// client attach/detach.
+    systemd_notifier: Option<SystemdNotifier>,
 }
 
 impl Drop for WprsServerState {
@@ -1432,7 +1436,20 @@ impl WprsServerState {
             popup_surfaces: HashMap::new(),
             outputs: HashMap::new(),
             session: None,
+            systemd_notifier: None,
         })
+    }
+
+    /// Installs a [`SystemdNotifier`] used to emit live `STATUS=...` updates
+    /// when a `wprsc` client attaches or detaches.
+    pub fn set_systemd_notifier(&mut self, notifier: SystemdNotifier) {
+        self.systemd_notifier = notifier.is_enabled().then_some(notifier);
+    }
+
+    pub(crate) fn notify_systemd_status(&self, status: &str) {
+        if let Some(notifier) = &self.systemd_notifier {
+            notifier.notify_status(status);
+        }
     }
 
     #[inline]

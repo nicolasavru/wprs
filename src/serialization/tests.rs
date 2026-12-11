@@ -2104,3 +2104,62 @@ fn test_rapid_back_to_back_displacements_strict_ordering() {
     drop((previous, server_rx, server));
     _ = std::fs::remove_file(&sock_path);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_server_from_listener_preserves_socket_across_systemd_style_restart() {
+    let sock_path = unique_test_sock_path("from_listener");
+    // Service manager binds and retains the master listening fd across restarts.
+    let manager_listener = UnixListener::bind(&sock_path).unwrap();
+
+    // First daemon instance adopts a dup of the listener.
+    {
+        let dup1 = manager_listener.try_clone().unwrap();
+        let mut server: Serializer<Request, Event> =
+            Serializer::new_server_from_listener(dup1, ServerOptions::default()).unwrap();
+        let server_rx = server.reader().unwrap();
+
+        let mut client1: Serializer<Event, Request> = Serializer::new_client(&sock_path).unwrap();
+        let client1_rx = client1.reader().unwrap();
+        assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Connected));
+        assert!(server.activate_connection(1));
+
+        let ping1 = Request::HeartbeatAck { seq: 11 };
+        assert!(server.writer().send(SendType::Object(ping1.clone())));
+        assert_matches!(client1_rx.recv().unwrap().1, RecvType::Object(r) if r == ping1);
+
+        let ev1 = Event::Heartbeat { seq: 12 };
+        assert!(client1.writer().send(SendType::Object(ev1.clone())));
+        assert_matches!(server_rx.recv().unwrap(), (1, RecvType::Object(e)) if e == ev1);
+
+        drop((client1_rx, client1, server_rx, server));
+    }
+
+    // Dropping the first Serializer must NOT unlink the socket or call
+    // `shutdown(SHUT_RDWR)` on the shared kernel socket.
+    assert!(sock_path.exists());
+
+    // Second daemon instance adopts a fresh dup of the exact same listener and
+    // accepts a new client cleanly.
+    {
+        let dup2 = manager_listener.try_clone().unwrap();
+        let mut server2: Serializer<Request, Event> =
+            Serializer::new_server_from_listener(dup2, ServerOptions::default()).unwrap();
+        let server2_rx = server2.reader().unwrap();
+
+        let mut client2: Serializer<Event, Request> = Serializer::new_client(&sock_path).unwrap();
+        let client2_rx = client2.reader().unwrap();
+        assert_matches!(server2_rx.recv().unwrap(), (1, RecvType::Connected));
+        assert!(server2.activate_connection(1));
+
+        let ping2 = Request::HeartbeatAck { seq: 21 };
+        assert!(server2.writer().send(SendType::Object(ping2.clone())));
+        assert_matches!(client2_rx.recv().unwrap().1, RecvType::Object(r) if r == ping2);
+
+        drop((client2_rx, client2, server2_rx, server2));
+    }
+
+    assert!(sock_path.exists());
+    drop(manager_listener);
+    _ = std::fs::remove_file(&sock_path);
+}
