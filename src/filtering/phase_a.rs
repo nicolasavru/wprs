@@ -173,7 +173,7 @@ pub(crate) enum ScanSubBand {
 /// slots populated by Phase A so the main thread coalesces all-dirty quadrants
 /// back into a single `256x256` tile in deterministic raster order.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) enum BaseScanEntry {
+pub enum BaseScanEntry {
     Strip1D {
         rect: TileRect,
         slot_idx: usize,

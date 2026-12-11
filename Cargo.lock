@@ -2646,6 +2646,7 @@ dependencies = [
  "criterion",
  "crossbeam-channel",
  "enum-as-inner 0.7.0",
+ "hashbrown",
  "home",
  "nix",
  "num_enum",

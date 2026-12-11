@@ -54,6 +54,7 @@ mod phase_a;
 pub(crate) mod scroll;
 #[cfg(test)]
 mod tests;
+pub mod tile_cache;
 pub mod tile_hash;
 pub(crate) mod view;
 
@@ -67,6 +68,7 @@ pub use encode::filter_and_compress;
 pub use encode::filter_and_compress_full_streaming;
 pub use encode::filter_and_compress_incremental_streaming;
 pub use encode::filter_and_compress_incremental_streaming_with_hints;
+pub use phase_a::BaseScanEntry;
 pub use phase_a::compute_partial_row_bands;
 pub(crate) use phase_a::merge_row_bands;
 pub(crate) use phase_a::validate_tile_rects;
@@ -81,6 +83,7 @@ pub use scroll::apply_copy_rects_in_place_parallel;
 pub use scroll::copy_frame_region_parallel;
 pub use scroll::detect_copy_rects;
 pub use scroll::detect_copy_rects_with_hints;
+pub use tile_cache::ServerTileCache;
 
 use crate::buffer_pointer::BufferPointer;
 use crate::vec4u8::Vec4u8;

@@ -172,6 +172,301 @@ pub const TILE_PIXELS: usize = TILE_W * TILE_H;
 /// down to `16x16` tiles while capping header memory at `<= 4 MiB`).
 pub const MAX_FRAME_TILES: usize = 262_144;
 
+/// Default client-local raw L1 tile cache budget in MiB (`256 MiB`, populated
+/// lazily on L2 cache hits; `0` disables L1).
+pub const DEFAULT_TILE_CACHE_L1_MIB: u32 = 256;
+
+/// Default connection-wide compressed S3-FIFO L2 tile cache budget in MiB
+/// (`256 MiB`; `0` disables the tile cache).
+pub const DEFAULT_TILE_CACHE_L2_MIB: u32 = 256;
+
+/// Hard upper bound on client-local raw L1 tile cache size in MiB (`4 GiB`).
+pub const MAX_TILE_CACHE_L1_MIB: u32 = 4096;
+
+/// Hard upper bound on negotiated compressed L2 tile cache size in MiB (`1 GiB`).
+pub const MAX_TILE_CACHE_L2_MIB: u32 = 1024;
+
+/// Default client-local raw L1 tile cache budget in bytes (`256 MiB`).
+pub const DEFAULT_TILE_CACHE_L1_BYTES: usize = DEFAULT_TILE_CACHE_L1_MIB as usize * 1024 * 1024;
+
+/// Default compressed S3-FIFO L2 tile cache budget in bytes (`256 MiB`).
+pub const DEFAULT_TILE_CACHE_L2_BYTES: usize = DEFAULT_TILE_CACHE_L2_MIB as usize * 1024 * 1024;
+
+/// Hard upper bound on client-local raw L1 tile cache budget in bytes (`4 GiB`).
+pub const MAX_TILE_CACHE_L1_BYTES: usize = MAX_TILE_CACHE_L1_MIB as usize * 1024 * 1024;
+
+/// Hard upper bound on negotiated compressed L2 tile cache budget in bytes (`1 GiB`).
+pub const MAX_TILE_CACHE_L2_BYTES: usize = MAX_TILE_CACHE_L2_MIB as usize * 1024 * 1024;
+
+/// Hard upper bound on live L2 tile cache slots (`262,144` slots, allowing a
+/// `256 MiB`..=`1 GiB` compressed L2 cache to store tens of thousands of tiles).
+pub const MAX_TILE_CACHE_SLOTS: usize = 262_144;
+
+/// Maximum number of `CachePut` slots admitted in a single frame (covers up to
+/// 16K frames while bounding the per-frame headroom `slot_id` range).
+pub const MAX_FRAME_CACHE_PUTS: usize = 8192;
+
+/// Hard upper bound on wire `slot_id` values (`live slots + per-frame headroom`),
+/// enforced before indexing or growing cache tables on untrusted wire streams.
+pub const MAX_WIRE_TILE_CACHE_SLOTS: usize = MAX_TILE_CACHE_SLOTS + MAX_FRAME_CACHE_PUTS;
+
+/// Fixed deterministic per-slot metadata byte charge added to every L2 entry's
+/// compressed payload size so tiny payloads still account for slot overhead.
+pub const L2_SLOT_OVERHEAD_BYTES: usize = 128;
+
+const_assert!(MAX_WIRE_TILE_CACHE_SLOTS <= (1 << 21));
+
+/// Negotiated connection-wide compressed S3-FIFO L2 tile cache configuration.
+#[derive(Archive, Deserialize, Serialize, Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct TileCacheConfig {
+    pub l2_budget_bytes: u32,
+    pub max_slots: u32,
+}
+
+impl TileCacheConfig {
+    pub const DISABLED: Self = Self {
+        l2_budget_bytes: 0,
+        max_slots: 0,
+    };
+
+    pub const DEFAULT: Self = Self {
+        l2_budget_bytes: DEFAULT_TILE_CACHE_L2_BYTES as u32,
+        max_slots: Self::default_max_slots(DEFAULT_TILE_CACHE_L2_BYTES) as u32,
+    };
+
+    /// Computes the default live L2 slot cap for `l2_budget_bytes` (`~2 KiB`
+    /// average minimum tile granularity, bounded to `[64, MAX_TILE_CACHE_SLOTS]`).
+    #[inline]
+    pub const fn default_max_slots(l2_budget_bytes: usize) -> usize {
+        if l2_budget_bytes == 0 {
+            return 0;
+        }
+        let est = l2_budget_bytes / 2048;
+        if est < 64 {
+            64
+        } else if est > MAX_TILE_CACHE_SLOTS {
+            MAX_TILE_CACHE_SLOTS
+        } else {
+            est
+        }
+    }
+
+    #[inline]
+    pub const fn from_l2_bytes(l2_budget_bytes: usize) -> Self {
+        let clamped = if l2_budget_bytes > MAX_TILE_CACHE_L2_BYTES {
+            MAX_TILE_CACHE_L2_BYTES
+        } else {
+            l2_budget_bytes
+        };
+        if clamped == 0 {
+            Self::DISABLED
+        } else {
+            Self {
+                l2_budget_bytes: clamped as u32,
+                max_slots: Self::default_max_slots(clamped) as u32,
+            }
+        }
+    }
+
+    pub fn new(l2_budget_bytes: u32, max_slots: u32) -> Result<Self> {
+        let cfg = Self {
+            l2_budget_bytes,
+            max_slots,
+        };
+        cfg.validate().location(loc!())?;
+        Ok(cfg)
+    }
+
+    pub fn validate(self) -> Result<()> {
+        if self.l2_budget_bytes == 0 {
+            if self.max_slots != 0 {
+                bail!(
+                    "Invalid TileCacheConfig: l2_budget_bytes=0 requires max_slots=0 (got {}).",
+                    self.max_slots
+                );
+            }
+            return Ok(());
+        }
+        if self.l2_budget_bytes as usize > MAX_TILE_CACHE_L2_BYTES {
+            bail!(
+                "Invalid TileCacheConfig l2_budget_bytes {} exceeds MAX_TILE_CACHE_L2_BYTES ({MAX_TILE_CACHE_L2_BYTES}).",
+                self.l2_budget_bytes
+            );
+        }
+        if self.max_slots == 0 || self.max_slots as usize > MAX_TILE_CACHE_SLOTS {
+            bail!(
+                "Invalid TileCacheConfig max_slots {}: expected 1..={MAX_TILE_CACHE_SLOTS}.",
+                self.max_slots
+            );
+        }
+        Ok(())
+    }
+
+    /// Sanitizes an untrusted client-supplied [`TileCacheConfig`] into valid
+    /// server bounds (`0` on either field disables the cache).
+    #[inline]
+    pub const fn clamped(self) -> Self {
+        if self.l2_budget_bytes == 0 || self.max_slots == 0 {
+            return Self::DISABLED;
+        }
+        let l2 = if self.l2_budget_bytes as usize > MAX_TILE_CACHE_L2_BYTES {
+            MAX_TILE_CACHE_L2_BYTES as u32
+        } else {
+            self.l2_budget_bytes
+        };
+        let slots = if self.max_slots as usize > MAX_TILE_CACHE_SLOTS {
+            MAX_TILE_CACHE_SLOTS as u32
+        } else {
+            self.max_slots
+        };
+        Self {
+            l2_budget_bytes: l2,
+            max_slots: slots,
+        }
+    }
+
+    #[inline]
+    pub const fn is_enabled(self) -> bool {
+        self.l2_budget_bytes > 0 && self.max_slots > 0
+    }
+
+    /// Maximum `CachePut` tiles permitted in a single frame for this config.
+    #[inline]
+    pub const fn max_frame_puts(self) -> usize {
+        if !self.is_enabled() {
+            0
+        } else if (self.max_slots as usize) < MAX_FRAME_CACHE_PUTS {
+            self.max_slots as usize
+        } else {
+            MAX_FRAME_CACHE_PUTS
+        }
+    }
+
+    /// Exclusive upper bound on wire `slot_id`s (`live slots + per-frame headroom`).
+    #[inline]
+    pub const fn slot_id_limit(self) -> usize {
+        if !self.is_enabled() {
+            0
+        } else {
+            self.max_slots as usize + self.max_frame_puts()
+        }
+    }
+
+    /// S3-FIFO `Small` FIFO target byte cap (`10%` of `l2_budget_bytes`, at least 1 B).
+    #[inline]
+    pub const fn small_budget_bytes(self) -> usize {
+        if !self.is_enabled() {
+            0
+        } else {
+            let ten_pct = self.l2_budget_bytes as usize / 10;
+            if ten_pct == 0 { 1 } else { ten_pct }
+        }
+    }
+}
+
+impl Default for TileCacheConfig {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Which region of a cached tile slot a cache hit copies.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+pub enum CacheHitRegion {
+    /// Entire cached tile (`rect.w == slot.w && rect.h == slot.h`).
+    Full = 0,
+    /// Top-left `<= 128x128` quadrant of a cached splittable tile.
+    TopLeft = 1,
+    /// Top-right `<= 128x128` quadrant of a cached tile with `slot.w > 128`.
+    TopRight = 2,
+    /// Bottom-left `<= 128x128` quadrant of a cached tile with `slot.h > 128`.
+    BottomLeft = 3,
+    /// Bottom-right `<= 128x128` quadrant of a cached tile with `slot.w > 128 && slot.h > 128`.
+    BottomRight = 4,
+}
+
+const CACHE_REGION_SHIFT: u32 = 21;
+const CACHE_SLOT_MASK: u32 = (1u32 << CACHE_REGION_SHIFT) - 1;
+
+#[inline]
+pub(crate) fn validate_cache_slot_id(slot_id: u32) -> Result<()> {
+    if slot_id as usize >= MAX_WIRE_TILE_CACHE_SLOTS {
+        bail!("Tile cache slot_id {slot_id} out of range (max {MAX_WIRE_TILE_CACHE_SLOTS}).");
+    }
+    Ok(())
+}
+
+/// Admission metadata carried by a `CachePut` [`CompressedTile`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct CachePut {
+    pub slot_id: u32,
+    /// When `true`, S3-FIFO admits this tile directly into `Main` (ghost hit on
+    /// `wprsd`); otherwise into `Small`.
+    pub admit_main: bool,
+}
+
+impl CachePut {
+    #[inline]
+    pub const fn small(slot_id: u32) -> Self {
+        Self {
+            slot_id,
+            admit_main: false,
+        }
+    }
+
+    #[inline]
+    pub const fn main(slot_id: u32) -> Self {
+        Self {
+            slot_id,
+            admit_main: true,
+        }
+    }
+}
+
+/// Compact wire reference to a cached tile slot (or one of its `128x128`
+/// quadrants), packed into 24 bits (`21`-bit `slot_id` + `3`-bit `region`).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct CacheHitRef {
+    pub slot_id: u32,
+    pub region: CacheHitRegion,
+}
+
+impl CacheHitRef {
+    #[inline]
+    pub fn to_u24(self) -> Result<u32> {
+        validate_cache_slot_id(self.slot_id).location(loc!())?;
+        Ok(self.slot_id | (u32::from(u8::from(self.region)) << CACHE_REGION_SHIFT))
+    }
+
+    #[inline]
+    pub fn from_u24(raw: u32) -> Result<Self> {
+        if raw > 0x00FF_FFFF {
+            bail!("CacheHitRef raw value {raw:#010x} exceeds 24 bits.");
+        }
+        let region_bits = (raw >> CACHE_REGION_SHIFT) as u8;
+        let region = decode_tag(region_bits, "CacheHitRegion")?;
+        let slot_id = raw & CACHE_SLOT_MASK;
+        validate_cache_slot_id(slot_id).location(loc!())?;
+        Ok(Self { slot_id, region })
+    }
+
+    /// Validates that `self` is compatible with destination tile `rect`.
+    #[inline]
+    pub fn validate_for_rect(self, rect: TileRect) -> Result<()> {
+        validate_cache_slot_id(self.slot_id).location(loc!())?;
+        if self.region != CacheHitRegion::Full
+            && (rect.w > SUBTILE_W as u32 || rect.h > SUBTILE_H as u32)
+        {
+            bail!(
+                "Quadrant CacheHitRegion::{:?} is incompatible with tile rect {rect:?}.",
+                self.region
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Returns the exact bitpacked index byte length for `n_pixels` pixels indexed
 /// into an `n_colors`-entry palette (`1`/`2`/`4`/`8` bpp for `2`/`3..=4`/
 /// `5..=16`/`17..=256` colors).
@@ -1506,6 +1801,13 @@ impl TilePayload {
                     .sum::<usize>()
             },
         }
+    }
+
+    /// Deterministic compressed L2 byte charge shared identically by `wprsd`
+    /// and `wprsc` for lockstep S3-FIFO accounting.
+    #[inline]
+    pub fn l2_cached_bytes(&self) -> usize {
+        self.payload_len().saturating_add(L2_SLOT_OVERHEAD_BYTES)
     }
 
     fn write_framed<W: Write>(
