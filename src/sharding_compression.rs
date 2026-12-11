@@ -15,7 +15,9 @@
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::ffi::CStr;
+use std::ffi::c_char;
 use std::ffi::c_int;
+use std::ffi::c_uint;
 use std::ffi::c_void;
 use std::hint;
 use std::num::NonZeroUsize;
@@ -44,6 +46,8 @@ use crate::filtering::palette::PaletteScratch;
 use crate::prelude::*;
 use crate::serialization::framing::EncodedBytes;
 use crate::serialization::framing::JpegSubsamp;
+use crate::serialization::framing::MAX_JPEG_QUALITY;
+use crate::serialization::framing::MIN_JPEG_QUALITY;
 use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TILE_W;
 use crate::vec4u8::Vec4u8;
@@ -860,41 +864,220 @@ fn tj_error(handle: turbojpeg::raw::tjhandle) -> anyhow::Error {
     anyhow!("turbojpeg: {}", msg.to_string_lossy())
 }
 
-struct RawJpegCompressor {
-    handle: turbojpeg::raw::tjhandle,
+// Perceptual YCbCr luma base quantization matrix (`kBaseQuantMatrixYCbCr[0..64]`)
+// and low-quality frequency exponents (`kExponent`) from upstream `libjxl`
+// (`lib/jpegli/quant.cc`), stored in natural 8x8 row-major DCT order.
+const JPEGLI_YCBCR_GLOBAL_SCALE: f32 = 1.7396601;
+// Chroma-to-luma quantization ratio (`YC135`): balanced 2-table perceptual
+// chroma scaling without aggressive Cb rolloff on saturated desktop UI edges.
+const JPEGLI_YC135_CHROMA_RATIO: f32 = 1.35;
+// Butteraugli-equivalent distance target at `quality == 90`, matching stock
+// Annex K Q90 bitrate while sharply reducing ringing and chroma bleed.
+const JPEGLI_Q90_DISTANCE: f32 = 1.15;
+// Non-linear low-frequency scaling knee (`kDist0` in `lib/jpegli/quant.cc`).
+const JPEGLI_NONLINEAR_DIST0: f32 = 1.5;
+
+#[rustfmt::skip]
+const JPEGLI_YCBCR_Y_BASE: [f32; 64] = [
+    1.239741, 1.7227116, 2.9212167, 2.8127375, 3.3398197, 3.4636037, 3.8409152, 3.86956,
+    1.7227116, 2.0928895, 2.8456762, 2.7045069, 3.4407673, 3.1662323, 4.025209, 4.0353246,
+    2.9212167, 2.8456762, 2.9587402, 3.3862948, 3.6195238, 3.904628, 3.7578359, 4.2374477,
+    2.8127375, 2.7045069, 3.3862948, 3.3800588, 4.167987, 4.8055105, 4.784259, 4.605934,
+    3.3398197, 3.4407673, 3.6195238, 4.167987, 4.579851, 4.923237, 5.574107, 5.4853334,
+    3.4636037, 3.1662323, 3.904628, 4.8055105, 4.923237, 5.43936, 5.093896, 6.0872254,
+    3.8409152, 4.025209, 3.7578359, 4.784259, 5.574107, 5.093896, 5.438461, 5.403736,
+    3.86956, 4.0353246, 4.2374477, 4.605934, 5.4853334, 6.0872254, 5.403736, 4.377871,
+];
+
+#[rustfmt::skip]
+const JPEGLI_DISTANCE_EXPONENT: [f32; 64] = [
+    1.00, 0.51, 0.67, 0.74, 1.00, 1.00, 1.00, 1.00,
+    0.51, 0.66, 0.69, 0.87, 1.00, 1.00, 1.00, 1.00,
+    0.67, 0.69, 0.84, 0.83, 0.96, 1.00, 1.00, 1.00,
+    0.74, 0.87, 0.83, 1.00, 1.00, 0.91, 0.91, 1.00,
+    1.00, 1.00, 0.96, 1.00, 1.00, 1.00, 1.00, 1.00,
+    1.00, 1.00, 1.00, 0.91, 1.00, 1.00, 1.00, 1.00,
+    1.00, 1.00, 1.00, 0.91, 1.00, 1.00, 1.00, 1.00,
+    1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00,
+];
+
+/// Maps JPEG quality `1..=100` to `jpegli` Butteraugli distance
+/// (`jpegli_quality_to_distance` in upstream `libjxl` `lib/jpegli/encode.cc`),
+/// returning `1.0` at `quality == 90`.
+fn jpegli_quality_to_distance(quality: u8) -> f32 {
+    let q = quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY);
+    if q >= 100 {
+        0.01
+    } else if q >= 30 {
+        0.1 + f32::from(100 - q) * 0.09
+    } else {
+        let qf = f32::from(q);
+        (53.0 / 3000.0) * qf * qf - (23.0 / 20.0) * qf + 25.0
+    }
 }
 
-// SAFETY: Each libjpeg-turbo handle owns independent compression state and is
-// moved into a single worker thread slot (never shared concurrently).
+/// Computes the baseline 8-bit (`1..=255`) `jpegli-YC135` luma (`Y`) and
+/// chroma (`Cb`/`Cr`) quantization tables in natural 8x8 DCT order for
+/// `quality` (`1..=100`), normalized to `d = 1.15` at `quality == 90`.
+fn compute_jpegli_yc135_tables(quality: u8) -> ([c_uint; 64], [c_uint; 64]) {
+    let distance = jpegli_quality_to_distance(quality) * JPEGLI_Q90_DISTANCE;
+    let mut y_table = [1 as c_uint; 64];
+    let mut c_table = [1 as c_uint; 64];
+    for k in 0..64 {
+        let dist_scale = if distance < JPEGLI_NONLINEAR_DIST0 {
+            distance
+        } else {
+            let exp = JPEGLI_DISTANCE_EXPONENT[k];
+            let mul = JPEGLI_NONLINEAR_DIST0.powf(1.0 - exp);
+            (0.5 * distance).max(mul * distance.powf(exp))
+        };
+        let y_f = JPEGLI_YCBCR_GLOBAL_SCALE * dist_scale * JPEGLI_YCBCR_Y_BASE[k];
+        let c_f = y_f * JPEGLI_YC135_CHROMA_RATIO;
+        y_table[k] = (y_f.round() as i32).clamp(1, 255) as c_uint;
+        c_table[k] = (c_f.round() as i32).clamp(1, 255) as c_uint;
+    }
+    (y_table, c_table)
+}
+
+#[repr(C)]
+struct WprsJpegCompressor {
+    _private: [u8; 0],
+}
+
+unsafe extern "C" {
+    fn wprs_jpeg_compressor_new() -> *mut WprsJpegCompressor;
+    fn wprs_jpeg_compressor_free(comp: *mut WprsJpegCompressor);
+    fn wprs_jpeg_compress_bgrx(
+        comp: *mut WprsJpegCompressor,
+        src_bgrx: *const u8,
+        width: u32,
+        pitch: usize,
+        height: u32,
+        y_h_samp: c_int,
+        y_v_samp: c_int,
+        y_table: *const c_uint,
+        c_table: *const c_uint,
+        dst_buf: *mut u8,
+        dst_cap: usize,
+        out_len: *mut usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+}
+
+struct RawJpegCompressor {
+    handle: *mut WprsJpegCompressor,
+    cached_quality: Option<u8>,
+    y_table: [c_uint; 64],
+    c_table: [c_uint; 64],
+}
+
+// SAFETY: Each `WprsJpegCompressor` owns an independent `jpeg_compress_struct`
+// and is moved into a single worker thread slot (never shared concurrently).
 unsafe impl Send for RawJpegCompressor {}
 
 impl Drop for RawJpegCompressor {
     fn drop(&mut self) {
-        // SAFETY: `self.handle` was created by `tj3Init` and is destroyed once.
-        unsafe { turbojpeg::raw::tj3Destroy(self.handle) };
+        // SAFETY: `self.handle` was created by `wprs_jpeg_compressor_new` and
+        // is destroyed once.
+        unsafe { wprs_jpeg_compressor_free(self.handle) };
     }
 }
 
 impl RawJpegCompressor {
     fn new() -> Result<Self> {
-        // SAFETY: `tj3Init` takes a valid `TJINIT` enum value.
-        let handle =
-            unsafe { turbojpeg::raw::tj3Init(turbojpeg::raw::TJINIT_TJINIT_COMPRESS as c_int) };
+        // SAFETY: Allocates and initializes an opaque `wprs_jpeg_compressor`.
+        let handle = unsafe { wprs_jpeg_compressor_new() };
         if handle.is_null() {
-            return Err(tj_error(ptr::null_mut()));
+            bail!("libjpeg-turbo: failed to initialize JPEG compressor");
         }
-        let mut this = Self { handle };
-        this.set(turbojpeg::raw::TJPARAM_TJPARAM_NOREALLOC, 1)?;
-        Ok(this)
+        Ok(Self {
+            handle,
+            cached_quality: None,
+            y_table: [1; 64],
+            c_table: [1; 64],
+        })
     }
 
-    fn set(&mut self, param: turbojpeg::raw::TJPARAM, value: c_int) -> Result<()> {
-        // SAFETY: `self.handle` is a valid live compressor handle.
-        let res = unsafe { turbojpeg::raw::tj3Set(self.handle, param as c_int, value) };
-        if res != 0 {
-            return Err(tj_error(self.handle));
+    /// Compresses a `width x height` BGRX rectangle starting at `src` (row
+    /// stride `pitch` bytes) into `dst`, returning the number of JPEG bytes
+    /// written.
+    ///
+    /// # Safety
+    /// `src` must point to `height` readable, initialized rows of `width * 4`
+    /// bytes separated by `pitch >= width * 4` bytes, with no concurrent
+    /// mutation within `[row * pitch .. row * pitch + width * 4)`.
+    unsafe fn compress_bgrx_into(
+        &mut self,
+        src: *const u8,
+        width: usize,
+        pitch: usize,
+        height: usize,
+        quality: u8,
+        subsamp: JpegSubsamp,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
+            bail!(
+                "invalid JPEG quality {quality}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
+            );
         }
-        Ok(())
+        if width == 0 || height == 0 || pitch < width.saturating_mul(4) {
+            bail!("invalid JPEG encode geometry {width}x{height} pitch={pitch}");
+        }
+        let width_u32: u32 = width.try_into().context(loc!(), "JPEG width exceeds u32")?;
+        let height_u32: u32 = height
+            .try_into()
+            .context(loc!(), "JPEG height exceeds u32")?;
+
+        if self.cached_quality != Some(quality) {
+            let (y_table, c_table) = compute_jpegli_yc135_tables(quality);
+            self.y_table = y_table;
+            self.c_table = c_table;
+            self.cached_quality = Some(quality);
+        }
+
+        let (y_h_samp, y_v_samp): (c_int, c_int) = match subsamp {
+            JpegSubsamp::Sub444 => (1, 1),
+            JpegSubsamp::Sub422 => (2, 1),
+            JpegSubsamp::Sub420 => (2, 2),
+        };
+        let mut out_len = 0usize;
+        let mut err_buf = [0 as c_char; 256];
+        // SAFETY: `self.handle` is live, caller upholds the `src` geometry
+        // contract, `y_table` and `c_table` each contain 64 initialized
+        // entries, and `dst` / `err_buf` are valid writable buffers.
+        let rc = unsafe {
+            wprs_jpeg_compress_bgrx(
+                self.handle,
+                src,
+                width_u32,
+                pitch,
+                height_u32,
+                y_h_samp,
+                y_v_samp,
+                self.y_table.as_ptr(),
+                self.c_table.as_ptr(),
+                dst.as_mut_ptr(),
+                dst.len(),
+                &mut out_len,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            // SAFETY: `wprs_jpeg_compress_bgrx` NUL-terminates `err_buf` on
+            // failure whenever `err_cap > 0`.
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) };
+            bail!("libjpeg-turbo: {}", msg.to_string_lossy());
+        }
+        if out_len > dst.len() {
+            bail!(
+                "libjpeg-turbo returned invalid output size {out_len} (cap {})",
+                dst.len()
+            );
+        }
+        Ok(out_len)
     }
 }
 
@@ -1181,8 +1364,6 @@ pub(crate) struct CompressorWorkerState {
     pub(crate) filt_alpha: Vec<u8>,
     pub(crate) palette: PaletteScratch,
     jpeg_compressor: Option<RawJpegCompressor>,
-    jpeg_quality: u8,
-    jpeg_subsamp: JpegSubsamp,
     pub(crate) jpeg_pixels: Vec<u8>,
     jpeg_out: Vec<u8>,
     pub(crate) worker_idx: usize,
@@ -1203,8 +1384,6 @@ impl CompressorWorkerState {
             filt_alpha: Vec::new(),
             palette: PaletteScratch::new(),
             jpeg_compressor: None,
-            jpeg_quality: 0,
-            jpeg_subsamp: JpegSubsamp::Sub444,
             jpeg_pixels: Vec::new(),
             jpeg_out: Vec::new(),
             worker_idx,
@@ -1261,8 +1440,9 @@ impl CompressorWorkerState {
     }
 
     /// Compresses a `width x height` BGRX rectangle starting at `src` with row
-    /// stride `pitch` bytes directly via `tj3Compress8`, lazily initializing
-    /// `RawJpegCompressor` and reusing `self.jpeg_out` across tiles.
+    /// stride `pitch` bytes via `libjpeg-turbo` using `jpegli-YC135` perceptual
+    /// quantization tables, lazily initializing `RawJpegCompressor` and reusing
+    /// `self.jpeg_out` across tiles.
     ///
     /// # Safety
     /// `src` must point to `height` readable, initialized rows of `width * 4`
@@ -1280,70 +1460,40 @@ impl CompressorWorkerState {
         quality: u8,
         subsamp: JpegSubsamp,
     ) -> Result<Vec<u8>> {
+        if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
+            bail!(
+                "invalid JPEG quality {quality}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
+            );
+        }
         if width == 0 || height == 0 || pitch < width.saturating_mul(4) {
             bail!("invalid JPEG encode geometry {width}x{height} pitch={pitch}");
         }
-        let width_i: c_int = width
-            .try_into()
-            .context(loc!(), "JPEG width exceeds c_int")?;
-        let pitch_i: c_int = pitch
-            .try_into()
-            .context(loc!(), "JPEG pitch exceeds c_int")?;
-        let height_i: c_int = height
-            .try_into()
-            .context(loc!(), "JPEG height exceeds c_int")?;
 
-        let tj_subsamp: turbojpeg::Subsamp = subsamp.into();
-        let needed = turbojpeg::compressed_buf_len(width, height, tj_subsamp).location(loc!())?;
+        let needed =
+            turbojpeg::compressed_buf_len(width, height, subsamp.into()).location(loc!())?;
         if self.jpeg_out.len() < needed {
             self.jpeg_out.resize(needed, 0);
         }
-        let newly_created = self.jpeg_compressor.is_none();
         let comp = match &mut self.jpeg_compressor {
             Some(c) => c,
             None => self
                 .jpeg_compressor
                 .insert(RawJpegCompressor::new().location(loc!())?),
         };
-        if newly_created || self.jpeg_quality != quality {
-            comp.set(
-                turbojpeg::raw::TJPARAM_TJPARAM_QUALITY,
-                c_int::from(quality),
-            )
-            .location(loc!())?;
-            self.jpeg_quality = quality;
-        }
-        if newly_created || self.jpeg_subsamp != subsamp {
-            comp.set(turbojpeg::raw::TJPARAM_TJPARAM_SUBSAMP, tj_subsamp as c_int)
-                .location(loc!())?;
-            self.jpeg_subsamp = subsamp;
-        }
-        let mut out_ptr = self.jpeg_out.as_mut_ptr();
-        let mut out_len: turbojpeg::raw::size_t = needed
-            .try_into()
-            .context(loc!(), "JPEG output buffer len exceeds size_t")?;
         // SAFETY: Caller guarantees `src` is valid for `height` rows of
-        // `width * 4` bytes at stride `pitch`, `comp.handle` has
-        // `TJPARAM_NOREALLOC = 1`, and `out_ptr` has `needed` writable bytes.
-        let res = unsafe {
-            turbojpeg::raw::tj3Compress8(
-                comp.handle,
+        // `width * 4` bytes at stride `pitch`.
+        let written = unsafe {
+            comp.compress_bgrx_into(
                 src,
-                width_i,
-                pitch_i,
-                height_i,
-                turbojpeg::raw::TJPF_TJPF_BGRX,
-                &mut out_ptr,
-                &mut out_len,
+                width,
+                pitch,
+                height,
+                quality,
+                subsamp,
+                &mut self.jpeg_out[..needed],
             )
-        };
-        if res != 0 {
-            return Err(tj_error(comp.handle)).location(loc!());
         }
-        let written = out_len as usize;
-        if out_ptr.is_null() || written > needed {
-            bail!("turbojpeg returned invalid output size {written} (cap {needed})");
-        }
+        .location(loc!())?;
         Ok(self.jpeg_out[..written].to_vec())
     }
 

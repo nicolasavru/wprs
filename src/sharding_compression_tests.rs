@@ -711,3 +711,403 @@ fn test_compress_aos_bgr_level_neg2_and_class_switching() {
     };
     assert_eq!(aos_l3, ref_scratch[..ref_l3_n]);
 }
+
+#[rustfmt::skip]
+const EXPECTED_Q90_Y: [c_uint; 64] = [
+     2,  3,  6,  6,  7,  7,  8,  8,
+     3,  4,  6,  5,  7,  6,  8,  8,
+     6,  6,  6,  7,  7,  8,  8,  8,
+     6,  5,  7,  7,  8, 10, 10,  9,
+     7,  7,  7,  8,  9, 10, 11, 11,
+     7,  6,  8, 10, 10, 11, 10, 12,
+     8,  8,  8, 10, 11, 10, 11, 11,
+     8,  8,  8,  9, 11, 12, 11,  9,
+];
+
+#[rustfmt::skip]
+const EXPECTED_Q90_C: [c_uint; 64] = [
+     3,  5,  8,  8,  9,  9, 10, 10,
+     5,  6,  8,  7,  9,  9, 11, 11,
+     8,  8,  8,  9, 10, 11, 10, 11,
+     8,  7,  9,  9, 11, 13, 13, 12,
+     9,  9, 10, 11, 12, 13, 15, 15,
+     9,  9, 11, 13, 13, 15, 14, 16,
+    10, 11, 10, 13, 15, 14, 15, 15,
+    10, 11, 11, 12, 15, 16, 15, 12,
+];
+
+// ITU-T T.81 Table A.6 zigzag-to-natural-order index map.
+#[rustfmt::skip]
+const JPEG_ZIGZAG_TO_NATURAL: [usize; 64] = [
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+#[test]
+fn test_jpegli_yc135_tables_monotonic_bounds_and_q90_values() {
+    let (y90, c90) = compute_jpegli_yc135_tables(90);
+    assert_eq!(y90, EXPECTED_Q90_Y);
+    assert_eq!(c90, EXPECTED_Q90_C);
+
+    let (y100, c100) = compute_jpegli_yc135_tables(100);
+    assert_eq!(y100, [1 as c_uint; 64]);
+    assert_eq!(c100, [1 as c_uint; 64]);
+
+    let mut prev = compute_jpegli_yc135_tables(MIN_JPEG_QUALITY);
+    for (&yv, &cv) in prev.0.iter().zip(prev.1.iter()) {
+        assert!((1..=255).contains(&yv));
+        assert!((1..=255).contains(&cv));
+        assert!(cv >= yv);
+    }
+    for q in (MIN_JPEG_QUALITY + 1)..=MAX_JPEG_QUALITY {
+        let cur = compute_jpegli_yc135_tables(q);
+        for k in 0..64 {
+            assert!((1..=255).contains(&cur.0[k]), "q={q} k={k}");
+            assert!((1..=255).contains(&cur.1[k]), "q={q} k={k}");
+            assert!(cur.1[k] >= cur.0[k], "q={q} k={k}");
+            assert!(
+                cur.0[k] <= prev.0[k],
+                "Y non-monotonic at q={q} k={k}: {} > {}",
+                cur.0[k],
+                prev.0[k]
+            );
+            assert!(
+                cur.1[k] <= prev.1[k],
+                "C non-monotonic at q={q} k={k}: {} > {}",
+                cur.1[k],
+                prev.1[k]
+            );
+        }
+        prev = cur;
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_jpeg_dqt_marker_matches_jpegli_yc135_q90() {
+    let mut comp_state = CompressorWorkerState::new(0, 1).unwrap();
+    let w = 64usize;
+    let h = 64usize;
+    let mut bgrx = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let off = (y * w + x) * 4;
+            bgrx[off] = ((x * 4 + y) & 0xFF) as u8;
+            bgrx[off + 1] = ((x * 2 + y * 3) & 0xFF) as u8;
+            bgrx[off + 2] = (((x * 5) ^ (y * 7)) & 0xFF) as u8;
+            bgrx[off + 3] = 0xAA;
+        }
+    }
+
+    for (subsamp, expected_y_hv) in [
+        (JpegSubsamp::Sub444, 0x11u8),
+        (JpegSubsamp::Sub422, 0x21u8),
+        (JpegSubsamp::Sub420, 0x22u8),
+    ] {
+        // SAFETY: `bgrx` has `w * h * 4` initialized bytes.
+        let jpeg = unsafe {
+            comp_state.compress_jpeg_strided_raw(bgrx.as_ptr(), w, w * 4, h, 90, subsamp)
+        }
+        .unwrap();
+        assert!(jpeg.len() >= 4 && jpeg[0] == 0xFF && jpeg[1] == 0xD8);
+
+        let mut dqt_tables: [Option<[c_uint; 64]>; 4] = [None; 4];
+        let mut sof0_comps: Option<[(u8, u8); 3]> = None;
+        let mut pos = 2usize;
+        while pos + 2 <= jpeg.len() {
+            assert_eq!(jpeg[pos], 0xFF, "expected marker at offset {pos}");
+            while pos < jpeg.len() && jpeg[pos] == 0xFF {
+                pos += 1;
+            }
+            assert!(pos < jpeg.len());
+            let marker = jpeg[pos];
+            pos += 1;
+            if marker == 0xDA || marker == 0xD9 {
+                break;
+            }
+            assert!(pos + 2 <= jpeg.len());
+            let seg_len = u16::from_be_bytes([jpeg[pos], jpeg[pos + 1]]) as usize;
+            assert!(seg_len >= 2 && pos + seg_len <= jpeg.len());
+            let payload = &jpeg[pos + 2..pos + seg_len];
+            pos += seg_len;
+
+            if marker == 0xDB {
+                let mut p = 0usize;
+                while p < payload.len() {
+                    let pq_tq = payload[p];
+                    p += 1;
+                    let pq = pq_tq >> 4;
+                    let tq = (pq_tq & 0x0F) as usize;
+                    assert_eq!(pq, 0, "expected 8-bit baseline DQT precision");
+                    assert!(tq < 4 && p + 64 <= payload.len());
+                    let mut natural = [0 as c_uint; 64];
+                    for (zz_idx, &nat_idx) in JPEG_ZIGZAG_TO_NATURAL.iter().enumerate() {
+                        natural[nat_idx] = c_uint::from(payload[p + zz_idx]);
+                    }
+                    dqt_tables[tq] = Some(natural);
+                    p += 64;
+                }
+            } else if marker == 0xC0 {
+                assert_eq!(payload[0], 8, "expected 8-bit baseline SOF0");
+                assert_eq!(u16::from_be_bytes([payload[1], payload[2]]) as usize, h);
+                assert_eq!(u16::from_be_bytes([payload[3], payload[4]]) as usize, w);
+                assert_eq!(payload[5], 3, "expected 3 YCbCr components");
+                let mut comps = [(0u8, 0u8); 3];
+                for (ci, slot) in comps.iter_mut().enumerate() {
+                    let base = 6 + ci * 3;
+                    *slot = (payload[base + 1], payload[base + 2]);
+                }
+                sof0_comps = Some(comps);
+            }
+        }
+
+        assert_eq!(dqt_tables[0], Some(EXPECTED_Q90_Y), "{subsamp:?} Y DQT");
+        assert_eq!(dqt_tables[1], Some(EXPECTED_Q90_C), "{subsamp:?} C DQT");
+        assert_eq!(dqt_tables[2], None);
+        assert_eq!(dqt_tables[3], None);
+        assert_eq!(
+            sof0_comps,
+            Some([(expected_y_hv, 0), (0x11, 1), (0x11, 1)]),
+            "{subsamp:?} SOF0 components"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_jpeg_roundtrip_qualities_subsamp_odd_dims_and_strided() {
+    let mut comp_state = CompressorWorkerState::new(0, 1).unwrap();
+    let mut decomp_state = DecompressorWorkerState::new(0).unwrap();
+
+    let make_strided_bgrx = |w: usize, h: usize, stride_px: usize| -> Vec<u8> {
+        let tri = |v: usize| -> u8 {
+            let m = v % 510;
+            if m < 255 { m as u8 } else { (510 - m) as u8 }
+        };
+        let mut buf = vec![0x5Au8; h * stride_px * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * stride_px + x) * 4;
+                buf[off] = tri(x * 3 + y * 5 + 17);
+                buf[off + 1] = tri(x * 7 + y * 2 + 63);
+                buf[off + 2] = tri(x * 2 + y * 9 + 111);
+                buf[off + 3] = 0x33;
+            }
+        }
+        buf
+    };
+
+    for (w, h, pad_px) in [(1, 1, 7), (17, 19, 13), (64, 64, 0), (255, 129, 37)] {
+        let stride_px = w + pad_px;
+        let src = make_strided_bgrx(w, h, stride_px);
+        let dst_stride_px = w + 11;
+
+        for subsamp in [
+            JpegSubsamp::Sub444,
+            JpegSubsamp::Sub422,
+            JpegSubsamp::Sub420,
+        ] {
+            let mut prev_q90_jpeg = Vec::new();
+            let mut prev_q70_jpeg = Vec::new();
+            for quality in [1u8, 50, 70, 85, 90, 95, 100] {
+                // SAFETY: `src` owns `h * stride_px * 4` initialized bytes.
+                let jpeg = unsafe {
+                    comp_state.compress_jpeg_strided_raw(
+                        src.as_ptr(),
+                        w,
+                        stride_px * 4,
+                        h,
+                        quality,
+                        subsamp,
+                    )
+                }
+                .unwrap();
+                if quality == 70 {
+                    prev_q70_jpeg = jpeg.clone();
+                } else if quality == 90 {
+                    prev_q90_jpeg = jpeg.clone();
+                }
+
+                let mut dst = vec![0xA5u8; h * dst_stride_px * 4];
+                // SAFETY: `dst` owns `h * dst_stride_px * 4` writable bytes.
+                unsafe {
+                    decomp_state.decompress_jpeg_into_raw(
+                        &jpeg,
+                        w,
+                        h,
+                        dst.as_mut_ptr(),
+                        dst_stride_px * 4,
+                    )
+                }
+                .unwrap();
+
+                let mut sse = 0u64;
+                for y in 0..h {
+                    for x in 0..w {
+                        let s_off = (y * stride_px + x) * 4;
+                        let d_off = (y * dst_stride_px + x) * 4;
+                        assert_eq!(dst[d_off + 3], 0xFF, "alpha must be 0xFF");
+                        for ch in 0..3 {
+                            let d = i64::from(src[s_off + ch]) - i64::from(dst[d_off + ch]);
+                            sse += (d * d) as u64;
+                        }
+                    }
+                    let pad_start = (y * dst_stride_px + w) * 4;
+                    let pad_end = (y + 1) * dst_stride_px * 4;
+                    assert!(
+                        dst[pad_start..pad_end].iter().all(|&b| b == 0xA5),
+                        "decode overwrote row padding"
+                    );
+                }
+                if w >= 64 && subsamp == JpegSubsamp::Sub444 && quality >= 90 {
+                    let mse = sse as f64 / ((w * h * 3) as f64);
+                    let psnr = if mse == 0.0 {
+                        99.0
+                    } else {
+                        10.0 * ((255.0 * 255.0) / mse).log10()
+                    };
+                    let min_psnr = if quality == 100 { 48.0 } else { 40.0 };
+                    assert!(
+                        psnr >= min_psnr,
+                        "{w}x{h} Q{quality} {subsamp:?}: PSNR {psnr:.2} < {min_psnr}"
+                    );
+                }
+            }
+            if w >= 17 {
+                assert_ne!(
+                    prev_q70_jpeg, prev_q90_jpeg,
+                    "cached DQT tables must update when quality changes"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_jpeg_error_recovery_and_invalid_args() {
+    let mut comp = RawJpegCompressor::new().unwrap();
+    let mut fresh = RawJpegCompressor::new().unwrap();
+    let mut decomp_state = DecompressorWorkerState::new(0).unwrap();
+
+    let w = 64usize;
+    let h = 64usize;
+    let mut src = vec![0u8; w * h * 4];
+    let mut prng = 0x1234_5678_9ABC_DEF0u64;
+    for chunk in src.as_chunks_mut::<4>().0 {
+        prng = prng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        chunk[0] = (prng >> 56) as u8;
+        chunk[1] = (prng >> 48) as u8;
+        chunk[2] = (prng >> 40) as u8;
+        chunk[3] = 0xFF;
+    }
+
+    // Tiny destination buffers must fail cleanly via setjmp/longjmp (no
+    // abort) and leave `comp` completely reusable.
+    for cap in [0usize, 1, 16, 128, 512] {
+        let mut tiny = vec![0u8; cap];
+        // SAFETY: `src` has `w * h * 4` initialized bytes.
+        let err = unsafe {
+            comp.compress_bgrx_into(
+                src.as_ptr(),
+                w,
+                w * 4,
+                h,
+                90,
+                JpegSubsamp::Sub444,
+                &mut tiny,
+            )
+        }
+        .expect_err(&format!("expected overflow error for cap={cap}"));
+        assert!(
+            !err.to_string().is_empty(),
+            "error message must be non-empty for cap={cap}"
+        );
+    }
+
+    // Invalid quality and geometry must fail cleanly without corrupting state.
+    let needed = turbojpeg::compressed_buf_len(w, h, turbojpeg::Subsamp::None).unwrap();
+    let mut ok_buf = vec![0u8; needed];
+    for bad_q in [0u8, 101, 255] {
+        // SAFETY: `src` has `w * h * 4` initialized bytes.
+        assert!(
+            unsafe {
+                comp.compress_bgrx_into(
+                    src.as_ptr(),
+                    w,
+                    w * 4,
+                    h,
+                    bad_q,
+                    JpegSubsamp::Sub444,
+                    &mut ok_buf,
+                )
+            }
+            .is_err()
+        );
+    }
+    // SAFETY: Geometry check rejects before reading `src`.
+    assert!(
+        unsafe {
+            comp.compress_bgrx_into(
+                src.as_ptr(),
+                w,
+                w * 4 - 1,
+                h,
+                90,
+                JpegSubsamp::Sub444,
+                &mut ok_buf,
+            )
+        }
+        .is_err()
+    );
+
+    // Subsequent compress on the same handle must succeed and match a fresh
+    // compressor bit-for-bit.
+    // SAFETY: `src` has `w * h * 4` initialized bytes.
+    let written = unsafe {
+        comp.compress_bgrx_into(
+            src.as_ptr(),
+            w,
+            w * 4,
+            h,
+            90,
+            JpegSubsamp::Sub444,
+            &mut ok_buf,
+        )
+    }
+    .unwrap();
+    let mut ref_buf = vec![0u8; needed];
+    // SAFETY: `src` has `w * h * 4` initialized bytes.
+    let ref_written = unsafe {
+        fresh.compress_bgrx_into(
+            src.as_ptr(),
+            w,
+            w * 4,
+            h,
+            90,
+            JpegSubsamp::Sub444,
+            &mut ref_buf,
+        )
+    }
+    .unwrap();
+    assert_eq!(&ok_buf[..written], &ref_buf[..ref_written]);
+
+    decomp_state
+        .decompress_jpeg_to_scratch(&ok_buf[..written], w, h)
+        .unwrap();
+    assert!(
+        decomp_state.jpeg_pixels[..w * h * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px[3] == 0xFF)
+    );
+}
