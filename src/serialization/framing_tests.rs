@@ -232,6 +232,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
                     format,
                 },
                 incremental,
+                copy_rects: Vec::new(),
                 tile_rects,
             };
             let mut wire = Vec::new();
@@ -242,18 +243,20 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         }
     }
 
-    // Invalid BufferFormat and incremental tags must return Err.
+    // Invalid BufferFormat and flags tags must return Err.
     let mut bad = [0u8; RAW_BUFFER_HEADER_LEN];
     bad[36] = 9;
     assert!(RawBufferHeader::framed_read(&mut bad.as_slice()).is_err());
 
-    let mut bad_inc = [0u8; RAW_BUFFER_HEADER_LEN];
-    bad_inc[37] = 2;
-    assert!(RawBufferHeader::framed_read(&mut bad_inc.as_slice()).is_err());
+    // `flags = 0x02` (COPY_RECTS without INCREMENTAL) and unknown bits (`0x04`) must fail.
+    for bad_flags in [HEADER_FLAG_COPY_RECTS, 0x04, 0xFF] {
+        let mut bad_hdr = [0u8; RAW_BUFFER_HEADER_LEN];
+        bad_hdr[37] = bad_flags;
+        assert!(RawBufferHeader::framed_read(&mut bad_hdr.as_slice()).is_err());
+    }
 
-    // Invalid metadata and out-of-bounds tile count/rect must fail in framed_read.
-    let mut bad_count = Vec::new();
-    RawBufferHeader {
+    // Invalid metadata and out-of-bounds tile count/rect must fail on both write and read.
+    let bad_count_hdr = RawBufferHeader {
         frame_seq: 1,
         client: ClientId(42),
         surface: WlSurfaceId(99),
@@ -264,6 +267,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             format: BufferFormat::Xrgb8888,
         },
         incremental: true,
+        copy_rects: Vec::new(),
         tile_rects: vec![
             TileRect {
                 x: 0,
@@ -273,13 +277,24 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             };
             5
         ],
-    }
-    .framed_write(&mut bad_count)
+    };
+    assert!(bad_count_hdr.framed_write(&mut Vec::new()).is_err());
+    let mut bad_count = Vec::new();
+    write_fixed::<RAW_BUFFER_HEADER_LEN, _>(&mut bad_count, |cur| {
+        cur.put_u64(1);
+        cur.put_u64(42);
+        cur.put_u64(99);
+        cur.put_i32(2);
+        cur.put_i32(2);
+        cur.put_i32(8);
+        cur.put_u8(BufferFormat::Xrgb8888.into());
+        cur.put_u8(HEADER_FLAG_INCREMENTAL);
+        cur.put_u32(5);
+    })
     .unwrap();
     assert!(RawBufferHeader::framed_read(&mut bad_count.as_slice()).is_err());
 
-    let mut oob_rect = Vec::new();
-    RawBufferHeader {
+    let oob_rect_hdr = RawBufferHeader {
         frame_seq: 1,
         client: ClientId(42),
         surface: WlSurfaceId(99),
@@ -290,14 +305,35 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             format: BufferFormat::Xrgb8888,
         },
         incremental: true,
+        copy_rects: Vec::new(),
         tile_rects: vec![TileRect {
             x: 8,
             y: 0,
             w: 16,
             h: 8,
         }],
+    };
+    assert!(oob_rect_hdr.framed_write(&mut Vec::new()).is_err());
+    let mut oob_rect = Vec::new();
+    write_fixed::<RAW_BUFFER_HEADER_LEN, _>(&mut oob_rect, |cur| {
+        cur.put_u64(1);
+        cur.put_u64(42);
+        cur.put_u64(99);
+        cur.put_i32(16);
+        cur.put_i32(16);
+        cur.put_i32(64);
+        cur.put_u8(BufferFormat::Xrgb8888.into());
+        cur.put_u8(HEADER_FLAG_INCREMENTAL);
+        cur.put_u32(1);
+    })
+    .unwrap();
+    TileRect {
+        x: 8,
+        y: 0,
+        w: 16,
+        h: 8,
     }
-    .framed_write(&mut oob_rect)
+    .write_framed(&mut oob_rect)
     .unwrap();
     assert!(RawBufferHeader::framed_read(&mut oob_rect.as_slice()).is_err());
 
@@ -522,6 +558,7 @@ fn test_streaming_compressed_tiles_and_errors() {
             format: BufferFormat::Xrgb8888,
         },
         incremental: true,
+        copy_rects: Vec::new(),
         tile_rects: vec![rect0, rect1],
     };
     let tile0 = CompressedTile {
@@ -702,6 +739,7 @@ fn test_streaming_compressed_tiles_and_errors() {
             format: BufferFormat::Xrgb8888,
         },
         incremental: false,
+        copy_rects: Vec::new(),
         tile_rects: large_rects.to_vec(),
     };
     let mut expected_hdr_wire = Vec::new();
@@ -1323,4 +1361,72 @@ fn test_copy_rect_validation_and_footprint_disjointness() {
         },
     ];
     assert!(validate_copy_rects(&overlapping, 1920, 1080).is_err());
+
+    // Wire roundtrip of RawBufferHeader with 1..=MAX_COPY_RECTS and 0/non-zero tiles.
+    let meta = BufferMetadata {
+        width: 1920,
+        height: 1080,
+        stride: 1920 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    for (crs, tiles) in [
+        (vec![vertical_up], vec![]),
+        (
+            vec![horiz_left],
+            vec![TileRect {
+                x: 1792,
+                y: 40,
+                w: 128,
+                h: 256,
+            }],
+        ),
+        (four_panes.to_vec(), vec![]),
+    ] {
+        let hdr = RawBufferHeader {
+            frame_seq: 77,
+            client: ClientId(3),
+            surface: WlSurfaceId(9),
+            metadata: meta,
+            incremental: true,
+            copy_rects: crs,
+            tile_rects: tiles,
+        };
+        let mut wire = Vec::new();
+        hdr.framed_write(&mut wire).unwrap();
+        assert_eq!(
+            RawBufferHeader::framed_read(&mut wire.as_slice()).unwrap(),
+            hdr
+        );
+    }
+
+    // Non-incremental RawBufferHeader with CopyRects must fail on write.
+    let bad_non_inc = RawBufferHeader {
+        frame_seq: 1,
+        client: ClientId(1),
+        surface: WlSurfaceId(1),
+        metadata: meta,
+        incremental: false,
+        copy_rects: vec![vertical_up],
+        tile_rects: vec![],
+    };
+    assert!(bad_non_inc.framed_write(&mut Vec::new()).is_err());
+
+    // Wire CopyRect count 0 or > MAX_COPY_RECTS must fail on read.
+    for bad_n in [0u8, (MAX_COPY_RECTS + 1) as u8] {
+        let mut wire = Vec::new();
+        write_fixed::<RAW_BUFFER_HEADER_LEN, _>(&mut wire, |cur| {
+            cur.put_u64(1);
+            cur.put_u64(1);
+            cur.put_u64(1);
+            cur.put_i32(1920);
+            cur.put_i32(1080);
+            cur.put_i32(1920 * 4);
+            cur.put_u8(BufferFormat::Xrgb8888.into());
+            cur.put_u8(HEADER_FLAG_INCREMENTAL | HEADER_FLAG_COPY_RECTS);
+            cur.put_u32(0);
+        })
+        .unwrap();
+        bad_n.framed_write(&mut wire).unwrap();
+        assert!(RawBufferHeader::framed_read(&mut wire.as_slice()).is_err());
+    }
 }

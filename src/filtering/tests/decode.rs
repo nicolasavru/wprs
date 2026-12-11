@@ -295,6 +295,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 surface: WlSurfaceId(1),
                 metadata: meta_2,
                 incremental: false,
+                copy_rects: Vec::new(),
                 tile_rects: two_tiles.tile_rects.clone(),
             },
             tiles: rx_short,
@@ -314,6 +315,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 surface: WlSurfaceId(1),
                 metadata: meta,
                 incremental: false,
+                copy_rects: Vec::new(),
                 tile_rects: vec![],
             },
             // Non-incremental covering only half the frame.
@@ -323,6 +325,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 surface: WlSurfaceId(1),
                 metadata: meta,
                 incremental: false,
+                copy_rects: Vec::new(),
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -337,6 +340,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 surface: WlSurfaceId(1),
                 metadata: meta,
                 incremental: true,
+                copy_rects: Vec::new(),
                 tile_rects: vec![
                     TileRect {
                         x: 0,
@@ -359,10 +363,33 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 surface: WlSurfaceId(1),
                 metadata: meta,
                 incremental: true,
+                copy_rects: Vec::new(),
                 tile_rects: vec![TileRect {
                     x: 32,
                     y: 0,
                     w: 33,
+                    h: 64,
+                }],
+            },
+            // Non-incremental with CopyRect.
+            RawBufferHeader {
+                frame_seq: 1,
+                client: ClientId(1),
+                surface: WlSurfaceId(1),
+                metadata: meta,
+                incremental: false,
+                copy_rects: vec![crate::serialization::framing::CopyRect {
+                    src_x: 0,
+                    src_y: 8,
+                    dst_x: 0,
+                    dst_y: 0,
+                    w: 64,
+                    h: 56,
+                }],
+                tile_rects: vec![TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 64,
                     h: 64,
                 }],
             },

@@ -181,4 +181,50 @@ fn test_frame_damage_sticky_full_and_limit_promotion() {
     let mut partial_empty_new_buf = FrameDamage::Rects(vec![rect]);
     partial_empty_new_buf.merge_commit(Some(Vec::new()), true);
     assert_eq!(partial_empty_new_buf, FrameDamage::Full);
+
+    // `ensure_covered` adds uncovered rects, skips covered ones, and respects `Full`/limit.
+    let mut dmg = FrameDamage::Empty;
+    let big = Rectangle::new(0, 0, 100, 100);
+    let inside = Rectangle::new(10, 10, 20, 20);
+    let outside = Rectangle::new(100, 0, 20, 20);
+    dmg.ensure_covered(big);
+    assert_eq!(dmg, FrameDamage::Rects(vec![big]));
+    dmg.ensure_covered(inside);
+    assert_eq!(dmg, FrameDamage::Rects(vec![big]));
+    dmg.ensure_covered(outside);
+    assert_eq!(dmg, FrameDamage::Rects(vec![big, outside]));
+    dmg.ensure_covered(Rectangle::new(0, 0, 0, 10));
+    assert_eq!(dmg, FrameDamage::Rects(vec![big, outside]));
+}
+
+#[test]
+fn test_rects_complement_exact_partition() {
+    let w = 640u32;
+    let h = 480u32;
+    let tr = |x, y, w, h| TileRect { x, y, w, h };
+    let cases: &[&[TileRect]] = &[
+        &[],
+        &[tr(0, 0, 640, 444)],
+        &[tr(0, 36, 640, 444)],
+        &[tr(200, 60, 400, 360)],
+        &[tr(0, 0, 640, 480)],
+        &[tr(100, 0, 200, 480)],
+        &[tr(0, 40, 280, 400), tr(320, 40, 300, 400)],
+        &[tr(0, 0, 300, 200), tr(340, 240, 300, 240)],
+    ];
+    for &holes in cases {
+        let parts = rects_complement(w, h, holes);
+        let mut area: u64 = holes.iter().map(|r| u64::from(r.w) * u64::from(r.h)).sum();
+        for (i, &p) in parts.iter().enumerate() {
+            assert!(p.w > 0 && p.h > 0 && p.x + p.w <= w && p.y + p.h <= h);
+            for &hole in holes {
+                assert!(!p.overlaps(hole), "{p:?} overlaps hole {hole:?}");
+            }
+            for &prev in &parts[..i] {
+                assert!(!p.overlaps(prev), "{p:?} overlaps sibling {prev:?}");
+            }
+            area += u64::from(p.w) * u64::from(p.h);
+        }
+        assert_eq!(area, u64::from(w) * u64::from(h));
+    }
 }
