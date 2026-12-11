@@ -28,6 +28,8 @@ use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
 use crate::filtering::arch::UnsafeWithRowKernel;
+use crate::filtering::view::DisjointImageMut;
+use crate::filtering::view::ImagePointer;
 use crate::prelude::*;
 use crate::serialization::framing::RowBand;
 use crate::serialization::framing::SUBTILE_H;
@@ -132,31 +134,6 @@ pub(crate) fn tile_quadrants(rect: TileRect) -> ([TileRect; 4], usize) {
     (out, n)
 }
 
-/// Raw pointer handle to the server's per-surface shadow pixel buffer
-/// preserving provenance for disjoint per-tile mutable writes across workers.
-pub(crate) struct ShadowRows {
-    pub(crate) base: *mut u8,
-    pub(crate) stride: usize,
-}
-
-// SAFETY: Every candidate base tile or scan sub-band is strictly in-bounds and
-// pairwise disjoint and claimed at most once via `AtomicUsize`, so concurrent
-// workers write to strictly disjoint pixel rectangles in `base`.
-unsafe impl Send for ShadowRows {}
-// SAFETY: Same disjoint-region invariant as `Send` above.
-unsafe impl Sync for ShadowRows {}
-
-impl ShadowRows {
-    /// # Safety
-    /// Caller must guarantee `(y, x_bytes..x_bytes + row_bytes)` lies within
-    /// the shadow buffer.
-    #[inline]
-    pub(crate) unsafe fn row_ptr(&self, y: usize, x_bytes: usize) -> *mut u8 {
-        // SAFETY: Caller upholds in-bounds invariants.
-        unsafe { self.base.add(y * self.stride + x_bytes) }
-    }
-}
-
 /// Copies `rect` from `src` (`wl_shm` via [`BufferPointer`]) into `shadow`.
 ///
 /// # Safety
@@ -165,10 +142,10 @@ impl ShadowRows {
 #[inline]
 pub(crate) unsafe fn copy_rect_to_shadow(
     src: BufferPointer<u8>,
-    shadow: &ShadowRows,
-    stride: usize,
+    shadow: DisjointImageMut<'_, u8>,
     rect: TileRect,
 ) {
+    let stride = shadow.stride();
     let x_bytes = rect.x as usize * 4;
     let row_bytes = rect.w as usize * 4;
     let y0 = rect.y as usize;
@@ -177,8 +154,7 @@ pub(crate) unsafe fn copy_rect_to_shadow(
         let (_, after_start) = src.split_at(row_off);
         let (src_row, _) = after_start.split_at(row_bytes);
         // SAFETY: Caller guarantees `rect` is in-bounds and disjoint across workers.
-        let dst_row =
-            unsafe { slice::from_raw_parts_mut(shadow.row_ptr(y0 + ry, x_bytes), row_bytes) };
+        let dst_row = unsafe { shadow.row_mut(y0 + ry, x_bytes, row_bytes) };
         src_row.copy_to_nonoverlapping(dst_row);
     }
 }
@@ -339,9 +315,8 @@ pub(crate) fn plan_incremental_scan(
 #[inline(always)]
 unsafe fn diff_and_update_strip_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
-    stride_px: usize,
+    src_img: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     rect: TileRect,
 ) -> bool {
     let x0 = rect.x as usize;
@@ -351,8 +326,7 @@ unsafe fn diff_and_update_strip_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     let h = rect.h as usize;
 
     for ry in 0..h {
-        let (_, after) = aos.split_at((y0 + ry) * stride_px + x0);
-        let (src_row, _) = after.split_at(w);
+        let src_row = src_img.sub_row(y0 + ry, x0, w);
         // SAFETY: Caller guarantees `rect` is in-bounds and disjoint across workers,
         // and `Vec4u8` is `repr(C, packed)` (align 1).
         let dst_row = unsafe {
@@ -360,8 +334,7 @@ unsafe fn diff_and_update_strip_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
         };
         if kernel.diff_and_update_row::<HAS_ALPHA>(src_row, dst_row) {
             for rem_ry in (ry + 1)..h {
-                let (_, rem_after) = aos.split_at((y0 + rem_ry) * stride_px + x0);
-                let (rem_src, _) = rem_after.split_at(w);
+                let rem_src = src_img.sub_row(y0 + rem_ry, x0, w);
                 // SAFETY: Caller guarantees `rect` is in-bounds and disjoint across workers.
                 let rem_dst = unsafe {
                     slice::from_raw_parts_mut(
@@ -386,19 +359,18 @@ unsafe fn diff_and_update_strip_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
 /// Rows `[y0, y1)` must be strictly in-bounds within `shadow` and disjoint from
 /// all rows concurrently accessed by other threads.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn diff_and_update_row_band_2d_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     data: BufferPointer<u8>,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
-    width: usize,
-    stride: usize,
+    src_img: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     y0: usize,
     y1: usize,
     dirty_slots: &[AtomicBool],
 ) {
-    let stride_px = stride / 4;
+    let width = src_img.width();
+    let stride = shadow.stride();
+    assert_eq!(src_img.stride() * 4, stride);
     let n_qx = dirty_slots.len();
     let mut qx_dirty = vec![false; n_qx];
     let mut dirty_count = 0usize;
@@ -412,7 +384,7 @@ unsafe fn diff_and_update_row_band_2d_with<K: RowDiffKernel, const HAS_ALPHA: bo
                 let (_, after) = data.split_at(off);
                 let (chunk, _) = after.split_at(bytes);
                 // SAFETY: `[y0, y1)` is strictly disjoint across workers.
-                let dst = unsafe { slice::from_raw_parts_mut(shadow.row_ptr(y, 0), bytes) };
+                let dst = unsafe { shadow.row_mut(y, 0, bytes) };
                 chunk.copy_to_nonoverlapping(dst);
             } else {
                 for ry in y..y1 {
@@ -420,16 +392,14 @@ unsafe fn diff_and_update_row_band_2d_with<K: RowDiffKernel, const HAS_ALPHA: bo
                     let (_, after) = data.split_at(off);
                     let (chunk, _) = after.split_at(vis_bytes);
                     // SAFETY: `[y0, y1)` is strictly disjoint across workers.
-                    let dst =
-                        unsafe { slice::from_raw_parts_mut(shadow.row_ptr(ry, 0), vis_bytes) };
+                    let dst = unsafe { shadow.row_mut(ry, 0, vis_bytes) };
                     chunk.copy_to_nonoverlapping(dst);
                 }
             }
             break;
         }
 
-        let (_, row_after) = aos.split_at(y * stride_px);
-        let (row_aos, _) = row_after.split_at(width);
+        let row_aos = src_img.row(y);
         // SAFETY: `[y0, y1)` is strictly disjoint across workers and `Vec4u8` has alignment 1.
         let dst_row =
             unsafe { slice::from_raw_parts_mut(shadow.row_ptr(y, 0).cast::<Vec4u8>(), width) };
@@ -468,11 +438,8 @@ unsafe fn diff_and_update_row_band_2d_with<K: RowDiffKernel, const HAS_ALPHA: bo
 unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     data: BufferPointer<u8>,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
-    width: usize,
-    stride: usize,
-    stride_px: usize,
+    src_img: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     n_qx: usize,
     sub_bands: &[ScanSubBand],
     dirty_flags: &[AtomicBool],
@@ -488,7 +455,7 @@ unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
             ScanSubBand::Strip1D { rect, slot_idx } => {
                 // SAFETY: `sub_bands` cover disjoint regions in `shadow`.
                 if unsafe {
-                    diff_and_update_strip_with::<K, HAS_ALPHA>(kernel, aos, shadow, stride_px, rect)
+                    diff_and_update_strip_with::<K, HAS_ALPHA>(kernel, src_img, shadow, rect)
                 } {
                     dirty_flags[slot_idx].store(true, Ordering::Relaxed);
                 }
@@ -500,10 +467,8 @@ unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
                     diff_and_update_row_band_2d_with::<K, HAS_ALPHA>(
                         kernel,
                         data,
-                        aos,
+                        src_img,
                         shadow,
-                        width,
-                        stride,
                         y0 as usize,
                         y1 as usize,
                         slots,
@@ -514,20 +479,17 @@ unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     }
 }
 
-struct DiffAndUpdateWorker<'a, 'b, const HAS_ALPHA: bool> {
+struct DiffAndUpdateWorker<'a, 'b, 's, const HAS_ALPHA: bool> {
     data: BufferPointer<'b, u8>,
-    aos: BufferPointer<'b, Vec4u8>,
-    shadow: &'a ShadowRows,
-    width: usize,
-    stride: usize,
-    stride_px: usize,
+    src_img: ImagePointer<'b, Vec4u8>,
+    shadow: DisjointImageMut<'s, u8>,
     n_qx: usize,
     sub_bands: &'a [ScanSubBand],
     dirty_flags: &'a [AtomicBool],
     next_sub: &'a AtomicUsize,
 }
 
-impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for DiffAndUpdateWorker<'_, '_, HAS_ALPHA> {
+impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for DiffAndUpdateWorker<'_, '_, '_, HAS_ALPHA> {
     type Output = ();
 
     #[inline(always)]
@@ -538,11 +500,8 @@ impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for DiffAndUpdateWorker<'_, '_, 
             diff_and_update_worker_with::<K, HAS_ALPHA>(
                 kernel,
                 self.data,
-                self.aos,
+                self.src_img,
                 self.shadow,
-                self.width,
-                self.stride,
-                self.stride_px,
                 self.n_qx,
                 self.sub_bands,
                 self.dirty_flags,
@@ -562,11 +521,8 @@ pub(crate) unsafe fn diff_and_update_worker(
     tier: arch::Tier,
     has_alpha: bool,
     data: BufferPointer<u8>,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
-    width: usize,
-    stride: usize,
-    stride_px: usize,
+    src_img: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     n_qx: usize,
     sub_bands: &[ScanSubBand],
     dirty_flags: &[AtomicBool],
@@ -577,11 +533,8 @@ pub(crate) unsafe fn diff_and_update_worker(
         if has_alpha {
             tier.dispatch_unsafe(DiffAndUpdateWorker::<true> {
                 data,
-                aos,
+                src_img,
                 shadow,
-                width,
-                stride,
-                stride_px,
                 n_qx,
                 sub_bands,
                 dirty_flags,
@@ -590,11 +543,8 @@ pub(crate) unsafe fn diff_and_update_worker(
         } else {
             tier.dispatch_unsafe(DiffAndUpdateWorker::<false> {
                 data,
-                aos,
+                src_img,
                 shadow,
-                width,
-                stride,
-                stride_px,
                 n_qx,
                 sub_bands,
                 dirty_flags,
@@ -607,15 +557,13 @@ pub(crate) unsafe fn diff_and_update_worker(
 #[cfg(test)]
 pub(crate) unsafe fn diff_and_update_strip_with_tier<const HAS_ALPHA: bool>(
     tier: arch::Tier,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
-    stride_px: usize,
+    src_img: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     rect: TileRect,
 ) -> bool {
-    struct Visitor<'a, 'b, const HAS_ALPHA: bool> {
-        aos: BufferPointer<'b, Vec4u8>,
-        shadow: &'a ShadowRows,
-        stride_px: usize,
+    struct Visitor<'b, 's, const HAS_ALPHA: bool> {
+        src_img: ImagePointer<'b, Vec4u8>,
+        shadow: DisjointImageMut<'s, u8>,
         rect: TileRect,
     }
 
@@ -628,9 +576,8 @@ pub(crate) unsafe fn diff_and_update_strip_with_tier<const HAS_ALPHA: bool>(
             unsafe {
                 diff_and_update_strip_with::<K, HAS_ALPHA>(
                     kernel,
-                    self.aos,
+                    self.src_img,
                     self.shadow,
-                    self.stride_px,
                     self.rect,
                 )
             }
@@ -640,39 +587,33 @@ pub(crate) unsafe fn diff_and_update_strip_with_tier<const HAS_ALPHA: bool>(
     // SAFETY: Caller upholds `diff_and_update_strip_with` invariants.
     unsafe {
         tier.dispatch_unsafe(Visitor::<HAS_ALPHA> {
-            aos,
+            src_img,
             shadow,
-            stride_px,
             rect,
         })
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn diff_and_update_row_band_2d_with_tier<const HAS_ALPHA: bool>(
     tier: arch::Tier,
     data: BufferPointer<u8>,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
-    width: usize,
-    stride: usize,
+    src_img: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     y0: usize,
     y1: usize,
     dirty_slots: &[AtomicBool],
 ) {
-    struct Visitor<'a, 'b, const HAS_ALPHA: bool> {
+    struct Visitor<'a, 'b, 's, const HAS_ALPHA: bool> {
         data: BufferPointer<'b, u8>,
-        aos: BufferPointer<'b, Vec4u8>,
-        shadow: &'a ShadowRows,
-        width: usize,
-        stride: usize,
+        src_img: ImagePointer<'b, Vec4u8>,
+        shadow: DisjointImageMut<'s, u8>,
         y0: usize,
         y1: usize,
         dirty_slots: &'a [AtomicBool],
     }
 
-    impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for Visitor<'_, '_, HAS_ALPHA> {
+    impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for Visitor<'_, '_, '_, HAS_ALPHA> {
         type Output = ();
 
         #[inline(always)]
@@ -682,10 +623,8 @@ pub(crate) unsafe fn diff_and_update_row_band_2d_with_tier<const HAS_ALPHA: bool
                 diff_and_update_row_band_2d_with::<K, HAS_ALPHA>(
                     kernel,
                     self.data,
-                    self.aos,
+                    self.src_img,
                     self.shadow,
-                    self.width,
-                    self.stride,
                     self.y0,
                     self.y1,
                     self.dirty_slots,
@@ -698,10 +637,8 @@ pub(crate) unsafe fn diff_and_update_row_band_2d_with_tier<const HAS_ALPHA: bool
     unsafe {
         tier.dispatch_unsafe(Visitor::<HAS_ALPHA> {
             data,
-            aos,
+            src_img,
             shadow,
-            width,
-            stride,
             y0,
             y1,
             dirty_slots,

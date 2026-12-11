@@ -26,11 +26,12 @@ use crate::filtering::arch::WithRowKernel;
 use crate::filtering::ensure_len;
 use crate::filtering::palette::TextSafeClass;
 use crate::filtering::phase_a::BaseScanEntry;
-use crate::filtering::phase_a::ShadowRows;
 use crate::filtering::phase_a::copy_rect_to_shadow;
 use crate::filtering::phase_a::diff_and_update_worker;
 use crate::filtering::phase_a::plan_incremental_scan;
 use crate::filtering::phase_a::tile_quadrants;
+use crate::filtering::view::DisjointImageMut;
+use crate::filtering::view::ImagePointer;
 use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::framing::AlphaChannel;
@@ -149,14 +150,11 @@ fn select_and_filter_row<K: AosKernel>(
 }
 
 fn try_encode_palette_leaf<const HAS_ALPHA: bool>(
-    aos: BufferPointer<Vec4u8>,
-    stride_px: usize,
+    img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
     state: &mut CompressorWorkerState,
 ) -> Option<LeafPayload> {
-    let (n_colors, packed_len) = state
-        .palette
-        .try_encode_2d::<HAS_ALPHA>(aos, stride_px, rect)?;
+    let (n_colors, packed_len) = state.palette.try_encode_2d::<HAS_ALPHA>(img, rect)?;
     if n_colors == 1 {
         return Some(LeafPayload::Solid(state.palette.palette[0].to_le_bytes()));
     }
@@ -234,8 +232,7 @@ impl WithRowKernel for EncodeAlphaPlane<'_> {
 #[inline(always)]
 fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
     kernel: K,
-    aos: BufferPointer<Vec4u8>,
-    stride_px: usize,
+    img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
     state: &mut CompressorWorkerState,
 ) -> LeafPayload {
@@ -263,9 +260,7 @@ fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
     let mut predictors = vec![0u8; th.div_ceil(4)];
     let mut use_a = true;
     for ry in 0..th {
-        let row_start = (y0 + ry) * stride_px + x0;
-        let (_, after_start) = aos.split_at(row_start);
-        let (row_ptr, _) = after_start.split_at(tw);
+        let row_ptr = img.sub_row(y0 + ry, x0, tw);
 
         let (cur_raw, prev_raw): (&mut [u8], &[u8]) = if use_a {
             (
@@ -312,8 +307,7 @@ fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
 }
 
 struct FilterAosZstdLeaf<'a, 'b, const HAS_ALPHA: bool> {
-    aos: BufferPointer<'b, Vec4u8>,
-    stride_px: usize,
+    img: ImagePointer<'b, Vec4u8>,
     rect: TileRect,
     state: &'a mut CompressorWorkerState,
 }
@@ -323,48 +317,34 @@ impl<const HAS_ALPHA: bool> WithRowKernel for FilterAosZstdLeaf<'_, '_, HAS_ALPH
 
     #[inline(always)]
     fn call<K: RowKernel>(self, kernel: K) -> LeafPayload {
-        filter_aos_zstd_leaf_with::<K, HAS_ALPHA>(
-            kernel,
-            self.aos,
-            self.stride_px,
-            self.rect,
-            self.state,
-        )
+        filter_aos_zstd_leaf_with::<K, HAS_ALPHA>(kernel, self.img, self.rect, self.state)
     }
 }
 
 fn filter_aos_zstd_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
-    aos: BufferPointer<Vec4u8>,
-    stride_px: usize,
+    img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
     state: &mut CompressorWorkerState,
 ) -> LeafPayload {
-    tier.dispatch_out_of_line(FilterAosZstdLeaf::<HAS_ALPHA> {
-        aos,
-        stride_px,
-        rect,
-        state,
-    })
+    tier.dispatch_out_of_line(FilterAosZstdLeaf::<HAS_ALPHA> { img, rect, state })
 }
 
 fn filter_lossless_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
-    aos: BufferPointer<Vec4u8>,
-    stride_px: usize,
+    img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
     state: &mut CompressorWorkerState,
 ) -> LeafPayload {
-    if let Some(leaf) = try_encode_palette_leaf::<HAS_ALPHA>(aos, stride_px, rect, state) {
+    if let Some(leaf) = try_encode_palette_leaf::<HAS_ALPHA>(img, rect, state) {
         return leaf;
     }
-    filter_aos_zstd_leaf::<HAS_ALPHA>(tier, aos, stride_px, rect, state)
+    filter_aos_zstd_leaf::<HAS_ALPHA>(tier, img, rect, state)
 }
 
 fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
-    aos: BufferPointer<Vec4u8>,
-    stride_px: usize,
+    img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
     quality: u8,
     subsamp: JpegSubsamp,
@@ -377,16 +357,14 @@ fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
     let n_px = tw * th;
     assert!(n_px > 0 && n_px <= TILE_PIXELS);
 
-    // Copy out of `wl_shm` via `BufferPointer` into owned L2-hot worker memory
+    // Copy out of `wl_shm` via `ImagePointer` into owned L2-hot worker memory
     // before passing `&[u8]` to TurboJPEG (preserves SIGBUS / aliasing safety).
     ensure_len(&mut state.jpeg_pixels, n_px * 4);
     if HAS_ALPHA {
         ensure_len(&mut state.raw_alpha, TILE_PIXELS);
     }
     for ry in 0..th {
-        let row_start = (y0 + ry) * stride_px + x0;
-        let (_, after_start) = aos.split_at(row_start);
-        let (row_ptr, _) = after_start.split_at(tw);
+        let row_ptr = img.sub_row(y0 + ry, x0, tw);
         let dst_row: &mut [Vec4u8] =
             bytemuck::cast_slice_mut(&mut state.jpeg_pixels[ry * tw * 4..(ry + 1) * tw * 4]);
         row_ptr.copy_to_nonoverlapping(dst_row);
@@ -411,8 +389,7 @@ fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
 
 fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     tier: arch::Tier,
-    aos: BufferPointer<Vec4u8>,
-    stride_px: usize,
+    img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
     quality: u8,
     subsamp: JpegSubsamp,
@@ -424,15 +401,13 @@ fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     // Small/thin tiles (`< 16` px in either dimension, including `< 8`-row 1D
     // strips) always stay lossless where JPEG headers would bloat the payload.
     if tw < MIN_JPEG_DIM || th < MIN_JPEG_DIM {
-        return TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
-            tier, aos, stride_px, rect, state,
-        ));
+        return TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(tier, img, rect, state));
     }
 
     // Fast path: if the whole tile fits in `<= 256` unique colors, every
     // quadrant is guaranteed `TextSafe` — emit the encoded `Solid`/`Palette`
     // leaf directly without re-scanning.
-    if let Some(leaf) = try_encode_palette_leaf::<HAS_ALPHA>(aos, stride_px, rect, state) {
+    if let Some(leaf) = try_encode_palette_leaf::<HAS_ALPHA>(img, rect, state) {
         return TilePayload::Leaf(leaf);
     }
 
@@ -440,14 +415,10 @@ fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     // already ran above, so `TextSafe` goes straight to `AosZstd`).
     if tw <= SUBTILE_W && th <= SUBTILE_H {
         return TilePayload::Leaf(
-            if state
-                .palette
-                .classify_text_safe(aos, stride_px, rect)
-                .is_text_safe()
-            {
-                filter_aos_zstd_leaf::<HAS_ALPHA>(tier, aos, stride_px, rect, state)
+            if state.palette.classify_text_safe(img, rect).is_text_safe() {
+                filter_aos_zstd_leaf::<HAS_ALPHA>(tier, img, rect, state)
             } else {
-                encode_jpeg_leaf::<HAS_ALPHA>(tier, aos, stride_px, rect, quality, subsamp, state)
+                encode_jpeg_leaf::<HAS_ALPHA>(tier, img, rect, quality, subsamp, state)
             },
         );
     }
@@ -458,18 +429,16 @@ fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     let mut classes = [TextSafeClass::Photo; 4];
     let mut text_safe_count = 0usize;
     for q in 0..n_quads {
-        let cls = state.palette.classify_text_safe(aos, stride_px, quads[q]);
+        let cls = state.palette.classify_text_safe(img, quads[q]);
         classes[q] = cls;
         text_safe_count += usize::from(cls.is_text_safe());
     }
 
     if text_safe_count == n_quads {
-        TilePayload::Leaf(filter_aos_zstd_leaf::<HAS_ALPHA>(
-            tier, aos, stride_px, rect, state,
-        ))
+        TilePayload::Leaf(filter_aos_zstd_leaf::<HAS_ALPHA>(tier, img, rect, state))
     } else if text_safe_count == 0 {
         TilePayload::Leaf(encode_jpeg_leaf::<HAS_ALPHA>(
-            tier, aos, stride_px, rect, quality, subsamp, state,
+            tier, img, rect, quality, subsamp, state,
         ))
     } else {
         let mut sub_tiles = Vec::with_capacity(n_quads);
@@ -477,18 +446,16 @@ fn filter_hybrid_tile<const HAS_ALPHA: bool>(
             let qrect = quads[q];
             let payload = match classes[q] {
                 TextSafeClass::PaletteCandidate => {
-                    filter_lossless_leaf::<HAS_ALPHA>(tier, aos, stride_px, qrect, state)
+                    filter_lossless_leaf::<HAS_ALPHA>(tier, img, qrect, state)
                 },
                 TextSafeClass::DominantBg => {
-                    filter_aos_zstd_leaf::<HAS_ALPHA>(tier, aos, stride_px, qrect, state)
+                    filter_aos_zstd_leaf::<HAS_ALPHA>(tier, img, qrect, state)
                 },
                 TextSafeClass::Photo => {
                     if (qrect.w as usize) < MIN_JPEG_DIM || (qrect.h as usize) < MIN_JPEG_DIM {
-                        filter_aos_zstd_leaf::<HAS_ALPHA>(tier, aos, stride_px, qrect, state)
+                        filter_aos_zstd_leaf::<HAS_ALPHA>(tier, img, qrect, state)
                     } else {
-                        encode_jpeg_leaf::<HAS_ALPHA>(
-                            tier, aos, stride_px, qrect, quality, subsamp, state,
-                        )
+                        encode_jpeg_leaf::<HAS_ALPHA>(tier, img, qrect, quality, subsamp, state)
                     }
                 },
             };
@@ -503,18 +470,17 @@ fn filter_hybrid_tile<const HAS_ALPHA: bool>(
 
 fn filter_tile<const HAS_ALPHA: bool>(
     tier: arch::Tier,
-    aos: BufferPointer<Vec4u8>,
-    stride_px: usize,
+    img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
     mode: CompressionMode,
     state: &mut CompressorWorkerState,
 ) -> TilePayload {
     match mode {
-        CompressionMode::Lossless => TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
-            tier, aos, stride_px, rect, state,
-        )),
+        CompressionMode::Lossless => {
+            TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(tier, img, rect, state))
+        },
         CompressionMode::Hybrid { quality, subsamp } => {
-            filter_hybrid_tile::<HAS_ALPHA>(tier, aos, stride_px, rect, quality, subsamp, state)
+            filter_hybrid_tile::<HAS_ALPHA>(tier, img, rect, quality, subsamp, state)
         },
     }
 }
@@ -540,6 +506,8 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
     let byte_len = total_pixels * 4;
     assert!(data.len() >= byte_len);
 
+    let width = metadata.width as usize;
+    let height = metadata.height as usize;
     let stride = metadata.stride as usize;
     let stride_px = stride / 4;
     let has_alpha = metadata.format == BufferFormat::Argb8888;
@@ -561,10 +529,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                 shadow.shrink_to(byte_len);
             }
         }
-        ShadowRows {
-            base: shadow.as_mut_ptr(),
-            stride,
-        }
+        DisjointImageMut::from_slice(&mut shadow[..byte_len], stride)
     });
 
     let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
@@ -583,6 +548,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
 
     // SAFETY: Vec4u8 is a repr(C, packed) wrapper around [u8; 4].
     let aos = unsafe { data.cast::<Vec4u8>() };
+    let src_img = ImagePointer::new(aos, width, height, stride_px);
     let next_tile = AtomicUsize::new(0);
     compressor.pool.execute(n_tiles, |state| {
         let mut disconnected = false;
@@ -593,25 +559,26 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
             }
             let rect = rects_for_workers[tile_idx];
             let shadow_ptr;
-            let encode_aos = if let Some(shadow) = &shadow_rows {
+            let encode_img = if let Some(shadow) = shadow_rows {
                 // SAFETY: `rects_for_workers` are pairwise disjoint and in-bounds,
                 // and each `tile_idx` is claimed once.
-                unsafe { copy_rect_to_shadow(data, shadow, stride, rect) };
+                unsafe { copy_rect_to_shadow(data, shadow, rect) };
                 if disconnected {
                     continue;
                 }
-                shadow_ptr = shadow.base.cast_const().cast::<Vec4u8>();
-                // SAFETY: `shadow.base` is valid for `total_pixels` `Vec4u8`s and
+                shadow_ptr = shadow.as_ptr().cast::<Vec4u8>();
+                // SAFETY: `shadow` is valid for `total_pixels` `Vec4u8`s and
                 // this worker holds exclusive access to `rect`'s pixels after the
                 // `&mut [u8]` row writes in `copy_rect_to_shadow` ended.
-                unsafe { BufferPointer::new(&shadow_ptr, total_pixels) }
+                let shadow_aos = unsafe { BufferPointer::new(&shadow_ptr, total_pixels) };
+                ImagePointer::new(shadow_aos, width, height, stride_px)
             } else {
-                aos
+                src_img
             };
             let payload = if has_alpha {
-                filter_tile::<true>(tier, encode_aos, stride_px, rect, mode, state)
+                filter_tile::<true>(tier, encode_img, rect, mode, state)
             } else {
-                filter_tile::<false>(tier, encode_aos, stride_px, rect, mode, state)
+                filter_tile::<false>(tier, encode_img, rect, mode, state)
             };
 
             if tiles_tx
@@ -690,6 +657,7 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
     }
 
     let width = metadata.width as usize;
+    let height = metadata.height as usize;
     let stride = metadata.stride as usize;
     let stride_px = stride / 4;
     let has_alpha = metadata.format == BufferFormat::Argb8888;
@@ -698,13 +666,11 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
     let dirty_flags: Vec<AtomicBool> = (0..total_slots).map(|_| AtomicBool::new(false)).collect();
     // SAFETY: Vec4u8 is a repr(C, packed) wrapper around [u8; 4].
     let aos = unsafe { data.cast::<Vec4u8>() };
+    let src_img = ImagePointer::new(aos, width, height, stride_px);
 
     // Phase A: parallel linear horizontal-band dirty scan + shadow update.
     {
-        let shadow_rows = ShadowRows {
-            base: shadow.as_mut_ptr(),
-            stride,
-        };
+        let shadow_rows = DisjointImageMut::from_slice(&mut shadow[..byte_len], stride);
         let next_sub = AtomicUsize::new(0);
         compressor.pool.execute(n_sub, |_| {
             // SAFETY: `sub_bands` cover disjoint regions in `shadow`.
@@ -713,11 +679,8 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
                     tier,
                     has_alpha,
                     data,
-                    aos,
-                    &shadow_rows,
-                    width,
-                    stride,
-                    stride_px,
+                    src_img,
+                    shadow_rows,
                     n_qx,
                     &sub_bands,
                     &dirty_flags,
@@ -789,6 +752,7 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
     // SAFETY: `shadow` has length `>= total_pixels * 4`, Phase A workers have
     // joined, and `Vec4u8` is `repr(C, packed)` with alignment 1.
     let shadow_aos = unsafe { BufferPointer::new(&shadow_ptr, total_pixels) };
+    let shadow_img = ImagePointer::new(shadow_aos, width, height, stride_px);
     let next_tile = AtomicUsize::new(0);
     compressor.pool.execute(n_tiles, |state| {
         loop {
@@ -798,9 +762,9 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
             }
             let rect = dirty_tiles[tile_idx];
             let payload = if has_alpha {
-                filter_tile::<true>(tier, shadow_aos, stride_px, rect, mode, state)
+                filter_tile::<true>(tier, shadow_img, rect, mode, state)
             } else {
-                filter_tile::<false>(tier, shadow_aos, stride_px, rect, mode, state)
+                filter_tile::<false>(tier, shadow_img, rect, mode, state)
             };
 
             if tiles_tx

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::buffer_pointer::BufferPointer;
 
 fn encode_decode_palette_case(
     colors: &[Vec4u8],
@@ -39,11 +40,12 @@ fn encode_decode_palette_case(
     let ptr = frame.as_ptr();
     // SAFETY: `frame` outlives `bp` for the duration of this test helper.
     let bp = unsafe { BufferPointer::new(&ptr, frame.len()) };
+    let img = ImagePointer::new(bp, stride_px, th + 2, stride_px);
     let mut scratch = PaletteScratch::new();
     let res = if has_alpha {
-        scratch.try_encode_2d::<true>(bp, stride_px, rect)
+        scratch.try_encode_2d::<true>(img, rect)
     } else {
-        scratch.try_encode_2d::<false>(bp, stride_px, rect)
+        scratch.try_encode_2d::<false>(img, rect)
     };
     let (n_colors, packed_len) = res.unwrap();
     assert_eq!(n_colors, colors.len());
@@ -107,12 +109,12 @@ fn test_palette_1_2_4_8_bpp_and_overflow_bailout() {
     let ptr = pixels.as_ptr();
     // SAFETY: `pixels` outlives `bp` for the duration of this test.
     let bp = unsafe { BufferPointer::new(&ptr, pixels.len()) };
+    let img = ImagePointer::new(bp, 257, 1, 257);
     let mut scratch = PaletteScratch::new();
     assert!(
         scratch
             .try_encode_2d::<false>(
-                bp,
-                257,
+                img,
                 TileRect {
                     x: 0,
                     y: 0,
@@ -177,8 +179,9 @@ fn test_is_text_safe_thresholds_and_misra_gries_adversarial() {
         let ptr = pixels.as_ptr();
         // SAFETY: `pixels` outlives `bp` for the duration of this closure call.
         let bp = unsafe { BufferPointer::new(&ptr, pixels.len()) };
+        let img = ImagePointer::new(bp, w as usize, h as usize, w as usize);
         scratch
-            .classify_text_safe(bp, w as usize, TileRect { x: 0, y: 0, w, h })
+            .classify_text_safe(img, TileRect { x: 0, y: 0, w, h })
             .is_text_safe()
     };
     let unique_color = |i: usize| -> Vec4u8 {
@@ -297,9 +300,6 @@ fn test_is_text_safe_thresholds_and_misra_gries_adversarial() {
     let ptr = padded.as_ptr();
     // SAFETY: `padded` outlives `bp` for the duration of this test.
     let bp = unsafe { BufferPointer::new(&ptr, padded.len()) };
-    assert!(
-        !scratch
-            .classify_text_safe(bp, stride_px, rect)
-            .is_text_safe()
-    );
+    let img = ImagePointer::new(bp, stride_px, 50, stride_px);
+    assert!(!scratch.classify_text_safe(img, rect).is_text_safe());
 }

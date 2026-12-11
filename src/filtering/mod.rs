@@ -53,6 +53,7 @@ pub(crate) mod palette;
 mod phase_a;
 #[cfg(test)]
 mod tests;
+pub(crate) mod view;
 
 #[cfg(test)]
 pub(crate) use arch::ScalarKernel;
