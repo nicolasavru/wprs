@@ -38,7 +38,9 @@ use wprs::client::WprsClientState;
 use wprs::constants;
 use wprs::control_server;
 use wprs::prelude::*;
+use wprs::serialization::ClientConnectOptions;
 use wprs::serialization::CompressionMode;
+use wprs::serialization::DisconnectReason;
 use wprs::serialization::JpegSubsamp;
 use wprs::serialization::Serializer;
 use wprs::serialization::TileCacheConfig;
@@ -58,6 +60,7 @@ wprs::define_bin_config! {
         pub jpeg_subsamp: JpegSubsamp = JpegSubsamp::default() => args::jpeg_subsamp(),
         pub tile_cache_l1_mib: TileCacheL1MiB = TileCacheL1MiB::default() => args::tile_cache_l1_mib(),
         pub tile_cache_l2_mib: TileCacheL2MiB = TileCacheL2MiB::default() => args::tile_cache_l2_mib(),
+        pub force: bool = true => args::force(),
     }
 }
 
@@ -96,11 +99,24 @@ fn main() -> Result<()> {
     let (globals, event_queue) = registry_queue_init(&conn)?;
 
     fs::create_dir_all(config.socket.parent().location(loc!())?).location(loc!())?;
-    let mut serializer = Serializer::new_client(&config.socket).with_context(loc!(), || {
-        format!(
-            "Serializer unable to connect to socket {:?}.",
+    let mut serializer = Serializer::new_client_with_options(
+        &config.socket,
+        ClientConnectOptions {
+            force: config.force,
+        },
+    )
+    .map_err(|reason| match reason {
+        DisconnectReason::AlreadyConnected if !config.force => anyhow!(
+            "Another wprsc client is already connected to wprsd (omit --no-force to replace it)."
+        ),
+        DisconnectReason::AlreadyConnected => anyhow!(
+            "Another wprsc client is already connected to wprsd and wprsd disallows force-disconnect."
+        ),
+        DisconnectReason::VersionMismatch { .. } => anyhow!("{reason}"),
+        other => anyhow!(
+            "Serializer unable to connect to socket {:?}: {other}",
             config.socket
-        )
+        ),
     })?;
     let reader = serializer.reader().location(loc!())?;
 
@@ -132,6 +148,7 @@ fn main() -> Result<()> {
             move |event, _metadata, state: &mut WprsClientState| match event {
                 Event::Msg((_, msg)) => state.handle_request(msg),
                 Event::Closed => {
+                    state.on_transport_closed();
                     reader_loop_signal.stop();
                 },
             },
@@ -208,11 +225,14 @@ fn main() -> Result<()> {
     event_loop.run(None, &mut state, |_| {}).location(loc!())?;
     drop(session_lock_monitor);
 
-    if state.timed_out() {
-        bail!("connection to wprsd timed out");
+    match state.disconnect_reason() {
+        Some(DisconnectReason::Displaced) => {
+            warn!("Disconnected: displaced by a newer client connection.");
+            Ok(())
+        },
+        Some(DisconnectReason::LocalClose) | None => Ok(()),
+        Some(reason) => bail!("{reason}"),
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
