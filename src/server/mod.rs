@@ -18,7 +18,6 @@ use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::mem;
 use std::num::NonZeroU32;
-use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
@@ -87,6 +86,7 @@ use crate::serialization::wayland::WlSurfaceId;
 use crate::server::proto_conv::SurfaceStateExt;
 use crate::server::proto_conv::WlSurfaceIdExt;
 use crate::sharding_compression::ShardingCompressor;
+use crate::sharding_compression::default_worker_count;
 use crate::utils::SerialMap;
 
 pub mod client_handlers;
@@ -994,8 +994,7 @@ impl WprsServerState {
             cursor_status: None,
             next_cursor_seq: 1,
             serializer,
-            // TODO: try tuning this based on the number of cpus the machine has.
-            compressor: Some(ShardingCompressor::new(NonZeroUsize::new(16).unwrap(), 1).unwrap()),
+            compressor: Some(ShardingCompressor::new(default_worker_count(), 1).unwrap()),
             tile_cache: Some({
                 let mut tile_cache = ServerTileCache::with_config(TileCacheConfig::DISABLED);
                 tile_cache.mark_reset_pending();

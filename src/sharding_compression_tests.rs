@@ -1111,3 +1111,45 @@ fn test_jpeg_error_recovery_and_invalid_args() {
             .all(|px| px[3] == 0xFF)
     );
 }
+
+#[test]
+fn test_clamp_default_worker_count_bounds() {
+    for (avail, expected) in [
+        (1usize, 1usize),
+        (2, 2),
+        (3, 3),
+        (4, 4),
+        (6, 6),
+        (8, 8),
+        (12, 12),
+        (15, 15),
+        (16, 16),
+        (17, 16),
+        (24, 16),
+        (32, 16),
+        (64, 16),
+        (128, 16),
+        (usize::MAX, 16),
+    ] {
+        let got = clamp_default_worker_count(NonZeroUsize::new(avail).unwrap());
+        assert_eq!(got.get(), expected, "avail={avail}");
+    }
+}
+
+#[test]
+fn test_default_worker_count_matches_available_parallelism() {
+    let avail = thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+    let got = default_worker_count();
+    assert_eq!(got, avail.min(MAX_DEFAULT_WORKERS));
+    assert!(got.get() >= 1 && got.get() <= MAX_DEFAULT_WORKERS.get());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_default_worker_count_constructs_pools() {
+    let n = default_worker_count();
+    let comp = ShardingCompressor::new(n, 1).unwrap();
+    let decomp = ShardingDecompressor::new(n).unwrap();
+    assert_eq!(comp.parallelism(), n.get());
+    assert_eq!(decomp.parallelism(), n.get());
+}

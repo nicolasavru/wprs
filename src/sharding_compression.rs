@@ -1678,6 +1678,28 @@ impl DecompressorWorkerState {
     }
 }
 
+/// Maximum default parallelism for [`ShardingCompressor`] and
+/// [`ShardingDecompressor`].
+///
+/// Matches 4K tile encode and Hybrid 4:4:4 decode throughput on 16+ core hosts
+/// while avoiding 17-band Phase-A diminishing returns, cross-NUMA scatter,
+/// contended-host oversubscription, and linear per-worker scratch RSS growth on
+/// 32+ core systems.
+const MAX_DEFAULT_WORKERS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+
+#[inline]
+fn clamp_default_worker_count(avail: NonZeroUsize) -> NonZeroUsize {
+    avail.min(MAX_DEFAULT_WORKERS)
+}
+
+/// Returns the default worker-pool parallelism for [`ShardingCompressor`] and
+/// [`ShardingDecompressor`], sized to `std::thread::available_parallelism()`
+/// (respecting OS affinity and cgroup CPU quotas) and capped at `16`.
+pub fn default_worker_count() -> NonZeroUsize {
+    let avail = thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+    clamp_default_worker_count(avail)
+}
+
 pub struct ShardingCompressor {
     pub(crate) pool: WorkerPool<CompressorWorkerState>,
 }
@@ -1692,6 +1714,11 @@ impl ShardingCompressor {
         })
         .location(loc!())?;
         Ok(Self { pool })
+    }
+
+    #[inline]
+    pub fn parallelism(&self) -> usize {
+        self.pool.parallelism()
     }
 }
 
@@ -1709,6 +1736,11 @@ impl ShardingDecompressor {
         })
         .location(loc!())?;
         Ok(Self { pool })
+    }
+
+    #[inline]
+    pub fn parallelism(&self) -> usize {
+        self.pool.parallelism()
     }
 }
 

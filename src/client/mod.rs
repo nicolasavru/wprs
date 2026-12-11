@@ -15,7 +15,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::num::NonZeroU32;
-use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::Condvar;
@@ -167,6 +166,7 @@ use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::wayland::normalize_alpha_multiplier;
 use crate::serialization::wayland::normalize_blur_region;
 use crate::sharding_compression::ShardingDecompressor;
+use crate::sharding_compression::default_worker_count;
 
 mod alpha_modifier;
 mod background_effect;
@@ -1393,8 +1393,7 @@ impl WprsClientState {
         // necessary.
         let pool = ShmSlotPool::new(3840 * 2160, &globals.shm_state)
             .context(loc!(), "failed to create pool")?;
-        let decompressor =
-            ShardingDecompressor::new(NonZeroUsize::new(8).unwrap()).location(loc!())?;
+        let decompressor = ShardingDecompressor::new(default_worker_count()).location(loc!())?;
         let tile_cache = filtering::ClientTileCache::with_budgets(
             options.tile_cache_l1_bytes,
             options.tile_cache_l2,
