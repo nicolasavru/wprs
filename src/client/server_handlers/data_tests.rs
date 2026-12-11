@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "async_decode_tests.rs"]
+mod async_decode;
 #[path = "commit_diff_tests.rs"]
 mod commit_diff;
 
@@ -773,6 +775,8 @@ enum HostCommitStateReq {
 #[derive(Default)]
 struct MockHostState {
     client: Option<ServerClient>,
+    xdg_wm_base: Option<ServerXdgWmBase>,
+    pongs: Vec<u32>,
     seat: Option<ServerWlSeat>,
     seat_global: Option<ServerGlobalId>,
     advertise_touch: bool,
@@ -1725,14 +1729,14 @@ impl ServerDispatch<ServerWpViewport, u32> for MockHostState {
 
 impl GlobalDispatch<ServerXdgWmBase, ()> for MockHostState {
     fn bind(
-        _state: &mut Self,
+        state: &mut Self,
         _dh: &DisplayHandle,
         _client: &ServerClient,
         resource: New<ServerXdgWmBase>,
         _global_data: &(),
         data_init: &mut DataInit<'_, Self>,
     ) {
-        data_init.init(resource, ());
+        state.xdg_wm_base = Some(data_init.init(resource, ()));
     }
 }
 
@@ -1754,6 +1758,9 @@ impl ServerDispatch<ServerXdgWmBase, ()> for MockHostState {
                 let surface_id = surface.id().protocol_id();
                 let xdg_surface = data_init.init(id, surface_id);
                 state.xdg_surfaces.insert(surface_id, xdg_surface);
+            },
+            xdg_wm_base::Request::Pong { serial } => {
+                state.pongs.push(serial);
             },
             _ => {},
         }
@@ -6973,6 +6980,7 @@ fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
                 },
                 tiles: rx,
             }));
+        h.client.drain_pending_decode();
         let mut st = make_client_surface_state(client_id, surface_id, None);
         st.buffer = Some(BufferAssignment::New(meta));
         st.buffer_delta = delta;
@@ -14881,8 +14889,10 @@ fn test_wprsc_frame_ack_on_raw_buffer() {
     let mut h = ClientDndHarness::new();
     h.client
         .handle_request(RecvType::RawBuffer(make_stream(11, 0x42)));
+    h.client.drain_pending_decode();
     h.client
         .handle_request(RecvType::RawBuffer(make_stream(12, 0x24)));
+    h.client.drain_pending_decode();
     assert_eq!(
         h.drain_events(),
         vec![Event::FrameAck { seq: 11 }, Event::FrameAck { seq: 12 }]
@@ -15279,6 +15289,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
             });
             let stream = rx.recv().unwrap();
             h.client.handle_request(RecvType::RawBuffer(stream));
+            h.client.drain_pending_decode();
             reader.join().unwrap();
         };
 
@@ -15373,24 +15384,17 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
                 );
             }
         }
-        let active_buf = &h
+        let slot_bytes = h
             .client
-            .remote_display
-            .client(&client_id)
-            .surfaces
-            .get(&sid_a)
-            .unwrap()
-            .buffer
-            .as_ref()
-            .unwrap()
-            .active_buffer;
+            .copy_active_buffer_bytes_for_test(client_id, sid_a)
+            .unwrap();
         assert_eq!(
-            &h.client.pool.raw_data(active_buf).unwrap()[..len],
+            &slot_bytes[..len],
             frame.as_slice(),
             "ShmSlotPool pixel mismatch on step {step}"
         );
     }
-    assert!(h.client.tile_cache.occupied_slots() >= 4);
+    assert!(h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()) >= 4);
 
     // 2. `BufferResyncRequested` lockstep test: an incremental frame for an
     //    unknown surface `sid_missing` triggers `prepare_buffer_canvas` failure,
@@ -15465,6 +15469,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
             },
             tiles: rx,
         }));
+    h.client.drain_pending_decode();
     assert_eq!(
         h.drain_events(),
         vec![
@@ -15513,19 +15518,12 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
             },
             tiles: rx,
         }));
+    h.client.drain_pending_decode();
     assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 902 }]);
-    let b_buf = &h
+    let b_bytes = h
         .client
-        .remote_display
-        .client(&client_id)
-        .surfaces
-        .get(&sid_b)
-        .unwrap()
-        .buffer
-        .as_ref()
-        .unwrap()
-        .active_buffer;
-    let b_bytes = h.client.pool.raw_data(b_buf).unwrap();
+        .copy_active_buffer_bytes_for_test(client_id, sid_b)
+        .unwrap();
     // Spot-check all 4 quadrants of the Split tile decoded via `puts_only` and blitted via `CacheHit`.
     assert_eq!(&b_bytes[0..4], &[0x11, 0x22, 0x33, 0xFF]);
     assert_eq!(&b_bytes[128 * 4..128 * 4 + 4], &[0x44, 0x55, 0x66, 0xFF]);
@@ -15569,6 +15567,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
             },
             tiles: rx,
         }));
+    h.client.drain_pending_decode();
     assert_eq!(
         h.drain_events(),
         vec![
@@ -15582,7 +15581,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
 
     // 4. `header.reset_tile_cache` clears `wprsc.tile_cache` in-band, and
     //    `Request::Capabilities` clears `wprsc.tile_cache` on reconnect.
-    assert!(h.client.tile_cache.occupied_slots() > 0);
+    assert!(h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()) > 0);
     let (tx, rx) = crossbeam_channel::unbounded();
     tx.send(Ok(CompressedTile {
         tile_idx: 0,
@@ -15610,15 +15609,22 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
             },
             tiles: rx,
         }));
+    h.client.drain_pending_decode();
     assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 904 }]);
-    assert_eq!(h.client.tile_cache.occupied_slots(), 1);
+    assert_eq!(
+        h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()),
+        1
+    );
 
     h.client
         .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
             xwayland: false,
         })));
-    assert_eq!(h.client.tile_cache.occupied_slots(), 0);
-    assert_eq!(h.client.tile_cache.used_bytes(), 0);
+    assert_eq!(
+        h.client
+            .with_tile_cache_for_test(|tc| (tc.occupied_slots(), tc.used_bytes())),
+        (0, 0)
+    );
 }
 
 #[test]
@@ -15714,6 +15720,7 @@ fn test_wprsc_cropped_subtile_scroll_scrollbar_and_odd_edits_swapchain() {
             });
             let stream = rx.recv().unwrap();
             h.client.handle_request(RecvType::RawBuffer(stream));
+            h.client.drain_pending_decode();
             reader.join().unwrap();
         };
 
@@ -15734,18 +15741,10 @@ fn test_wprsc_cropped_subtile_scroll_scrollbar_and_odd_edits_swapchain() {
     };
 
     let assert_active_slot_eq = |h: &mut ClientDndHarness, expected: &[u8], label: &str| {
-        let active_buf = &h
+        let bytes = h
             .client
-            .remote_display
-            .client(&client_id)
-            .surfaces
-            .get(&sid)
-            .unwrap()
-            .buffer
-            .as_ref()
-            .unwrap()
-            .active_buffer;
-        let bytes = h.client.pool.raw_data(active_buf).unwrap();
+            .copy_active_buffer_bytes_for_test(client_id, sid)
+            .unwrap();
         assert_eq!(&bytes[..len], expected, "ShmSlotPool mismatch on {label}");
     };
 
@@ -15784,7 +15783,7 @@ fn test_wprsc_cropped_subtile_scroll_scrollbar_and_odd_edits_swapchain() {
         .wl_surface()
         .id()
         .protocol_id();
-    let initial_cache_slots = h.client.tile_cache.occupied_slots();
+    let initial_cache_slots = h.client.with_tile_cache_for_test(|tc| tc.occupied_slots());
 
     // Steps 1..=3: Smooth scrolls (`dy = -12, -12, +12`) with moving 12px
     // overlay scrollbar across 2-slot `ShmSlotPool` ping-pong.
@@ -15850,7 +15849,10 @@ fn test_wprsc_cropped_subtile_scroll_scrollbar_and_odd_edits_swapchain() {
                 "step {idx}: missing damage_buffer {rect:?} in {got_damage:?}"
             );
         }
-        assert_eq!(h.client.tile_cache.occupied_slots(), initial_cache_slots);
+        assert_eq!(
+            h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()),
+            initial_cache_slots
+        );
         assert_active_slot_eq(&mut h, &frame, &format!("scroll step {idx}"));
         last_frame = frame;
     }
@@ -15926,7 +15928,10 @@ fn test_wprsc_cropped_subtile_scroll_scrollbar_and_odd_edits_swapchain() {
             .map(|&(_, x, y, w, hh)| Rectangle::new(x, y, w, hh))
             .collect();
         assert_eq!(got_damage, vec![dmg_rect], "{label} damage_buffer");
-        assert_eq!(h.client.tile_cache.occupied_slots(), initial_cache_slots);
+        assert_eq!(
+            h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()),
+            initial_cache_slots
+        );
         assert_active_slot_eq(&mut h, frame, label);
     }
 }

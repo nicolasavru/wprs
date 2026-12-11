@@ -228,7 +228,7 @@ impl WprscNode {
             EventLoop::try_new().expect("Failed to create wprsc EventLoop.");
 
         let qh = event_queue.handle();
-        let state = WprsClientState::new(
+        let mut state = WprsClientState::new(
             qh,
             globals,
             conn.clone(),
@@ -237,6 +237,9 @@ impl WprscNode {
             options,
         )
         .expect("WprsClientState::new failed.");
+        let decode_results = state
+            .take_decode_result_channel()
+            .expect("WprsClientState missing decode result channel.");
         event_loop
             .handle()
             .insert_source(reader, |event, _metadata, state| match event {
@@ -246,6 +249,15 @@ impl WprscNode {
                 },
             })
             .expect("Failed to register wprsc reader on EventLoop.");
+        event_loop
+            .handle()
+            .insert_source(decode_results, |event, _metadata, state| match event {
+                ChannelEvent::Msg(result) => state.handle_decode_result(result),
+                ChannelEvent::Closed => {
+                    unreachable!("wprsc decode result channel closed unexpectedly.");
+                },
+            })
+            .expect("Failed to register wprsc decode_results on EventLoop.");
 
         WaylandSource::new(conn.clone(), event_queue)
             .insert(event_loop.handle())
