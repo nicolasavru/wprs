@@ -279,7 +279,9 @@ where
             Self::RawBuffer(tiles) => write!(
                 f,
                 "RawBuffer(seq={}, {:?}, {} tiles)",
-                tiles.header.frame_seq, tiles.header.metadata, tiles.header.n_tiles
+                tiles.header.frame_seq,
+                tiles.header.metadata,
+                tiles.header.tile_rects.len()
             ),
         }
     }

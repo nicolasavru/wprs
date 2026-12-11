@@ -17,6 +17,7 @@
 use std::borrow::Cow;
 use std::slice;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -27,15 +28,15 @@ use crate::filtering::arch;
 use crate::filtering::ensure_len;
 use crate::filtering::palette::decode_palette_row;
 use crate::filtering::palette::prepare_palette_lut;
-use crate::filtering::partition_tiles;
 use crate::filtering::predictor_at;
+use crate::filtering::validate_tile_rects;
 use crate::prelude::*;
 use crate::serialization::framing::AlphaChannel;
 use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::framing::CompressedTiles;
 use crate::serialization::framing::EncodedBytes;
-use crate::serialization::framing::RowBand;
+use crate::serialization::framing::MAX_FRAME_TILES;
 use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TilePayload;
 use crate::serialization::framing::TileRect;
@@ -101,21 +102,22 @@ fn decode_encoded_bytes<'a>(
 }
 
 /// # Safety
-/// `tile.rect` must already be validated in-bounds within `frame` and disjoint
+/// `rect` must already be validated in-bounds within `frame` and disjoint
 /// from all other tiles being decoded concurrently.
 unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
-    tile: &CompressedTile,
+    rect: TileRect,
+    payload: &TilePayload,
     frame: &FrameRows,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
-    let x0 = tile.rect.x as usize;
-    let y0 = tile.rect.y as usize;
-    let tw = tile.rect.w as usize;
-    let th = tile.rect.h as usize;
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
     let n_px = tw * th;
-    debug_assert!(n_px > 0 && n_px <= TILE_PIXELS);
+    assert!(n_px > 0 && n_px <= TILE_PIXELS);
 
-    match &tile.payload {
+    match payload {
         TilePayload::Solid(px) => {
             if !HAS_ALPHA && px[3] != 0xFF {
                 bail!("translucent Solid tile on Xrgb8888 buffer");
@@ -344,23 +346,32 @@ unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
     }
 }
 
-fn unfilter_tiles_parallel<'a>(
+/// Decodes a validated set of pairwise-disjoint `tile_rects` in parallel.
+///
+/// # Safety
+/// Caller must have validated `metadata` (`byte_len = total_pixels * 4`) and
+/// verified every rect in `tile_rects` via [`validate_tile_rects`].
+unsafe fn unfilter_tiles_parallel<'a>(
     decompressor: &mut ShardingDecompressor,
     metadata: BufferMetadata,
-    expected_tiles: usize,
+    byte_len: usize,
+    tile_rects: &[TileRect],
     output_buf: &mut [u8],
     next_tile: impl Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync,
 ) -> Result<()> {
-    let total_pixels = metadata.validate().location(loc!())?;
-    let byte_len = total_pixels
-        .checked_mul(4)
-        .context(loc!(), "pixel count overflow")?;
     if output_buf.len() < byte_len {
         bail!("output_buf len {} < {byte_len}", output_buf.len());
     }
 
-    let width = metadata.width as u32;
-    let height = metadata.height as u32;
+    let n_tiles = tile_rects.len();
+    if n_tiles == 0 {
+        if let Some(item) = next_tile() {
+            item?;
+            bail!("received unexpected tile for 0-tile frame");
+        }
+        return Ok(());
+    }
+
     let stride_px = (metadata.stride as usize) / 4;
     let has_alpha = metadata.format == BufferFormat::Argb8888;
     let aos: &mut [Vec4u8] = bytemuck::cast_slice_mut(&mut output_buf[..byte_len]);
@@ -369,42 +380,34 @@ fn unfilter_tiles_parallel<'a>(
         stride_px,
     };
 
-    // Track every accepted tile rect under a short mutex so overlapping or
-    // out-of-bounds wire tiles are rejected BEFORE any worker writes to `frame`.
-    let accepted: Mutex<Vec<TileRect>> = Mutex::new(Vec::with_capacity(expected_tiles.min(1024)));
+    // Every `tile_rects` entry was validated in-bounds and pairwise disjoint
+    // upfront; an atomic slot per index rejects duplicate or out-of-range
+    // `tile_idx` without mutex contention before any worker writes `frame`.
+    let claimed: Vec<AtomicBool> = (0..n_tiles).map(|_| AtomicBool::new(false)).collect();
     let completed = AtomicUsize::new(0);
     let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
 
-    decompressor.pool.execute(expected_tiles, |state| {
+    decompressor.pool.execute(n_tiles, |state| {
         let mut streamed_any = false;
         while let Some(item) = next_tile() {
             let res = (|| -> Result<bool> {
                 let tile = item?;
-                tile.rect
-                    .validate_in_bounds(width, height)
-                    .location(loc!())?;
-                {
-                    let mut guard = accepted.lock().unwrap();
-                    if guard.len() >= expected_tiles {
-                        bail!("received more than expected {expected_tiles} tiles");
-                    }
-                    if let Some(conflict) = guard.iter().find(|prev| prev.overlaps(tile.rect)) {
-                        bail!(
-                            "overlapping TileRect {:?} conflicts with {:?}",
-                            tile.rect,
-                            conflict
-                        );
-                    }
-                    guard.push(tile.rect);
+                let idx = tile.tile_idx as usize;
+                let Some(slot) = claimed.get(idx) else {
+                    bail!("tile_idx {idx} out of range (n_tiles={n_tiles})");
+                };
+                if slot.swap(true, Ordering::AcqRel) {
+                    bail!("duplicate tile_idx {idx}");
                 }
-                // SAFETY: `tile.rect` passed `validate_in_bounds(width, height)`
-                // and pairwise disjointness against every other accepted tile
-                // in this frame before writing into `frame`.
+                let rect = tile_rects[idx];
+                // SAFETY: Caller validated `tile_rects` in-bounds and pairwise
+                // disjoint, and `claimed[idx]` guarantees each rect is written
+                // by at most one worker.
                 unsafe {
                     if has_alpha {
-                        unfilter_tile::<arch::Kernel, true>(&tile, &frame, state)
+                        unfilter_tile::<arch::Kernel, true>(rect, &tile.payload, &frame, state)
                     } else {
-                        unfilter_tile::<arch::Kernel, false>(&tile, &frame, state)
+                        unfilter_tile::<arch::Kernel, false>(rect, &tile.payload, &frame, state)
                     }
                 }
             })();
@@ -432,42 +435,52 @@ fn unfilter_tiles_parallel<'a>(
         return Err(err);
     }
     let done = completed.load(Ordering::Relaxed);
-    if done != expected_tiles {
-        bail!("received {done} tiles, expected {expected_tiles}");
+    if done != n_tiles {
+        bail!("received {done} tiles, expected {n_tiles}");
     }
     Ok(())
 }
 
 pub struct ValidatedTileStream {
     stream: CompressedTileStream,
-    expected_tiles: usize,
+    byte_len: usize,
 }
 
 impl ValidatedTileStream {
     pub fn new(stream: CompressedTileStream) -> Result<Self> {
-        stream.header.metadata.validate().location(loc!())?;
-        let expected_tiles =
-            partition_tiles(&stream.header.metadata, stream.header.bands.as_deref())
-                .location(loc!())?
-                .len();
-        if stream.header.n_tiles as usize != expected_tiles {
+        let header = &stream.header;
+        let total_pixels = header.metadata.validate().location(loc!())?;
+        let byte_len = total_pixels
+            .checked_mul(4)
+            .context(loc!(), "pixel count overflow")?;
+        let width = header.metadata.width as u32;
+        let height = header.metadata.height as u32;
+        let max_tiles = (u64::from(width) * u64::from(height)).min(MAX_FRAME_TILES as u64);
+        if header.tile_rects.len() as u64 > max_tiles {
             bail!(
-                "header n_tiles {} != expected {expected_tiles}",
-                stream.header.n_tiles,
+                "header tile_rects len {} exceeds maximum {max_tiles} for {width}x{height}",
+                header.tile_rects.len(),
             );
         }
-        Ok(Self {
-            stream,
-            expected_tiles,
-        })
+        let covered_pixels =
+            validate_tile_rects(&header.tile_rects, width, height).location(loc!())?;
+        if !header.incremental && covered_pixels != u64::from(width) * u64::from(height) {
+            bail!(
+                "non-incremental frame covers {covered_pixels} pixels, expected {width}x{height}",
+            );
+        }
+        Ok(Self { stream, byte_len })
     }
 
     pub fn metadata(&self) -> BufferMetadata {
         self.stream.header.metadata
     }
 
-    pub fn bands(&self) -> Option<&[RowBand]> {
-        self.stream.header.bands.as_deref()
+    pub fn incremental_tile_rects(&self) -> Option<&[TileRect]> {
+        self.stream
+            .header
+            .incremental
+            .then_some(self.stream.header.tile_rects.as_slice())
     }
 }
 
@@ -478,14 +491,19 @@ pub fn decompress_and_unfilter_streaming(
     output_buf: &mut [u8],
 ) -> Result<()> {
     let metadata = validated.stream.header.metadata;
+    let tile_rects = &validated.stream.header.tile_rects;
     let tiles_rx = &validated.stream.tiles;
-    unfilter_tiles_parallel(
-        decompressor,
-        metadata,
-        validated.expected_tiles,
-        output_buf,
-        || tiles_rx.recv().ok().map(|r| r.map(Cow::Owned)),
-    )
+    // SAFETY: `ValidatedTileStream::new` validated `metadata` and `tile_rects`.
+    unsafe {
+        unfilter_tiles_parallel(
+            decompressor,
+            metadata,
+            validated.byte_len,
+            tile_rects,
+            output_buf,
+            || tiles_rx.recv().ok().map(|r| r.map(Cow::Owned)),
+        )
+    }
 }
 
 #[instrument(skip_all, level = "debug")]
@@ -494,10 +512,35 @@ pub fn decompress_and_unfilter(
     decompressor: &mut ShardingDecompressor,
     output_buf: &mut [u8],
 ) -> Result<()> {
+    let total_pixels = tiles.metadata.validate().location(loc!())?;
+    let byte_len = total_pixels
+        .checked_mul(4)
+        .context(loc!(), "pixel count overflow")?;
+    let width = tiles.metadata.width as u32;
+    let height = tiles.metadata.height as u32;
+    validate_tile_rects(&tiles.tile_rects, width, height).location(loc!())?;
+    if tiles.tiles.len() != tiles.tile_rects.len() {
+        bail!(
+            "tiles len {} != tile_rects len {}",
+            tiles.tiles.len(),
+            tiles.tile_rects.len(),
+        );
+    }
+
     let n_tiles = tiles.tiles.len();
     let next_idx = AtomicUsize::new(0);
-    unfilter_tiles_parallel(decompressor, tiles.metadata, n_tiles, output_buf, || {
-        let i = next_idx.fetch_add(1, Ordering::Relaxed);
-        (i < n_tiles).then(|| Ok(Cow::Borrowed(&tiles.tiles[i])))
-    })
+    // SAFETY: Validated `tiles.metadata` and `validate_tile_rects(&tiles.tile_rects)` above.
+    unsafe {
+        unfilter_tiles_parallel(
+            decompressor,
+            tiles.metadata,
+            byte_len,
+            &tiles.tile_rects,
+            output_buf,
+            || {
+                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                (i < n_tiles).then(|| Ok(Cow::Borrowed(&tiles.tiles[i])))
+            },
+        )
+    }
 }

@@ -133,10 +133,16 @@ use crate::client::xdg_dialog::XdgDialogAction;
 use crate::client::xdg_dialog::plan_xdg_dialog_update;
 use crate::client_utils::FrameDamage;
 use crate::client_utils::SeatObject;
+use crate::client_utils::SwapchainStep;
+use crate::client_utils::advance_two_slot_swapchain;
+use crate::client_utils::combine_band_history;
 use crate::compositor_utils;
+use crate::filtering;
 use crate::prelude::*;
 use crate::serialization;
+use crate::serialization::framing::RowBand;
 use crate::serialization::geometry::Point;
+use crate::serialization::geometry::Rectangle as SerRectangle;
 use crate::serialization::wayland::AxisScroll;
 use crate::serialization::wayland::AxisSource;
 use crate::serialization::wayland::BufferFormat;
@@ -1462,6 +1468,73 @@ impl ShmHandler for WprsState {
     }
 }
 
+fn copy_row_bands_or_full(
+    data: BufferPointer<u8>,
+    bands: Option<&[RowBand]>,
+    stride: usize,
+    canvas: &mut [u8],
+) {
+    if let Some(bands) = bands {
+        for band in bands {
+            let start = band.y0 as usize * stride;
+            let len = (band.y1 - band.y0) as usize * stride;
+            let (_, after_start) = data.split_at(start);
+            let (band_data, _) = after_start.split_at(len);
+            band_data.copy_to_nonoverlapping(&mut canvas[start..start + len]);
+        }
+    } else {
+        data.copy_to_nonoverlapping(canvas);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_xwayland_swapchain<P, B>(
+    pool: &mut P,
+    active_buffer: &mut B,
+    back_buffer: &mut Option<(B, Option<Vec<RowBand>>)>,
+    cur_bands: Option<&[RowBand]>,
+    height: i32,
+    is_released: impl FnMut(&mut P, &B) -> bool,
+    write_slot: impl FnOnce(&mut P, &B, Option<&[RowBand]>),
+    alloc_and_write_full: impl FnOnce(&mut P, bool) -> Result<B>,
+) -> Result<()> {
+    match advance_two_slot_swapchain(
+        pool,
+        active_buffer,
+        back_buffer,
+        cur_bands,
+        is_released,
+        |prev, cur| combine_band_history(prev, cur, height),
+        |cur| cur.map(ToOwned::to_owned),
+        alloc_and_write_full,
+    )? {
+        SwapchainStep::ReusedActive => write_slot(pool, active_buffer, cur_bands),
+        SwapchainStep::Swapped { prev_history } => {
+            let merged = combine_band_history(prev_history, cur_bands, height);
+            write_slot(pool, active_buffer, merged.as_deref());
+        },
+        SwapchainStep::Allocated => {},
+    }
+    Ok(())
+}
+
+fn create_buffer_with_data(
+    metadata: BufferMetadata,
+    data: BufferPointer<u8>,
+    pool: &mut SlotPool,
+) -> Result<Buffer> {
+    let (buffer, canvas) = pool
+        .create_buffer(
+            metadata.width,
+            metadata.height,
+            metadata.stride,
+            metadata.format.into_sctk(),
+        )
+        .location(loc!())?;
+    data.copy_to_nonoverlapping(canvas);
+    Ok(buffer)
+}
+
 fn create_buffer_with_shaped_data(
     metadata: BufferMetadata,
     src: &[u8],
@@ -1493,50 +1566,55 @@ fn create_buffer_with_shaped_data(
 pub struct XWaylandBuffer {
     pub metadata: BufferMetadata,
     pub active_buffer: Buffer,
+    /// Previous swapchain slot and the merged row-bands written to
+    /// `active_buffer` since this slot was last current (`None` requires a full
+    /// copy on next reuse).
+    back_buffer: Option<(Buffer, Option<Vec<RowBand>>)>,
 }
 
 impl XWaylandBuffer {
     #[instrument(skip_all, level = "debug")]
-    pub fn new(metadata: BufferMetadata, pool: &mut SlotPool) -> Result<Self> {
-        let active_buffer = pool
-            .create_buffer(
-                metadata.width,
-                metadata.height,
-                metadata.stride,
-                metadata.format.into_sctk(),
-            )
-            .location(loc!())?
-            .0;
+    pub fn new(
+        metadata: BufferMetadata,
+        data: BufferPointer<u8>,
+        pool: &mut SlotPool,
+    ) -> Result<Self> {
+        let active_buffer = create_buffer_with_data(metadata, data, pool).location(loc!())?;
 
         Ok(Self {
             metadata,
             active_buffer,
+            back_buffer: None,
         })
     }
 
     #[instrument(skip_all, level = "debug")]
-    pub fn write_data(&mut self, data: BufferPointer<u8>, pool: &mut SlotPool) -> Result<()> {
-        let canvas = match pool.canvas(&self.active_buffer) {
-            Some(canvas) => canvas,
-            None => {
-                // This should be rare, but if the compositor has not
-                // released the previous_button_state buffer, we need
-                // double-buffering.
-                debug!("previous buffer wasn't released, creating new buffer");
-                self.active_buffer = pool
-                    .create_buffer(
-                        self.metadata.width,
-                        self.metadata.height,
-                        self.metadata.stride,
-                        self.metadata.format.into_sctk(),
-                    )
-                    .location(loc!())?
-                    .0;
-                pool.canvas(&self.active_buffer).unwrap()
+    pub fn write_data(
+        &mut self,
+        data: BufferPointer<u8>,
+        damage: &[SerRectangle<i32>],
+        pool: &mut SlotPool,
+    ) -> Result<()> {
+        let metadata = self.metadata;
+        let cur_bands =
+            filtering::compute_partial_row_bands(damage, metadata.width, metadata.height);
+
+        write_xwayland_swapchain(
+            pool,
+            &mut self.active_buffer,
+            &mut self.back_buffer,
+            cur_bands.as_deref(),
+            metadata.height,
+            |pool, buf| pool.canvas(buf).is_some(),
+            |pool, buf, bands| {
+                let canvas = pool.canvas(buf).expect("released slot must provide canvas");
+                copy_row_bands_or_full(data, bands, metadata.stride as usize, canvas);
             },
-        };
-        data.copy_to_nonoverlapping(canvas);
-        Ok(())
+            |pool, back_buffer_held| {
+                debug!(back_buffer_held, "creating new buffer");
+                create_buffer_with_data(metadata, data, pool)
+            },
+        )
     }
 
     pub(crate) fn from_slice(
@@ -1557,6 +1635,7 @@ impl XWaylandBuffer {
         Ok(Self {
             metadata,
             active_buffer,
+            back_buffer: None,
         })
     }
 
@@ -1574,6 +1653,7 @@ impl XWaylandBuffer {
         Ok(Self {
             metadata,
             active_buffer,
+            back_buffer: None,
         })
     }
 
@@ -1584,28 +1664,37 @@ impl XWaylandBuffer {
         bounding_rects: &[X11Rectangle],
         pool: &mut SlotPool,
     ) -> Result<()> {
-        if let Some(canvas) = pool.canvas(&self.active_buffer) {
-            apply_bounding_shape_mask(
-                src,
-                canvas,
-                self.metadata.width,
-                self.metadata.height,
-                self.metadata.stride,
-                force_opaque_alpha,
-                bounding_rects,
-            );
-        } else {
-            debug!("previous buffer wasn't released, creating new shaped buffer");
-            self.active_buffer = create_buffer_with_shaped_data(
-                self.metadata,
-                src,
-                force_opaque_alpha,
-                bounding_rects,
-                pool,
-            )
-            .location(loc!())?;
-        }
-        Ok(())
+        let metadata = self.metadata;
+        write_xwayland_swapchain(
+            pool,
+            &mut self.active_buffer,
+            &mut self.back_buffer,
+            None,
+            metadata.height,
+            |pool, buf| pool.canvas(buf).is_some(),
+            |pool, buf, _bands| {
+                let canvas = pool.canvas(buf).expect("released slot must provide canvas");
+                apply_bounding_shape_mask(
+                    src,
+                    canvas,
+                    metadata.width,
+                    metadata.height,
+                    metadata.stride,
+                    force_opaque_alpha,
+                    bounding_rects,
+                );
+            },
+            |pool, back_buffer_held| {
+                debug!(back_buffer_held, "creating new shaped buffer");
+                create_buffer_with_shaped_data(
+                    metadata,
+                    src,
+                    force_opaque_alpha,
+                    bounding_rects,
+                    pool,
+                )
+            },
+        )
     }
 }
 
@@ -1642,46 +1731,31 @@ impl XWaylandSurface {
         }
         Ok(())
     }
-    #[instrument(skip(data, pool), level = "debug")]
+
+    #[instrument(skip(data, damage, pool), level = "debug")]
     pub fn update_buffer(
         &mut self,
         metadata: &BufferData,
         data: BufferPointer<u8>,
+        damage: &[SerRectangle<i32>],
         pool: &mut SlotPool,
     ) -> Result<()> {
         let metadata =
             serialization::wayland::BufferMetadata::try_from_smithay(metadata).location(loc!())?;
-        let buffer = match &mut self.buffer {
-            // Surface was previously committed.
-            Some(buffer) => {
-                // Only buffer data was updated, we can reuse the buffer.
-                if buffer.metadata == metadata {
-                    debug!(
-                        "metadata matched, reusing buffer, {:?}, {:?}",
-                        buffer.metadata, metadata
-                    );
-                    buffer
-                } else {
-                    // Buffer was resized or format changed, need to
-                    // create a new one.
-                    debug!(
-                        "metadata didn't match, creating new buffer, {:?}, {:?}",
-                        buffer.metadata, metadata
-                    );
-                    *buffer = XWaylandBuffer::new(metadata, pool).location(loc!())?;
-                    self.damage = FrameDamage::Full;
-                    buffer
-                }
-            },
-            // First commit for surface with a buffer.
-            None => {
-                self.buffer = Some(XWaylandBuffer::new(metadata, pool).location(loc!())?);
-                self.damage = FrameDamage::Full;
-                self.buffer.as_mut().unwrap()
-            },
-        };
-
-        buffer.write_data(data, pool).location(loc!())?;
+        if let Some(buffer) = &mut self.buffer
+            && buffer.metadata == metadata
+        {
+            debug!("metadata matched, reusing buffer, {metadata:?}");
+            buffer.write_data(data, damage, pool).location(loc!())?;
+        } else {
+            debug!(
+                "creating new buffer, old {:?}, new {:?}",
+                self.buffer.as_ref().map(|b| b.metadata),
+                metadata
+            );
+            self.buffer = Some(XWaylandBuffer::new(metadata, data, pool).location(loc!())?);
+            self.damage = FrameDamage::Full;
+        }
 
         Ok(())
     }

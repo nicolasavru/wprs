@@ -14,6 +14,117 @@
 
 use super::*;
 
+fn b(y0: u32, y1: u32) -> RowBand {
+    RowBand { y0, y1 }
+}
+
+fn tr(x: u32, y: u32, w: u32, h: u32) -> TileRect {
+    TileRect { x, y, w, h }
+}
+
+#[test]
+fn test_rect_containment_and_history_tracking() {
+    let parent = tr(0, 0, 256, 256);
+    let q0 = tr(0, 0, 128, 128);
+    let q1 = tr(128, 0, 128, 128);
+    let shifted = tr(256, 0, 128, 128);
+
+    assert!(rect_contains(parent, parent));
+    assert!(rect_contains(parent, q0));
+    assert!(rect_contains(parent, q1));
+    assert!(!rect_contains(q0, parent));
+    assert!(!rect_contains(parent, shifted));
+    assert!(!rect_contains(tr(0, 0, 128, 128), tr(1, 0, 128, 128)));
+    assert!(!rect_contains(tr(10, 10, 10, 10), tr(9, 10, 10, 10)));
+    assert!(rect_covered_by(q0, &[shifted, parent]));
+    assert!(!rect_covered_by(shifted, &[parent]));
+
+    // Deduplicates repeated cursor-blink rects without growing history.
+    let mut hist = snapshot_rect_history(Some(&[q0]));
+    for _ in 0..(MAX_TRACKED_DIRTY_RECTS * 2) {
+        hist = combine_rect_history(hist, Some(&[q0]));
+    }
+    assert_eq!(hist, Some(vec![q0]));
+
+    // Larger incoming parent supersedes covered quadrants in place.
+    hist = combine_rect_history(hist, Some(&[q1]));
+    assert_eq!(hist, Some(vec![q0, q1]));
+    hist = combine_rect_history(hist, Some(&[parent]));
+    assert_eq!(hist, Some(vec![parent]));
+    // Subsequent quadrant inside parent is ignored.
+    hist = combine_rect_history(hist, Some(&[q0]));
+    assert_eq!(hist, Some(vec![parent]));
+
+    // Exceeding `MAX_TRACKED_DIRTY_RECTS` promotes to `None` (full-slot stale).
+    let distinct: Vec<TileRect> = (0..=MAX_TRACKED_DIRTY_RECTS as u32)
+        .map(|i| tr(i * 128, 0, 128, 128))
+        .collect();
+    assert_eq!(
+        snapshot_rect_history(Some(&distinct[..MAX_TRACKED_DIRTY_RECTS])),
+        Some(distinct[..MAX_TRACKED_DIRTY_RECTS].to_vec())
+    );
+    assert_eq!(snapshot_rect_history(Some(&distinct)), None);
+    assert_eq!(
+        combine_rect_history(
+            Some(distinct[..MAX_TRACKED_DIRTY_RECTS].to_vec()),
+            Some(&distinct[MAX_TRACKED_DIRTY_RECTS..])
+        ),
+        None
+    );
+
+    // Non-incremental (`None`) always yields `None`.
+    assert_eq!(snapshot_rect_history(None), None);
+    assert_eq!(combine_rect_history(Some(vec![q0]), None), None);
+    assert_eq!(combine_rect_history(None, Some(&[q0])), None);
+}
+
+#[test]
+fn test_advance_two_slot_swapchain_alloc_error_preserves_state() {
+    let mut active = 0usize;
+    let mut back: Option<(usize, Option<Vec<RowBand>>)> = None;
+    let mut seen_held = Vec::new();
+
+    // First allocation failure when `back` is `None`: `back_buffer_held == false`.
+    let err = advance_two_slot_swapchain(
+        &mut (),
+        &mut active,
+        &mut back,
+        Some([b(1, 2)].as_slice()),
+        |_, _| false,
+        |prev, cur| combine_band_history(prev, cur, 20),
+        |cur| cur.map(ToOwned::to_owned),
+        |_, held| {
+            seen_held.push(held);
+            Err(anyhow::anyhow!("oom"))
+        },
+    );
+    assert!(err.is_err());
+    assert_eq!(active, 0);
+    assert_eq!(back, None);
+    assert_eq!(seen_held, vec![false]);
+
+    // Allocation failure when both `active` and `back` are held:
+    // `back_buffer_held == true` and existing `back` is preserved intact.
+    back = Some((1, Some(vec![b(3, 5)])));
+    let err = advance_two_slot_swapchain(
+        &mut (),
+        &mut active,
+        &mut back,
+        Some([b(6, 8)].as_slice()),
+        |_, _| false,
+        |prev, cur| combine_band_history(prev, cur, 20),
+        |cur| cur.map(ToOwned::to_owned),
+        |_, held| {
+            seen_held.push(held);
+            Err(anyhow::anyhow!("oom"))
+        },
+    );
+    assert!(err.is_err());
+    assert_eq!(active, 0);
+    assert_eq!(back, Some((1, Some(vec![b(3, 5)]))));
+    assert_eq!(seen_held, vec![false, true]);
+}
+
 #[test]
 fn test_frame_damage_sticky_full_and_limit_promotion() {
     let rect = Rectangle::new(1, 2, 3, 4);

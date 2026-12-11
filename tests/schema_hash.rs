@@ -193,7 +193,6 @@ version = ""
             "mod.rs::Event",
             "mod.rs::MessageType",
             "framing.rs::RawBufferHeader",
-            "framing.rs::RowBand",
             "framing.rs::TileRect",
             "framing.rs::CompressionTag",
             "framing.rs::AlphaChannelTag",
@@ -233,7 +232,10 @@ version = ""
         for expected_const in [
             "framing.rs::TILE_W",
             "framing.rs::TILE_H",
+            "framing.rs::SUBTILE_W",
+            "framing.rs::SUBTILE_H",
             "framing.rs::TILE_PIXELS",
+            "framing.rs::MAX_FRAME_TILES",
             "tablet.rs::MAX_TABLET_PAD_GROUPS",
         ] {
             assert!(

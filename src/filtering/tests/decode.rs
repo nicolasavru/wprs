@@ -19,7 +19,7 @@ use crate::filtering::ValidatedTileStream;
 use crate::filtering::decompress_and_unfilter;
 use crate::filtering::decompress_and_unfilter_streaming;
 use crate::filtering::filter_and_compress;
-use crate::filtering::filter_and_compress_streaming;
+use crate::filtering::filter_and_compress_full_streaming;
 use crate::serialization::ClientId;
 use crate::serialization::framing::AlphaChannel;
 use crate::serialization::framing::CompressedTile;
@@ -48,28 +48,63 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
         // Overlapping TileRects must be rejected before writing!
         let overlapping = CompressedTiles {
             metadata: meta,
+            tile_rects: vec![
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 40,
+                    h: 40,
+                },
+                TileRect {
+                    x: 39,
+                    y: 39,
+                    w: 25,
+                    h: 25,
+                },
+            ],
             tiles: vec![
                 CompressedTile {
-                    rect: TileRect {
-                        x: 0,
-                        y: 0,
-                        w: 40,
-                        h: 40,
-                    },
+                    tile_idx: 0,
                     payload: TilePayload::Solid([1, 2, 3, 0xFF]),
                 },
                 CompressedTile {
-                    rect: TileRect {
-                        x: 39,
-                        y: 39,
-                        w: 25,
-                        h: 25,
-                    },
+                    tile_idx: 1,
                     payload: TilePayload::Solid([4, 5, 6, 0xFF]),
                 },
             ],
         };
         assert!(decompress_and_unfilter(&overlapping, decompressor, &mut out).is_err());
+
+        // Duplicate `tile_idx` and out-of-range `tile_idx` must be rejected!
+        let r0 = TileRect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 64,
+        };
+        let r1 = TileRect {
+            x: 32,
+            y: 0,
+            w: 32,
+            h: 64,
+        };
+        for bad_indices in [[0u32, 0], [0, 2]] {
+            let dup = CompressedTiles {
+                metadata: meta,
+                tile_rects: vec![r0, r1],
+                tiles: vec![
+                    CompressedTile {
+                        tile_idx: bad_indices[0],
+                        payload: TilePayload::Solid([1, 2, 3, 0xFF]),
+                    },
+                    CompressedTile {
+                        tile_idx: bad_indices[1],
+                        payload: TilePayload::Solid([4, 5, 6, 0xFF]),
+                    },
+                ],
+            };
+            assert!(decompress_and_unfilter(&dup, decompressor, &mut out).is_err());
+        }
 
         // Out-of-bounds TileRect (`x + w > width`, `y + h > height`, empty `w == 0`).
         for bad_rect in [
@@ -94,8 +129,9 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
         ] {
             let bad = CompressedTiles {
                 metadata: meta,
+                tile_rects: vec![bad_rect],
                 tiles: vec![CompressedTile {
-                    rect: bad_rect,
+                    tile_idx: 0,
                     payload: TilePayload::Solid([1, 2, 3, 0xFF]),
                 }],
             };
@@ -154,8 +190,9 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
         ] {
             let bad = CompressedTiles {
                 metadata: meta,
+                tile_rects: vec![r4x3],
                 tiles: vec![CompressedTile {
-                    rect: r4x3,
+                    tile_idx: 0,
                     payload: bad_payload,
                 }],
             };
@@ -182,16 +219,18 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
         ] {
             let bad = CompressedTiles {
                 metadata: xrgb_meta,
+                tile_rects: vec![r4x3],
                 tiles: vec![CompressedTile {
-                    rect: r4x3,
+                    tile_idx: 0,
                     payload: bad_xrgb,
                 }],
             };
             assert!(decompress_and_unfilter(&bad, decompressor, &mut out).is_err());
         }
 
-        // Multi-tile frame: early drop in `on_stream_ready`, out-of-order arrival,
-        // undersized `output_buf`, missing tile, and mismatched `header.n_tiles`.
+        // Multi-tile frame: early drop in `on_stream_ready` (with and without shadow),
+        // out-of-order arrival, undersized `output_buf`, missing tile, and upfront
+        // `ValidatedTileStream::new` rejections.
         let meta_2 = BufferMetadata {
             width: 300,
             height: 20,
@@ -203,7 +242,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
         // SAFETY: `data_2` outlives `bp_2` for the duration of this test.
         let bp_2 = unsafe { BufferPointer::new(&ptr_2, data_2.len()) };
 
-        filter_and_compress_streaming(
+        filter_and_compress_full_streaming(
             bp_2,
             ClientId(1),
             WlSurfaceId(1),
@@ -212,6 +251,17 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
             compressor,
             drop,
         );
+        let mut shadow_dropped = Vec::new();
+        filter_and_compress_full_streaming(
+            bp_2,
+            ClientId(1),
+            WlSurfaceId(1),
+            meta_2,
+            Some(&mut shadow_dropped),
+            compressor,
+            drop,
+        );
+        assert_eq!(shadow_dropped, data_2);
 
         let mut two_tiles = filter_and_compress(bp_2, meta_2, compressor);
         assert_eq!(two_tiles.tiles.len(), 2);
@@ -223,7 +273,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
         let mut short_out = vec![0u8; data_2.len() - 4];
         assert!(decompress_and_unfilter(&two_tiles, decompressor, &mut short_out).is_err());
 
-        // Streaming missing tile (`done < expected_tiles`).
+        // Streaming missing tile (`done < n_tiles`).
         let (tx_short, rx_short) = crossbeam_channel::unbounded();
         tx_short.send(Ok(two_tiles.tiles[0].clone())).unwrap();
         drop(tx_short);
@@ -233,8 +283,8 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 client: ClientId(1),
                 surface: WlSurfaceId(1),
                 metadata: meta_2,
-                n_tiles: 2,
-                bands: None,
+                incremental: false,
+                tile_rects: two_tiles.tile_rects.clone(),
             },
             tiles: rx_short,
         })
@@ -244,18 +294,72 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 .is_err()
         );
 
-        // Mismatched `header.n_tiles`.
-        for bad_n_tiles in [0u32, 2] {
+        // Upfront `ValidatedTileStream::new` rejections:
+        let bad_headers = [
+            // Non-incremental with empty rects.
+            RawBufferHeader {
+                frame_seq: 1,
+                client: ClientId(1),
+                surface: WlSurfaceId(1),
+                metadata: meta,
+                incremental: false,
+                tile_rects: vec![],
+            },
+            // Non-incremental covering only half the frame.
+            RawBufferHeader {
+                frame_seq: 1,
+                client: ClientId(1),
+                surface: WlSurfaceId(1),
+                metadata: meta,
+                incremental: false,
+                tile_rects: vec![TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 32,
+                    h: 64,
+                }],
+            },
+            // Incremental overlapping rects.
+            RawBufferHeader {
+                frame_seq: 1,
+                client: ClientId(1),
+                surface: WlSurfaceId(1),
+                metadata: meta,
+                incremental: true,
+                tile_rects: vec![
+                    TileRect {
+                        x: 0,
+                        y: 0,
+                        w: 40,
+                        h: 40,
+                    },
+                    TileRect {
+                        x: 39,
+                        y: 39,
+                        w: 25,
+                        h: 25,
+                    },
+                ],
+            },
+            // Out-of-bounds rect.
+            RawBufferHeader {
+                frame_seq: 1,
+                client: ClientId(1),
+                surface: WlSurfaceId(1),
+                metadata: meta,
+                incremental: true,
+                tile_rects: vec![TileRect {
+                    x: 32,
+                    y: 0,
+                    w: 33,
+                    h: 64,
+                }],
+            },
+        ];
+        for bad_header in bad_headers {
             let (_tx, rx) = crossbeam_channel::unbounded();
             let stream = CompressedTileStream {
-                header: RawBufferHeader {
-                    frame_seq: 1,
-                    client: ClientId(1),
-                    surface: WlSurfaceId(1),
-                    metadata: meta,
-                    n_tiles: bad_n_tiles,
-                    bands: None,
-                },
+                header: bad_header,
                 tiles: rx,
             };
             assert!(ValidatedTileStream::new(stream).is_err());

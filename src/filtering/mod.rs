@@ -46,9 +46,11 @@ pub use decode::ValidatedTileStream;
 pub use decode::decompress_and_unfilter;
 pub use decode::decompress_and_unfilter_streaming;
 pub use encode::filter_and_compress;
-pub use encode::filter_and_compress_streaming;
+pub use encode::filter_and_compress_full_streaming;
+pub use encode::filter_and_compress_incremental_streaming;
 pub use phase_a::compute_partial_row_bands;
-pub(crate) use phase_a::partition_tiles;
+pub(crate) use phase_a::merge_row_bands;
+pub(crate) use phase_a::validate_tile_rects;
 
 use crate::buffer_pointer::BufferPointer;
 use crate::vec4u8::Vec4u8;
@@ -103,6 +105,15 @@ pub(crate) trait RowKernel {
     fn row_up_forward(cur: &[u8], prev: &[u8], dst: &mut [u8]);
 
     fn row_sub1_inverse(src: &[u8], dst: &mut [u8]);
+
+    /// Compares `src` against `shadow` (`HAS_ALPHA == false` ignores byte 3).
+    /// Returns `false` without writing to `shadow` when all compared pixels
+    /// match; on the first difference, updates `shadow` from that pixel onward
+    /// and returns `true`.
+    fn diff_and_update_row<const HAS_ALPHA: bool>(
+        src: BufferPointer<Vec4u8>,
+        shadow: &mut [Vec4u8],
+    ) -> bool;
 
     fn fence_stream();
 }
