@@ -205,6 +205,10 @@ pub trait SurfaceStateExt {
         data: BufferPointer<u8>,
         compressor: &mut ShardingCompressor,
     ) -> Result<()>;
+    fn set_smithay_external_buffer(
+        &mut self,
+        metadata: &SmithayBufferData,
+    ) -> Result<BufferMetadata>;
 }
 
 impl SurfaceStateExt for SurfaceState {
@@ -224,6 +228,14 @@ impl SurfaceStateExt for SurfaceState {
     ) -> Result<()> {
         let metadata = BufferMetadata::try_from_smithay(metadata).location(loc!())?;
         self.set_buffer(metadata, data, compressor)
+    }
+
+    fn set_smithay_external_buffer(
+        &mut self,
+        metadata: &SmithayBufferData,
+    ) -> Result<BufferMetadata> {
+        let metadata = BufferMetadata::try_from_smithay(metadata).location(loc!())?;
+        self.set_external_buffer(metadata)
     }
 }
 

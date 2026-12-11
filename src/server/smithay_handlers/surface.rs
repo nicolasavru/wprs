@@ -371,6 +371,11 @@ pub fn set_blur_region(surface_data: &SurfaceData, surface_state: &mut SurfaceSt
     };
 }
 
+enum SinglePixelCommitOutcome {
+    Proceed,
+    Deferred,
+}
+
 #[instrument(skip_all, level = "debug")]
 fn commit_single_pixel_buffer(
     surface: &WlSurface,
@@ -380,9 +385,10 @@ fn commit_single_pixel_buffer(
     surface_attributes: &mut SurfaceAttributes,
     state: &mut WprsServerState,
     connected: bool,
+    is_paused: bool,
     frame_callbacks: Vec<WlCallback>,
     frame_ready_at: Instant,
-) {
+) -> SinglePixelCommitOutcome {
     // Release the remote app's single-pixel `wl_buffer` immediately after
     // copying its 4x `u32` RGBA channels, and mark `surface_attributes.buffer`
     // as `Removed` so `on_commit_buffer_handler` drops/releases any prior
@@ -398,20 +404,39 @@ fn commit_single_pixel_buffer(
     tracked.pending_damage = PendingDamage::None;
     tracked.state.buffer = Some(BufferAssignment::SinglePixel(spb));
 
-    if connected {
-        let released = {
-            let session = state.session_mut();
-            session.frame_backpressure.remove_deferred(surface_id);
-            session.take_held_frame_callbacks(surface_id)
-        };
-        if let Some(held) = released {
-            state.schedule_or_fire_frame_callbacks(
-                held.surface,
-                surface_id,
-                held.callbacks,
-                held.ready_at,
-            );
-        }
+    if !connected {
+        state.schedule_or_fire_frame_callbacks(
+            surface.clone(),
+            surface_id,
+            frame_callbacks,
+            frame_ready_at,
+        );
+        return SinglePixelCommitOutcome::Proceed;
+    }
+
+    if is_paused {
+        state
+            .session_mut()
+            .frame_backpressure
+            .remove_deferred(surface_id);
+        tracked.has_committed = true;
+        tracked.dirty = true;
+        state.hold_frame_callbacks(surface, surface_id, frame_callbacks, frame_ready_at);
+        return SinglePixelCommitOutcome::Deferred;
+    }
+
+    let released = {
+        let session = state.session_mut();
+        session.frame_backpressure.remove_deferred(surface_id);
+        session.take_held_frame_callbacks(surface_id)
+    };
+    if let Some(held) = released {
+        state.schedule_or_fire_frame_callbacks(
+            held.surface,
+            surface_id,
+            held.callbacks,
+            held.ready_at,
+        );
     }
     state.schedule_or_fire_frame_callbacks(
         surface.clone(),
@@ -419,6 +444,7 @@ fn commit_single_pixel_buffer(
         frame_callbacks,
         frame_ready_at,
     );
+    SinglePixelCommitOutcome::Proceed
 }
 
 #[instrument(skip(state), level = "debug")]
@@ -443,6 +469,7 @@ pub fn commit_impl(
     let was_committed = state
         .active_session()
         .is_some_and(|session| session.is_surface_committed(surface_id));
+    let is_paused = connected && state.session_ref().is_surface_paused(surface_id);
     let was_dirty = tracked.dirty;
     let prev_without_buffer = connected.then(|| tracked.state.clone_without_buffer());
 
@@ -523,7 +550,7 @@ pub fn commit_impl(
         _ => None,
     };
     if let Some(spb) = single_pixel {
-        commit_single_pixel_buffer(
+        match commit_single_pixel_buffer(
             surface,
             surface_id,
             spb,
@@ -531,10 +558,20 @@ pub fn commit_impl(
             surface_attributes,
             state,
             connected,
+            is_paused,
             frame_callbacks,
             frame_ready_at,
-        );
-        has_new_buffer = true;
+        ) {
+            SinglePixelCommitOutcome::Proceed => {
+                has_new_buffer = true;
+            },
+            SinglePixelCommitOutcome::Deferred => {
+                return Ok(CommitOutcome {
+                    sent: false,
+                    unmapped_xdg_surface: false,
+                });
+            },
+        }
     } else {
         match &surface_attributes.buffer {
             Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
@@ -552,7 +589,8 @@ pub fn commit_impl(
                     );
                     res.location(loc!())?.location(loc!())?;
                     has_new_buffer = true;
-                } else if !state.session_ref().frame_backpressure.has_credit()
+                } else if is_paused
+                    || !state.session_ref().frame_backpressure.has_credit()
                     || state
                         .session_ref()
                         .frame_backpressure
@@ -562,26 +600,36 @@ pub fn commit_impl(
                         Some(BufferAssignment::New(buf)) => Some(buf.metadata),
                         _ => None,
                     };
-                    let res = compositor_utils::with_buffer_contents(buffer, |data, spec| {
-                        tracked
-                            .state
-                            .set_smithay_buffer(&spec, data, &mut state.compressor)
-                    });
-                    if let Err(err) = res
+                    let res = if is_paused {
+                        compositor_utils::with_buffer_contents(buffer, |_data, spec| {
+                            tracked.state.set_smithay_external_buffer(&spec)
+                        })
                         .location(loc!())
                         .and_then(|inner| inner.location(loc!()))
-                    {
-                        state.schedule_or_fire_frame_callbacks(
-                            surface.clone(),
-                            surface_id,
-                            frame_callbacks,
-                            frame_ready_at,
-                        );
-                        return Err(err);
-                    }
-                    let metadata = match &tracked.state.buffer {
-                        Some(BufferAssignment::New(buf)) => buf.metadata,
-                        _ => unreachable!("set_smithay_buffer sets BufferAssignment::New"),
+                    } else {
+                        compositor_utils::with_buffer_contents(buffer, |data, spec| {
+                            tracked
+                                .state
+                                .set_smithay_buffer(&spec, data, &mut state.compressor)
+                        })
+                        .location(loc!())
+                        .and_then(|inner| inner.location(loc!()))
+                        .map(|()| match &tracked.state.buffer {
+                            Some(BufferAssignment::New(buf)) => buf.metadata,
+                            _ => unreachable!("set_smithay_buffer sets BufferAssignment::New"),
+                        })
+                    };
+                    let metadata = match res {
+                        Ok(metadata) => metadata,
+                        Err(err) => {
+                            state.schedule_or_fire_frame_callbacks(
+                                surface.clone(),
+                                surface_id,
+                                frame_callbacks,
+                                frame_ready_at,
+                            );
+                            return Err(err);
+                        },
                     };
                     if prev_meta != Some(metadata) || surface_attributes.damage.is_empty() {
                         tracked.pending_damage.mark_full();
@@ -602,7 +650,9 @@ pub fn commit_impl(
                     surface_attributes.damage.clear();
                     tracked.has_committed = true;
                     tracked.dirty = true;
-                    state.session_mut().frame_backpressure.defer(surface_id);
+                    if !is_paused {
+                        state.session_mut().frame_backpressure.defer(surface_id);
+                    }
                     state.hold_frame_callbacks(
                         surface,
                         surface_id,
@@ -639,29 +689,37 @@ pub fn commit_impl(
                     session.frame_backpressure.remove_deferred(surface_id);
                     session.take_held_frame_callbacks(surface_id)
                 });
-                if let Some(held) = released {
+                if is_paused {
+                    if let Some(held) = released {
+                        state.fire_frame_callbacks(&held.surface, held.callbacks);
+                    }
+                    state.fire_frame_callbacks(surface, frame_callbacks);
+                } else {
+                    if let Some(held) = released {
+                        state.schedule_or_fire_frame_callbacks(
+                            held.surface,
+                            surface_id,
+                            held.callbacks,
+                            held.ready_at,
+                        );
+                    }
                     state.schedule_or_fire_frame_callbacks(
-                        held.surface,
+                        surface.clone(),
                         surface_id,
-                        held.callbacks,
-                        held.ready_at,
+                        frame_callbacks,
+                        frame_ready_at,
                     );
                 }
-                state.schedule_or_fire_frame_callbacks(
-                    surface.clone(),
-                    surface_id,
-                    frame_callbacks,
-                    frame_ready_at,
-                );
                 buffer_removed = true;
             },
             None => {
-                if connected
-                    && state
+                let defer_bufferless = connected
+                    && (state
                         .session_ref()
                         .frame_backpressure
                         .is_deferred(surface_id)
-                {
+                        || (is_paused && tracked.state.buffer.is_some()));
+                if defer_bufferless {
                     if !surface_attributes.damage.is_empty() {
                         if let Some(BufferAssignment::New(buf)) = &tracked.state.buffer {
                             let rects = compositor_utils::damage_to_buffer_rects(

@@ -1939,3 +1939,16 @@ fn test_xdg_toplevel_drag_start_drag_rkyv_roundtrip() {
         assert_eq!(decoded, req);
     }
 }
+
+#[test]
+fn test_surface_event_paused_wire_roundtrip() {
+    for paused in [true, false] {
+        let event = SurfaceEvent {
+            surface_id: WlSurfaceId(99),
+            payload: SurfaceEventPayload::Paused(paused),
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&event).unwrap();
+        let decoded = rkyv::from_bytes::<SurfaceEvent, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, event);
+    }
+}

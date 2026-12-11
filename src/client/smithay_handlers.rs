@@ -53,6 +53,7 @@ use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::WEnum;
+use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
 use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1;
 use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1;
 use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
@@ -268,11 +269,15 @@ impl CompositorHandler for WprsClientState {
         };
 
         surface.frame_callback_completed = true;
+        let pause_transition = surface.pause_tracker.on_frame_done();
         match &surface.role {
             Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
             _ => {
                 surface.draw_buffer_send_frame(qh).log_and_ignore(loc!());
             },
+        }
+        if let Some(paused) = pause_transition {
+            self.send_surface_paused(surface_id, paused);
         }
     }
 
@@ -374,27 +379,39 @@ impl WindowHandler for WprsClientState {
         let Ok(surface) = client.surface(&surface_id) else {
             return;
         };
+        let is_suspended = configure.state.contains(CsdWindowState::SUSPENDED);
+        let is_resizing = configure.is_resizing();
         let Some(toplevel) = surface.role.as_mut().and_then(Role::as_xdg_toplevel_mut) else {
             return;
         };
         let was_configured = std::mem::replace(&mut toplevel.configured, true);
-        let is_resizing = configure.is_resizing();
         let configure_to_send = toplevel.resize_pacer.on_configure(
             ToplevelConfigure::from_sctk_configure(&surface_id, configure),
             is_resizing,
             !was_configured,
             Instant::now(),
         );
+        let pause_transition = surface.pause_tracker.on_suspended(is_suspended);
         if !was_configured {
             commit_children_and_draw(client, surface_id, qh);
         }
 
+        // Send `Paused(true)` before `Configure(Suspended)` so `wprsd` is
+        // already paused if the remote app reacts to `Suspended`, and send
+        // `Configure` before `Paused(false)` so the remote app sees the
+        // un-suspended configure before its held frame callbacks fire.
+        if pause_transition == Some(true) {
+            self.send_surface_paused(surface_id, true);
+        }
         if let Some(configure) = configure_to_send {
             self.serializer
                 .writer()
                 .send(SendType::Object(Event::Toplevel(ToplevelEvent::Configure(
                     configure,
                 ))));
+        }
+        if pause_transition == Some(false) {
+            self.send_surface_paused(surface_id, false);
         }
     }
 }

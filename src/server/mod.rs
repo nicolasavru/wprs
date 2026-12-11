@@ -358,6 +358,10 @@ pub(crate) struct SessionSurfaceState {
     /// Whether this toplevel's committed `xdg_toplevel_icon_v1` changed since
     /// the last `SurfaceRequestPayload::Commit` sent to the active `wprsc`.
     pub(crate) toplevel_icon_dirty: bool,
+    /// Whether the active `wprsc` has reported this surface as occluded or
+    /// minimized (`SurfaceEventPayload::Paused(true)`), so `wprsd` skips
+    /// encoding buffers and withholds frame callbacks until resumed.
+    pub(crate) paused: bool,
 }
 
 impl SessionSurfaceState {
@@ -367,6 +371,7 @@ impl SessionSurfaceState {
             && self.held_frame_callbacks.is_none()
             && self.preferred_fractional_scale.is_none()
             && !self.toplevel_icon_dirty
+            && !self.paused
     }
 }
 
@@ -557,6 +562,21 @@ impl ClientSession {
         slot.toplevel_icon_dirty = false;
         if slot.is_empty() {
             self.surfaces.remove(&surface_id);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_surface_paused(&self, surface_id: WlSurfaceId) -> bool {
+        self.surfaces.get(&surface_id).is_some_and(|s| s.paused)
+    }
+
+    pub(crate) fn set_surface_paused(&mut self, surface_id: WlSurfaceId, paused: bool) -> bool {
+        if paused {
+            let slot = &mut self.surfaces.entry(surface_id).or_default().paused;
+            mem::replace(slot, true)
+        } else {
+            self.clear_surface_field(surface_id, |s| mem::replace(&mut s.paused, false))
+                .unwrap_or(false)
         }
     }
 }
@@ -894,10 +914,10 @@ impl WprsServerState {
                 if !surface.is_alive() {
                     return TimeoutAction::Drop;
                 }
-                if state
-                    .active_session()
-                    .is_some_and(|session| session.frame_backpressure.is_deferred(surface_id))
-                {
+                if state.active_session().is_some_and(|session| {
+                    session.frame_backpressure.is_deferred(surface_id)
+                        || session.is_surface_paused(surface_id)
+                }) {
                     state.hold_frame_callbacks(
                         &surface,
                         surface_id,
@@ -925,6 +945,14 @@ impl WprsServerState {
                 held.ready_at,
             );
         }
+    }
+
+    /// Returns the number of surfaces currently marked paused in the active
+    /// `wprsc` session.
+    pub fn paused_surface_count(&self) -> usize {
+        self.session.as_ref().map_or(0, |session| {
+            session.surfaces.values().filter(|s| s.paused).count()
+        })
     }
 
     /// Returns the latest host `wp_fractional_scale_v1` numerator

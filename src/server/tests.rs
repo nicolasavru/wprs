@@ -75,24 +75,45 @@ fn test_client_session_remove_surface_and_state_isolation() {
     session.sync_tree.mark_dirty_sync(s1);
     session.sync_tree.mark_deferred_ancestor(s1);
     session.frame_backpressure.defer(s1);
-    session.surfaces.insert(s1, SessionSurfaceState::default());
-    session.surfaces.insert(s2, SessionSurfaceState::default());
+    session.mark_surface_committed(s1);
+    assert!(!session.set_surface_paused(s1, true));
+    assert!(session.set_surface_paused(s1, true));
+    session.mark_surface_committed(s2);
+    assert!(!session.set_surface_paused(s2, true));
+    assert!(session.set_surface_paused(s2, true));
     let serial = session.serial_map.insert(42);
     session.pressed_keys.insert(30);
     session.pressed_buttons.insert(272);
 
     let removed = session.remove_surface(s1);
-    assert!(!removed.was_committed);
+    assert!(removed.was_committed);
     assert!(removed.was_deferred);
     assert!(removed.held_frame_callbacks.is_none());
     assert!(!session.surfaces.contains_key(&s1));
     assert!(!session.sync_tree.is_dirty_sync(s1));
     assert!(!session.sync_tree.is_deferred_ancestor(s1));
     assert!(!session.frame_backpressure.is_deferred(s1));
+    assert!(!session.is_surface_paused(s1));
     assert!(session.surfaces.contains_key(&s2));
+    assert!(session.is_surface_paused(s2));
     assert_eq!(session.serial_map.get(serial), Some(42));
     assert!(session.pressed_keys.contains(&30));
     assert!(session.pressed_buttons.contains(&272));
+
+    // Clearing committed while `paused = true` keeps the entry alive; clearing
+    // `paused` prunes the empty `SessionSurfaceState` entry.
+    assert!(session.clear_surface_committed(s2));
+    assert!(
+        session.surfaces.contains_key(&s2),
+        "paused = true must prevent SessionSurfaceState from being pruned"
+    );
+    assert!(!session.surfaces[&s2].is_empty());
+    assert!(session.set_surface_paused(s2, false));
+    assert!(!session.set_surface_paused(s2, false));
+    assert!(
+        !session.surfaces.contains_key(&s2),
+        "clearing all fields must prune the empty SessionSurfaceState entry"
+    );
 
     let fresh = ClientSession::new();
     assert!(fresh.surfaces.is_empty());

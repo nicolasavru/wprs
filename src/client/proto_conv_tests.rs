@@ -52,12 +52,19 @@ fn test_buffer_format_sctk_roundtrip() {
 
 #[test]
 fn test_window_state_and_configure_from_sctk() {
-    let csd = CsdWindowState::ACTIVATED | CsdWindowState::RESIZING | CsdWindowState::TILED_BOTTOM;
+    let csd = CsdWindowState::ACTIVATED
+        | CsdWindowState::RESIZING
+        | CsdWindowState::TILED_BOTTOM
+        | CsdWindowState::SUSPENDED;
     let wire = WindowState::from_sctk(csd);
     assert!(wire.contains(WindowState::ACTIVATED));
     assert!(wire.contains(WindowState::RESIZING));
     assert!(wire.contains(WindowState::TILED_BOTTOM));
+    assert!(wire.is_suspended());
     assert!(!wire.contains(WindowState::MAXIMIZED));
+
+    let active_only = WindowState::from_sctk(CsdWindowState::ACTIVATED);
+    assert!(!active_only.is_suspended());
 
     assert_eq!(
         PopupConfigureKind::from_sctk(ConfigureKind::Initial),

@@ -17,6 +17,9 @@
 #![cfg_attr(miri, allow(dead_code, unused_imports))]
 
 use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
 
 use smithay::backend::input::Axis;
 use smithay::input::dnd::DndAction as SmithayDndAction;
@@ -45,6 +48,7 @@ use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::z
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ClientDecoMode;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel as client_xdg_toplevel;
 use wprs::client::ClientOptions;
+use wprs::client::HOST_FRAME_WITHHELD_THRESHOLD;
 use wprs::selection::DataControlProtocol;
 use wprs::serialization::geometry::Rectangle as WireRectangle;
 use wprs::serialization::wayland::BufferFormat;
@@ -11416,4 +11420,309 @@ fn e2e_xdg_toplevel_drag_v1_missing_host_global_degrades_gracefully() {
     assert_eq!(h.host.state.xdg_toplevel_drag_created, 0);
     assert!(h.host.state.xdg_toplevel_drag_attaches.is_empty());
     assert!(h.app.protocol_error().is_none());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_occluded_suspended_pauses_encode_and_flushes_fresh_frame_on_resume() {
+    let mut h = E2eHarness::with_default_options("occluded-suspended");
+
+    let frame1_pixels = make_pattern_frame(320, 240, 11);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Suspended Window",
+        "org.wprs.e2e.suspended",
+        None,
+        320,
+        240,
+        &frame1_pixels,
+    );
+    let xdg_id = toplevel.xdg_surface.id();
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Frame 1 buffer missing on host.")
+            .pixels,
+        frame1_pixels,
+    );
+    assert_eq!(h.server.state().paused_surface_count(), 0);
+
+    // 1. Mock host marks the toplevel `State::Suspended` (`xdg-shell` v6).
+    let configures_before = h.app.state.toplevel_configures.len();
+    h.host
+        .send_toplevel_configure(0, Some((320, 240)), &[host_xdg_toplevel::State::Suspended]);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives State::Suspended and wprsd pauses surface",
+        |h| {
+            h.server.state().paused_surface_count() == 1
+                && h.app.state.toplevel_configures[configures_before..]
+                    .iter()
+                    .any(|cfg| {
+                        cfg.xdg_surface_id == xdg_id
+                            && cfg.states.contains(&client_xdg_toplevel::State::Suspended)
+                    })
+        },
+    );
+
+    // 2. While paused, the remote app commits Frame 2 and Frame 3 with disjoint
+    //    partial damage rects and `wl_surface.frame` callbacks (modeling a
+    //    non-frame-paced client such as XWayland).
+    let mut frame2_pixels = frame1_pixels.clone();
+    patch_ui_rect(
+        &mut frame2_pixels,
+        320,
+        16,
+        20,
+        64,
+        48,
+        [0x10, 0xE0, 0x20, 0xFF],
+        [0xF0, 0x10, 0x30, 0xFF],
+    );
+    let buf2 = h
+        .app
+        .create_shm_buffer(320, 240, wl_shm::Format::Argb8888, &frame2_pixels);
+    let frame_cb2 = h.app.request_frame(&toplevel.surface);
+    toplevel.surface.attach(Some(&buf2.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(16, 20, 64, 48);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.roundtrip_app();
+
+    let mut frame3_pixels = frame2_pixels.clone();
+    patch_ui_rect(
+        &mut frame3_pixels,
+        320,
+        180,
+        140,
+        80,
+        60,
+        [0xE0, 0x40, 0x10, 0xFF],
+        [0x20, 0x30, 0xF0, 0xFF],
+    );
+    let buf3 = h
+        .app
+        .create_shm_buffer(320, 240, wl_shm::Format::Argb8888, &frame3_pixels);
+    let frame_cb3 = h.app.request_frame(&toplevel.surface);
+    toplevel.surface.attach(Some(&buf3.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(180, 140, 80, 60);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.roundtrip_app();
+
+    // Advance past `wprsd`'s 16 ms `frame_interval` and pump to confirm zero
+    // frames reach `MockHost` and both app `wl_surface.frame` callbacks stay withheld.
+    thread::sleep(Duration::from_millis(25));
+    for _ in 0..8 {
+        h.pump_once();
+    }
+    h.roundtrip_app();
+
+    assert!(
+        !frame_cb2.load(Ordering::Acquire),
+        "App frame callback #2 must remain withheld while suspended.",
+    );
+    assert!(
+        !frame_cb3.load(Ordering::Acquire),
+        "App frame callback #3 must remain withheld while suspended.",
+    );
+    let host_snap_while_paused = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Host should still retain Frame 1 while paused.");
+    assert_eq!(
+        host_snap_while_paused.commit_count, 1,
+        "Zero new buffer commits may reach MockHost while suspended.",
+    );
+    assert_eq!(host_snap_while_paused.pixels, frame1_pixels);
+
+    // 3. Mock host clears `State::Suspended`: remote app receives the un-suspended
+    //    configure, both held frame callbacks fire, and `wprsd` immediately flushes
+    //    Frame 3 (skipping Frame 2) with exact bit-for-bit pixels.
+    let configures_before_resume = h.app.state.toplevel_configures.len();
+    h.host
+        .send_toplevel_configure(0, Some((320, 240)), &[host_xdg_toplevel::State::Activated]);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "resume clears Suspended, fires held frame callbacks, and flushes Frame 3",
+        |h| {
+            let saw_unsuspended = h.app.state.toplevel_configures[configures_before_resume..]
+                .iter()
+                .any(|cfg| {
+                    cfg.xdg_surface_id == xdg_id
+                        && cfg.states.contains(&client_xdg_toplevel::State::Activated)
+                        && !cfg.states.contains(&client_xdg_toplevel::State::Suspended)
+                });
+            saw_unsuspended
+                && h.server.state().paused_surface_count() == 0
+                && frame_cb2.load(Ordering::Acquire)
+                && frame_cb3.load(Ordering::Acquire)
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|snap| snap.commit_count >= 2)
+        },
+    );
+
+    let host_snap_after_resume = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Host must hold flushed Frame 3 after resume.");
+    assert_eq!(
+        host_snap_after_resume.commit_count, 2,
+        "Frame 2 must be skipped so host observes exactly 2 commits (Frame 1 + Frame 3).",
+    );
+    assert_eq!(
+        host_snap_after_resume.pixels, frame3_pixels,
+        "Resumed host pixels must match Frame 3 bit-for-bit across both accumulated damage rects.",
+    );
+    drop(buf2);
+    drop(buf3);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_withheld_host_frame_callback_pauses_and_resumes_on_frame_done() {
+    let mut h = E2eHarness::with_default_options("withheld-host-frame");
+
+    // 1. Withhold host `wl_surface.frame` callbacks to model an occluded window
+    //    on a compositor without `xdg_toplevel::State::Suspended`.
+    h.host.set_withhold_frame_callbacks(true);
+
+    let frame1_pixels = make_pattern_frame(320, 240, 23);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Withheld Frame Window",
+        "org.wprs.e2e.withheld",
+        None,
+        320,
+        240,
+        &frame1_pixels,
+    );
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Frame 1 buffer missing on host.")
+            .pixels,
+        frame1_pixels,
+    );
+    assert_eq!(
+        h.host.held_frame_callback_count(),
+        1,
+        "MockHost should hold wprsc's wl_surface.frame callback for Frame 1.",
+    );
+
+    // 2. Advance synthetic clock past `HOST_FRAME_WITHHELD_THRESHOLD` without sleeping
+    //    and verify `wprsc` emits `Paused(true)` to `wprsd`.
+    h.client
+        .as_mut()
+        .expect("wprsc must be connected.")
+        .state
+        .poll_withheld_frames(Instant::now() + HOST_FRAME_WITHHELD_THRESHOLD);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd pauses surface after withheld host frame callback",
+        |h| h.server.state().paused_surface_count() == 1,
+    );
+
+    // 3. Commit Frame 2 and Frame 3 while paused; confirm zero wire frames reach
+    //    `MockHost` and both remote app frame callbacks stay withheld.
+    let mut frame2_pixels = frame1_pixels.clone();
+    patch_ui_rect(
+        &mut frame2_pixels,
+        320,
+        24,
+        16,
+        72,
+        56,
+        [0x30, 0xC0, 0xE0, 0xFF],
+        [0x15, 0x25, 0x35, 0xFF],
+    );
+    let buf2 = h
+        .app
+        .create_shm_buffer(320, 240, wl_shm::Format::Argb8888, &frame2_pixels);
+    let frame_cb2 = h.app.request_frame(&toplevel.surface);
+    toplevel.surface.attach(Some(&buf2.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(24, 16, 72, 56);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.roundtrip_app();
+
+    let mut frame3_pixels = frame2_pixels.clone();
+    patch_ui_rect(
+        &mut frame3_pixels,
+        320,
+        160,
+        120,
+        96,
+        64,
+        [0xD0, 0xF0, 0x20, 0xFF],
+        [0x40, 0x10, 0x70, 0xFF],
+    );
+    let buf3 = h
+        .app
+        .create_shm_buffer(320, 240, wl_shm::Format::Argb8888, &frame3_pixels);
+    let frame_cb3 = h.app.request_frame(&toplevel.surface);
+    toplevel.surface.attach(Some(&buf3.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(160, 120, 96, 64);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.roundtrip_app();
+
+    thread::sleep(Duration::from_millis(25));
+    for _ in 0..8 {
+        h.pump_once();
+    }
+    h.roundtrip_app();
+
+    assert!(
+        !frame_cb2.load(Ordering::Acquire),
+        "App frame callback #2 must remain withheld while host frame is withheld.",
+    );
+    assert!(
+        !frame_cb3.load(Ordering::Acquire),
+        "App frame callback #3 must remain withheld while host frame is withheld.",
+    );
+    let host_snap_while_paused = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Host should still retain Frame 1 while paused.");
+    assert_eq!(
+        host_snap_while_paused.commit_count, 1,
+        "Zero new buffer commits may reach MockHost while host frame is withheld.",
+    );
+    assert_eq!(host_snap_while_paused.pixels, frame1_pixels);
+
+    // 4. Release the withheld host `wl_surface.frame`: `wprsc` immediately sends
+    //    `Paused(false)`, `wprsd` fires held app frame callbacks, and `MockHost`
+    //    receives Frame 3's exact bit-for-bit pixels (skipping Frame 2).
+    h.host.set_withhold_frame_callbacks(false);
+    h.host.release_held_frame_callbacks();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host frame completion resumes wprsd and flushes Frame 3",
+        |h| {
+            h.server.state().paused_surface_count() == 0
+                && frame_cb2.load(Ordering::Acquire)
+                && frame_cb3.load(Ordering::Acquire)
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|snap| snap.commit_count >= 2)
+        },
+    );
+
+    let host_snap_after_resume = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Host must hold flushed Frame 3 after host frame completion.");
+    assert_eq!(
+        host_snap_after_resume.commit_count, 2,
+        "Frame 2 must be skipped so host observes exactly 2 commits (Frame 1 + Frame 3).",
+    );
+    assert_eq!(
+        host_snap_after_resume.pixels, frame3_pixels,
+        "Resumed host pixels must match Frame 3 bit-for-bit across both accumulated damage rects.",
+    );
+    drop(buf2);
+    drop(buf3);
 }

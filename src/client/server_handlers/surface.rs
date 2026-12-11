@@ -34,6 +34,8 @@ use crate::serialization::SendType;
 use crate::serialization::wayland;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
+use crate::serialization::wayland::SurfaceEvent;
+use crate::serialization::wayland::SurfaceEventPayload;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
@@ -106,7 +108,7 @@ impl WprsClientState {
                 })
                 .location(loc!())?;
 
-            remote_surface
+            let pause_transition = remote_surface
                 .apply_buffer(
                     buffer_assignment.clone(),
                     &mut self.buffer_cache,
@@ -115,6 +117,14 @@ impl WprsClientState {
                     &mut self.pool,
                 )
                 .location(loc!())?;
+            if let Some(paused) = pause_transition {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Event::Surface(SurfaceEvent {
+                        surface_id,
+                        payload: SurfaceEventPayload::Paused(paused),
+                    })));
+            }
 
             remote_surface.set_transformation(
                 surface_state.buffer_scale,
@@ -266,6 +276,10 @@ impl WprsClientState {
             remote_surface.commit();
         }
 
+        let now = Instant::now();
+        let withheld_transition = surfaces
+            .get_mut(&surface_id)
+            .and_then(|remote_surface| remote_surface.pause_tracker.check_frame_withheld(now));
         let next_configure = surfaces
             .get_mut(&surface_id)
             .and_then(|remote_surface| remote_surface.role.as_mut())
@@ -273,8 +287,11 @@ impl WprsClientState {
             .and_then(|toplevel| {
                 toplevel
                     .resize_pacer
-                    .on_commit(buffer_assignment.as_ref(), Instant::now())
+                    .on_commit(buffer_assignment.as_ref(), now)
             });
+        if let Some(paused) = withheld_transition {
+            self.send_surface_paused(surface_id, paused);
+        }
         if let Some(configure) = next_configure {
             self.serializer
                 .writer()
