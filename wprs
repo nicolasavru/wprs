@@ -1106,11 +1106,28 @@ class Response:
 @dataclasses.dataclass
 class Capabilities:
   xwayland: bool
+  xwayland_display: int | None = None
 
   @classmethod
   def from_json(cls, s: str) -> 'Capabilities | None':
     d = json.loads(s)
-    return cls(**d) if d is not None else None
+    if d is None:
+      return None
+
+    if not isinstance(d, dict):
+      raise ValueError('Expected JSON object or null for capabilities.')
+
+    xwayland = d.get('xwayland')
+    if not isinstance(xwayland, bool):
+      raise ValueError("Expected boolean for 'xwayland'.")
+
+    xwayland_display = _require_optional_int(d, 'xwayland_display')
+    if xwayland_display is not None and xwayland_display < 0:
+      raise ValueError(
+          "Expected non-negative integer or null for 'xwayland_display'."
+      )
+
+    return cls(xwayland=xwayland, xwayland_display=xwayland_display)
 
 
 def query_capabilities(args: argparse.Namespace) -> Capabilities | None:
@@ -1291,6 +1308,17 @@ def _append_gdk_debug_flag(existing: str | None, flag: str) -> str:
     return f'{_GDK_DEBUG_TRAILING_DELIM_RE.sub("", existing)},{flag}'
 
 
+def resolve_xwayland_display(
+    args: argparse.Namespace, caps: Capabilities | None
+) -> str:
+  if args.wprsd_xwayland_display is not None:
+    return args.wprsd_xwayland_display
+  elif caps is not None and caps.xwayland_display is not None:
+    return f':{caps.xwayland_display}'
+  else:
+    return ':100'
+
+
 def _start_local_command(
     args: argparse.Namespace, caps: Capabilities | None
 ) -> int:
@@ -1312,7 +1340,7 @@ def _start_local_command(
     )
 
   if args.xwayland and caps and caps.xwayland:
-    env['DISPLAY'] = args.wprsd_xwayland_display
+    env['DISPLAY'] = resolve_xwayland_display(args, caps)
   else:
     if args.xwayland:
       print(
@@ -1385,7 +1413,7 @@ def start_remote_command(
 
   if args.xwayland:
     if caps and caps.xwayland:
-      env['DISPLAY'] = args.wprsd_xwayland_display
+      env['DISPLAY'] = resolve_xwayland_display(args, caps)
     else:
       print(
           'Warning: xwayland requested, but wprsd has xwayland disabled.',
@@ -1845,8 +1873,11 @@ def build_parser() -> argparse.ArgumentParser:
   )
   parser.add_argument(
       '--wprsd-xwayland-display',
-      default=':100',
-      help='The DISPLAY wprsd is listening on.',
+      default=None,
+      help=(
+          'The DISPLAY wprsd is listening on (defaults to the display'
+          ' advertised by wprsd, falling back to :100).'
+      ),
   )
   parser.add_argument(
       '--print-stacktrace',

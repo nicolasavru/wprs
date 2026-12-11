@@ -812,4 +812,52 @@ pub struct ObjectCompressor {
             check_items(&parsed.items, &rel_path);
         }
     }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn live_capabilities_xwayland_display_is_included_in_schema_hash() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lockfile = fs::read_to_string(manifest_dir.join("Cargo.lock")).unwrap();
+        let rkyv_version = schema_hash::parse_rkyv_version(&lockfile).unwrap();
+        let files =
+            schema_hash::collect_serialization_files(&manifest_dir.join("src/serialization"))
+                .unwrap();
+        let mut owned_sources: Vec<(String, String)> = files
+            .into_iter()
+            .map(|(rel, full)| (rel, fs::read_to_string(&full).unwrap()))
+            .collect();
+
+        let baseline = {
+            let refs: Vec<(&str, &str)> = owned_sources
+                .iter()
+                .map(|(p, s)| (p.as_str(), s.as_str()))
+                .collect();
+            schema_hash::compute_schema_from_sources(&rkyv_version, &refs).unwrap()
+        };
+        assert_eq!(baseline.hash, env!("SERIALIZATION_TREE_HASH"));
+
+        let mod_src = &mut owned_sources
+            .iter_mut()
+            .find(|(p, _)| p == "mod.rs")
+            .expect("mod.rs must exist in serialization tree")
+            .1;
+        let field_decl = "pub xwayland_display: Option<u32>,";
+        assert!(
+            mod_src.contains(field_decl),
+            "Capabilities::xwayland_display declaration must exist in src/serialization/mod.rs"
+        );
+        *mod_src = mod_src.replacen(field_decl, "pub xwayland_display: Option<u16>,", 1);
+
+        let mutated = {
+            let refs: Vec<(&str, &str)> = owned_sources
+                .iter()
+                .map(|(p, s)| (p.as_str(), s.as_str()))
+                .collect();
+            schema_hash::compute_schema_from_sources(&rkyv_version, &refs).unwrap()
+        };
+        assert_ne!(
+            mutated.hash, baseline.hash,
+            "mutating Capabilities::xwayland_display MUST change SERIALIZATION_TREE_HASH"
+        );
+    }
 }
