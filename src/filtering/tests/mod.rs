@@ -2233,7 +2233,7 @@ fn decompress_and_unfilter_with_tier(
     output_buf: &mut [u8],
 ) -> Result<()> {
     let total_pixels = tiles.metadata.validate().location(loc!())?;
-    let byte_len = total_pixels
+    total_pixels
         .checked_mul(4)
         .context(loc!(), "pixel count overflow")?;
     validate_tile_rects(
@@ -2250,7 +2250,7 @@ fn decompress_and_unfilter_with_tier(
             tier,
             decompressor,
             tiles.metadata,
-            byte_len,
+            tiles.metadata.stride as usize,
             None,
             &tiles.tile_rects,
             Some(output_buf),
