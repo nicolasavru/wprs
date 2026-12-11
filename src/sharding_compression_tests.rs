@@ -15,6 +15,7 @@
 use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use super::*;
 
@@ -88,8 +89,10 @@ fn test_worker_pool_dispatch_and_reuse() {
     });
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
+    let caller_tid = thread::current().id();
     pool.execute(1, |id| {
         assert_eq!(*id, 0);
+        assert_eq!(thread::current().id(), caller_tid);
         calls.fetch_add(1, Ordering::SeqCst);
     });
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -105,6 +108,182 @@ fn test_worker_pool_dispatch_and_reuse() {
             assert_eq!(participants.load(Ordering::SeqCst), expected_parties);
         }
     }
+}
+
+#[test]
+fn test_worker_pool_single_thread_fast_path() {
+    let mut pool = WorkerPool::new(NonZeroUsize::new(1).unwrap(), || Ok(42usize)).unwrap();
+    assert_eq!(pool.parallelism(), 1);
+    let caller_tid = thread::current().id();
+    let sum = AtomicUsize::new(0);
+    for max_tasks in [0, 1, 2, 16] {
+        pool.execute(max_tasks, |state| {
+            assert_eq!(thread::current().id(), caller_tid);
+            assert_eq!(*state, 42);
+            sum.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+    assert_eq!(sum.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn test_worker_pool_rapid_barriers() {
+    #[cfg(not(miri))]
+    const THREADS: usize = 8;
+    #[cfg(miri)]
+    const THREADS: usize = 4;
+
+    #[cfg(not(miri))]
+    const ITERS: usize = 10_000;
+    #[cfg(miri)]
+    const ITERS: usize = 64;
+
+    let mut next_id = 0usize;
+    let mut pool = WorkerPool::new(NonZeroUsize::new(THREADS).unwrap(), || {
+        let id = next_id;
+        next_id += 1;
+        Ok(id)
+    })
+    .unwrap();
+
+    let task_schedule = [0usize, 1, 2, 3, 4, 8, 16, 1, 2, 12];
+    for iter in 0..ITERS {
+        let max_tasks = task_schedule[iter % task_schedule.len()];
+        let n_items = if max_tasks == 0 { 0 } else { max_tasks * 3 };
+        let next_item = AtomicUsize::new(0);
+        let done_items = AtomicUsize::new(0);
+        pool.execute(max_tasks, |_id| {
+            loop {
+                let idx = next_item.fetch_add(1, Ordering::Relaxed);
+                if idx >= n_items {
+                    break;
+                }
+                done_items.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(done_items.load(Ordering::SeqCst), n_items);
+    }
+}
+
+#[test]
+fn test_worker_pool_idle_park_wake_cycles() {
+    #[cfg(not(miri))]
+    const CYCLES: usize = 20;
+    #[cfg(miri)]
+    const CYCLES: usize = 3;
+
+    #[cfg(not(miri))]
+    const THREADS: usize = 8;
+    #[cfg(miri)]
+    const THREADS: usize = 4;
+
+    let mut next_id = 0usize;
+    let mut pool = WorkerPool::new(NonZeroUsize::new(THREADS).unwrap(), || {
+        let id = next_id;
+        next_id += 1;
+        Ok(id)
+    })
+    .unwrap();
+
+    for cycle in 0..CYCLES {
+        // Allow all workers to exhaust their spin budget and park.
+        thread::sleep(Duration::from_millis(2));
+
+        // Partial wake from full idle park.
+        let barrier2 = Barrier::new(2);
+        let count2 = AtomicUsize::new(0);
+        pool.execute(2, |_| {
+            count2.fetch_add(1, Ordering::SeqCst);
+            barrier2.wait();
+        });
+        assert_eq!(count2.load(Ordering::SeqCst), 2);
+
+        // Immediate follow-up full wake (mix of spinning and parked workers).
+        let barrier_all = Barrier::new(THREADS);
+        let count_all = AtomicUsize::new(0);
+        pool.execute(THREADS + 4, |_| {
+            count_all.fetch_add(1, Ordering::SeqCst);
+            barrier_all.wait();
+        });
+        assert_eq!(count_all.load(Ordering::SeqCst), THREADS);
+
+        // Rapid back-to-back burst while workers are hot.
+        for step in 0..8 {
+            let items = (cycle + step + 1) * 4;
+            let cursor = AtomicUsize::new(0);
+            let done = AtomicUsize::new(0);
+            pool.execute(items, |_| {
+                while cursor.fetch_add(1, Ordering::Relaxed) < items {
+                    done.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            assert_eq!(done.load(Ordering::SeqCst), items);
+        }
+    }
+}
+
+#[test]
+fn test_worker_pool_drop_while_spinning_and_parked() {
+    // Drop immediately without ever executing a job.
+    let pool_unused = WorkerPool::new(NonZeroUsize::new(4).unwrap(), || Ok(())).unwrap();
+    drop(pool_unused);
+
+    // Drop immediately after a job while workers are still spinning.
+    let mut pool_hot = WorkerPool::new(NonZeroUsize::new(4).unwrap(), || Ok(())).unwrap();
+    let barrier = Barrier::new(4);
+    pool_hot.execute(4, |_| {
+        barrier.wait();
+    });
+    drop(pool_hot);
+
+    // Drop after sleeping so all workers are parked.
+    let mut pool_parked = WorkerPool::new(NonZeroUsize::new(4).unwrap(), || Ok(())).unwrap();
+    let barrier = Barrier::new(4);
+    pool_parked.execute(4, |_| {
+        barrier.wait();
+    });
+    thread::sleep(Duration::from_millis(5));
+    drop(pool_parked);
+}
+
+#[test]
+fn test_worker_pool_caller_panic_waits_for_active_workers() {
+    let mut next_id = 0usize;
+    let mut pool = WorkerPool::new(NonZeroUsize::new(3).unwrap(), || {
+        let id = next_id;
+        next_id += 1;
+        Ok(id)
+    })
+    .unwrap();
+
+    let worker_finished = AtomicUsize::new(0);
+    let res = panic::catch_unwind(AssertUnwindSafe(|| {
+        let barrier = Barrier::new(2);
+        // Stack-local state referenced by `f`; if `ActiveJobGuard` unwound
+        // before the worker finished, writing to `local_flag` after return
+        // would corrupt the stack (and fail immediately under Miri).
+        let local_flag = AtomicUsize::new(0);
+        pool.execute(2, |worker_id| {
+            barrier.wait();
+            if *worker_id == 0 {
+                panic!("caller boom");
+            }
+            thread::sleep(Duration::from_millis(5));
+            local_flag.store(1, Ordering::SeqCst);
+            worker_finished.store(local_flag.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+    }));
+    assert!(res.is_err());
+    assert_eq!(worker_finished.load(Ordering::SeqCst), 1);
+
+    // Pool must remain fully usable afterwards.
+    let barrier = Barrier::new(3);
+    let ran = AtomicUsize::new(0);
+    pool.execute(3, |_| {
+        ran.fetch_add(1, Ordering::SeqCst);
+        barrier.wait();
+    });
+    assert_eq!(ran.load(Ordering::SeqCst), 3);
 }
 
 #[test]
@@ -146,20 +325,86 @@ fn test_worker_pool_panic_and_partial_init_error() {
             }
         });
     }));
-    assert!(res.is_err());
+    let payload = res.expect_err("expected worker panic to propagate");
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"worker boom"));
 
     let res_dual = panic::catch_unwind(AssertUnwindSafe(|| {
         let barrier = Barrier::new(2);
-        pool.execute(2, |_| {
+        pool.execute(2, |worker_id| {
             barrier.wait();
-            panic!("dual boom");
+            if *worker_id == 0 {
+                panic!("caller dual boom");
+            }
+            panic!("worker dual boom");
         });
     }));
-    assert!(res_dual.is_err());
+    let dual_payload = res_dual.expect_err("expected caller panic to propagate");
+    assert_eq!(
+        dual_payload.downcast_ref::<&str>(),
+        Some(&"caller dual boom")
+    );
 
+    // Stale worker panic from the dual-panic call must not bleed into the
+    // next job.
+    let barrier = Barrier::new(3);
     let ok_calls = AtomicUsize::new(0);
     pool.execute(3, |_| {
         ok_calls.fetch_add(1, Ordering::SeqCst);
+        barrier.wait();
     });
-    assert!(ok_calls.load(Ordering::SeqCst) >= 1);
+    assert_eq!(ok_calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn test_worker_pool_parks_when_idle() {
+    const THREADS: usize = 4;
+    let mut pool = WorkerPool::new(NonZeroUsize::new(THREADS).unwrap(), || Ok(())).unwrap();
+    let barrier = Barrier::new(THREADS);
+    pool.execute(THREADS, |_| {
+        barrier.wait();
+    });
+
+    // After the brief spin window expires, every background worker must
+    // park cleanly (0% idle CPU).
+    let expected_parked = THREADS - 1;
+    let mut all_parked = false;
+    for _ in 0..200 {
+        #[cfg(all(target_os = "linux", not(miri)))]
+        let parked = pool.shared.park.parked_workers.load(Ordering::SeqCst) as usize;
+        #[cfg(not(all(target_os = "linux", not(miri))))]
+        let parked = pool.shared.park.word0.load(Ordering::SeqCst).count_ones() as usize;
+
+        if parked == expected_parked {
+            all_parked = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        all_parked,
+        "expected all {expected_parked} workers to park when idle"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_worker_pool_many_workers() {
+    // Exercises > 64 workers (exceeds inline 64-bit mask on non-Linux
+    // fallback and stress-tests large futex wakeups on Linux).
+    const THREADS: usize = 70;
+    let mut pool = WorkerPool::new(NonZeroUsize::new(THREADS).unwrap(), || Ok(())).unwrap();
+    thread::sleep(Duration::from_millis(3));
+
+    let barrier2 = Barrier::new(2);
+    pool.execute(2, |_| {
+        barrier2.wait();
+    });
+
+    let barrier_all = Barrier::new(THREADS);
+    let ran = AtomicUsize::new(0);
+    pool.execute(THREADS, |_| {
+        ran.fetch_add(1, Ordering::SeqCst);
+        barrier_all.wait();
+    });
+    assert_eq!(ran.load(Ordering::SeqCst), THREADS);
 }
