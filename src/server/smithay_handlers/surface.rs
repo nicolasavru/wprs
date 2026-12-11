@@ -421,7 +421,9 @@ impl WprsServerState {
         let compression_mode = self.session_ref().compression_mode;
         let mut raw_buffer_sent = false;
         let writer = self.serializer.writer();
-        let frame_backpressure = &mut self.session.as_mut().unwrap().frame_backpressure;
+        let session = self.session.as_mut().unwrap();
+        let frame_backpressure = &mut session.frame_backpressure;
+        let tile_cache = &mut session.tile_cache;
         let compressor = &mut self.compressor;
 
         let commit_buf_res =
@@ -488,6 +490,7 @@ impl WprsServerState {
                             &mut synced.pixels,
                             Some(&mut synced.last_copy_rects),
                             frame_hints,
+                            Some(tile_cache),
                             compressor,
                             |mut raw_buffer_to_send| {
                                 raw_buffer_to_send.header.frame_seq =
@@ -523,6 +526,7 @@ impl WprsServerState {
                             metadata,
                             compression_mode,
                             Some(&mut pixels),
+                            Some(tile_cache),
                             compressor,
                             |mut raw_buffer_to_send| {
                                 raw_buffer_to_send.header.frame_seq =
@@ -566,6 +570,7 @@ impl WprsServerState {
                     warn!(
                         "shm buffer faulted during commit ({err:?}); detaching remote surface buffer"
                     );
+                    self.session_mut().tile_cache.reset_for_peer();
                     EncodeBufferOutcome::FaultedAfterSend
                 } else {
                     EncodeBufferOutcome::Failed(err.into())

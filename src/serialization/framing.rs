@@ -362,6 +362,22 @@ impl TileCacheConfig {
             if ten_pct == 0 { 1 } else { ten_pct }
         }
     }
+
+    pub(crate) const WIRE_LEN: usize = 8;
+
+    pub(crate) fn put_to(self, buf: &mut &mut [u8]) {
+        buf.put_u32(self.l2_budget_bytes);
+        buf.put_u32(self.max_slots);
+    }
+
+    pub(crate) fn get_from(buf: &mut &[u8]) -> Result<Self> {
+        let cfg = Self {
+            l2_budget_bytes: buf.get_u32(),
+            max_slots: buf.get_u32(),
+        };
+        cfg.validate().location(loc!())?;
+        Ok(cfg)
+    }
 }
 
 impl Default for TileCacheConfig {
@@ -517,6 +533,11 @@ pub(crate) fn read_fixed<const N: usize, R: Read, T>(
         "fixed {N}-byte read left trailing bytes"
     );
     Ok(val)
+}
+
+#[inline]
+fn read_u24<R: Read>(stream: &mut R) -> Result<u32> {
+    read_fixed::<3, _, _>(stream, |cur| Ok(cur.get_uint(3) as u32))
 }
 
 #[inline]
@@ -1096,17 +1117,23 @@ pub struct RawBufferHeader {
     pub metadata: BufferMetadata,
     pub incremental: bool,
     pub copy_rects: Vec<CopyRect>,
+    /// When `Some(cfg)`, `wprsc` resets its connection-wide tile cache in band
+    /// to `cfg` (subject to `wprsc`'s configured local cap) before decoding any
+    /// tiles in this frame.
+    pub reset_tile_cache: Option<TileCacheConfig>,
     pub tile_rects: Vec<TileRect>,
 }
 
 const RAW_BUFFER_HEADER_LEN: usize = 42;
 const HEADER_FLAG_INCREMENTAL: u8 = 0x01;
 const HEADER_FLAG_COPY_RECTS: u8 = 0x02;
-const HEADER_FLAGS_VALID: u8 = HEADER_FLAG_INCREMENTAL | HEADER_FLAG_COPY_RECTS;
+const HEADER_FLAG_RESET_TILE_CACHE: u8 = 0x04;
+const HEADER_FLAGS_VALID: u8 =
+    HEADER_FLAG_INCREMENTAL | HEADER_FLAG_COPY_RECTS | HEADER_FLAG_RESET_TILE_CACHE;
 
 impl RawBufferHeader {
-    /// Validates buffer metadata, `CopyRect` invariants, tile count, and
-    /// per-tile rectangle bounds.
+    /// Validates buffer metadata, `CopyRect` invariants, `TileCacheConfig`
+    /// reset bounds, tile count, and per-tile rectangle bounds.
     pub fn validate(&self) -> Result<()> {
         self.metadata.validate().location(loc!())?;
         let width = self.metadata.width as u32;
@@ -1116,6 +1143,9 @@ impl RawBufferHeader {
                 bail!("non-incremental RawBufferHeader cannot carry CopyRects");
             }
             validate_copy_rects(&self.copy_rects, width, height).location(loc!())?;
+        }
+        if let Some(cfg) = self.reset_tile_cache {
+            cfg.validate().location(loc!())?;
         }
         validate_tile_count(self.tile_rects.len(), width, height).location(loc!())?;
         for &rect in &self.tile_rects {
@@ -1137,6 +1167,9 @@ impl Framed for RawBufferHeader {
         if !self.copy_rects.is_empty() {
             flags |= HEADER_FLAG_COPY_RECTS;
         }
+        if self.reset_tile_cache.is_some() {
+            flags |= HEADER_FLAG_RESET_TILE_CACHE;
+        }
         write_fixed::<RAW_BUFFER_HEADER_LEN, _>(stream, |cur| {
             cur.put_u64(self.frame_seq);
             cur.put_u64(self.client.0);
@@ -1156,6 +1189,10 @@ impl Framed for RawBufferHeader {
             for &cr in &self.copy_rects {
                 cr.write_framed(stream).location(loc!())?;
             }
+        }
+        if let Some(cfg) = self.reset_tile_cache {
+            write_fixed::<{ TileCacheConfig::WIRE_LEN }, _>(stream, |cur| cfg.put_to(cur))
+                .location(loc!())?;
         }
         for &rect in &self.tile_rects {
             rect.write_framed(stream).location(loc!())?;
@@ -1215,6 +1252,17 @@ impl Framed for RawBufferHeader {
         } else {
             Vec::new()
         };
+        let reset_tile_cache = if (flags & HEADER_FLAG_RESET_TILE_CACHE) != 0 {
+            Some(
+                read_fixed::<{ TileCacheConfig::WIRE_LEN }, _, _>(
+                    stream,
+                    TileCacheConfig::get_from,
+                )
+                .location(loc!())?,
+            )
+        } else {
+            None
+        };
         let mut tile_rects = Vec::with_capacity(n_tiles.min(1024));
         for _ in 0..n_tiles {
             let (rect, _) = TileRect::read_framed(stream).location(loc!())?;
@@ -1229,8 +1277,16 @@ impl Framed for RawBufferHeader {
             metadata,
             incremental,
             copy_rects,
+            reset_tile_cache,
             tile_rects,
         })
+    }
+}
+
+#[inline]
+fn shrink_vec_if_excess(v: &mut Vec<u8>) {
+    if v.capacity() > v.len().saturating_add(4096) {
+        v.shrink_to_fit();
     }
 }
 
@@ -1295,6 +1351,12 @@ impl EncodedBytes {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    fn shrink_excess_capacity(&mut self) {
+        match self {
+            Self::Uncompressed(data) | Self::Zstd(data) => shrink_vec_if_excess(data),
+        }
     }
 
     fn validate(&self, expected_uncompressed_len: usize) -> Result<()> {
@@ -1369,6 +1431,13 @@ impl AlphaChannel {
             Self::Omitted => 0,
             Self::Constant(_) => 1,
             Self::Uncompressed(data) | Self::Zstd(data) => data.len(),
+        }
+    }
+
+    fn shrink_excess_capacity(&mut self) {
+        match self {
+            Self::Omitted | Self::Constant(_) => {},
+            Self::Uncompressed(data) | Self::Zstd(data) => shrink_vec_if_excess(data),
         }
     }
 
@@ -1501,6 +1570,7 @@ enum PayloadTag {
     JpegOpaque = 6,
     JpegAlpha = 7,
     Split = 8,
+    CacheHit = 9,
 }
 
 impl PayloadTag {
@@ -1510,6 +1580,32 @@ impl PayloadTag {
             self,
             Self::SolidAlpha | Self::PaletteAlpha | Self::AosAlpha | Self::JpegAlpha
         )
+    }
+}
+
+const PAYLOAD_FLAG_CACHE_PUT: u8 = 0x80;
+const PAYLOAD_FLAG_CACHE_PUT_MAIN: u8 = 0x40;
+const PAYLOAD_FLAGS_CACHE_PUT: u8 = PAYLOAD_FLAG_CACHE_PUT | PAYLOAD_FLAG_CACHE_PUT_MAIN;
+
+fn write_payload_tag<W: Write>(
+    tag: PayloadTag,
+    cache_put: Option<CachePut>,
+    stream: &mut W,
+) -> Result<()> {
+    let raw_tag = u8::from(tag);
+    match cache_put {
+        Some(put) => {
+            let flags = if put.admit_main {
+                PAYLOAD_FLAGS_CACHE_PUT
+            } else {
+                PAYLOAD_FLAG_CACHE_PUT
+            };
+            write_fixed::<4, _>(stream, |cur| {
+                cur.put_u8(raw_tag | flags);
+                cur.put_uint(u64::from(put.slot_id), 3);
+            })
+        },
+        None => raw_tag.framed_write(stream).location(loc!()),
     }
 }
 
@@ -1542,9 +1638,31 @@ pub struct SubTile {
 pub enum TilePayload {
     Leaf(LeafPayload),
     Split(Vec<SubTile>),
+    CacheHit(CacheHitRef),
 }
 
 impl LeafPayload {
+    const fn wire_tag(&self) -> PayloadTag {
+        match self {
+            Self::Solid(px) if px[3] == 0xFF => PayloadTag::SolidOpaque,
+            Self::Solid(_) => PayloadTag::SolidAlpha,
+            Self::Palette {
+                has_alpha: true, ..
+            } => PayloadTag::PaletteAlpha,
+            Self::Palette { .. } => PayloadTag::PaletteOpaque,
+            Self::AosZstd {
+                alpha: AlphaChannel::Omitted,
+                ..
+            } => PayloadTag::AosOpaque,
+            Self::AosZstd { .. } => PayloadTag::AosAlpha,
+            Self::Jpeg {
+                alpha: AlphaChannel::Omitted,
+                ..
+            } => PayloadTag::JpegOpaque,
+            Self::Jpeg { .. } => PayloadTag::JpegAlpha,
+        }
+    }
+
     fn payload_len(&self) -> usize {
         match self {
             Self::Solid(px) => {
@@ -1554,7 +1672,7 @@ impl LeafPayload {
                     4
                 }
             },
-            Self::Palette { palette, data, .. } => palette.len() + data.len(),
+            Self::Palette { palette, data, .. } => 1 + palette.len() + data.len(),
             Self::AosZstd {
                 predictors,
                 color,
@@ -1564,29 +1682,36 @@ impl LeafPayload {
         }
     }
 
-    fn write_framed<W: Write>(
-        &self,
-        rect: TileRect,
-        pixels: usize,
-        has_alpha: bool,
-        stream: &mut W,
-    ) -> Result<()> {
+    fn shrink_excess_capacity(&mut self) {
+        match self {
+            Self::Solid(_) => {},
+            Self::Palette { palette, data, .. } => {
+                shrink_vec_if_excess(palette);
+                data.shrink_excess_capacity();
+            },
+            Self::AosZstd {
+                predictors,
+                color,
+                alpha,
+            } => {
+                shrink_vec_if_excess(predictors);
+                color.shrink_excess_capacity();
+                alpha.shrink_excess_capacity();
+            },
+            Self::Jpeg { data, alpha } => {
+                shrink_vec_if_excess(data);
+                alpha.shrink_excess_capacity();
+            },
+        }
+    }
+
+    fn validate(&self, rect: TileRect, pixels: usize, has_alpha: bool) -> Result<()> {
         match self {
             Self::Solid(px) => {
-                if px[3] == 0xFF {
-                    u8::from(PayloadTag::SolidOpaque)
-                        .framed_write(stream)
-                        .location(loc!())?;
-                    stream.write_all(&px[..3]).location(loc!())?;
-                } else {
-                    if !has_alpha {
-                        bail!("translucent Solid tile on Xrgb8888 buffer");
-                    }
-                    u8::from(PayloadTag::SolidAlpha)
-                        .framed_write(stream)
-                        .location(loc!())?;
-                    stream.write_all(px).location(loc!())?;
+                if px[3] != 0xFF && !has_alpha {
+                    bail!("translucent Solid tile on Xrgb8888 buffer");
                 }
+                Ok(())
             },
             Self::Palette {
                 has_alpha: pal_alpha,
@@ -1607,19 +1732,8 @@ impl LeafPayload {
                 if !(2..=256).contains(&n_colors) {
                     bail!("invalid palette color count {n_colors}");
                 }
-                let tag = if *pal_alpha {
-                    PayloadTag::PaletteAlpha
-                } else {
-                    PayloadTag::PaletteOpaque
-                };
-                write_fixed::<2, _>(stream, |cur| {
-                    cur.put_u8(tag.into());
-                    cur.put_u8((n_colors - 2) as u8);
-                })
-                .location(loc!())?;
-                stream.write_all(palette).location(loc!())?;
                 let expected_len = packed_palette_indices_len(pixels, n_colors);
-                data.write_framed(expected_len, stream).location(loc!())?;
+                data.validate(expected_len).location(loc!())
             },
             Self::AosZstd {
                 predictors,
@@ -1627,26 +1741,9 @@ impl LeafPayload {
                 alpha,
             } => {
                 let expected_pred_len = (rect.h as usize).div_ceil(4);
-                validate_exact_len(predictors.len(), expected_pred_len, "predictors")
-                    .location(loc!())?;
-                let color_bytes = pixels * 3;
-                if matches!(alpha, AlphaChannel::Omitted) {
-                    u8::from(PayloadTag::AosOpaque)
-                        .framed_write(stream)
-                        .location(loc!())?;
-                    stream.write_all(predictors).location(loc!())?;
-                    color.write_framed(color_bytes, stream).location(loc!())?;
-                } else {
-                    if !has_alpha {
-                        bail!("non-omitted AlphaChannel on Xrgb8888 buffer");
-                    }
-                    u8::from(PayloadTag::AosAlpha)
-                        .framed_write(stream)
-                        .location(loc!())?;
-                    stream.write_all(predictors).location(loc!())?;
-                    color.write_framed(color_bytes, stream).location(loc!())?;
-                    alpha.write_framed(pixels, stream).location(loc!())?;
-                }
+                validate_exact_len(predictors.len(), expected_pred_len, "predictors")?;
+                color.validate(pixels * 3).location(loc!())?;
+                alpha.validate(pixels, has_alpha).location(loc!())
             },
             Self::Jpeg { data, alpha } => {
                 let max_bytes = max_jpeg_bytes(pixels);
@@ -1656,24 +1753,69 @@ impl LeafPayload {
                         data.len()
                     );
                 }
-                if matches!(alpha, AlphaChannel::Omitted) {
-                    u8::from(PayloadTag::JpegOpaque)
-                        .framed_write(stream)
-                        .location(loc!())?;
-                    data.framed_write(stream).location(loc!())?;
+                alpha.validate(pixels, has_alpha).location(loc!())
+            },
+        }
+    }
+
+    /// Writes the wire body of a pre-validated [`LeafPayload`] after its tag
+    /// (and optional `CachePut` slot ID) have already been emitted.
+    fn write_body_framed<W: Write>(&self, pixels: usize, stream: &mut W) -> Result<()> {
+        match self {
+            Self::Solid(px) => {
+                if px[3] == 0xFF {
+                    stream.write_all(&px[..3]).location(loc!())?;
                 } else {
-                    if !has_alpha {
-                        bail!("non-omitted AlphaChannel on Xrgb8888 buffer");
-                    }
-                    u8::from(PayloadTag::JpegAlpha)
-                        .framed_write(stream)
-                        .location(loc!())?;
-                    data.framed_write(stream).location(loc!())?;
+                    stream.write_all(px).location(loc!())?;
+                }
+            },
+            Self::Palette {
+                has_alpha: pal_alpha,
+                palette,
+                data,
+            } => {
+                let entry_bytes = if *pal_alpha { 4 } else { 3 };
+                let n_colors = palette.len() / entry_bytes;
+                ((n_colors - 2) as u8)
+                    .framed_write(stream)
+                    .location(loc!())?;
+                stream.write_all(palette).location(loc!())?;
+                let expected_len = packed_palette_indices_len(pixels, n_colors);
+                data.write_framed(expected_len, stream).location(loc!())?;
+            },
+            Self::AosZstd {
+                predictors,
+                color,
+                alpha,
+            } => {
+                stream.write_all(predictors).location(loc!())?;
+                color.write_framed(pixels * 3, stream).location(loc!())?;
+                if !matches!(alpha, AlphaChannel::Omitted) {
+                    alpha.write_framed(pixels, stream).location(loc!())?;
+                }
+            },
+            Self::Jpeg { data, alpha } => {
+                data.framed_write(stream).location(loc!())?;
+                if !matches!(alpha, AlphaChannel::Omitted) {
                     alpha.write_framed(pixels, stream).location(loc!())?;
                 }
             },
         }
         Ok(())
+    }
+
+    fn write_framed<W: Write>(
+        &self,
+        rect: TileRect,
+        pixels: usize,
+        has_alpha: bool,
+        stream: &mut W,
+    ) -> Result<()> {
+        self.validate(rect, pixels, has_alpha).location(loc!())?;
+        u8::from(self.wire_tag())
+            .framed_write(stream)
+            .location(loc!())?;
+        self.write_body_framed(pixels, stream)
     }
 
     fn read_framed_with_tag<R: Read>(
@@ -1742,7 +1884,9 @@ impl LeafPayload {
                 };
                 Ok(Self::Jpeg { data, alpha })
             },
-            PayloadTag::Split => bail!("invalid nested LeafPayload tag: {tag:?}"),
+            PayloadTag::Split | PayloadTag::CacheHit => {
+                bail!("invalid nested LeafPayload tag: {tag:?}")
+            },
         }
     }
 
@@ -1800,6 +1944,7 @@ impl TilePayload {
                     .map(|s| TILE_RECT_LEN + 1 + s.payload.payload_len())
                     .sum::<usize>()
             },
+            Self::CacheHit(_) => 3,
         }
     }
 
@@ -1810,22 +1955,79 @@ impl TilePayload {
         self.payload_len().saturating_add(L2_SLOT_OVERHEAD_BYTES)
     }
 
+    pub(crate) fn shrink_excess_capacity(&mut self) {
+        match self {
+            Self::Leaf(leaf) => leaf.shrink_excess_capacity(),
+            Self::Split(subs) => {
+                for sub in subs {
+                    sub.payload.shrink_excess_capacity();
+                }
+            },
+            Self::CacheHit(_) => {},
+        }
+    }
+
+    /// Shifts `Split` sub-tile rects so the parent tile origin is `(0, 0)`,
+    /// allowing an L2-cached `Split` payload to be decoded at any target `(x, y)`.
+    pub(crate) fn normalize_origin(&mut self, origin_x: u32, origin_y: u32) {
+        if let Self::Split(subs) = self {
+            for sub in subs {
+                assert!(
+                    sub.rect.x >= origin_x && sub.rect.y >= origin_y,
+                    "SubTile {:?} origin precedes parent ({origin_x}, {origin_y}).",
+                    sub.rect,
+                );
+                sub.rect.x -= origin_x;
+                sub.rect.y -= origin_y;
+            }
+        }
+    }
+
+    /// Validates a non-`CacheHit` payload structurally in O(1) without
+    /// decompressing, used when skipping pixel decode in `puts_only` mode.
+    pub(crate) fn validate_put(&self, rect: TileRect, has_alpha: bool) -> Result<()> {
+        match self {
+            Self::Leaf(leaf) => {
+                let pixels = rect.checked_pixels().location(loc!())?;
+                leaf.validate(rect, pixels, has_alpha).location(loc!())
+            },
+            Self::Split(sub_tiles) => {
+                validate_split_rects(rect, sub_tiles).location(loc!())?;
+                for sub in sub_tiles {
+                    let sub_px = sub.rect.checked_pixels().location(loc!())?;
+                    sub.payload
+                        .validate(sub.rect, sub_px, has_alpha)
+                        .location(loc!())?;
+                }
+                Ok(())
+            },
+            Self::CacheHit(_) => bail!("CacheHit payload cannot also carry cache_put."),
+        }
+    }
+
     fn write_framed<W: Write>(
         &self,
         rect: TileRect,
         pixels: usize,
         has_alpha: bool,
+        cache_put: Option<CachePut>,
         stream: &mut W,
     ) -> Result<()> {
+        if let Some(put) = cache_put {
+            validate_cache_slot_id(put.slot_id).location(loc!())?;
+        }
         match self {
-            Self::Leaf(leaf) => leaf.write_framed(rect, pixels, has_alpha, stream),
+            Self::Leaf(leaf) => {
+                leaf.validate(rect, pixels, has_alpha).location(loc!())?;
+                write_payload_tag(leaf.wire_tag(), cache_put, stream)?;
+                leaf.write_body_framed(pixels, stream)
+            },
             Self::Split(sub_tiles) => {
                 validate_split_rects(rect, sub_tiles).location(loc!())?;
-                write_fixed::<2, _>(stream, |cur| {
-                    cur.put_u8(PayloadTag::Split.into());
-                    cur.put_u8(sub_tiles.len() as u8);
-                })
-                .location(loc!())?;
+                write_payload_tag(PayloadTag::Split, cache_put, stream)?;
+                (sub_tiles.len() as u8)
+                    .framed_write(stream)
+                    .location(loc!())?;
                 for sub in sub_tiles {
                     let sub_px = sub.rect.checked_pixels().location(loc!())?;
                     sub.rect.write_framed(stream).location(loc!())?;
@@ -1835,6 +2037,17 @@ impl TilePayload {
                 }
                 Ok(())
             },
+            Self::CacheHit(hit_ref) => {
+                if cache_put.is_some() {
+                    bail!("CacheHit payload cannot also carry cache_put.");
+                }
+                hit_ref.validate_for_rect(rect).location(loc!())?;
+                let packed = hit_ref.to_u24().location(loc!())?;
+                write_fixed::<4, _>(stream, |cur| {
+                    cur.put_u8(PayloadTag::CacheHit.into());
+                    cur.put_uint(u64::from(packed), 3);
+                })
+            },
         }
     }
 
@@ -1843,40 +2056,70 @@ impl TilePayload {
         pixels: usize,
         has_alpha: bool,
         stream: &mut R,
-    ) -> Result<Self> {
-        let tag: PayloadTag = read_tag(stream, "TilePayload").location(loc!())?;
-        if tag == PayloadTag::Split {
-            if !is_splittable_rect(rect) {
-                bail!("unexpected Split payload on non-splittable tile {rect:?}");
+    ) -> Result<(Option<CachePut>, Self)> {
+        let raw_tag = u8::framed_read(stream).location(loc!())?;
+        let is_put = (raw_tag & PAYLOAD_FLAG_CACHE_PUT) != 0;
+        let admit_main = (raw_tag & PAYLOAD_FLAG_CACHE_PUT_MAIN) != 0;
+        if admit_main && !is_put {
+            bail!("Invalid TilePayload tag {raw_tag:#04x}: CACHE_PUT_MAIN without CACHE_PUT.");
+        }
+        let tag: PayloadTag = decode_tag(raw_tag & !PAYLOAD_FLAGS_CACHE_PUT, "TilePayload")?;
+        if tag == PayloadTag::CacheHit {
+            if is_put {
+                bail!("CacheHit payload cannot also carry CachePut flag.");
             }
-            let n_sub = usize::from(u8::framed_read(stream).location(loc!())?);
-            if !(2..=4).contains(&n_sub) {
-                bail!("invalid Split sub-tile count {n_sub}: expected 2..=4");
-            }
-            let mut sub_tiles = Vec::with_capacity(n_sub);
-            let mut covered_area = 0u64;
-            for _ in 0..n_sub {
-                let (sub_rect, sub_px) = TileRect::read_framed(stream).location(loc!())?;
-                validate_sub_rect_step(rect, &sub_tiles, sub_rect).location(loc!())?;
-                let payload = LeafPayload::read_framed(sub_rect, sub_px, has_alpha, stream)
-                    .location(loc!())?;
-                covered_area += sub_px as u64;
-                sub_tiles.push(SubTile {
-                    rect: sub_rect,
-                    payload,
-                });
-            }
-            if covered_area != pixels as u64 {
-                bail!(
-                    "Split sub-tiles cover {covered_area} pixels, expected {pixels} for {rect:?}"
-                );
-            }
-            Ok(Self::Split(sub_tiles))
+            let packed = read_u24(stream).location(loc!())?;
+            let hit_ref = CacheHitRef::from_u24(packed).location(loc!())?;
+            hit_ref.validate_for_rect(rect).location(loc!())?;
+            return Ok((None, Self::CacheHit(hit_ref)));
+        }
+        let cache_put = if is_put {
+            let slot_id = read_u24(stream).location(loc!())?;
+            validate_cache_slot_id(slot_id).location(loc!())?;
+            Some(CachePut {
+                slot_id,
+                admit_main,
+            })
         } else {
-            Ok(Self::Leaf(
-                LeafPayload::read_framed_with_tag(tag, rect, pixels, has_alpha, stream)
-                    .location(loc!())?,
-            ))
+            None
+        };
+        match tag {
+            PayloadTag::Split => {
+                if !is_splittable_rect(rect) {
+                    bail!("unexpected Split payload on non-splittable tile {rect:?}");
+                }
+                let n_sub = usize::from(u8::framed_read(stream).location(loc!())?);
+                if !(2..=4).contains(&n_sub) {
+                    bail!("invalid Split sub-tile count {n_sub}: expected 2..=4");
+                }
+                let mut sub_tiles = Vec::with_capacity(n_sub);
+                let mut covered_area = 0u64;
+                for _ in 0..n_sub {
+                    let (sub_rect, sub_px) = TileRect::read_framed(stream).location(loc!())?;
+                    validate_sub_rect_step(rect, &sub_tiles, sub_rect).location(loc!())?;
+                    let payload = LeafPayload::read_framed(sub_rect, sub_px, has_alpha, stream)
+                        .location(loc!())?;
+                    covered_area += sub_px as u64;
+                    sub_tiles.push(SubTile {
+                        rect: sub_rect,
+                        payload,
+                    });
+                }
+                if covered_area != pixels as u64 {
+                    bail!(
+                        "Split sub-tiles cover {covered_area} pixels, expected {pixels} for {rect:?}"
+                    );
+                }
+                Ok((cache_put, Self::Split(sub_tiles)))
+            },
+            PayloadTag::CacheHit => unreachable!("CacheHit handled above"),
+            leaf_tag => Ok((
+                cache_put,
+                Self::Leaf(
+                    LeafPayload::read_framed_with_tag(leaf_tag, rect, pixels, has_alpha, stream)
+                        .location(loc!())?,
+                ),
+            )),
         }
     }
 }
@@ -1886,6 +2129,7 @@ impl fmt::Debug for TilePayload {
         match self {
             Self::Leaf(leaf) => fmt::Debug::fmt(leaf, f),
             Self::Split(subs) => f.debug_tuple("Split").field(subs).finish(),
+            Self::CacheHit(hit_ref) => f.debug_tuple("CacheHit").field(hit_ref).finish(),
         }
     }
 }
@@ -1893,12 +2137,13 @@ impl fmt::Debug for TilePayload {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct CompressedTile {
     pub tile_idx: u32,
+    pub cache_put: Option<CachePut>,
     pub payload: TilePayload,
 }
 
 impl CompressedTile {
     pub fn compressed_len(&self) -> usize {
-        self.payload.payload_len()
+        usize::from(self.cache_put.is_some()) * 3 + self.payload.payload_len()
     }
 
     fn write_framed<W: Write>(
@@ -1910,7 +2155,7 @@ impl CompressedTile {
         let pixels = rect.checked_pixels().location(loc!())?;
         self.tile_idx.framed_write(stream).location(loc!())?;
         self.payload
-            .write_framed(rect, pixels, has_alpha, stream)
+            .write_framed(rect, pixels, has_alpha, self.cache_put, stream)
             .location(loc!())
     }
 
@@ -1927,8 +2172,13 @@ impl CompressedTile {
             )
         })?;
         let pixels = rect.checked_pixels().location(loc!())?;
-        let payload = TilePayload::read_framed(rect, pixels, has_alpha, stream).location(loc!())?;
-        Ok(Self { tile_idx, payload })
+        let (cache_put, payload) =
+            TilePayload::read_framed(rect, pixels, has_alpha, stream).location(loc!())?;
+        Ok(Self {
+            tile_idx,
+            cache_put,
+            payload,
+        })
     }
 }
 

@@ -233,6 +233,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
                 },
                 incremental,
                 copy_rects: Vec::new(),
+                reset_tile_cache: None,
                 tile_rects,
             };
             let mut wire = Vec::new();
@@ -248,8 +249,8 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
     bad[36] = 9;
     assert!(RawBufferHeader::framed_read(&mut bad.as_slice()).is_err());
 
-    // `flags = 0x02` (COPY_RECTS without INCREMENTAL) and unknown bits (`0x04`) must fail.
-    for bad_flags in [HEADER_FLAG_COPY_RECTS, 0x04, 0xFF] {
+    // `flags = 0x02` (COPY_RECTS without INCREMENTAL) and unknown bits (`0x08`) must fail.
+    for bad_flags in [HEADER_FLAG_COPY_RECTS, 0x08, 0xFF] {
         let mut bad_hdr = [0u8; RAW_BUFFER_HEADER_LEN];
         bad_hdr[37] = bad_flags;
         assert!(RawBufferHeader::framed_read(&mut bad_hdr.as_slice()).is_err());
@@ -268,6 +269,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         },
         incremental: true,
         copy_rects: Vec::new(),
+        reset_tile_cache: None,
         tile_rects: vec![
             TileRect {
                 x: 0,
@@ -306,6 +308,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         },
         incremental: true,
         copy_rects: Vec::new(),
+        reset_tile_cache: None,
         tile_rects: vec![TileRect {
             x: 8,
             y: 0,
@@ -348,10 +351,12 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
     let opaque_tiles = [
         CompressedTile {
             tile_idx: 0,
+            cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Solid([10, 20, 30, 0xFF])),
         },
         CompressedTile {
             tile_idx: 0,
+            cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Palette {
                 has_alpha: false,
                 palette: vec![1, 2, 3, 4, 5, 6],
@@ -360,6 +365,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         },
         CompressedTile {
             tile_idx: 0,
+            cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Palette {
                 has_alpha: false,
                 palette: vec![1; 17 * 3],
@@ -368,6 +374,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         },
         CompressedTile {
             tile_idx: 0,
+            cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::AosZstd {
                 predictors: vec![0b00_10_01_00],
                 color: EncodedBytes::Uncompressed(vec![7u8; 4 * 3 * 3]),
@@ -376,6 +383,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         },
         CompressedTile {
             tile_idx: 0,
+            cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Jpeg {
                 data: vec![0xFF, 0xD8, 0xFF, 0xD9],
                 alpha: AlphaChannel::Omitted,
@@ -395,10 +403,12 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
     let translucent_tiles = [
         CompressedTile {
             tile_idx: 0,
+            cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Solid([10, 20, 30, 0x80])),
         },
         CompressedTile {
             tile_idx: 0,
+            cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Palette {
                 has_alpha: true,
                 palette: vec![1, 2, 3, 0x40, 4, 5, 6, 0xFF],
@@ -407,6 +417,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         },
         CompressedTile {
             tile_idx: 0,
+            cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::AosZstd {
                 predictors: vec![0],
                 color: EncodedBytes::Zstd(vec![1, 2, 3, 4]),
@@ -415,6 +426,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         },
         CompressedTile {
             tile_idx: 0,
+            cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::AosZstd {
                 predictors: vec![0],
                 color: EncodedBytes::Zstd(vec![1, 2, 3, 4]),
@@ -423,6 +435,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         },
         CompressedTile {
             tile_idx: 0,
+            cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::AosZstd {
                 predictors: vec![0],
                 color: EncodedBytes::Zstd(vec![1, 2, 3, 4]),
@@ -431,6 +444,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         },
         CompressedTile {
             tile_idx: 0,
+            cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Jpeg {
                 data: vec![0xFF, 0xD8, 0xAA, 0xFF, 0xD9],
                 alpha: AlphaChannel::Constant(0x80),
@@ -438,6 +452,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         },
         CompressedTile {
             tile_idx: 0,
+            cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Jpeg {
                 data: vec![0xFF, 0xD8, 0xBB, 0xFF, 0xD9],
                 alpha: AlphaChannel::Uncompressed(vec![0x42; 12]),
@@ -445,6 +460,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         },
         CompressedTile {
             tile_idx: 0,
+            cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Jpeg {
                 data: vec![0xFF, 0xD8, 0xCC, 0xFF, 0xD9],
                 alpha: AlphaChannel::Zstd(vec![7, 8, 9]),
@@ -559,14 +575,17 @@ fn test_streaming_compressed_tiles_and_errors() {
         },
         incremental: true,
         copy_rects: Vec::new(),
+        reset_tile_cache: None,
         tile_rects: vec![rect0, rect1],
     };
     let tile0 = CompressedTile {
         tile_idx: 0,
+        cache_put: None,
         payload: TilePayload::Leaf(LeafPayload::Solid([1, 2, 3, 0xFF])),
     };
     let tile1 = CompressedTile {
         tile_idx: 1,
+        cache_put: None,
         payload: TilePayload::Leaf(LeafPayload::AosZstd {
             predictors: vec![0, 0],
             color: EncodedBytes::Zstd(vec![1, 2, 3, 4, 5]),
@@ -701,6 +720,7 @@ fn test_streaming_compressed_tiles_and_errors() {
     let pred_len = 256usize.div_ceil(4);
     let large0 = CompressedTile {
         tile_idx: 0,
+        cache_put: None,
         payload: TilePayload::Leaf(LeafPayload::AosZstd {
             predictors: vec![0; pred_len],
             color: EncodedBytes::Zstd(vec![0xAA; half_cap - pred_len]),
@@ -709,6 +729,7 @@ fn test_streaming_compressed_tiles_and_errors() {
     };
     let large1 = CompressedTile {
         tile_idx: 1,
+        cache_put: None,
         payload: TilePayload::Leaf(LeafPayload::AosZstd {
             predictors: vec![0; pred_len],
             color: EncodedBytes::Zstd(vec![0xBB; half_cap - pred_len]),
@@ -717,10 +738,12 @@ fn test_streaming_compressed_tiles_and_errors() {
     };
     let small2 = CompressedTile {
         tile_idx: 2,
+        cache_put: None,
         payload: TilePayload::Leaf(LeafPayload::Solid([5, 6, 7, 0xFF])),
     };
     let small3 = CompressedTile {
         tile_idx: 3,
+        cache_put: None,
         payload: TilePayload::Leaf(LeafPayload::Solid([8, 9, 10, 0xFF])),
     };
     assert_eq!(
@@ -740,6 +763,7 @@ fn test_streaming_compressed_tiles_and_errors() {
         },
         incremental: false,
         copy_rects: Vec::new(),
+        reset_tile_cache: None,
         tile_rects: large_rects.to_vec(),
     };
     let mut expected_hdr_wire = Vec::new();
@@ -1008,6 +1032,7 @@ fn test_jpeg_and_split_framing_and_bounds() {
     // 4-quadrant Split roundtrip (mixed Solid + Palette + AosZstd + Jpeg).
     let split4 = CompressedTile {
         tile_idx: 0,
+        cache_put: None,
         payload: TilePayload::Split(vec![
             SubTile {
                 rect: tr(256, 0, 128, 128),
@@ -1052,6 +1077,7 @@ fn test_jpeg_and_split_framing_and_bounds() {
     // 2-quadrant Split on `256x128` roundtrip.
     let split2 = CompressedTile {
         tile_idx: 0,
+        cache_put: None,
         payload: TilePayload::Split(vec![
             SubTile {
                 rect: tr(0, 256, 128, 128),
@@ -1093,6 +1119,7 @@ fn test_jpeg_and_split_framing_and_bounds() {
     // Empty JPEG payload rejected on both write and read.
     let empty_jpeg = CompressedTile {
         tile_idx: 0,
+        cache_put: None,
         payload: TilePayload::Leaf(LeafPayload::Jpeg {
             data: Vec::new(),
             alpha: AlphaChannel::Omitted,
@@ -1389,6 +1416,7 @@ fn test_copy_rect_validation_and_footprint_disjointness() {
             metadata: meta,
             incremental: true,
             copy_rects: crs,
+            reset_tile_cache: None,
             tile_rects: tiles,
         };
         let mut wire = Vec::new();
@@ -1407,6 +1435,7 @@ fn test_copy_rect_validation_and_footprint_disjointness() {
         metadata: meta,
         incremental: false,
         copy_rects: vec![vertical_up],
+        reset_tile_cache: None,
         tile_rects: vec![],
     };
     assert!(bad_non_inc.framed_write(&mut Vec::new()).is_err());
@@ -1429,4 +1458,197 @@ fn test_copy_rect_validation_and_footprint_disjointness() {
         bad_n.framed_write(&mut wire).unwrap();
         assert!(RawBufferHeader::framed_read(&mut wire.as_slice()).is_err());
     }
+}
+
+#[test]
+fn test_tile_cache_framing_roundtrip_and_rejections() {
+    let meta = BufferMetadata {
+        width: 512,
+        height: 256,
+        stride: 512 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    let rect_256 = TileRect {
+        x: 256,
+        y: 0,
+        w: 256,
+        h: 256,
+    };
+    let rect_128 = TileRect {
+        x: 0,
+        y: 0,
+        w: 128,
+        h: 128,
+    };
+
+    // 1. RawBufferHeader `reset_tile_cache` roundtrip (DISABLED, custom, DEFAULT).
+    for cfg in [
+        TileCacheConfig::DISABLED,
+        TileCacheConfig::new(32 * 1024 * 1024, 16_384).unwrap(),
+        TileCacheConfig::DEFAULT,
+    ] {
+        let hdr = RawBufferHeader {
+            frame_seq: 12,
+            client: ClientId(1),
+            surface: WlSurfaceId(2),
+            metadata: meta,
+            incremental: true,
+            copy_rects: Vec::new(),
+            reset_tile_cache: Some(cfg),
+            tile_rects: vec![rect_128],
+        };
+        let mut wire = Vec::new();
+        hdr.framed_write(&mut wire).unwrap();
+        assert_eq!(
+            RawBufferHeader::framed_read(&mut wire.as_slice()).unwrap(),
+            hdr
+        );
+    }
+
+    // Invalid `reset_tile_cache` fails on both write and read.
+    let bad_hdr = RawBufferHeader {
+        frame_seq: 1,
+        client: ClientId(1),
+        surface: WlSurfaceId(2),
+        metadata: meta,
+        incremental: true,
+        copy_rects: Vec::new(),
+        reset_tile_cache: Some(TileCacheConfig {
+            l2_budget_bytes: 0,
+            max_slots: 1,
+        }),
+        tile_rects: vec![],
+    };
+    assert!(bad_hdr.framed_write(&mut Vec::new()).is_err());
+
+    // 2. CachePut (Small + Main, widened slot_id > 1024) & CacheHit (Full + quadrants).
+    let put_small = CompressedTile {
+        tile_idx: 0,
+        cache_put: Some(CachePut::small(5000)),
+        payload: TilePayload::Leaf(LeafPayload::Solid([1, 2, 3, 0xFF])),
+    };
+    let put_main = CompressedTile {
+        tile_idx: 0,
+        cache_put: Some(CachePut::main((MAX_WIRE_TILE_CACHE_SLOTS - 1) as u32)),
+        payload: TilePayload::Leaf(LeafPayload::Solid([4, 5, 6, 0xFF])),
+    };
+    for tile in [&put_small, &put_main] {
+        let mut wire = Vec::new();
+        tile.write_framed(rect_256, false, &mut wire).unwrap();
+        assert_eq!(
+            CompressedTile::read_framed(&[rect_256], false, &mut wire.as_slice()).unwrap(),
+            *tile
+        );
+        assert_eq!(tile.compressed_len(), 3 + 3);
+    }
+
+    for (rect, region) in [
+        (rect_256, CacheHitRegion::Full),
+        (rect_128, CacheHitRegion::TopLeft),
+        (rect_128, CacheHitRegion::TopRight),
+        (rect_128, CacheHitRegion::BottomLeft),
+        (rect_128, CacheHitRegion::BottomRight),
+    ] {
+        let hit = CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::CacheHit(CacheHitRef {
+                slot_id: 12_345,
+                region,
+            }),
+        };
+        let mut wire = Vec::new();
+        hit.write_framed(rect, false, &mut wire).unwrap();
+        assert_eq!(
+            CompressedTile::read_framed(&[rect], false, &mut wire.as_slice()).unwrap(),
+            hit
+        );
+    }
+
+    // 3. Reject malformed CacheHit / CachePut combinations on both write and read.
+    let bad_quad_on_256 = CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::CacheHit(CacheHitRef {
+            slot_id: 0,
+            region: CacheHitRegion::TopLeft,
+        }),
+    };
+    assert!(
+        bad_quad_on_256
+            .write_framed(rect_256, false, &mut Vec::new())
+            .is_err()
+    );
+
+    let bad_hit_and_put = CompressedTile {
+        tile_idx: 0,
+        cache_put: Some(CachePut::small(0)),
+        payload: TilePayload::CacheHit(CacheHitRef {
+            slot_id: 0,
+            region: CacheHitRegion::Full,
+        }),
+    };
+    assert!(
+        bad_hit_and_put
+            .write_framed(rect_256, false, &mut Vec::new())
+            .is_err()
+    );
+
+    // Wire `CACHE_PUT_MAIN` without `CACHE_PUT` must fail on read.
+    let mut bad_main_wire = Vec::new();
+    0u32.framed_write(&mut bad_main_wire).unwrap();
+    (u8::from(PayloadTag::SolidOpaque) | PAYLOAD_FLAG_CACHE_PUT_MAIN)
+        .framed_write(&mut bad_main_wire)
+        .unwrap();
+    assert!(
+        CompressedTile::read_framed(&[rect_128], false, &mut bad_main_wire.as_slice()).is_err()
+    );
+
+    // Wire `CacheHit` + `CACHE_PUT` flag must fail on read.
+    let mut bad_hit_put_wire = Vec::new();
+    0u32.framed_write(&mut bad_hit_put_wire).unwrap();
+    (u8::from(PayloadTag::CacheHit) | PAYLOAD_FLAG_CACHE_PUT)
+        .framed_write(&mut bad_hit_put_wire)
+        .unwrap();
+    bad_hit_put_wire.extend_from_slice(&[0u8; 6]);
+    assert!(
+        CompressedTile::read_framed(&[rect_128], false, &mut bad_hit_put_wire.as_slice()).is_err()
+    );
+
+    // 4. `normalize_origin` shifts Split sub-tiles to `(0, 0)` and `validate_put` rejects `CacheHit`.
+    let mut split = TilePayload::Split(vec![
+        SubTile {
+            rect: TileRect {
+                x: 256,
+                y: 0,
+                w: 128,
+                h: 256,
+            },
+            payload: LeafPayload::Solid([1, 2, 3, 0xFF]),
+        },
+        SubTile {
+            rect: TileRect {
+                x: 384,
+                y: 0,
+                w: 128,
+                h: 256,
+            },
+            payload: LeafPayload::Solid([4, 5, 6, 0xFF]),
+        },
+    ]);
+    split.validate_put(rect_256, false).unwrap();
+    split.normalize_origin(rect_256.x, rect_256.y);
+    let TilePayload::Split(subs) = &split else {
+        unreachable!()
+    };
+    assert_eq!((subs[0].rect.x, subs[0].rect.y), (0, 0));
+    assert_eq!((subs[1].rect.x, subs[1].rect.y), (128, 0));
+    assert!(
+        TilePayload::CacheHit(CacheHitRef {
+            slot_id: 0,
+            region: CacheHitRegion::Full,
+        })
+        .validate_put(rect_256, false)
+        .is_err()
+    );
 }

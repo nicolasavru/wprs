@@ -48,6 +48,7 @@ use std::arch::x86_64::_mm256_slli_si256;
 use std::arch::x86_64::_mm256_storeu_si256;
 use std::arch::x86_64::_mm256_stream_si256;
 use std::arch::x86_64::_mm256_sub_epi8;
+use std::mem::MaybeUninit;
 
 use super::simd_bytes;
 use super::simd_bytes::Avx2Bytes;
@@ -359,7 +360,7 @@ unsafe fn subgreen_bgr3_to_bgra_impl<const STREAM: bool, const CONST_ALPHA: bool
     src_bgr: &[u8],
     alpha_row: &[u8],
     const_alpha: u8,
-    dst: &mut [Vec4u8],
+    dst: &mut [MaybeUninit<Vec4u8>],
 ) {
     let tw = dst.len();
     assert_eq!(src_bgr.len(), tw * 3);
@@ -452,21 +453,28 @@ unsafe fn subgreen_bgr3_to_bgra_impl<const STREAM: bool, const CONST_ALPHA: bool
         } else {
             alpha_row[i]
         };
-        dst[i] = Vec4u8(
+        dst[i].write(Vec4u8(
             src_bgr[s].wrapping_add(g),
             g,
             src_bgr[s + 2].wrapping_add(g),
             a,
-        );
+        ));
     }
 }
 
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn splat_row_impl<const STREAM: bool>(dst: &mut [Vec4u8], pixel: Vec4u8) {
+unsafe fn splat_row_impl<const STREAM: bool>(dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8) {
     assert!(!STREAM || (dst.as_mut_ptr() as usize).is_multiple_of(32));
     // SAFETY: Caller guarantees AVX2 and 32-byte alignment when `STREAM` is `true`.
     unsafe { simd_bytes::splat_row::<Avx2Bytes, STREAM>(dst, pixel) };
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn copy_row_stream_impl(src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
+    // SAFETY: Caller guarantees AVX2, 32-byte alignment, and 16-pixel multiple length.
+    unsafe { simd_bytes::copy_row_stream::<Avx2Bytes>(src, dst) };
 }
 
 #[target_feature(enable = "avx2")]
@@ -552,9 +560,15 @@ impl RowDiffKernel for Kernel {
     const STREAM_ALIGN: usize = 32;
 
     #[inline(always)]
-    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [Vec4u8], pixel: Vec4u8) {
+    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8) {
         // SAFETY: `Kernel` witnesses AVX2 support and caller upholds alignment.
         unsafe { splat_row_impl::<STREAM>(dst, pixel) };
+    }
+
+    #[inline(always)]
+    unsafe fn copy_row_stream(self, src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
+        // SAFETY: `Kernel` witnesses AVX2 support and caller upholds alignment.
+        unsafe { copy_row_stream_impl(src, dst) };
     }
 
     #[inline(always)]
@@ -634,7 +648,7 @@ impl AosKernel for Kernel {
         src_bgr: &[u8],
         alpha_row: &[u8],
         const_alpha: u8,
-        dst: &mut [Vec4u8],
+        dst: &mut [MaybeUninit<Vec4u8>],
     ) {
         // SAFETY: `Kernel` witnesses AVX2 support and caller upholds alignment.
         unsafe {

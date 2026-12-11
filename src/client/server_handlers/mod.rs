@@ -69,6 +69,7 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     fn handle_capabilities(&mut self, caps: Capabilities) -> Result<()> {
+        self.tile_cache.clear_and_trim();
         self.capabilities.set(caps).location(loc!())
     }
 
@@ -78,6 +79,9 @@ impl WprsClientState {
         let surface_id = buffer_stream.header.surface;
         let frame_seq = buffer_stream.header.frame_seq;
         let decode_res = (|| -> Result<()> {
+            if let Some(cfg) = buffer_stream.header.reset_tile_cache {
+                self.tile_cache.reset_in_band(cfg).location(loc!())?;
+            }
             let validated = ValidatedTileStream::new(buffer_stream).location(loc!())?;
             let metadata = validated.metadata();
 
@@ -97,17 +101,31 @@ impl WprsClientState {
                 })
                 .location(loc!())?;
 
-            let canvas = remote_surface
-                .prepare_buffer_canvas(
-                    metadata,
-                    validated.incremental_tile_rects(),
-                    validated.copy_rects(),
-                    &mut self.pool,
-                    &mut self.decompressor,
-                )
-                .location(loc!())?;
-            filtering::decompress_and_unfilter_streaming(validated, &mut self.decompressor, canvas)
-                .location(loc!())
+            let canvas = match remote_surface.prepare_buffer_canvas(
+                metadata,
+                validated.incremental_tile_rects(),
+                validated.copy_rects(),
+                &mut self.pool,
+                &mut self.decompressor,
+            ) {
+                Ok(canvas) => canvas,
+                Err(err) => {
+                    filtering::decompress_cache_puts_only(
+                        validated,
+                        &mut self.decompressor,
+                        &mut self.tile_cache,
+                    )
+                    .log_and_ignore(loc!());
+                    return Err(err).location(loc!());
+                },
+            };
+            filtering::decompress_and_unfilter_streaming(
+                validated,
+                &mut self.decompressor,
+                canvas,
+                Some(&mut self.tile_cache),
+            )
+            .location(loc!())
         })();
 
         if decode_res.is_err() {

@@ -215,6 +215,9 @@ fn test_frame_ack_and_heartbeat_wire_roundtrip() {
     assert_eq!(decoded_reqs, requests);
 
     let events = vec![
+        Event::SetTileCacheConfig(TileCacheConfig::DEFAULT),
+        Event::SetTileCacheConfig(TileCacheConfig::DISABLED),
+        Event::SetTileCacheConfig(TileCacheConfig::new(64 * 1024 * 1024, 32_768).unwrap()),
         Event::FrameAck { seq: 1 },
         Event::FrameAck { seq: 999_999 },
         Event::Heartbeat { seq: 1 },

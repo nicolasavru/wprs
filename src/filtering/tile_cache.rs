@@ -40,6 +40,7 @@
 //!   sessions and cold 4K frames allocate only a few MiB rather than the full
 //!   configured budget.
 
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
@@ -148,7 +149,7 @@ pub fn region_promote_bit(region: CacheHitRegion) -> u8 {
 #[inline]
 pub fn payload_lossless_promotion_mask(rect: TileRect, payload: &TilePayload) -> u8 {
     match payload {
-        TilePayload::Leaf(LeafPayload::Jpeg { .. }) => 0,
+        TilePayload::Leaf(LeafPayload::Jpeg { .. }) | TilePayload::CacheHit(_) => 0,
         TilePayload::Leaf(
             LeafPayload::Solid(_) | LeafPayload::Palette { .. } | LeafPayload::AosZstd { .. },
         ) => PROMOTE_ALL,
@@ -884,6 +885,56 @@ fn planned_put_entry_key(pp: &PlannedPut, q_slot: usize) -> (TileHash, u32, u32)
     }
 }
 
+/// Disjoint per-slot 128-bit digest table populated lock-free by parallel
+/// Phase-A workers and read sequentially during [`ServerTileCache::plan_frame`].
+pub(crate) struct SlotHashes {
+    key: TileHashKey,
+    slots: Vec<UnsafeCell<TileHash>>,
+}
+
+// SAFETY: Phase A assigns strictly disjoint slot indices to each parallel
+// worker, and callers read `as_slice(&mut self)` only after workers join.
+unsafe impl Sync for SlotHashes {}
+
+impl SlotHashes {
+    pub(crate) fn new(len: usize, key: TileHashKey) -> Self {
+        Self {
+            key,
+            slots: (0..len).map(|_| UnsafeCell::new([0u8; 16])).collect(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn key(&self) -> &TileHashKey {
+        &self.key
+    }
+
+    /// # Safety
+    /// Caller must hold exclusive ownership of `slot_idx`.
+    ///
+    /// # Panics
+    /// Panics if `slot_idx >= self.slots.len()`.
+    #[inline]
+    pub(crate) unsafe fn write(&self, slot_idx: usize, hash: TileHash) {
+        assert!(
+            slot_idx < self.slots.len(),
+            "SlotHashes index {slot_idx} out of bounds for len {}.",
+            self.slots.len()
+        );
+        // SAFETY: Bounds checked above; caller guarantees exclusive ownership of `slot_idx`.
+        unsafe { self.slots[slot_idx].get().write(hash) };
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&mut self) -> &[TileHash] {
+        // SAFETY: `&mut self` guarantees exclusive access after workers join,
+        // and `UnsafeCell<TileHash>` has identical layout to `TileHash`.
+        unsafe {
+            std::slice::from_raw_parts(self.slots.as_ptr().cast::<TileHash>(), self.slots.len())
+        }
+    }
+}
+
 /// Per-tile result recorded during parallel cold-fill and committed
 /// deterministically in `0..n_tiles` order once workers join.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -897,6 +948,46 @@ pub enum ColdTileOutcome {
         l2_bytes: usize,
         promo_mask: u8,
     },
+}
+
+/// Disjoint per-tile [`ColdTileOutcome`] table populated lock-free during
+/// direct parallel cold-fill and consumed once workers join.
+pub(crate) struct SyncColdOutcomes {
+    slots: Vec<UnsafeCell<ColdTileOutcome>>,
+}
+
+// SAFETY: Each `tile_idx` in `0..slots.len()` is claimed at most once via
+// `next_tile.fetch_add(1)` before any worker writes `slots[tile_idx]`.
+unsafe impl Sync for SyncColdOutcomes {}
+
+impl SyncColdOutcomes {
+    pub(crate) fn new(len: usize) -> Self {
+        Self {
+            slots: (0..len)
+                .map(|_| UnsafeCell::new(ColdTileOutcome::None))
+                .collect(),
+        }
+    }
+
+    /// # Safety
+    /// Caller must hold exclusive ownership of `tile_idx`.
+    ///
+    /// # Panics
+    /// Panics if `tile_idx >= self.slots.len()`.
+    #[inline]
+    pub(crate) unsafe fn write(&self, tile_idx: usize, outcome: ColdTileOutcome) {
+        assert!(
+            tile_idx < self.slots.len(),
+            "SyncColdOutcomes index {tile_idx} out of bounds for len {}.",
+            self.slots.len()
+        );
+        // SAFETY: Bounds checked above; caller guarantees exclusive ownership of `tile_idx`.
+        unsafe { self.slots[tile_idx].get().write(outcome) };
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<ColdTileOutcome> {
+        self.slots.into_iter().map(UnsafeCell::into_inner).collect()
+    }
 }
 
 /// Lightweight frame-local dedup state used behind a `Mutex` during direct

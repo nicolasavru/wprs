@@ -58,6 +58,7 @@ use std::arch::x86_64::_mm512_sub_epi8;
 use std::arch::x86_64::_mm512_ternarylogic_epi32;
 use std::arch::x86_64::_mm512_zextsi128_si512;
 use std::arch::x86_64::_mm512_zextsi256_si512;
+use std::mem::MaybeUninit;
 
 use super::simd_bytes;
 use super::simd_bytes::Avx512Bytes;
@@ -753,7 +754,7 @@ unsafe fn subgreen_bgr3_to_bgra_impl<const STREAM: bool, const CONST_ALPHA: bool
     src_bgr: &[u8],
     alpha_row: &[u8],
     const_alpha: u8,
-    dst: &mut [Vec4u8],
+    dst: &mut [MaybeUninit<Vec4u8>],
 ) {
     let tw = dst.len();
     assert_eq!(src_bgr.len(), tw * 3);
@@ -783,7 +784,7 @@ unsafe fn subgreen_bgr3_to_bgra_impl<const STREAM: bool, const CONST_ALPHA: bool
         let const_alpha_vec = _mm512_set1_epi32((u32::from(const_alpha) << 24).cast_signed());
         let src_p = src_bgr.as_ptr();
         let alpha_p = alpha_row.as_ptr();
-        let dst_p = dst.as_mut_ptr();
+        let dst_p = dst.as_mut_ptr().cast::<Vec4u8>();
 
         while x < lim64 {
             let v0 = _mm512_loadu_si512(src_p.add(si).cast());
@@ -876,11 +877,19 @@ unsafe fn subgreen_bgr3_to_bgra_impl<const STREAM: bool, const CONST_ALPHA: bool
 
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-unsafe fn splat_row_impl<const STREAM: bool>(dst: &mut [Vec4u8], pixel: Vec4u8) {
+unsafe fn splat_row_impl<const STREAM: bool>(dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8) {
     assert!(!STREAM || (dst.as_mut_ptr() as usize).is_multiple_of(64));
     // SAFETY: Caller guarantees AVX-512BW/VL/VBMI and 64-byte alignment when
     // `STREAM` is `true`.
     unsafe { simd_bytes::splat_row::<Avx512Bytes, STREAM>(dst, pixel) };
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn copy_row_stream_impl(src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI, 64-byte alignment, and
+    // 16-pixel multiple length.
+    unsafe { simd_bytes::copy_row_stream::<Avx512Bytes>(src, dst) };
 }
 
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
@@ -977,9 +986,15 @@ impl RowDiffKernel for Kernel {
     const STREAM_ALIGN: usize = 64;
 
     #[inline(always)]
-    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [Vec4u8], pixel: Vec4u8) {
+    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8) {
         // SAFETY: `Kernel` witnesses AVX-512 support and caller upholds alignment.
         unsafe { splat_row_impl::<STREAM>(dst, pixel) };
+    }
+
+    #[inline(always)]
+    unsafe fn copy_row_stream(self, src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
+        // SAFETY: `Kernel` witnesses AVX-512 support and caller upholds alignment.
+        unsafe { copy_row_stream_impl(src, dst) };
     }
 
     #[inline(always)]
@@ -1059,7 +1074,7 @@ impl AosKernel for Kernel {
         src_bgr: &[u8],
         alpha_row: &[u8],
         const_alpha: u8,
-        dst: &mut [Vec4u8],
+        dst: &mut [MaybeUninit<Vec4u8>],
     ) {
         // SAFETY: `Kernel` witnesses AVX-512 support and caller upholds alignment.
         unsafe {

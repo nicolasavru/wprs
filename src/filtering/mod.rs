@@ -55,20 +55,22 @@ pub(crate) mod scroll;
 #[cfg(test)]
 mod tests;
 pub mod tile_cache;
-pub mod tile_hash;
+pub(crate) mod tile_hash;
 pub(crate) mod view;
+
+use std::mem::MaybeUninit;
 
 #[cfg(test)]
 pub(crate) use arch::ScalarKernel;
 pub use decode::ValidatedTileStream;
 pub use decode::decompress_and_unfilter;
 pub use decode::decompress_and_unfilter_streaming;
+pub use decode::decompress_cache_puts_only;
 pub use encode::IncrementalFrameResult;
 pub use encode::filter_and_compress;
 pub use encode::filter_and_compress_full_streaming;
 pub use encode::filter_and_compress_incremental_streaming;
 pub use encode::filter_and_compress_incremental_streaming_with_hints;
-pub use phase_a::BaseScanEntry;
 pub use phase_a::compute_partial_row_bands;
 pub(crate) use phase_a::merge_row_bands;
 pub(crate) use phase_a::validate_tile_rects;
@@ -85,7 +87,6 @@ pub use scroll::detect_copy_rects;
 pub use scroll::detect_copy_rects_with_hints;
 pub use tile_cache::ClientTileCache;
 pub use tile_cache::ServerTileCache;
-pub use view::TileViewMut;
 
 use crate::buffer_pointer::BufferPointer;
 use crate::vec4u8::Vec4u8;
@@ -106,7 +107,14 @@ pub(crate) trait RowDiffKernel: Copy {
     /// # Safety
     /// When `STREAM` is `true`, `dst.as_mut_ptr()` must be aligned to
     /// `Self::STREAM_ALIGN`.
-    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [Vec4u8], pixel: Vec4u8);
+    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8);
+
+    /// Copies a row of pixels with non-temporal streaming stores.
+    ///
+    /// # Safety
+    /// Caller must ensure `src.len() == dst.len()`, `dst.len().is_multiple_of(16)`,
+    /// and `dst.as_mut_ptr()` is aligned to `Self::STREAM_ALIGN`.
+    unsafe fn copy_row_stream(self, src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]);
 
     /// Compares `src` against `shadow` (`HAS_ALPHA == false` ignores byte 3).
     /// Returns `false` without writing to `shadow` when all compared pixels
@@ -154,7 +162,7 @@ pub(crate) trait AosKernel: Copy {
         src_bgr: &[u8],
         alpha_row: &[u8],
         const_alpha: u8,
-        dst: &mut [Vec4u8],
+        dst: &mut [MaybeUninit<Vec4u8>],
     );
 
     fn is_constant_plane(self, data: &[u8]) -> Option<u8>;

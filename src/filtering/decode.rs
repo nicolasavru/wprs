@@ -15,15 +15,19 @@
 //! Fused 2D tile decompression and inverse filtering.
 
 use std::borrow::Cow;
+use std::cell::UnsafeCell;
 use std::marker::PhantomData;
+use std::mem::MaybeUninit;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use zstd::bulk::Decompressor;
 
 use crate::filtering::AosKernel;
+use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
 use crate::filtering::arch::UnsafeWithRowKernel;
@@ -32,11 +36,20 @@ use crate::filtering::ensure_len;
 use crate::filtering::palette::decode_palette_row;
 use crate::filtering::palette::prepare_palette_lut;
 use crate::filtering::predictor_at;
+use crate::filtering::tile_cache::ClientTileCache;
+use crate::filtering::tile_cache::DirectL2Hit;
+use crate::filtering::tile_cache::FramePut;
+use crate::filtering::tile_cache::L1PromoteJob;
+use crate::filtering::tile_cache::L2HitSource;
+use crate::filtering::tile_cache::L2Slot;
+use crate::filtering::tile_cache::SyncL1Slots;
+use crate::filtering::tile_cache::ValidatedCacheHit;
 use crate::filtering::validate_tile_rects;
 use crate::filtering::view::DisjointImageMut;
 use crate::filtering::view::TileViewMut;
 use crate::prelude::*;
 use crate::serialization::framing::AlphaChannel;
+use crate::serialization::framing::CacheHitRegion;
 use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::framing::CompressedTiles;
@@ -45,6 +58,7 @@ use crate::serialization::framing::EncodedBytes;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::MAX_FRAME_TILES;
 use crate::serialization::framing::TILE_PIXELS;
+use crate::serialization::framing::TileCacheConfig;
 use crate::serialization::framing::TilePayload;
 use crate::serialization::framing::TileRect;
 use crate::serialization::framing::packed_palette_indices_len;
@@ -56,12 +70,21 @@ use crate::sharding_compression::DecompressorWorkerState;
 use crate::sharding_compression::ShardingDecompressor;
 use crate::vec4u8::Vec4u8;
 
+fn get_zstd_decompressor<'a>(
+    slot: &'a mut Option<Decompressor<'static>>,
+) -> Result<&'a mut Decompressor<'static>> {
+    match slot {
+        Some(d) => Ok(d),
+        None => Ok(slot.insert(Decompressor::new().location(loc!())?)),
+    }
+}
+
 #[inline]
 fn decode_encoded_bytes<'a>(
     encoded: &'a EncodedBytes,
     expected_len: usize,
     scratch: &'a mut [u8],
-    decompressor: &mut Decompressor<'static>,
+    decompressor: &mut Option<Decompressor<'static>>,
 ) -> Result<&'a [u8]> {
     match encoded {
         EncodedBytes::Uncompressed(data) => {
@@ -75,7 +98,7 @@ fn decode_encoded_bytes<'a>(
         },
         EncodedBytes::Zstd(data) => {
             let out = &mut scratch[..expected_len];
-            let written = decompressor
+            let written = get_zstd_decompressor(decompressor)?
                 .decompress_to_buffer(data, out)
                 .location(loc!())?;
             if written != expected_len {
@@ -90,7 +113,7 @@ fn prepare_alpha_decode<'a, const HAS_ALPHA: bool>(
     alpha: &'a AlphaChannel,
     n_px: usize,
     alpha_filt: &'a mut Vec<u8>,
-    decompressor: &mut Decompressor<'static>,
+    decompressor: &mut Option<Decompressor<'static>>,
 ) -> Result<(Option<u8>, Option<&'a [u8]>)> {
     match alpha {
         AlphaChannel::Omitted => Ok((Some(0xFF), None)),
@@ -114,7 +137,7 @@ fn prepare_alpha_decode<'a, const HAS_ALPHA: bool>(
                 bail!("AlphaChannel::Zstd on Xrgb8888 buffer");
             }
             ensure_len(alpha_filt, TILE_PIXELS);
-            let written = decompressor
+            let written = get_zstd_decompressor(decompressor)?
                 .decompress_to_buffer(bytes, &mut alpha_filt[..n_px])
                 .location(loc!())?;
             if written != n_px {
@@ -130,7 +153,7 @@ fn decode_jpeg_alpha_rows_with<K: AosKernel>(
     kernel: K,
     a_filt: &[u8],
     jpeg_rows: &[Vec4u8],
-    mut dst: TileViewMut<'_, Vec4u8>,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     alpha_row_a: &mut Vec<u8>,
     alpha_row_b: &mut Vec<u8>,
 ) {
@@ -158,7 +181,7 @@ fn decode_jpeg_alpha_rows_with<K: AosKernel>(
         let src_row = &jpeg_rows[ry * tw..(ry + 1) * tw];
         let dst_row = dst.row_mut(ry);
         for ((dst, &px), &a) in dst_row.iter_mut().zip(src_row).zip(a_cur.iter()) {
-            *dst = Vec4u8(px.0, px.1, px.2, a);
+            dst.write(Vec4u8(px.0, px.1, px.2, a));
         }
         use_a = !use_a;
     }
@@ -167,7 +190,7 @@ fn decode_jpeg_alpha_rows_with<K: AosKernel>(
 struct DecodeJpegAlphaRows<'a> {
     a_filt: &'a [u8],
     jpeg_rows: &'a [Vec4u8],
-    dst: TileViewMut<'a, Vec4u8>,
+    dst: TileViewMut<'a, MaybeUninit<Vec4u8>>,
     alpha_row_a: &'a mut Vec<u8>,
     alpha_row_b: &'a mut Vec<u8>,
 }
@@ -193,7 +216,7 @@ fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
     data: &[u8],
     alpha: &AlphaChannel,
-    mut dst: TileViewMut<'_, Vec4u8>,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
     let tw = dst.width();
@@ -219,13 +242,13 @@ fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
         // `PixelFormat::BGRA` already sets byte 3 to `0xFF`.
         for ry in 0..th {
             let src_row = &jpeg_rows[ry * tw..(ry + 1) * tw];
-            dst.row_mut(ry).copy_from_slice(src_row);
+            dst.row_mut(ry).write_copy_of_slice(src_row);
         }
     } else if let Some(a) = const_alpha {
         for ry in 0..th {
             let src_row = &jpeg_rows[ry * tw..(ry + 1) * tw];
             for (dst, &px) in dst.row_mut(ry).iter_mut().zip(src_row) {
-                *dst = Vec4u8(px.0, px.1, px.2, a);
+                dst.write(Vec4u8(px.0, px.1, px.2, a));
             }
         }
     } else if HAS_ALPHA {
@@ -245,8 +268,9 @@ fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
 fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
     tier: arch::Tier,
+    allow_stream: bool,
     payload: &LeafPayload,
-    mut dst: TileViewMut<'_, Vec4u8>,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
     let tw = dst.width();
@@ -260,7 +284,8 @@ fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
                 bail!("translucent Solid tile on Xrgb8888 buffer");
             }
             let pixel = Vec4u8(px[0], px[1], px[2], px[3]);
-            let stream_rows = K::STREAM_ALIGN > 1
+            let stream_rows = allow_stream
+                && K::STREAM_ALIGN > 1
                 && tw.is_multiple_of(16)
                 && (dst.as_mut_ptr() as usize).is_multiple_of(K::STREAM_ALIGN)
                 && (dst.stride() * 4).is_multiple_of(K::STREAM_ALIGN);
@@ -361,7 +386,8 @@ fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
                 }
             }
 
-            let stream_rows = K::STREAM_ALIGN > 1
+            let stream_rows = allow_stream
+                && K::STREAM_ALIGN > 1
                 && tw.is_multiple_of(16)
                 && (dst.as_mut_ptr() as usize).is_multiple_of(K::STREAM_ALIGN)
                 && (dst.stride() * 4).is_multiple_of(K::STREAM_ALIGN);
@@ -475,12 +501,15 @@ fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
     tier: arch::Tier,
     rect: TileRect,
+    allow_stream: bool,
     payload: &TilePayload,
-    mut dst: TileViewMut<'_, Vec4u8>,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
     match payload {
-        TilePayload::Leaf(leaf) => unfilter_leaf::<K, HAS_ALPHA>(kernel, tier, leaf, dst, state),
+        TilePayload::Leaf(leaf) => {
+            unfilter_leaf::<K, HAS_ALPHA>(kernel, tier, allow_stream, leaf, dst, state)
+        },
         TilePayload::Split(sub_tiles) => {
             validate_split_rects(rect, sub_tiles).location(loc!())?;
             let mut streamed = false;
@@ -491,26 +520,470 @@ fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
                     sub.rect.w as usize,
                     sub.rect.h as usize,
                 );
-                streamed |=
-                    unfilter_leaf::<K, HAS_ALPHA>(kernel, tier, &sub.payload, sub_dst, state)
-                        .location(loc!())?;
+                streamed |= unfilter_leaf::<K, HAS_ALPHA>(
+                    kernel,
+                    tier,
+                    allow_stream,
+                    &sub.payload,
+                    sub_dst,
+                    state,
+                )
+                .location(loc!())?;
             }
             Ok(streamed)
+        },
+        TilePayload::CacheHit(_) => {
+            bail!("Unexpected CacheHit inside unfilter_tile.");
         },
     }
 }
 
-/// # Safety
-/// Caller must have validated `tile_rects` in-bounds within `frame` and
-/// pairwise disjoint.
+/// Copies `dst.width() x dst.height()` pixels from `src` (row stride
+/// `src_stride_px`) into `dst`, using non-temporal streaming stores on aligned
+/// rows (`K::STREAM_ALIGN > 1 && tw % 16 == 0`). Returns `true` if any
+/// non-temporal store was issued (caller must execute `kernel.fence_stream()`).
 #[inline(always)]
+fn copy_pixels_to_frame_with<K: RowDiffKernel>(
+    kernel: K,
+    src: &[Vec4u8],
+    src_stride_px: usize,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
+) -> bool {
+    let tw = dst.width();
+    let th = dst.height();
+    if th == 0 || tw == 0 {
+        return false;
+    }
+    assert!(
+        tw <= src_stride_px && (th - 1) * src_stride_px + tw <= src.len(),
+        "copy_pixels_to_frame_with src out of bounds."
+    );
+    let can_stream_width = K::STREAM_ALIGN > 1 && tw.is_multiple_of(16);
+    let mut streamed = false;
+    for ry in 0..th {
+        let src_start = ry * src_stride_px;
+        // SAFETY: Verified `(th - 1) * src_stride_px + tw <= src.len()` above.
+        unsafe {
+            std::hint::assert_unchecked(src_start <= src.len());
+            std::hint::assert_unchecked(tw <= src.len() - src_start);
+        }
+        let src_row = &src[src_start..src_start + tw];
+        let dst_row = dst.row_mut(ry);
+        if can_stream_width && (dst_row.as_mut_ptr() as usize).is_multiple_of(K::STREAM_ALIGN) {
+            // SAFETY: Verified `dst_row` alignment matches `K::STREAM_ALIGN`,
+            // `src_row.len() == dst_row.len()`, and `tw % 16 == 0`.
+            unsafe { kernel.copy_row_stream(src_row, dst_row) };
+            streamed = true;
+        } else {
+            dst_row.write_copy_of_slice(src_row);
+        }
+    }
+    streamed
+}
+
+/// Worker loop for Step-2 parallel warm L1 `CacheHit` blits from immutable
+/// [`SyncL1Slots`] entries into disjoint rects of `frame`, using non-temporal
+/// streaming stores on aligned rows with a single fence per worker.
+///
+/// # Safety
+/// Caller must have validated every entry in `hits`, ensured all referenced
+/// `l1_idx` entries are occupied and read-only for the duration of the call,
+/// and verified `tile_rects` are in-bounds and pairwise disjoint in `frame`.
+#[inline(always)]
+unsafe fn blit_hits_worker_with<K: RowDiffKernel>(
+    kernel: K,
+    l1_slots: &SyncL1Slots<'_>,
+    hits: &[ValidatedCacheHit],
+    tile_rects: &[TileRect],
+    frame: DisjointImageMut<'_, MaybeUninit<Vec4u8>>,
+    next_hit: &AtomicUsize,
+) {
+    let n_hits = hits.len();
+    let mut streamed_any = false;
+    loop {
+        let i = next_hit.fetch_add(1, Ordering::Relaxed);
+        if i >= n_hits {
+            break;
+        }
+        let hit = hits[i];
+        // SAFETY: Caller guarantees `hit.l1_idx` is occupied and read-only.
+        let (src, src_stride_px) = unsafe { l1_slots.hit_src(hit) };
+        let rect = tile_rects[hit.tile_idx];
+        // SAFETY: `tile_rects` are validated in-bounds and pairwise disjoint in `frame`.
+        let dst = unsafe {
+            frame.tile_mut(
+                rect.x as usize,
+                rect.y as usize,
+                rect.w as usize,
+                rect.h as usize,
+            )
+        };
+        streamed_any |= copy_pixels_to_frame_with(kernel, src, src_stride_px, dst);
+    }
+    if streamed_any {
+        kernel.fence_stream();
+    }
+}
+
+struct BlitHitsWorker<'a> {
+    l1_slots: &'a SyncL1Slots<'a>,
+    hits: &'a [ValidatedCacheHit],
+    tile_rects: &'a [TileRect],
+    frame: DisjointImageMut<'a, MaybeUninit<Vec4u8>>,
+    next_hit: &'a AtomicUsize,
+}
+
+impl UnsafeWithRowKernel for BlitHitsWorker<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        // SAFETY: Caller upholds `blit_hits_worker_with` invariants.
+        unsafe {
+            blit_hits_worker_with(
+                kernel,
+                self.l1_slots,
+                self.hits,
+                self.tile_rects,
+                self.frame,
+                self.next_hit,
+            );
+        }
+    }
+}
+
+/// Shared Step-2 state for mixed parallel warm-L1 blits, L2->L1 promotions,
+/// and direct L2 decodes.
+struct Step2HitCtx<'a> {
+    l1_slots: SyncL1Slots<'a>,
+    l2_slots: &'a [L2Slot],
+    frame_puts: &'a [Option<FramePut>],
+    l1_ready_hits: &'a [ValidatedCacheHit],
+    l1_promote_jobs: &'a [L1PromoteJob],
+    direct_l2_hits: &'a [DirectL2Hit],
+}
+
+/// Decodes a single Step-2 `DirectL2Hit` directly into `dst`, avoiding any
+/// L1 allocation (`L1 == 0`, L1 pinned full, or intra-frame `PendingPut` hit).
+#[inline(always)]
+fn decode_direct_l2_hit<K: RowKernel, const HAS_ALPHA: bool>(
+    kernel: K,
+    tier: arch::Tier,
+    direct: DirectL2Hit,
+    payload: &TilePayload,
+    dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
+    state: &mut DecompressorWorkerState,
+) -> Result<bool> {
+    if direct.region == CacheHitRegion::Full {
+        let local_rect = TileRect {
+            x: 0,
+            y: 0,
+            w: dst.width() as u32,
+            h: dst.height() as u32,
+        };
+        return unfilter_tile::<K, HAS_ALPHA>(kernel, tier, local_rect, true, payload, dst, state);
+    }
+
+    // Quadrant hit fast paths when bypassing L1:
+    // 1. Solid leaf -> splat directly into `dst`.
+    if let TilePayload::Leaf(LeafPayload::Solid(px)) = payload {
+        return unfilter_leaf::<K, HAS_ALPHA>(
+            kernel,
+            tier,
+            true,
+            &LeafPayload::Solid(*px),
+            dst,
+            state,
+        );
+    }
+    // 2. Normalized `Split` with an exact matching quadrant sub-tile -> decode
+    //    only that quadrant directly into `dst`.
+    if let TilePayload::Split(subs) = payload {
+        let q_rect = TileRect {
+            x: direct.src_x as u32,
+            y: direct.src_y as u32,
+            w: dst.width() as u32,
+            h: dst.height() as u32,
+        };
+        if let Some(sub) = subs.iter().find(|s| s.rect == q_rect) {
+            return unfilter_leaf::<K, HAS_ALPHA>(kernel, tier, true, &sub.payload, dst, state);
+        }
+    }
+
+    // General quadrant hit fallback: decode full parent into worker scratch
+    // (moved out of `state` so `&mut *state` never aliases `scratch`),
+    // then stream the requested quadrant into `dst`.
+    let slot_rect = TileRect {
+        x: 0,
+        y: 0,
+        w: direct.slot_w,
+        h: direct.slot_h,
+    };
+    let slot_w = direct.slot_w as usize;
+    let slot_h = direct.slot_h as usize;
+    let slot_px = slot_w * slot_h;
+    let mut scratch = std::mem::take(&mut state.quad_scratch_pixels);
+    scratch.clear();
+    if scratch.capacity() < slot_px {
+        scratch.reserve_exact(slot_px);
+    }
+    let decode_res = {
+        let scratch_dst = TileViewMut::from_contiguous_slice(
+            &mut scratch.spare_capacity_mut()[..slot_px],
+            slot_w,
+            slot_h,
+        );
+        unfilter_tile::<K, HAS_ALPHA>(kernel, tier, slot_rect, false, payload, scratch_dst, state)
+    };
+    let out = match decode_res {
+        Ok(_) => {
+            // SAFETY: `unfilter_tile` succeeded and initialized all `slot_px` pixels.
+            unsafe { scratch.set_len(slot_px) };
+            let start = direct.src_y * slot_w + direct.src_x;
+            let streamed = copy_pixels_to_frame_with(kernel, &scratch[start..], slot_w, dst);
+            scratch.clear();
+            Ok(streamed)
+        },
+        Err(err) => {
+            scratch.clear();
+            Err(err)
+        },
+    };
+    state.quad_scratch_pixels = scratch;
+    out
+}
+
+/// Parallel Step-2 worker handling mixed L2->L1 promotions, direct L2 decodes,
+/// and warm-L1 blits in a single work-stealing pass with one trailing fence.
+///
+/// # Safety
+/// Caller must guarantee `ctx.l1_ready_hits` and `ctx.l1_promote_jobs` target
+/// pairwise-disjoint `l1_idx` entries, all hits are validated against
+/// `tile_rects` and `ctx.l2_slots`/`ctx.frame_puts`, and `tile_rects` are
+/// in-bounds and pairwise disjoint in `frame`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn resolve_hits_worker_with<K: RowKernel, const HAS_ALPHA: bool>(
+    kernel: K,
+    tier: arch::Tier,
+    ctx: &Step2HitCtx<'_>,
+    tile_rects: &[TileRect],
+    frame: DisjointImageMut<'_, MaybeUninit<Vec4u8>>,
+    next_job: &AtomicUsize,
+    first_err: &Mutex<Option<anyhow::Error>>,
+    state: &mut DecompressorWorkerState,
+) {
+    let n_promote = ctx.l1_promote_jobs.len();
+    let n_direct = ctx.direct_l2_hits.len();
+    let n_jobs = n_promote + n_direct + ctx.l1_ready_hits.len();
+    let mut streamed_any = false;
+
+    loop {
+        let i = next_job.fetch_add(1, Ordering::Relaxed);
+        if i >= n_jobs {
+            break;
+        }
+        if i < n_promote {
+            let job = ctx.l1_promote_jobs[i];
+            let L2Slot::Occupied(entry) = &ctx.l2_slots[job.l2_slot as usize] else {
+                unreachable!("validated Occupied L2 slot in L1PromoteJob");
+            };
+            let slot_rect = TileRect {
+                x: 0,
+                y: 0,
+                w: job.slot_w,
+                h: job.slot_h,
+            };
+            // SAFETY: `job.l1_idx` is exclusively owned by this promote job.
+            let mut claimed = unsafe { ctx.l1_slots.claim_l1_slot(state.worker_idx, job) };
+            let res = unfilter_tile::<K, HAS_ALPHA>(
+                kernel,
+                tier,
+                slot_rect,
+                false,
+                &entry.payload,
+                claimed.pixels_spare_view_mut(),
+                state,
+            );
+            match res {
+                Ok(_) => {
+                    // SAFETY: `unfilter_tile` succeeded, initializing all `slot_w * slot_h` pixels.
+                    let pixels = unsafe { claimed.commit() };
+                    let start = job.src_y * job.slot_w as usize + job.src_x;
+                    let rect = tile_rects[job.tile_idx];
+                    // SAFETY: `tile_rects` are validated in-bounds and pairwise disjoint in `frame`.
+                    let dst = unsafe {
+                        frame.tile_mut(
+                            rect.x as usize,
+                            rect.y as usize,
+                            rect.w as usize,
+                            rect.h as usize,
+                        )
+                    };
+                    streamed_any |= copy_pixels_to_frame_with(
+                        kernel,
+                        &pixels[start..],
+                        job.slot_w as usize,
+                        dst,
+                    );
+                },
+                Err(err) => {
+                    let mut guard = first_err.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(err);
+                    }
+                    break;
+                },
+            }
+        } else if i < n_promote + n_direct {
+            let direct = ctx.direct_l2_hits[i - n_promote];
+            let payload = match direct.source {
+                L2HitSource::Occupied(slot_id) => match &ctx.l2_slots[slot_id as usize] {
+                    L2Slot::Occupied(entry) => &entry.payload,
+                    _ => unreachable!("validated Occupied L2 slot in DirectL2Hit"),
+                },
+                L2HitSource::PendingPut(put_idx) => {
+                    &ctx.frame_puts[put_idx]
+                        .as_ref()
+                        .expect("validated PendingPut in DirectL2Hit")
+                        .payload
+                },
+            };
+            let rect = tile_rects[direct.tile_idx];
+            // SAFETY: `tile_rects` are validated in-bounds and pairwise disjoint in `frame`.
+            let dst = unsafe {
+                frame.tile_mut(
+                    rect.x as usize,
+                    rect.y as usize,
+                    rect.w as usize,
+                    rect.h as usize,
+                )
+            };
+            match decode_direct_l2_hit::<K, HAS_ALPHA>(kernel, tier, direct, payload, dst, state) {
+                Ok(used_stream) => streamed_any |= used_stream,
+                Err(err) => {
+                    let mut guard = first_err.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(err);
+                    }
+                    break;
+                },
+            }
+        } else {
+            let hit = ctx.l1_ready_hits[i - n_promote - n_direct];
+            // SAFETY: `hit.l1_idx` is occupied and strictly read-only in Step 2.
+            let (src, src_stride_px) = unsafe { ctx.l1_slots.hit_src(hit) };
+            let rect = tile_rects[hit.tile_idx];
+            // SAFETY: `tile_rects` are validated in-bounds and pairwise disjoint in `frame`.
+            let dst = unsafe {
+                frame.tile_mut(
+                    rect.x as usize,
+                    rect.y as usize,
+                    rect.w as usize,
+                    rect.h as usize,
+                )
+            };
+            streamed_any |= copy_pixels_to_frame_with(kernel, src, src_stride_px, dst);
+        }
+    }
+    if streamed_any {
+        kernel.fence_stream();
+    }
+}
+
+struct ResolveHitsWorker<'a, const HAS_ALPHA: bool> {
+    tier: arch::Tier,
+    ctx: &'a Step2HitCtx<'a>,
+    tile_rects: &'a [TileRect],
+    frame: DisjointImageMut<'a, MaybeUninit<Vec4u8>>,
+    next_job: &'a AtomicUsize,
+    first_err: &'a Mutex<Option<anyhow::Error>>,
+    state: &'a mut DecompressorWorkerState,
+}
+
+impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for ResolveHitsWorker<'_, HAS_ALPHA> {
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        // SAFETY: Caller upholds `resolve_hits_worker_with` invariants.
+        unsafe {
+            resolve_hits_worker_with::<K, HAS_ALPHA>(
+                kernel,
+                self.tier,
+                self.ctx,
+                self.tile_rects,
+                self.frame,
+                self.next_job,
+                self.first_err,
+                self.state,
+            );
+        }
+    }
+}
+
+/// Disjoint per-tile `FramePut` table populated lock-free during Step 1.
+struct SyncFramePuts {
+    slots: Vec<UnsafeCell<Option<FramePut>>>,
+}
+
+// SAFETY: Each `tile_idx` in `0..slots.len()` is claimed at most once via
+// `claimed[tile_idx].swap(true, AcqRel)` before any worker writes `slots[tile_idx]`.
+unsafe impl Sync for SyncFramePuts {}
+
+impl SyncFramePuts {
+    fn new(len: usize) -> Self {
+        Self {
+            slots: (0..len).map(|_| UnsafeCell::new(None)).collect(),
+        }
+    }
+
+    /// # Safety
+    /// Caller must hold exclusive ownership of `tile_idx`.
+    ///
+    /// # Panics
+    /// Panics if `tile_idx >= self.slots.len()`.
+    #[inline]
+    unsafe fn write(&self, tile_idx: usize, fp: FramePut) {
+        assert!(
+            tile_idx < self.slots.len(),
+            "SyncFramePuts index {tile_idx} out of bounds for len {}.",
+            self.slots.len()
+        );
+        // SAFETY: Bounds checked above; caller upholds exclusive ownership of `tile_idx`.
+        unsafe { self.slots[tile_idx].get().write(Some(fp)) };
+    }
+
+    fn into_vec(self) -> Vec<Option<FramePut>> {
+        self.slots.into_iter().map(UnsafeCell::into_inner).collect()
+    }
+}
+
+/// Shared Step-1 state for lock-free `CachePut` capture and `CacheHit`
+/// recording (never touches `ClientTileCache` until Step 1 joins).
+struct DecodeCacheCtx {
+    slot_id_limit: usize,
+    max_frame_puts: usize,
+    puts_only: bool,
+    put_count: AtomicUsize,
+    frame_puts: SyncFramePuts,
+    hit_refs: Vec<AtomicU32>,
+    hit_count: AtomicUsize,
+}
+
+/// # Safety
+/// Caller must have validated `tile_rects` in-bounds within `frame` (unless
+/// `cache_ctx.puts_only` is `true`) and pairwise disjoint.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
     tier: arch::Tier,
     item: Result<Cow<'a, CompressedTile>>,
     tile_rects: &[TileRect],
-    frame: DisjointImageMut<'_, Vec4u8>,
+    frame: DisjointImageMut<'_, MaybeUninit<Vec4u8>>,
     claimed: &[AtomicBool],
+    cache_ctx: Option<&DecodeCacheCtx>,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
     let tile = item?;
@@ -522,32 +995,136 @@ unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
         bail!("duplicate tile_idx {idx}");
     }
     let rect = tile_rects[idx];
-    // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint,
-    // and `claimed[idx]` guarantees exclusive ownership of `rect` for this worker.
-    let dst = unsafe {
-        frame.tile_mut(
-            rect.x as usize,
-            rect.y as usize,
-            rect.w as usize,
-            rect.h as usize,
-        )
-    };
-    unfilter_tile::<K, HAS_ALPHA>(kernel, tier, rect, &tile.payload, dst, state)
+
+    match &tile.payload {
+        TilePayload::CacheHit(hit_ref) => {
+            if tile.cache_put.is_some() {
+                bail!("CacheHit tile {idx} cannot also set cache_put.");
+            }
+            let Some(ctx) = cache_ctx else {
+                bail!("Received CacheHit tile {idx} without active ClientTileCache.");
+            };
+            if ctx.slot_id_limit == 0 {
+                bail!("Received CacheHit tile {idx} while tile cache is disabled.");
+            }
+            hit_ref.validate_for_rect(rect).location(loc!())?;
+            if hit_ref.slot_id as usize >= ctx.slot_id_limit {
+                bail!(
+                    "CacheHit slot_id {} out of range (limit {}).",
+                    hit_ref.slot_id,
+                    ctx.slot_id_limit
+                );
+            }
+            // Record hits in both normal and `puts_only` modes so S3-FIFO
+            // frequency counters stay in strict lockstep with `wprsd`.
+            let raw = hit_ref.to_u24().location(loc!())?;
+            ctx.hit_refs[idx].store(raw + 1, Ordering::Relaxed);
+            ctx.hit_count.fetch_add(1, Ordering::Relaxed);
+            Ok(false)
+        },
+        TilePayload::Leaf(_) | TilePayload::Split(_) => {
+            if let Some(put) = tile.cache_put {
+                let Some(ctx) = cache_ctx else {
+                    bail!("Received cache_put tile {idx} without active ClientTileCache.");
+                };
+                if ctx.slot_id_limit == 0 {
+                    bail!("Received cache_put tile {idx} while tile cache is disabled.");
+                }
+                if put.slot_id as usize >= ctx.slot_id_limit {
+                    bail!(
+                        "cache_put slot_id {} out of range (limit {}).",
+                        put.slot_id,
+                        ctx.slot_id_limit
+                    );
+                }
+                let count = ctx.put_count.fetch_add(1, Ordering::Relaxed) + 1;
+                if count > ctx.max_frame_puts {
+                    bail!(
+                        "Frame cache_put count {count} exceeds max_frame_puts ({}).",
+                        ctx.max_frame_puts
+                    );
+                }
+
+                let streamed = if ctx.puts_only {
+                    tile.payload
+                        .validate_put(rect, HAS_ALPHA)
+                        .location(loc!())?;
+                    false
+                } else {
+                    // Decode cold `CachePut` directly into `wl_shm` with
+                    // non-temporal stores (zero L1 raw allocation or re-read).
+                    // SAFETY: Caller validated `tile_rects` in-bounds and
+                    // pairwise disjoint, and `claimed[idx]` grants exclusive
+                    // ownership of `rect`.
+                    let dst = unsafe {
+                        frame.tile_mut(
+                            rect.x as usize,
+                            rect.y as usize,
+                            rect.w as usize,
+                            rect.h as usize,
+                        )
+                    };
+                    unfilter_tile::<K, HAS_ALPHA>(
+                        kernel,
+                        tier,
+                        rect,
+                        true,
+                        &tile.payload,
+                        dst,
+                        state,
+                    )
+                    .location(loc!())?
+                };
+
+                let mut owned_payload = tile.into_owned().payload;
+                owned_payload.normalize_origin(rect.x, rect.y);
+                owned_payload.shrink_excess_capacity();
+                // SAFETY: `claimed[idx]` grants exclusive ownership of `idx`.
+                unsafe {
+                    ctx.frame_puts.write(
+                        idx,
+                        FramePut {
+                            put,
+                            rect,
+                            payload: owned_payload,
+                        },
+                    );
+                }
+                return Ok(streamed);
+            }
+
+            if cache_ctx.is_some_and(|ctx| ctx.puts_only) {
+                return Ok(false);
+            }
+            // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint,
+            // and `claimed[idx]` guarantees exclusive ownership of `rect` for this worker.
+            let dst = unsafe {
+                frame.tile_mut(
+                    rect.x as usize,
+                    rect.y as usize,
+                    rect.w as usize,
+                    rect.h as usize,
+                )
+            };
+            unfilter_tile::<K, HAS_ALPHA>(kernel, tier, rect, true, &tile.payload, dst, state)
+        },
+    }
 }
 
 /// # Safety
-/// Caller must have validated `tile_rects` in-bounds within `frame` and
-/// pairwise disjoint.
+/// Caller must have validated `tile_rects` in-bounds within `frame` (unless
+/// `cache_ctx.puts_only` is `true`) and pairwise disjoint.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn unfilter_tiles_worker_with<'a, K: RowKernel, const HAS_ALPHA: bool, F>(
     kernel: K,
     tier: arch::Tier,
     tile_rects: &[TileRect],
-    frame: DisjointImageMut<'_, Vec4u8>,
+    frame: DisjointImageMut<'_, MaybeUninit<Vec4u8>>,
     claimed: &[AtomicBool],
     completed: &AtomicUsize,
     first_err: &Mutex<Option<anyhow::Error>>,
+    cache_ctx: Option<&DecodeCacheCtx>,
     next_tile: &F,
     state: &mut DecompressorWorkerState,
 ) where
@@ -557,7 +1134,9 @@ unsafe fn unfilter_tiles_worker_with<'a, K: RowKernel, const HAS_ALPHA: bool, F>
     while let Some(item) = next_tile() {
         // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint.
         let res = unsafe {
-            decode_one_tile::<K, HAS_ALPHA>(kernel, tier, item, tile_rects, frame, claimed, state)
+            decode_one_tile::<K, HAS_ALPHA>(
+                kernel, tier, item, tile_rects, frame, claimed, cache_ctx, state,
+            )
         };
         match res {
             Ok(used_stream) => {
@@ -581,10 +1160,11 @@ unsafe fn unfilter_tiles_worker_with<'a, K: RowKernel, const HAS_ALPHA: bool, F>
 struct UnfilterTilesWorker<'a, 'b, 'f, const HAS_ALPHA: bool, F> {
     tier: arch::Tier,
     tile_rects: &'b [TileRect],
-    frame: DisjointImageMut<'f, Vec4u8>,
+    frame: DisjointImageMut<'f, MaybeUninit<Vec4u8>>,
     claimed: &'b [AtomicBool],
     completed: &'b AtomicUsize,
     first_err: &'b Mutex<Option<anyhow::Error>>,
+    cache_ctx: Option<&'b DecodeCacheCtx>,
     next_tile: &'b F,
     state: &'b mut DecompressorWorkerState,
     _marker: PhantomData<&'a ()>,
@@ -610,6 +1190,7 @@ where
                 self.claimed,
                 self.completed,
                 self.first_err,
+                self.cache_ctx,
                 self.next_tile,
                 self.state,
             );
@@ -617,24 +1198,161 @@ where
     }
 }
 
+/// Executes Step-2 parallel `CacheHit` resolution (fast warm-L1 blit path,
+/// mixed L2->L1 promote + direct L2 decode path, and any deferred same-slot
+/// hits) with `PendingPut` markers already installed in `cache`.
+///
+/// # Safety
+/// Caller must have validated `tile_rects` in-bounds and pairwise disjoint in
+/// `frame`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_step2_hits(
+    tier: arch::Tier,
+    decompressor: &mut ShardingDecompressor,
+    cache: &mut ClientTileCache,
+    hit_refs: &[AtomicU32],
+    tile_rects: &[TileRect],
+    frame_puts: &[Option<FramePut>],
+    frame: DisjointImageMut<'_, MaybeUninit<Vec4u8>>,
+    has_alpha: bool,
+    hit_count: usize,
+) -> Result<()> {
+    let _blit_span = debug_span!("tile_cache_hit_blit", hits = hit_count).entered();
+    let plan = cache
+        .prepare_step2_hits(hit_refs, tile_rects, frame_puts, has_alpha)
+        .location(loc!())?;
+
+    if plan.l1_promote_jobs.is_empty() && plan.direct_l2_hits.is_empty() {
+        let (sync_l1, _) = cache.step2_views();
+        let n_hits = plan.l1_ready_hits.len();
+        let next_hit = AtomicUsize::new(0);
+        decompressor.pool.execute(n_hits, |_| {
+            // SAFETY: Every `l1_ready_hits` entry was validated, is read-only,
+            // and targets pairwise-disjoint `tile_rects`.
+            unsafe {
+                tier.dispatch_unsafe_out_of_line(BlitHitsWorker {
+                    l1_slots: &sync_l1,
+                    hits: &plan.l1_ready_hits,
+                    tile_rects,
+                    frame,
+                    next_hit: &next_hit,
+                });
+            }
+        });
+        return Ok(());
+    }
+
+    let step2_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    {
+        let (sync_l1, l2_slots) = cache.step2_views();
+        let ctx = Step2HitCtx {
+            l1_slots: sync_l1,
+            l2_slots,
+            frame_puts,
+            l1_ready_hits: &plan.l1_ready_hits,
+            l1_promote_jobs: &plan.l1_promote_jobs,
+            direct_l2_hits: &plan.direct_l2_hits,
+        };
+        let n_jobs =
+            plan.l1_ready_hits.len() + plan.l1_promote_jobs.len() + plan.direct_l2_hits.len();
+        let next_job = AtomicUsize::new(0);
+        decompressor.pool.execute(n_jobs, |state| {
+            // SAFETY: `prepare_step2_hits` guaranteed disjoint L1 read/promote
+            // sets, validated all hits, and `tile_rects` are pairwise disjoint.
+            unsafe {
+                if has_alpha {
+                    tier.dispatch_unsafe_out_of_line(ResolveHitsWorker::<true> {
+                        tier,
+                        ctx: &ctx,
+                        tile_rects,
+                        frame,
+                        next_job: &next_job,
+                        first_err: &step2_err,
+                        state,
+                    });
+                } else {
+                    tier.dispatch_unsafe_out_of_line(ResolveHitsWorker::<false> {
+                        tier,
+                        ctx: &ctx,
+                        tile_rects,
+                        frame,
+                        next_job: &next_job,
+                        first_err: &step2_err,
+                        state,
+                    });
+                }
+            }
+        });
+    }
+    cache.finalize_step2_promotions(&plan.l1_promote_jobs);
+    if let Some(err) = step2_err.into_inner().unwrap() {
+        return Err(err);
+    }
+
+    if !plan.deferred_same_slot_hits.is_empty() {
+        let (sync_l1, _) = cache.step2_views();
+        let n_def = plan.deferred_same_slot_hits.len();
+        let next_def = AtomicUsize::new(0);
+        decompressor.pool.execute(n_def, |_| {
+            // SAFETY: All promoted L1 slots are now finalized and read-only,
+            // and `tile_rects` are pairwise disjoint.
+            unsafe {
+                tier.dispatch_unsafe_out_of_line(BlitHitsWorker {
+                    l1_slots: &sync_l1,
+                    hits: &plan.deferred_same_slot_hits,
+                    tile_rects,
+                    frame,
+                    next_hit: &next_def,
+                });
+            }
+        });
+    }
+    Ok(())
+}
+
 /// Decodes a validated set of pairwise-disjoint `tile_rects` in parallel using
-/// the specified SIMD `tier`.
+/// the specified SIMD `tier`. When `output_buf` is `None`, runs in puts-only
+/// lockstep mode applying cache resets, `CacheHit` frequency bumps, and
+/// `CachePut` L2 admissions into `tile_cache` without touching any surface
+/// buffer.
 ///
 /// # Safety
 /// Caller must have validated `metadata` (`byte_len = total_pixels * 4`) and
 /// verified every rect in `tile_rects` via [`validate_tile_rects`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
     tier: arch::Tier,
     decompressor: &mut ShardingDecompressor,
     metadata: BufferMetadata,
     byte_len: usize,
+    reset_tile_cache: Option<TileCacheConfig>,
     tile_rects: &[TileRect],
-    output_buf: &mut [u8],
+    output_buf: Option<&mut [u8]>,
+    mut tile_cache: Option<&mut ClientTileCache>,
     next_tile: impl Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync,
 ) -> Result<()> {
-    if output_buf.len() < byte_len {
-        bail!("output_buf len {} < {byte_len}", output_buf.len());
+    let puts_only = output_buf.is_none();
+    if puts_only && tile_cache.is_none() {
+        bail!("Puts-only decode requires ClientTileCache.");
     }
+    if let Some(cache) = tile_cache.as_deref_mut() {
+        cache.apply_header_ops(reset_tile_cache).location(loc!())?;
+    } else if reset_tile_cache.is_some() {
+        bail!("Received tile cache header ops without active ClientTileCache.");
+    }
+
+    let frame = match output_buf {
+        Some(buf) => {
+            if buf.len() < byte_len {
+                bail!("output_buf len {} < {byte_len}", buf.len());
+            }
+            let stride_px = (metadata.stride as usize) / 4;
+            let aos: &mut [Vec4u8] = bytemuck::cast_slice_mut(&mut buf[..byte_len]);
+            // SAFETY: Every decode path writes initialized `Vec4u8` pixels only.
+            unsafe { DisjointImageMut::from_slice(aos, stride_px).as_uninit() }
+        },
+        None => DisjointImageMut::dangling(),
+    };
 
     let n_tiles = tile_rects.len();
     if n_tiles == 0 {
@@ -645,11 +1363,7 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
         return Ok(());
     }
 
-    let stride_px = (metadata.stride as usize) / 4;
     let has_alpha = metadata.format == BufferFormat::Argb8888;
-    let aos: &mut [Vec4u8] = bytemuck::cast_slice_mut(&mut output_buf[..byte_len]);
-    let frame = DisjointImageMut::from_slice(aos, stride_px);
-
     // Every `tile_rects` entry was validated in-bounds and pairwise disjoint
     // upfront; an atomic slot per index rejects duplicate or out-of-range
     // `tile_idx` without mutex contention before any worker writes `frame`.
@@ -657,36 +1371,72 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
     let completed = AtomicUsize::new(0);
     let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
 
-    decompressor.pool.execute(n_tiles, |state| {
-        // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint.
-        unsafe {
-            if has_alpha {
-                tier.dispatch_unsafe_out_of_line(UnfilterTilesWorker::<true, _> {
-                    tier,
-                    tile_rects,
-                    frame,
-                    claimed: &claimed,
-                    completed: &completed,
-                    first_err: &first_err,
-                    next_tile: &next_tile,
-                    state,
-                    _marker: PhantomData,
-                });
-            } else {
-                tier.dispatch_unsafe_out_of_line(UnfilterTilesWorker::<false, _> {
-                    tier,
-                    tile_rects,
-                    frame,
-                    claimed: &claimed,
-                    completed: &completed,
-                    first_err: &first_err,
-                    next_tile: &next_tile,
-                    state,
-                    _marker: PhantomData,
-                });
+    // Step 1: decode non-hit tiles directly into `wl_shm` (zero L1 touch) and
+    // capture owned `CachePut` payloads + `CacheHit` references lock-free.
+    let step1_cache = {
+        let cache_ctx = tile_cache.as_deref().map(|cache| {
+            let active = cache.active_l2();
+            DecodeCacheCtx {
+                slot_id_limit: active.slot_id_limit(),
+                max_frame_puts: active.max_frame_puts(),
+                puts_only,
+                put_count: AtomicUsize::new(0),
+                frame_puts: if active.is_enabled() {
+                    SyncFramePuts::new(n_tiles)
+                } else {
+                    SyncFramePuts::new(0)
+                },
+                hit_refs: if active.is_enabled() {
+                    (0..n_tiles).map(|_| AtomicU32::new(0)).collect()
+                } else {
+                    Vec::new()
+                },
+                hit_count: AtomicUsize::new(0),
             }
-        }
-    });
+        });
+
+        decompressor.pool.execute(n_tiles, |state| {
+            // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint.
+            unsafe {
+                if has_alpha {
+                    tier.dispatch_unsafe_out_of_line(UnfilterTilesWorker::<true, _> {
+                        tier,
+                        tile_rects,
+                        frame,
+                        claimed: &claimed,
+                        completed: &completed,
+                        first_err: &first_err,
+                        cache_ctx: cache_ctx.as_ref(),
+                        next_tile: &next_tile,
+                        state,
+                        _marker: PhantomData,
+                    });
+                } else {
+                    tier.dispatch_unsafe_out_of_line(UnfilterTilesWorker::<false, _> {
+                        tier,
+                        tile_rects,
+                        frame,
+                        claimed: &claimed,
+                        completed: &completed,
+                        first_err: &first_err,
+                        cache_ctx: cache_ctx.as_ref(),
+                        next_tile: &next_tile,
+                        state,
+                        _marker: PhantomData,
+                    });
+                }
+            }
+        });
+
+        cache_ctx.map(|ctx| {
+            (
+                ctx.hit_refs,
+                ctx.hit_count.into_inner(),
+                ctx.frame_puts.into_vec(),
+                ctx.put_count.into_inner(),
+            )
+        })
+    };
 
     if let Some(err) = first_err.into_inner().unwrap() {
         return Err(err);
@@ -695,6 +1445,57 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
     if done != n_tiles {
         bail!("received {done} tiles, expected {n_tiles}");
     }
+
+    // Step 2 (parallel `CacheHit` resolution & L2->L1 promotion) + Step 3
+    // (deterministic S3-FIFO lockstep commit).
+    if let Some((hit_refs, hit_count, frame_puts, put_count)) = step1_cache
+        && let Some(cache) = tile_cache
+        && cache.active_l2().is_enabled()
+        && (hit_count > 0 || put_count > 0)
+    {
+        if hit_count > 0 {
+            let pending_slots = if put_count > 0 {
+                cache.install_pending_puts(&frame_puts).location(loc!())?
+            } else {
+                Vec::new()
+            };
+
+            let step2_res = if puts_only {
+                cache.validate_puts_only_hits(&hit_refs).location(loc!())
+            } else {
+                // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint.
+                unsafe {
+                    run_step2_hits(
+                        tier,
+                        decompressor,
+                        cache,
+                        &hit_refs,
+                        tile_rects,
+                        &frame_puts,
+                        frame,
+                        has_alpha,
+                        hit_count,
+                    )
+                }
+            };
+
+            if !pending_slots.is_empty() {
+                cache.clear_pending_puts(&pending_slots);
+            }
+            step2_res?;
+        }
+
+        let commit_hits: &[AtomicU32] = if hit_count > 0 { &hit_refs } else { &[] };
+        let commit_puts = if put_count > 0 {
+            frame_puts
+        } else {
+            Vec::new()
+        };
+        cache
+            .commit_frame_s3fifo(commit_hits, commit_puts, has_alpha)
+            .location(loc!())?;
+    }
+
     Ok(())
 }
 
@@ -703,12 +1504,15 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
 /// # Safety
 /// Caller must have validated `metadata` (`byte_len = total_pixels * 4`) and
 /// verified every rect in `tile_rects` via [`validate_tile_rects`].
+#[allow(clippy::too_many_arguments)]
 unsafe fn unfilter_tiles_parallel<'a>(
     decompressor: &mut ShardingDecompressor,
     metadata: BufferMetadata,
     byte_len: usize,
+    reset_tile_cache: Option<TileCacheConfig>,
     tile_rects: &[TileRect],
-    output_buf: &mut [u8],
+    output_buf: Option<&mut [u8]>,
+    tile_cache: Option<&mut ClientTileCache>,
     next_tile: impl Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync,
 ) -> Result<()> {
     // SAFETY: Caller upholds `unfilter_tiles_parallel_with_tier` invariants.
@@ -718,8 +1522,10 @@ unsafe fn unfilter_tiles_parallel<'a>(
             decompressor,
             metadata,
             byte_len,
+            reset_tile_cache,
             tile_rects,
             output_buf,
+            tile_cache,
             next_tile,
         )
     }
@@ -739,6 +1545,9 @@ impl ValidatedTileStream {
             .context(loc!(), "pixel count overflow")?;
         let width = header.metadata.width as u32;
         let height = header.metadata.height as u32;
+        if let Some(cfg) = header.reset_tile_cache {
+            cfg.validate().location(loc!())?;
+        }
         if !header.copy_rects.is_empty() {
             if !header.incremental {
                 bail!("non-incremental frame cannot carry CopyRects");
@@ -783,18 +1592,48 @@ pub fn decompress_and_unfilter_streaming(
     validated: ValidatedTileStream,
     decompressor: &mut ShardingDecompressor,
     output_buf: &mut [u8],
+    tile_cache: Option<&mut ClientTileCache>,
 ) -> Result<()> {
-    let metadata = validated.stream.header.metadata;
-    let tile_rects = &validated.stream.header.tile_rects;
+    let header = &validated.stream.header;
     let tiles_rx = &validated.stream.tiles;
     // SAFETY: `ValidatedTileStream::new` validated `metadata` and `tile_rects`.
     unsafe {
         unfilter_tiles_parallel(
             decompressor,
-            metadata,
+            header.metadata,
             validated.byte_len,
-            tile_rects,
-            output_buf,
+            header.reset_tile_cache,
+            &header.tile_rects,
+            Some(output_buf),
+            tile_cache,
+            || tiles_rx.recv().ok().map(|r| r.map(Cow::Owned)),
+        )
+    }
+}
+
+/// Applies header cache resets, validates `CacheHit` references, and commits
+/// `CachePut` L2 tiles + S3-FIFO frequency bumps into `tile_cache` without
+/// decoding pixels into any surface buffer. Used when a surface triggers
+/// `BufferResyncRequested` (e.g. missing prior buffer) so connection-wide tile
+/// cache state stays in lockstep for other surfaces and already-pipelined frames.
+#[instrument(skip_all, level = "debug")]
+pub fn decompress_cache_puts_only(
+    validated: ValidatedTileStream,
+    decompressor: &mut ShardingDecompressor,
+    tile_cache: &mut ClientTileCache,
+) -> Result<()> {
+    let header = &validated.stream.header;
+    let tiles_rx = &validated.stream.tiles;
+    // SAFETY: `ValidatedTileStream::new` validated `metadata` and `tile_rects`.
+    unsafe {
+        unfilter_tiles_parallel(
+            decompressor,
+            header.metadata,
+            validated.byte_len,
+            header.reset_tile_cache,
+            &header.tile_rects,
+            None,
+            Some(tile_cache),
             || tiles_rx.recv().ok().map(|r| r.map(Cow::Owned)),
         )
     }
@@ -829,8 +1668,10 @@ pub fn decompress_and_unfilter(
             decompressor,
             tiles.metadata,
             byte_len,
+            None,
             &tiles.tile_rects,
-            output_buf,
+            Some(output_buf),
+            None,
             || {
                 let i = next_idx.fetch_add(1, Ordering::Relaxed);
                 (i < n_tiles).then(|| Ok(Cow::Borrowed(&tiles.tiles[i])))

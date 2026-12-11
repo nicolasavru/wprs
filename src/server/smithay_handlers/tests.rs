@@ -6976,8 +6976,10 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
     };
 
     let mut decompressor = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
+    let mut client_cache = filtering::ClientTileCache::new();
     let decode_tiles = |tiles: StreamingCompressedTiles,
-                        decompressor: &mut ShardingDecompressor|
+                        decompressor: &mut ShardingDecompressor,
+                        client_cache: &mut filtering::ClientTileCache|
      -> Vec<u8> {
         let mut wire = Vec::new();
         tiles.framed_write(&mut wire).unwrap();
@@ -6989,7 +6991,13 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
         .unwrap();
         let validated = ValidatedTileStream::new(received.unwrap()).unwrap();
         let mut out = vec![0u8; byte_len];
-        filtering::decompress_and_unfilter_streaming(validated, decompressor, &mut out).unwrap();
+        filtering::decompress_and_unfilter_streaming(
+            validated,
+            decompressor,
+            &mut out,
+            Some(client_cache),
+        )
+        .unwrap();
         out
     };
 
@@ -7018,7 +7026,7 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
     for msg in h.drain_messages() {
         if let SendType::RawBuffer(tiles) = msg {
             let frame_seq = tiles.header.frame_seq;
-            s1_canvas = decode_tiles(tiles, &mut decompressor);
+            s1_canvas = decode_tiles(tiles, &mut decompressor, &mut client_cache);
             in_flight_seqs.push(frame_seq);
         }
     }
@@ -7090,7 +7098,7 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
         match msg {
             SendType::RawBuffer(tiles) => {
                 s1_flushed_seq = Some(tiles.header.frame_seq);
-                s1_canvas = decode_tiles(tiles, &mut decompressor);
+                s1_canvas = decode_tiles(tiles, &mut decompressor, &mut client_cache);
             },
             SendType::Object(Request::Surface(SurfaceRequest {
                 surface,
@@ -7119,7 +7127,7 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
         match msg {
             SendType::RawBuffer(tiles) => {
                 s2_flushed_seq = Some(tiles.header.frame_seq);
-                s2_canvas = decode_tiles(tiles, &mut decompressor);
+                s2_canvas = decode_tiles(tiles, &mut decompressor, &mut client_cache);
             },
             SendType::Object(Request::Surface(SurfaceRequest {
                 surface,
@@ -7572,4 +7580,291 @@ fn test_wprsd_commit_truncated_shm_worker_sigbus_posts_invalid_fd_without_crash(
         )),
         "faulted streaming commit must detach remote surface buffer; got: {msgs:?}"
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_tile_cache_aba_resync_disconnect_and_reconnect_wire() {
+    use std::io::Seek;
+    use std::io::Write;
+    use std::num::NonZeroUsize;
+    use std::os::fd::AsFd;
+
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+
+    use crate::filtering;
+    use crate::filtering::ClientTileCache;
+    use crate::filtering::ValidatedTileStream;
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::SendType;
+    use crate::serialization::TileCacheConfig;
+    use crate::serialization::framing::CompressedTile;
+    use crate::serialization::framing::CompressedTileStream;
+    use crate::serialization::framing::StreamingCompressedTiles;
+    use crate::serialization::framing::TilePayload;
+    use crate::serialization::wayland::SurfaceEvent;
+    use crate::serialization::wayland::SurfaceEventPayload;
+    use crate::sharding_compression::ShardingDecompressor;
+
+    let mut h = AlphaWireHarness::new(true);
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let shm = h.client_data.shm.clone().unwrap();
+
+    let width = 512usize;
+    let height = 256usize;
+    let stride = width * 4;
+    let byte_len = height * stride;
+
+    let make_frame = |seed: u8| -> Vec<u8> {
+        (0..byte_len)
+            .map(|i| {
+                if i % 4 == 3 {
+                    0xFF
+                } else {
+                    seed.wrapping_mul(37).wrapping_add(((i * 13) % 251) as u8)
+                }
+            })
+            .collect()
+    };
+    let frame_a = make_frame(1);
+    let frame_b = make_frame(2);
+
+    let path = std::env::temp_dir().join(format!(
+        "wprs_tile_cache_srv_test_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(&frame_a).unwrap();
+    _ = std::fs::remove_file(&path);
+    let pool = shm.create_pool(file.as_fd(), byte_len as i32, &h.qh, ());
+    let buf = pool.create_buffer(
+        0,
+        width as i32,
+        height as i32,
+        stride as i32,
+        wl_shm::Format::Xrgb8888,
+        &h.qh,
+        (),
+    );
+    let surface = compositor.create_surface(&h.qh, ());
+    let mut decompressor = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
+    let mut client_cache = ClientTileCache::new();
+    let mut canvas = vec![0u8; byte_len];
+
+    let mut decode_rb =
+        |rb: StreamingCompressedTiles, canvas: &mut [u8], cli: &mut ClientTileCache| {
+            let mut wire = Vec::new();
+            rb.framed_write(&mut wire).unwrap();
+            let mut rx_opt = None;
+            CompressedTileStream::read_from_stream(&mut wire.as_slice(), |stream| {
+                rx_opt = Some(stream);
+                Ok(())
+            })
+            .unwrap();
+            let stream = rx_opt.unwrap();
+            let header = stream.header.clone();
+            let tiles: Vec<CompressedTile> = stream
+                .tiles
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            let n_hits = tiles
+                .iter()
+                .filter(|t| matches!(t.payload, TilePayload::CacheHit(_)))
+                .count();
+            let (tx, rx) = crossbeam_channel::unbounded();
+            for t in tiles {
+                tx.send(Ok(t)).unwrap();
+            }
+            drop(tx);
+            let validated = ValidatedTileStream::new(CompressedTileStream {
+                header: header.clone(),
+                tiles: rx,
+            })
+            .unwrap();
+            filtering::decompress_and_unfilter_streaming(
+                validated,
+                &mut decompressor,
+                canvas,
+                Some(cli),
+            )
+            .unwrap();
+            (header, n_hits)
+        };
+
+    let mut commit_frame = |h: &mut AlphaWireHarness, pixels: &[u8]| {
+        file.rewind().unwrap();
+        file.write_all(pixels).unwrap();
+        surface.attach(Some(&buf), 0, 0);
+        surface.damage_buffer(0, 0, width as i32, height as i32);
+        surface.commit();
+        h.roundtrip();
+    };
+
+    // 0. Before `Event::SetTileCacheConfig`, `wprsd` starts with the tile
+    //    cache disabled (`reset_tile_cache = Some(DISABLED)`) so initial
+    //    sync frames never exceed a client's configured budget.
+    commit_frame(&mut h, &frame_b);
+    let sid = h.server_surface_id(&surface);
+    let mut got_pre = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, hits) = decode_rb(rb, &mut canvas, &mut client_cache);
+            h.ack_frame(hdr.frame_seq);
+            got_pre = Some((hdr, hits));
+        }
+    }
+    let (hdr_pre, hits_pre) = got_pre.expect("expected pre-negotiation RawBuffer");
+    assert_eq!(hdr_pre.reset_tile_cache, Some(TileCacheConfig::DISABLED));
+    assert_eq!(hits_pre, 0);
+    assert_eq!(h.state.session_ref().tile_cache.occupied_slots(), 0);
+    assert_eq!(canvas, frame_b);
+
+    // 1. Client negotiates `DEFAULT` -> Frame A emits `reset_tile_cache = Some(DEFAULT)`.
+    let conn_id = h.conn_id;
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DEFAULT)),
+    );
+    commit_frame(&mut h, &frame_a);
+    let mut got_a1 = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, hits) = decode_rb(rb, &mut canvas, &mut client_cache);
+            h.ack_frame(hdr.frame_seq);
+            got_a1 = Some((hdr, hits));
+        }
+    }
+    let (hdr_a1, hits_a1) = got_a1.expect("expected RawBuffer for frame A1");
+    assert_eq!(hdr_a1.reset_tile_cache, Some(TileCacheConfig::DEFAULT));
+    assert_eq!(hits_a1, 0);
+    assert_eq!(canvas, frame_a);
+
+    // 2. Frame B -> Frame A: return-to-A hits 100% of cached tiles!
+    commit_frame(&mut h, &frame_b);
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, _) = decode_rb(rb, &mut canvas, &mut client_cache);
+            assert!(hdr.reset_tile_cache.is_none());
+            h.ack_frame(hdr.frame_seq);
+        }
+    }
+    assert_eq!(canvas, frame_b);
+
+    commit_frame(&mut h, &frame_a);
+    let mut got_a2 = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, hits) = decode_rb(rb, &mut canvas, &mut client_cache);
+            h.ack_frame(hdr.frame_seq);
+            got_a2 = Some((hdr, hits));
+        }
+    }
+    let (hdr_a2, hits_a2) = got_a2.expect("expected RawBuffer for frame A2");
+    assert!(hdr_a2.reset_tile_cache.is_none());
+    assert_eq!(hits_a2, hdr_a2.tile_rects.len());
+    assert_eq!(canvas, frame_a);
+
+    // 3. `BufferResyncRequested` resets server tile cache and sets
+    //    `reset_tile_cache = Some(DEFAULT)` on the next emitted full frame
+    //    (self-healing, 0 CacheHits).
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: sid,
+            payload: SurfaceEventPayload::BufferResyncRequested,
+        })),
+    );
+    assert_eq!(h.state.session_ref().tile_cache.occupied_slots(), 0);
+    commit_frame(&mut h, &frame_b);
+    let mut got_resync = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, hits) = decode_rb(rb, &mut canvas, &mut client_cache);
+            h.ack_frame(hdr.frame_seq);
+            got_resync = Some((hdr, hits));
+        }
+    }
+    let (hdr_resync, hits_resync) = got_resync.expect("expected RawBuffer after resync");
+    assert_eq!(hdr_resync.reset_tile_cache, Some(TileCacheConfig::DEFAULT));
+    assert!(!hdr_resync.incremental);
+    assert_eq!(hits_resync, 0);
+    assert_eq!(canvas, frame_b);
+
+    // 4. `Event::SetTileCacheConfig(DISABLED)` emits an in-band disable reset
+    //    and bypasses tile caching cleanly.
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DISABLED)),
+    );
+    commit_frame(&mut h, &frame_a);
+    let mut got_disabled = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, hits) = decode_rb(rb, &mut canvas, &mut client_cache);
+            h.ack_frame(hdr.frame_seq);
+            got_disabled = Some((hdr, hits));
+        }
+    }
+    let (hdr_dis, hits_dis) = got_disabled.expect("expected RawBuffer after disable");
+    assert_eq!(hdr_dis.reset_tile_cache, Some(TileCacheConfig::DISABLED));
+    assert_eq!(hits_dis, 0);
+    assert_eq!(h.state.session_ref().tile_cache.occupied_slots(), 0);
+    assert_eq!(client_cache.occupied_slots(), 0);
+    assert_eq!(canvas, frame_a);
+
+    // 5. Disconnect drops the active `ClientSession` (and its tile cache);
+    //    reconnect starts conservative (`reset_tile_cache = Some(DISABLED)`)
+    //    until the new client negotiates `SetTileCacheConfig`.
+    h.disconnect_wprsc();
+    assert!(h.state.session.is_none());
+
+    h.connect_wprsc();
+    client_cache.clear();
+    commit_frame(&mut h, &frame_a);
+    let mut got_reconn_sync = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, hits) = decode_rb(rb, &mut canvas, &mut client_cache);
+            h.ack_frame(hdr.frame_seq);
+            got_reconn_sync = Some((hdr, hits));
+        }
+    }
+    let (hdr_reconn_sync, hits_reconn_sync) =
+        got_reconn_sync.expect("expected initial sync RawBuffer on reconnect");
+    assert_eq!(
+        hdr_reconn_sync.reset_tile_cache,
+        Some(TileCacheConfig::DISABLED)
+    );
+    assert_eq!(hits_reconn_sync, 0);
+    assert_eq!(canvas, frame_a);
+
+    let conn_id2 = h.conn_id;
+    h.state.handle_event(
+        conn_id2,
+        RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DEFAULT)),
+    );
+    commit_frame(&mut h, &frame_b);
+    let mut got_reconn = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, hits) = decode_rb(rb, &mut canvas, &mut client_cache);
+            h.ack_frame(hdr.frame_seq);
+            got_reconn = Some((hdr, hits));
+        }
+    }
+    let (hdr_reconn, hits_reconn) = got_reconn.expect("expected RawBuffer after reconnect");
+    assert_eq!(hdr_reconn.reset_tile_cache, Some(TileCacheConfig::DEFAULT));
+    assert_eq!(hits_reconn, 0);
+    assert_eq!(canvas, frame_b);
 }

@@ -75,6 +75,7 @@ use crate::serialization::Event;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::SendType;
+use crate::serialization::TileCacheConfig;
 use crate::serialization::geometry::Point;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
@@ -2206,9 +2207,12 @@ impl WprsServerState {
                 // Clear synced shadow state unconditionally before resolving
                 // the surface so the next application commit transmits a full
                 // frame without triggering an eager retry loop if client
-                // `/dev/shm` is full.
-                self.session_mut()
-                    .clear_synced_buffer(surface_event.surface_id);
+                // `/dev/shm` is full. Also reset the connection-wide tile cache
+                // in band so any client decode failure cannot leave slot state
+                // diverged across subsequent frames.
+                let session = self.session_mut();
+                session.clear_synced_buffer(surface_event.surface_id);
+                session.tile_cache.reset_for_peer();
                 return Ok(());
             },
             SurfaceEventPayload::PreferredFractionalScale(scale120) => {
@@ -2377,6 +2381,17 @@ impl WprsServerState {
     }
 
     #[instrument(skip(self), level = "debug")]
+    fn handle_set_tile_cache_config(&mut self, config: TileCacheConfig) -> Result<()> {
+        let clamped = config.clamped();
+        info!("Client set tile cache config: {clamped:?} (requested {config:?}).");
+        let cache = &mut self.session_mut().tile_cache;
+        if clamped != cache.config() {
+            cache.reconfigure(clamped);
+        }
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug")]
     pub fn handle_event(&mut self, conn_id: u64, event: RecvType<Event>) {
         match event {
             RecvType::Connected => {
@@ -2448,6 +2463,9 @@ impl WprsServerState {
             RecvType::Object(Event::SessionLocked(locked)) => self.handle_session_locked(locked),
             RecvType::Object(Event::SetCompressionMode(mode)) => {
                 self.handle_set_compression_mode(mode)
+            },
+            RecvType::Object(Event::SetTileCacheConfig(config)) => {
+                self.handle_set_tile_cache_config(config)
             },
             RecvType::RawBuffer(_) => unreachable!(),
         }

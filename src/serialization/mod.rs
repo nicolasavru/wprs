@@ -75,6 +75,7 @@ pub use framing::JpegSubsamp;
 use framing::ObjectCompressor;
 use framing::ObjectDecompressor;
 use framing::StreamingCompressedTiles;
+pub use framing::TileCacheConfig;
 
 #[derive(Archive, Deserialize, Serialize, Debug, Copy, Clone, Hash, Eq, PartialEq)]
 pub struct ClientId(pub u64);
@@ -148,6 +149,7 @@ pub enum Event {
     },
     SessionLocked(bool),
     SetCompressionMode(CompressionMode),
+    SetTileCacheConfig(TileCacheConfig),
 }
 
 const CHANNEL_SIZE: usize = 1024;

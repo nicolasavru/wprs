@@ -38,6 +38,7 @@ mod decode;
 mod encode;
 mod phase_a;
 mod scroll;
+mod tile_cache;
 
 thread_local! {
     static TEST_CODEC: RefCell<Option<(ShardingCompressor, ShardingDecompressor)>> =
@@ -61,6 +62,84 @@ pub(super) fn test_vec(n: usize) -> Vec<u8> {
     (0..n)
         .map(|i| (i.wrapping_mul(37).wrapping_add(i / 17) & 0xFF) as u8)
         .collect()
+}
+
+pub(super) fn make_textured_document(
+    width: usize,
+    doc_h: usize,
+    stride: usize,
+    format: BufferFormat,
+) -> Vec<u8> {
+    let mut doc = vec![0xAAu8; doc_h * stride];
+    for y in 0..doc_h {
+        let line_id = y / 18;
+        let row_in_line = y % 18;
+        for x in 0..width {
+            let off = y * stride + x * 4;
+            let bg_luma = if (line_id % 5) == 0 { 244u8 } else { 250u8 };
+            let is_glyph = (3..=14).contains(&row_in_line)
+                && x >= 24
+                && x < width.saturating_sub(24)
+                && ((x.wrapping_mul(31) ^ y.wrapping_mul(17) ^ line_id.wrapping_mul(131)) % 7) < 2;
+            let (b, g, r) = if is_glyph {
+                (
+                    ((line_id * 29 + x * 3) & 0x7F) as u8,
+                    ((line_id * 17 + y * 5) & 0x7F) as u8,
+                    ((line_id * 43 + x * 7) & 0x7F) as u8,
+                )
+            } else {
+                (bg_luma, bg_luma.wrapping_sub(2), bg_luma.wrapping_sub(4))
+            };
+            let a = if format == BufferFormat::Xrgb8888 {
+                // Deliberately non-0xFF X-byte to verify Xrgb8888 ignores byte 3.
+                ((x.wrapping_mul(13) ^ y.wrapping_mul(7)) & 0xFF) as u8
+            } else {
+                180u8.wrapping_add(((line_id * 11 + x / 16) & 0x3F) as u8)
+            };
+            doc[off] = b;
+            doc[off + 1] = g;
+            doc[off + 2] = r;
+            doc[off + 3] = a;
+        }
+    }
+    doc
+}
+
+pub(super) fn assert_canvas_matches_frame(
+    canvas: &[u8],
+    expected: &[u8],
+    metadata: BufferMetadata,
+    pad_sentinel: u8,
+) {
+    let w = metadata.width as usize;
+    let h = metadata.height as usize;
+    let stride = metadata.stride as usize;
+    let vis = w * 4;
+    for y in 0..h {
+        let row = y * stride;
+        for x in 0..w {
+            let off = row + x * 4;
+            let exp_a = if metadata.format == BufferFormat::Xrgb8888 {
+                0xFF
+            } else {
+                expected[off + 3]
+            };
+            assert_eq!(
+                &canvas[off..off + 4],
+                &[expected[off], expected[off + 1], expected[off + 2], exp_a],
+                "Pixel mismatch at ({x}, {y}) format={:?}.",
+                metadata.format
+            );
+        }
+        if stride > vis {
+            assert!(
+                canvas[row + vis..row + stride]
+                    .iter()
+                    .all(|&b| b == pad_sentinel),
+                "Stride padding modified on row {y}."
+            );
+        }
+    }
 }
 
 pub(super) fn assert_decodes_at_both_alignments(
@@ -304,11 +383,11 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
         assert_eq!(a_inv, alp1_s, "[{tier_name}] alpha up inv tw={tw}");
 
         // Unpack BGR3 -> BGRA (constant alpha and varying alpha, both alignments)
-        let mut dst_buf = vec![Vec4u8(0xAA, 0xAA, 0xAA, 0xAA); tw + 16];
+        let mut dst_buf = vec![MaybeUninit::<Vec4u8>::uninit(); tw + 16];
         let aligned_off = ((64 - (dst_buf.as_ptr() as usize & 63)) & 63) / 4;
         for (stream, off) in [(true, aligned_off), (false, aligned_off + 1)] {
             let dst = &mut dst_buf[off..off + tw];
-            dst.fill(Vec4u8(0, 0, 0, 0));
+            dst.fill(MaybeUninit::new(Vec4u8(0, 0, 0, 0)));
             // SAFETY: `aligned_off` aligns `dst` to 64 bytes >= `STREAM_ALIGN`.
             unsafe {
                 if stream && K::STREAM_ALIGN > 1 {
@@ -317,14 +396,16 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
                     kernel.subgreen_bgr3_to_bgra::<false, false>(&bgr0_a, &alp0_a, 0, dst);
                 }
             }
+            // SAFETY: `subgreen_bgr3_to_bgra` initialized all `tw` pixels of `dst`.
+            let dst_init = unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<Vec4u8>(), tw) };
             assert_eq!(
-                dst,
+                dst_init,
                 &raw0[..],
                 "[{tier_name}] unpack varying alpha tw={tw} stream={stream}"
             );
 
             for ca in [0x00u8, 0x7E, 0xFF] {
-                dst.fill(Vec4u8(0, 0, 0, 0));
+                dst.fill(MaybeUninit::new(Vec4u8(0, 0, 0, 0)));
                 // SAFETY: `aligned_off` aligns `dst` to 64 bytes >= `STREAM_ALIGN`.
                 unsafe {
                     if stream && K::STREAM_ALIGN > 1 {
@@ -333,7 +414,10 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
                         kernel.subgreen_bgr3_to_bgra::<false, true>(&bgr0_a, &[], ca, dst);
                     }
                 }
-                for (got, exp) in dst.iter().zip(&raw0) {
+                // SAFETY: `subgreen_bgr3_to_bgra` initialized all `tw` pixels of `dst`.
+                let dst_init =
+                    unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<Vec4u8>(), tw) };
+                for (got, exp) in dst_init.iter().zip(&raw0) {
                     assert_eq!(
                         *got,
                         Vec4u8(exp.0, exp.1, exp.2, ca),
@@ -352,10 +436,23 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
                     kernel.splat_row::<false>(dst, px);
                 }
             }
+            // SAFETY: `splat_row` initialized all `tw` pixels of `dst`.
+            let dst_init = unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<Vec4u8>(), tw) };
             assert!(
-                dst.iter().all(|&p| p == px),
+                dst_init.iter().all(|&p| p == px),
                 "[{tier_name}] splat_row tw={tw}"
             );
+
+            // Streaming row copy (`tw % 16 == 0` and aligned `dst`)
+            if stream && tw.is_multiple_of(16) {
+                dst.fill(MaybeUninit::new(Vec4u8(0, 0, 0, 0)));
+                // SAFETY: `aligned_off` aligns `dst` to 64 bytes >= `STREAM_ALIGN` and `tw % 16 == 0`.
+                unsafe { kernel.copy_row_stream(&raw0, dst) };
+                // SAFETY: `copy_row_stream` initialized all `tw` pixels of `dst`.
+                let dst_init =
+                    unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<Vec4u8>(), tw) };
+                assert_eq!(dst_init, &raw0[..], "[{tier_name}] copy_row_stream tw={tw}");
+            }
         }
         kernel.fence_stream();
 
@@ -565,6 +662,7 @@ fn filter_and_compress_with_tier(
         metadata,
         mode,
         None,
+        None,
         compressor,
         |streaming| {
             streaming_opt = Some(streaming);
@@ -606,8 +704,10 @@ fn decompress_and_unfilter_with_tier(
             decompressor,
             tiles.metadata,
             byte_len,
+            None,
             &tiles.tile_rects,
-            output_buf,
+            Some(output_buf),
+            None,
             || {
                 let i = next_idx.fetch_add(1, Ordering::Relaxed);
                 (i < n_tiles).then(|| Ok(Cow::Borrowed(&tiles.tiles[i])))
@@ -801,6 +901,7 @@ fn test_cross_tier_encode_decode_and_shadow_diff_parity() {
                 &mut shadow,
                 None,
                 FrameHints::default(),
+                None,
                 compressor,
                 |s| streaming = Some(s),
             )

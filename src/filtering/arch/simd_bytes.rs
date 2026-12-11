@@ -18,6 +18,8 @@
 //! Only genuinely lane-agnostic elementwise loops live here; byte-shuffle,
 //! prefix-sum, and SAD kernels stay hand-written per architecture.
 
+use std::mem::MaybeUninit;
+
 use crate::buffer_pointer::BufferPointer;
 use crate::vec4u8::Vec4u8;
 
@@ -224,7 +226,7 @@ pub(super) unsafe fn is_constant_plane<V: SimdBytes>(data: &[u8]) -> Option<u8> 
 /// `true`, `dst.as_mut_ptr()` must be aligned to `V::BYTES`.
 #[inline(always)]
 pub(super) unsafe fn splat_row<V: SimdBytes, const STREAM: bool>(
-    dst: &mut [Vec4u8],
+    dst: &mut [MaybeUninit<Vec4u8>],
     pixel: Vec4u8,
 ) {
     let lim = dst.len() & !(V::PIXELS - 1);
@@ -247,7 +249,62 @@ pub(super) unsafe fn splat_row<V: SimdBytes, const STREAM: bool>(
             x += V::PIXELS;
         }
     }
-    dst[lim..].fill(pixel);
+    dst[lim..].fill(MaybeUninit::new(pixel));
+}
+
+/// Shared non-temporal streaming row copy (`64 B` per loop iteration).
+///
+/// # Safety
+/// Caller must run under `V`'s required target features and guarantee
+/// `src.len() == dst.len()`, `dst.len() % 16 == 0`, and `dst.as_mut_ptr()` is
+/// aligned to `V::BYTES`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(super) unsafe fn copy_row_stream<V: SimdBytes>(
+    src: &[Vec4u8],
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let n = src.len();
+    assert_eq!(dst.len(), n);
+    assert!(n.is_multiple_of(16));
+    assert!((dst.as_mut_ptr() as usize).is_multiple_of(V::BYTES));
+    let src_p = src.as_ptr().cast::<u8>();
+    let mut dst_p = dst.as_mut_ptr().cast::<u8>();
+    let byte_len = n * 4;
+    let mut off = 0usize;
+    // SAFETY: Asserted `src.len() == dst.len() == n`, `n % 16 == 0`
+    // (`byte_len % 64 == 0`), `dst` aligned to `V::BYTES`, and caller runs
+    // under `V`'s required target features. `SimdBytes` guarantees `V::BYTES`
+    // is 16, 32, or 64.
+    unsafe {
+        while off < byte_len {
+            match V::BYTES {
+                64 => {
+                    let v0 = V::loadu(src_p.add(off));
+                    v0.store_stream(dst_p);
+                },
+                32 => {
+                    let v0 = V::loadu(src_p.add(off));
+                    let v1 = V::loadu(src_p.add(off + 32));
+                    v0.store_stream(dst_p);
+                    v1.store_stream(dst_p.add(32));
+                },
+                16 => {
+                    let v0 = V::loadu(src_p.add(off));
+                    let v1 = V::loadu(src_p.add(off + 16));
+                    let v2 = V::loadu(src_p.add(off + 32));
+                    let v3 = V::loadu(src_p.add(off + 48));
+                    v0.store_stream(dst_p);
+                    v1.store_stream(dst_p.add(16));
+                    v2.store_stream(dst_p.add(32));
+                    v3.store_stream(dst_p.add(48));
+                },
+                _ => unreachable!("SimdBytes::BYTES must be 16, 32, or 64"),
+            }
+            dst_p = dst_p.add(64);
+            off += 64;
+        }
+    }
 }
 
 /// Shared TOCTOU-safe row diff and shadow update.

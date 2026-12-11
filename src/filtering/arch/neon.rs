@@ -49,6 +49,8 @@ use std::arch::aarch64::vst1q_u8;
 use std::arch::aarch64::vst3q_u8;
 use std::arch::aarch64::vst4q_u8;
 use std::arch::aarch64::vsubq_u8;
+use std::mem::MaybeUninit;
+use std::ptr;
 
 use super::UnsafeWithRowKernel;
 use super::WithRowKernel;
@@ -81,9 +83,18 @@ impl RowDiffKernel for Kernel {
     const STREAM_ALIGN: usize = 1;
 
     #[inline(always)]
-    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [Vec4u8], pixel: Vec4u8) {
+    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8) {
         // SAFETY: NEON is architecturally mandatory on AArch64.
         unsafe { simd_bytes::splat_row::<NeonBytes, STREAM>(dst, pixel) };
+    }
+
+    #[inline(always)]
+    unsafe fn copy_row_stream(self, src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
+        assert_eq!(src.len(), dst.len());
+        // SAFETY: `src` and `dst` have equal lengths and cannot overlap.
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<Vec4u8>(), src.len());
+        }
     }
 
     #[inline(always)]
@@ -356,7 +367,7 @@ impl AosKernel for Kernel {
         src_bgr: &[u8],
         alpha_row: &[u8],
         const_alpha: u8,
-        dst: &mut [Vec4u8],
+        dst: &mut [MaybeUninit<Vec4u8>],
     ) {
         let tw = dst.len();
         assert_eq!(src_bgr.len(), tw * 3);
@@ -392,12 +403,12 @@ impl AosKernel for Kernel {
             } else {
                 alpha_row[i]
             };
-            *out = Vec4u8(
+            out.write(Vec4u8(
                 src_bgr[s].wrapping_add(g),
                 g,
                 src_bgr[s + 2].wrapping_add(g),
                 a,
-            );
+            ));
         }
     }
 

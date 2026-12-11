@@ -27,6 +27,14 @@ fn test_wprsc_config_compression_cli_and_ron() {
         default_cfg.resolved_compression_mode(),
         CompressionMode::Lossless
     );
+    assert_eq!(
+        default_cfg.resolved_tile_cache_l2(),
+        TileCacheConfig::DEFAULT
+    );
+    assert_eq!(
+        default_cfg.tile_cache_l1_mib.bytes(),
+        wprs::serialization::framing::DEFAULT_TILE_CACHE_L1_BYTES
+    );
 
     // `--print-default-config-and-exit` output must roundtrip through `OptionalWprscConfig`.
     let printed =
@@ -97,6 +105,47 @@ fn test_wprsc_config_compression_cli_and_ron() {
         OptionalWprscConfig::args_parser()
             .to_options()
             .run_inner(&["--jpeg-quality", "101"][..])
+            .is_err()
+    );
+
+    // Tile cache RON and CLI overrides (`0` disables tier, out-of-range fails).
+    let tc_ron = "(tile_cache_l1_mib: 0, tile_cache_l2_mib: 128)";
+    let tc_opt: OptionalWprscConfig = Options::default()
+        .with_default_extension(Extensions::IMPLICIT_SOME)
+        .from_str(tc_ron)
+        .unwrap();
+    let mut tc_cfg = WprscConfig::default();
+    tc_opt.apply_to(&mut tc_cfg);
+    assert_eq!(tc_cfg.tile_cache_l1_mib.bytes(), 0);
+    assert_eq!(
+        tc_cfg.resolved_tile_cache_l2(),
+        TileCacheConfig::from_l2_bytes(128 * 1024 * 1024)
+    );
+
+    let tc_cli = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--tile-cache-l1-mib", "512", "--tile-cache-l2-mib", "0"][..])
+        .unwrap();
+    let mut tc_cli_cfg = WprscConfig::default();
+    tc_cli.apply_to(&mut tc_cli_cfg);
+    assert_eq!(tc_cli_cfg.tile_cache_l1_mib.bytes(), 512 * 1024 * 1024);
+    assert_eq!(
+        tc_cli_cfg.resolved_tile_cache_l2(),
+        TileCacheConfig::DISABLED
+    );
+
+    for bad_ron in ["(tile_cache_l1_mib: 4097)", "(tile_cache_l2_mib: 1025)"] {
+        assert!(
+            Options::default()
+                .with_default_extension(Extensions::IMPLICIT_SOME)
+                .from_str::<OptionalWprscConfig>(bad_ron)
+                .is_err()
+        );
+    }
+    assert!(
+        OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(&["--tile-cache-l2-mib", "1025"][..])
             .is_err()
     );
 }
