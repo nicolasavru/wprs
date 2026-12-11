@@ -139,6 +139,13 @@ impl<P> ClientIdleInhibitState<P> {
         }
     }
 
+    /// Drops every materialized host proxy in deterministic `(client, surface)`
+    /// order and forgets all desired surfaces (used on transport disconnect).
+    pub(crate) fn clear(&mut self) {
+        self.clear_all_proxies();
+        self.surfaces.clear();
+    }
+
     /// Removes `surface` from desired state and immediately drops any host
     /// proxy (used on surface destruction before `wl_surface.destroy`).
     pub(crate) fn remove_surface(&mut self, surface: ClientSurface) -> bool {

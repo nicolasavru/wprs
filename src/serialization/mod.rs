@@ -1136,7 +1136,7 @@ struct ConnectionSlot<T> {
 }
 
 impl<T> ConnectionSlot<T> {
-    fn new_server() -> Arc<Self> {
+    fn new_disconnected() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(ConnectionState {
                 next_conn_id: 0,
@@ -1147,6 +1147,10 @@ impl<T> ConnectionSlot<T> {
             pacing_delays: Arc::new(FramePacingDelays::default()),
             recv_timestamps: Arc::new(FrameRecvTimestamps::default()),
         })
+    }
+
+    fn new_server() -> Arc<Self> {
+        Self::new_disconnected()
     }
 
     fn new_client(sender: PrioritySender<T>, stream: Option<UnixStream>) -> Arc<Self> {
@@ -2917,6 +2921,16 @@ where
                 coordinator_thread: Some(coordinator_thread),
             }),
         })
+    }
+
+    /// Creates a placeholder disconnected client `Serializer` whose writer
+    /// drops outbound messages until replaced with a live connection.
+    pub fn new_disconnected_client() -> Self {
+        Self {
+            read_handle: None,
+            slot: ConnectionSlot::new_disconnected(),
+            server_shutdown: None,
+        }
     }
 
     pub fn new_client<P: AsRef<Path>>(sock_path: P) -> Result<Self> {
