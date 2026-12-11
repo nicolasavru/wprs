@@ -28,8 +28,12 @@ mod tablet;
 mod text_input;
 mod xdg_shell;
 
+use crate::client::RemoteSurface;
 use crate::client::WprsClientState;
 use crate::client::subsurface;
+use crate::fallible_entry::FallibleEntryExt;
+use crate::filtering;
+use crate::filtering::ValidatedTileStream;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
 use crate::serialization::ClientId;
@@ -37,7 +41,7 @@ use crate::serialization::Event;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::SendType;
-use crate::serialization::wayland::UncompressedBufferData;
+use crate::serialization::framing::CompressedTileStream;
 
 impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
@@ -67,11 +71,49 @@ impl WprsClientState {
     }
 
     #[instrument(skip_all, level = "debug")]
-    fn handle_buffer(&mut self, frame_seq: u64, buffer: Vec<u8>) -> Result<()> {
-        self.buffer_cache = Some(UncompressedBufferData(buffer.into()));
+    fn handle_buffer(&mut self, buffer_stream: CompressedTileStream) -> Result<()> {
+        let client_id = buffer_stream.header.client;
+        let surface_id = buffer_stream.header.surface;
+        let frame_seq = buffer_stream.header.frame_seq;
+        let decode_res = (|| -> Result<()> {
+            let validated = ValidatedTileStream::new(buffer_stream).location(loc!())?;
+            let metadata = validated.metadata();
+
+            let client = self.remote_display.client(&client_id);
+            let remote_surface = client
+                .surfaces
+                .entry(surface_id)
+                .or_insert_with_result(|| {
+                    RemoteSurface::new(
+                        client.id,
+                        surface_id,
+                        &self.globals.compositor_state,
+                        self.globals.fractional_scale_manager(),
+                        &self.qh,
+                        &mut self.object_bimap,
+                    )
+                })
+                .location(loc!())?;
+
+            let canvas = remote_surface
+                .prepare_buffer(metadata, &mut self.pool)
+                .location(loc!())?;
+            filtering::decompress_and_unfilter_streaming(validated, &mut self.decompressor, canvas)
+                .location(loc!())
+        })();
+
         self.serializer
             .writer()
             .send(SendType::Object(Event::FrameAck { seq: frame_seq }));
+
+        if let Err(err) = decode_res {
+            if let Some(client) = self.remote_display.clients.get_mut(&client_id)
+                && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
+            {
+                remote_surface.drop_buffer();
+            }
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -113,7 +155,7 @@ impl WprsClientState {
             },
             RecvType::Object(Request::Capabilities(caps)) => self.handle_capabilities(caps),
             RecvType::Object(Request::HeartbeatAck { seq: _ }) => Ok(()),
-            RecvType::RawBuffer { frame_seq, data } => self.handle_buffer(frame_seq, data),
+            RecvType::RawBuffer(buffer) => self.handle_buffer(buffer),
         }
         .log_and_ignore(loc!())
         // TODO: maybe send errors back to the server.

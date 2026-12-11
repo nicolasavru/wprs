@@ -639,14 +639,11 @@ fn test_single_pixel_buffer_to_bgra8_and_wire_roundtrip() {
     }
 
     let assignments = [
-        BufferAssignment::New(Buffer {
-            metadata: BufferMetadata {
-                width: 320,
-                height: 240,
-                stride: 320 * 4,
-                format: BufferFormat::Argb8888,
-            },
-            data: BufferData::External,
+        BufferAssignment::New(BufferMetadata {
+            width: 320,
+            height: 240,
+            stride: 320 * 4,
+            format: BufferFormat::Argb8888,
         }),
         BufferAssignment::SinglePixel(SinglePixelBuffer {
             r: 0x1111_1111,

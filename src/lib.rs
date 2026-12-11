@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub mod arc_slice;
 pub mod args;
 pub mod buffer_pointer;
 pub mod client;
@@ -29,7 +28,6 @@ pub mod selection;
 pub mod serialization;
 pub mod server;
 pub mod sharding_compression;
-pub mod simd;
 pub mod utils;
 pub mod vec4u8;
 pub mod xwayland_xdg_shell;

@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::Condvar;
@@ -96,9 +97,8 @@ use smithay_client_toolkit::shm::slot::SlotPool;
 use crate::client_utils::FrameDamage;
 use crate::client_utils::HostRegistryTeardown;
 use crate::client_utils::SeatObject;
-use crate::filtering;
-use crate::pipe_pump::PipePump;
 use crate::constants;
+use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
 use crate::selection;
@@ -114,9 +114,7 @@ use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
 use crate::serialization::geometry::Point;
-use crate::serialization::wayland::Buffer;
 use crate::serialization::wayland::BufferAssignment;
-use crate::serialization::wayland::BufferData;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::ClientSurface;
@@ -147,12 +145,11 @@ use crate::serialization::wayland::SurfaceEventPayload;
 use crate::serialization::wayland::TextInputEvent;
 use crate::serialization::wayland::ToplevelDragAttach;
 use crate::serialization::wayland::TouchEvent;
-use crate::serialization::wayland::UncompressedBufferData;
 use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::wayland::normalize_alpha_multiplier;
 use crate::serialization::wayland::normalize_blur_region;
-use crate::vec4u8::Vec4u8s;
+use crate::sharding_compression::ShardingDecompressor;
 
 mod alpha_modifier;
 mod background_effect;
@@ -1318,7 +1315,7 @@ pub struct WprsClientState {
     pub object_bimap: ObjectBimap,
 
     title_prefix: String,
-    buffer_cache: Option<UncompressedBufferData>,
+    decompressor: ShardingDecompressor,
     pub(crate) heartbeat: ClientHeartbeatState,
     timed_out: bool,
     session_locked: bool,
@@ -1370,7 +1367,8 @@ impl WprsClientState {
             remote_display: RemoteDisplay::new(),
             object_bimap: BiMap::new(),
             title_prefix: options.title_prefix,
-            buffer_cache: None,
+            decompressor: ShardingDecompressor::new(NonZeroUsize::new(8).unwrap())
+                .location(loc!())?,
             heartbeat: ClientHeartbeatState::new(
                 constants::STALE_INPUT_THRESHOLD,
                 constants::STALL_TIMEOUT,
@@ -3337,65 +3335,58 @@ impl SinglePixelSurfaceBuffer {
     }
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum RemoteBufferState {
+    Prepared,
+    Dirty,
+    Clean,
+}
+
 #[derive(Debug)]
 pub struct RemoteBuffer {
     pub metadata: BufferMetadata,
-    pub data: Vec4u8s,
     pub active_buffer: SlotBuffer,
-    pub dirty: bool,
+    pub state: RemoteBufferState,
 }
 
 impl RemoteBuffer {
-    #[allow(clippy::missing_panics_doc)]
-    pub fn new(buffer_msg: Buffer, pool: &mut SlotPool) -> Result<Self> {
-        buffer_msg.metadata.validate().location(loc!())?;
+    pub fn new(metadata: BufferMetadata, pool: &mut SlotPool) -> Result<Self> {
+        metadata.validate().location(loc!())?;
         let active_buffer = pool
             .create_buffer(
-                buffer_msg.metadata.width,
-                buffer_msg.metadata.height,
-                buffer_msg.metadata.stride,
-                buffer_msg.metadata.format.into_sctk(),
+                metadata.width,
+                metadata.height,
+                metadata.stride,
+                metadata.format.into_sctk(),
             )
             .location(loc!())?
             .0;
 
-        let data = buffer_msg.data.into_uncompressed().unwrap().0;
         Ok(Self {
-            metadata: buffer_msg.metadata,
-            data,
+            metadata,
             active_buffer,
-            dirty: true,
+            state: RemoteBufferState::Prepared,
         })
     }
 
-    fn update_data(&mut self, buffer: Buffer) {
-        self.data = buffer.data.into_uncompressed().unwrap().0;
-        self.dirty = true;
-    }
-
     #[instrument(skip_all, level = "debug")]
-    fn write_data(&mut self, pool: &mut SlotPool) -> Result<()> {
-        let canvas = match pool.canvas(&self.active_buffer) {
-            Some(canvas) => canvas,
-            None => {
-                // This should be rare, but if the compositor has not
-                // released the previous_button_state buffer, we need
-                // double-buffering.
-                debug!("creating new buffer");
-                self.active_buffer = pool
-                    .create_buffer(
-                        self.metadata.width,
-                        self.metadata.height,
-                        self.metadata.stride,
-                        self.metadata.format.into_sctk(),
-                    )
-                    .location(loc!())?
-                    .0;
-                pool.canvas(&self.active_buffer).location(loc!())?
-            },
-        };
-        filtering::unfilter(&self.data, canvas);
-        Ok(())
+    fn canvas<'a>(&mut self, pool: &'a mut SlotPool) -> Result<&'a mut [u8]> {
+        if pool.canvas(&self.active_buffer).is_some() {
+            return pool.canvas(&self.active_buffer).location(loc!());
+        }
+        // This should be rare, but if the compositor has not released the
+        // previous buffer, allocate a fresh double-buffered slot.
+        debug!("creating new buffer");
+        let (active_buffer, canvas) = pool
+            .create_buffer(
+                self.metadata.width,
+                self.metadata.height,
+                self.metadata.stride,
+                self.metadata.format.into_sctk(),
+            )
+            .location(loc!())?;
+        self.active_buffer = active_buffer;
+        Ok(canvas)
     }
 }
 
@@ -3663,7 +3654,9 @@ impl RemoteSurface {
     }
 
     pub(crate) fn has_dirty_buffer(&self) -> bool {
-        self.buffer.as_ref().is_some_and(|buffer| buffer.dirty)
+        self.buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.state == RemoteBufferState::Dirty)
             || self
                 .single_pixel_buffer
                 .as_ref()
@@ -3689,42 +3682,29 @@ impl RemoteSurface {
         self.pending_buffer_delta = None;
     }
 
-    pub fn write_data(&mut self, pool: &mut SlotPool) -> Result<()> {
-        if let Some(buffer) = &mut self.buffer {
-            buffer.write_data(pool).location(loc!())?;
-        }
-        Ok(())
+    pub(crate) fn drop_buffer(&mut self) {
+        self.buffer = None;
     }
 
     #[instrument(skip(self, pool), level = "debug")]
-    fn set_buffer(&mut self, new_buffer: Buffer, pool: &mut SlotPool) -> Result<()> {
+    pub(crate) fn prepare_buffer<'a>(
+        &mut self,
+        metadata: BufferMetadata,
+        pool: &'a mut SlotPool,
+    ) -> Result<&'a mut [u8]> {
+        metadata.validate().location(loc!())?;
         let buffer = match &mut self.buffer {
-            // Surface was previously committed.
-            Some(buffer) => {
-                // Only buffer data was updated, we can reuse the buffer.
-                if buffer.metadata == new_buffer.metadata {
-                    buffer.update_data(new_buffer);
-                    buffer
-                } else {
-                    // Buffer was resized or format changed, need to
-                    // create a new one.
-                    self.frame_damage = FrameDamage::Full;
-                    *buffer = RemoteBuffer::new(new_buffer, pool).location(loc!())?;
-                    buffer
-                }
+            Some(buffer) if buffer.metadata == metadata => {
+                buffer.state = RemoteBufferState::Prepared;
+                buffer
             },
-            // First commit for surface with a buffer.
-            None => {
+            _ => {
                 self.frame_damage = FrameDamage::Full;
-                self.buffer = Some(RemoteBuffer::new(new_buffer, pool).location(loc!())?);
-                self.buffer.as_mut().unwrap() // we just set this to Some
+                self.buffer = Some(RemoteBuffer::new(metadata, pool).location(loc!())?);
+                self.buffer.as_mut().unwrap()
             },
         };
-
-        if buffer.dirty {
-            buffer.write_data(pool).location(loc!())?;
-        }
-        Ok(())
+        buffer.canvas(pool).location(loc!())
     }
 
     #[instrument(skip(self), level = "debug")]
@@ -3825,34 +3805,26 @@ impl RemoteSurface {
     pub fn apply_buffer(
         &mut self,
         new_buffer: Option<BufferAssignment>,
-        buffer_cache: &mut Option<UncompressedBufferData>,
         single_pixel_manager: Option<&WpSinglePixelBufferManagerV1>,
         qh: &QueueHandle<WprsClientState>,
         pool: &mut SlotPool,
     ) -> Result<Option<bool>> {
         match new_buffer {
-            Some(BufferAssignment::New(mut new_buffer)) => {
-                if !new_buffer.data.is_external() {
+            Some(BufferAssignment::New(metadata)) => {
+                let Some(buffer) = &mut self.buffer else {
                     return Err(anyhow!(
-                        "Received buffer from surface state.  This means that somehow the buffer is being sent with the commit message, instead of inside the buffer message."
+                        "Received buffer commit without decoded buffer data. This can happen if wprsc reattaches between wprsd sending a buffer message and a commit message."
+                    ));
+                };
+                if buffer.metadata != metadata || buffer.state != RemoteBufferState::Prepared {
+                    return Err(anyhow!(
+                        "Received buffer commit with mismatched or unprepared buffer metadata: expected {:?} (state {:?}), got {:?}",
+                        buffer.metadata,
+                        buffer.state,
+                        metadata
                     ));
                 }
-
-                if let Some(buffer_data) = buffer_cache.take() {
-                    new_buffer.data = BufferData::Uncompressed(buffer_data);
-                }
-                // else use the data in new_buffer as the buffer is data is
-                // still sent inline on connection.
-
-                if new_buffer.data.is_external() {
-                    // TODO: do we want to log a warning and let the rest of the
-                    // commit work? Unclear that it matters.
-                    return Err(anyhow!(
-                        "Received buffer commit with empty data. This can happen if wprsc reattaches between wprsd sending a buffer message and a commit message."
-                    ));
-                }
-
-                self.set_buffer(new_buffer, pool).location(loc!())?;
+                buffer.state = RemoteBufferState::Dirty;
                 self.single_pixel_buffer = None;
                 Ok(None)
             },
@@ -3885,7 +3857,7 @@ impl RemoteSurface {
             .filter(|delta| delta.x != 0 || delta.y != 0);
         let use_surface_offset = wl_surface.version() >= 5;
         let attached = if let Some(buffer) = &mut self.buffer
-            && buffer.dirty
+            && buffer.state == RemoteBufferState::Dirty
         {
             if let Some(delta) = (!use_surface_offset).then_some(buffer_delta).flatten() {
                 buffer.active_buffer.activate().context(
@@ -3900,7 +3872,7 @@ impl RemoteSurface {
                 )?;
             }
             self.frame_damage.apply_and_clear(wl_surface);
-            buffer.dirty = false;
+            buffer.state = RemoteBufferState::Clean;
             true
         } else if let Some(spb_buf) = &mut self.single_pixel_buffer
             && spb_buf.dirty

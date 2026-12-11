@@ -103,3 +103,659 @@ fn test_u64_framed_roundtrip_and_short_read() {
     }
     assert!(u64::framed_read(&mut [0u8; 7].as_slice()).is_err());
 }
+
+#[test]
+fn test_tile_rect_bounds_and_overlap() {
+    let r = TileRect {
+        x: 10,
+        y: 20,
+        w: 256,
+        h: 256,
+    };
+    assert_eq!(r.checked_pixels().unwrap(), TILE_PIXELS);
+    assert_eq!(r.validate_in_bounds(266, 276).unwrap(), TILE_PIXELS);
+    assert!(r.validate_in_bounds(265, 276).is_err());
+    assert!(r.validate_in_bounds(266, 275).is_err());
+
+    // Empty, oversized (> TILE_PIXELS), and u32::MAX overflow rects.
+    for bad in [
+        TileRect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 10,
+        },
+        TileRect {
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 0,
+        },
+        TileRect {
+            x: 0,
+            y: 0,
+            w: 257,
+            h: 256,
+        },
+        TileRect {
+            x: u32::MAX,
+            y: 0,
+            w: 1,
+            h: 1,
+        },
+        TileRect {
+            x: 0,
+            y: u32::MAX,
+            w: 1,
+            h: 1,
+        },
+    ] {
+        assert!(bad.validate_in_bounds(1000, 1000).is_err());
+    }
+
+    // Adjacent tiles do not overlap; overlapping tiles do.
+    let a = TileRect {
+        x: 0,
+        y: 0,
+        w: 10,
+        h: 10,
+    };
+    assert!(!a.overlaps(TileRect {
+        x: 10,
+        y: 0,
+        w: 10,
+        h: 10,
+    }));
+    assert!(!a.overlaps(TileRect {
+        x: 0,
+        y: 10,
+        w: 10,
+        h: 10,
+    }));
+    assert!(a.overlaps(TileRect {
+        x: 9,
+        y: 9,
+        w: 10,
+        h: 10,
+    }));
+    assert!(a.overlaps(a));
+}
+
+#[test]
+fn test_raw_buffer_header_and_tile_payload_framing() {
+    for format in [BufferFormat::Argb8888, BufferFormat::Xrgb8888] {
+        for (height, bands) in [
+            (480, None),
+            (480, Some(vec![])),
+            (
+                480,
+                Some(vec![RowBand { y0: 4, y1: 20 }, RowBand { y0: 50, y1: 100 }]),
+            ),
+            // Exact `n_bands == height as usize` boundary (`2 == 2`).
+            (
+                2,
+                Some(vec![RowBand { y0: 0, y1: 1 }, RowBand { y0: 1, y1: 2 }]),
+            ),
+        ] {
+            let hdr = RawBufferHeader {
+                frame_seq: 123_456,
+                client: ClientId(42),
+                surface: WlSurfaceId(99),
+                metadata: BufferMetadata {
+                    width: 640,
+                    height,
+                    stride: 640 * 4 + 16,
+                    format,
+                },
+                n_tiles: 5,
+                bands,
+            };
+            let mut wire = Vec::new();
+            hdr.framed_write(&mut wire).unwrap();
+            let decoded = RawBufferHeader::framed_read(&mut wire.as_slice()).unwrap();
+            assert_eq!(decoded, hdr);
+            assert_eq!(
+                decoded.metadata.validate().unwrap(),
+                (height as usize) * (640 + 4)
+            );
+        }
+    }
+
+    // Invalid BufferFormat and bands tags must return Err.
+    let mut bad = [0u8; RAW_BUFFER_HEADER_LEN];
+    bad[36] = 9;
+    assert!(RawBufferHeader::framed_read(&mut bad.as_slice()).is_err());
+
+    let mut bad_bands = [0u8; RAW_BUFFER_HEADER_LEN];
+    bad_bands[41] = 2;
+    assert!(RawBufferHeader::framed_read(&mut bad_bands.as_slice()).is_err());
+
+    for bad_height in [1i32, -1i32] {
+        let bad_n_bands = RawBufferHeader {
+            frame_seq: 1,
+            client: ClientId(42),
+            surface: WlSurfaceId(99),
+            metadata: BufferMetadata {
+                width: 640,
+                height: bad_height,
+                stride: 640 * 4,
+                format: BufferFormat::Xrgb8888,
+            },
+            n_tiles: 1,
+            bands: Some(vec![RowBand { y0: 0, y1: 1 }, RowBand { y0: 1, y1: 2 }]),
+        };
+        let mut wire = Vec::new();
+        bad_n_bands.framed_write(&mut wire).unwrap();
+        assert!(RawBufferHeader::framed_read(&mut wire.as_slice()).is_err());
+    }
+
+    // Roundtrip all TilePayload variants across Xrgb8888 and Argb8888.
+    let rect = TileRect {
+        x: 16,
+        y: 32,
+        w: 4,
+        h: 3,
+    };
+    let opaque_tiles = [
+        CompressedTile {
+            rect,
+            payload: TilePayload::Solid([10, 20, 30, 0xFF]),
+        },
+        CompressedTile {
+            rect,
+            payload: TilePayload::Palette {
+                has_alpha: false,
+                palette: vec![1, 2, 3, 4, 5, 6],
+                data: EncodedBytes::Uncompressed(vec![0x5A, 0x05]),
+            },
+        },
+        CompressedTile {
+            rect,
+            payload: TilePayload::Palette {
+                has_alpha: false,
+                palette: vec![1; 17 * 3],
+                data: EncodedBytes::Zstd(vec![9, 8, 7]),
+            },
+        },
+        CompressedTile {
+            rect,
+            payload: TilePayload::AosZstd {
+                predictors: vec![0b00_10_01_00],
+                color: EncodedBytes::Uncompressed(vec![7u8; 4 * 3 * 3]),
+                alpha: AlphaChannel::Omitted,
+            },
+        },
+    ];
+    for tile in &opaque_tiles {
+        for has_alpha in [false, true] {
+            let mut wire = Vec::new();
+            tile.write_framed(has_alpha, &mut wire).unwrap();
+            let decoded = CompressedTile::read_framed(has_alpha, &mut wire.as_slice()).unwrap();
+            assert_eq!(&decoded, tile);
+        }
+    }
+
+    let translucent_tiles = [
+        CompressedTile {
+            rect,
+            payload: TilePayload::Solid([10, 20, 30, 0x80]),
+        },
+        CompressedTile {
+            rect,
+            payload: TilePayload::Palette {
+                has_alpha: true,
+                palette: vec![1, 2, 3, 0x40, 4, 5, 6, 0xFF],
+                data: EncodedBytes::Uncompressed(vec![0x5A, 0x05]),
+            },
+        },
+        CompressedTile {
+            rect,
+            payload: TilePayload::AosZstd {
+                predictors: vec![0],
+                color: EncodedBytes::Zstd(vec![1, 2, 3, 4]),
+                alpha: AlphaChannel::Constant(0x80),
+            },
+        },
+        CompressedTile {
+            rect,
+            payload: TilePayload::AosZstd {
+                predictors: vec![0],
+                color: EncodedBytes::Zstd(vec![1, 2, 3, 4]),
+                alpha: AlphaChannel::Uncompressed(vec![0x55; 12]),
+            },
+        },
+        CompressedTile {
+            rect,
+            payload: TilePayload::AosZstd {
+                predictors: vec![0],
+                color: EncodedBytes::Zstd(vec![1, 2, 3, 4]),
+                alpha: AlphaChannel::Zstd(vec![5, 6]),
+            },
+        },
+    ];
+    for tile in &translucent_tiles {
+        let mut wire = Vec::new();
+        tile.write_framed(true, &mut wire).unwrap();
+        let decoded = CompressedTile::read_framed(true, &mut wire.as_slice()).unwrap();
+        assert_eq!(&decoded, tile);
+        // Translucent payloads must fail on Xrgb8888 (both write and read).
+        assert!(tile.write_framed(false, &mut Vec::new()).is_err());
+        assert!(CompressedTile::read_framed(false, &mut wire.as_slice()).is_err());
+    }
+
+    // Malformed wire payloads must fail BEFORE allocating huge buffers.
+    let mut oversized_rect_wire = Vec::new();
+    TileRect {
+        x: 0,
+        y: 0,
+        w: 512,
+        h: 512,
+    }
+    .write_framed(&mut oversized_rect_wire)
+    .unwrap();
+    assert!(CompressedTile::read_framed(true, &mut oversized_rect_wire.as_slice()).is_err());
+
+    // Oversized Zstd length (`compress_bound(36) + 1`) with full payload bytes
+    // present must fail BEFORE reading or allocating the payload.
+    let max_zstd = zstd_compress_bound(4 * 3 * 3);
+    let mut oversized_zstd = Vec::new();
+    rect.write_framed(&mut oversized_zstd).unwrap();
+    u8::from(PayloadTag::AosOpaque)
+        .framed_write(&mut oversized_zstd)
+        .unwrap();
+    oversized_zstd.push(0); // predictors (1 byte)
+    u8::from(CompressionTag::Zstd)
+        .framed_write(&mut oversized_zstd)
+        .unwrap();
+    (max_zstd + 1).framed_write(&mut oversized_zstd).unwrap();
+    let header_end = oversized_zstd.len();
+    oversized_zstd.resize(header_end + max_zstd + 1, 0xAB);
+    let mut rdr = oversized_zstd.as_slice();
+    assert!(CompressedTile::read_framed(false, &mut rdr).is_err());
+    assert_eq!(rdr.len(), max_zstd + 1);
+
+    // Wrong uncompressed length on AosZstd color must fail before allocating.
+    let mut wrong_raw_len = Vec::new();
+    rect.write_framed(&mut wrong_raw_len).unwrap();
+    u8::from(PayloadTag::AosOpaque)
+        .framed_write(&mut wrong_raw_len)
+        .unwrap();
+    wrong_raw_len.push(0);
+    u8::from(CompressionTag::Uncompressed)
+        .framed_write(&mut wrong_raw_len)
+        .unwrap();
+    u32::MAX.framed_write(&mut wrong_raw_len).unwrap();
+    assert!(CompressedTile::read_framed(false, &mut wrong_raw_len.as_slice()).is_err());
+
+    // Invalid palette count tag `255` (`257` colors) must fail.
+    let mut bad_pal_count = Vec::new();
+    rect.write_framed(&mut bad_pal_count).unwrap();
+    u8::from(PayloadTag::PaletteOpaque)
+        .framed_write(&mut bad_pal_count)
+        .unwrap();
+    bad_pal_count.push(255);
+    assert!(CompressedTile::read_framed(false, &mut bad_pal_count.as_slice()).is_err());
+
+    // Invalid payload tag, EncodedBytes tag, and AlphaChannel tag.
+    let mut bad_tag = Vec::new();
+    rect.write_framed(&mut bad_tag).unwrap();
+    bad_tag.push(99);
+    assert!(CompressedTile::read_framed(true, &mut bad_tag.as_slice()).is_err());
+    assert!(EncodedBytes::read_framed(16, &mut [9u8].as_slice()).is_err());
+    assert!(AlphaChannel::read_framed(16, &mut [9u8].as_slice()).is_err());
+    assert!(
+        AlphaChannel::Omitted
+            .write_framed(16, &mut Vec::new())
+            .is_err()
+    );
+}
+
+#[test]
+fn test_streaming_compressed_tiles_and_errors() {
+    let header = RawBufferHeader {
+        frame_seq: 9,
+        client: ClientId(7),
+        surface: WlSurfaceId(11),
+        metadata: BufferMetadata {
+            width: 64,
+            height: 64,
+            stride: 64 * 4 + 16,
+            format: BufferFormat::Xrgb8888,
+        },
+        n_tiles: 2,
+        bands: Some(vec![RowBand { y0: 0, y1: 10 }, RowBand { y0: 20, y1: 26 }]),
+    };
+    let tile0 = CompressedTile {
+        rect: TileRect {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 10,
+        },
+        payload: TilePayload::Solid([1, 2, 3, 0xFF]),
+    };
+    let tile1 = CompressedTile {
+        rect: TileRect {
+            x: 0,
+            y: 20,
+            w: 64,
+            h: 6,
+        },
+        payload: TilePayload::AosZstd {
+            predictors: vec![0, 0],
+            color: EncodedBytes::Zstd(vec![1, 2, 3, 4, 5]),
+            alpha: AlphaChannel::Omitted,
+        },
+    };
+    assert_eq!(
+        CompressedTiles {
+            metadata: header.metadata,
+            tiles: vec![tile0.clone(), tile1.clone()],
+        }
+        .size(),
+        3 + 2 + 5
+    );
+
+    // `StreamingCompressedTiles::uncompressed_size` accounts for visible
+    // `width`, `BufferFormat` channel count, and `bands`.
+    for (format, bands, expected) in [
+        (BufferFormat::Xrgb8888, header.bands.clone(), 16 * 64 * 3),
+        (BufferFormat::Argb8888, header.bands.clone(), 16 * 64 * 4),
+        (BufferFormat::Xrgb8888, None, 64 * 64 * 3),
+        (BufferFormat::Argb8888, None, 64 * 64 * 4),
+    ] {
+        let (_tx_u, rx_u) = crossbeam_channel::unbounded();
+        let mut h = header.clone();
+        h.metadata.format = format;
+        h.bands = bands;
+        let s = StreamingCompressedTiles {
+            header: h,
+            tiles: rx_u,
+        };
+        assert_eq!(s.uncompressed_size(), expected);
+    }
+
+    // Full 2-tile roundtrip (exercises `recv()` + `try_recv()` coalescing).
+    let (tx, rx) = crossbeam_channel::unbounded();
+    tx.send(tile0.clone()).unwrap();
+    tx.send(tile1.clone()).unwrap();
+    drop(tx);
+    let streaming = StreamingCompressedTiles {
+        header: header.clone(),
+        tiles: rx,
+    };
+    let mut wire = Vec::new();
+    let written_bytes = streaming.framed_write(&mut wire).unwrap();
+    assert_eq!(written_bytes, 10);
+
+    let mut received_header = None;
+    let mut tiles_rx_opt = None;
+    CompressedTileStream::read_from_stream(&mut wire.as_slice(), |stream| {
+        received_header = Some(stream.header);
+        tiles_rx_opt = Some(stream.tiles);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(received_header.unwrap(), header);
+    let received_tiles: Vec<CompressedTile> = tiles_rx_opt
+        .unwrap()
+        .into_iter()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(received_tiles, vec![tile0.clone(), tile1]);
+
+    // Verify immediate header flush, `MAX_COALESCED_TILE_BYTES` batch cap
+    // (flushing after `t0 + t1` even with `t2` already queued), and
+    // `try_recv()`-empty flush before `t3` arrives.
+    struct FlushWriter {
+        buf: Vec<u8>,
+        flush_offsets: Vec<usize>,
+        send_last_at: usize,
+        deferred: Option<(crossbeam_channel::Sender<CompressedTile>, CompressedTile)>,
+    }
+    impl Write for FlushWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flush_offsets.push(self.buf.len());
+            if self.buf.len() >= self.send_last_at
+                && let Some((tx_last, last_tile)) = self.deferred.take()
+            {
+                tx_last.send(last_tile).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    let half_cap = MAX_COALESCED_TILE_BYTES / 2;
+    let large_rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 256,
+        h: 256,
+    };
+    let pred_len = 256usize.div_ceil(4);
+    let large0 = CompressedTile {
+        rect: large_rect,
+        payload: TilePayload::AosZstd {
+            predictors: vec![0; pred_len],
+            color: EncodedBytes::Zstd(vec![0xAA; half_cap - pred_len]),
+            alpha: AlphaChannel::Omitted,
+        },
+    };
+    let large1 = CompressedTile {
+        rect: large_rect,
+        payload: TilePayload::AosZstd {
+            predictors: vec![0; pred_len],
+            color: EncodedBytes::Zstd(vec![0xBB; half_cap - pred_len]),
+            alpha: AlphaChannel::Omitted,
+        },
+    };
+    let small2 = CompressedTile {
+        rect: large_rect,
+        payload: TilePayload::Solid([5, 6, 7, 0xFF]),
+    };
+    let small3 = CompressedTile {
+        rect: large_rect,
+        payload: TilePayload::Solid([8, 9, 10, 0xFF]),
+    };
+    assert_eq!(
+        large0.compressed_len() + large1.compressed_len(),
+        MAX_COALESCED_TILE_BYTES
+    );
+
+    let mut batch_header = header.clone();
+    batch_header.n_tiles = 4;
+    let mut expected_hdr_wire = Vec::new();
+    batch_header.framed_write(&mut expected_hdr_wire).unwrap();
+    let mut expected_b1 = expected_hdr_wire.clone();
+    large0.write_framed(false, &mut expected_b1).unwrap();
+    large1.write_framed(false, &mut expected_b1).unwrap();
+    let mut expected_b2 = expected_b1.clone();
+    small2.write_framed(false, &mut expected_b2).unwrap();
+    let mut expected_b3 = expected_b2.clone();
+    small3.write_framed(false, &mut expected_b3).unwrap();
+
+    let (tx_batch, rx_batch) = crossbeam_channel::unbounded();
+    tx_batch.send(large0).unwrap();
+    tx_batch.send(large1).unwrap();
+    tx_batch.send(small2).unwrap();
+    let mut writer = FlushWriter {
+        buf: Vec::new(),
+        flush_offsets: Vec::new(),
+        send_last_at: expected_b2.len(),
+        deferred: Some((tx_batch, small3)),
+    };
+    let batch_written = StreamingCompressedTiles {
+        header: batch_header,
+        tiles: rx_batch,
+    }
+    .framed_write(&mut writer)
+    .unwrap();
+    assert_eq!(batch_written, MAX_COALESCED_TILE_BYTES + 6);
+    assert_eq!(
+        writer.flush_offsets,
+        vec![
+            expected_hdr_wire.len(),
+            expected_b1.len(),
+            expected_b2.len(),
+            expected_b3.len(),
+        ]
+    );
+    assert_eq!(writer.buf, expected_b3);
+
+    // Dropped sender before `n_tiles` are sent must return `Err`.
+    for sent_before_drop in [0usize, 1usize] {
+        let (tx_short, rx_short) = crossbeam_channel::unbounded();
+        for _ in 0..sent_before_drop {
+            tx_short.send(tile0.clone()).unwrap();
+        }
+        drop(tx_short);
+        let short_stream = StreamingCompressedTiles {
+            header: header.clone(),
+            tiles: rx_short,
+        };
+        assert!(short_stream.framed_write(&mut Vec::new()).is_err());
+    }
+
+    // Mid-stream truncation after 1 of 2 tiles must return `Err` AND forward an `Err` item.
+    let mut truncated_wire = Vec::new();
+    header.framed_write(&mut truncated_wire).unwrap();
+    tile0.write_framed(false, &mut truncated_wire).unwrap();
+    let mut truncated_rx_opt = None;
+    assert!(
+        CompressedTileStream::read_from_stream(&mut truncated_wire.as_slice(), |stream| {
+            truncated_rx_opt = Some(stream.tiles);
+            Ok(())
+        })
+        .is_err()
+    );
+    let items: Vec<Result<CompressedTile>> = truncated_rx_opt.unwrap().into_iter().collect();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].as_ref().unwrap(), &tile0);
+    assert!(items[1].is_err());
+
+    // Early drop of `stream.tiles` must still drain all `n_tiles` off `stream`.
+    let mut wire_with_trailer = wire.clone();
+    wire_with_trailer.push(0xFE);
+    let mut reader = wire_with_trailer.as_slice();
+    CompressedTileStream::read_from_stream(&mut reader, |stream| {
+        drop(stream.tiles);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(reader, &[0xFE]);
+
+    // Returning `Err` from `on_stream` must abort immediately after reading `RawBufferHeader`.
+    let mut header_only = Vec::new();
+    header.framed_write(&mut header_only).unwrap();
+    let mut err_reader = wire.as_slice();
+    assert!(
+        CompressedTileStream::read_from_stream(&mut err_reader, |_| {
+            bail!("consumer rejected stream")
+        })
+        .is_err()
+    );
+    assert_eq!(err_reader, &wire[header_only.len()..]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_object_compressor_roundtrip_and_errors() {
+    let mut comp = ObjectCompressor::new(1).unwrap();
+    let mut decomp = ObjectDecompressor::new().unwrap();
+
+    let mut oversized_raw = Vec::new();
+    (MAX_RAW_OBJECT_BYTES + 1)
+        .framed_write(&mut oversized_raw)
+        .unwrap();
+    0u8.framed_write(&mut oversized_raw).unwrap();
+    oversized_raw.resize(oversized_raw.len() + MAX_RAW_OBJECT_BYTES + 1, 0xAB);
+    assert!(
+        decomp
+            .read_framed_with(&mut oversized_raw.as_slice(), |_| Ok(()))
+            .is_err()
+    );
+    assert!(decomp.output_buf.is_empty());
+
+    let small: Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
+    let boundary = vec![0x5Au8; MAX_RAW_OBJECT_BYTES];
+    let above_boundary: Vec<u8> = (0..MAX_RAW_OBJECT_BYTES + 1)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let large: Vec<u8> = (0..16_384).map(|i| ((i * 7 + 3) % 256) as u8).collect();
+
+    for payload in [&small, &boundary, &above_boundary, &large, &small] {
+        let mut wire = Vec::new();
+        let written = comp.write_framed(payload, &mut wire).unwrap();
+        let expect_compressed = payload.len() > MAX_RAW_OBJECT_BYTES;
+        assert_eq!(wire[4], u8::from(expect_compressed));
+        assert_eq!(
+            written,
+            if expect_compressed {
+                wire.len() - 9
+            } else {
+                payload.len()
+            }
+        );
+        let mut reader = wire.as_slice();
+        let out = decomp
+            .read_framed_with(&mut reader, |slice| Ok(slice.to_vec()))
+            .unwrap();
+        assert_eq!(&out, payload);
+        assert!(reader.is_empty());
+    }
+
+    let mut mismatched_len = Vec::new();
+    comp.write_framed(&large, &mut mismatched_len).unwrap();
+    assert_eq!(mismatched_len[4], 1);
+    mismatched_len[0..4].copy_from_slice(&(large.len() as u32 + 64).to_be_bytes());
+    assert!(
+        decomp
+            .read_framed_with(&mut mismatched_len.as_slice(), |_| Ok(()))
+            .is_err()
+    );
+    assert_eq!(decomp.output_buf.len(), large.len());
+
+    let big = vec![0u8; 1024 * 1024];
+    let mut no_size_comp = Compressor::new(1).unwrap();
+    no_size_comp
+        .set_parameter(zstd_safe::CParameter::ContentSizeFlag(false))
+        .unwrap();
+    let no_size_payload = no_size_comp.compress(&big).unwrap();
+    let mut no_size_wire = Vec::new();
+    big.len().framed_write(&mut no_size_wire).unwrap();
+    1u8.framed_write(&mut no_size_wire).unwrap();
+    no_size_payload
+        .len()
+        .framed_write(&mut no_size_wire)
+        .unwrap();
+    no_size_wire.extend_from_slice(&no_size_payload);
+    assert!(
+        decomp
+            .read_framed_with(&mut no_size_wire.as_slice(), |_| Ok(()))
+            .is_err()
+    );
+    assert_eq!(decomp.output_buf.len(), large.len());
+
+    let mut short_compressed = Vec::new();
+    comp.write_framed(&large, &mut short_compressed).unwrap();
+    short_compressed[5..9].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(
+        decomp
+            .read_framed_with(&mut short_compressed.as_slice(), |_| Ok(()))
+            .is_err()
+    );
+
+    let mut bad_tag = Vec::new();
+    16usize.framed_write(&mut bad_tag).unwrap();
+    9u8.framed_write(&mut bad_tag).unwrap();
+    assert!(
+        decomp
+            .read_framed_with(&mut bad_tag.as_slice(), |_| Ok(()))
+            .is_err()
+    );
+}

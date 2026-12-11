@@ -992,8 +992,14 @@ mod sigbus_tests {
             let buf = h.make_buffer(width as i32, height as i32, &pixels);
             truncate_fd(&buf.fd, 4096);
 
-            let res = with_buffer_contents(&buf.server_buf, |data, _| {
-                filtering::filter_and_compress(data, &mut comp)
+            let res = with_buffer_contents(&buf.server_buf, |data, spec| {
+                let meta = crate::serialization::wayland::BufferMetadata {
+                    width: spec.width,
+                    height: spec.height,
+                    stride: spec.stride,
+                    format: crate::serialization::wayland::BufferFormat::Xrgb8888,
+                };
+                filtering::filter_and_compress(data, meta, &mut comp)
             });
             assert!(matches!(res, Err(BufferAccessError::BadMap)));
             assert_eq!(

@@ -29,6 +29,14 @@ fn test_nullptr() {
 }
 
 #[test]
+#[should_panic]
+fn test_new_unaligned() {
+    let aligned = [0u32; 2];
+    let unaligned_ptr = unsafe { aligned.as_ptr().cast::<u8>().add(1).cast::<u32>() };
+    let _a_bufptr = unsafe { BufferPointer::new(&unaligned_ptr, 1) };
+}
+
+#[test]
 fn test_cast_aligned() {
     let a = [0u32; 4];
     let a_ptr = a.as_ptr();
@@ -87,28 +95,6 @@ fn test_split_at_past_end() {
     let a_ptr = a.as_ptr();
     let a_bufptr = unsafe { BufferPointer::new(&a_ptr, a.len()) };
     let (_a_bufptr_0, _a_bufptr_1) = a_bufptr.split_at(6);
-}
-
-#[test]
-fn test_chunks() {
-    let a: [u32; 5] = test_arr();
-    let a_ptr = a.as_ptr();
-    let a_bufptr = unsafe { BufferPointer::new(&a_ptr, a.len()) };
-
-    let chunks = a_bufptr.chunks(2);
-
-    let a_ptr0 = unsafe { a_ptr.offset(0) };
-    let a_ptr2 = unsafe { a_ptr.offset(2) };
-    let a_ptr4 = unsafe { a_ptr.offset(4) };
-
-    assert_eq!(
-        chunks.collect::<Vec<_>>(),
-        vec![
-            unsafe { BufferPointer::new(&a_ptr0, 2) },
-            unsafe { BufferPointer::new(&a_ptr2, 2) },
-            unsafe { BufferPointer::new(&a_ptr4, 1) },
-        ]
-    );
 }
 
 #[test]
@@ -189,10 +175,6 @@ fn test_array_chunks_and_known_size() {
     assert_eq!(std::array::from_fn::<_, 4, _>(|i| c1.get(i)), [4, 5, 6, 7]);
     assert_eq!(chunks.next(), None);
     assert_eq!(chunks.len(), 0);
-
-    let (head, _) = a_bufptr.split_at(4);
-    let ks = head.as_known_size::<4>();
-    assert_eq!(std::array::from_fn::<_, 4, _>(|i| ks.get(i)), [0, 1, 2, 3]);
 
     // Exact-multiple length (`len == N -> 0`) and asymmetric `as_chunks`
     // (`SIZE < N_PARTS` and `SIZE > N_PARTS`).

@@ -149,14 +149,11 @@ fn test_drag_resize_pacer_coalesces_flushes_times_out_and_resets() {
         ToplevelConfigure::from_sctk_configure(&surface_id, cfg)
     };
     let new_buf = |w: i32, h: i32| {
-        BufferAssignment::New(Buffer {
-            metadata: BufferMetadata {
-                width: w,
-                height: h,
-                stride: w * 4,
-                format: BufferFormat::Argb8888,
-            },
-            data: BufferData::External,
+        BufferAssignment::New(BufferMetadata {
+            width: w,
+            height: h,
+            stride: w * 4,
+            format: BufferFormat::Argb8888,
         })
     };
 

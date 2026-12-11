@@ -5840,7 +5840,7 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
     assert_eq!(
         shm_msgs
             .iter()
-            .filter(|m| matches!(m, SendType::RawBuffer { .. }))
+            .filter(|m| matches!(m, SendType::RawBuffer(_)))
             .count(),
         1
     );
@@ -5872,7 +5872,7 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
     );
     let msgs = drain_messages();
     assert!(
-        !msgs.iter().any(|m| matches!(m, SendType::RawBuffer { .. })),
+        !msgs.iter().any(|m| matches!(m, SendType::RawBuffer(_))),
         "Single-pixel commit must emit zero RawBuffer messages"
     );
     let spb1_commit = msgs
@@ -5902,7 +5902,7 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
     assert_eq!(
         drain_messages()
             .iter()
-            .filter(|m| matches!(m, SendType::RawBuffer { .. }))
+            .filter(|m| matches!(m, SendType::RawBuffer(_)))
             .count(),
         1
     );
@@ -5936,7 +5936,7 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
     assert!(
         !resync_msgs
             .iter()
-            .any(|m| matches!(m, SendType::RawBuffer { .. }))
+            .any(|m| matches!(m, SendType::RawBuffer(_)))
     );
     let resync_commit = resync_msgs
         .into_iter()
@@ -6254,7 +6254,7 @@ impl AlphaWireHarness {
             .into_iter()
             .filter_map(|msg| match msg {
                 SendType::Object(req) => Some(req),
-                SendType::RawBuffer { .. } => None,
+                SendType::RawBuffer(_) => None,
             })
             .collect()
     }
@@ -6915,11 +6915,13 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
 
     use crate::constants;
     use crate::filtering;
+    use crate::filtering::ValidatedTileStream;
+    use crate::serialization::framing::CompressedTileStream;
+    use crate::serialization::framing::StreamingCompressedTiles;
     use crate::serialization::wayland::BufferAssignment;
     use crate::serialization::wayland::SurfaceRequest;
     use crate::serialization::wayland::SurfaceRequestPayload;
     use crate::sharding_compression::ShardingDecompressor;
-    use crate::vec4u8::Vec4u8s;
 
     let mut h = AlphaWireHarness::new(true);
     let compositor = h.client_data.compositor.clone().unwrap();
@@ -6974,19 +6976,20 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
     };
 
     let mut decompressor = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
-    let decode_shards = |shards: crate::sharding_compression::StreamingCompressedShards,
-                         decompressor: &mut ShardingDecompressor|
+    let decode_tiles = |tiles: StreamingCompressedTiles,
+                        decompressor: &mut ShardingDecompressor|
      -> Vec<u8> {
         let mut wire = Vec::new();
-        shards.framed_write(&mut wire).unwrap();
-        let filtered =
-            crate::sharding_compression::CompressedShards::streaming_framed_decompress_to_owned(
-                &mut wire.as_slice(),
-                decompressor,
-            )
-            .unwrap();
+        tiles.framed_write(&mut wire).unwrap();
+        let mut received = None;
+        CompressedTileStream::read_from_stream(&mut wire.as_slice(), |stream| {
+            received = Some(stream);
+            Ok(())
+        })
+        .unwrap();
+        let validated = ValidatedTileStream::new(received.unwrap()).unwrap();
         let mut out = vec![0u8; byte_len];
-        filtering::unfilter(&Vec4u8s::from(filtered), &mut out);
+        filtering::decompress_and_unfilter_streaming(validated, decompressor, &mut out).unwrap();
         out
     };
 
@@ -7013,8 +7016,9 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
     }
     let sid1 = h.server_surface_id(&s1);
     for msg in h.drain_messages() {
-        if let SendType::RawBuffer { frame_seq, shards } = msg {
-            s1_canvas = decode_shards(shards, &mut decompressor);
+        if let SendType::RawBuffer(tiles) = msg {
+            let frame_seq = tiles.header.frame_seq;
+            s1_canvas = decode_tiles(tiles, &mut decompressor);
             in_flight_seqs.push(frame_seq);
         }
     }
@@ -7084,9 +7088,9 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
     let mut s1_flushed_delta = None;
     for msg in msgs {
         match msg {
-            SendType::RawBuffer { frame_seq, shards } => {
-                s1_canvas = decode_shards(shards, &mut decompressor);
-                s1_flushed_seq = Some(frame_seq);
+            SendType::RawBuffer(tiles) => {
+                s1_flushed_seq = Some(tiles.header.frame_seq);
+                s1_canvas = decode_tiles(tiles, &mut decompressor);
             },
             SendType::Object(Request::Surface(SurfaceRequest {
                 surface,
@@ -7113,9 +7117,9 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
     let mut s2_canvas = Vec::new();
     for msg in msgs {
         match msg {
-            SendType::RawBuffer { frame_seq, shards } => {
-                s2_canvas = decode_shards(shards, &mut decompressor);
-                s2_flushed_seq = Some(frame_seq);
+            SendType::RawBuffer(tiles) => {
+                s2_flushed_seq = Some(tiles.header.frame_seq);
+                s2_canvas = decode_tiles(tiles, &mut decompressor);
             },
             SendType::Object(Request::Surface(SurfaceRequest {
                 surface,
@@ -7203,9 +7207,9 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
     let mut saw_parent_flush_commit = false;
     for msg in msgs {
         match msg {
-            SendType::RawBuffer { frame_seq, .. } => {
+            SendType::RawBuffer(tiles) => {
                 saw_child_buf = true;
-                in_flight_seqs.push(frame_seq);
+                in_flight_seqs.push(tiles.header.frame_seq);
             },
             SendType::Object(Request::Surface(SurfaceRequest {
                 surface,
@@ -7256,7 +7260,7 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
     let mut sync_seqs: Vec<u64> = sync_msgs
         .iter()
         .filter_map(|m| match m {
-            SendType::RawBuffer { frame_seq, .. } => Some(*frame_seq),
+            SendType::RawBuffer(tiles) => Some(tiles.header.frame_seq),
             SendType::Object(_) => None,
         })
         .collect();
@@ -7274,7 +7278,7 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
             .drain_messages()
             .into_iter()
             .filter_map(|m| match m {
-                SendType::RawBuffer { frame_seq, .. } => Some(frame_seq),
+                SendType::RawBuffer(tiles) => Some(tiles.header.frame_seq),
                 SendType::Object(_) => None,
             })
             .collect();
@@ -7337,8 +7341,8 @@ fn test_wl_surface_frame_pacing_deferred_detached_and_disconnect_wire() {
         commit_frame(&mut h, &mut file, 0x20 + i as u8, 100 + i as u32);
     }
     for msg in h.drain_messages() {
-        if let SendType::RawBuffer { frame_seq, .. } = msg {
-            in_flight_seqs.push(frame_seq);
+        if let SendType::RawBuffer(tiles) = msg {
+            in_flight_seqs.push(tiles.header.frame_seq);
         }
     }
     assert_eq!(in_flight_seqs.len(), constants::MAX_IN_FLIGHT_FRAMES);
@@ -7358,8 +7362,8 @@ fn test_wl_surface_frame_pacing_deferred_detached_and_disconnect_wire() {
     // 3. Acking a credit flushes the surface and releases its held frame callback.
     h.ack_frame(in_flight_seqs.remove(0));
     for msg in h.drain_messages() {
-        if let SendType::RawBuffer { frame_seq, .. } = msg {
-            in_flight_seqs.push(frame_seq);
+        if let SendType::RawBuffer(tiles) = msg {
+            in_flight_seqs.push(tiles.header.frame_seq);
         }
     }
     h.pump_timers(Duration::from_millis(20));
@@ -7392,7 +7396,6 @@ fn test_detached_commits_store_external_buffer_and_compress_on_connect_wire() {
     use smithay_client_toolkit::reexports::client::protocol::wl_shm;
 
     use crate::serialization::wayland::BufferAssignment;
-    use crate::serialization::wayland::BufferData;
     use crate::serialization::wayland::SurfaceRequest;
     use crate::serialization::wayland::SurfaceRequestPayload;
 
@@ -7427,7 +7430,7 @@ fn test_detached_commits_store_external_buffer_and_compress_on_connect_wire() {
     h.roundtrip();
 
     // Commit a buffer while detached: no outbound messages, stored buffer is
-    // metadata-only `BufferData::External`.
+    // metadata-only `BufferAssignment::New`.
     surface.attach(Some(&buf), 0, 0);
     surface.commit();
     h.roundtrip();
@@ -7445,16 +7448,16 @@ fn test_detached_commits_store_external_buffer_and_compress_on_connect_wire() {
             .unwrap();
         assert!(matches!(
             &tracked.state.buffer,
-            Some(BufferAssignment::New(b)) if b.data == BufferData::External
+            Some(BufferAssignment::New(_))
         ));
     });
 
     // Connecting compresses the retained `WlBuffer` on demand and emits a
-    // `RawBuffer` followed by `SurfaceRequestPayload::Commit` with `External`.
+    // `RawBuffer` followed by `SurfaceRequestPayload::Commit` with metadata.
     h.connect_wprsc();
     let msgs = h.drain_messages();
     assert!(
-        msgs.iter().any(|m| matches!(m, SendType::RawBuffer { .. })),
+        msgs.iter().any(|m| matches!(m, SendType::RawBuffer(_))),
         "handle_connect must compress retained detached WlBuffer on demand"
     );
     assert!(msgs.iter().any(|m| matches!(
@@ -7462,8 +7465,7 @@ fn test_detached_commits_store_external_buffer_and_compress_on_connect_wire() {
         SendType::Object(Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-        })) if surface.surface == sid
-            && matches!(&st.buffer, Some(BufferAssignment::New(b)) if b.data == BufferData::External)
+        })) if surface.surface == sid && matches!(&st.buffer, Some(BufferAssignment::New(_)))
     )));
 }
 
@@ -7520,8 +7522,8 @@ fn test_wprsd_commit_truncated_shm_worker_sigbus_posts_invalid_fd_without_crash(
     h.roundtrip();
     let mut frame_seq = None;
     for msg in h.drain_messages() {
-        if let SendType::RawBuffer { frame_seq: seq, .. } = msg {
-            frame_seq = Some(seq);
+        if let SendType::RawBuffer(tiles) = msg {
+            frame_seq = Some(tiles.header.frame_seq);
         }
     }
     h.ack_frame(frame_seq.expect("initial valid frame sent"));
@@ -7550,7 +7552,7 @@ fn test_wprsd_commit_truncated_shm_worker_sigbus_posts_invalid_fd_without_crash(
     );
     let msgs = h.drain_messages();
     assert!(
-        msgs.iter().any(|m| matches!(m, SendType::RawBuffer { .. })),
+        msgs.iter().any(|m| matches!(m, SendType::RawBuffer(_))),
         "streaming commit queues RawBuffer before worker SIGBUS; got: {msgs:?}"
     );
     assert!(

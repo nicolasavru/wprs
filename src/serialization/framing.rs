@@ -12,20 +12,57 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fmt;
 use std::io::Read;
 use std::io::Write;
 use std::mem;
 
 use bytes::Buf;
 use bytes::BufMut;
+use crossbeam_channel::Receiver;
+use num_enum::IntoPrimitive;
+use num_enum::TryFromPrimitive;
 use rkyv::util::AlignedVec;
 use static_assertions::const_assert;
+use zstd::bulk::Compressor;
+use zstd::bulk::Decompressor;
+use zstd::zstd_safe;
 
 use crate::prelude::*;
+use crate::serialization::ClientId;
+use crate::serialization::wayland::BufferFormat;
+use crate::serialization::wayland::BufferMetadata;
+use crate::serialization::wayland::WlSurfaceId;
 
 const_assert!(mem::size_of::<usize>() >= mem::size_of::<u32>());
 
-const MAX_FRAMED_VEC_PREALLOC: usize = 64 * 1024;
+/// Nominal 2D tile width in pixels.
+pub const TILE_W: usize = 256;
+
+/// Nominal 2D tile height in pixels.
+pub const TILE_H: usize = 256;
+
+/// Maximum pixels in any self-contained L2-resident tile (`256 * 256 = 65,536`,
+/// `192 KiB` packed 3-byte `SubGreen(BGR)` payload).
+pub const TILE_PIXELS: usize = TILE_W * TILE_H;
+
+/// Returns the exact bitpacked index byte length for `n_pixels` pixels indexed
+/// into an `n_colors`-entry palette (`1`/`2`/`4`/`8` bpp for `2`/`3..=4`/
+/// `5..=16`/`17..=256` colors).
+#[inline]
+pub(crate) fn packed_palette_indices_len(n_pixels: usize, n_colors: usize) -> usize {
+    if n_colors <= 1 {
+        0
+    } else if n_colors <= 2 {
+        n_pixels.div_ceil(8)
+    } else if n_colors <= 4 {
+        n_pixels.div_ceil(4)
+    } else if n_colors <= 16 {
+        n_pixels.div_ceil(2)
+    } else {
+        n_pixels
+    }
+}
 
 #[inline]
 pub(crate) fn decode_tag<T: TryFrom<u8>>(raw: u8, label: &str) -> Result<T> {
@@ -83,10 +120,33 @@ fn read_exact_vec_with_cap<R: Read>(
 }
 
 /// Reads an exact known `len` bytes from `stream`, capping initial capacity so
-/// truncated streams with unbounded length headers cannot trigger oversized
-/// pre-allocations.
+/// truncated streams cannot trigger oversized pre-allocations.
 fn read_exact_vec_capped<R: Read>(stream: &mut R, len: usize) -> Result<Vec<u8>> {
-    read_exact_vec_with_cap(stream, len, len.min(MAX_FRAMED_VEC_PREALLOC))
+    read_exact_vec_with_cap(stream, len, len.min(TILE_PIXELS))
+}
+
+/// Reads a `u32`-length-prefixed byte vector after enforcing `len <= max_len`
+/// before allocating.
+fn read_bounded_vec<R: Read>(stream: &mut R, max_len: usize) -> Result<Vec<u8>> {
+    let len = u32::framed_read(stream).location(loc!())? as usize;
+    if len > max_len {
+        bail!("framed payload length {len} exceeds maximum {max_len}");
+    }
+    read_exact_vec_capped(stream, len)
+}
+
+/// Reads a `u32`-length-prefixed byte vector requiring `len == expected_len`
+/// before allocating.
+fn read_exact_len_vec<R: Read>(
+    stream: &mut R,
+    expected_len: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let len = u32::framed_read(stream).location(loc!())? as usize;
+    if len != expected_len {
+        bail!("{label} len {len} != expected {expected_len}");
+    }
+    read_exact_vec_capped(stream, len)
 }
 
 pub trait Framed: Sized {
@@ -159,19 +219,923 @@ impl Framed for Vec<u8> {
     }
 }
 
-impl Framed for AlignedVec {
+impl Framed for String {
     fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
-        self.len().framed_write(stream).location(loc!())?;
-        stream.write_all(self).location(loc!())?;
+        let bytes = self.as_bytes();
+        bytes.len().framed_write(stream).location(loc!())?;
+        stream.write_all(bytes).location(loc!())?;
         Ok(())
     }
 
     fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
-        let len = u32::framed_read(stream).location(loc!())?;
-        let mut buf = Self::new();
-        buf.resize(len as usize, 0);
-        stream.read_exact(&mut buf).location(loc!())?;
-        Ok(buf)
+        let bytes = Vec::<u8>::framed_read(stream).location(loc!())?;
+        Self::from_utf8(bytes).location(loc!())
+    }
+}
+
+/// Wire compression tag shared by [`ObjectCompressor`]/[`ObjectDecompressor`]
+/// and [`EncodedBytes`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+enum CompressionTag {
+    Uncompressed = 0,
+    Zstd = 1,
+}
+
+/// Maximum payload size sent uncompressed by [`ObjectCompressor`] and accepted
+/// on raw frames (`CompressionTag::Uncompressed`) by [`ObjectDecompressor`]
+/// (wire-format contract; ~1 Gbps breakeven for serial level-1 object framing).
+const MAX_RAW_OBJECT_BYTES: usize = 4096;
+
+pub struct ObjectCompressor {
+    compressor: Compressor<'static>,
+    zstd_scratch: Vec<u8>,
+}
+
+impl ObjectCompressor {
+    pub fn new(compression_level: i32) -> Result<Self> {
+        Ok(Self {
+            compressor: Compressor::new(compression_level).location(loc!())?,
+            zstd_scratch: Vec::new(),
+        })
+    }
+
+    pub fn write_framed<W: Write>(&mut self, data: &[u8], stream: &mut W) -> Result<usize> {
+        let uncompressed_len =
+            u32::try_from(data.len()).context(loc!(), "framed object exceeds u32::MAX")?;
+        if data.len() > MAX_RAW_OBJECT_BYTES {
+            let bound = zstd_safe::compress_bound(data.len());
+            self.zstd_scratch.clear();
+            self.zstd_scratch.reserve(bound);
+            let compressed_len = self
+                .compressor
+                .compress_to_buffer(data, &mut self.zstd_scratch)
+                .location(loc!())?;
+            let compressed_u32 = u32::try_from(compressed_len)
+                .context(loc!(), "compressed object exceeds u32::MAX")?;
+            write_fixed::<9, _>(stream, |cur| {
+                cur.put_u32(uncompressed_len);
+                cur.put_u8(CompressionTag::Zstd.into());
+                cur.put_u32(compressed_u32);
+            })
+            .location(loc!())?;
+            stream
+                .write_all(&self.zstd_scratch[..compressed_len])
+                .location(loc!())?;
+            Ok(compressed_len)
+        } else {
+            write_fixed::<5, _>(stream, |cur| {
+                cur.put_u32(uncompressed_len);
+                cur.put_u8(CompressionTag::Uncompressed.into());
+            })
+            .location(loc!())?;
+            stream.write_all(data).location(loc!())?;
+            Ok(data.len())
+        }
+    }
+}
+
+/// Resizes `buf` only when `len` exceeds the high-water mark (`AlignedVec::resize`
+/// zero-fills newly grown bytes) so messages within the high-water mark slice
+/// `&mut buf[..len]` without re-zeroing. Callers must validate `len` before
+/// calling so a corrupt header cannot trigger multi-GiB allocations.
+fn grow_output(buf: &mut AlignedVec, len: usize) -> &mut [u8] {
+    if len > buf.len() {
+        buf.resize(len, 0);
+    }
+    &mut buf[..len]
+}
+
+pub struct ObjectDecompressor {
+    decompressor: Decompressor<'static>,
+    compressed_scratch: Vec<u8>,
+    output_buf: AlignedVec,
+}
+
+impl ObjectDecompressor {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            decompressor: Decompressor::new().location(loc!())?,
+            compressed_scratch: Vec::new(),
+            output_buf: AlignedVec::with_capacity(64 * 1024),
+        })
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    pub fn read_framed_with<R: Read, T>(
+        &mut self,
+        stream: &mut R,
+        f: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        let (uncompressed_size, tag) = read_fixed::<5, _, _>(stream, |cur| {
+            let size = cur.get_u32() as usize;
+            let tag = decode_tag(cur.get_u8(), "object compression")?;
+            Ok((size, tag))
+        })
+        .location(loc!())?;
+
+        let output_slice: &[u8] = match tag {
+            CompressionTag::Zstd => {
+                let compressed_len = usize::framed_read(stream).location(loc!())?;
+                self.compressed_scratch.clear();
+                let read = stream
+                    .take(compressed_len as u64)
+                    .read_to_end(&mut self.compressed_scratch)
+                    .location(loc!())?;
+                if read != compressed_len {
+                    bail!(
+                        "unexpected EOF reading compressed object: expected {compressed_len} bytes, got {read}"
+                    );
+                }
+                let frame_size = zstd_safe::get_frame_content_size(&self.compressed_scratch)
+                    .ok()
+                    .flatten();
+                if frame_size != Some(uncompressed_size as u64) {
+                    bail!(
+                        "zstd frame content size {frame_size:?} does not match header uncompressed_size {uncompressed_size}"
+                    );
+                }
+                let out = grow_output(&mut self.output_buf, uncompressed_size);
+                // zstd enforces decoded length == `frameContentSize` (validated above).
+                self.decompressor
+                    .decompress_to_buffer(&self.compressed_scratch, out)
+                    .location(loc!())?;
+                out
+            },
+            CompressionTag::Uncompressed => {
+                if uncompressed_size > MAX_RAW_OBJECT_BYTES {
+                    bail!(
+                        "uncompressed object length {uncompressed_size} exceeds MAX_RAW_OBJECT_BYTES ({MAX_RAW_OBJECT_BYTES})"
+                    );
+                }
+                let out = grow_output(&mut self.output_buf, uncompressed_size);
+                stream.read_exact(out).location(loc!())?;
+                out
+            },
+        };
+
+        f(output_slice)
+    }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct RowBand {
+    pub y0: u32,
+    pub y1: u32,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct TileRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+const TILE_RECT_LEN: usize = 16;
+
+impl TileRect {
+    /// Returns the pixel count if non-empty and within [`TILE_PIXELS`].
+    #[inline]
+    pub fn checked_pixels(self) -> Result<usize> {
+        if self.w == 0 || self.h == 0 {
+            bail!("empty TileRect: {self:?}");
+        }
+        let pixels = u64::from(self.w)
+            .checked_mul(u64::from(self.h))
+            .context(loc!(), "TileRect pixel count overflow")?;
+        if pixels > TILE_PIXELS as u64 {
+            bail!("TileRect {self:?} pixel count {pixels} exceeds TILE_PIXELS ({TILE_PIXELS})");
+        }
+        Ok(pixels as usize)
+    }
+
+    #[inline]
+    fn checked_end(self) -> Result<(u32, u32)> {
+        let x1 = self
+            .x
+            .checked_add(self.w)
+            .context(loc!(), "TileRect x + w overflow")?;
+        let y1 = self
+            .y
+            .checked_add(self.h)
+            .context(loc!(), "TileRect y + h overflow")?;
+        Ok((x1, y1))
+    }
+
+    /// Validates that `self` is non-empty, within [`TILE_PIXELS`], and strictly
+    /// inside `[0, width) x [0, height)` without integer overflow.
+    #[inline]
+    pub fn validate_in_bounds(self, width: u32, height: u32) -> Result<usize> {
+        let pixels = self.checked_pixels().location(loc!())?;
+        let (x1, y1) = self.checked_end().location(loc!())?;
+        if x1 > width || y1 > height {
+            bail!("TileRect {self:?} out of bounds for {width}x{height}");
+        }
+        Ok(pixels)
+    }
+
+    /// Returns `true` if `self` and `other` share at least one pixel.
+    #[inline]
+    pub fn overlaps(self, other: Self) -> bool {
+        let ax0 = u64::from(self.x);
+        let ax1 = ax0 + u64::from(self.w);
+        let ay0 = u64::from(self.y);
+        let ay1 = ay0 + u64::from(self.h);
+
+        let bx0 = u64::from(other.x);
+        let bx1 = bx0 + u64::from(other.w);
+        let by0 = u64::from(other.y);
+        let by1 = by0 + u64::from(other.h);
+
+        ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1
+    }
+
+    fn write_framed<W: Write>(self, stream: &mut W) -> Result<()> {
+        write_fixed::<TILE_RECT_LEN, _>(stream, |cur| {
+            cur.put_u32(self.x);
+            cur.put_u32(self.y);
+            cur.put_u32(self.w);
+            cur.put_u32(self.h);
+        })
+    }
+
+    fn read_framed<R: Read>(stream: &mut R) -> Result<(Self, usize)> {
+        let rect = read_fixed::<TILE_RECT_LEN, _, _>(stream, |cur| {
+            Ok(Self {
+                x: cur.get_u32(),
+                y: cur.get_u32(),
+                w: cur.get_u32(),
+                h: cur.get_u32(),
+            })
+        })?;
+        let pixels = rect.checked_pixels().location(loc!())?;
+        Ok((rect, pixels))
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct RawBufferHeader {
+    pub frame_seq: u64,
+    pub client: ClientId,
+    pub surface: WlSurfaceId,
+    pub metadata: BufferMetadata,
+    pub n_tiles: u32,
+    pub bands: Option<Vec<RowBand>>,
+}
+
+const RAW_BUFFER_HEADER_LEN: usize = 42;
+
+impl Framed for RawBufferHeader {
+    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        write_fixed::<RAW_BUFFER_HEADER_LEN, _>(stream, |cur| {
+            cur.put_u64(self.frame_seq);
+            cur.put_u64(self.client.0);
+            cur.put_u64(self.surface.0);
+            cur.put_i32(self.metadata.width);
+            cur.put_i32(self.metadata.height);
+            cur.put_i32(self.metadata.stride);
+            cur.put_u8(self.metadata.format.into());
+            cur.put_u32(self.n_tiles);
+            cur.put_u8(u8::from(self.bands.is_some()));
+        })
+        .location(loc!())?;
+        if let Some(bands) = &self.bands {
+            bands.len().framed_write(stream).location(loc!())?;
+            for band in bands {
+                write_fixed::<8, _>(stream, |cur| {
+                    cur.put_u32(band.y0);
+                    cur.put_u32(band.y1);
+                })
+                .location(loc!())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
+        let (frame_seq, client, surface, metadata, n_tiles, has_bands) =
+            read_fixed::<RAW_BUFFER_HEADER_LEN, _, _>(stream, |cur| {
+                let frame_seq = cur.get_u64();
+                let client = ClientId(cur.get_u64());
+                let surface = WlSurfaceId(cur.get_u64());
+                let width = cur.get_i32();
+                let height = cur.get_i32();
+                let stride = cur.get_i32();
+                let format = decode_tag::<BufferFormat>(cur.get_u8(), "BufferFormat")?;
+                let n_tiles = cur.get_u32();
+                let has_bands = match cur.get_u8() {
+                    0 => false,
+                    1 => true,
+                    tag => bail!("invalid bands tag: {tag}"),
+                };
+                Ok((
+                    frame_seq,
+                    client,
+                    surface,
+                    BufferMetadata {
+                        width,
+                        height,
+                        stride,
+                        format,
+                    },
+                    n_tiles,
+                    has_bands,
+                ))
+            })
+            .location(loc!())?;
+        let bands = if has_bands {
+            let n_bands = u32::framed_read(stream).location(loc!())? as usize;
+            if metadata.height < 0 || n_bands > metadata.height as usize {
+                bail!(
+                    "invalid band count {n_bands} for buffer height {}",
+                    metadata.height
+                );
+            }
+            let mut bands = Vec::with_capacity(n_bands.min(1024));
+            for _ in 0..n_bands {
+                let band = read_fixed::<8, _, _>(stream, |cur| {
+                    Ok(RowBand {
+                        y0: cur.get_u32(),
+                        y1: cur.get_u32(),
+                    })
+                })
+                .location(loc!())?;
+                bands.push(band);
+            }
+            Some(bands)
+        } else {
+            None
+        };
+        Ok(Self {
+            frame_seq,
+            client,
+            surface,
+            metadata,
+            n_tiles,
+            bands,
+        })
+    }
+}
+
+#[inline]
+fn zstd_compress_bound(src_size: usize) -> usize {
+    #[cfg(not(miri))]
+    {
+        zstd_safe::compress_bound(src_size)
+    }
+    #[cfg(miri)]
+    {
+        // Pure-arithmetic equivalent of libzstd's `ZSTD_COMPRESSBOUND` macro
+        // so framing bounds tests run under Miri without calling C FFI.
+        #[cfg(target_pointer_width = "64")]
+        const ZSTD_MAX_INPUT_SIZE: usize = 0xFF00_FF00_FF00_FF00;
+        #[cfg(not(target_pointer_width = "64"))]
+        const ZSTD_MAX_INPUT_SIZE: usize = 0xFF00_FF00;
+        if src_size >= ZSTD_MAX_INPUT_SIZE {
+            0
+        } else {
+            let margin = if src_size < (128 << 10) {
+                ((128 << 10) - src_size) >> 11
+            } else {
+                0
+            };
+            src_size + (src_size >> 8) + margin
+        }
+    }
+}
+
+#[inline]
+fn validate_exact_len(actual: usize, expected: usize, label: &str) -> Result<()> {
+    if actual != expected {
+        bail!("{label} len {actual} != expected {expected}");
+    }
+    Ok(())
+}
+
+#[inline]
+fn validate_zstd_len(actual: usize, expected_uncompressed: usize, label: &str) -> Result<()> {
+    let max_len = zstd_compress_bound(expected_uncompressed);
+    if actual > max_len {
+        bail!("{label} len {actual} exceeds compress_bound {max_len}");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum EncodedBytes {
+    Uncompressed(Vec<u8>),
+    Zstd(Vec<u8>),
+}
+
+impl EncodedBytes {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Uncompressed(data) | Self::Zstd(data) => data.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn validate(&self, expected_uncompressed_len: usize) -> Result<()> {
+        match self {
+            Self::Uncompressed(data) => validate_exact_len(
+                data.len(),
+                expected_uncompressed_len,
+                "uncompressed payload",
+            ),
+            Self::Zstd(data) => {
+                validate_zstd_len(data.len(), expected_uncompressed_len, "zstd payload")
+            },
+        }
+    }
+
+    fn write_framed<W: Write>(
+        &self,
+        expected_uncompressed_len: usize,
+        stream: &mut W,
+    ) -> Result<()> {
+        self.validate(expected_uncompressed_len).location(loc!())?;
+        let (tag, data) = match self {
+            Self::Uncompressed(data) => (CompressionTag::Uncompressed, data),
+            Self::Zstd(data) => (CompressionTag::Zstd, data),
+        };
+        u8::from(tag).framed_write(stream).location(loc!())?;
+        data.framed_write(stream).location(loc!())
+    }
+
+    fn read_framed<R: Read>(expected_uncompressed_len: usize, stream: &mut R) -> Result<Self> {
+        match read_tag(stream, "EncodedBytes").location(loc!())? {
+            CompressionTag::Uncompressed => Ok(Self::Uncompressed(
+                read_exact_len_vec(stream, expected_uncompressed_len, "uncompressed payload")
+                    .location(loc!())?,
+            )),
+            CompressionTag::Zstd => Ok(Self::Zstd(
+                read_bounded_vec(stream, zstd_compress_bound(expected_uncompressed_len))
+                    .location(loc!())?,
+            )),
+        }
+    }
+}
+
+impl fmt::Debug for EncodedBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Uncompressed(v) => write!(f, "Uncompressed([{}])", v.len()),
+            Self::Zstd(v) => write!(f, "Zstd([{}])", v.len()),
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+enum AlphaChannelTag {
+    Constant = 0,
+    Uncompressed = 1,
+    Zstd = 2,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum AlphaChannel {
+    Omitted,
+    Constant(u8),
+    Uncompressed(Vec<u8>),
+    Zstd(Vec<u8>),
+}
+
+impl AlphaChannel {
+    fn payload_len(&self) -> usize {
+        match self {
+            Self::Omitted => 0,
+            Self::Constant(_) => 1,
+            Self::Uncompressed(data) | Self::Zstd(data) => data.len(),
+        }
+    }
+
+    fn validate(&self, expected_pixels: usize, has_alpha: bool) -> Result<()> {
+        if matches!(self, Self::Omitted) {
+            return Ok(());
+        }
+        if !has_alpha {
+            bail!("non-omitted AlphaChannel on Xrgb8888 buffer");
+        }
+        match self {
+            Self::Omitted | Self::Constant(_) => Ok(()),
+            Self::Uncompressed(data) => {
+                validate_exact_len(data.len(), expected_pixels, "uncompressed alpha")
+            },
+            Self::Zstd(data) => validate_zstd_len(data.len(), expected_pixels, "zstd alpha"),
+        }
+    }
+
+    fn write_framed<W: Write>(&self, expected_pixels: usize, stream: &mut W) -> Result<()> {
+        self.validate(expected_pixels, true).location(loc!())?;
+        let (tag, data) = match self {
+            Self::Omitted => bail!("attempted to write omitted AlphaChannel"),
+            Self::Constant(a) => {
+                return stream
+                    .write_all(&[AlphaChannelTag::Constant.into(), *a])
+                    .location(loc!());
+            },
+            Self::Uncompressed(data) => (AlphaChannelTag::Uncompressed, data),
+            Self::Zstd(data) => (AlphaChannelTag::Zstd, data),
+        };
+        u8::from(tag).framed_write(stream).location(loc!())?;
+        data.framed_write(stream).location(loc!())
+    }
+
+    fn read_framed<R: Read>(expected_pixels: usize, stream: &mut R) -> Result<Self> {
+        match read_tag(stream, "AlphaChannel").location(loc!())? {
+            AlphaChannelTag::Constant => {
+                Ok(Self::Constant(u8::framed_read(stream).location(loc!())?))
+            },
+            AlphaChannelTag::Uncompressed => Ok(Self::Uncompressed(
+                read_exact_len_vec(stream, expected_pixels, "uncompressed alpha")
+                    .location(loc!())?,
+            )),
+            AlphaChannelTag::Zstd => Ok(Self::Zstd(
+                read_bounded_vec(stream, zstd_compress_bound(expected_pixels)).location(loc!())?,
+            )),
+        }
+    }
+}
+
+impl fmt::Debug for AlphaChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Omitted => write!(f, "Omitted"),
+            Self::Constant(a) => write!(f, "Constant({a})"),
+            Self::Uncompressed(v) => write!(f, "Uncompressed([{}])", v.len()),
+            Self::Zstd(v) => write!(f, "Zstd([{}])", v.len()),
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+enum PayloadTag {
+    SolidOpaque = 0,
+    SolidAlpha = 1,
+    PaletteOpaque = 2,
+    PaletteAlpha = 3,
+    AosOpaque = 4,
+    AosAlpha = 5,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum TilePayload {
+    Solid([u8; 4]),
+    Palette {
+        has_alpha: bool,
+        palette: Vec<u8>,
+        data: EncodedBytes,
+    },
+    AosZstd {
+        predictors: Vec<u8>,
+        color: EncodedBytes,
+        alpha: AlphaChannel,
+    },
+}
+
+impl TilePayload {
+    fn payload_len(&self) -> usize {
+        match self {
+            Self::Solid(px) => {
+                if px[3] == 0xFF {
+                    3
+                } else {
+                    4
+                }
+            },
+            Self::Palette { palette, data, .. } => palette.len() + data.len(),
+            Self::AosZstd {
+                predictors,
+                color,
+                alpha,
+            } => predictors.len() + color.len() + alpha.payload_len(),
+        }
+    }
+
+    fn write_framed<W: Write>(
+        &self,
+        rect: TileRect,
+        pixels: usize,
+        has_alpha: bool,
+        stream: &mut W,
+    ) -> Result<()> {
+        match self {
+            Self::Solid(px) => {
+                if px[3] == 0xFF {
+                    u8::from(PayloadTag::SolidOpaque)
+                        .framed_write(stream)
+                        .location(loc!())?;
+                    stream.write_all(&px[..3]).location(loc!())?;
+                } else {
+                    if !has_alpha {
+                        bail!("translucent Solid tile on Xrgb8888 buffer");
+                    }
+                    u8::from(PayloadTag::SolidAlpha)
+                        .framed_write(stream)
+                        .location(loc!())?;
+                    stream.write_all(px).location(loc!())?;
+                }
+            },
+            Self::Palette {
+                has_alpha: pal_alpha,
+                palette,
+                data,
+            } => {
+                if *pal_alpha && !has_alpha {
+                    bail!("translucent Palette tile on Xrgb8888 buffer");
+                }
+                let entry_bytes = if *pal_alpha { 4 } else { 3 };
+                if !palette.len().is_multiple_of(entry_bytes) {
+                    bail!(
+                        "palette byte len {} is not a multiple of {entry_bytes}",
+                        palette.len()
+                    );
+                }
+                let n_colors = palette.len() / entry_bytes;
+                if !(2..=256).contains(&n_colors) {
+                    bail!("invalid palette color count {n_colors}");
+                }
+                let tag = if *pal_alpha {
+                    PayloadTag::PaletteAlpha
+                } else {
+                    PayloadTag::PaletteOpaque
+                };
+                write_fixed::<2, _>(stream, |cur| {
+                    cur.put_u8(tag.into());
+                    cur.put_u8((n_colors - 2) as u8);
+                })
+                .location(loc!())?;
+                stream.write_all(palette).location(loc!())?;
+                let expected_len = packed_palette_indices_len(pixels, n_colors);
+                data.write_framed(expected_len, stream).location(loc!())?;
+            },
+            Self::AosZstd {
+                predictors,
+                color,
+                alpha,
+            } => {
+                let expected_pred_len = (rect.h as usize).div_ceil(4);
+                validate_exact_len(predictors.len(), expected_pred_len, "predictors")
+                    .location(loc!())?;
+                let color_bytes = pixels * 3;
+                if matches!(alpha, AlphaChannel::Omitted) {
+                    u8::from(PayloadTag::AosOpaque)
+                        .framed_write(stream)
+                        .location(loc!())?;
+                    stream.write_all(predictors).location(loc!())?;
+                    color.write_framed(color_bytes, stream).location(loc!())?;
+                } else {
+                    if !has_alpha {
+                        bail!("non-omitted AlphaChannel on Xrgb8888 buffer");
+                    }
+                    u8::from(PayloadTag::AosAlpha)
+                        .framed_write(stream)
+                        .location(loc!())?;
+                    stream.write_all(predictors).location(loc!())?;
+                    color.write_framed(color_bytes, stream).location(loc!())?;
+                    alpha.write_framed(pixels, stream).location(loc!())?;
+                }
+            },
+        }
+        Ok(())
+    }
+
+    fn read_framed<R: Read>(
+        rect: TileRect,
+        pixels: usize,
+        has_alpha: bool,
+        stream: &mut R,
+    ) -> Result<Self> {
+        let tag: PayloadTag = read_tag(stream, "TilePayload").location(loc!())?;
+        match tag {
+            PayloadTag::SolidOpaque => {
+                let mut bgr = [0u8; 3];
+                stream.read_exact(&mut bgr).location(loc!())?;
+                Ok(Self::Solid([bgr[0], bgr[1], bgr[2], 0xFF]))
+            },
+            PayloadTag::SolidAlpha => {
+                if !has_alpha {
+                    bail!("unexpected translucent Solid tile on Xrgb8888 buffer");
+                }
+                let mut bgra = [0u8; 4];
+                stream.read_exact(&mut bgra).location(loc!())?;
+                Ok(Self::Solid(bgra))
+            },
+            PayloadTag::PaletteOpaque | PayloadTag::PaletteAlpha => {
+                let pal_alpha = tag == PayloadTag::PaletteAlpha;
+                if pal_alpha && !has_alpha {
+                    bail!("unexpected translucent Palette tile on Xrgb8888 buffer");
+                }
+                let n_colors_minus_2 = u8::framed_read(stream).location(loc!())?;
+                if n_colors_minus_2 > 254 {
+                    bail!("invalid palette count tag: {n_colors_minus_2}");
+                }
+                let n_colors = usize::from(n_colors_minus_2) + 2;
+                let entry_bytes = if pal_alpha { 4 } else { 3 };
+                let palette =
+                    read_exact_vec_capped(stream, n_colors * entry_bytes).location(loc!())?;
+                let expected_len = packed_palette_indices_len(pixels, n_colors);
+                let data = EncodedBytes::read_framed(expected_len, stream).location(loc!())?;
+                Ok(Self::Palette {
+                    has_alpha: pal_alpha,
+                    palette,
+                    data,
+                })
+            },
+            PayloadTag::AosOpaque | PayloadTag::AosAlpha => {
+                let with_alpha = tag == PayloadTag::AosAlpha;
+                if with_alpha && !has_alpha {
+                    bail!("unexpected alpha payload on Xrgb8888 buffer");
+                }
+                let pred_len = (rect.h as usize).div_ceil(4);
+                let predictors = read_exact_vec_capped(stream, pred_len).location(loc!())?;
+                let color = EncodedBytes::read_framed(pixels * 3, stream).location(loc!())?;
+                let alpha = if with_alpha {
+                    AlphaChannel::read_framed(pixels, stream).location(loc!())?
+                } else {
+                    AlphaChannel::Omitted
+                };
+                Ok(Self::AosZstd {
+                    predictors,
+                    color,
+                    alpha,
+                })
+            },
+        }
+    }
+}
+
+impl fmt::Debug for TilePayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Solid(px) => write!(f, "Solid({px:?})"),
+            Self::Palette {
+                has_alpha,
+                palette,
+                data,
+            } => f
+                .debug_struct("Palette")
+                .field("has_alpha", has_alpha)
+                .field("palette_bytes", &palette.len())
+                .field("data", data)
+                .finish(),
+            Self::AosZstd {
+                predictors,
+                color,
+                alpha,
+            } => f
+                .debug_struct("AosZstd")
+                .field("predictors_bytes", &predictors.len())
+                .field("color", color)
+                .field("alpha", alpha)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct CompressedTile {
+    pub rect: TileRect,
+    pub payload: TilePayload,
+}
+
+impl CompressedTile {
+    pub fn compressed_len(&self) -> usize {
+        self.payload.payload_len()
+    }
+
+    fn write_framed<W: Write>(&self, has_alpha: bool, stream: &mut W) -> Result<()> {
+        let pixels = self.rect.checked_pixels().location(loc!())?;
+        self.rect.write_framed(stream).location(loc!())?;
+        self.payload
+            .write_framed(self.rect, pixels, has_alpha, stream)
+            .location(loc!())
+    }
+
+    fn read_framed<R: Read>(has_alpha: bool, stream: &mut R) -> Result<Self> {
+        let (rect, pixels) = TileRect::read_framed(stream).location(loc!())?;
+        let payload = TilePayload::read_framed(rect, pixels, has_alpha, stream).location(loc!())?;
+        Ok(Self { rect, payload })
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct CompressedTiles {
+    pub metadata: BufferMetadata,
+    pub tiles: Vec<CompressedTile>,
+}
+
+impl CompressedTiles {
+    pub fn size(&self) -> usize {
+        self.tiles.iter().map(CompressedTile::compressed_len).sum()
+    }
+}
+
+const MAX_COALESCED_TILE_BYTES: usize = 256 * 1024;
+
+pub struct StreamingCompressedTiles {
+    pub header: RawBufferHeader,
+    pub tiles: Receiver<CompressedTile>,
+}
+
+impl StreamingCompressedTiles {
+    pub fn uncompressed_size(&self) -> usize {
+        let n_channels = match self.header.metadata.format {
+            BufferFormat::Argb8888 => 4,
+            BufferFormat::Xrgb8888 => 3,
+        };
+        let row_pixels = self.header.metadata.width as usize;
+        match &self.header.bands {
+            None => (self.header.metadata.height as usize) * row_pixels * n_channels,
+            Some(bands) => {
+                let damaged_rows: usize = bands.iter().map(|b| (b.y1 - b.y0) as usize).sum();
+                damaged_rows * row_pixels * n_channels
+            },
+        }
+    }
+
+    pub fn framed_write<W: Write>(self, stream: &mut W) -> Result<usize> {
+        let has_alpha = self.header.metadata.format == BufferFormat::Argb8888;
+        self.header.framed_write(stream).location(loc!())?;
+        // Flush the header immediately so `wprsc` can prepare the destination
+        // `wl_shm` canvas while the first tile is still compressing.
+        stream.flush().location(loc!())?;
+
+        let mut remaining = self.header.n_tiles as usize;
+        let mut total_compressed_size = 0;
+
+        while remaining > 0 {
+            let tile = self
+                .tiles
+                .recv()
+                .context(loc!(), "tile sender dropped before sending all tiles")?;
+            let mut batch_bytes = tile.compressed_len();
+            total_compressed_size += batch_bytes;
+            tile.write_framed(has_alpha, stream).location(loc!())?;
+            remaining -= 1;
+
+            while remaining > 0
+                && batch_bytes < MAX_COALESCED_TILE_BYTES
+                && let Ok(tile) = self.tiles.try_recv()
+            {
+                let tile_len = tile.compressed_len();
+                batch_bytes += tile_len;
+                total_compressed_size += tile_len;
+                tile.write_framed(has_alpha, stream).location(loc!())?;
+                remaining -= 1;
+            }
+
+            stream.flush().location(loc!())?;
+        }
+
+        Ok(total_compressed_size)
+    }
+}
+
+pub struct CompressedTileStream {
+    pub header: RawBufferHeader,
+    pub tiles: Receiver<Result<CompressedTile>>,
+}
+
+impl CompressedTileStream {
+    pub fn read_from_stream<R: Read, F>(stream: &mut R, on_stream: F) -> Result<()>
+    where
+        F: FnOnce(Self) -> Result<()>,
+    {
+        let header = RawBufferHeader::framed_read(stream).location(loc!())?;
+        let has_alpha = header.metadata.format == BufferFormat::Argb8888;
+        let n_tiles = header.n_tiles;
+        let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+        on_stream(Self {
+            header,
+            tiles: tiles_rx,
+        })
+        .location(loc!())?;
+
+        for _ in 0..n_tiles {
+            match CompressedTile::read_framed(has_alpha, stream) {
+                Ok(tile) => {
+                    // Drain all `n_tiles` off `stream` even if the consumer dropped
+                    // `tiles_rx` early (e.g. when `handle_buffer` fails to decode) so
+                    // unread tile bytes cannot desynchronize the next `MessageType` on
+                    // the socket.
+                    _ = tiles_tx.send(Ok(tile));
+                },
+                Err(err) => {
+                    _ = tiles_tx.send(Err(anyhow!("{err:#}")));
+                    return Err(err).location(loc!());
+                },
+            }
+        }
+        Ok(())
     }
 }
 

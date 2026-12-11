@@ -597,7 +597,7 @@ pub fn commit_impl(
                         .is_deferred(surface_id)
                 {
                     let prev_meta = match &tracked.state.buffer {
-                        Some(BufferAssignment::New(buf)) => Some(buf.metadata),
+                        Some(BufferAssignment::New(metadata)) => Some(*metadata),
                         _ => None,
                     };
                     let res = compositor_utils::with_buffer_contents(buffer, |_data, spec| {
@@ -661,17 +661,21 @@ pub fn commit_impl(
                         &mut state.session.as_mut().unwrap().frame_backpressure;
                     let commit_buf_res =
                         compositor_utils::with_buffer_contents(buffer, |data, spec| -> Result<_> {
-                            tracked
+                            let metadata = tracked
                                 .state
                                 .set_smithay_external_buffer(&spec)
                                 .location(loc!())?;
                             filtering::filter_and_compress_streaming(
                                 data,
+                                tracked.state.client,
+                                surface_id,
+                                metadata,
+                                None,
                                 &mut state.compressor,
-                                |shards| {
+                                |mut tiles| {
                                     raw_buffer_sent = true;
-                                    let frame_seq = frame_backpressure.allocate_seq();
-                                    writer.send(SendType::RawBuffer { frame_seq, shards });
+                                    tiles.header.frame_seq = frame_backpressure.allocate_seq();
+                                    writer.send(SendType::RawBuffer(tiles));
                                 },
                             );
                             Ok(())
@@ -741,7 +745,7 @@ pub fn commit_impl(
                         || (is_paused && tracked.state.buffer.is_some()));
                 if defer_bufferless {
                     if !surface_attributes.damage.is_empty() {
-                        if let Some(BufferAssignment::New(buf)) = &tracked.state.buffer {
+                        if let Some(BufferAssignment::New(metadata)) = &tracked.state.buffer {
                             let rects = compositor_utils::damage_to_buffer_rects(
                                 &surface_attributes.damage,
                                 tracked.state.buffer_scale,
@@ -751,7 +755,7 @@ pub fn commit_impl(
                                     .unwrap_or(Transform::Normal)
                                     .into_smithay(),
                                 tracked.state.viewport_state.as_ref(),
-                                Some((buf.metadata.width, buf.metadata.height)),
+                                Some((metadata.width, metadata.height)),
                             );
                             tracked.pending_damage.merge(rects);
                         } else {
@@ -867,7 +871,7 @@ pub fn commit_impl(
             .buffer
             .as_ref()
             .and_then(|buffer| match buffer {
-                BufferAssignment::New(buf) => Some((buf.metadata.width, buf.metadata.height)),
+                BufferAssignment::New(metadata) => Some((metadata.width, metadata.height)),
                 BufferAssignment::SinglePixel(_) => Some((1, 1)),
                 BufferAssignment::Removed => None,
             });
