@@ -57,6 +57,7 @@ use crate::filtering::phase_a::plan_incremental_scan;
 use crate::filtering::phase_a::quad_grid_slot;
 use crate::filtering::phase_a::scroll_sub_band_range_if_2d;
 use crate::filtering::phase_a::tile_quadrants;
+use crate::filtering::phase_a::try_prescreen_compressed_shadow;
 use crate::filtering::phase_a::zero_shadow_row_padding;
 use crate::filtering::prefetch;
 use crate::filtering::scroll;
@@ -871,13 +872,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
         plan_incremental_scan(&metadata, None).expect("full-frame tile plan cannot fail");
 
     if let Some(shadow) = shadow_out.as_deref_mut() {
-        shadow.clear();
-        let raw = shadow.raw_pixels_mut();
-        if raw.capacity() < byte_len {
-            raw.reserve_exact(byte_len);
-        } else if raw.capacity() > byte_len.saturating_mul(2) {
-            raw.shrink_to(byte_len);
-        }
+        shadow.prepare_raw_for_full(byte_len);
     }
 
     // SAFETY: Vec4u8 is a repr(C, packed) wrapper around [u8; 4].
@@ -1788,9 +1783,36 @@ pub(crate) fn filter_and_compress_incremental_streaming_impl(
         };
     }
 
+    // Do not consume `reset_pending` before the unchanged-frame check so an
+    // unchanged incremental frame never swallows an in-band cache reset.
+    let (active_tile_cache, disabled_cache) = match tile_cache {
+        Some(cache) if cache.is_enabled() => (Some(cache), None),
+        Some(cache) => (None, Some(cache)),
+        None => (None, None),
+    };
+
+    if shadow.is_compressed() {
+        if let Some(cache) = active_tile_cache.as_deref()
+            && try_prescreen_compressed_shadow(
+                data,
+                metadata,
+                bands,
+                &shadow.quad_hashes,
+                cache.hash_key(),
+                compressor,
+            )
+        {
+            return IncrementalFrameResult {
+                copy_rects: Vec::new(),
+                dirty_tiles: Vec::new(),
+            };
+        }
+        shadow.decompress_cold(compressor);
+    }
+
     let copy_outcome = scroll::detect_copy_rects_outcome_with_last_and_hints(
         data,
-        &shadow.pixels()[..byte_len],
+        &shadow.raw_pixels()[..byte_len],
         metadata,
         bands,
         last_copy_rects.as_deref(),
@@ -1808,13 +1830,6 @@ pub(crate) fn filter_and_compress_incremental_streaming_impl(
     let dirty_slots: Vec<AtomicU32> = (0..total_slots)
         .map(|_| AtomicU32::new(SlotDirty::CLEAN_RAW))
         .collect();
-    // Do not consume `reset_pending` before the unchanged-frame check so an
-    // unchanged incremental frame never swallows an in-band cache reset.
-    let (active_tile_cache, disabled_cache) = match tile_cache {
-        Some(cache) if cache.is_enabled() => (Some(cache), None),
-        Some(cache) => (None, Some(cache)),
-        None => (None, None),
-    };
     let slot_scans = active_tile_cache
         .as_ref()
         .map(|cache| SlotScans::new(total_slots, *cache.hash_key()));
@@ -2019,6 +2034,7 @@ pub(crate) fn filter_and_compress_incremental_streaming_impl(
             dirty_tiles: Vec::new(),
         };
     }
+    shadow.incompressible = false;
 
     if let Some(cache) = active_tile_cache {
         let mut slot_scans = slot_scans.unwrap();
@@ -2053,7 +2069,7 @@ pub(crate) fn filter_and_compress_incremental_streaming_impl(
         };
         let disconnected = AtomicBool::new(false);
         if n_tiles > 0 {
-            let shadow_ptr = shadow.pixels().as_ptr().cast::<Vec4u8>();
+            let shadow_ptr = shadow.raw_pixels().as_ptr().cast::<Vec4u8>();
             // SAFETY: `shadow` has length `>= total_pixels * 4`, Phase A workers have
             // joined, and `Vec4u8` is `repr(C, packed)` with alignment 1.
             let shadow_aos = unsafe { BufferPointer::new(&shadow_ptr, total_pixels) };
@@ -2220,7 +2236,7 @@ pub(crate) fn filter_and_compress_incremental_streaming_impl(
     });
 
     if n_tiles > 0 {
-        let shadow_ptr = shadow.pixels().as_ptr().cast::<Vec4u8>();
+        let shadow_ptr = shadow.raw_pixels().as_ptr().cast::<Vec4u8>();
         // SAFETY: `shadow` has length `>= total_pixels * 4`, Phase A workers have
         // joined, and `Vec4u8` is `repr(C, packed)` with alignment 1.
         let shadow_aos = unsafe { BufferPointer::new(&shadow_ptr, total_pixels) };

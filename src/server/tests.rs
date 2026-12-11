@@ -2584,3 +2584,154 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
     drop(wprsc2);
     _ = std::fs::remove_file(&sock_path);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible() {
+    use crate::filtering::LastCopyRects;
+    use crate::filtering::MIN_DORMANT_COMPRESS_BYTES;
+    use crate::serialization::wayland::BufferFormat;
+
+    let display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    state.session = Some(ClientSession::new(1));
+
+    let big_meta = BufferMetadata {
+        width: 512,
+        height: 512,
+        stride: 512 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    let tiny_meta = BufferMetadata {
+        width: 64,
+        height: 64,
+        stride: 64 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    let make_compressible = |seed: u8| {
+        let mut v = vec![0u8; MIN_DORMANT_COMPRESS_BYTES];
+        for (i, b) in v.iter_mut().enumerate() {
+            *b = seed.wrapping_add(((i / 256) & 0xFF) as u8);
+        }
+        ShadowBuffer::from_pixels(v)
+    };
+    let make_noise = || {
+        let mut v = vec![0u8; MIN_DORMANT_COMPRESS_BYTES];
+        let mut prng = 0x9E37_79B9_7F4A_7C15u64;
+        for chunk in v.as_chunks_mut::<8>().0 {
+            prng = prng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = prng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes());
+        }
+        ShadowBuffer::from_pixels(v)
+    };
+
+    let t0 = Instant::now();
+    let s_noise = WlSurfaceId(1); // oldest (t0) — incompressible
+    let s_old = WlSurfaceId(2); // second oldest (t0 + 1s)
+    let s_mid = WlSurfaceId(3); // third oldest (t0 + 2s)
+    let s_fresh = WlSurfaceId(4); // active (t0 + 25s)
+    let s_tiny = WlSurfaceId(5); // tiny (< 1 MiB, oldest)
+
+    {
+        let session = state.session_mut();
+        session.set_synced_buffer(
+            s_noise,
+            SyncedSurfaceBuffer {
+                metadata: big_meta,
+                shadow: make_noise(),
+                last_copy_rects: LastCopyRects::EMPTY,
+                last_active: t0,
+            },
+        );
+        session.set_synced_buffer(
+            s_old,
+            SyncedSurfaceBuffer {
+                metadata: big_meta,
+                shadow: make_compressible(1),
+                last_copy_rects: LastCopyRects::EMPTY,
+                last_active: t0 + Duration::from_secs(1),
+            },
+        );
+        session.set_synced_buffer(
+            s_mid,
+            SyncedSurfaceBuffer {
+                metadata: big_meta,
+                shadow: make_compressible(2),
+                last_copy_rects: LastCopyRects::EMPTY,
+                last_active: t0 + Duration::from_secs(2),
+            },
+        );
+        session.set_synced_buffer(
+            s_fresh,
+            SyncedSurfaceBuffer {
+                metadata: big_meta,
+                shadow: make_compressible(3),
+                last_copy_rects: LastCopyRects::EMPTY,
+                last_active: t0 + Duration::from_secs(25),
+            },
+        );
+        session.set_synced_buffer(
+            s_tiny,
+            SyncedSurfaceBuffer {
+                metadata: tiny_meta,
+                shadow: ShadowBuffer::from_pixels(vec![0x42u8; 64 * 64 * 4]),
+                last_copy_rects: LastCopyRects::EMPTY,
+                last_active: t0,
+            },
+        );
+    }
+
+    fn synced(state: &WprsServerState, id: WlSurfaceId) -> &SyncedSurfaceBuffer {
+        state.session_ref().surfaces[&id]
+            .synced_buffer
+            .as_ref()
+            .unwrap()
+    }
+
+    // Before idle timeout: nothing compressed.
+    let t_early = t0 + constants::DORMANT_SHADOW_IDLE_TIMEOUT - Duration::from_secs(1);
+    assert_eq!(state.compress_dormant_shadows(t_early), 0);
+
+    // Tick 1 at `t0 + 35s`: oldest 2 eligible surfaces (`s_noise`, `s_old`) are
+    // attempted (`MAX_DORMANT_COMPRESS_PER_TICK == 2`). `s_noise` is marked
+    // incompressible and stays raw; `s_old` compresses; `s_mid` waits for tick 2;
+    // `s_fresh` is not yet idle; `s_tiny` is always skipped.
+    let t1 = t0 + constants::DORMANT_SHADOW_IDLE_TIMEOUT + Duration::from_secs(5);
+    assert_eq!(state.compress_dormant_shadows(t1), 1);
+    assert!(!synced(&state, s_noise).shadow.is_compressed());
+    assert!(!synced(&state, s_noise).shadow.is_dormant_compressible());
+    assert!(synced(&state, s_old).shadow.is_compressed());
+    assert!(!synced(&state, s_mid).shadow.is_compressed());
+    assert!(!synced(&state, s_fresh).shadow.is_compressed());
+    assert!(!synced(&state, s_tiny).shadow.is_compressed());
+
+    // Tick 2 at `t1`: `s_noise` is skipped (already marked incompressible),
+    // so `s_mid` compresses cleanly.
+    assert_eq!(state.compress_dormant_shadows(t1), 1);
+    assert!(synced(&state, s_mid).shadow.is_compressed());
+    assert!(!synced(&state, s_fresh).shadow.is_compressed());
+
+    // Tick 3 at `t1`: no eligible surfaces left until `s_fresh` ages out.
+    assert_eq!(state.compress_dormant_shadows(t1), 0);
+
+    // Once `s_fresh` reaches `DORMANT_SHADOW_IDLE_TIMEOUT`, it compresses too;
+    // `s_tiny` stays raw forever.
+    let t2 = t0 + Duration::from_secs(25) + constants::DORMANT_SHADOW_IDLE_TIMEOUT;
+    assert_eq!(state.compress_dormant_shadows(t2), 1);
+    assert!(synced(&state, s_fresh).shadow.is_compressed());
+    assert!(!synced(&state, s_tiny).shadow.is_compressed());
+}

@@ -22,6 +22,7 @@ use super::test_vec;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::ClientTileCache;
 use crate::filtering::FrameHints;
+use crate::filtering::MIN_DORMANT_COMPRESS_BYTES;
 use crate::filtering::RowDiffKernel;
 use crate::filtering::ScalarKernel;
 use crate::filtering::ServerTileCache;
@@ -58,6 +59,8 @@ use crate::filtering::phase_a::diff_and_update_scroll_worker;
 use crate::filtering::phase_a::diff_and_update_strip_with_tier;
 use crate::filtering::phase_a::diff_and_update_worker;
 use crate::filtering::phase_a::merge_cropped_quad_slots;
+use crate::filtering::phase_a::parallel_compress_chunks_with;
+use crate::filtering::phase_a::parallel_decompress_chunks_uninit_with;
 use crate::filtering::phase_a::phase_b_owner_non_scroll;
 use crate::filtering::phase_a::plan_incremental_scan;
 use crate::filtering::phase_a::sub_band_idx_for_rect;
@@ -2194,4 +2197,327 @@ fn test_half_dram_hash_screening_correctness_and_invalidation() {
     assert_eq!(res.dirty_tiles.len(), 1);
     assert_eq!(sh.valid_band_count(), 0);
     assert_eq!(sh.pixels(), f_edit.as_slice());
+}
+
+#[test]
+fn test_dormant_shadow_parallel_chunks_miri_sound() {
+    // Pure-Rust codec exercising the exact parallel disjoint-slot compress
+    // and uninitialized `Vec<u8>` decompress paths under both native and
+    // `--cfg miri` builds.
+    let mut comp = ShardingCompressor::new(
+        NonZeroUsize::new(if cfg!(miri) { 2 } else { 4 }).unwrap(),
+        1,
+    )
+    .unwrap();
+
+    for &(len, chunk_size) in &[(4096usize, 1024usize), (4321, 1024), (512, 1024)] {
+        let input: Vec<u8> = (0..len)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 3)) & 0xFF) as u8)
+            .collect();
+
+        // `len >= (len / 4) * 3 + 1` -> incompressible abort returns `None`.
+        let compressed = parallel_compress_chunks_with(
+            &input,
+            chunk_size,
+            (len / 4) * 3 + 1,
+            &mut comp.pool,
+            |_state, chunk, scratch| {
+                scratch.clear();
+                for &b in chunk {
+                    scratch.push(b ^ 0xA5);
+                }
+                scratch.len()
+            },
+        );
+        assert!(compressed.is_none());
+
+        let compressed = parallel_compress_chunks_with(
+            &input,
+            chunk_size,
+            len + 1,
+            &mut comp.pool,
+            |_state, chunk, scratch| {
+                scratch.clear();
+                scratch.extend(chunk.iter().map(|&b| b ^ 0xA5));
+                scratch.len()
+            },
+        )
+        .expect("expected mock compression to succeed under generous threshold");
+
+        let restored = parallel_decompress_chunks_uninit_with(
+            &compressed,
+            &mut comp.pool,
+            |_state, src, dst| {
+                assert_eq!(src.len(), dst.len());
+                for (&b, slot) in src.iter().zip(dst.iter_mut()) {
+                    slot.write(b ^ 0xA5);
+                }
+                Ok(src.len())
+            },
+        )
+        .unwrap();
+        assert_eq!(restored, input);
+
+        // Error & short-write paths must drop uninit `Vec<u8>` cleanly without
+        // calling `set_len` (sound under Miri).
+        let short_err = parallel_decompress_chunks_uninit_with(
+            &compressed,
+            &mut comp.pool,
+            |_state, src, dst| {
+                let half = src.len() / 2;
+                for (&b, slot) in src[..half].iter().zip(dst[..half].iter_mut()) {
+                    slot.write(b ^ 0xA5);
+                }
+                Ok(half)
+            },
+        );
+        assert!(short_err.is_err());
+
+        let explicit_err = parallel_decompress_chunks_uninit_with(
+            &compressed,
+            &mut comp.pool,
+            |_state, _src, _dst| crate::prelude::bail!("synthetic decode error"),
+        );
+        assert!(explicit_err.is_err());
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_dormant_shadow_zstd_roundtrip_hashes_prescreen_incompressible_and_resize() {
+    let mut comp1 = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+    let mut comp4 = ShardingCompressor::new(NonZeroUsize::new(4).unwrap(), 1).unwrap();
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
+
+    // 1. Small buffer (< MIN_DORMANT_COMPRESS_BYTES) is never compressed.
+    let mut tiny = ShadowBuffer::from_pixels(vec![0x11u8; MIN_DORMANT_COMPRESS_BYTES - 4]);
+    assert!(!tiny.is_dormant_compressible());
+    assert!(!tiny.compress_dormant(&mut comp4));
+    assert!(!tiny.is_compressed());
+    assert_eq!(tiny.compressed_bytes(), None);
+
+    // 2. Incompressible noise buffer (>= 1 MiB) stays Raw, sets incompressible
+    //    so retries skip immediately, and clears incompressible on pixel update.
+    let mut noise = vec![0u8; MIN_DORMANT_COMPRESS_BYTES + 1234];
+    let mut prng = 0x9E37_79B9_7F4A_7C15u64;
+    for chunk in noise.as_chunks_mut::<8>().0 {
+        prng = prng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = prng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes());
+    }
+    let mut sh_noise = ShadowBuffer::from_pixels(noise.clone());
+    assert!(sh_noise.is_dormant_compressible());
+    assert!(!sh_noise.compress_dormant(&mut comp4));
+    assert!(!sh_noise.is_compressed());
+    assert!(!sh_noise.is_dormant_compressible());
+    assert_eq!(sh_noise.pixels(), noise.as_slice());
+    // Mutating clears the incompressible flag.
+    sh_noise.pixels_mut().fill(0x2A);
+    assert!(sh_noise.is_dormant_compressible());
+    assert!(sh_noise.compress_dormant(&mut comp4));
+    assert!(sh_noise.is_compressed());
+    assert_eq!(sh_noise.len(), noise.len());
+    assert!(sh_noise.compressed_bytes().unwrap() < 4096);
+    assert_eq!(
+        sh_noise.ensure_raw(&mut comp1),
+        vec![0x2Au8; noise.len()].as_slice()
+    );
+    assert!(!sh_noise.is_compressed());
+
+    // 3. Full-frame -> compress -> preserved `ShadowQuadHashes` -> unchanged
+    //    pre-screen (stays compressed!) -> dirty wake -> bit-exact incremental
+    //    diff + resize without decompress across Xrgb8888 & Argb8888 and 1T/4T.
+    //    Non-128-multiple dimensions with row-stride padding (`533x519`, stride `+16 B`).
+    let w = 533usize;
+    let h = 519usize;
+    let stride = (w + 4) * 4;
+    let byte_len = h * stride;
+    assert!(byte_len >= MIN_DORMANT_COMPRESS_BYTES);
+    let n_qy = h.div_ceil(SUBTILE_H);
+
+    for format in [BufferFormat::Xrgb8888, BufferFormat::Argb8888] {
+        let has_alpha = format == BufferFormat::Argb8888;
+        let meta = BufferMetadata {
+            width: w as i32,
+            height: h as i32,
+            stride: stride as i32,
+            format,
+        };
+        let mut f0 = vec![0u8; byte_len];
+        for y in 0..h {
+            for x in 0..w {
+                let off = y * stride + x * 4;
+                f0[off] = ((x / 16) * 13 + (y / 16) * 7) as u8;
+                f0[off + 1] = ((y / 8) * 11) as u8;
+                f0[off + 2] = ((x / 32) * 17) as u8;
+                f0[off + 3] = if has_alpha {
+                    0x80u8.wrapping_add(((x / 8 + y / 8) & 0x7F) as u8)
+                } else {
+                    ((x + y) & 0xFF) as u8
+                };
+            }
+        }
+
+        let mut srv = ServerTileCache::new();
+        let mut cli = ClientTileCache::new();
+        let mut canvas = vec![0u8; byte_len];
+        let mut shadow = ShadowBuffer::new();
+
+        let p0 = f0.as_ptr();
+        let bp0 = unsafe { BufferPointer::new(&p0, byte_len) };
+        let mut st0 = None;
+        filter_and_compress_full_streaming(
+            bp0,
+            ClientId(1),
+            WlSurfaceId(1),
+            meta,
+            CompressionMode::Lossless,
+            Some(&mut shadow),
+            Some(&mut srv),
+            &mut comp4,
+            |s| st0 = Some(s),
+        );
+        let mut w0 = Vec::new();
+        st0.unwrap().framed_write(&mut w0).unwrap();
+        let decode = |wire: &[u8],
+                      dst: &mut [u8],
+                      cli: &mut ClientTileCache,
+                      decomp: &mut ShardingDecompressor| {
+            let mut cursor = wire;
+            let mut rx = None;
+            CompressedTileStream::read_from_stream(&mut cursor, |s| {
+                rx = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let val = ValidatedTileStream::new(rx.unwrap()).unwrap();
+            decompress_and_unfilter_streaming(val, decomp, dst, Some(cli)).unwrap();
+        };
+        decode(&w0, &mut canvas, &mut cli, &mut decomp);
+        assert_eq!(shadow.valid_band_count(), n_qy);
+
+        // Compress dormant (4T) and verify `ShadowQuadHashes` stayed intact.
+        assert!(shadow.compress_dormant(&mut comp4));
+        assert!(shadow.is_compressed());
+        assert_eq!(shadow.len(), byte_len);
+        assert_eq!(shadow.valid_band_count(), n_qy);
+        // Already compressed -> second call is a no-op returning false.
+        assert!(!shadow.compress_dormant(&mut comp4));
+
+        // Unchanged repaint (with X-byte noise on Xrgb8888): pre-screen
+        // proves unchanged WITHOUT decompressing shadow!
+        let mut f_same = f0.clone();
+        if !has_alpha {
+            for y in 0..h {
+                f_same[y * stride + 3 * 4 + 3] ^= 0x5A;
+            }
+        }
+        let ps = f_same.as_ptr();
+        let bps = unsafe { BufferPointer::new(&ps, byte_len) };
+        let mut st_same = None;
+        let res_same = filter_and_compress_incremental_streaming(
+            bps,
+            ClientId(1),
+            WlSurfaceId(1),
+            meta,
+            CompressionMode::Lossless,
+            None,
+            &mut shadow,
+            Some(&mut srv),
+            &mut comp4,
+            |s| st_same = Some(s),
+        );
+        assert!(res_same.is_unchanged());
+        assert!(st_same.is_none());
+        assert!(shadow.is_compressed());
+
+        // Grid-aligned unchanged partial band also stays compressed!
+        let aligned_band = [RowBand {
+            y0: SUBTILE_H as u32,
+            y1: (2 * SUBTILE_H) as u32,
+        }];
+        let res_band = filter_and_compress_incremental_streaming(
+            bps,
+            ClientId(1),
+            WlSurfaceId(1),
+            meta,
+            CompressionMode::Lossless,
+            Some(&aligned_band),
+            &mut shadow,
+            Some(&mut srv),
+            &mut comp1,
+            |_| panic!("expected unchanged"),
+        );
+        assert!(res_band.is_unchanged());
+        assert!(shadow.is_compressed());
+
+        // 1-pixel dirty edit wakes compressed shadow, decompresses bit-exact,
+        // keeps `ShadowQuadHashes` valid for Phase-A screening, and emits
+        // only 1 cropped dirty tile!
+        let mut f1 = f0.clone();
+        f1[150 * stride + 200 * 4] ^= 0x77;
+        let p1 = f1.as_ptr();
+        let bp1 = unsafe { BufferPointer::new(&p1, byte_len) };
+        let mut st1 = None;
+        let res1 = filter_and_compress_incremental_streaming(
+            bp1,
+            ClientId(1),
+            WlSurfaceId(1),
+            meta,
+            CompressionMode::Lossless,
+            None,
+            &mut shadow,
+            Some(&mut srv),
+            &mut comp4,
+            |s| st1 = Some(s),
+        );
+        assert!(!shadow.is_compressed());
+        assert_eq!(shadow.valid_band_count(), n_qy);
+        assert_eq!(res1.dirty_tiles.len(), 1);
+        let mut w1 = Vec::new();
+        st1.unwrap().framed_write(&mut w1).unwrap();
+        decode(&w1, &mut canvas, &mut cli, &mut decomp);
+        for y in 0..h {
+            for x in 0..w {
+                let off = y * stride + x * 4;
+                assert_eq!(canvas[off..off + 3], f1[off..off + 3]);
+                if has_alpha {
+                    assert_eq!(canvas[off + 3], f1[off + 3]);
+                }
+            }
+        }
+
+        // Re-compress (1T) then overwrite with a smaller full frame (resize):
+        // must drop compressed storage cleanly without decompressing.
+        assert!(shadow.compress_dormant(&mut comp1));
+        assert!(shadow.is_compressed());
+        let small_meta = BufferMetadata {
+            width: 128,
+            height: 128,
+            stride: 128 * 4,
+            format,
+        };
+        let small_len = 128 * 128 * 4;
+        let f_small = vec![0x33u8; small_len];
+        let p_sm = f_small.as_ptr();
+        let bp_sm = unsafe { BufferPointer::new(&p_sm, small_len) };
+        let mut st_sm = None;
+        filter_and_compress_full_streaming(
+            bp_sm,
+            ClientId(1),
+            WlSurfaceId(1),
+            small_meta,
+            CompressionMode::Lossless,
+            Some(&mut shadow),
+            Some(&mut srv),
+            &mut comp4,
+            |s| st_sm = Some(s),
+        );
+        drop(st_sm);
+        assert!(!shadow.is_compressed());
+        assert_eq!(shadow.pixels(), f_small.as_slice());
+    }
 }

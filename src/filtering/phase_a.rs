@@ -21,10 +21,14 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::slice;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+
+use zstd::zstd_safe;
 
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::MIN_2D_BAND_HEIGHT;
@@ -48,7 +52,10 @@ use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TILE_W;
 use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Rectangle;
+use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
+use crate::sharding_compression::ShardingCompressor;
+use crate::sharding_compression::WorkerPool;
 use crate::vec4u8::Vec4u8;
 
 /// Maximum tight dirty bounding-box area share (`%` of a `<= 128x128`
@@ -281,13 +288,237 @@ pub(crate) struct PhaseAQuadHashes<'a> {
     pub(crate) dense_dirty_bands: u64,
 }
 
+/// Minimum shadow buffer size (bytes) eligible for dormant Zstd compression.
+/// Tiny surfaces (cursors, tooltips, small popups) stay raw so idle sweeps skip
+/// trivial buffers.
+pub const MIN_DORMANT_COMPRESS_BYTES: usize = 1024 * 1024;
+
+/// Chunk size (bytes) for parallel dormant shadow Zstd compression.
+///
+/// `256 KiB` keeps each chunk plus its Zstd scratch inside a 512 KiB L2 cache
+/// while exposing 4 chunks on 1 MiB, 32 chunks on 1080p, and 127 chunks on 4K
+/// for balanced work-stealing across up to 16 workers.
+const DORMANT_COMPRESS_CHUNK_BYTES: usize = 256 * 1024;
+
+/// [`zstd_safe::WriteBuf`] adapter writing directly into uninitialized
+/// `MaybeUninit<u8>` spare capacity without pre-zeroing.
+struct UninitWriteBuf<'a>(&'a mut [MaybeUninit<u8>]);
+
+// SAFETY: `zstd_safe::WriteBuf::write_from` only writes up to `capacity()`
+// bytes into `as_mut_ptr()` without reading uninitialized memory; callers
+// verify the returned byte count equals the full slice before assuming init.
+unsafe impl zstd_safe::WriteBuf for UninitWriteBuf<'_> {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        &[]
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.0.as_mut_ptr().cast::<u8>()
+    }
+
+    #[inline]
+    unsafe fn filled_until(&mut self, _n: usize) {}
+}
+
+#[derive(Clone)]
+pub(crate) struct CompressedShadow {
+    uncompressed_len: usize,
+    chunk_size: usize,
+    /// Concatenated chunk payloads stored as a single allocation so dormant
+    /// surfaces do not scatter many small allocations across worker arenas.
+    data: Box<[u8]>,
+    /// Cumulative end offset in `data` for each chunk.
+    chunk_ends: Box<[usize]>,
+}
+
+pub(crate) fn parallel_compress_chunks_with<S, F>(
+    raw: &[u8],
+    chunk_size: usize,
+    max_compressed: usize,
+    pool: &mut WorkerPool<S>,
+    compress_chunk: F,
+) -> Option<CompressedShadow>
+where
+    S: Send + 'static,
+    F: Fn(&mut S, &[u8], &mut Vec<u8>) -> usize + Sync,
+{
+    let byte_len = raw.len();
+    if byte_len == 0 || chunk_size == 0 || max_compressed == 0 {
+        return None;
+    }
+    let n_chunks = byte_len.div_ceil(chunk_size);
+    let mut chunk_vecs: Vec<Vec<u8>> = (0..n_chunks).map(|_| Vec::new()).collect();
+    let slots = DisjointImageMut::from_slice(&mut chunk_vecs, 1);
+    let next_chunk = AtomicUsize::new(0);
+    let total_compressed = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+
+    pool.execute(n_chunks, |state| {
+        let mut scratch = Vec::new();
+        loop {
+            if aborted.load(Ordering::Relaxed) {
+                break;
+            }
+            let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+            if idx >= n_chunks {
+                break;
+            }
+            let start = idx * chunk_size;
+            let end = (start + chunk_size).min(byte_len);
+            let n = compress_chunk(state, &raw[start..end], &mut scratch);
+            if total_compressed
+                .fetch_add(n, Ordering::Relaxed)
+                .saturating_add(n)
+                >= max_compressed
+            {
+                aborted.store(true, Ordering::Relaxed);
+                break;
+            }
+            let chunk_bytes = scratch[..n].to_vec();
+            // SAFETY: `idx < n_chunks` is claimed at most once via `next_chunk`,
+            // and `chunk_vecs` is untouched by the caller until `pool.execute` joins.
+            unsafe {
+                *slots.row_ptr(idx, 0) = chunk_bytes;
+            }
+        }
+    });
+
+    if aborted.load(Ordering::Relaxed) {
+        return None;
+    }
+    let total_len: usize = chunk_vecs.iter().map(Vec::len).sum();
+    if total_len >= max_compressed {
+        return None;
+    }
+    let mut data = Vec::with_capacity(total_len);
+    let mut chunk_ends = Vec::with_capacity(n_chunks);
+    for chunk in chunk_vecs {
+        data.extend_from_slice(&chunk);
+        chunk_ends.push(data.len());
+    }
+    Some(CompressedShadow {
+        uncompressed_len: byte_len,
+        chunk_size,
+        data: data.into_boxed_slice(),
+        chunk_ends: chunk_ends.into_boxed_slice(),
+    })
+}
+
+pub(crate) fn parallel_decompress_chunks_uninit_with<S, F>(
+    compressed: &CompressedShadow,
+    pool: &mut WorkerPool<S>,
+    decompress_chunk: F,
+) -> Result<Vec<u8>>
+where
+    S: Send + 'static,
+    F: Fn(&mut S, &[u8], &mut [MaybeUninit<u8>]) -> Result<usize> + Sync,
+{
+    let total_len = compressed.uncompressed_len;
+    if total_len == 0 {
+        return Ok(Vec::new());
+    }
+    let chunk_size = compressed.chunk_size;
+    let n_chunks = compressed.chunk_ends.len();
+    let mut out = Vec::<u8>::with_capacity(total_len);
+    let base = DisjointImageMut::from_uninit_slice(&mut out.spare_capacity_mut()[..total_len], 1);
+    let next_chunk = AtomicUsize::new(0);
+    let chunks_ok = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+
+    pool.execute(n_chunks, |state| {
+        loop {
+            if failed.load(Ordering::Relaxed) {
+                break;
+            }
+            let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+            if idx >= n_chunks {
+                break;
+            }
+            let src_start = if idx == 0 {
+                0
+            } else {
+                compressed.chunk_ends[idx - 1]
+            };
+            let src_end = compressed.chunk_ends[idx];
+            let dst_start = idx * chunk_size;
+            let dst_len = (total_len - dst_start).min(chunk_size);
+            // SAFETY: Chunk destination ranges `[dst_start .. dst_start + dst_len)`
+            // partition `0..total_len <= out.capacity()`, each `idx` is claimed at
+            // most once, and `out` is untouched until `pool.execute` joins.
+            let dst = unsafe { base.row_mut(0, dst_start, dst_len) };
+            match decompress_chunk(state, &compressed.data[src_start..src_end], dst) {
+                Ok(written) if written == dst_len => {
+                    chunks_ok.fetch_add(1, Ordering::Relaxed);
+                },
+                Ok(written) => {
+                    let mut guard = first_err.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(anyhow!(
+                            "dormant shadow chunk {idx} decompressed {written} bytes, expected {dst_len}"
+                        ));
+                    }
+                    failed.store(true, Ordering::Relaxed);
+                    break;
+                },
+                Err(err) => {
+                    let mut guard = first_err.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(err);
+                    }
+                    failed.store(true, Ordering::Relaxed);
+                    break;
+                },
+            }
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+    let completed = chunks_ok.into_inner();
+    if completed != n_chunks {
+        bail!("incomplete dormant shadow decompression: {completed}/{n_chunks} chunks");
+    }
+    // SAFETY: Every chunk in `0..n_chunks` succeeded and initialized its exact
+    // disjoint `[dst_start .. dst_start + dst_len)` slice covering `0..total_len`.
+    unsafe { out.set_len(total_len) };
+    Ok(out)
+}
+
+#[derive(Clone)]
+enum ShadowStorage {
+    Raw(Vec<u8>),
+    Compressed(CompressedShadow),
+}
+
+impl Default for ShadowStorage {
+    fn default() -> Self {
+        Self::Raw(Vec::new())
+    }
+}
+
 /// Per-surface shadow pixel buffer paired with synchronized per-quadrant
 /// keyed 128-bit hashes so Phase A incremental diffing can screen clean
 /// quadrants from `wl_shm` alone without reading `shadow` from DRAM.
+///
+/// Dormant large surfaces (`>= MIN_DORMANT_COMPRESS_BYTES`) can be compressed
+/// in place via [`Self::compress_dormant`] while preserving cached quadrant
+/// hashes intact across sleep/wake cycles. Mutating raw pixels via
+/// [`Self::pixels_mut`] automatically invalidates all cached quadrant hashes so
+/// hashes can never desync from pixel contents.
 #[derive(Clone, Default)]
 pub struct ShadowBuffer {
-    pixels: Vec<u8>,
+    storage: ShadowStorage,
     pub(crate) quad_hashes: ShadowQuadHashes,
+    pub(crate) incompressible: bool,
 }
 
 impl ShadowBuffer {
@@ -299,70 +530,279 @@ impl ShadowBuffer {
     #[inline]
     pub fn from_pixels(pixels: Vec<u8>) -> Self {
         Self {
-            pixels,
+            storage: ShadowStorage::Raw(pixels),
             quad_hashes: ShadowQuadHashes::default(),
+            incompressible: false,
+        }
+    }
+
+    /// Returns raw shadow pixels.
+    ///
+    /// # Panics
+    /// Panics if this buffer is currently compressed; call [`Self::ensure_raw`]
+    /// first.
+    #[inline]
+    pub fn pixels(&self) -> &[u8] {
+        match &self.storage {
+            ShadowStorage::Raw(pixels) => pixels,
+            ShadowStorage::Compressed(_) => {
+                panic!("ShadowBuffer::pixels() called while compressed; call ensure_raw() first")
+            },
+        }
+    }
+
+    /// Returns raw shadow pixels as a byte slice.
+    ///
+    /// # Panics
+    /// Panics if this buffer is currently compressed; call [`Self::ensure_raw`]
+    /// first.
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        self.pixels()
+    }
+
+    /// Returns mutable raw shadow pixels, invalidating cached quadrant hashes
+    /// and clearing any incompressible mark.
+    ///
+    /// # Panics
+    /// Panics if this buffer is currently compressed; call [`Self::ensure_raw`]
+    /// first.
+    #[inline]
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        self.quad_hashes.invalidate_all();
+        self.incompressible = false;
+        match &mut self.storage {
+            ShadowStorage::Raw(pixels) => pixels,
+            ShadowStorage::Compressed(_) => {
+                panic!(
+                    "ShadowBuffer::pixels_mut() called while compressed; call ensure_raw() first"
+                )
+            },
+        }
+    }
+
+    /// Logical uncompressed pixel byte length (whether currently raw or
+    /// dormant-compressed).
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.storage {
+            ShadowStorage::Raw(pixels) => pixels.len(),
+            ShadowStorage::Compressed(compressed) => compressed.uncompressed_len,
         }
     }
 
     #[inline]
-    pub fn pixels(&self) -> &[u8] {
-        &self.pixels
-    }
-
-    #[inline]
-    pub fn as_slice(&self) -> &[u8] {
-        &self.pixels
-    }
-
-    #[inline]
-    pub fn pixels_mut(&mut self) -> &mut [u8] {
-        self.quad_hashes.invalidate_all();
-        &mut self.pixels
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.pixels.len()
-    }
-
-    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.pixels.is_empty()
+        self.len() == 0
+    }
+
+    /// Returns `true` when pixel storage is currently dormant-compressed.
+    #[inline]
+    pub fn is_compressed(&self) -> bool {
+        matches!(self.storage, ShadowStorage::Compressed(_))
+    }
+
+    /// Returns the compressed payload byte size when currently compressed.
+    #[inline]
+    pub fn compressed_bytes(&self) -> Option<usize> {
+        match &self.storage {
+            ShadowStorage::Raw(_) => None,
+            ShadowStorage::Compressed(compressed) => Some(compressed.data.len()),
+        }
+    }
+
+    /// Returns `true` when this raw shadow buffer is eligible for dormant
+    /// compression (`>= MIN_DORMANT_COMPRESS_BYTES` and not marked
+    /// incompressible).
+    #[inline]
+    pub fn is_dormant_compressible(&self) -> bool {
+        !self.incompressible
+            && matches!(
+                &self.storage,
+                ShadowStorage::Raw(pixels) if pixels.len() >= MIN_DORMANT_COMPRESS_BYTES
+            )
     }
 
     #[inline]
     pub fn clear(&mut self) {
-        self.pixels.clear();
+        match &mut self.storage {
+            ShadowStorage::Raw(pixels) => pixels.clear(),
+            ShadowStorage::Compressed(_) => self.storage = ShadowStorage::Raw(Vec::new()),
+        }
         self.quad_hashes.invalidate_all();
+        self.incompressible = false;
     }
 
     #[inline]
     pub fn copy_from(&mut self, other: &Self) {
-        self.pixels.clear();
-        self.pixels.extend_from_slice(&other.pixels);
+        match (&mut self.storage, &other.storage) {
+            (ShadowStorage::Raw(dst), ShadowStorage::Raw(src)) => {
+                dst.clear();
+                dst.extend_from_slice(src);
+            },
+            _ => self.storage.clone_from(&other.storage),
+        }
         self.quad_hashes.clone_from(&other.quad_hashes);
+        self.incompressible = other.incompressible;
+    }
+
+    /// Consumes this buffer and returns its raw pixel vector.
+    ///
+    /// # Panics
+    /// Panics if this buffer is currently compressed; call [`Self::ensure_raw`]
+    /// first.
+    #[inline]
+    pub fn into_pixels(self) -> Vec<u8> {
+        match self.storage {
+            ShadowStorage::Raw(pixels) => pixels,
+            ShadowStorage::Compressed(_) => {
+                panic!(
+                    "ShadowBuffer::into_pixels() called while compressed; call ensure_raw() first"
+                )
+            },
+        }
+    }
+
+    /// Compresses raw pixel storage in place with parallel chunked Zstd L1
+    /// while keeping `ShadowQuadHashes` intact.
+    ///
+    /// Returns `true` if raw pixels were replaced with compressed storage, or
+    /// `false` if the buffer was already compressed, smaller than
+    /// [`MIN_DORMANT_COMPRESS_BYTES`], or incompressible (`>= 75%` of original
+    /// size, in which case it stays raw and is skipped on subsequent sweeps
+    /// until its pixels change).
+    #[instrument(skip_all, level = "debug")]
+    pub fn compress_dormant(&mut self, compressor: &mut ShardingCompressor) -> bool {
+        self.compress_dormant_with_chunk_size(compressor, DORMANT_COMPRESS_CHUNK_BYTES)
+    }
+
+    fn compress_dormant_with_chunk_size(
+        &mut self,
+        compressor: &mut ShardingCompressor,
+        chunk_size: usize,
+    ) -> bool {
+        if self.incompressible {
+            return false;
+        }
+        let ShadowStorage::Raw(raw) = &self.storage else {
+            return false;
+        };
+        let byte_len = raw.len();
+        if byte_len < MIN_DORMANT_COMPRESS_BYTES {
+            return false;
+        }
+        let max_compressed = (byte_len / 4) * 3;
+        let compressed = parallel_compress_chunks_with(
+            raw,
+            chunk_size,
+            max_compressed,
+            &mut compressor.pool,
+            |state, chunk, scratch| {
+                let bound = zstd_safe::compress_bound(chunk.len());
+                scratch.clear();
+                scratch.reserve(bound);
+                state
+                    .compressor
+                    .compress_to_buffer(chunk, scratch)
+                    .expect("dst reserved to compress_bound")
+            },
+        );
+        match compressed {
+            Some(compressed) => {
+                self.storage = ShadowStorage::Compressed(compressed);
+                true
+            },
+            None => {
+                self.incompressible = true;
+                false
+            },
+        }
+    }
+
+    /// Ensures pixel storage is decompressed in place, preserving
+    /// `ShadowQuadHashes`, and returns the raw pixel slice.
+    #[inline]
+    pub fn ensure_raw(&mut self, compressor: &mut ShardingCompressor) -> &[u8] {
+        if self.is_compressed() {
+            self.decompress_cold(compressor);
+        }
+        self.raw_pixels()
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[instrument(skip_all, level = "debug")]
+    pub(crate) fn decompress_cold(&mut self, compressor: &mut ShardingCompressor) {
+        let ShadowStorage::Compressed(compressed) = &self.storage else {
+            return;
+        };
+        let raw = parallel_decompress_chunks_uninit_with(
+            compressed,
+            &mut compressor.pool,
+            |state, src, dst| {
+                let decompressor = state.shadow_decompressor()?;
+                let mut wb = UninitWriteBuf(dst);
+                decompressor
+                    .decompress_to_buffer(src, &mut wb)
+                    .location(loc!())
+            },
+        )
+        .expect("in-process dormant shadow Zstd decompression failed");
+        self.storage = ShadowStorage::Raw(raw);
+    }
+
+    /// Prepares raw capacity for a full-frame overwrite, dropping any dormant
+    /// compressed payload without decompressing it.
+    pub(crate) fn prepare_raw_for_full(&mut self, byte_len: usize) {
+        self.quad_hashes.invalidate_all();
+        self.incompressible = false;
+        match &mut self.storage {
+            ShadowStorage::Raw(pixels) => {
+                pixels.clear();
+                if pixels.capacity() < byte_len {
+                    pixels.reserve_exact(byte_len);
+                } else if pixels.capacity() > byte_len.saturating_mul(2) {
+                    pixels.shrink_to(byte_len);
+                }
+            },
+            ShadowStorage::Compressed(_) => {
+                self.storage = ShadowStorage::Raw(Vec::with_capacity(byte_len));
+            },
+        }
     }
 
     #[inline]
-    pub fn into_pixels(self) -> Vec<u8> {
-        self.pixels
+    pub(crate) fn raw_pixels(&self) -> &[u8] {
+        match &self.storage {
+            ShadowStorage::Raw(pixels) => pixels,
+            ShadowStorage::Compressed(_) => unreachable!("ShadowBuffer must be raw here"),
+        }
     }
 
     #[inline]
     pub(crate) fn raw_pixels_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.pixels
+        match &mut self.storage {
+            ShadowStorage::Raw(pixels) => pixels,
+            ShadowStorage::Compressed(_) => unreachable!("ShadowBuffer must be raw here"),
+        }
     }
 
     #[inline]
     pub(crate) fn raw_pixels_and_quad_hashes_mut(
         &mut self,
     ) -> (&mut Vec<u8>, &mut ShadowQuadHashes) {
-        (&mut self.pixels, &mut self.quad_hashes)
+        match &mut self.storage {
+            ShadowStorage::Raw(pixels) => (pixels, &mut self.quad_hashes),
+            ShadowStorage::Compressed(_) => unreachable!("ShadowBuffer must be raw here"),
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
-        self.pixels.capacity()
+        match &self.storage {
+            ShadowStorage::Raw(pixels) => pixels.capacity(),
+            ShadowStorage::Compressed(compressed) => compressed.data.len(),
+        }
     }
 
     #[cfg(test)]
@@ -376,6 +816,110 @@ impl ShadowBuffer {
             .filter(|&&v| v != 0)
             .count()
     }
+}
+
+/// Checks whether all quadrants covered by a full-frame or grid-aligned band
+/// commit match the preserved `ShadowQuadHashes` of a dormant compressed
+/// [`ShadowBuffer`], returning `true` if the commit is guaranteed unchanged
+/// without decompressing shadow pixels.
+#[cold]
+#[inline(never)]
+pub(crate) fn try_prescreen_compressed_shadow(
+    data: BufferPointer<u8>,
+    metadata: BufferMetadata,
+    bands: Option<&[RowBand]>,
+    quad_hashes: &ShadowQuadHashes,
+    hash_key: &tile_hash::TileHashKey,
+    compressor: &mut ShardingCompressor,
+) -> bool {
+    let width = metadata.width as usize;
+    let height = metadata.height as usize;
+    let stride = metadata.stride as usize;
+    let has_alpha = metadata.format == BufferFormat::Argb8888;
+    if !quad_hashes.matches(width, height, stride, has_alpha, hash_key) {
+        return false;
+    }
+    let n_qx = quad_hashes.n_qx;
+    let n_qy = quad_hashes.n_qy;
+    let stride_quads = quad_hashes.stride_quads;
+
+    let mut check_bands = Vec::with_capacity(n_qy);
+    match bands {
+        None => {
+            for (qy, &valid) in quad_hashes.band_valid.iter().enumerate().take(n_qy) {
+                if valid == 0 {
+                    return false;
+                }
+                check_bands.push(qy);
+            }
+        },
+        Some(row_bands) => {
+            let mut seen = vec![false; n_qy];
+            for rb in row_bands {
+                let y0 = rb.y0 as usize;
+                let y1 = rb.y1 as usize;
+                if y0 >= y1 {
+                    continue;
+                }
+                // Only pre-screen grid-aligned bands so we never read rows
+                // outside the caller's fault-probed `bands` range.
+                if !y0.is_multiple_of(SUBTILE_H) || (y1 != height && !y1.is_multiple_of(SUBTILE_H))
+                {
+                    return false;
+                }
+                let qy0 = y0 / SUBTILE_H;
+                let qy1 = y1.div_ceil(SUBTILE_H).min(n_qy);
+                for (offset, is_seen) in seen[qy0..qy1].iter_mut().enumerate() {
+                    if !*is_seen {
+                        let qy = qy0 + offset;
+                        if quad_hashes.band_valid[qy] == 0 {
+                            return false;
+                        }
+                        *is_seen = true;
+                        check_bands.push(qy);
+                    }
+                }
+            }
+        },
+    }
+    if check_bands.is_empty() {
+        return true;
+    }
+
+    let total_quads = check_bands.len() * n_qx;
+    let next_q = AtomicUsize::new(0);
+    let mismatch = AtomicBool::new(false);
+    compressor.pool.execute(total_quads, |_state| {
+        loop {
+            if mismatch.load(Ordering::Relaxed) {
+                break;
+            }
+            let idx = next_q.fetch_add(1, Ordering::Relaxed);
+            if idx >= total_quads {
+                break;
+            }
+            let qy = check_bands[idx / n_qx];
+            let qx = idx % n_qx;
+            let y0 = qy * SUBTILE_H;
+            let x0 = qx * SUBTILE_W;
+            let rect = TileRect {
+                x: x0 as u32,
+                y: y0 as u32,
+                w: (width - x0).min(SUBTILE_W) as u32,
+                h: (height - y0).min(SUBTILE_H) as u32,
+            };
+            let h = if has_alpha {
+                tile_hash::hash_rect_only_from_ptr::<true>(hash_key, data, stride, rect)
+            } else {
+                tile_hash::hash_rect_only_from_ptr::<false>(hash_key, data, stride, rect)
+            };
+            if h != quad_hashes.hashes[qy * stride_quads + qx] {
+                mismatch.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+    });
+    !mismatch.load(Ordering::Relaxed)
 }
 
 /// Maximum horizontal quadrants tracked on the stack inside a single

@@ -353,6 +353,17 @@ pub struct SyncedSurfaceBuffer {
     pub metadata: BufferMetadata,
     pub shadow: ShadowBuffer,
     pub last_copy_rects: crate::filtering::LastCopyRects,
+    pub last_active: Instant,
+}
+
+/// Advises glibc to return freed `brk` heap pages (such as dropped dormant
+/// shadow buffers below dynamic `M_MMAP_THRESHOLD`) back to the OS.
+fn release_freed_heap_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+    // SAFETY: `malloc_trim(0)` is a thread-safe glibc heap-trimming hint.
+    unsafe {
+        let _ = nix::libc::malloc_trim(0);
+    }
 }
 
 /// Per-surface advisory logical pointer scroll/drag translation hint
@@ -864,6 +875,15 @@ impl WprsServerState {
         )
         .expect("timer registration should never fail");
 
+        lh.insert_source(
+            Timer::from_duration(constants::DORMANT_SHADOW_SWEEP_INTERVAL),
+            |_, _, state| {
+                state.compress_dormant_shadows(Instant::now());
+                TimeoutAction::ToDuration(constants::DORMANT_SHADOW_SWEEP_INTERVAL)
+            },
+        )
+        .expect("timer registration should never fail");
+
         Ok(Self {
             dh: dh.clone(),
             lh,
@@ -1152,6 +1172,54 @@ impl WprsServerState {
         self.session
             .as_ref()
             .map_or(0, |session| session.touch.active_slot_count())
+    }
+
+    /// Compresses up to [`constants::MAX_DORMANT_COMPRESS_PER_TICK`] eligible
+    /// idle surface shadow buffers in place, returning the number of surfaces
+    /// compressed on this tick.
+    #[instrument(skip(self), level = "debug")]
+    pub(crate) fn compress_dormant_shadows(&mut self, now: Instant) -> usize {
+        let Some(session) = self.session.as_mut() else {
+            return 0;
+        };
+        let mut candidates: Vec<(Instant, WlSurfaceId)> = session
+            .surfaces
+            .iter()
+            .filter_map(|(&id, surface_state)| {
+                let synced = surface_state.synced_buffer.as_ref()?;
+                (synced.shadow.is_dormant_compressible()
+                    && now.saturating_duration_since(synced.last_active)
+                        >= constants::DORMANT_SHADOW_IDLE_TIMEOUT)
+                    .then_some((synced.last_active, id))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return 0;
+        }
+        // Compress the oldest dormant surfaces first; break ties deterministically.
+        candidates.sort_unstable_by_key(|&(last_active, id)| (last_active, id.0));
+
+        let mut attempts = 0usize;
+        let mut compressed = 0usize;
+        for (_, id) in candidates {
+            if attempts >= constants::MAX_DORMANT_COMPRESS_PER_TICK {
+                break;
+            }
+            if let Some(synced) = session
+                .surfaces
+                .get_mut(&id)
+                .and_then(|s| s.synced_buffer.as_mut())
+            {
+                attempts += 1;
+                if synced.shadow.compress_dormant(&mut self.compressor) {
+                    compressed += 1;
+                }
+            }
+        }
+        if compressed > 0 {
+            release_freed_heap_memory();
+        }
+        compressed
     }
 
     /// Inserts `surface` into `object_map` and initializes its

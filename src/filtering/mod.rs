@@ -169,6 +169,7 @@ pub use encode::filter_and_compress;
 pub use encode::filter_and_compress_full_streaming;
 pub use encode::filter_and_compress_incremental_streaming;
 pub use encode::filter_and_compress_incremental_streaming_with_hints;
+pub use phase_a::MIN_DORMANT_COMPRESS_BYTES;
 pub use phase_a::ShadowBuffer;
 pub use phase_a::compute_partial_row_bands;
 pub(crate) use phase_a::merge_row_bands;
