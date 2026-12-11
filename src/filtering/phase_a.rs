@@ -20,6 +20,7 @@ use std::collections::BinaryHeap;
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::slice;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -1272,6 +1273,192 @@ pub(crate) unsafe fn diff_and_update_row_band_2d_with<K: RowDiffKernel, const HA
 /// runtime-dispatched [`RowDiffKernel`] context.
 ///
 /// # Safety
+/// Maximum worker count eligible for stack-allocated per-worker Phase A -> B
+/// cache-affinity buckets (larger pools fall back to a single shared counter).
+pub(crate) const MAX_AFFINITY_WORKERS: usize = 64;
+
+/// Maximum Phase-A sub-bands tracked in a stack-allocated `AtomicU8` owner
+/// array (`64` covers up to 8192-px-tall frames with zero heap allocation).
+pub(crate) const MAX_STACK_OWNERS: usize = 64;
+
+/// Cache-line-isolated work-stealing bucket covering task range `[next, end)`.
+#[repr(align(64))]
+pub(crate) struct WorkBucket {
+    next: AtomicUsize,
+    end: usize,
+}
+
+impl WorkBucket {
+    #[inline]
+    pub(crate) const fn new(start: usize, end: usize) -> Self {
+        Self {
+            next: AtomicUsize::new(start),
+            end,
+        }
+    }
+}
+
+/// Lock-free work-stealing cursor over a slice of per-worker [`WorkBucket`]s:
+/// worker `worker_idx` drains its own bucket first and then steals circularly
+/// from `(worker_idx + 1) % p`, `(worker_idx + 2) % p`, ..., guaranteeing every
+/// task in all buckets is claimed exactly once even when fewer than `p` workers
+/// wake.
+pub(crate) struct WorkStealIter<'a> {
+    buckets: &'a [WorkBucket],
+    start_w: usize,
+    step: usize,
+}
+
+impl<'a> WorkStealIter<'a> {
+    #[inline(always)]
+    pub(crate) fn new(buckets: &'a [WorkBucket], worker_idx: usize) -> Self {
+        let p = buckets.len();
+        debug_assert!(p <= 1 || worker_idx < p);
+        let start_w = if p <= 1 { 0 } else { worker_idx };
+        Self {
+            buckets,
+            start_w,
+            step: 0,
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn next_idx(&mut self) -> Option<usize> {
+        let p = self.buckets.len();
+        while self.step < p {
+            let b = self.start_w + self.step;
+            let b = if b < p { b } else { b - p };
+            let Some(bucket) = self.buckets.get(b) else {
+                break;
+            };
+            if bucket.next.load(Ordering::Relaxed) < bucket.end {
+                let idx = bucket.next.fetch_add(1, Ordering::Relaxed);
+                if idx < bucket.end {
+                    return Some(idx);
+                }
+            }
+            self.step += 1;
+        }
+        None
+    }
+}
+
+/// Borrowed Phase-A task scheduler passed across SIMD dispatch boundaries.
+#[derive(Copy, Clone)]
+pub(crate) struct PhaseASchedule<'a> {
+    pub(crate) buckets: &'a [WorkBucket],
+    pub(crate) task_owners: Option<&'a [AtomicU8]>,
+}
+
+impl<'a> PhaseASchedule<'a> {
+    #[inline]
+    pub(crate) fn single(bucket: &'a WorkBucket, task_owners: Option<&'a [AtomicU8]>) -> Self {
+        Self {
+            buckets: slice::from_ref(bucket),
+            task_owners,
+        }
+    }
+
+    #[inline(always)]
+    fn iter(&self, worker_idx: usize) -> WorkStealIter<'a> {
+        WorkStealIter::new(self.buckets, worker_idx)
+    }
+}
+
+/// Computes worker `w`'s contiguous slice `[start, end)` of `0..total` across
+/// `p` buckets, placing even-sized slices first so `256`-px tile pairs
+/// `(2k, 2k+1)` stay on the same worker whenever `total >= 2` permits.
+#[inline]
+pub(crate) fn contiguous_slice(total: usize, p: usize, w: usize) -> (usize, usize) {
+    let base = total / p;
+    let rem = total % p;
+    if base.is_multiple_of(2) {
+        let even_workers = p - rem;
+        if w < even_workers {
+            let start = w * base;
+            (start, start + base)
+        } else {
+            let extra = w - even_workers;
+            let start = even_workers * base + extra * (base + 1);
+            (start, start + base + 1)
+        }
+    } else if w < rem {
+        let start = w * (base + 1);
+        (start, start + base + 1)
+    } else {
+        let start = rem * (base + 1) + (w - rem) * base;
+        (start, start + base)
+    }
+}
+
+/// Maps `rect` to its owning `sub_bands` index (`0..sub_bands.len()`).
+#[inline]
+pub(crate) fn sub_band_idx_for_rect(
+    sub_bands: &[ScanSubBand],
+    rect: TileRect,
+    full_frame_2d: bool,
+) -> usize {
+    let n_sub = sub_bands.len();
+    if full_frame_2d {
+        ((rect.y as usize) / SUBTILE_H).min(n_sub - 1)
+    } else {
+        sub_bands
+            .partition_point(|sb| match *sb {
+                ScanSubBand::RowBand2D { y1, .. } => y1 <= rect.y,
+                ScanSubBand::Strip1D { rect: r, .. } => (r.y + r.h, r.x + r.w) <= (rect.y, rect.x),
+            })
+            .min(n_sub - 1)
+    }
+}
+
+/// Returns the Phase-A worker index (`0..p`) that wrote `rect` on a non-fused
+/// incremental frame, alternating coalesced `> 128`-tall tiles evenly between
+/// their top and bottom `128`-row sub-bands so both even- and odd-band workers
+/// receive L2/L3-hot home tiles.
+#[inline]
+pub(crate) fn phase_b_owner_non_scroll(
+    sub_bands: &[ScanSubBand],
+    owners: &[AtomicU8],
+    rect: TileRect,
+    full_frame_2d: bool,
+    p: usize,
+) -> usize {
+    let mut sb = sub_band_idx_for_rect(sub_bands, rect, full_frame_2d);
+    if rect.h > SUBTILE_H as u32 && sb + 1 < owners.len() && ((rect.x as usize / TILE_W) & 1) == 1 {
+        sb += 1;
+    }
+    (owners[sb].load(Ordering::Relaxed) as usize).min(p - 1)
+}
+
+/// Out-of-line Phase A spatial-bucket wrapper so the 4 KiB bucket array never
+/// lives on `filter_and_compress_incremental_streaming_with_tier`'s stack frame.
+#[inline(never)]
+pub(crate) fn execute_phase_a_spatial<F>(
+    total_tasks: usize,
+    p: usize,
+    owners: Option<&[AtomicU8]>,
+    run: F,
+) where
+    F: FnOnce(&PhaseASchedule<'_>),
+{
+    let mut bucket_storage = [const { MaybeUninit::<WorkBucket>::uninit() }; MAX_AFFINITY_WORKERS];
+    for (w, slot) in bucket_storage[..p].iter_mut().enumerate() {
+        let (start, end) = contiguous_slice(total_tasks, p, w);
+        slot.write(WorkBucket::new(start, end));
+    }
+    // SAFETY: `bucket_storage[..p]` were all initialized above, `WorkBucket`
+    // needs no `Drop`, and `MaybeUninit<WorkBucket>` has identical layout.
+    let buckets = unsafe { slice::from_raw_parts(bucket_storage.as_ptr().cast::<WorkBucket>(), p) };
+    let schedule = PhaseASchedule {
+        buckets,
+        task_owners: owners,
+    };
+    run(&schedule);
+}
+
+/// Worker loop for Phase A incremental shadow diffing on non-fused frames.
+///
+/// # Safety
 /// Every entry in `sub_bands` must cover strictly in-bounds, pairwise-disjoint
 /// regions in `shadow`.
 #[inline(always)]
@@ -1286,16 +1473,13 @@ unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     dirty_slots: &[AtomicU32],
     slot_scans: Option<&SlotScans>,
     cache_non_empty: bool,
-    next_sub: &AtomicUsize,
+    schedule: &PhaseASchedule<'_>,
+    worker_idx: usize,
 ) {
     let stride = shadow.stride();
     assert_eq!(src_img.stride() * 4, stride);
-    let n_sub = sub_bands.len();
-    loop {
-        let idx = next_sub.fetch_add(1, Ordering::Relaxed);
-        if idx >= n_sub {
-            break;
-        }
+    let mut iter = schedule.iter(worker_idx);
+    while let Some(idx) = iter.next_idx() {
         match sub_bands[idx] {
             ScanSubBand::Strip1D { rect, slot_idx } => {
                 // SAFETY: `sub_bands` cover disjoint regions in `shadow`.
@@ -1331,6 +1515,9 @@ unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
                 }
             },
         }
+        if let Some(owners) = schedule.task_owners {
+            owners[idx].store(worker_idx as u8, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1343,7 +1530,8 @@ struct DiffAndUpdateWorker<'a, 'b, 's, const HAS_ALPHA: bool> {
     dirty_slots: &'a [AtomicU32],
     slot_scans: Option<&'a SlotScans>,
     cache_non_empty: bool,
-    next_sub: &'a AtomicUsize,
+    schedule: &'a PhaseASchedule<'a>,
+    worker_idx: usize,
 }
 
 impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for DiffAndUpdateWorker<'_, '_, '_, HAS_ALPHA> {
@@ -1364,7 +1552,8 @@ impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for DiffAndUpdateWorker<'_, '_, 
                 self.dirty_slots,
                 self.slot_scans,
                 self.cache_non_empty,
-                self.next_sub,
+                self.schedule,
+                self.worker_idx,
             );
         }
     }
@@ -1876,7 +2065,8 @@ pub(crate) unsafe fn diff_and_update_worker(
     dirty_slots: &[AtomicU32],
     slot_scans: Option<&SlotScans>,
     cache_non_empty: bool,
-    next_sub: &AtomicUsize,
+    schedule: &PhaseASchedule<'_>,
+    worker_idx: usize,
 ) {
     // SAFETY: Caller upholds `diff_and_update_worker_with` invariants.
     unsafe {
@@ -1890,7 +2080,8 @@ pub(crate) unsafe fn diff_and_update_worker(
                 dirty_slots,
                 slot_scans,
                 cache_non_empty,
-                next_sub,
+                schedule,
+                worker_idx,
             });
         } else {
             tier.dispatch_unsafe(DiffAndUpdateWorker::<false> {
@@ -1902,7 +2093,8 @@ pub(crate) unsafe fn diff_and_update_worker(
                 dirty_slots,
                 slot_scans,
                 cache_non_empty,
-                next_sub,
+                schedule,
+                worker_idx,
             });
         }
     }
