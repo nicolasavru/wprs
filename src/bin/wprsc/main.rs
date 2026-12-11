@@ -225,7 +225,7 @@ fn main() -> Result<()> {
         )
         .unwrap();
 
-    {
+    let control_socket_guard = {
         let capabilities = state.capabilities.clone();
         control_server::start(config.control_socket, move |input: &str| {
             Ok(match input {
@@ -237,17 +237,26 @@ fn main() -> Result<()> {
                 },
             })
         })
-        .location(loc!())?;
-    }
+        .location(loc!())?
+    };
 
     WaylandSource::new(conn, event_queue)
         .insert(event_loop.handle())
         .location(loc!())?;
 
-    event_loop.run(None, &mut state, |_| {}).location(loc!())?;
-    drop(session_lock_monitor);
+    let run_result = event_loop.run(None, &mut state, |_| {}).location(loc!());
 
-    match state.disconnect_reason() {
+    // Tear down the event loop, lock monitor, and client state before unlinking
+    // the control socket; `_log_guard` drops last at scope exit.
+    drop(event_loop);
+    drop(session_lock_monitor);
+    let disconnect_reason = state.disconnect_reason();
+    drop(state);
+    drop(control_socket_guard);
+
+    run_result?;
+
+    match disconnect_reason {
         Some(DisconnectReason::Displaced) => {
             warn!("Disconnected: displaced by a newer client connection.");
             Ok(())
