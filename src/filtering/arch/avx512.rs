@@ -1,0 +1,1072 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! AVX-512 (`512-bit`, `avx512bw + avx512vl + avx512vbmi`) x86_64 row kernels
+//! for direct 3-byte `SubGreen(BGR)` AoS filtering, tile unfiltering, and
+//! shadow diffing.
+//!
+//! Main horizontal encode and decode loops operate on unmasked `192 B`
+//! (`64 px` = `3 x 64 B` `vmovdqu64`) blocks with unmasked `48 B` (`16 px` =
+//! `32 B + 16 B`) remainders so inner loops avoid microcoded masked byte
+//! loads/stores and preserve 64-byte store-to-load forwarding (STLF), reserving
+//! masked byte ops strictly for the `< 16 px` / `< 48 B` end-of-row tail.
+
+use std::arch::x86_64::__m128i;
+use std::arch::x86_64::__m256i;
+use std::arch::x86_64::__m512i;
+use std::arch::x86_64::_mm_loadu_si128;
+use std::arch::x86_64::_mm_sfence;
+use std::arch::x86_64::_mm_storeu_si128;
+use std::arch::x86_64::_mm256_loadu_si256;
+use std::arch::x86_64::_mm256_storeu_si256;
+use std::arch::x86_64::_mm512_abs_epi8;
+use std::arch::x86_64::_mm512_add_epi8;
+use std::arch::x86_64::_mm512_add_epi64;
+use std::arch::x86_64::_mm512_alignr_epi32;
+use std::arch::x86_64::_mm512_bslli_epi128;
+use std::arch::x86_64::_mm512_castsi512_si256;
+use std::arch::x86_64::_mm512_extracti32x4_epi32;
+use std::arch::x86_64::_mm512_inserti32x4;
+use std::arch::x86_64::_mm512_loadu_si512;
+use std::arch::x86_64::_mm512_mask_alignr_epi32;
+use std::arch::x86_64::_mm512_mask_storeu_epi8;
+use std::arch::x86_64::_mm512_maskz_loadu_epi8;
+use std::arch::x86_64::_mm512_maskz_permutexvar_epi8;
+use std::arch::x86_64::_mm512_permutex2var_epi8;
+use std::arch::x86_64::_mm512_permutexvar_epi8;
+use std::arch::x86_64::_mm512_reduce_add_epi64;
+use std::arch::x86_64::_mm512_sad_epu8;
+use std::arch::x86_64::_mm512_set1_epi8;
+use std::arch::x86_64::_mm512_set1_epi32;
+use std::arch::x86_64::_mm512_setzero_si512;
+use std::arch::x86_64::_mm512_shuffle_epi8;
+use std::arch::x86_64::_mm512_storeu_si512;
+use std::arch::x86_64::_mm512_stream_si512;
+use std::arch::x86_64::_mm512_sub_epi8;
+use std::arch::x86_64::_mm512_ternarylogic_epi32;
+use std::arch::x86_64::_mm512_zextsi128_si512;
+use std::arch::x86_64::_mm512_zextsi256_si512;
+
+use super::simd_bytes;
+use super::simd_bytes::Avx512Bytes;
+use crate::buffer_pointer::BufferPointer;
+use crate::filtering::AosKernel;
+use crate::filtering::RowDiffKernel;
+use crate::vec4u8::Vec4u8;
+
+/// In-lane `vpshufb` mask replicating each BGRA pixel's green channel into its
+/// B and R slots while zeroing G and A (`0x80`).
+const SHUF_G: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut p = 0;
+    while p < 16 {
+        let g = ((p & 3) * 4 + 1) as u8;
+        t[p * 4] = g;
+        t[p * 4 + 1] = 0x80;
+        t[p * 4 + 2] = g;
+        t[p * 4 + 3] = 0x80;
+        p += 1;
+    }
+    t
+};
+
+/// Cross-lane `vpermb` indices packing 16 `SubGreen` BGRA pixels into 48
+/// contiguous BGR bytes (`0..48`) followed by 16 alpha bytes (`48..64`).
+const PACK_BGR_ALPHA_IDX: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut p = 0;
+    while p < 16 {
+        t[p * 3] = (p * 4) as u8;
+        t[p * 3 + 1] = (p * 4 + 1) as u8;
+        t[p * 3 + 2] = (p * 4 + 2) as u8;
+        t[48 + p] = (p * 4 + 3) as u8;
+        p += 1;
+    }
+    t
+};
+
+/// Cross-lane `vpermb` indices unpacking 48 BGR bytes (`0..48`) into 16 BGRA
+/// pixels; byte `3` of each pixel is overwritten via `vpternlogd` so lanes
+/// `48..64` are never read.
+const UNPACK_BGR_IDX: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut p = 0;
+    while p < 16 {
+        t[p * 4] = (p * 3) as u8;
+        t[p * 4 + 1] = (p * 3 + 1) as u8;
+        t[p * 4 + 2] = (p * 3 + 2) as u8;
+        t[p * 4 + 3] = 0;
+        p += 1;
+    }
+    t
+};
+
+/// Cross-lane `vpermt2b` indices unpacking 48 BGR bytes (`0..48` from source `a`)
+/// and 16 alpha bytes (`64..80` from source `b`) into 16 BGRA pixels.
+const UNPACK_BGRA_IDX: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut p = 0;
+    while p < 16 {
+        t[p * 4] = (p * 3) as u8;
+        t[p * 4 + 1] = (p * 3 + 1) as u8;
+        t[p * 4 + 2] = (p * 3 + 2) as u8;
+        t[p * 4 + 3] = (64 + p) as u8;
+        p += 1;
+    }
+    t
+};
+
+/// Shifts the 128-byte concatenation `(prev, cur)` left by 3 bytes
+/// (`prev[61..64]` followed by `cur[0..61]`).
+const SHIFT_LEFT3_IDX: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut j = 0;
+    while j < 64 {
+        t[j] = (61 + j) as u8;
+        j += 1;
+    }
+    t
+};
+
+/// Builds a `vpermb` index table shifting a 64-byte vector left by `shift` bytes
+/// (lanes `< shift` are zeroed via opmask `u64::MAX << shift`).
+const fn intra_shift_left_idx(shift: usize) -> [u8; 64] {
+    let mut t = [0u8; 64];
+    let mut j = shift;
+    while j < 64 {
+        t[j] = (j - shift) as u8;
+        j += 1;
+    }
+    t
+}
+
+const PREFIX_SH3_IDX: [u8; 64] = intra_shift_left_idx(3);
+const PREFIX_SH6_IDX: [u8; 64] = intra_shift_left_idx(6);
+const PREFIX_SH12_IDX: [u8; 64] = intra_shift_left_idx(12);
+const PREFIX_SH24_IDX: [u8; 64] = intra_shift_left_idx(24);
+
+/// Repeats pixel 15 (`bytes 45, 46, 47`) across all 16 3-byte pixel slots (`0..48`).
+const CARRY_LAST3_IDX: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut j = 0;
+    while j < 64 {
+        t[j] = (45 + (j % 3)) as u8;
+        j += 1;
+    }
+    t
+};
+
+/// Broadcasts byte `15` across lanes `16..32` and byte `47` across lanes `48..64`
+/// for the first cross-lane step of the 64-byte `Sub1` prefix sum.
+const SUB1_STEP5_IDX: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut j = 16;
+    while j < 32 {
+        t[j] = 15;
+        j += 1;
+    }
+    j = 48;
+    while j < 64 {
+        t[j] = 47;
+        j += 1;
+    }
+    t
+};
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn load_table(table: &[u8; 64]) -> __m512i {
+    // SAFETY: `table` is 64 bytes and this function enables AVX-512BW/VL/VBMI.
+    unsafe { _mm512_loadu_si512(table.as_ptr().cast()) }
+}
+
+/// Loads 48 contiguous bytes without a masked byte load (`vmovdqu ymm` +
+/// `vmovdqu xmm` + `vinserti32x4`), leaving lanes `48..64` zeroed.
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn load_48(p: *const u8) -> __m512i {
+    // SAFETY: Caller guarantees AVX-512VL and `p` is readable for at least 48 bytes.
+    unsafe {
+        let lo = _mm256_loadu_si256(p.cast::<__m256i>());
+        let hi = _mm_loadu_si128(p.add(32).cast::<__m128i>());
+        _mm512_inserti32x4::<2>(_mm512_zextsi256_si512(lo), hi)
+    }
+}
+
+/// Stores the lower 48 bytes of `v` without a masked byte store (`vmovdqu ymm`
+/// + `vextracti32x4` memory store), matching [`load_48`] for exact STLF.
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn store_48(p: *mut u8, v: __m512i) {
+    // SAFETY: Caller guarantees AVX-512VL and `p` is writable for at least 48 bytes.
+    unsafe {
+        _mm256_storeu_si256(p.cast::<__m256i>(), _mm512_castsi512_si256(v));
+        _mm_storeu_si128(
+            p.add(32).cast::<__m128i>(),
+            _mm512_extracti32x4_epi32::<2>(v),
+        );
+    }
+}
+
+/// Splits `3 x 64 B` (`192 B`) contiguous vectors into `4 x 48 B` chunks in
+/// lanes `0..48` via three 1-cycle `valignd` register shifts (lanes `48..64`
+/// hold arbitrary non-zero bytes).
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn split_192_to_4x48(v0: __m512i, v1: __m512i, v2: __m512i) -> [__m512i; 4] {
+    [
+        v0,
+        _mm512_alignr_epi32::<12>(v1, v0),
+        _mm512_alignr_epi32::<8>(v2, v1),
+        _mm512_alignr_epi32::<4>(v2, v2),
+    ]
+}
+
+/// Packs `4 x 48 B` chunks (valid in lanes `0..48`, arbitrary in `48..64`) into
+/// `3 x 64 B` (`192 B`) contiguous vectors via five 1-cycle `valignd` shifts.
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn pack_4x48_to_192(o0: __m512i, o1: __m512i, o2: __m512i, o3: __m512i) -> [__m512i; 3] {
+    // `w0 = [o0[0..12], o1[0..4]]`
+    let w0 = _mm512_mask_alignr_epi32::<4>(o0, 0xF000, o1, o1);
+    // `o1_hi[8..16] = o1[4..12]` -> `w1 = [o1[4..12], o2[0..8]]`
+    let w1 = _mm512_alignr_epi32::<8>(o2, _mm512_alignr_epi32::<12>(o1, o1));
+    // `o2_hi[12..16] = o2[8..12]` -> `w2 = [o2[8..12], o3[0..12]]`
+    let w2 = _mm512_alignr_epi32::<12>(o3, _mm512_alignr_epi32::<12>(o2, o2));
+    [w0, w1, w2]
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn prefix_sum_sub3_48(
+    mut v: __m512i,
+    sh3: __m512i,
+    sh6: __m512i,
+    sh12: __m512i,
+    sh24: __m512i,
+) -> __m512i {
+    // `u64::MAX << shift` zero-masks lanes `< shift` (which LLVM lowers to
+    // hoisted `vpandq` masks with zero in-loop `kmovq`), and for every lane
+    // `j in shift..48`, `PREFIX_SH*_IDX[j] = j - shift < 45`, so non-zero upper
+    // bytes in lanes `48..64` never affect output lanes `0..48`.
+    v = _mm512_add_epi8(v, _mm512_maskz_permutexvar_epi8(u64::MAX << 3, sh3, v));
+    v = _mm512_add_epi8(v, _mm512_maskz_permutexvar_epi8(u64::MAX << 6, sh6, v));
+    v = _mm512_add_epi8(v, _mm512_maskz_permutexvar_epi8(u64::MAX << 12, sh12, v));
+    _mm512_add_epi8(v, _mm512_maskz_permutexvar_epi8(u64::MAX << 24, sh24, v))
+}
+
+/// Computes four parallel 48 B (`192 B`) `Sub3` inverse chunks with a single
+/// 1-cycle carry recurrence per 192 B, updating `carry` and returning packed
+/// `3 x 64 B` contiguous vectors `[w0, w1, w2]`.
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sub3_inverse_192(
+    v0: __m512i,
+    v1: __m512i,
+    v2: __m512i,
+    carry: &mut __m512i,
+    sh3: __m512i,
+    sh6: __m512i,
+    sh12: __m512i,
+    sh24: __m512i,
+    carry_idx: __m512i,
+) -> [__m512i; 3] {
+    let [c0, c1, c2, c3] = split_192_to_4x48(v0, v1, v2);
+    let p0 = prefix_sum_sub3_48(c0, sh3, sh6, sh12, sh24);
+    let p1 = prefix_sum_sub3_48(c1, sh3, sh6, sh12, sh24);
+    let p2 = prefix_sum_sub3_48(c2, sh3, sh6, sh12, sh24);
+    let p3 = prefix_sum_sub3_48(c3, sh3, sh6, sh12, sh24);
+    let b0 = _mm512_permutexvar_epi8(carry_idx, p0);
+    let b1 = _mm512_permutexvar_epi8(carry_idx, p1);
+    let b2 = _mm512_permutexvar_epi8(carry_idx, p2);
+    let b3 = _mm512_permutexvar_epi8(carry_idx, p3);
+    let b01 = _mm512_add_epi8(b0, b1);
+    let b23 = _mm512_add_epi8(b2, b3);
+    let b012 = _mm512_add_epi8(b01, b2);
+    let b0123 = _mm512_add_epi8(b01, b23);
+    let c = *carry;
+    let o0 = _mm512_add_epi8(p0, c);
+    let o1 = _mm512_add_epi8(p1, _mm512_add_epi8(c, b0));
+    let o2 = _mm512_add_epi8(p2, _mm512_add_epi8(c, b01));
+    let o3 = _mm512_add_epi8(p3, _mm512_add_epi8(c, b012));
+    *carry = _mm512_add_epi8(c, b0123);
+    pack_4x48_to_192(o0, o1, o2, o3)
+}
+
+/// Applies `SubGreen` (`B-G, G, R-G, A`) to 16 BGRA pixels and packs the 48 BGR
+/// bytes into lanes `0..48` and 16 alpha bytes into lanes `48..64`.
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn subgreen_pack_16px(v: __m512i, shuf_g: __m512i, pack_idx: __m512i) -> __m512i {
+    let g = _mm512_shuffle_epi8(v, shuf_g);
+    let sg = _mm512_sub_epi8(v, g);
+    _mm512_permutexvar_epi8(pack_idx, sg)
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool>(
+    src: BufferPointer<Vec4u8>,
+    dst_bgr: &mut [u8],
+    dst_alpha: &mut [u8],
+) {
+    let tw = src.len();
+    assert_eq!(dst_bgr.len(), tw * 3);
+    assert!(!HAS_ALPHA || dst_alpha.len() == tw);
+
+    // Main `64 px` (`4 x 64 B BGRA -> 3 x 64 B` unmasked `vmovdqu64` BGR) loop
+    // avoids microcoded 48 B masked byte stores into `raw_row_a`/`raw_row_b`
+    // and matches the 64 B loads of `select_and_filter_row` for exact STLF.
+    // Unmasked `32 B + 16 B` (`store_48`) handles `16..=48 px` remainders and
+    // masked byte ops run strictly on the `< 16 px` tail.
+    let lim64 = tw & !63;
+    let lim16 = tw & !15;
+    let mut x = 0usize;
+    let mut di = 0usize;
+
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI; `x + 64 <= tw` and
+    // `di + 192 <= dst_bgr.len()` in the main loop, `x + 16 <= tw` and
+    // `di + 48 <= dst_bgr.len()` in the 48 B loop, `dst_alpha.len() == tw`
+    // when `HAS_ALPHA`, and the masked tail accesses strictly `lim16..tw`
+    // (`rem <= 15`).
+    unsafe {
+        let shuf_g = load_table(&SHUF_G);
+        let pack_idx = load_table(&PACK_BGR_ALPHA_IDX);
+        let src_p = src.ptr();
+        let bgr_p = dst_bgr.as_mut_ptr();
+        let alpha_p = dst_alpha.as_mut_ptr();
+
+        while x < lim64 {
+            let p0 = subgreen_pack_16px(_mm512_loadu_si512(src_p.add(x).cast()), shuf_g, pack_idx);
+            if HAS_ALPHA {
+                _mm_storeu_si128(
+                    alpha_p.add(x).cast::<__m128i>(),
+                    _mm512_extracti32x4_epi32::<3>(p0),
+                );
+            }
+
+            let p1 = subgreen_pack_16px(
+                _mm512_loadu_si512(src_p.add(x + 16).cast()),
+                shuf_g,
+                pack_idx,
+            );
+            if HAS_ALPHA {
+                _mm_storeu_si128(
+                    alpha_p.add(x + 16).cast::<__m128i>(),
+                    _mm512_extracti32x4_epi32::<3>(p1),
+                );
+            }
+
+            let p2 = subgreen_pack_16px(
+                _mm512_loadu_si512(src_p.add(x + 32).cast()),
+                shuf_g,
+                pack_idx,
+            );
+            if HAS_ALPHA {
+                _mm_storeu_si128(
+                    alpha_p.add(x + 32).cast::<__m128i>(),
+                    _mm512_extracti32x4_epi32::<3>(p2),
+                );
+            }
+
+            let p3 = subgreen_pack_16px(
+                _mm512_loadu_si512(src_p.add(x + 48).cast()),
+                shuf_g,
+                pack_idx,
+            );
+            if HAS_ALPHA {
+                _mm_storeu_si128(
+                    alpha_p.add(x + 48).cast::<__m128i>(),
+                    _mm512_extracti32x4_epi32::<3>(p3),
+                );
+            }
+
+            let [w0, w1, w2] = pack_4x48_to_192(p0, p1, p2, p3);
+            _mm512_storeu_si512(bgr_p.add(di).cast(), w0);
+            _mm512_storeu_si512(bgr_p.add(di + 64).cast(), w1);
+            _mm512_storeu_si512(bgr_p.add(di + 128).cast(), w2);
+
+            x += 64;
+            di += 192;
+        }
+        while x < lim16 {
+            let packed =
+                subgreen_pack_16px(_mm512_loadu_si512(src_p.add(x).cast()), shuf_g, pack_idx);
+            store_48(bgr_p.add(di), packed);
+            if HAS_ALPHA {
+                _mm_storeu_si128(
+                    alpha_p.add(x).cast::<__m128i>(),
+                    _mm512_extracti32x4_epi32::<3>(packed),
+                );
+            }
+            x += 16;
+            di += 48;
+        }
+        let rem = tw - lim16;
+        if rem != 0 {
+            let src_mask = (1u64 << (rem * 4)) - 1;
+            let bgr_mask = (1u64 << (rem * 3)) - 1;
+            let packed = subgreen_pack_16px(
+                _mm512_maskz_loadu_epi8(src_mask, src_p.add(lim16).cast()),
+                shuf_g,
+                pack_idx,
+            );
+            _mm512_mask_storeu_epi8(bgr_p.add(di).cast(), bgr_mask, packed);
+            if HAS_ALPHA {
+                let alpha_mask = (1u64 << rem) - 1;
+                let a128 = _mm512_extracti32x4_epi32::<3>(packed);
+                _mm512_mask_storeu_epi8(
+                    alpha_p.add(lim16).cast(),
+                    alpha_mask,
+                    _mm512_zextsi128_si512(a128),
+                );
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn sad_signed_bytes_impl(data: &[u8]) -> u64 {
+    let lim = (data.len() / 64) * 64;
+    let mut sum = 0u64;
+    // SAFETY: Caller guarantees AVX-512BW and `i + 64 <= data.len()`.
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let mut acc = _mm512_setzero_si512();
+        let mut i = 0usize;
+        while i < lim {
+            let v = _mm512_loadu_si512(data.as_ptr().add(i).cast());
+            let ab = _mm512_abs_epi8(v);
+            acc = _mm512_add_epi64(acc, _mm512_sad_epu8(ab, zero));
+            i += 64;
+        }
+        sum += _mm512_reduce_add_epi64(acc) as u64;
+    }
+    for &b in &data[lim..] {
+        sum += u64::from((b as i8).unsigned_abs());
+    }
+    sum
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn row_sub3_forward_sad_impl(src: &[u8], dst: &mut [u8]) -> u64 {
+    let len = src.len();
+    assert_eq!(dst.len(), len);
+    let lim = (len / 64) * 64;
+    let mut sum = 0u64;
+    // SAFETY: Caller guarantees AVX-512BW/VBMI and `i + 64 <= len`.
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let shift_idx = load_table(&SHIFT_LEFT3_IDX);
+        let mut acc = _mm512_setzero_si512();
+        let mut prev = _mm512_setzero_si512();
+        let mut i = 0usize;
+        while i < lim {
+            let v = _mm512_loadu_si512(src.as_ptr().add(i).cast());
+            let shifted = _mm512_permutex2var_epi8(prev, shift_idx, v);
+            let diff = _mm512_sub_epi8(v, shifted);
+            prev = v;
+            _mm512_storeu_si512(dst.as_mut_ptr().add(i).cast(), diff);
+            acc = _mm512_add_epi64(acc, _mm512_sad_epu8(_mm512_abs_epi8(diff), zero));
+            i += 64;
+        }
+        sum += _mm512_reduce_add_epi64(acc) as u64;
+    }
+    for j in lim..len {
+        let p = if j >= 3 { src[j - 3] } else { 0 };
+        let d = src[j].wrapping_sub(p);
+        dst[j] = d;
+        sum += u64::from((d as i8).unsigned_abs());
+    }
+    sum
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn row_up_forward_sad_impl(cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
+    let len = cur.len();
+    assert_eq!(prev.len(), len);
+    assert_eq!(dst.len(), len);
+    let lim = (len / 64) * 64;
+    let mut sum = 0u64;
+    // SAFETY: Caller guarantees AVX-512BW and `i + 64 <= len`.
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let mut acc = _mm512_setzero_si512();
+        let mut i = 0usize;
+        while i < lim {
+            let c = _mm512_loadu_si512(cur.as_ptr().add(i).cast());
+            let u = _mm512_loadu_si512(prev.as_ptr().add(i).cast());
+            let diff = _mm512_sub_epi8(c, u);
+            _mm512_storeu_si512(dst.as_mut_ptr().add(i).cast(), diff);
+            acc = _mm512_add_epi64(acc, _mm512_sad_epu8(_mm512_abs_epi8(diff), zero));
+            i += 64;
+        }
+        sum += _mm512_reduce_add_epi64(acc) as u64;
+    }
+    for j in lim..len {
+        let d = cur[j].wrapping_sub(prev[j]);
+        dst[j] = d;
+        sum += u64::from((d as i8).unsigned_abs());
+    }
+    sum
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn row_subup3_forward_sad_impl(cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
+    let len = cur.len();
+    assert_eq!(prev.len(), len);
+    assert_eq!(dst.len(), len);
+    let lim = (len / 64) * 64;
+    let mut sum = 0u64;
+    // SAFETY: Caller guarantees AVX-512BW/VBMI and `i + 64 <= len`.
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let shift_idx = load_table(&SHIFT_LEFT3_IDX);
+        let mut acc = _mm512_setzero_si512();
+        let mut prev_up = _mm512_setzero_si512();
+        let mut i = 0usize;
+        while i < lim {
+            let c = _mm512_loadu_si512(cur.as_ptr().add(i).cast());
+            let u = _mm512_loadu_si512(prev.as_ptr().add(i).cast());
+            let up = _mm512_sub_epi8(c, u);
+            let shifted = _mm512_permutex2var_epi8(prev_up, shift_idx, up);
+            let diff = _mm512_sub_epi8(up, shifted);
+            prev_up = up;
+            _mm512_storeu_si512(dst.as_mut_ptr().add(i).cast(), diff);
+            acc = _mm512_add_epi64(acc, _mm512_sad_epu8(_mm512_abs_epi8(diff), zero));
+            i += 64;
+        }
+        sum += _mm512_reduce_add_epi64(acc) as u64;
+    }
+    for j in lim..len {
+        let up = cur[j].wrapping_sub(prev[j]);
+        let prev_u = if j >= 3 {
+            cur[j - 3].wrapping_sub(prev[j - 3])
+        } else {
+            0
+        };
+        let d = up.wrapping_sub(prev_u);
+        dst[j] = d;
+        sum += u64::from((d as i8).unsigned_abs());
+    }
+    sum
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn row_sub3_inverse_impl(src: &[u8], dst: &mut [u8]) {
+    let len = src.len().min(dst.len());
+    assert_eq!(src.len(), len);
+    assert_eq!(dst.len(), len);
+    let lim192 = (len / 192) * 192;
+    let lim48 = (len / 48) * 48;
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI; `192 B` iterations access
+    // `i..i + 192 <= len` via unmasked 64 B loads/stores, `48 B` iterations
+    // access `i..i + 48 <= len` via unmasked 32 B + 16 B loads/stores, and the
+    // masked tail accesses strictly `lim48..len` (`rem <= 47`).
+    unsafe {
+        let sh3 = load_table(&PREFIX_SH3_IDX);
+        let sh6 = load_table(&PREFIX_SH6_IDX);
+        let sh12 = load_table(&PREFIX_SH12_IDX);
+        let sh24 = load_table(&PREFIX_SH24_IDX);
+        let carry_idx = load_table(&CARRY_LAST3_IDX);
+        let src_p = src.as_ptr();
+        let dst_p = dst.as_mut_ptr();
+        let mut carry = _mm512_setzero_si512();
+        let mut i = 0usize;
+        while i < lim192 {
+            let v0 = _mm512_loadu_si512(src_p.add(i).cast());
+            let v1 = _mm512_loadu_si512(src_p.add(i + 64).cast());
+            let v2 = _mm512_loadu_si512(src_p.add(i + 128).cast());
+            let [w0, w1, w2] =
+                sub3_inverse_192(v0, v1, v2, &mut carry, sh3, sh6, sh12, sh24, carry_idx);
+            _mm512_storeu_si512(dst_p.add(i).cast(), w0);
+            _mm512_storeu_si512(dst_p.add(i + 64).cast(), w1);
+            _mm512_storeu_si512(dst_p.add(i + 128).cast(), w2);
+            i += 192;
+        }
+        while i < lim48 {
+            let v = load_48(src_p.add(i));
+            let v = prefix_sum_sub3_48(v, sh3, sh6, sh12, sh24);
+            let out = _mm512_add_epi8(v, carry);
+            carry = _mm512_add_epi8(carry, _mm512_permutexvar_epi8(carry_idx, v));
+            store_48(dst_p.add(i), out);
+            i += 48;
+        }
+        let rem = len - lim48;
+        if rem != 0 {
+            let mask = (1u64 << rem) - 1;
+            let v = _mm512_maskz_loadu_epi8(mask, src_p.add(lim48).cast());
+            let v = prefix_sum_sub3_48(v, sh3, sh6, sh12, sh24);
+            let v = _mm512_add_epi8(v, carry);
+            _mm512_mask_storeu_epi8(dst_p.add(lim48).cast(), mask, v);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn row_up_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI.
+    unsafe { simd_bytes::row_up_inverse::<Avx512Bytes>(src, prev, dst) };
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn row_subup3_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
+    let len = src.len().min(prev.len()).min(dst.len());
+    assert_eq!(src.len(), len);
+    assert_eq!(prev.len(), len);
+    assert_eq!(dst.len(), len);
+    assert!(len.is_multiple_of(3));
+    let lim192 = (len / 192) * 192;
+    let lim48 = (len / 48) * 48;
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI; `192 B` iterations access
+    // `i..i + 192 <= len` via unmasked 64 B loads/stores, `48 B` iterations
+    // access `i..i + 48 <= len` via unmasked 32 B + 16 B loads/stores, and the
+    // masked tail accesses strictly `lim48..len` (`rem <= 47`).
+    unsafe {
+        let sh3 = load_table(&PREFIX_SH3_IDX);
+        let sh6 = load_table(&PREFIX_SH6_IDX);
+        let sh12 = load_table(&PREFIX_SH12_IDX);
+        let sh24 = load_table(&PREFIX_SH24_IDX);
+        let carry_idx = load_table(&CARRY_LAST3_IDX);
+        let src_p = src.as_ptr();
+        let prev_p = prev.as_ptr();
+        let dst_p = dst.as_mut_ptr();
+        let mut carry = _mm512_setzero_si512();
+        let mut i = 0usize;
+        while i < lim192 {
+            let v0 = _mm512_loadu_si512(src_p.add(i).cast());
+            let v1 = _mm512_loadu_si512(src_p.add(i + 64).cast());
+            let v2 = _mm512_loadu_si512(src_p.add(i + 128).cast());
+            let [w0, w1, w2] =
+                sub3_inverse_192(v0, v1, v2, &mut carry, sh3, sh6, sh12, sh24, carry_idx);
+            let u0 = _mm512_loadu_si512(prev_p.add(i).cast());
+            let u1 = _mm512_loadu_si512(prev_p.add(i + 64).cast());
+            let u2 = _mm512_loadu_si512(prev_p.add(i + 128).cast());
+            _mm512_storeu_si512(dst_p.add(i).cast(), _mm512_add_epi8(w0, u0));
+            _mm512_storeu_si512(dst_p.add(i + 64).cast(), _mm512_add_epi8(w1, u1));
+            _mm512_storeu_si512(dst_p.add(i + 128).cast(), _mm512_add_epi8(w2, u2));
+            i += 192;
+        }
+        while i < lim48 {
+            let v = load_48(src_p.add(i));
+            let v = prefix_sum_sub3_48(v, sh3, sh6, sh12, sh24);
+            let out = _mm512_add_epi8(v, carry);
+            carry = _mm512_add_epi8(carry, _mm512_permutexvar_epi8(carry_idx, v));
+            let u = load_48(prev_p.add(i));
+            store_48(dst_p.add(i), _mm512_add_epi8(out, u));
+            i += 48;
+        }
+        let rem = len - lim48;
+        if rem != 0 {
+            let mask = (1u64 << rem) - 1;
+            let v = _mm512_maskz_loadu_epi8(mask, src_p.add(lim48).cast());
+            let v = prefix_sum_sub3_48(v, sh3, sh6, sh12, sh24);
+            let v = _mm512_add_epi8(v, carry);
+            let u = _mm512_maskz_loadu_epi8(mask, prev_p.add(lim48).cast());
+            _mm512_mask_storeu_epi8(dst_p.add(lim48).cast(), mask, _mm512_add_epi8(v, u));
+        }
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn unpack_16px_bgr_to_bgra<const STREAM: bool, const CONST_ALPHA: bool>(
+    bgr: __m512i,
+    shuf_g: __m512i,
+    unpack_bgr: __m512i,
+    unpack_bgra: __m512i,
+    rgb_mask: __m512i,
+    const_alpha_vec: __m512i,
+    alpha_p: *const u8,
+    dst_p: *mut Vec4u8,
+    x: usize,
+) {
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI, `x + 16 <= dst.len()`,
+    // `x + 16 <= alpha.len()` when `!CONST_ALPHA`, and 64-byte alignment on
+    // `dst_p.add(x)` when `STREAM` is `true`.
+    unsafe {
+        let bgra = if CONST_ALPHA {
+            let sg = _mm512_permutexvar_epi8(unpack_bgr, bgr);
+            let g = _mm512_shuffle_epi8(sg, shuf_g);
+            // `(A & B) | C` (`0xEA`): preserves B, G, R and overwrites alpha
+            // byte `3` with `const_alpha` using zero opmask registers.
+            _mm512_ternarylogic_epi32::<0xEA>(_mm512_add_epi8(sg, g), rgb_mask, const_alpha_vec)
+        } else {
+            let a128 = _mm_loadu_si128(alpha_p.add(x).cast::<__m128i>());
+            let sg = _mm512_permutex2var_epi8(bgr, unpack_bgra, _mm512_zextsi128_si512(a128));
+            let g = _mm512_shuffle_epi8(sg, shuf_g);
+            _mm512_add_epi8(sg, g)
+        };
+        let p = dst_p.add(x).cast::<__m512i>();
+        if STREAM {
+            _mm512_stream_si512(p, bgra);
+        } else {
+            _mm512_storeu_si512(p.cast(), bgra);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn subgreen_bgr3_to_bgra_impl<const STREAM: bool, const CONST_ALPHA: bool>(
+    src_bgr: &[u8],
+    alpha_row: &[u8],
+    const_alpha: u8,
+    dst: &mut [Vec4u8],
+) {
+    let tw = dst.len();
+    assert_eq!(src_bgr.len(), tw * 3);
+    assert!(CONST_ALPHA || alpha_row.len() == tw);
+    assert!(!STREAM || (dst.as_mut_ptr() as usize).is_multiple_of(64));
+
+    // Main `64 px` (`192 B` = `3 x 64 B` unmasked loads) loop matches the 64 B
+    // store geometry of `row_sub3_inverse`, `row_up_inverse`, and
+    // `row_subup3_inverse` for exact STLF, followed by an unmasked `16 px`
+    // (`48 B` = `32 B + 16 B`) remainder loop and a masked tail strictly for
+    // `1..=15` trailing pixels.
+    let lim64 = tw & !63;
+    let lim16 = tw & !15;
+    let mut x = 0usize;
+    let mut si = 0usize;
+
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI; `si + 192 <= src_bgr.len()`
+    // and `x + 64 <= tw` in the main loop, `si + 48 <= src_bgr.len()` and
+    // `x + 16 <= tw` in the 48 B loop, `alpha_row.len() == tw` when
+    // `!CONST_ALPHA`, caller upholds 64-byte alignment on `dst` when `STREAM`
+    // is `true`, and the masked tail accesses strictly `lim16..tw` (`rem <= 15`).
+    unsafe {
+        let shuf_g = load_table(&SHUF_G);
+        let unpack_bgr = load_table(&UNPACK_BGR_IDX);
+        let unpack_bgra = load_table(&UNPACK_BGRA_IDX);
+        let rgb_mask = _mm512_set1_epi32(0x00FF_FFFFu32.cast_signed());
+        let const_alpha_vec = _mm512_set1_epi32((u32::from(const_alpha) << 24).cast_signed());
+        let src_p = src_bgr.as_ptr();
+        let alpha_p = alpha_row.as_ptr();
+        let dst_p = dst.as_mut_ptr();
+
+        while x < lim64 {
+            let v0 = _mm512_loadu_si512(src_p.add(si).cast());
+            let v1 = _mm512_loadu_si512(src_p.add(si + 64).cast());
+            let v2 = _mm512_loadu_si512(src_p.add(si + 128).cast());
+            let [c0, c1, c2, c3] = split_192_to_4x48(v0, v1, v2);
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+                c0,
+                shuf_g,
+                unpack_bgr,
+                unpack_bgra,
+                rgb_mask,
+                const_alpha_vec,
+                alpha_p,
+                dst_p,
+                x,
+            );
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+                c1,
+                shuf_g,
+                unpack_bgr,
+                unpack_bgra,
+                rgb_mask,
+                const_alpha_vec,
+                alpha_p,
+                dst_p,
+                x + 16,
+            );
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+                c2,
+                shuf_g,
+                unpack_bgr,
+                unpack_bgra,
+                rgb_mask,
+                const_alpha_vec,
+                alpha_p,
+                dst_p,
+                x + 32,
+            );
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+                c3,
+                shuf_g,
+                unpack_bgr,
+                unpack_bgra,
+                rgb_mask,
+                const_alpha_vec,
+                alpha_p,
+                dst_p,
+                x + 48,
+            );
+            x += 64;
+            si += 192;
+        }
+        while x < lim16 {
+            let bgr = load_48(src_p.add(si));
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+                bgr,
+                shuf_g,
+                unpack_bgr,
+                unpack_bgra,
+                rgb_mask,
+                const_alpha_vec,
+                alpha_p,
+                dst_p,
+                x,
+            );
+            x += 16;
+            si += 48;
+        }
+        let rem = tw - lim16;
+        if rem != 0 {
+            let bgr_mask = (1u64 << (rem * 3)) - 1;
+            let dst_mask = (1u64 << (rem * 4)) - 1;
+            let bgr = _mm512_maskz_loadu_epi8(bgr_mask, src_p.add(si).cast());
+            let bgra = if CONST_ALPHA {
+                let sg = _mm512_permutexvar_epi8(unpack_bgr, bgr);
+                let g = _mm512_shuffle_epi8(sg, shuf_g);
+                _mm512_ternarylogic_epi32::<0xEA>(_mm512_add_epi8(sg, g), rgb_mask, const_alpha_vec)
+            } else {
+                let alpha_mask = (1u64 << rem) - 1;
+                let a = _mm512_maskz_loadu_epi8(alpha_mask, alpha_p.add(lim16).cast());
+                let sg = _mm512_permutex2var_epi8(bgr, unpack_bgra, a);
+                let g = _mm512_shuffle_epi8(sg, shuf_g);
+                _mm512_add_epi8(sg, g)
+            };
+            _mm512_mask_storeu_epi8(dst_p.add(lim16).cast(), dst_mask, bgra);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn splat_row_impl<const STREAM: bool>(dst: &mut [Vec4u8], pixel: Vec4u8) {
+    assert!(!STREAM || (dst.as_mut_ptr() as usize).is_multiple_of(64));
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI and 64-byte alignment when
+    // `STREAM` is `true`.
+    unsafe { simd_bytes::splat_row::<Avx512Bytes, STREAM>(dst, pixel) };
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn is_constant_plane_impl(data: &[u8]) -> Option<u8> {
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI.
+    unsafe { simd_bytes::is_constant_plane::<Avx512Bytes>(data) }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn row_sub1_forward_impl(src: &[u8], dst: &mut [u8]) {
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI.
+    unsafe { simd_bytes::row_sub1_forward::<Avx512Bytes>(src, dst) };
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn row_up_forward_impl(cur: &[u8], prev: &[u8], dst: &mut [u8]) {
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI.
+    unsafe { simd_bytes::row_up_forward::<Avx512Bytes>(cur, prev, dst) };
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn row_sub1_inverse_impl(src: &[u8], dst: &mut [u8]) {
+    let len = src.len();
+    assert_eq!(dst.len(), len);
+    let lim = (len / 64) * 64;
+    // SAFETY: Caller guarantees AVX-512BW/VBMI and `i + 64 <= len`.
+    unsafe {
+        let step5_idx = load_table(&SUB1_STEP5_IDX);
+        let bcast_31 = _mm512_set1_epi8(31);
+        let bcast_63 = _mm512_set1_epi8(63);
+        let mut carry = _mm512_setzero_si512();
+        let mut i = 0usize;
+        while i < lim {
+            let mut v = _mm512_loadu_si512(src.as_ptr().add(i).cast());
+            // In-lane 128-bit prefix sums (4 independent 16-byte lanes).
+            v = _mm512_add_epi8(v, _mm512_bslli_epi128::<1>(v));
+            v = _mm512_add_epi8(v, _mm512_bslli_epi128::<2>(v));
+            v = _mm512_add_epi8(v, _mm512_bslli_epi128::<4>(v));
+            v = _mm512_add_epi8(v, _mm512_bslli_epi128::<8>(v));
+            // Propagate lane 0 tail (`v[15]`) into lane 1 (`16..32`) and
+            // lane 2 tail (`v[47]`) into lane 3 (`48..64`).
+            v = _mm512_add_epi8(
+                v,
+                _mm512_maskz_permutexvar_epi8(0xFFFF_0000_FFFF_0000, step5_idx, v),
+            );
+            // Propagate lower-half tail (`v[31]`) into upper half (`32..64`).
+            v = _mm512_add_epi8(
+                v,
+                _mm512_maskz_permutexvar_epi8(0xFFFF_FFFF_0000_0000, bcast_31, v),
+            );
+            v = _mm512_add_epi8(v, carry);
+            carry = _mm512_permutexvar_epi8(bcast_63, v);
+            _mm512_storeu_si512(dst.as_mut_ptr().add(i).cast(), v);
+            i += 64;
+        }
+    }
+    let mut acc = if lim > 0 { dst[lim - 1] } else { 0 };
+    for j in lim..len {
+        acc = acc.wrapping_add(src[j]);
+        dst[j] = acc;
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn diff_and_update_row_impl<const HAS_ALPHA: bool>(
+    src: BufferPointer<Vec4u8>,
+    shadow: &mut [Vec4u8],
+) -> bool {
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI.
+    unsafe { simd_bytes::diff_and_update_row::<Avx512Bytes, HAS_ALPHA>(src, shadow) }
+}
+
+/// Zero-sized capability token witnessing runtime-verified AVX-512
+/// (`avx512bw + avx512vl + avx512vbmi`) CPU support.
+#[derive(Copy, Clone)]
+pub(super) struct Kernel;
+
+impl Kernel {
+    /// # Safety
+    /// Caller must only invoke this after verifying `avx512bw`, `avx512vl`,
+    /// and `avx512vbmi` CPU support.
+    #[inline(always)]
+    pub(super) unsafe fn new_unchecked() -> Self {
+        Self
+    }
+}
+
+impl RowDiffKernel for Kernel {
+    const STREAM_ALIGN: usize = 64;
+
+    #[inline(always)]
+    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [Vec4u8], pixel: Vec4u8) {
+        // SAFETY: `Kernel` witnesses AVX-512 support and caller upholds alignment.
+        unsafe { splat_row_impl::<STREAM>(dst, pixel) };
+    }
+
+    #[inline(always)]
+    fn diff_and_update_row<const HAS_ALPHA: bool>(
+        self,
+        src: BufferPointer<Vec4u8>,
+        shadow: &mut [Vec4u8],
+    ) -> bool {
+        // SAFETY: `Kernel` witnesses AVX-512 support.
+        unsafe { diff_and_update_row_impl::<HAS_ALPHA>(src, shadow) }
+    }
+
+    #[inline(always)]
+    fn fence_stream(self) {
+        // SAFETY: `_mm_sfence` is baseline SSE (mandatory on all x86_64 CPUs).
+        unsafe { _mm_sfence() };
+    }
+}
+
+impl AosKernel for Kernel {
+    #[inline(always)]
+    fn bgra_to_subgreen_bgr3<const HAS_ALPHA: bool>(
+        self,
+        src: BufferPointer<Vec4u8>,
+        dst_bgr: &mut [u8],
+        dst_alpha: &mut [u8],
+    ) {
+        // SAFETY: `Kernel` witnesses AVX-512 support.
+        unsafe { bgra_to_subgreen_bgr3_impl::<HAS_ALPHA>(src, dst_bgr, dst_alpha) };
+    }
+
+    #[inline(always)]
+    fn sad_signed_bytes(self, data: &[u8]) -> u64 {
+        // SAFETY: `Kernel` witnesses AVX-512 support.
+        unsafe { sad_signed_bytes_impl(data) }
+    }
+
+    #[inline(always)]
+    fn row_sub3_forward_sad(self, src: &[u8], dst: &mut [u8]) -> u64 {
+        // SAFETY: `Kernel` witnesses AVX-512 support.
+        unsafe { row_sub3_forward_sad_impl(src, dst) }
+    }
+
+    #[inline(always)]
+    fn row_up_forward_sad(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
+        // SAFETY: `Kernel` witnesses AVX-512 support.
+        unsafe { row_up_forward_sad_impl(cur, prev, dst) }
+    }
+
+    #[inline(always)]
+    fn row_subup3_forward_sad(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
+        // SAFETY: `Kernel` witnesses AVX-512 support.
+        unsafe { row_subup3_forward_sad_impl(cur, prev, dst) }
+    }
+
+    #[inline(always)]
+    fn row_sub3_inverse(self, src: &[u8], dst: &mut [u8]) {
+        // SAFETY: `Kernel` witnesses AVX-512 support.
+        unsafe { row_sub3_inverse_impl(src, dst) };
+    }
+
+    #[inline(always)]
+    fn row_up_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]) {
+        // SAFETY: `Kernel` witnesses AVX-512 support.
+        unsafe { row_up_inverse_impl(src, prev, dst) };
+    }
+
+    #[inline(always)]
+    fn row_subup3_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]) {
+        // SAFETY: `Kernel` witnesses AVX-512 support.
+        unsafe { row_subup3_inverse_impl(src, prev, dst) };
+    }
+
+    #[inline(always)]
+    unsafe fn subgreen_bgr3_to_bgra<const STREAM: bool, const CONST_ALPHA: bool>(
+        self,
+        src_bgr: &[u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [Vec4u8],
+    ) {
+        // SAFETY: `Kernel` witnesses AVX-512 support and caller upholds alignment.
+        unsafe {
+            subgreen_bgr3_to_bgra_impl::<STREAM, CONST_ALPHA>(src_bgr, alpha_row, const_alpha, dst)
+        };
+    }
+
+    #[inline(always)]
+    fn is_constant_plane(self, data: &[u8]) -> Option<u8> {
+        // SAFETY: `Kernel` witnesses AVX-512 support.
+        unsafe { is_constant_plane_impl(data) }
+    }
+
+    #[inline(always)]
+    fn row_sub1_forward(self, src: &[u8], dst: &mut [u8]) {
+        // SAFETY: `Kernel` witnesses AVX-512 support.
+        unsafe { row_sub1_forward_impl(src, dst) };
+    }
+
+    #[inline(always)]
+    fn row_up_forward(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) {
+        // SAFETY: `Kernel` witnesses AVX-512 support.
+        unsafe { row_up_forward_impl(cur, prev, dst) };
+    }
+
+    #[inline(always)]
+    fn row_sub1_inverse(self, src: &[u8], dst: &mut [u8]) {
+        // SAFETY: `Kernel` witnesses AVX-512 support.
+        unsafe { row_sub1_inverse_impl(src, dst) };
+    }
+}

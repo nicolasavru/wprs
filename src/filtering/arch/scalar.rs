@@ -33,6 +33,11 @@ use crate::vec4u8::Vec4u8;
             target_arch = "x86_64",
             not(target_feature = "ssse3"),
             not(target_feature = "avx2"),
+            not(all(
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+                target_feature = "avx512vbmi",
+            )),
         ),
         not(any(target_arch = "x86_64", target_arch = "aarch64")),
     )),

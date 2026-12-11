@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Minimal lane-agnostic SIMD byte vector abstraction and shared elementwise
-//! row kernels for `x86_64` (SSSE3 / AVX2) and `aarch64` (NEON).
+//! row kernels for `x86_64` (SSSE3 / AVX2 / AVX-512) and `aarch64` (NEON).
 //!
 //! Only genuinely lane-agnostic elementwise loops live here; byte-shuffle,
 //! prefix-sum, and SAD kernels stay hand-written per architecture.
@@ -21,8 +21,8 @@
 use crate::buffer_pointer::BufferPointer;
 use crate::vec4u8::Vec4u8;
 
-/// Lane-agnostic fixed-width byte vector implemented by `Avx2Bytes` (32 B),
-/// `Ssse3Bytes` (16 B), and `NeonBytes` (16 B).
+/// Lane-agnostic fixed-width byte vector implemented by `Avx512Bytes` (64 B),
+/// `Avx2Bytes` (32 B), `Ssse3Bytes` (16 B), and `NeonBytes` (16 B).
 ///
 /// # Safety
 /// Implementors must guarantee:
@@ -307,6 +307,139 @@ pub(super) unsafe fn diff_and_update_row<V: SimdBytes, const HAS_ALPHA: bool>(
 }
 
 #[cfg(target_arch = "x86_64")]
+mod x86_avx512 {
+    use std::arch::x86_64::__m512i;
+    use std::arch::x86_64::_mm512_add_epi8;
+    use std::arch::x86_64::_mm512_cmpeq_epi8_mask;
+    use std::arch::x86_64::_mm512_loadu_si512;
+    use std::arch::x86_64::_mm512_permutex2var_epi8;
+    use std::arch::x86_64::_mm512_set1_epi8;
+    use std::arch::x86_64::_mm512_set1_epi32;
+    use std::arch::x86_64::_mm512_setzero_si512;
+    use std::arch::x86_64::_mm512_storeu_si512;
+    use std::arch::x86_64::_mm512_stream_si512;
+    use std::arch::x86_64::_mm512_sub_epi8;
+    use std::arch::x86_64::_mm512_test_epi32_mask;
+    use std::arch::x86_64::_mm512_xor_si512;
+
+    use super::SimdBytes;
+
+    const SHIFT_LEFT1_IDX: [u8; 64] = {
+        let mut t = [0u8; 64];
+        t[0] = 63;
+        let mut i = 1usize;
+        while i < 64 {
+            t[i] = (64 + i - 1) as u8;
+            i += 1;
+        }
+        t
+    };
+
+    #[derive(Copy, Clone)]
+    #[repr(transparent)]
+    pub(in crate::filtering::arch) struct Avx512Bytes(__m512i);
+
+    // SAFETY: `BYTES == 64` satisfies all power-of-two/alignment invariants;
+    // every method carries `#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]`
+    // and honors `loadu`/`storeu`/`store_stream` contracts.
+    unsafe impl SimdBytes for Avx512Bytes {
+        const BYTES: usize = 64;
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn loadu(ptr: *const u8) -> Self {
+            // SAFETY: Caller guarantees `ptr` is readable for 64 bytes.
+            Self(unsafe { _mm512_loadu_si512(ptr.cast()) })
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn storeu(self, ptr: *mut u8) {
+            // SAFETY: Caller guarantees `ptr` is writable for 64 bytes.
+            unsafe { _mm512_storeu_si512(ptr.cast(), self.0) };
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn store_stream(self, ptr: *mut u8) {
+            // SAFETY: Caller guarantees `ptr` is 64-byte aligned and writable for 64 bytes.
+            unsafe { _mm512_stream_si512(ptr.cast::<__m512i>(), self.0) };
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn zero() -> Self {
+            Self(_mm512_setzero_si512())
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn splat_u8(v: u8) -> Self {
+            Self(_mm512_set1_epi8(v.cast_signed()))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn splat_u32(v: u32) -> Self {
+            Self(_mm512_set1_epi32(v.cast_signed()))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn add_u8(self, rhs: Self) -> Self {
+            Self(_mm512_add_epi8(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn sub_u8(self, rhs: Self) -> Self {
+            Self(_mm512_sub_epi8(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn xor(self, rhs: Self) -> Self {
+            Self(_mm512_xor_si512(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn shift_in_last_byte(self, prev: Self) -> Self {
+            // SAFETY: `SHIFT_LEFT1_IDX` is a 64-byte initialized constant array.
+            let idx = unsafe { _mm512_loadu_si512(SHIFT_LEFT1_IDX.as_ptr().cast()) };
+            Self(_mm512_permutex2var_epi8(prev.0, idx, self.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn all_eq(self, other: Self) -> bool {
+            _mm512_cmpeq_epi8_mask(self.0, other.0) == u64::MAX
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn any_px_nonzero<const HAS_ALPHA: bool>(self) -> bool {
+            let mask16 = if HAS_ALPHA {
+                _mm512_test_epi32_mask(self.0, self.0)
+            } else {
+                _mm512_test_epi32_mask(self.0, _mm512_set1_epi32(0x00FF_FFFFu32.cast_signed()))
+            };
+            mask16 != 0
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) use x86_avx512::Avx512Bytes;
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512vbmi",
+    )),
+))]
 mod x86_avx2 {
     use std::arch::x86_64::__m256i;
     use std::arch::x86_64::_mm256_add_epi8;
@@ -417,10 +550,25 @@ mod x86_avx2 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512vbmi",
+    )),
+))]
 pub(super) use x86_avx2::Avx2Bytes;
 
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[cfg(all(
+    target_arch = "x86_64",
+    not(target_feature = "avx2"),
+    not(all(
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512vbmi",
+    )),
+))]
 mod x86_ssse3 {
     use std::arch::x86_64::__m128i;
     use std::arch::x86_64::_mm_add_epi8;
@@ -531,7 +679,15 @@ mod x86_ssse3 {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[cfg(all(
+    target_arch = "x86_64",
+    not(target_feature = "avx2"),
+    not(all(
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512vbmi",
+    )),
+))]
 pub(super) use x86_ssse3::Ssse3Bytes;
 
 #[cfg(target_arch = "aarch64")]
