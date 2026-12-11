@@ -63,6 +63,7 @@ use smithay::wayland::xdg_toplevel_tag::XdgToplevelTagManager;
 use crate::compositor_utils;
 use crate::constants;
 use crate::filtering::ServerTileCache;
+use crate::filtering::ShadowBuffer;
 use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
@@ -344,12 +345,13 @@ impl ServerHeartbeatState {
     }
 }
 
-/// Last synced buffer metadata, shadow pixel copy, and remembered copy rects
-/// retained per surface for the active `wprsc` connection so incremental
-/// commits can skip unchanged `128x128` quadrants and frames.
+/// Last synced buffer metadata, shadow pixel copy (plus synchronized
+/// per-quadrant hashes), and remembered copy rects retained per surface for the
+/// active `wprsc` connection so incremental commits can skip unchanged
+/// `128x128` quadrants and frames.
 pub struct SyncedSurfaceBuffer {
     pub metadata: BufferMetadata,
-    pub pixels: Vec<u8>,
+    pub shadow: ShadowBuffer,
     pub last_copy_rects: crate::filtering::LastCopyRects,
 }
 

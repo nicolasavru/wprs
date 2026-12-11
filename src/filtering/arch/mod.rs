@@ -484,6 +484,208 @@ macro_rules! impl_finish_active_row_band_aes {
             }
         }
 
+        #[cold]
+        #[inline(never)]
+        #[target_feature(enable = $base_feat)]
+        unsafe fn diff_and_update_single_quad_impl<const HAS_ALPHA: bool>(
+            kernel: Kernel,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            scans: &crate::filtering::tile_cache::SlotScans,
+            qx: usize,
+            prev_hash: &mut crate::filtering::tile_hash::TileHash,
+        ) -> bool {
+            // SAFETY: Caller upholds disjoint-quadrant shadow bounds invariants.
+            unsafe {
+                crate::filtering::phase_a::diff_and_update_single_quad_with::<Kernel, HAS_ALPHA>(
+                    kernel, ctx, scans, qx, prev_hash,
+                )
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        #[target_feature(enable = $base_feat)]
+        unsafe fn screen_and_diff_row_band_fallback<const HAS_ALPHA: bool>(
+            kernel: Kernel,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            scans: &crate::filtering::tile_cache::SlotScans,
+            prev_hashes: &mut [crate::filtering::tile_hash::TileHash],
+        ) -> bool {
+            // SAFETY: Caller upholds disjoint-row shadow bounds and hash-slice invariants.
+            unsafe {
+                crate::filtering::phase_a::screen_and_diff_row_band_2d_with::<Kernel, HAS_ALPHA>(
+                    kernel,
+                    ctx,
+                    scans,
+                    prev_hashes,
+                )
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        #[target_feature(enable = $base_feat)]
+        unsafe fn finish_screen_bailout_impl<const HAS_ALPHA: bool>(
+            kernel: Kernel,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            scans: &crate::filtering::tile_cache::SlotScans,
+            start_qx: usize,
+            prev_hashes: &mut [crate::filtering::tile_hash::TileHash],
+        ) -> bool {
+            use crate::filtering::phase_a::ActiveRowBandCtx;
+            use crate::serialization::framing::SUBTILE_W;
+
+            let x_start = start_qx * SUBTILE_W;
+            let (_, shifted_data) = ctx.data.split_at(x_start * 4);
+            let shifted_src = ctx.src.crop_x(x_start);
+            // SAFETY: Caller guarantees `start_qx < n_qx`, so `x_start < ctx.src.width()`.
+            let shifted_shadow = unsafe { ctx.shadow.offset_origin(x_start * 4) };
+            let rem_ctx = ActiveRowBandCtx {
+                data: shifted_data,
+                src: shifted_src,
+                shadow: shifted_shadow,
+                stride: ctx.stride,
+                y0: ctx.y0,
+                y1: ctx.y1,
+                slot_base: ctx.slot_base + start_qx,
+                dirty_slots: &ctx.dirty_slots[start_qx..],
+                slot_scans: ctx.slot_scans,
+                cache_non_empty: ctx.cache_non_empty,
+            };
+            // SAFETY: Shifted `rem_ctx` covers `[x_start, ctx.src.width()) x [ctx.y0, ctx.y1)`
+            // exclusively owned by this worker.
+            unsafe {
+                diff_and_update_row_band_2d_impl::<HAS_ALPHA>(kernel, &rem_ctx);
+                crate::filtering::phase_a::sync_band_quad_hashes::<HAS_ALPHA>(
+                    ctx,
+                    scans,
+                    start_qx,
+                    prev_hashes,
+                    true,
+                    true,
+                )
+            }
+        }
+
+        #[inline(never)]
+        #[target_feature(enable = $aes_feat)]
+        unsafe fn screen_and_diff_row_band_aes<const HAS_ALPHA: bool>(
+            kernel: Kernel,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            scans: &crate::filtering::tile_cache::SlotScans,
+            prev_hashes: &mut [crate::filtering::tile_hash::TileHash],
+        ) -> bool {
+            use std::arch::x86_64::_mm_aesenc_si128;
+            use std::arch::x86_64::_mm_loadu_si128;
+            use std::arch::x86_64::_mm_or_si128;
+            use std::arch::x86_64::_mm_set1_epi32;
+            use std::arch::x86_64::_mm_xor_si128;
+
+            use crate::filtering::phase_a::SCREEN_MAX_MISMATCHES;
+            use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
+            use crate::filtering::tile_hash::leaf_meta;
+            use crate::filtering::tile_hash::x86_aes;
+            use crate::serialization::framing::SUBTILE_W;
+            use crate::serialization::framing::TileRect;
+
+            let width = ctx.src.width();
+            let stride = ctx.stride;
+            let y0 = ctx.y0;
+            let y1 = ctx.y1;
+            let ch = y1 - y0;
+            let n_qx = ctx.dirty_slots.len();
+            assert_eq!(prev_hashes.len(), n_qx);
+            if width == 0 || ch == 0 {
+                return true;
+            }
+            let last_end = (y1 - 1) * stride + width * 4;
+            assert!(last_end <= ctx.data.len());
+
+            let key = scans.key();
+            let rk = x86_aes::load_key_block(&key.round_key);
+            let alpha_mask = _mm_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+            let src_base = ctx.data.ptr();
+            let (full_meta_lo, full_meta_hi) = leaf_meta(SUBTILE_W as u32, ch as u32);
+            let mut mismatches = 0usize;
+
+            // Screen one `<= 128x128` quadrant at a time (`64 KiB` L2-hot working
+            // set, 4 accumulator lanes + `rk`/`alpha_mask` with zero XMM spills
+            // and no software prefetch so hardware L2 stride/stream prefetchers
+            // run uncontended across 1T..16C and avoid PC-alignment cliffs).
+            for qx in 0..n_qx {
+                let x0 = qx * SUBTILE_W;
+                let cw = (width - x0).min(SUBTILE_W);
+                let q_hash = if cw == SUBTILE_W {
+                    let (mut lanes, meta) = x86_aes::init_lanes(key, full_meta_lo, full_meta_hi);
+                    // SAFETY: Validated `last_end <= ctx.data.len()` above.
+                    let mut row_ptr = unsafe { src_base.add(y0 * stride + x0 * 4) };
+                    for _ in 0..ch {
+                        // SAFETY: `cw == SUBTILE_W == 128` (`512` bytes) is strictly in bounds.
+                        unsafe {
+                            for off in [0usize, 64, 128, 192, 256, 320, 384, 448] {
+                                let mut v0 = _mm_loadu_si128(row_ptr.add(off).cast());
+                                let mut v1 = _mm_loadu_si128(row_ptr.add(off + 16).cast());
+                                let mut v2 = _mm_loadu_si128(row_ptr.add(off + 32).cast());
+                                let mut v3 = _mm_loadu_si128(row_ptr.add(off + 48).cast());
+                                if !HAS_ALPHA {
+                                    v0 = _mm_or_si128(v0, alpha_mask);
+                                    v1 = _mm_or_si128(v1, alpha_mask);
+                                    v2 = _mm_or_si128(v2, alpha_mask);
+                                    v3 = _mm_or_si128(v3, alpha_mask);
+                                }
+                                lanes[0] = _mm_aesenc_si128(_mm_xor_si128(lanes[0], v0), rk);
+                                lanes[1] = _mm_aesenc_si128(_mm_xor_si128(lanes[1], v1), rk);
+                                lanes[2] = _mm_aesenc_si128(_mm_xor_si128(lanes[2], v2), rk);
+                                lanes[3] = _mm_aesenc_si128(_mm_xor_si128(lanes[3], v3), rk);
+                            }
+                            row_ptr = row_ptr.wrapping_add(stride);
+                        }
+                    }
+                    x86_aes::finalize(key, lanes, meta)
+                } else {
+                    let qrect = TileRect {
+                        x: x0 as u32,
+                        y: y0 as u32,
+                        w: cw as u32,
+                        h: ch as u32,
+                    };
+                    // SAFETY: Validated `last_end <= ctx.data.len()` above.
+                    unsafe {
+                        x86_aes::hash_rect_only_raw::<HAS_ALPHA>(key, src_base, stride, qrect)
+                    }
+                };
+
+                if q_hash != prev_hashes[qx] {
+                    // SAFETY: Quadrant `qx` over `[y0, y1)` is exclusively owned.
+                    let dirty = unsafe {
+                        diff_and_update_single_quad_impl::<HAS_ALPHA>(
+                            kernel,
+                            ctx,
+                            scans,
+                            qx,
+                            &mut prev_hashes[qx],
+                        )
+                    };
+                    if dirty {
+                        mismatches += 1;
+                        if mismatches > SCREEN_MAX_MISMATCHES && qx + 1 < n_qx {
+                            // SAFETY: `qx + 1 < n_qx` and band is exclusively owned.
+                            return unsafe {
+                                finish_screen_bailout_impl::<HAS_ALPHA>(
+                                    kernel,
+                                    ctx,
+                                    scans,
+                                    qx + 1,
+                                    prev_hashes,
+                                )
+                            };
+                        }
+                    }
+                }
+            }
+            true
+        }
+
         #[inline(never)]
         #[target_feature(enable = $base_feat)]
         unsafe fn detect_copy_rects_after_tier0_impl<const HAS_ALPHA: bool>(

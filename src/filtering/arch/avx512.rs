@@ -1603,12 +1603,140 @@ impl RowDiffKernel for Kernel {
             );
         }
     }
+
+    #[inline(always)]
+    unsafe fn screen_and_diff_row_band_2d<const HAS_ALPHA: bool>(
+        self,
+        ctx: &ActiveRowBandCtx<'_>,
+        scans: &crate::filtering::tile_cache::SlotScans,
+        prev_hashes: &mut [tile_hash::TileHash],
+    ) -> bool {
+        if tile_hash::has_hw_vaes() {
+            // SAFETY: `self` witnesses AVX-512BW/VL/VBMI, `has_hw_vaes()` verified VAES,
+            // and caller upholds disjoint-row shadow and hash-slice invariants.
+            return unsafe {
+                screen_and_diff_row_band_vaes::<HAS_ALPHA>(self, ctx, scans, prev_hashes)
+            };
+        }
+        if tile_hash::has_hw_aes() {
+            // SAFETY: `self` witnesses AVX-512BW/VL/VBMI, `has_hw_aes()` verified AES-NI,
+            // and caller upholds disjoint-row shadow and hash-slice invariants.
+            return unsafe {
+                screen_and_diff_row_band_aes::<HAS_ALPHA>(self, ctx, scans, prev_hashes)
+            };
+        }
+        // SAFETY: `self` witnesses AVX-512BW/VL/VBMI and caller upholds disjoint-row invariants.
+        unsafe { screen_and_diff_row_band_fallback::<HAS_ALPHA>(self, ctx, scans, prev_hashes) }
+    }
 }
 
 impl_finish_active_row_band_aes!(
     "avx512bw,avx512vl,avx512vbmi",
     "avx512bw,avx512vl,avx512vbmi,aes"
 );
+
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,vaes")]
+unsafe fn screen_and_diff_row_band_vaes<const HAS_ALPHA: bool>(
+    kernel: Kernel,
+    ctx: &ActiveRowBandCtx<'_>,
+    scans: &crate::filtering::tile_cache::SlotScans,
+    prev_hashes: &mut [tile_hash::TileHash],
+) -> bool {
+    use std::arch::x86_64::_mm512_aesenc_epi128;
+    use std::arch::x86_64::_mm512_or_si512;
+
+    use crate::filtering::phase_a::SCREEN_MAX_MISMATCHES;
+    use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
+    use crate::filtering::tile_hash::leaf_meta;
+    use crate::filtering::tile_hash::x86_vaes;
+    use crate::serialization::framing::SUBTILE_W;
+    use crate::serialization::framing::TileRect;
+
+    let width = ctx.src.width();
+    let stride = ctx.stride;
+    let y0 = ctx.y0;
+    let y1 = ctx.y1;
+    let ch = y1 - y0;
+    let n_qx = ctx.dirty_slots.len();
+    debug_assert_eq!(prev_hashes.len(), n_qx);
+    if width == 0 || ch == 0 {
+        return true;
+    }
+    let last_end = (y1 - 1) * stride + width * 4;
+    assert!(last_end <= ctx.data.len());
+
+    let key = scans.key();
+    let rk = x86_vaes::load_round_key(key);
+    let alpha_mask = _mm512_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+    let src_base = ctx.data.ptr();
+    let (full_meta_lo, full_meta_hi) = leaf_meta(SUBTILE_W as u32, ch as u32);
+    let mut mismatches = 0usize;
+
+    // Screen one `<= 128x128` quadrant at a time using 1× 512-bit `vaesenc`
+    // per 64 B (`8` rounds per 512 B row instead of `32` 128-bit rounds).
+    for qx in 0..n_qx {
+        let x0 = qx * SUBTILE_W;
+        let cw = (width - x0).min(SUBTILE_W);
+        let q_hash = if cw == SUBTILE_W {
+            let (mut state, meta) = x86_vaes::init_state(key, full_meta_lo, full_meta_hi);
+            // SAFETY: Validated `last_end <= ctx.data.len()` above.
+            let mut row_ptr = unsafe { src_base.add(y0 * stride + x0 * 4) };
+            for _ in 0..ch {
+                // SAFETY: `cw == SUBTILE_W == 128` (`512` bytes) is strictly in bounds.
+                unsafe {
+                    for off in [0usize, 64, 128, 192, 256, 320, 384, 448] {
+                        let mut v = _mm512_loadu_si512(row_ptr.add(off).cast());
+                        if !HAS_ALPHA {
+                            v = _mm512_or_si512(v, alpha_mask);
+                        }
+                        state = _mm512_aesenc_epi128(_mm512_xor_si512(state, v), rk);
+                    }
+                    row_ptr = row_ptr.wrapping_add(stride);
+                }
+            }
+            x86_vaes::finalize(key, state, meta)
+        } else {
+            let qrect = TileRect {
+                x: x0 as u32,
+                y: y0 as u32,
+                w: cw as u32,
+                h: ch as u32,
+            };
+            // SAFETY: Validated `last_end <= ctx.data.len()` above.
+            unsafe { x86_vaes::hash_rect_only_raw::<HAS_ALPHA>(key, src_base, stride, qrect) }
+        };
+
+        if q_hash != prev_hashes[qx] {
+            // SAFETY: Quadrant `qx` over `[y0, y1)` is exclusively owned.
+            let dirty = unsafe {
+                diff_and_update_single_quad_impl::<HAS_ALPHA>(
+                    kernel,
+                    ctx,
+                    scans,
+                    qx,
+                    &mut prev_hashes[qx],
+                )
+            };
+            if dirty {
+                mismatches += 1;
+                if mismatches > SCREEN_MAX_MISMATCHES && qx + 1 < n_qx {
+                    // SAFETY: `qx + 1 < n_qx` and band is exclusively owned.
+                    return unsafe {
+                        finish_screen_bailout_impl::<HAS_ALPHA>(
+                            kernel,
+                            ctx,
+                            scans,
+                            qx + 1,
+                            prev_hashes,
+                        )
+                    };
+                }
+            }
+        }
+    }
+    true
+}
 
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,vaes")]

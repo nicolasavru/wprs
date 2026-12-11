@@ -169,6 +169,7 @@ pub use encode::filter_and_compress;
 pub use encode::filter_and_compress_full_streaming;
 pub use encode::filter_and_compress_incremental_streaming;
 pub use encode::filter_and_compress_incremental_streaming_with_hints;
+pub use phase_a::ShadowBuffer;
 pub use phase_a::compute_partial_row_bands;
 pub(crate) use phase_a::merge_row_bands;
 pub(crate) use phase_a::validate_tile_rects;
@@ -373,6 +374,37 @@ pub(crate) trait RowDiffKernel: Copy {
             phase_a::finish_active_row_band_2d_with::<Self, HAS_ALPHA>(
                 self, ctx, qx_bboxes, trigger_y, full_count,
             );
+        }
+    }
+
+    /// Screens a grid-aligned `<= 128`-row 2D band by hashing each `<= 128x128`
+    /// quadrant directly from `ctx.data` (`wl_shm`) against `prev_hashes` and
+    /// diffing against `ctx.shadow` only on hash mismatches (bailing out to
+    /// row-major [`Self::diff_and_update_row_band_2d`] once `> 2` quadrants in
+    /// the band change).
+    ///
+    /// Returns `true` iff every entry in `prev_hashes` matches the finalized
+    /// `ctx.shadow` band upon return.
+    ///
+    /// # Safety
+    /// Rows `[ctx.y0, ctx.y1)` must be strictly in-bounds within `ctx.shadow`
+    /// and exclusively owned by this worker, and `prev_hashes.len() ==
+    /// ctx.dirty_slots.len()`.
+    #[inline(always)]
+    unsafe fn screen_and_diff_row_band_2d<const HAS_ALPHA: bool>(
+        self,
+        ctx: &ActiveRowBandCtx<'_>,
+        scans: &tile_cache::SlotScans,
+        prev_hashes: &mut [tile_hash::TileHash],
+    ) -> bool {
+        // SAFETY: Caller upholds disjoint-row shadow bounds and hash-slice invariants.
+        unsafe {
+            phase_a::screen_and_diff_row_band_2d_with::<Self, HAS_ALPHA>(
+                self,
+                ctx,
+                scans,
+                prev_hashes,
+            )
         }
     }
 }

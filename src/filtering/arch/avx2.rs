@@ -1628,6 +1628,24 @@ impl RowDiffKernel for Kernel {
             }
         }
     }
+
+    #[inline(always)]
+    unsafe fn screen_and_diff_row_band_2d<const HAS_ALPHA: bool>(
+        self,
+        ctx: &ActiveRowBandCtx<'_>,
+        scans: &crate::filtering::tile_cache::SlotScans,
+        prev_hashes: &mut [tile_hash::TileHash],
+    ) -> bool {
+        if tile_hash::has_hw_aes() {
+            // SAFETY: `self` witnesses `avx2`, `has_hw_aes()` verified `aes`,
+            // and caller upholds disjoint-row shadow and hash-slice invariants.
+            return unsafe {
+                screen_and_diff_row_band_aes::<HAS_ALPHA>(self, ctx, scans, prev_hashes)
+            };
+        }
+        // SAFETY: `self` witnesses `avx2` and caller upholds disjoint-row shadow invariants.
+        unsafe { screen_and_diff_row_band_fallback::<HAS_ALPHA>(self, ctx, scans, prev_hashes) }
+    }
 }
 
 impl_finish_active_row_band_aes!("avx2", "avx2,aes");

@@ -605,6 +605,21 @@ mod tests {
                 );
             }
 
+            let avx2_screen =
+                bin.require_matching("arch::avx2::screen_and_diff_row_band_aes", 2, |f| {
+                    f.name.contains("arch::avx2::screen_and_diff_row_band_aes")
+                });
+            for func in avx2_screen {
+                assert_no_stack_probes(func);
+                assert_no_forbidden_calls(func, &["diff_and_update_row"]);
+                assert_no_legacy_movntdq(func);
+                assert!(
+                    func.has_mnemonic("vaesenc"),
+                    "Expected VEX `vaesenc` in `{}`.",
+                    func.name,
+                );
+            }
+
             // Under baseline AVX2 (`x86-64-v3`), `dispatch_unsafe_avx2::<DiffAndUpdateWorker>`
             // inlines into `phase_a::diff_and_update_worker`; under portable `x86-64`
             // it stays out-of-line. Verify whichever symbol holds the worker loop.
@@ -729,6 +744,34 @@ mod tests {
                 "Expected `%zmm` and `vaesenc` in `{}`.",
                 func.name,
             );
+        }
+
+        let avx512_screen = bin.require_matching(
+            "arch::avx512::screen_and_diff_row_band_{aes,vaes}",
+            4,
+            |f| {
+                f.name
+                    .contains("arch::avx512::screen_and_diff_row_band_aes")
+                    || f.name
+                        .contains("arch::avx512::screen_and_diff_row_band_vaes")
+            },
+        );
+        for func in avx512_screen {
+            assert_no_stack_probes(func);
+            assert_no_forbidden_calls(func, &["diff_and_update_row"]);
+            assert_no_legacy_movntdq(func);
+            assert!(
+                func.has_mnemonic("vaesenc"),
+                "Expected VEX `vaesenc` in `{}`.",
+                func.name,
+            );
+            if func.name.contains("_vaes") {
+                assert!(
+                    func.has_register("%zmm"),
+                    "Expected `%zmm` SIMD instructions in `{}`.",
+                    func.name,
+                );
+            }
         }
 
         let avx512_workers =
@@ -1132,6 +1175,7 @@ mod tests {
         // Leaf/band kernels that must have zero calls into `wprs::filtering::`.
         let zero_call_kernels = [
             "copy_and_absorb_band_rows",
+            "hash_rect_only_raw",
             "hash_rect_solid_candidate",
             "copy_and_hash_solid_candidate",
             "copy_and_hash_with_overlap_solid_candidate",

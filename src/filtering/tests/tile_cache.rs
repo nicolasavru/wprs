@@ -27,6 +27,7 @@ use crate::filtering::ClientTileCache;
 use crate::filtering::RowDiffKernel;
 use crate::filtering::ScalarKernel;
 use crate::filtering::ServerTileCache;
+use crate::filtering::ShadowBuffer;
 use crate::filtering::ValidatedTileStream;
 use crate::filtering::apply_copy_rects_in_place;
 use crate::filtering::apply_copy_rects_in_place_parallel;
@@ -147,7 +148,7 @@ fn test_tile_cache_aba_hit_rate_xrgb_argb_stride_edge_and_4k_two_screens() {
 
             let mut server_cache = ServerTileCache::new();
             let mut client_cache = ClientTileCache::new();
-            let mut shadow = Vec::new();
+            let mut shadow = ShadowBuffer::new();
             let mut canvas = vec![0xCCu8; len];
 
             // Frame A (initial full sync populates cache).
@@ -342,7 +343,7 @@ fn test_tile_cache_aba_hit_rate_xrgb_argb_stride_edge_and_4k_two_screens() {
         }
         let mut srv4k = ServerTileCache::new();
         let mut cli4k = ClientTileCache::new();
-        let mut shadow4k = Vec::new();
+        let mut shadow4k = ShadowBuffer::new();
         let mut canvas4k = vec![0u8; len4k];
         {
             let p = tab_a.as_ptr();
@@ -445,7 +446,7 @@ fn test_tile_cache_quadrant_subregion_hits_and_uncoalescing() {
 
         let mut srv = ServerTileCache::new();
         let mut cli = ClientTileCache::new();
-        let mut shadow = Vec::new();
+        let mut shadow = ShadowBuffer::new();
         let mut canvas = vec![0u8; len];
 
         let apply = |streaming: StreamingCompressedTiles,
@@ -936,13 +937,13 @@ fn test_tile_cache_hybrid_lossless_lossy_quality_isolation() {
 
         let mut srv = ServerTileCache::new();
         let mut cli = ClientTileCache::new();
-        let mut shadow = Vec::new();
+        let mut shadow = ShadowBuffer::new();
         let mut canvas = vec![0u8; len];
 
         let run_step = |frame: &[u8],
                         full: bool,
                         mode: CompressionMode,
-                        shadow: &mut Vec<u8>,
+                        shadow: &mut ShadowBuffer,
                         srv: &mut ServerTileCache,
                         cli: &mut ClientTileCache,
                         canvas: &mut [u8],
@@ -1180,7 +1181,7 @@ fn test_tile_cache_with_copy_rect_and_malformed_decode_rejections() {
 
         let mut srv = ServerTileCache::new();
         let mut cli = ClientTileCache::new();
-        let mut shadow = Vec::new();
+        let mut shadow = ShadowBuffer::new();
         let mut canvas = vec![0u8; len];
 
         let apply_scroll = |streaming: StreamingCompressedTiles,
@@ -1800,13 +1801,13 @@ fn test_direct_cold_fill_concurrent_dedup_hybrid_disconnect_and_overflow() {
         };
         let mut srv = ServerTileCache::new();
         let mut cli = ClientTileCache::new();
-        let mut shadow = Vec::new();
+        let mut shadow = ShadowBuffer::new();
         let mut canvas = vec![0xAAu8; len];
 
         let send_recv = |f: &[u8],
                          full: bool,
                          mode: CompressionMode,
-                         sh: &mut Vec<u8>,
+                         sh: &mut ShadowBuffer,
                          srv: &mut ServerTileCache,
                          cli: &mut ClientTileCache,
                          canv: &mut [u8],
@@ -1945,7 +1946,7 @@ fn test_direct_cold_fill_concurrent_dedup_hybrid_disconnect_and_overflow() {
         //    marks `reset_tile_cache = Some(DEFAULT)` on the next frame while
         //    still completely initializing `shadow`.
         let mut srv_disc = ServerTileCache::new();
-        let mut sh_disc = Vec::new();
+        let mut sh_disc = ShadowBuffer::new();
         {
             let p = frame.as_ptr();
             // SAFETY: `frame` stays alive and immutable across the call.
@@ -2305,7 +2306,7 @@ fn test_tight_bbox_threshold_gating_and_tile_cache_isolation() {
         let base = test_vec(len);
         let mut srv = ServerTileCache::new();
         let mut cli = ClientTileCache::new();
-        let mut shadow = Vec::new();
+        let mut shadow = ShadowBuffer::new();
         let mut canvas = vec![0u8; len];
 
         let apply = |st: StreamingCompressedTiles,
@@ -2563,7 +2564,7 @@ fn test_tight_bbox_scroll_exposed_strip_and_overlay_scrollbar() {
 
             let mut srv = ServerTileCache::new();
             let mut cli = ClientTileCache::new();
-            let mut shadow = Vec::new();
+            let mut shadow = ShadowBuffer::new();
             let mut canvas = AlignedVec::<64>::with_capacity(len);
             canvas.resize(len, 0xCC);
 
@@ -2920,7 +2921,7 @@ fn test_uninit_shadow_full_frame_and_puts_only_soundness() {
                     // (a) `tile_cache = Some` cold-fill (fresh empty shadow).
                     let mut srv = ServerTileCache::new();
                     let mut cli = ClientTileCache::new();
-                    let mut shadow = Vec::new();
+                    let mut shadow = ShadowBuffer::new();
                     {
                         let ptr = frame_a.as_ptr();
                         // SAFETY: `frame_a` outlives `bp`.
@@ -2939,13 +2940,21 @@ fn test_uninit_shadow_full_frame_and_puts_only_soundness() {
                         );
                         decode_stream(st.unwrap(), decompressor, &mut canvas, Some(&mut cli));
                     }
-                    assert_shadow_exact(&shadow, &frame_a, width, height, stride, "cold_fill");
+                    assert_shadow_exact(
+                        shadow.pixels(),
+                        &frame_a,
+                        width,
+                        height,
+                        stride,
+                        "cold_fill",
+                    );
                     assert_canvas_matches_frame(&canvas, &frame_a, meta, 0xCC);
                     assert!(srv.occupied_slots() > 0);
 
                     // (b) `tile_cache = Some` warm 2-pass with oversized sentinel shadow
                     //     (verifies shrink + zeroed padding with no stale `0xDD` bytes).
-                    let mut oversized_shadow = vec![0xDDu8; byte_len * 3];
+                    let mut oversized_shadow =
+                        ShadowBuffer::from_pixels(vec![0xDDu8; byte_len * 3]);
                     {
                         let ptr = frame_b.as_ptr();
                         // SAFETY: `frame_b` outlives `bp`.
@@ -2965,7 +2974,7 @@ fn test_uninit_shadow_full_frame_and_puts_only_soundness() {
                         decode_stream(st.unwrap(), decompressor, &mut canvas, Some(&mut cli));
                     }
                     assert_shadow_exact(
-                        &oversized_shadow,
+                        oversized_shadow.pixels(),
                         &frame_b,
                         width,
                         height,
@@ -2981,7 +2990,7 @@ fn test_uninit_shadow_full_frame_and_puts_only_soundness() {
                     // (c) `tile_cache = Some` cold-fill with early receiver drop
                     //     (`disconnected = true`).
                     let mut srv_drop = ServerTileCache::new();
-                    let mut shadow_cold_drop = Vec::new();
+                    let mut shadow_cold_drop = ShadowBuffer::new();
                     {
                         let ptr = frame_a.as_ptr();
                         // SAFETY: `frame_a` outlives `bp`.
@@ -2999,7 +3008,7 @@ fn test_uninit_shadow_full_frame_and_puts_only_soundness() {
                         );
                     }
                     assert_shadow_exact(
-                        &shadow_cold_drop,
+                        shadow_cold_drop.pixels(),
                         &frame_a,
                         width,
                         height,
@@ -3008,7 +3017,7 @@ fn test_uninit_shadow_full_frame_and_puts_only_soundness() {
                     );
 
                     // (d) `tile_cache = None` normal.
-                    let mut shadow_nc = Vec::new();
+                    let mut shadow_nc = ShadowBuffer::new();
                     {
                         let ptr = frame_a.as_ptr();
                         // SAFETY: `frame_a` outlives `bp`.
@@ -3027,11 +3036,18 @@ fn test_uninit_shadow_full_frame_and_puts_only_soundness() {
                         );
                         decode_stream(st.unwrap(), decompressor, &mut canvas, None);
                     }
-                    assert_shadow_exact(&shadow_nc, &frame_a, width, height, stride, "nocache");
+                    assert_shadow_exact(
+                        shadow_nc.pixels(),
+                        &frame_a,
+                        width,
+                        height,
+                        stride,
+                        "nocache",
+                    );
                     assert_canvas_matches_frame(&canvas, &frame_a, meta, 0xCC);
 
                     // (e) `tile_cache = None` early receiver drop (`disconnected = true`).
-                    let mut shadow_nc_drop = Vec::new();
+                    let mut shadow_nc_drop = ShadowBuffer::new();
                     {
                         let ptr = frame_b.as_ptr();
                         // SAFETY: `frame_b` outlives `bp`.
@@ -3049,7 +3065,7 @@ fn test_uninit_shadow_full_frame_and_puts_only_soundness() {
                         );
                     }
                     assert_shadow_exact(
-                        &shadow_nc_drop,
+                        shadow_nc_drop.pixels(),
                         &frame_b,
                         width,
                         height,
@@ -3074,7 +3090,7 @@ fn test_uninit_shadow_full_frame_and_puts_only_soundness() {
         };
         let frame = make_textured_document(width, height, stride, BufferFormat::Xrgb8888);
         let mut srv = ServerTileCache::new();
-        let mut shadow = Vec::new();
+        let mut shadow = ShadowBuffer::new();
         let mut wire_puts = Vec::new();
         {
             let ptr = frame.as_ptr();
@@ -3201,7 +3217,7 @@ fn test_in_register_solid_cache_non_pollution_and_argb_opaque_roundtrip() {
         let run_full = |frame: &[u8],
                         meta: BufferMetadata,
                         mode: CompressionMode,
-                        shadow: Option<&mut Vec<u8>>,
+                        shadow: Option<&mut ShadowBuffer>,
                         srv: Option<&mut ServerTileCache>,
                         cli: Option<&mut ClientTileCache>,
                         comp: &mut ShardingCompressor,
@@ -3251,7 +3267,7 @@ fn test_in_register_solid_cache_non_pollution_and_argb_opaque_roundtrip() {
         let run_inc = |frame: &[u8],
                        meta: BufferMetadata,
                        mode: CompressionMode,
-                       shadow: &mut [u8],
+                       shadow: &mut ShadowBuffer,
                        srv: Option<&mut ServerTileCache>,
                        cli: Option<&mut ClientTileCache>,
                        canvas: &mut [u8],
@@ -3313,7 +3329,7 @@ fn test_in_register_solid_cache_non_pollution_and_argb_opaque_roundtrip() {
         let len = height * stride;
         let mut srv = ServerTileCache::new();
         let mut cli = ClientTileCache::new();
-        let mut shadow = Vec::new();
+        let mut shadow = ShadowBuffer::new();
 
         for (fmt, px, garbage_x) in [
             (BufferFormat::Xrgb8888, [0x11, 0x22, 0x33, 0xFF], true),
@@ -3520,7 +3536,7 @@ fn test_in_register_solid_cache_non_pollution_and_argb_opaque_roundtrip() {
         for mode in [CompressionMode::Lossless, hybrid] {
             let mut srv_a = ServerTileCache::new();
             let mut cli_a = ClientTileCache::new();
-            let mut sh_a = Vec::new();
+            let mut sh_a = ShadowBuffer::new();
 
             // (a) Cold-fill opaque Argb8888: verify omitted alpha on wire + exact alpha=0xFF decode.
             let (t_opq, out_opq) = run_full(
@@ -3624,7 +3640,7 @@ fn test_in_register_solid_cache_non_pollution_and_argb_opaque_roundtrip() {
             }
 
             // (d) No-cache with shadow (`copy_and_scan_rect_to_shadow`) and without shadow.
-            let mut sh_nc = Vec::new();
+            let mut sh_nc = ShadowBuffer::new();
             let (_, out_nc_sh) = run_full(
                 &argb_opaque,
                 meta_argb,

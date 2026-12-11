@@ -15193,7 +15193,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
 
     let mut compressor = ShardingCompressor::new(NonZeroUsize::new(4).unwrap(), 1).unwrap();
     let mut server_cache = ServerTileCache::new();
-    let mut shadow_a = Vec::new();
+    let mut shadow_a = filtering::ShadowBuffer::new();
 
     let send_wire_stream =
         |h: &mut ClientDndHarness, mut streaming: StreamingCompressedTiles, seq: u64| {
@@ -15627,7 +15627,7 @@ fn test_wprsc_cropped_subtile_scroll_scrollbar_and_odd_edits_swapchain() {
 
     let mut compressor = ShardingCompressor::new(NonZeroUsize::new(4).unwrap(), 1).unwrap();
     let mut srv_cache = ServerTileCache::new();
-    let mut shadow = Vec::new();
+    let mut shadow = filtering::ShadowBuffer::new();
     let mut next_seq = 1u64;
 
     let send_wire_stream =

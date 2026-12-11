@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(not(miri))]
 use std::num::NonZeroUsize;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU32;
@@ -21,23 +20,22 @@ use std::sync::atomic::Ordering;
 
 use super::test_vec;
 use crate::buffer_pointer::BufferPointer;
-#[cfg(not(miri))]
 use crate::filtering::ClientTileCache;
+use crate::filtering::FrameHints;
 use crate::filtering::RowDiffKernel;
 use crate::filtering::ScalarKernel;
-#[cfg(not(miri))]
 use crate::filtering::ServerTileCache;
-#[cfg(not(miri))]
+use crate::filtering::ShadowBuffer;
 use crate::filtering::ValidatedTileStream;
+use crate::filtering::apply_copy_rects_in_place;
 use crate::filtering::arch;
 use crate::filtering::compute_partial_row_bands;
-#[cfg(not(miri))]
 use crate::filtering::decompress_and_unfilter_streaming;
 #[cfg(not(miri))]
 use crate::filtering::encode::STACK_HOME_TILES_CAP;
-#[cfg(not(miri))]
+use crate::filtering::encode::filter_and_compress_full_streaming_with_tier;
+use crate::filtering::encode::filter_and_compress_incremental_streaming_impl;
 use crate::filtering::filter_and_compress_full_streaming;
-#[cfg(not(miri))]
 use crate::filtering::filter_and_compress_incremental_streaming;
 use crate::filtering::phase_a::BaseScanEntry;
 use crate::filtering::phase_a::CROP_CACHE_LOOKUP_MIN_PIXELS;
@@ -71,11 +69,8 @@ use crate::filtering::tile_hash::RectScanMeta;
 use crate::filtering::validate_tile_rects;
 use crate::filtering::view::DisjointImageMut;
 use crate::filtering::view::ImagePointer;
-#[cfg(not(miri))]
 use crate::serialization::ClientId;
-#[cfg(not(miri))]
 use crate::serialization::framing::CompressedTileStream;
-#[cfg(not(miri))]
 use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::CopyRect;
 #[cfg(not(miri))]
@@ -87,11 +82,8 @@ use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
-#[cfg(not(miri))]
 use crate::serialization::wayland::WlSurfaceId;
-#[cfg(not(miri))]
 use crate::sharding_compression::ShardingCompressor;
-#[cfg(not(miri))]
 use crate::sharding_compression::ShardingDecompressor;
 use crate::vec4u8::Vec4u8;
 
@@ -1100,6 +1092,7 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
                     &dirty_slots,
                     with_scans.then_some(&scans),
                     cache_non_empty,
+                    None,
                     &schedule,
                     0,
                 );
@@ -1729,7 +1722,7 @@ fn test_phase_ab_affinity_multithreaded_incremental_parity() {
             }
 
             let mut run = |comp: &mut ShardingCompressor| {
-                let mut shadow = Vec::new();
+                let mut shadow = ShadowBuffer::new();
                 let mut srv = ServerTileCache::new();
                 let mut cli = ClientTileCache::new();
                 let mut out = vec![0u8; base.len()];
@@ -1783,7 +1776,7 @@ fn test_phase_ab_affinity_multithreaded_incremental_parity() {
                     Some(&mut cli),
                 )
                 .unwrap();
-                assert_eq!(shadow, f1);
+                assert_eq!(shadow.pixels(), f1.as_slice());
                 if mode == CompressionMode::Lossless {
                     assert_eq!(out, f1);
                 }
@@ -1818,8 +1811,8 @@ fn test_phase_ab_affinity_multithreaded_incremental_parity() {
         stride: tall_stride as i32,
         format: BufferFormat::Xrgb8888,
     };
-    let mut shadow = vec![0u8; tall_h * tall_stride];
-    let mut tall_f1 = shadow.clone();
+    let mut shadow = ShadowBuffer::from_pixels(vec![0u8; tall_h * tall_stride]);
+    let mut tall_f1 = shadow.pixels().to_vec();
     // Flip one pixel per quadrant so all 528 quadrants emit cropped tiles
     // (`528 > STACK_HOME_TILES_CAP = 512`), forcing both heap spills.
     for qy in 0..(tall_h / SUBTILE_H) {
@@ -1857,6 +1850,348 @@ fn test_phase_ab_affinity_multithreaded_incremental_parity() {
     stream.unwrap().framed_write(&mut wire).unwrap();
     let mut out = vec![0u8; tall_f1.len()];
     decompress_and_unfilter_streaming(read_stream(&wire), &mut decomp, &mut out, None).unwrap();
-    assert_eq!(shadow, tall_f1);
+    assert_eq!(shadow.pixels(), tall_f1.as_slice());
     assert_eq!(out, tall_f1);
+}
+
+#[test]
+fn test_half_dram_hash_screening_correctness_and_invalidation() {
+    let mut comp = ShardingCompressor::new(
+        NonZeroUsize::new(if cfg!(miri) { 1 } else { 4 }).unwrap(),
+        1,
+    )
+    .unwrap();
+    let mut decomp =
+        ShardingDecompressor::new(NonZeroUsize::new(if cfg!(miri) { 1 } else { 2 }).unwrap())
+            .unwrap();
+
+    // Non-128-multiple width & height (`5 * 128 + 29 = 669`, `2 * 128 + 20 = 276`)
+    // with non-tight row stride (`+ 16` bytes padding) to cover interior, right-edge,
+    // and bottom-edge quadrants across both `Xrgb8888` and `Argb8888`.
+    let w = if cfg!(miri) {
+        3 * SUBTILE_W + 13
+    } else {
+        5 * SUBTILE_W + 29
+    };
+    let h = if cfg!(miri) {
+        SUBTILE_H + 16
+    } else {
+        2 * SUBTILE_H + 20
+    };
+    let stride = (w + 4) * 4;
+    let len = h * stride;
+    let n_qy = h.div_ceil(SUBTILE_H);
+
+    let make_frame = |seed: u8, has_alpha: bool| -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        for y in 0..h {
+            for x in 0..w {
+                let off = y * stride + x * 4;
+                out[off] = seed.wrapping_add(((x * 13 + y * 7) & 0xFF) as u8);
+                out[off + 1] = seed.wrapping_add(((x * 5 + y * 11) & 0xFF) as u8);
+                out[off + 2] = seed.wrapping_add(((x * 17 + y * 3) & 0xFF) as u8);
+                out[off + 3] = if has_alpha {
+                    0x80u8.wrapping_add(((x + y * 3) & 0x7F) as u8)
+                } else {
+                    ((x * 19 + y) & 0xFF) as u8
+                };
+            }
+        }
+        out
+    };
+
+    let run_pair_and_assert_exact =
+        |tier: arch::Tier,
+         meta: BufferMetadata,
+         frames: &[(&[u8], Option<&[RowBand]>)],
+         comp: &mut ShardingCompressor,
+         decomp: &mut ShardingDecompressor| {
+            let mut sh_screen = ShadowBuffer::new();
+            let mut sh_plain = ShadowBuffer::new();
+            let mut srv_screen = ServerTileCache::new();
+            let mut srv_plain = ServerTileCache::new();
+            let mut cli_screen = ClientTileCache::new();
+            let mut cli_plain = ClientTileCache::new();
+            let mut out_screen = vec![0u8; len];
+            let mut out_plain = vec![0u8; len];
+
+            // Frame 0: full sync seeds `quad_hashes`.
+            let (f0, _) = frames[0];
+            let p0 = f0.as_ptr();
+            // SAFETY: `f0` outlives `bp0`.
+            let bp0 = unsafe { BufferPointer::new(&p0, len) };
+            let mut s_scr = None;
+            let mut s_pln = None;
+            filter_and_compress_full_streaming_with_tier(
+                tier,
+                bp0,
+                ClientId(1),
+                WlSurfaceId(1),
+                meta,
+                CompressionMode::Lossless,
+                Some(&mut sh_screen),
+                Some(&mut srv_screen),
+                comp,
+                |s| s_scr = Some(s),
+            );
+            filter_and_compress_full_streaming_with_tier(
+                tier,
+                bp0,
+                ClientId(1),
+                WlSurfaceId(1),
+                meta,
+                CompressionMode::Lossless,
+                Some(&mut sh_plain),
+                Some(&mut srv_plain),
+                comp,
+                |s| s_pln = Some(s),
+            );
+            assert_eq!(sh_screen.valid_band_count(), n_qy);
+            let mut w_scr = Vec::new();
+            let mut w_pln = Vec::new();
+            s_scr.unwrap().framed_write(&mut w_scr).unwrap();
+            s_pln.unwrap().framed_write(&mut w_pln).unwrap();
+            let decode = |wire: &[u8],
+                          out: &mut [u8],
+                          cli: &mut ClientTileCache,
+                          decomp: &mut ShardingDecompressor| {
+                if wire.is_empty() {
+                    return;
+                }
+                let mut rx = None;
+                let mut cursor = wire;
+                CompressedTileStream::read_from_stream(&mut cursor, |s| {
+                    rx = Some(s);
+                    Ok(())
+                })
+                .unwrap();
+                let val = ValidatedTileStream::new(rx.unwrap()).unwrap();
+                if !val.copy_rects().is_empty() {
+                    apply_copy_rects_in_place(out, stride, val.copy_rects());
+                }
+                decompress_and_unfilter_streaming(val, decomp, out, Some(cli)).unwrap();
+            };
+            decode(&w_scr, &mut out_screen, &mut cli_screen, decomp);
+            decode(&w_pln, &mut out_plain, &mut cli_plain, decomp);
+            assert_eq!(out_screen, out_plain);
+
+            for (step, &(frame, bands)) in frames[1..].iter().enumerate() {
+                let p = frame.as_ptr();
+                // SAFETY: `frame` outlives `bp`.
+                let bp = unsafe { BufferPointer::new(&p, len) };
+                let mut st_scr = None;
+                let mut st_pln = None;
+                let res_scr = filter_and_compress_incremental_streaming_impl(
+                    tier,
+                    bp,
+                    ClientId(1),
+                    WlSurfaceId(1),
+                    meta,
+                    CompressionMode::Lossless,
+                    bands,
+                    &mut sh_screen,
+                    None,
+                    FrameHints::default(),
+                    Some(&mut srv_screen),
+                    comp,
+                    true,
+                    |s| st_scr = Some(s),
+                );
+                let res_pln = filter_and_compress_incremental_streaming_impl(
+                    tier,
+                    bp,
+                    ClientId(1),
+                    WlSurfaceId(1),
+                    meta,
+                    CompressionMode::Lossless,
+                    bands,
+                    &mut sh_plain,
+                    None,
+                    FrameHints::default(),
+                    Some(&mut srv_plain),
+                    comp,
+                    false,
+                    |s| st_pln = Some(s),
+                );
+                assert_eq!(
+                    res_scr, res_pln,
+                    "step {step}: IncrementalFrameResult mismatch"
+                );
+                let mut wb_scr = Vec::new();
+                let mut wb_pln = Vec::new();
+                if let Some(s) = st_scr {
+                    s.framed_write(&mut wb_scr).unwrap();
+                }
+                if let Some(s) = st_pln {
+                    s.framed_write(&mut wb_pln).unwrap();
+                }
+                assert_eq!(wb_scr.len(), wb_pln.len(), "step {step}: wire len mismatch");
+                decode(&wb_scr, &mut out_screen, &mut cli_screen, decomp);
+                decode(&wb_pln, &mut out_plain, &mut cli_plain, decomp);
+                assert_eq!(out_screen, out_plain, "step {step}: decoded pixel mismatch");
+                assert_eq!(
+                    srv_screen.occupied_slots(),
+                    srv_plain.occupied_slots(),
+                    "step {step}: cache slot count mismatch"
+                );
+            }
+            sh_screen
+        };
+
+    let tiers = arch::Tier::supported_tiers();
+    for format in [BufferFormat::Xrgb8888, BufferFormat::Argb8888] {
+        let has_alpha = format == BufferFormat::Argb8888;
+        let meta = BufferMetadata {
+            width: w as i32,
+            height: h as i32,
+            stride: stride as i32,
+            format,
+        };
+        let f0 = make_frame(1, has_alpha);
+        // Step 1: exact same pixels (plus X-byte perturbation on Xrgb8888 -> MUST stay Clean!).
+        let mut f1 = f0.clone();
+        if !has_alpha {
+            for y in 0..h {
+                f1[y * stride + 5 * 4 + 3] ^= 0x77;
+            }
+        }
+        // Step 2: 1 small cropped edit (< 1024 px) in Q0 + 1 alpha-only edit in right edge.
+        let mut f2 = f1.clone();
+        for y in 10..20 {
+            for x in 10..20 {
+                f2[y * stride + x * 4] ^= 0x55;
+            }
+        }
+        f2[(15 * stride) + (w - 3) * 4 + 3] ^= 0x40;
+        // Step 3: identical to Step 2 (verifies prev_quad_hashes updated on small crop & edge!).
+        let f3 = f2.clone();
+        // Step 4: trigger mid-band bailout (`> SCREEN_MAX_MISMATCHES` dirty quads in band 0,
+        // mixing small crop, large crop >= 1024 px, and `bbox.full` + right edge).
+        let mut f4 = f3.clone();
+        for y in 0..16 {
+            for x in 0..8 {
+                f4[y * stride + x * 4 + 1] ^= 0x33;
+            }
+        }
+        for y in 4..44 {
+            for x in SUBTILE_W..(SUBTILE_W + 40) {
+                f4[y * stride + x * 4 + 2] ^= 0x44;
+            }
+        }
+        for y in 0..SUBTILE_H {
+            for x in (2 * SUBTILE_W)..(3 * SUBTILE_W) {
+                f4[y * stride + x * 4] ^= 0x66;
+            }
+        }
+        for y in 0..SUBTILE_H {
+            for x in (3 * SUBTILE_W)..w {
+                f4[y * stride + x * 4 + 1] ^= 0x22;
+            }
+        }
+        // Step 5: full-frame redraw (triggers Tier-0 dense_dirty_bands skip + free re-seed).
+        let f5 = make_frame(99, has_alpha);
+        // Step 6: identical to Step 5 (must be Clean with valid bands).
+        let f6 = f5.clone();
+        // Step 7: unaligned partial band (`y = 4..8` Strip1D + `y = 10..40` unaligned RowBand2D).
+        let mut f7 = f6.clone();
+        for y in 4..40 {
+            for x in 0..32 {
+                f7[y * stride + x * 4] ^= 0x19;
+            }
+        }
+        let partial_bands = [RowBand { y0: 4, y1: 8 }, RowBand { y0: 10, y1: 40 }];
+        // Step 8: follow-up full-frame incremental commit after unaligned partial invalidation.
+        let f8 = f7.clone();
+
+        let seq: [(&[u8], Option<&[RowBand]>); 9] = [
+            (&f0, None),
+            (&f1, None),
+            (&f2, None),
+            (&f3, None),
+            (&f4, None),
+            (&f5, None),
+            (&f6, None),
+            (&f7, Some(&partial_bands)),
+            (&f8, None),
+        ];
+        for &tier in &tiers {
+            let mut sh = run_pair_and_assert_exact(tier, meta, &seq, &mut comp, &mut decomp);
+            // Band 0 was invalidated by unaligned `partial_bands`, while untouched bands stay valid.
+            assert_eq!(sh.valid_band_count(), n_qy - 1);
+            // Mutating via `pixels_mut()` invalidates all cached bands.
+            sh.pixels_mut()[0] ^= 1;
+            assert_eq!(sh.valid_band_count(), 0);
+        }
+    }
+
+    // Verify key-change invalidation & early-disconnect invalidation.
+    let meta = BufferMetadata {
+        width: w as i32,
+        height: h as i32,
+        stride: stride as i32,
+        format: BufferFormat::Xrgb8888,
+    };
+    let f0 = make_frame(7, false);
+    let p0 = f0.as_ptr();
+    // SAFETY: `f0` outlives `bp0`.
+    let bp0 = unsafe { BufferPointer::new(&p0, len) };
+    let mut sh = ShadowBuffer::new();
+    let mut srv1 = ServerTileCache::new();
+    filter_and_compress_full_streaming(
+        bp0,
+        ClientId(1),
+        WlSurfaceId(1),
+        meta,
+        CompressionMode::Lossless,
+        Some(&mut sh),
+        Some(&mut srv1),
+        &mut comp,
+        drop,
+    );
+    assert_eq!(
+        sh.valid_band_count(),
+        0,
+        "early disconnect cold-fill must invalidate quad hashes"
+    );
+
+    let mut srv2 = ServerTileCache::new();
+    let mut st = None;
+    filter_and_compress_full_streaming(
+        bp0,
+        ClientId(1),
+        WlSurfaceId(1),
+        meta,
+        CompressionMode::Lossless,
+        Some(&mut sh),
+        Some(&mut srv2),
+        &mut comp,
+        |s| st = Some(s),
+    );
+    drop(st);
+    assert_eq!(sh.valid_band_count(), n_qy);
+
+    // Swapping to a different `ServerTileCache` (different random `TileHashKey`)
+    // must cleanly invalidate and still detect a 1-pixel edit.
+    let mut srv3 = ServerTileCache::new();
+    let mut f_edit = f0;
+    f_edit[4] ^= 0xFF;
+    let pe = f_edit.as_ptr();
+    // SAFETY: `f_edit` outlives `bpe`.
+    let bpe = unsafe { BufferPointer::new(&pe, len) };
+    let mut st_edit = None;
+    let res = filter_and_compress_incremental_streaming(
+        bpe,
+        ClientId(1),
+        WlSurfaceId(1),
+        meta,
+        CompressionMode::Lossless,
+        None,
+        &mut sh,
+        Some(&mut srv3),
+        &mut comp,
+        |s| st_edit = Some(s),
+    );
+    assert_eq!(res.dirty_tiles.len(), 1);
+    assert_eq!(sh.valid_band_count(), 0);
+    assert_eq!(sh.pixels(), f_edit.as_slice());
 }

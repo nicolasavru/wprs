@@ -17,6 +17,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BinaryHeap;
+use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::slice;
@@ -69,6 +70,313 @@ pub(crate) const CROP_MAX_AREA_PCT: usize = 45;
 /// popup border returning on close) still hit cached full quadrants without
 /// polluting the cache on misses.
 pub(crate) const CROP_CACHE_LOOKUP_MIN_PIXELS: usize = 1024;
+
+/// Maximum dirty quadrants screened individually in a `128`-row band before
+/// bailing out to row-major `diff_and_update_row_band_2d` for the remaining
+/// columns.
+pub(crate) const SCREEN_MAX_MISMATCHES: usize = 2;
+
+/// Maximum tiny (`has_quad_hash == false`) cropped quadrants re-hashed from
+/// finalized `shadow` inside `sync_band_quad_hashes` before invalidating the
+/// band instead of paying extra hashing work.
+const MAX_RESEED_CROPPED_QUADS: usize = 2;
+
+/// Minimum frame byte length to enable half-DRAM AES quadrant screening on
+/// single-threaded (`parallelism == 1`) runs: large `>= 16 MiB` (e.g. 4K)
+/// frames save DRAM bandwidth, while small 1T frames stay on linear diffing
+/// with zero screening/sync overhead.
+pub(crate) const SCREEN_1T_MIN_BYTES: usize = 16 * 1024 * 1024;
+
+/// Per-surface cached `<= 128x128` quadrant keyed 128-bit hashes synchronized
+/// with [`ShadowBuffer`] pixels.
+///
+/// Each `128`-row grid band is padded to a multiple of 4 hashes (`64 B`
+/// cache-line boundary) so parallel Phase-A workers updating disjoint bands
+/// never share cache lines.
+#[derive(Clone, Default)]
+pub(crate) struct ShadowQuadHashes {
+    width: usize,
+    height: usize,
+    stride: usize,
+    has_alpha: bool,
+    key_fp: ([u64; 2], [u64; 2]),
+    n_qx: usize,
+    n_qy: usize,
+    stride_quads: usize,
+    hashes: Vec<tile_hash::TileHash>,
+    band_valid: Vec<u8>,
+}
+
+impl ShadowQuadHashes {
+    #[inline]
+    pub(crate) fn invalidate_all(&mut self) {
+        self.band_valid.fill(0);
+        self.n_qy = 0;
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_y_range(&mut self, y0: usize, y1: usize) {
+        if self.n_qy == 0 || y0 >= y1 {
+            return;
+        }
+        let qy0 = y0 / SUBTILE_H;
+        let qy1 = y1.div_ceil(SUBTILE_H).min(self.n_qy);
+        if qy0 < qy1 {
+            self.band_valid[qy0..qy1].fill(0);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches(
+        &self,
+        width: usize,
+        height: usize,
+        stride: usize,
+        has_alpha: bool,
+        key: &tile_hash::TileHashKey,
+    ) -> bool {
+        self.n_qy > 0
+            && self.width == width
+            && self.height == height
+            && self.stride == stride
+            && self.has_alpha == has_alpha
+            && self.key_fp == key.fingerprint()
+    }
+
+    pub(crate) fn prepare_for(
+        &mut self,
+        width: usize,
+        height: usize,
+        stride: usize,
+        has_alpha: bool,
+        key: &tile_hash::TileHashKey,
+    ) {
+        let n_qx = width.div_ceil(SUBTILE_W);
+        let n_qy = height.div_ceil(SUBTILE_H);
+        let stride_quads = (n_qx + 3) & !3;
+        self.width = width;
+        self.height = height;
+        self.stride = stride;
+        self.has_alpha = has_alpha;
+        self.key_fp = key.fingerprint();
+        self.n_qx = n_qx;
+        self.n_qy = n_qy;
+        self.stride_quads = stride_quads;
+        let needed = n_qy * stride_quads;
+        if self.hashes.len() < needed {
+            self.hashes.resize(needed, [0u8; 16]);
+        }
+        self.band_valid.clear();
+        self.band_valid.resize(n_qy, 0);
+    }
+
+    #[inline]
+    pub(crate) fn mark_all_valid(&mut self) {
+        self.band_valid.fill(1);
+    }
+
+    #[inline]
+    pub(crate) fn sync_view(&mut self) -> SyncQuadHashes<'_> {
+        SyncQuadHashes {
+            hashes_base: self.hashes.as_mut_ptr(),
+            band_valid_base: self.band_valid.as_mut_ptr(),
+            n_qx: self.n_qx,
+            n_qy: self.n_qy,
+            stride_quads: self.stride_quads,
+            _marker: PhantomData,
+        }
+    }
+}
+
+/// Lifetime-tied handle into [`ShadowQuadHashes`] for parallel workers writing
+/// strictly disjoint `(qy, qx)` quadrant slots or disjoint `qy` bands.
+#[derive(Copy, Clone)]
+pub(crate) struct SyncQuadHashes<'a> {
+    // Safety invariant: `hashes_base` points to at least `n_qy * stride_quads`
+    // initialized `TileHash` entries and `band_valid_base` points to at least
+    // `n_qy` initialized `u8` flags owned by the borrowed `ShadowQuadHashes`
+    // for `'a`, with `n_qx <= stride_quads`.
+    hashes_base: *mut tile_hash::TileHash,
+    band_valid_base: *mut u8,
+    n_qx: usize,
+    n_qy: usize,
+    stride_quads: usize,
+    _marker: PhantomData<&'a mut ShadowQuadHashes>,
+}
+
+// SAFETY: Callers guarantee every parallel worker owns strictly disjoint
+// `(qy, qx)` slots (during full-frame seeding) or strictly disjoint `qy` bands
+// (during Phase-A incremental scanning), and `'a` keeps `ShadowQuadHashes`
+// alive and unaliased until workers join.
+unsafe impl Send for SyncQuadHashes<'_> {}
+// SAFETY: Same as `Send`.
+unsafe impl Sync for SyncQuadHashes<'_> {}
+
+impl SyncQuadHashes<'_> {
+    /// # Safety
+    /// No other thread may access `(qy, qx)` concurrently.
+    ///
+    /// # Panics
+    /// Panics if `qy >= self.n_qy` or `qx >= self.n_qx`.
+    #[inline]
+    pub(crate) unsafe fn write_hash(&self, qy: usize, qx: usize, hash: tile_hash::TileHash) {
+        assert!(qy < self.n_qy && qx < self.n_qx);
+        // SAFETY: Bounds checked above; caller guarantees exclusive access to `(qy, qx)`.
+        unsafe {
+            self.hashes_base
+                .add(qy * self.stride_quads + qx)
+                .write(hash);
+        }
+    }
+
+    /// # Safety
+    /// No other thread may access band `qy` concurrently.
+    ///
+    /// # Panics
+    /// Panics if `qy >= self.n_qy`.
+    #[inline]
+    unsafe fn band_valid(&self, qy: usize) -> bool {
+        assert!(qy < self.n_qy);
+        // SAFETY: Bounds checked above; caller guarantees exclusive access to band `qy`.
+        unsafe { self.band_valid_base.add(qy).read() != 0 }
+    }
+
+    /// # Safety
+    /// No other thread may access band `qy` concurrently.
+    ///
+    /// # Panics
+    /// Panics if `qy >= self.n_qy`.
+    #[inline]
+    unsafe fn set_band_valid(&self, qy: usize, valid: bool) {
+        assert!(qy < self.n_qy);
+        // SAFETY: Bounds checked above; caller guarantees exclusive access to band `qy`.
+        unsafe {
+            self.band_valid_base.add(qy).write(u8::from(valid));
+        }
+    }
+
+    /// # Safety
+    /// No other thread may access band `qy` concurrently.
+    ///
+    /// # Panics
+    /// Panics if `qy >= self.n_qy`.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn band_hashes_mut(&self, qy: usize) -> &mut [tile_hash::TileHash] {
+        assert!(qy < self.n_qy);
+        // SAFETY: Bounds checked above; caller guarantees exclusive access to
+        // disjoint band `qy` of length `self.n_qx <= self.stride_quads`.
+        unsafe {
+            slice::from_raw_parts_mut(self.hashes_base.add(qy * self.stride_quads), self.n_qx)
+        }
+    }
+}
+
+/// Borrowed Phase-A quadrant-hash screening context passed to non-fused
+/// workers.
+#[derive(Copy, Clone)]
+pub(crate) struct PhaseAQuadHashes<'a> {
+    pub(crate) sync: SyncQuadHashes<'a>,
+    pub(crate) height: usize,
+    pub(crate) dense_dirty_bands: u64,
+}
+
+/// Per-surface shadow pixel buffer paired with synchronized per-quadrant
+/// keyed 128-bit hashes so Phase A incremental diffing can screen clean
+/// quadrants from `wl_shm` alone without reading `shadow` from DRAM.
+#[derive(Clone, Default)]
+pub struct ShadowBuffer {
+    pixels: Vec<u8>,
+    pub(crate) quad_hashes: ShadowQuadHashes,
+}
+
+impl ShadowBuffer {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn from_pixels(pixels: Vec<u8>) -> Self {
+        Self {
+            pixels,
+            quad_hashes: ShadowQuadHashes::default(),
+        }
+    }
+
+    #[inline]
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    #[inline]
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        self.quad_hashes.invalidate_all();
+        &mut self.pixels
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.pixels.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pixels.is_empty()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.pixels.clear();
+        self.quad_hashes.invalidate_all();
+    }
+
+    #[inline]
+    pub fn copy_from(&mut self, other: &Self) {
+        self.pixels.clear();
+        self.pixels.extend_from_slice(&other.pixels);
+        self.quad_hashes.clone_from(&other.quad_hashes);
+    }
+
+    #[inline]
+    pub fn into_pixels(self) -> Vec<u8> {
+        self.pixels
+    }
+
+    #[inline]
+    pub(crate) fn raw_pixels_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.pixels
+    }
+
+    #[inline]
+    pub(crate) fn raw_pixels_and_quad_hashes_mut(
+        &mut self,
+    ) -> (&mut Vec<u8>, &mut ShadowQuadHashes) {
+        (&mut self.pixels, &mut self.quad_hashes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.pixels.capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn valid_band_count(&self) -> usize {
+        if self.quad_hashes.n_qy == 0 {
+            return 0;
+        }
+        self.quad_hashes
+            .band_valid
+            .iter()
+            .filter(|&&v| v != 0)
+            .count()
+    }
+}
 
 /// Maximum horizontal quadrants tracked on the stack inside a single
 /// `RowBand2D` (`64 * 128 = 8192` px 8K width without heap allocation).
@@ -1269,6 +1577,322 @@ pub(crate) unsafe fn diff_and_update_row_band_2d_with<K: RowDiffKernel, const HA
     }
 }
 
+/// Diffs a single `<= 128x128` quadrant `qx` inside `ctx` against `shadow`
+/// (preserving exact tight dirty bbox cropping and `finish_full_quadrant`
+/// escalation), updates `ctx.dirty_slots[qx]` and `scans` (when full or
+/// `>= CROP_CACHE_LOOKUP_MIN_PIXELS`), and refreshes `prev_hash` strictly from
+/// finalized `shadow` (TOCTOU-safe). Returns `true` iff any pixel differed.
+///
+/// # Safety
+/// Quadrant `qx` over `[ctx.y0, ctx.y1)` must be strictly in-bounds within
+/// `ctx.shadow` and exclusively owned by this worker.
+#[inline(always)]
+pub(crate) unsafe fn diff_and_update_single_quad_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
+    kernel: K,
+    ctx: &ActiveRowBandCtx<'_>,
+    scans: &SlotScans,
+    qx: usize,
+    prev_hash: &mut tile_hash::TileHash,
+) -> bool {
+    let x0 = qx * SUBTILE_W;
+    let cw = (ctx.src.width() - x0).min(SUBTILE_W);
+    let y0 = ctx.y0;
+    let y1 = ctx.y1;
+    assert!(y1 <= ctx.src.height());
+    let ch = y1 - y0;
+    let stride = ctx.stride;
+    let x_bytes = x0 * 4;
+    let max_crop_area = (cw * ch * CROP_MAX_AREA_PCT) / 100;
+    let qrect = TileRect {
+        x: x0 as u32,
+        y: y0 as u32,
+        w: cw as u32,
+        h: ch as u32,
+    };
+    let slot_idx = ctx.slot_base + qx;
+    let mut bbox = QuadBbox::CLEAN;
+
+    for y in y0..y1 {
+        let src_chunk = ctx.src.sub_row(y, x0, cw);
+        // SAFETY: Quadrant `qx` over `[y0, y1)` is exclusively owned by this worker.
+        let dst_chunk = unsafe {
+            slice::from_raw_parts_mut(ctx.shadow.row_ptr(y, x_bytes).cast::<Vec4u8>(), cw)
+        };
+        if let Some((fx, lx)) = kernel.diff_and_update_row::<HAS_ALPHA>(src_chunk, dst_chunk)
+            && bbox.record_row(y - y0, fx, lx, max_crop_area)
+        {
+            // SAFETY: Rows `0..=(y - y0)` are finalized in `shadow`, and `slot_idx`
+            // is exclusively owned by this worker.
+            unsafe {
+                finish_full_quadrant::<HAS_ALPHA>(
+                    ctx.data,
+                    ctx.shadow,
+                    stride,
+                    qrect,
+                    (y - y0) + 1,
+                    slot_idx,
+                    &ctx.dirty_slots[qx],
+                    Some(scans),
+                );
+                *prev_hash = scans.read(slot_idx).hash;
+            }
+            return true;
+        }
+    }
+
+    if !bbox.is_dirty() {
+        return false;
+    }
+
+    let crop_area = usize::from(bbox.max_x - bbox.min_x) * usize::from(bbox.max_y - bbox.min_y);
+    let has_quad_hash = ctx.cache_non_empty && crop_area >= CROP_CACHE_LOOKUP_MIN_PIXELS;
+    if has_quad_hash {
+        // SAFETY: `qrect` is finalized in `shadow` and exclusively owned.
+        let scan = unsafe {
+            tile_hash::hash_rect_from_shadow::<HAS_ALPHA>(
+                scans.key(),
+                ctx.shadow.as_ptr(),
+                stride,
+                qrect,
+            )
+        };
+        // SAFETY: `slot_idx` is exclusively owned by this worker.
+        unsafe { scans.write(slot_idx, scan) };
+        *prev_hash = scan.hash;
+    } else {
+        // SAFETY: `qrect` is finalized in `shadow` (L2-hot from the diff above)
+        // and exclusively owned.
+        *prev_hash = unsafe {
+            tile_hash::hash_rect_only_from_shadow::<HAS_ALPHA>(
+                scans.key(),
+                ctx.shadow.as_ptr(),
+                stride,
+                qrect,
+            )
+        };
+    }
+    ctx.dirty_slots[qx].store(
+        SlotDirty::encode_cropped(
+            bbox.min_x,
+            bbox.max_x,
+            bbox.min_y,
+            bbox.max_y,
+            has_quad_hash,
+        ),
+        Ordering::Relaxed,
+    );
+    true
+}
+
+/// Synchronizes `prev_hashes[start_qx..]` after `diff_and_update_row_band_2d`
+/// finished columns `start_qx..n_qx` of `ctx`.
+///
+/// Copies already-computed hashes from `ctx.slot_scans` for `Full` and
+/// `Cropped { has_quad_hash: true }` slots and, when `was_valid && allow_reseed`,
+/// re-hashes at most [`MAX_RESEED_CROPPED_QUADS`] tiny cropped quadrants from
+/// L2-hot `shadow` (pre-counting first so bands exceeding the cap return
+/// `false` with zero wasted hashing). Dense bands pass `allow_reseed = false`
+/// so full-redraw / tab-return frames never pay extra re-hashing on tiny
+/// border crops. Returns `true` iff every entry in `prev_hashes` matches
+/// finalized `ctx.shadow`.
+///
+/// # Safety
+/// Rows `[ctx.y0, ctx.y1)` must be finalized in `ctx.shadow` and exclusively
+/// owned by this worker, and `prev_hashes.len() == ctx.dirty_slots.len()`.
+#[inline(never)]
+pub(crate) unsafe fn sync_band_quad_hashes<const HAS_ALPHA: bool>(
+    ctx: &ActiveRowBandCtx<'_>,
+    scans: &SlotScans,
+    start_qx: usize,
+    prev_hashes: &mut [tile_hash::TileHash],
+    was_valid: bool,
+    allow_reseed: bool,
+) -> bool {
+    let n_qx = ctx.dirty_slots.len();
+    assert_eq!(prev_hashes.len(), n_qx);
+    if !was_valid {
+        // Only recover band validity for free when every quadrant in the band
+        // already has a fresh hash in `scans` (e.g. a full redraw after scroll).
+        assert_eq!(start_qx, 0);
+        for slot in ctx.dirty_slots {
+            match SlotDirty::decode(slot.load(Ordering::Relaxed)) {
+                SlotDirty::Full
+                | SlotDirty::Cropped {
+                    has_quad_hash: true,
+                    ..
+                } => {},
+                SlotDirty::Clean
+                | SlotDirty::Cropped {
+                    has_quad_hash: false,
+                    ..
+                } => return false,
+            }
+        }
+        // SAFETY: Checked above that every slot in `ctx.slot_base..+n_qx` was
+        // populated by this worker and has no concurrent writers.
+        let band_scans = unsafe { scans.band(ctx.slot_base, n_qx) };
+        for (dst_h, scan) in prev_hashes.iter_mut().zip(band_scans) {
+            *dst_h = scan.hash;
+        }
+        return true;
+    }
+
+    // Pre-check tiny cropped (`has_quad_hash: false`) count before doing any
+    // re-hashing so dense bands (`!allow_reseed`) or bands above the cap bail
+    // out immediately with zero wasted hashing.
+    let max_reseed = if allow_reseed {
+        MAX_RESEED_CROPPED_QUADS
+    } else {
+        0
+    };
+    let mut tiny_count = 0usize;
+    for slot in &ctx.dirty_slots[start_qx..n_qx] {
+        if matches!(
+            SlotDirty::decode(slot.load(Ordering::Relaxed)),
+            SlotDirty::Cropped {
+                has_quad_hash: false,
+                ..
+            }
+        ) {
+            tiny_count += 1;
+            if tiny_count > max_reseed {
+                return false;
+            }
+        }
+    }
+
+    // SAFETY: Columns `start_qx..n_qx` are exclusively owned by this worker
+    // and finished writing before this call.
+    let band_scans = unsafe { scans.band(ctx.slot_base + start_qx, n_qx - start_qx) };
+    let width = ctx.src.width();
+    let ch = (ctx.y1 - ctx.y0) as u32;
+    for (offset, ((slot, prev_hash), scan)) in ctx.dirty_slots[start_qx..n_qx]
+        .iter()
+        .zip(&mut prev_hashes[start_qx..n_qx])
+        .zip(band_scans)
+        .enumerate()
+    {
+        let qx = start_qx + offset;
+        match SlotDirty::decode(slot.load(Ordering::Relaxed)) {
+            SlotDirty::Clean => {},
+            SlotDirty::Full
+            | SlotDirty::Cropped {
+                has_quad_hash: true,
+                ..
+            } => {
+                *prev_hash = scan.hash;
+            },
+            SlotDirty::Cropped {
+                has_quad_hash: false,
+                ..
+            } => {
+                let x0 = qx * SUBTILE_W;
+                let cw = (width - x0).min(SUBTILE_W);
+                let qrect = TileRect {
+                    x: x0 as u32,
+                    y: ctx.y0 as u32,
+                    w: cw as u32,
+                    h: ch,
+                };
+                // SAFETY: `qrect` is finalized in `shadow` and exclusively owned.
+                *prev_hash = unsafe {
+                    tile_hash::hash_rect_only_from_shadow::<HAS_ALPHA>(
+                        scans.key(),
+                        ctx.shadow.as_ptr(),
+                        ctx.stride,
+                        qrect,
+                    )
+                };
+            },
+        }
+    }
+    true
+}
+
+/// Portable implementation of [`RowDiffKernel::screen_and_diff_row_band_2d`] (also
+/// used on AArch64 with hardware ARMv8 AES and under Miri tests).
+///
+/// # Safety
+/// Caller must uphold [`RowDiffKernel::screen_and_diff_row_band_2d`] invariants.
+#[inline(always)]
+pub(crate) unsafe fn screen_and_diff_row_band_2d_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
+    kernel: K,
+    ctx: &ActiveRowBandCtx<'_>,
+    scans: &SlotScans,
+    prev_hashes: &mut [tile_hash::TileHash],
+) -> bool {
+    let width = ctx.src.width();
+    let y0 = ctx.y0;
+    let y1 = ctx.y1;
+    let ch = (y1 - y0) as u32;
+    let n_qx = ctx.dirty_slots.len();
+    assert_eq!(prev_hashes.len(), n_qx);
+    let key = scans.key();
+    let mut mismatches = 0usize;
+
+    for qx in 0..n_qx {
+        let x0 = qx * SUBTILE_W;
+        let cw = (width - x0).min(SUBTILE_W);
+        let qrect = TileRect {
+            x: x0 as u32,
+            y: y0 as u32,
+            w: cw as u32,
+            h: ch,
+        };
+        let q_hash =
+            tile_hash::hash_rect_only_from_ptr::<HAS_ALPHA>(key, ctx.data, ctx.stride, qrect);
+        if q_hash != prev_hashes[qx] {
+            // SAFETY: Quadrant `qx` over `[y0, y1)` is exclusively owned.
+            let dirty = unsafe {
+                diff_and_update_single_quad_with::<K, HAS_ALPHA>(
+                    kernel,
+                    ctx,
+                    scans,
+                    qx,
+                    &mut prev_hashes[qx],
+                )
+            };
+            if dirty {
+                mismatches += 1;
+                if mismatches > SCREEN_MAX_MISMATCHES && qx + 1 < n_qx {
+                    let start_qx = qx + 1;
+                    let x_start = start_qx * SUBTILE_W;
+                    let (_, shifted_data) = ctx.data.split_at(x_start * 4);
+                    let shifted_src = ctx.src.crop_x(x_start);
+                    // SAFETY: `x_start < width`, so `x_start * 4` lies within `shadow`.
+                    let shifted_shadow = unsafe { ctx.shadow.offset_origin(x_start * 4) };
+                    let rem_ctx = ActiveRowBandCtx {
+                        data: shifted_data,
+                        src: shifted_src,
+                        shadow: shifted_shadow,
+                        stride: ctx.stride,
+                        y0,
+                        y1,
+                        slot_base: ctx.slot_base + start_qx,
+                        dirty_slots: &ctx.dirty_slots[start_qx..],
+                        slot_scans: ctx.slot_scans,
+                        cache_non_empty: ctx.cache_non_empty,
+                    };
+                    // SAFETY: Shifted `rem_ctx` covers `[x_start, width) x [y0, y1)`
+                    // exclusively owned by this worker.
+                    unsafe {
+                        kernel.diff_and_update_row_band_2d::<HAS_ALPHA>(&rem_ctx);
+                        return sync_band_quad_hashes::<HAS_ALPHA>(
+                            ctx,
+                            scans,
+                            start_qx,
+                            prev_hashes,
+                            true,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Phase-A worker loop claiming disjoint [`ScanSubBand`]s under a single
 /// runtime-dispatched [`RowDiffKernel`] context.
 ///
@@ -1473,6 +2097,7 @@ unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     dirty_slots: &[AtomicU32],
     slot_scans: Option<&SlotScans>,
     cache_non_empty: bool,
+    quad_hashes: Option<&PhaseAQuadHashes<'_>>,
     schedule: &PhaseASchedule<'_>,
     worker_idx: usize,
 ) {
@@ -1497,21 +2122,64 @@ unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
                 }
             },
             ScanSubBand::RowBand2D { y0, y1, slot_base } => {
+                let y0 = y0 as usize;
+                let y1 = y1 as usize;
                 let ctx = ActiveRowBandCtx {
                     data,
                     src: src_img,
                     shadow,
                     stride,
-                    y0: y0 as usize,
-                    y1: y1 as usize,
+                    y0,
+                    y1,
                     slot_base,
                     dirty_slots: &dirty_slots[slot_base..slot_base + n_qx],
                     slot_scans,
                     cache_non_empty,
                 };
-                // SAFETY: `sub_bands` cover disjoint row ranges in `shadow`.
-                unsafe {
-                    kernel.diff_and_update_row_band_2d::<HAS_ALPHA>(&ctx);
+                if let Some(qh) = quad_hashes
+                    && let Some(scans) = slot_scans
+                    && y0.is_multiple_of(SUBTILE_H)
+                    && y1 == (y0 + SUBTILE_H).min(qh.height)
+                {
+                    let qy = y0 / SUBTILE_H;
+                    // SAFETY: Grid-aligned `RowBand2D`s are strictly y-disjoint, so
+                    // band `qy` is exclusively owned by this worker.
+                    let (was_valid, band_hashes) =
+                        unsafe { (qh.sync.band_valid(qy), qh.sync.band_hashes_mut(qy)) };
+                    let dense_hint = qy < 64 && ((qh.dense_dirty_bands >> qy) & 1) != 0;
+                    let now_valid = if was_valid && !dense_hint {
+                        // SAFETY: Disjoint band `qy` is exclusively owned by this worker.
+                        unsafe {
+                            kernel.screen_and_diff_row_band_2d::<HAS_ALPHA>(
+                                &ctx,
+                                scans,
+                                band_hashes,
+                            )
+                        }
+                    } else {
+                        // SAFETY: Disjoint band `qy` is exclusively owned by this worker.
+                        unsafe {
+                            kernel.diff_and_update_row_band_2d::<HAS_ALPHA>(&ctx);
+                            sync_band_quad_hashes::<HAS_ALPHA>(
+                                &ctx,
+                                scans,
+                                0,
+                                band_hashes,
+                                was_valid,
+                                !dense_hint,
+                            )
+                        }
+                    };
+                    if now_valid != was_valid {
+                        // SAFETY: Band `qy` is exclusively owned by this worker;
+                        // guarding writes keeps `band_valid` read-only on steady frames.
+                        unsafe { qh.sync.set_band_valid(qy, now_valid) };
+                    }
+                } else {
+                    // SAFETY: `sub_bands` cover disjoint row ranges in `shadow`.
+                    unsafe {
+                        kernel.diff_and_update_row_band_2d::<HAS_ALPHA>(&ctx);
+                    }
                 }
             },
         }
@@ -1530,6 +2198,7 @@ struct DiffAndUpdateWorker<'a, 'b, 's, const HAS_ALPHA: bool> {
     dirty_slots: &'a [AtomicU32],
     slot_scans: Option<&'a SlotScans>,
     cache_non_empty: bool,
+    quad_hashes: Option<&'a PhaseAQuadHashes<'a>>,
     schedule: &'a PhaseASchedule<'a>,
     worker_idx: usize,
 }
@@ -1552,6 +2221,7 @@ impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for DiffAndUpdateWorker<'_, '_, 
                 self.dirty_slots,
                 self.slot_scans,
                 self.cache_non_empty,
+                self.quad_hashes,
                 self.schedule,
                 self.worker_idx,
             );
@@ -2065,6 +2735,7 @@ pub(crate) unsafe fn diff_and_update_worker(
     dirty_slots: &[AtomicU32],
     slot_scans: Option<&SlotScans>,
     cache_non_empty: bool,
+    quad_hashes: Option<&PhaseAQuadHashes<'_>>,
     schedule: &PhaseASchedule<'_>,
     worker_idx: usize,
 ) {
@@ -2080,6 +2751,7 @@ pub(crate) unsafe fn diff_and_update_worker(
                 dirty_slots,
                 slot_scans,
                 cache_non_empty,
+                quad_hashes,
                 schedule,
                 worker_idx,
             });
@@ -2093,6 +2765,7 @@ pub(crate) unsafe fn diff_and_update_worker(
                 dirty_slots,
                 slot_scans,
                 cache_non_empty,
+                quad_hashes,
                 schedule,
                 worker_idx,
             });

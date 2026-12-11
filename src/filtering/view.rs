@@ -204,6 +204,23 @@ impl<'a, T> DisjointImageMut<'a, T> {
         self.stride
     }
 
+    /// Returns a view whose origin is shifted forward by `offset` elements
+    /// while keeping the same row stride and lifetime.
+    ///
+    /// # Safety
+    /// `offset` must lie within (or one past the end of) the backing allocation,
+    /// and subsequent accesses through the returned view must remain in-bounds
+    /// and disjoint from all concurrent accesses.
+    #[inline(always)]
+    pub(crate) unsafe fn offset_origin(self, offset: usize) -> Self {
+        Self {
+            // SAFETY: Caller guarantees `offset` is in bounds of the allocation.
+            base: unsafe { self.base.add(offset) },
+            stride: self.stride,
+            _marker: PhantomData,
+        }
+    }
+
     /// Returns a raw mutable pointer to element `(x, y)` (`y * stride + x`).
     ///
     /// # Safety
@@ -596,6 +613,30 @@ impl<'a, T: 'a + Copy> ImagePointer<'a, T> {
         // SAFETY: `y < self.height` and `x < self.width` with the constructor
         // invariant guarantee `y * self.stride + x < self.buf.len()`.
         unsafe { self.buf.ptr().add(y * self.stride + x).read() }
+    }
+
+    /// Returns a view cropped horizontally to `[x_start..self.width)` while
+    /// keeping the same row stride and height.
+    ///
+    /// # Panics
+    /// Panics if `x_start > self.width`.
+    #[inline(always)]
+    pub(crate) fn crop_x(self, x_start: usize) -> Self {
+        assert!(x_start <= self.width, "ImagePointer crop_x out of bounds");
+        let new_width = self.width - x_start;
+        let buf = if self.height == 0 {
+            self.buf
+        } else {
+            // SAFETY: `self.height > 0` and `x_start <= self.width <= self.buf.len()`.
+            unsafe { std::hint::assert_unchecked(x_start <= self.buf.len()) };
+            self.buf.split_at(x_start).1
+        };
+        Self {
+            buf,
+            width: new_width,
+            height: self.height,
+            stride: self.stride,
+        }
     }
 }
 

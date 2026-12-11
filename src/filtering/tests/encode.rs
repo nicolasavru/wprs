@@ -30,6 +30,7 @@ use crate::buffer_pointer::BufferPointer;
 use crate::filtering::ClientTileCache;
 use crate::filtering::FrameHints;
 use crate::filtering::ServerTileCache;
+use crate::filtering::ShadowBuffer;
 use crate::filtering::ValidatedTileStream;
 use crate::filtering::arch;
 use crate::filtering::decompress_and_unfilter;
@@ -339,7 +340,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                 };
 
                 let mut frame = test_vec(len);
-                let mut shadow = Vec::new();
+                let mut shadow = ShadowBuffer::new();
                 let mut client_canvas = AlignedVec::<64>::with_capacity(len);
                 client_canvas.resize(len, 0xCC);
 
@@ -917,7 +918,7 @@ fn test_hybrid_incremental_skip_zero_generation_loss() {
         };
         let mut frame = vec![0u8; 256 * 256 * 4];
         fill_smooth_photo(&mut frame, 256, tr(0, 0, 256, 256), 0xFF);
-        let mut shadow = Vec::new();
+        let mut shadow = ShadowBuffer::new();
         let mut canvas = vec![0u8; frame.len()];
 
         // Initial full sync encodes JPEG and snapshots raw `wl_shm` into `shadow`.
@@ -1055,9 +1056,9 @@ fn test_tight_bbox_crop_odd_shapes_alpha_hybrid_and_cross_tier_parity() {
                 }
                 expected_rects.push(tr(259, 140, 40, 6));
 
-                let mut ref_shadow = None;
+                let mut ref_shadow: Option<Vec<u8>> = None;
                 for &tier in &tiers {
-                    let mut shadow = Vec::new();
+                    let mut shadow = ShadowBuffer::new();
                     let mut canvas = AlignedVec::<64>::with_capacity(len);
                     canvas.resize(len, 0xCC);
                     {
@@ -1132,11 +1133,12 @@ fn test_tight_bbox_crop_odd_shapes_alpha_hybrid_and_cross_tier_parity() {
                     assert_canvas_matches_frame(&canvas, &edited, meta, 0xCC);
                     if let Some(prev) = &ref_shadow {
                         assert_eq!(
-                            &shadow, prev,
+                            shadow.pixels(),
+                            prev.as_slice(),
                             "shadow mismatch across tiers ({tier:?}, {format:?})"
                         );
                     } else {
-                        ref_shadow = Some(shadow);
+                        ref_shadow = Some(shadow.into_pixels());
                     }
                 }
             }
@@ -1157,7 +1159,7 @@ fn test_tight_bbox_crop_odd_shapes_alpha_hybrid_and_cross_tier_parity() {
         fill_smooth_photo(&mut f1, 256, tr(13, 11, 17, 19), 0x80);
         fill_smooth_photo(&mut f1, 256, tr(141, 17, 11, 13), 0xC0);
 
-        let mut shadow = Vec::new();
+        let mut shadow = ShadowBuffer::new();
         let mut canvas = vec![0u8; h_len];
         {
             let p = f0.as_ptr();
@@ -1850,7 +1852,7 @@ fn test_hybrid_strided_jpeg_corners_edges_and_alpha() {
         // 2. Owned-shadow cold-fill + cached decode must produce bit-identical
         //    wire tiles AND bit-identical decoded pixels (and exact lossless alpha!).
         for use_cache in [false, true] {
-            let mut shadow = Vec::new();
+            let mut shadow = ShadowBuffer::new();
             let mut srv_cache = ServerTileCache::new();
             let mut cli_cache = ClientTileCache::new();
             let mut stream_opt = None;

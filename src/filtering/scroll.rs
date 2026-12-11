@@ -46,6 +46,7 @@ use crate::filtering::view::SyncConstBuf;
 use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::MAX_COPY_RECTS;
 use crate::serialization::framing::RowBand;
+use crate::serialization::framing::SUBTILE_H;
 use crate::serialization::framing::TileRect;
 use crate::serialization::framing::validate_copy_rects;
 use crate::serialization::wayland::BufferFormat;
@@ -2746,9 +2747,22 @@ pub(super) fn detect_copy_rects_after_tier0_with<K: RowDiffKernel, const HAS_ALP
     }
 }
 
+/// Combined outcome of 2D copy-rect detection and Tier-0 coarse dirty-band
+/// activity probing.
+#[derive(Debug, Clone, Default)]
+pub(super) struct CopyRectDetectOutcome {
+    pub(super) copy_rects: Vec<CopyRect>,
+    /// Bit `qy` (`0..64`) is set when at least `2` Tier-0 probe strips on a
+    /// probed row inside `128`-row grid band `qy` changed relative to `prev_shadow`.
+    pub(super) dense_dirty_bands: u64,
+}
+
 /// Detects profitable 2D [`CopyRect`]s within `[band_y0, band_y1)`, keeping the
 /// Tier-0 clean-frame fast path compact (`272 B` grid, zero stack probes) before
 /// handing off to [`RowDiffKernel::detect_copy_rects_after_tier0`].
+///
+/// Returns the `dense_dirty_bands` bitmask (`bit qy` set when at least `2`
+/// Tier-0 strips changed on any probed row in `128`-row grid band `qy`).
 #[inline(always)]
 fn detect_copy_rects_in_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
@@ -2758,14 +2772,14 @@ fn detect_copy_rects_in_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     band_y1: usize,
     hints: &FrameHints,
     out: &mut Vec<CopyRect>,
-) {
+) -> u64 {
     let width = curr.width();
     let stride_px = curr.stride();
     assert!(band_y1 <= curr.height());
     let band_h = band_y1.saturating_sub(band_y0);
     let n_strips = strip_count(width);
     if band_h < MIN_COPY_DIM as usize || n_strips == 0 {
-        return;
+        return 0;
     }
     assert!(
         prev.len() >= (band_y1 - 1) * stride_px + width,
@@ -2777,6 +2791,7 @@ fn detect_copy_rects_in_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     let tier0_step_y = (band_h / 4)
         .clamp(32, TIER0_MAX_STEP_Y)
         .max(band_h.div_ceil(MAX_TIER0_ROWS));
+    const DENSE_STRIP_THRESHOLD: u32 = 2;
     let mut grid = Tier0Grid {
         n_strips: n_strips as u32,
         n_rows: 0,
@@ -2786,6 +2801,7 @@ fn detect_copy_rects_in_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
         row_nu_mask: [0; MAX_TIER0_ROWS],
     };
     let mut any_changed = false;
+    let mut dense_dirty_bands = 0u64;
     let (curr_base, prev_base) = (curr.as_ptr(), prev.as_ptr());
 
     let mut ry = band_y0 + tier0_step_y / 2;
@@ -2816,16 +2832,23 @@ fn detect_copy_rects_in_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
         }
         if row_cm != 0 {
             any_changed = true;
+            if row_cm.count_ones() >= DENSE_STRIP_THRESHOLD {
+                let qy = ry / SUBTILE_H;
+                if qy < 64 {
+                    dense_dirty_bands |= 1u64 << qy;
+                }
+            }
         }
         ry += tier0_step_y;
     }
     if !any_changed {
-        return;
+        return 0;
     }
 
     kernel.detect_copy_rects_after_tier0::<HAS_ALPHA>(
         curr, prev, band_y0, band_y1, &grid, hints, out,
     );
+    dense_dirty_bands
 }
 
 struct DetectCopyRectsInBand<'a, const HAS_ALPHA: bool> {
@@ -2838,10 +2861,10 @@ struct DetectCopyRectsInBand<'a, const HAS_ALPHA: bool> {
 }
 
 impl<const HAS_ALPHA: bool> WithRowKernel for DetectCopyRectsInBand<'_, HAS_ALPHA> {
-    type Output = ();
+    type Output = u64;
 
     #[inline(always)]
-    fn call<K: RowKernel>(self, kernel: K) {
+    fn call<K: RowKernel>(self, kernel: K) -> u64 {
         detect_copy_rects_in_band_with::<K, HAS_ALPHA>(
             kernel,
             self.curr,
@@ -2850,7 +2873,7 @@ impl<const HAS_ALPHA: bool> WithRowKernel for DetectCopyRectsInBand<'_, HAS_ALPH
             self.band_y1,
             self.hints,
             self.out,
-        );
+        )
     }
 }
 
@@ -3133,10 +3156,11 @@ fn try_translation_hint(
     false
 }
 
-/// Detects profitable 2D copy-rect blits using an explicit SIMD `tier`,
-/// optional per-surface `last_copy_rects` memory, and advisory `hints`.
+/// Detects profitable 2D copy-rect blits and coarse Tier-0 dirty-band masks
+/// using an explicit SIMD `tier`, optional per-surface `last_copy_rects`
+/// memory, and advisory `hints`.
 #[inline(never)]
-pub(super) fn detect_copy_rects_with_last_hints_and_tier(
+pub(super) fn detect_copy_rects_outcome_with_last_hints_and_tier(
     curr: BufferPointer<u8>,
     prev_shadow: &[u8],
     metadata: BufferMetadata,
@@ -3144,9 +3168,9 @@ pub(super) fn detect_copy_rects_with_last_hints_and_tier(
     last_copy_rects: Option<&LastCopyRects>,
     hints: FrameHints,
     tier: arch::Tier,
-) -> Vec<CopyRect> {
+) -> CopyRectDetectOutcome {
     let Some(byte_len) = metadata.validate().ok().and_then(|p| p.checked_mul(4)) else {
-        return Vec::new();
+        return CopyRectDetectOutcome::default();
     };
     let (width, height) = (metadata.width as usize, metadata.height as usize);
     if curr.len() < byte_len
@@ -3154,7 +3178,7 @@ pub(super) fn detect_copy_rects_with_last_hints_and_tier(
         || width < MIN_COPY_DIM as usize
         || height < MIN_COPY_DIM as usize
     {
-        return Vec::new();
+        return CopyRectDetectOutcome::default();
     }
     let stride_px = (metadata.stride as usize) / 4;
     let has_alpha = metadata.format == BufferFormat::Argb8888;
@@ -3171,6 +3195,7 @@ pub(super) fn detect_copy_rects_with_last_hints_and_tier(
     }];
     let active_bands = bands.unwrap_or(&full_band);
     let mut copy_rects = Vec::new();
+    let mut dense_dirty_bands = 0u64;
 
     // Fast-path 0: zero cost on non-scroll sessions (single predictable branch).
     let remembered = last_copy_rects
@@ -3189,7 +3214,7 @@ pub(super) fn detect_copy_rects_with_last_hints_and_tier(
             if y0 >= y1 || y1 > height || y1 - y0 < MIN_COPY_DIM as usize {
                 continue;
             }
-            if has_alpha {
+            let mask = if has_alpha {
                 tier.dispatch_out_of_line(DetectCopyRectsInBand::<true> {
                     curr: curr_img,
                     prev,
@@ -3197,7 +3222,7 @@ pub(super) fn detect_copy_rects_with_last_hints_and_tier(
                     band_y1: y1,
                     hints: &hints,
                     out: &mut copy_rects,
-                });
+                })
             } else {
                 tier.dispatch_out_of_line(DetectCopyRectsInBand::<false> {
                     curr: curr_img,
@@ -3206,8 +3231,9 @@ pub(super) fn detect_copy_rects_with_last_hints_and_tier(
                     band_y1: y1,
                     hints: &hints,
                     out: &mut copy_rects,
-                });
-            }
+                })
+            };
+            dense_dirty_bands |= mask;
             if copy_rects.len() >= MAX_COPY_RECTS {
                 break;
             }
@@ -3218,7 +3244,10 @@ pub(super) fn detect_copy_rects_with_last_hints_and_tier(
         validate_copy_rects(&copy_rects, metadata.width as u32, metadata.height as u32).is_ok(),
         "detector emitted invalid CopyRects: {copy_rects:?}"
     );
-    copy_rects
+    CopyRectDetectOutcome {
+        copy_rects,
+        dense_dirty_bands,
+    }
 }
 
 #[cfg(all(test, not(miri)))]
@@ -3230,7 +3259,7 @@ pub(super) fn detect_copy_rects_with_tier(
     hints: FrameHints,
     tier: arch::Tier,
 ) -> Vec<CopyRect> {
-    detect_copy_rects_with_last_hints_and_tier(
+    detect_copy_rects_outcome_with_last_hints_and_tier(
         curr,
         prev_shadow,
         metadata,
@@ -3238,6 +3267,29 @@ pub(super) fn detect_copy_rects_with_tier(
         None,
         hints,
         tier,
+    )
+    .copy_rects
+}
+
+/// Detects profitable 2D copy-rect blits and coarse Tier-0 dirty-band masks
+/// using optional per-surface `last_copy_rects` memory and advisory `hints`.
+#[inline(never)]
+pub(super) fn detect_copy_rects_outcome_with_last_and_hints(
+    curr: BufferPointer<u8>,
+    prev_shadow: &[u8],
+    metadata: BufferMetadata,
+    bands: Option<&[RowBand]>,
+    last_copy_rects: Option<&LastCopyRects>,
+    hints: FrameHints,
+) -> CopyRectDetectOutcome {
+    detect_copy_rects_outcome_with_last_hints_and_tier(
+        curr,
+        prev_shadow,
+        metadata,
+        bands,
+        last_copy_rects,
+        hints,
+        arch::Tier::detect(),
     )
 }
 
@@ -3252,15 +3304,15 @@ pub(super) fn detect_copy_rects_with_last_and_hints(
     last_copy_rects: Option<&LastCopyRects>,
     hints: FrameHints,
 ) -> Vec<CopyRect> {
-    detect_copy_rects_with_last_hints_and_tier(
+    detect_copy_rects_outcome_with_last_and_hints(
         curr,
         prev_shadow,
         metadata,
         bands,
         last_copy_rects,
         hints,
-        arch::Tier::detect(),
     )
+    .copy_rects
 }
 
 /// Detects profitable 2D copy-rect blits between `prev_shadow` and `curr`

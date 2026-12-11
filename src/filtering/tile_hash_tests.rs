@@ -163,6 +163,32 @@ impl Backend {
             Self::Aarch64Aes => unsafe { aarch64_aes::combine_quad_hashes(key, w, h, quads) },
         }
     }
+
+    unsafe fn hash_rect_only<const HAS_ALPHA: bool>(
+        self,
+        key: &TileHashKey,
+        base: *const u8,
+        stride: usize,
+        rect: TileRect,
+    ) -> TileHash {
+        match self {
+            Self::Portable => unsafe {
+                portable::hash_rect_only_raw::<HAS_ALPHA>(key, base, stride, rect)
+            },
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            Self::X86Aes => unsafe {
+                x86_aes::hash_rect_only_raw::<HAS_ALPHA>(key, base, stride, rect)
+            },
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            Self::X86Vaes => unsafe {
+                x86_vaes::hash_rect_only_raw::<HAS_ALPHA>(key, base, stride, rect)
+            },
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            Self::Aarch64Aes => unsafe {
+                aarch64_aes::hash_rect_only_raw::<HAS_ALPHA>(key, base, stride, rect)
+            },
+        }
+    }
 }
 
 fn fill_pseudo_random(buf: &mut [u8], mut seed: u64) {
@@ -230,6 +256,21 @@ fn check_rect_parity_case(
         unsafe { backend.hash_shadow::<false>(key, aos_bp.ptr().cast::<u8>(), stride, rect) };
     let h_garbage_xrgb =
         unsafe { backend.hash_shadow::<false>(key, x_aos_bp.ptr().cast::<u8>(), stride, rect) };
+    let h_only_xrgb = unsafe { backend.hash_rect_only::<false>(key, src.as_ptr(), stride, rect) };
+    let h_only_garbage_xrgb =
+        unsafe { backend.hash_rect_only::<false>(key, x_aos_bp.ptr().cast::<u8>(), stride, rect) };
+    assert_eq!(
+        h_only_xrgb,
+        h_shadow_xrgb.hash,
+        "{}: Xrgb hash_rect_only mismatch on {tw}x{th}",
+        backend.name()
+    );
+    assert_eq!(
+        h_only_garbage_xrgb,
+        h_shadow_xrgb.hash,
+        "{}: Xrgb hash_rect_only garbage byte 3 mismatch on {tw}x{th}",
+        backend.name()
+    );
     assert_eq!(
         h_shadow_xrgb,
         h_ptr_xrgb,
@@ -247,6 +288,13 @@ fn check_rect_parity_case(
     let h_shadow_argb = unsafe { backend.hash_shadow::<true>(key, src.as_ptr(), stride, rect) };
     let h_ptr_argb =
         unsafe { backend.hash_shadow::<true>(key, aos_bp.ptr().cast::<u8>(), stride, rect) };
+    let h_only_argb = unsafe { backend.hash_rect_only::<true>(key, src.as_ptr(), stride, rect) };
+    assert_eq!(
+        h_only_argb,
+        h_shadow_argb.hash,
+        "{}: Argb hash_rect_only mismatch on {tw}x{th}",
+        backend.name()
+    );
     assert_eq!(
         h_shadow_argb,
         h_ptr_argb,

@@ -2407,9 +2407,9 @@ fn test_cross_tier_encode_decode_and_shadow_diff_parity() {
         let ebp = unsafe { BufferPointer::new(&eptr, edited.len()) };
 
         let mut ref_dirty = None;
-        let mut ref_shadow = None;
+        let mut ref_shadow: Option<Vec<u8>> = None;
         for &tier in &tiers {
-            let mut shadow = lossless_frame.clone();
+            let mut shadow = crate::filtering::ShadowBuffer::from_pixels(lossless_frame.clone());
             let mut streaming = None;
             let dirty = filter_and_compress_incremental_streaming_with_tier(
                 tier,
@@ -2428,16 +2428,24 @@ fn test_cross_tier_encode_decode_and_shadow_diff_parity() {
             )
             .dirty_tiles;
             assert!(streaming.is_some());
-            assert_eq!(shadow, edited, "shadow sync mismatch for {tier:?}");
+            assert_eq!(
+                shadow.pixels(),
+                edited.as_slice(),
+                "shadow sync mismatch for {tier:?}"
+            );
             if let Some(prev_dirty) = &ref_dirty {
                 assert_eq!(&dirty, prev_dirty, "dirty rects mismatch for {tier:?}");
             } else {
                 ref_dirty = Some(dirty);
             }
             if let Some(prev_shadow) = &ref_shadow {
-                assert_eq!(&shadow, prev_shadow, "shadow parity mismatch for {tier:?}");
+                assert_eq!(
+                    shadow.pixels(),
+                    prev_shadow.as_slice(),
+                    "shadow parity mismatch for {tier:?}"
+                );
             } else {
-                ref_shadow = Some(shadow);
+                ref_shadow = Some(shadow.into_pixels());
             }
         }
     });
