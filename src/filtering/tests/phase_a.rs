@@ -12,13 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+
+use super::test_vec;
+use crate::buffer_pointer::BufferPointer;
 use crate::filtering::compute_partial_row_bands;
-use crate::filtering::partition_tiles;
+use crate::filtering::phase_a::BaseScanEntry;
+use crate::filtering::phase_a::ShadowRows;
+use crate::filtering::phase_a::copy_rect_to_shadow;
+use crate::filtering::phase_a::diff_and_update_row_band_2d;
+use crate::filtering::phase_a::diff_and_update_strip;
+use crate::filtering::phase_a::plan_incremental_scan;
+use crate::filtering::phase_a::tile_quadrants;
+use crate::filtering::validate_tile_rects;
 use crate::serialization::framing::RowBand;
 use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
+use crate::vec4u8::Vec4u8;
+
+fn plan_rects(
+    meta: &BufferMetadata,
+    bands: Option<&[RowBand]>,
+) -> crate::prelude::Result<Vec<TileRect>> {
+    Ok(plan_incremental_scan(meta, bands)?
+        .1
+        .into_iter()
+        .map(BaseScanEntry::rect)
+        .collect())
+}
 
 #[test]
 fn test_partition_tiles_2d_and_thin_band_fallback() {
@@ -29,7 +53,7 @@ fn test_partition_tiles_2d_and_thin_band_fallback() {
         format: BufferFormat::Xrgb8888,
     };
     // Full 4K frame: 15 x 9 = 135 tiles (bottom row clipped to h = 112).
-    let full = partition_tiles(&meta, None).unwrap();
+    let full = plan_rects(&meta, None).unwrap();
     assert_eq!(full.len(), 15 * 9);
     assert_eq!(
         full[0],
@@ -52,7 +76,7 @@ fn test_partition_tiles_2d_and_thin_band_fallback() {
 
     // Partial `< 8`-row bands emit 1 full-width 1D strip each.
     for h in [1u32, 7] {
-        let strip = partition_tiles(
+        let strip = plan_rects(
             &meta,
             Some(&[RowBand {
                 y0: 100,
@@ -72,7 +96,7 @@ fn test_partition_tiles_2d_and_thin_band_fallback() {
     }
 
     // Exact `band_h == 8` crosses into 2D `256x8` tiling (15 tiles on 4K).
-    let band8 = partition_tiles(&meta, Some(&[RowBand { y0: 100, y1: 108 }])).unwrap();
+    let band8 = plan_rects(&meta, Some(&[RowBand { y0: 100, y1: 108 }])).unwrap();
     assert_eq!(band8.len(), 15);
     assert_eq!(
         band8[0],
@@ -92,20 +116,336 @@ fn test_partition_tiles_2d_and_thin_band_fallback() {
         stride: 20_000 * 4,
         format: BufferFormat::Xrgb8888,
     };
-    let wide_strips = partition_tiles(&wide_meta, Some(&[RowBand { y0: 0, y1: 7 }])).unwrap();
+    let wide_strips = plan_rects(&wide_meta, Some(&[RowBand { y0: 0, y1: 7 }])).unwrap();
     assert_eq!(wide_strips.len(), 3);
     assert!(wide_strips.iter().all(|r| r.checked_pixels().is_ok()));
     assert_eq!(wide_strips.iter().map(|r| r.w).sum::<u32>(), 20_000);
 
     // Empty bands -> 0 tiles; invalid bands -> Err.
-    assert!(partition_tiles(&meta, Some(&[])).unwrap().is_empty());
+    assert!(plan_rects(&meta, Some(&[])).unwrap().is_empty());
     for bad_bands in [
         vec![RowBand { y0: 5, y1: 5 }],
         vec![RowBand { y0: 10, y1: 5 }],
         vec![RowBand { y0: 10, y1: 20 }, RowBand { y0: 15, y1: 25 }],
         vec![RowBand { y0: 2150, y1: 2161 }],
     ] {
-        assert!(partition_tiles(&meta, Some(&bad_bands)).is_err());
+        assert!(plan_rects(&meta, Some(&bad_bands)).is_err());
+    }
+}
+
+#[test]
+fn test_tile_quadrants_clipping() {
+    let (q4, n4) = tile_quadrants(TileRect {
+        x: 0,
+        y: 0,
+        w: 256,
+        h: 256,
+    });
+    assert_eq!(n4, 4);
+    assert_eq!(
+        &q4[..n4],
+        &[
+            TileRect {
+                x: 0,
+                y: 0,
+                w: 128,
+                h: 128,
+            },
+            TileRect {
+                x: 128,
+                y: 0,
+                w: 128,
+                h: 128,
+            },
+            TileRect {
+                x: 0,
+                y: 128,
+                w: 128,
+                h: 128,
+            },
+            TileRect {
+                x: 128,
+                y: 128,
+                w: 128,
+                h: 128,
+            },
+        ]
+    );
+    let (q2h, n2h) = tile_quadrants(TileRect {
+        x: 0,
+        y: 2048,
+        w: 256,
+        h: 112,
+    });
+    assert_eq!(n2h, 2);
+    assert_eq!(
+        &q2h[..n2h],
+        &[
+            TileRect {
+                x: 0,
+                y: 2048,
+                w: 128,
+                h: 112,
+            },
+            TileRect {
+                x: 128,
+                y: 2048,
+                w: 128,
+                h: 112,
+            },
+        ]
+    );
+    let (q2v, n2v) = tile_quadrants(TileRect {
+        x: 1792,
+        y: 0,
+        w: 128,
+        h: 256,
+    });
+    assert_eq!(n2v, 2);
+    assert_eq!(
+        &q2v[..n2v],
+        &[
+            TileRect {
+                x: 1792,
+                y: 0,
+                w: 128,
+                h: 128,
+            },
+            TileRect {
+                x: 1792,
+                y: 128,
+                w: 128,
+                h: 128,
+            },
+        ]
+    );
+    let (q1, n1) = tile_quadrants(TileRect {
+        x: 1792,
+        y: 960,
+        w: 128,
+        h: 120,
+    });
+    assert_eq!(n1, 1);
+    assert_eq!(
+        q1[0],
+        TileRect {
+            x: 1792,
+            y: 960,
+            w: 128,
+            h: 120,
+        }
+    );
+}
+
+#[test]
+fn test_validate_tile_rects_sweep_line() {
+    let tr = |x, y, w, h| TileRect { x, y, w, h };
+
+    // Full non-overlapping mixed 256x256 + 128x128 + edge tiling.
+    let mixed = [
+        tr(0, 0, 256, 256),
+        tr(256, 0, 128, 128),
+        tr(384, 0, 64, 128),
+        tr(256, 128, 192, 128),
+        tr(0, 256, 448, 44),
+    ];
+    assert_eq!(validate_tile_rects(&mixed, 448, 300).unwrap(), 448 * 300);
+    // Shuffled order must validate identically.
+    let mut rev = mixed;
+    rev.reverse();
+    assert_eq!(validate_tile_rects(&rev, 448, 300).unwrap(), 448 * 300);
+    assert_eq!(validate_tile_rects(&[], 448, 300).unwrap(), 0);
+
+    // Overlaps: partial corner, contained, enclosing arriving later, duplicate,
+    // and horizontal overlap with a tall earlier strip.
+    for bad in [
+        vec![tr(0, 0, 40, 40), tr(39, 39, 25, 25)],
+        vec![tr(0, 0, 128, 128), tr(10, 10, 20, 20)],
+        vec![tr(20, 0, 20, 60), tr(0, 30, 60, 10)],
+        vec![tr(0, 0, 32, 32), tr(0, 0, 32, 32)],
+        vec![tr(100, 0, 10, 200), tr(0, 50, 101, 10)],
+    ] {
+        assert!(
+            validate_tile_rects(&bad, 256, 256).is_err(),
+            "expected overlap err for {bad:?}"
+        );
+    }
+
+    // Out-of-bounds and zero-dim rects.
+    for bad in [
+        tr(32, 0, 33, 64),
+        tr(0, 32, 64, 33),
+        tr(0, 0, 0, 10),
+        tr(0, 0, 10, 0),
+    ] {
+        assert!(validate_tile_rects(&[bad], 64, 64).is_err());
+    }
+}
+
+#[test]
+fn test_shadow_diff_and_copy_miri_safe() {
+    // Exercises `copy_rect_to_shadow`, `diff_and_update_strip`, and
+    // `diff_and_update_row_band_2d` (both packed and padded strides,
+    // partial-dirty and bulk-all-dirty fast paths, Xrgb vs Argb).
+    for pad_bytes in [0usize, 12usize] {
+        let width = 160usize;
+        let height = 20usize;
+        let stride = width * 4 + pad_bytes;
+        let stride_px = stride / 4;
+        let len = stride * height;
+
+        let mut src = test_vec(len);
+        let mut shadow = vec![0xAAu8; len];
+
+        let src_ptr = src.as_ptr();
+        // SAFETY: `src` outlives `bp` and `aos`.
+        let bp = unsafe { BufferPointer::new(&src_ptr, len) };
+        // SAFETY: `Vec4u8` is `repr(C, packed)` wrapping `[u8; 4]`.
+        let aos = unsafe { bp.cast::<Vec4u8>() };
+        let shadow_rows = ShadowRows {
+            base: shadow.as_mut_ptr(),
+            stride,
+        };
+        let rect_band = TileRect {
+            x: 0,
+            y: 0,
+            w: width as u32,
+            h: 12,
+        };
+        let rect_strip = TileRect {
+            x: 0,
+            y: 12,
+            w: width as u32,
+            h: 4,
+        };
+
+        // SAFETY: Both rects lie inside `shadow` and are accessed single-threaded.
+        unsafe {
+            copy_rect_to_shadow(bp, &shadow_rows, stride, rect_band);
+            copy_rect_to_shadow(bp, &shadow_rows, stride, rect_strip);
+            assert!(!diff_and_update_strip::<true>(
+                aos,
+                &shadow_rows,
+                stride_px,
+                rect_strip
+            ));
+            assert!(!diff_and_update_strip::<false>(
+                aos,
+                &shadow_rows,
+                stride_px,
+                rect_strip
+            ));
+        }
+
+        // Flip only byte 3 (X/alpha) in quadrant 0 of `[0..12)` -> ignored
+        // on Xrgb, caught on Argb.
+        let a_off = 5 * stride + 10 * 4 + 3;
+        src[a_off] ^= 0xFF;
+        let src_ptr = src.as_ptr();
+        // SAFETY: `src` outlives `bp` and `aos`.
+        let bp = unsafe { BufferPointer::new(&src_ptr, len) };
+        // SAFETY: `Vec4u8` is `repr(C, packed)` wrapping `[u8; 4]`.
+        let aos = unsafe { bp.cast::<Vec4u8>() };
+        let slots_xrgb = [AtomicBool::new(false), AtomicBool::new(false)];
+        // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
+        unsafe {
+            diff_and_update_row_band_2d::<false>(
+                bp,
+                aos,
+                &shadow_rows,
+                width,
+                stride,
+                0,
+                12,
+                &slots_xrgb,
+            );
+        }
+        assert!(!slots_xrgb[0].load(Ordering::Relaxed));
+        assert!(!slots_xrgb[1].load(Ordering::Relaxed));
+        assert_ne!(shadow[a_off], src[a_off]);
+
+        let slots_argb = [AtomicBool::new(false), AtomicBool::new(false)];
+        // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
+        unsafe {
+            diff_and_update_row_band_2d::<true>(
+                bp,
+                aos,
+                &shadow_rows,
+                width,
+                stride,
+                0,
+                12,
+                &slots_argb,
+            );
+        }
+        assert!(slots_argb[0].load(Ordering::Relaxed));
+        assert!(!slots_argb[1].load(Ordering::Relaxed));
+        assert_eq!(shadow[a_off], src[a_off]);
+
+        // Flip RGB in BOTH quadrants on row 0 AND another pixel on row 11
+        // to exercise the all-quadrants-dirty bulk copy fast path.
+        let q0_off = 2 * 4;
+        let q1_off = 140 * 4;
+        let last_off = 11 * stride + 150 * 4;
+        src[q0_off] ^= 0x11;
+        src[q1_off] ^= 0x22;
+        src[last_off] ^= 0x33;
+        let src_ptr = src.as_ptr();
+        // SAFETY: `src` outlives `bp` and `aos`.
+        let bp = unsafe { BufferPointer::new(&src_ptr, len) };
+        // SAFETY: `Vec4u8` is `repr(C, packed)` wrapping `[u8; 4]`.
+        let aos = unsafe { bp.cast::<Vec4u8>() };
+        let slots_all = [AtomicBool::new(false), AtomicBool::new(false)];
+        // SAFETY: `[0..12)` lies inside `shadow` and is accessed single-threaded.
+        unsafe {
+            diff_and_update_row_band_2d::<false>(
+                bp,
+                aos,
+                &shadow_rows,
+                width,
+                stride,
+                0,
+                12,
+                &slots_all,
+            );
+        }
+        assert!(slots_all[0].load(Ordering::Relaxed));
+        assert!(slots_all[1].load(Ordering::Relaxed));
+        assert_eq!(shadow[q0_off], src[q0_off]);
+        assert_eq!(shadow[q1_off], src[q1_off]);
+        assert_eq!(shadow[last_off], src[last_off]);
+
+        // Flip RGB in `rect_strip` (row 13 + trailing row 15).
+        let strip_off = 13 * stride + 150 * 4;
+        let strip_last = 15 * stride + 10 * 4;
+        src[strip_off] ^= 0x5A;
+        src[strip_last] ^= 0x3C;
+        let src_ptr = src.as_ptr();
+        // SAFETY: `src` outlives `bp` and `aos`.
+        let bp = unsafe { BufferPointer::new(&src_ptr, len) };
+        // SAFETY: `Vec4u8` is `repr(C, packed)` wrapping `[u8; 4]`.
+        let aos = unsafe { bp.cast::<Vec4u8>() };
+        // SAFETY: `rect_strip` lies inside `shadow` and is accessed single-threaded.
+        unsafe {
+            assert!(diff_and_update_strip::<false>(
+                aos,
+                &shadow_rows,
+                stride_px,
+                rect_strip
+            ));
+        }
+        assert_eq!(shadow[strip_off], src[strip_off]);
+        assert_eq!(shadow[strip_last], src[strip_last]);
+
+        // Stride padding on every row must stay untouched (`0xAA`).
+        if pad_bytes > 0 {
+            for y in 0..height {
+                assert_eq!(
+                    &shadow[y * stride + width * 4..(y + 1) * stride],
+                    &vec![0xAAu8; pad_bytes][..]
+                );
+            }
+        }
     }
 }
 

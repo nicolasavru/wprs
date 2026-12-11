@@ -71,6 +71,7 @@ use crate::serialization::SendType;
 use crate::serialization::Serializer;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
+use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::PointerGestureKind;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
@@ -340,9 +341,21 @@ impl ServerHeartbeatState {
     }
 }
 
+/// Last synced buffer metadata and shadow pixel copy retained per surface for
+/// the active `wprsc` connection so incremental commits can skip unchanged
+/// `128x128` quadrants and frames.
+pub struct SyncedSurfaceBuffer {
+    pub metadata: BufferMetadata,
+    pub pixels: Vec<u8>,
+}
+
 /// Per-surface state scoped to the active `wprsc` connection.
 #[derive(Default)]
 pub(crate) struct SessionSurfaceState {
+    /// Last synced buffer metadata and shadow pixels sent to the active client
+    /// so `commit_impl` can diff incremental updates and skip unchanged
+    /// quadrants/frames.
+    pub(crate) synced_buffer: Option<SyncedSurfaceBuffer>,
     /// Whether the active `wprsc` has received at least one `Commit` under
     /// this surface's active shell role, so pre-commit toplevel, decoration,
     /// and reposition requests are buffered into `SurfaceState` instead of
@@ -365,7 +378,8 @@ pub(crate) struct SessionSurfaceState {
 impl SessionSurfaceState {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        !self.committed
+        self.synced_buffer.is_none()
+            && !self.committed
             && self.held_frame_callbacks.is_none()
             && self.preferred_fractional_scale.is_none()
             && !self.toplevel_icon_dirty
@@ -449,6 +463,28 @@ impl ClientSession {
             entry.remove();
         }
         Some(value)
+    }
+
+    pub(crate) fn take_synced_buffer(
+        &mut self,
+        surface_id: WlSurfaceId,
+    ) -> Option<SyncedSurfaceBuffer> {
+        self.clear_surface_field(surface_id, |s| s.synced_buffer.take())
+            .flatten()
+    }
+
+    pub(crate) fn set_synced_buffer(
+        &mut self,
+        surface_id: WlSurfaceId,
+        synced: SyncedSurfaceBuffer,
+    ) {
+        self.surfaces.entry(surface_id).or_default().synced_buffer = Some(synced);
+    }
+
+    pub(crate) fn clear_synced_buffer(&mut self, surface_id: WlSurfaceId) {
+        self.clear_surface_field(surface_id, |s| {
+            s.synced_buffer = None;
+        });
     }
 
     #[inline]

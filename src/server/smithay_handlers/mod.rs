@@ -50,6 +50,8 @@ use smithay::wayland::output::OutputHandler;
 use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
 use smithay::wayland::shm::ShmHandler;
 use smithay::wayland::shm::ShmState;
+pub(crate) use surface::EncodeBufferOutcome;
+pub(crate) use surface::ScanDamage;
 pub use surface::commit;
 pub use surface::commit_impl;
 pub(crate) use surface::get_surface_z_order;

@@ -32,6 +32,7 @@ use std::arch::x86_64::_mm256_abs_epi8;
 use std::arch::x86_64::_mm256_add_epi8;
 use std::arch::x86_64::_mm256_add_epi64;
 use std::arch::x86_64::_mm256_alignr_epi8;
+use std::arch::x86_64::_mm256_and_si256;
 use std::arch::x86_64::_mm256_castsi256_si128;
 use std::arch::x86_64::_mm256_extracti128_si256;
 use std::arch::x86_64::_mm256_loadu_si256;
@@ -604,6 +605,64 @@ impl RowKernel for Kernel {
             acc = acc.wrapping_add(src[j]);
             dst[j] = acc;
         }
+    }
+
+    #[inline]
+    fn diff_and_update_row<const HAS_ALPHA: bool>(
+        src: BufferPointer<Vec4u8>,
+        shadow: &mut [Vec4u8],
+    ) -> bool {
+        let n = src.len();
+        assert_eq!(shadow.len(), n);
+        let src_p = src.ptr();
+        let dst_p = shadow.as_mut_ptr();
+        let lim = (n / 8) * 8;
+        // SAFETY: AVX2 is statically enabled, `src_p` and `dst_p` are
+        // valid for `n` `Vec4u8`s and non-overlapping (`src` is shm/caller,
+        // `shadow` is exclusively borrowed), and `i + 8 <= n`.
+        unsafe {
+            let rgb_mask = _mm256_set1_epi32(0x00FF_FFFFu32 as i32);
+            let mut i = 0usize;
+            while i < lim {
+                let s = _mm256_loadu_si256(src_p.add(i).cast::<__m256i>());
+                let d = _mm256_loadu_si256(dst_p.add(i).cast::<__m256i>());
+                let diff = _mm256_xor_si256(s, d);
+                let masked = if HAS_ALPHA {
+                    diff
+                } else {
+                    _mm256_and_si256(diff, rgb_mask)
+                };
+                if _mm256_testz_si256(masked, masked) == 0 {
+                    _mm256_storeu_si256(dst_p.add(i).cast::<__m256i>(), s);
+                    if i + 8 < n {
+                        src.split_at(i + 8)
+                            .1
+                            .copy_to_nonoverlapping(&mut shadow[i + 8..]);
+                    }
+                    return true;
+                }
+                i += 8;
+            }
+            for j in lim..n {
+                let s = src_p.add(j).read();
+                let d = dst_p.add(j).read();
+                let differs = if HAS_ALPHA {
+                    s != d
+                } else {
+                    s.0 != d.0 || s.1 != d.1 || s.2 != d.2
+                };
+                if differs {
+                    dst_p.add(j).write(s);
+                    if j + 1 < n {
+                        src.split_at(j + 1)
+                            .1
+                            .copy_to_nonoverlapping(&mut shadow[j + 1..]);
+                    }
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     #[inline]

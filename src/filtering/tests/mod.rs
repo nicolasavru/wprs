@@ -285,4 +285,43 @@ fn test_arch_kernel_matches_scalar_reference() {
     let min_bytes = [0x80u8; 41];
     assert_eq!(arch::Kernel::sad_signed_bytes(&min_bytes), 41 * 128);
     assert_eq!(arch::Kernel::is_constant_plane(&[]), None);
+
+    // `diff_and_update_row` parity across edge widths (including alpha-only and
+    // per-position RGB perturbations across SIMD vector boundaries).
+    for tw in [1usize, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 128] {
+        let base: Vec<Vec4u8> = (0..tw)
+            .map(|i| Vec4u8(i as u8, (i * 3) as u8, (i * 7) as u8, (i * 11) as u8))
+            .collect();
+        for pos in [0, tw / 2, tw - 1] {
+            for alpha_only in [false, true] {
+                let mut mutated = base.clone();
+                if alpha_only {
+                    mutated[pos].3 ^= 0x80;
+                } else {
+                    mutated[pos].1 ^= 0x55;
+                }
+                let p = mutated.as_ptr();
+                // SAFETY: `mutated` outlives `bp`.
+                let bp = unsafe { BufferPointer::new(&p, tw) };
+
+                let mut s_xrgb = base.clone();
+                let mut a_xrgb = base.clone();
+                assert_eq!(
+                    arch::Kernel::diff_and_update_row::<false>(bp, &mut a_xrgb),
+                    ScalarKernel::diff_and_update_row::<false>(bp, &mut s_xrgb),
+                    "diff_and_update_row<false> tw={tw} pos={pos} alpha_only={alpha_only}"
+                );
+                assert_eq!(a_xrgb, s_xrgb);
+
+                let mut s_argb = base.clone();
+                let mut a_argb = base.clone();
+                assert_eq!(
+                    arch::Kernel::diff_and_update_row::<true>(bp, &mut a_argb),
+                    ScalarKernel::diff_and_update_row::<true>(bp, &mut s_argb),
+                    "diff_and_update_row<true> tw={tw} pos={pos} alpha_only={alpha_only}"
+                );
+                assert_eq!(a_argb, s_argb);
+            }
+        }
+    }
 }

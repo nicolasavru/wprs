@@ -20,6 +20,7 @@ use std::time::Instant;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::reexports::wayland_server::Client;
 use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::protocol::wl_buffer;
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState;
@@ -30,6 +31,7 @@ use smithay::wayland::compositor::BufferAssignment as SmithayBufferAssignment;
 use smithay::wayland::compositor::CompositorClientState;
 use smithay::wayland::compositor::CompositorHandler;
 use smithay::wayland::compositor::CompositorState;
+use smithay::wayland::compositor::Damage;
 use smithay::wayland::compositor::SubsurfaceCachedState;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::SurfaceData;
@@ -44,12 +46,15 @@ use super::ClientState;
 use super::xdg_shell::set_xdg_surface_attributes;
 use super::xdg_shell::set_xdg_toplevel_attributes;
 use crate::compositor_utils;
+use crate::constants;
 use crate::filtering;
 use crate::prelude::*;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::geometry::Point;
+use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::Role;
@@ -68,6 +73,7 @@ use crate::serialization::wayland::normalize_blur_region;
 use crate::server::DrainedDirtySync;
 use crate::server::LockedSurfaceState;
 use crate::server::PendingDamage;
+use crate::server::SyncedSurfaceBuffer;
 use crate::server::TrackedSurfaceState;
 use crate::server::WprsServerState;
 use crate::server::fallback_fractional_scale;
@@ -372,6 +378,180 @@ pub fn set_blur_region(surface_data: &SurfaceData, surface_state: &mut SurfaceSt
     };
 }
 
+pub(crate) enum ScanDamage<'a> {
+    Full,
+    Raw(&'a [Damage]),
+    BufferRects(&'a [Rectangle<i32>]),
+}
+
+pub(crate) enum EncodeBufferOutcome {
+    Sent {
+        metadata: BufferMetadata,
+        damage: Option<Vec<Rectangle<i32>>>,
+    },
+    Unchanged,
+    FaultedAfterSend,
+    Failed(anyhow::Error),
+}
+
+impl WprsServerState {
+    pub(crate) fn encode_and_send_buffer(
+        &mut self,
+        wl_buffer: &wl_buffer::WlBuffer,
+        surface_state: &mut SurfaceState,
+        scan_damage: ScanDamage<'_>,
+    ) -> EncodeBufferOutcome {
+        enum InnerOutcome {
+            Unchanged {
+                synced: SyncedSurfaceBuffer,
+            },
+            Sent {
+                synced: SyncedSurfaceBuffer,
+                metadata: BufferMetadata,
+                damage: Option<Vec<Rectangle<i32>>>,
+            },
+        }
+
+        // Remove the existing shadow buffer before reading `wl_shm` so a
+        // `BadMap` or validation failure never leaves a half-updated shadow
+        // behind.
+        let surface_id = surface_state.id;
+        let prev_synced = self.session_mut().take_synced_buffer(surface_id);
+        let mut raw_buffer_sent = false;
+        let writer = self.serializer.writer();
+        let frame_backpressure = &mut self.session.as_mut().unwrap().frame_backpressure;
+        let compressor = &mut self.compressor;
+
+        let commit_buf_res =
+            compositor_utils::with_buffer_contents(wl_buffer, |data, spec| -> Result<_> {
+                let metadata = surface_state
+                    .set_smithay_external_buffer(&spec)
+                    .location(loc!())?;
+                match prev_synced {
+                    Some(mut synced) if synced.metadata == metadata => {
+                        // Use partial row-bands when `< 75%` of height is
+                        // damaged to avoid scanning undamaged rows, while
+                        // still running full-frame incremental diffing on
+                        // `>= 75%` or undamaged commits to skip unchanged
+                        // `128x128` quadrants.
+                        let scan_bands = match scan_damage {
+                            ScanDamage::Full
+                            | ScanDamage::Raw([])
+                            | ScanDamage::BufferRects([]) => None,
+                            ScanDamage::Raw(raw) => {
+                                let damage = compositor_utils::damage_to_buffer_rects(
+                                    raw,
+                                    surface_state.buffer_scale,
+                                    surface_state
+                                        .buffer_transform
+                                        .unwrap_or(Transform::Normal)
+                                        .into_smithay(),
+                                    surface_state.viewport_state.as_ref(),
+                                    Some((metadata.width, metadata.height)),
+                                );
+                                filtering::compute_partial_row_bands(
+                                    &damage,
+                                    metadata.width,
+                                    metadata.height,
+                                )
+                            },
+                            ScanDamage::BufferRects(rects) => filtering::compute_partial_row_bands(
+                                rects,
+                                metadata.width,
+                                metadata.height,
+                            ),
+                        };
+                        let dirty_tiles = filtering::filter_and_compress_incremental_streaming(
+                            data,
+                            surface_state.client,
+                            surface_id,
+                            metadata,
+                            scan_bands.as_deref(),
+                            &mut synced.pixels,
+                            compressor,
+                            |mut raw_buffer_to_send| {
+                                raw_buffer_to_send.header.frame_seq =
+                                    frame_backpressure.allocate_seq();
+                                raw_buffer_sent = true;
+                                writer.send(SendType::RawBuffer(raw_buffer_to_send));
+                            },
+                        );
+                        if dirty_tiles.is_empty() {
+                            return Ok(InnerOutcome::Unchanged { synced });
+                        }
+                        let damage =
+                            (dirty_tiles.len() < constants::SENT_DAMAGE_LIMIT).then(|| {
+                                dirty_tiles
+                                    .into_iter()
+                                    .map(|r| {
+                                        Rectangle::new(
+                                            r.x as i32, r.y as i32, r.w as i32, r.h as i32,
+                                        )
+                                    })
+                                    .collect()
+                            });
+                        Ok(InnerOutcome::Sent {
+                            synced,
+                            metadata,
+                            damage,
+                        })
+                    },
+                    other => {
+                        let mut pixels = other.map_or_else(Vec::new, |old| old.pixels);
+                        filtering::filter_and_compress_full_streaming(
+                            data,
+                            surface_state.client,
+                            surface_id,
+                            metadata,
+                            Some(&mut pixels),
+                            compressor,
+                            |mut raw_buffer_to_send| {
+                                raw_buffer_to_send.header.frame_seq =
+                                    frame_backpressure.allocate_seq();
+                                raw_buffer_sent = true;
+                                writer.send(SendType::RawBuffer(raw_buffer_to_send));
+                            },
+                        );
+                        Ok(InnerOutcome::Sent {
+                            synced: SyncedSurfaceBuffer { metadata, pixels },
+                            metadata,
+                            damage: None,
+                        })
+                    },
+                }
+            });
+
+        match commit_buf_res {
+            Ok(Ok(InnerOutcome::Sent {
+                synced,
+                metadata,
+                damage,
+            })) => {
+                self.session_mut().set_synced_buffer(surface_id, synced);
+                EncodeBufferOutcome::Sent { metadata, damage }
+            },
+            Ok(Ok(InnerOutcome::Unchanged { synced })) => {
+                self.session_mut().set_synced_buffer(surface_id, synced);
+                EncodeBufferOutcome::Unchanged
+            },
+            Ok(Err(err)) => EncodeBufferOutcome::Failed(err),
+            Err(err) => {
+                // `with_buffer_contents` reports SIGBUS as `Err(BadMap)` after
+                // the closure returns, so `raw_buffer_sent` may already be
+                // `true`.
+                if raw_buffer_sent {
+                    warn!(
+                        "shm buffer faulted during commit ({err:?}); detaching remote surface buffer"
+                    );
+                    EncodeBufferOutcome::FaultedAfterSend
+                } else {
+                    EncodeBufferOutcome::Failed(err.into())
+                }
+            },
+        }
+    }
+}
+
 enum SinglePixelCommitOutcome {
     Proceed,
     Deferred,
@@ -404,6 +584,9 @@ fn commit_single_pixel_buffer(
     surface_attributes.damage.clear();
     tracked.pending_damage = PendingDamage::None;
     tracked.state.buffer = Some(BufferAssignment::SinglePixel(spb));
+    if let Some(session) = state.session.as_mut() {
+        session.clear_synced_buffer(surface_id);
+    }
 
     if !connected {
         state.schedule_or_fire_frame_callbacks(
@@ -487,6 +670,7 @@ pub fn commit_impl(
 
     let mut guard = surface_data.cached_state.get::<SurfaceAttributes>();
     let surface_attributes = guard.current();
+    compositor_utils::cap_surface_damage(&mut surface_attributes.damage);
     let frame_callbacks = mem::take(&mut surface_attributes.frame_callbacks);
     let frame_ready_at = state.frame_callback_ready_at(Instant::now());
     let buffer_delta = surface_attributes
@@ -543,6 +727,7 @@ pub fn commit_impl(
     let mut has_new_buffer = false;
     let mut buffer_removed = false;
     let mut raw_buffer_sent = false;
+    let mut encoded_damage: Option<Option<Vec<Rectangle<i32>>>> = None;
     let single_pixel = match &surface_attributes.buffer {
         Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
             single_pixel_buffer::get_single_pixel_buffer(buffer)
@@ -656,50 +841,32 @@ pub fn commit_impl(
                         frame_callbacks,
                         frame_ready_at,
                     );
-                    let writer = state.serializer.writer();
-                    let frame_backpressure =
-                        &mut state.session.as_mut().unwrap().frame_backpressure;
-                    let commit_buf_res =
-                        compositor_utils::with_buffer_contents(buffer, |data, spec| -> Result<_> {
-                            let metadata = tracked
-                                .state
-                                .set_smithay_external_buffer(&spec)
-                                .location(loc!())?;
-                            filtering::filter_and_compress_streaming(
-                                data,
-                                tracked.state.client,
-                                surface_id,
-                                metadata,
-                                None,
-                                &mut state.compressor,
-                                |mut tiles| {
-                                    raw_buffer_sent = true;
-                                    tiles.header.frame_seq = frame_backpressure.allocate_seq();
-                                    writer.send(SendType::RawBuffer(tiles));
-                                },
-                            );
-                            Ok(())
-                        });
-                    match commit_buf_res {
-                        Ok(Ok(())) => {
+                    match state.encode_and_send_buffer(
+                        buffer,
+                        &mut tracked.state,
+                        ScanDamage::Raw(&surface_attributes.damage),
+                    ) {
+                        EncodeBufferOutcome::Sent {
+                            metadata: _,
+                            damage,
+                        } => {
+                            surface_attributes.damage.clear();
                             has_new_buffer = true;
+                            raw_buffer_sent = true;
+                            encoded_damage = Some(damage);
                         },
-                        Ok(Err(err)) => {
+                        EncodeBufferOutcome::Unchanged => {
+                            surface_attributes.damage.clear();
+                            encoded_damage = Some(None);
+                        },
+                        EncodeBufferOutcome::FaultedAfterSend => {
+                            surface_attributes.damage.clear();
+                            tracked.state.buffer = None;
+                            raw_buffer_sent = true;
+                            buffer_removed = true;
+                        },
+                        EncodeBufferOutcome::Failed(err) => {
                             return Err(err).location(loc!());
-                        },
-                        Err(err) => {
-                            // `with_buffer_contents` reports SIGBUS as
-                            // `Err(BadMap)` after the closure returns, so
-                            // `raw_buffer_sent` may already be `true`.
-                            if raw_buffer_sent {
-                                warn!(
-                                    "shm buffer faulted during commit ({err:?}); detaching remote surface buffer"
-                                );
-                                tracked.state.buffer = None;
-                                buffer_removed = true;
-                            } else {
-                                return Err(err).location(loc!());
-                            }
                         },
                     }
                 }
@@ -710,6 +877,7 @@ pub fn commit_impl(
                 tracked.pending_buffer_delta = None;
                 tracked.state.buffer = None;
                 let released = state.session.as_mut().and_then(|session| {
+                    session.clear_synced_buffer(surface_id);
                     session.frame_backpressure.remove_deferred(surface_id);
                     session.take_held_frame_callbacks(surface_id)
                 });
@@ -859,6 +1027,13 @@ pub fn commit_impl(
     if let Some(spb) = single_pixel {
         surface_state_to_send.buffer = Some(BufferAssignment::SinglePixel(spb));
         surface_state_to_send.damage = None;
+    } else if let Some(damage) = encoded_damage {
+        if raw_buffer_sent && !buffer_removed {
+            surface_state_to_send
+                .buffer
+                .clone_from(&tracked.state.buffer);
+        }
+        surface_state_to_send.damage = damage;
     } else {
         if raw_buffer_sent && !buffer_removed {
             surface_state_to_send

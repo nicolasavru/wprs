@@ -200,5 +200,34 @@ impl RowKernel for ScalarKernel {
         }
     }
 
+    fn diff_and_update_row<const HAS_ALPHA: bool>(
+        src: BufferPointer<Vec4u8>,
+        shadow: &mut [Vec4u8],
+    ) -> bool {
+        let n = src.len();
+        assert_eq!(shadow.len(), n);
+        let src_p = src.ptr();
+        for j in 0..n {
+            // SAFETY: `j < n == src.len()`.
+            let s = unsafe { src_p.add(j).read() };
+            let d = shadow[j];
+            let differs = if HAS_ALPHA {
+                s != d
+            } else {
+                s.0 != d.0 || s.1 != d.1 || s.2 != d.2
+            };
+            if differs {
+                shadow[j] = s;
+                if j + 1 < n {
+                    src.split_at(j + 1)
+                        .1
+                        .copy_to_nonoverlapping(&mut shadow[j + 1..]);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     fn fence_stream() {}
 }

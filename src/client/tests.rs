@@ -14,6 +14,219 @@
 
 use super::*;
 
+fn tr(x: u32, y: u32, w: u32, h: u32) -> TileRect {
+    TileRect { x, y, w, h }
+}
+
+fn patch_rect(dst: &mut [u8], src: &[u8], stride: usize, rect: TileRect) {
+    let x_bytes = rect.x as usize * 4;
+    let row_bytes = rect.w as usize * 4;
+    for ry in 0..rect.h as usize {
+        let off = (rect.y as usize + ry) * stride + x_bytes;
+        dst[off..off + row_bytes].copy_from_slice(&src[off..off + row_bytes]);
+    }
+}
+
+fn assert_visible_eq(got: &[u8], expected: &[u8], width: usize, height: usize, stride: usize) {
+    let vis = width * 4;
+    for y in 0..height {
+        let off = y * stride;
+        assert_eq!(
+            &got[off..off + vis],
+            &expected[off..off + vis],
+            "visible row {y} mismatch"
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_remote_frame(
+    active: &mut usize,
+    back: &mut Option<(usize, Option<Vec<TileRect>>)>,
+    slots: &mut Vec<Vec<u8>>,
+    released: &[bool],
+    frame: &[u8],
+    incremental_rects: Option<&[TileRect]>,
+    stride: usize,
+) -> (usize, Option<bool>) {
+    let byte_len = frame.len();
+    let mut copied = 0usize;
+    let mut alloc_held = None;
+    prepare_remote_swapchain(
+        slots,
+        active,
+        back,
+        incremental_rects,
+        |_, &idx| released.get(idx).copied().unwrap_or(true),
+        |slots, back_held| {
+            alloc_held = Some(back_held);
+            let idx = slots.len();
+            slots.push(vec![0xEE; byte_len]);
+            Ok(idx)
+        },
+        |slots, &src_idx, &dst_idx, region| {
+            let src = slots[src_idx].clone();
+            copied = copy_slot_region_direct(&src, &mut slots[dst_idx], byte_len, stride, region);
+        },
+    )
+    .unwrap();
+    match incremental_rects {
+        Some(rects) => {
+            for &rect in rects {
+                patch_rect(&mut slots[*active], frame, stride, rect);
+            }
+        },
+        None => slots[*active].copy_from_slice(frame),
+    }
+    (copied, alloc_held)
+}
+
+#[test]
+fn test_remote_buffer_swapchain_2d_rect_sync() {
+    let width = 512usize;
+    let height = 384usize;
+    let stride = width * 4 + 16; // padded stride
+    let byte_len = height * stride;
+
+    let make_frame = |seed: u8| -> Vec<u8> {
+        (0..byte_len)
+            .map(|i| seed.wrapping_mul(37).wrapping_add((i % 251) as u8))
+            .collect()
+    };
+    let patch = |frame: &mut [u8], seed: u8, rects: &[TileRect]| {
+        let src = make_frame(seed);
+        for &rect in rects {
+            patch_rect(frame, &src, stride, rect);
+        }
+    };
+
+    let q_left = tr(0, 0, 128, 128);
+    let q_right_same_band = tr(256, 0, 128, 128);
+    let q_parent_left = tr(0, 0, 256, 256);
+
+    let mut frame = make_frame(1);
+    let mut slots = vec![frame.clone()];
+    let mut active = 0usize;
+    let mut back: Option<(usize, Option<Vec<TileRect>>)> = None;
+
+    // 1. In-place reuse keeps `back_buffer == None` (zero extra slot or copy).
+    patch(&mut frame, 2, &[q_left]);
+    let (copied, alloc) = apply_remote_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[true],
+        &frame,
+        Some(&[q_left]),
+        stride,
+    );
+    assert_eq!((active, slots.len(), copied, alloc), (0, 1, 0, None));
+    assert_eq!(back, None);
+    assert_visible_eq(&slots[active], &frame, width, height, stride);
+
+    // 2. First miss allocates Slot B (`back_buffer_held == false`), copies
+    // full Slot A -> Slot B, then applies `q_left` to Slot B.
+    patch(&mut frame, 3, &[q_left]);
+    let (copied, alloc) = apply_remote_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[false],
+        &frame,
+        Some(&[q_left]),
+        stride,
+    );
+    assert_eq!(
+        (active, slots.len(), copied, alloc),
+        (1, 2, byte_len, Some(false))
+    );
+    assert_eq!(back, Some((0, Some(vec![q_left]))));
+    assert_visible_eq(&slots[active], &frame, width, height, stride);
+
+    // 3. 2D regression test: Frame 1 modified `(0, 0, 128, 128)` on Slot B;
+    // Frame 2 swaps to Slot A and modifies `(256, 0, 128, 128)` in the SAME
+    // row band -> must copy `(0, 0, 128, 128)` from Slot B to Slot A.
+    patch(&mut frame, 4, &[q_right_same_band]);
+    let (copied, alloc) = apply_remote_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[true, false],
+        &frame,
+        Some(&[q_right_same_band]),
+        stride,
+    );
+    assert_eq!(
+        (active, slots.len(), copied, alloc),
+        (0, 2, 128 * 128 * 4, None)
+    );
+    assert_eq!(back, Some((1, Some(vec![q_right_same_band]))));
+    assert_visible_eq(&slots[active], &frame, width, height, stride);
+
+    // 4. Cursor-blink alternating swap (`prev == cur`) copies 0 bytes!
+    patch(&mut frame, 5, &[q_right_same_band]);
+    let (copied, alloc) = apply_remote_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[false, true],
+        &frame,
+        Some(&[q_right_same_band]),
+        stride,
+    );
+    assert_eq!((active, slots.len(), copied, alloc), (1, 2, 0, None));
+    assert_eq!(back, Some((0, Some(vec![q_right_same_band]))));
+    assert_visible_eq(&slots[active], &frame, width, height, stride);
+
+    // 5. In-place reuse accumulates `q_left`; subsequent swap writing
+    // `q_parent_left` covers `q_left` so only `q_right_same_band` is copied!
+    patch(&mut frame, 6, &[q_left]);
+    let (copied, alloc) = apply_remote_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[false, true],
+        &frame,
+        Some(&[q_left]),
+        stride,
+    );
+    assert_eq!((active, slots.len(), copied, alloc), (1, 2, 0, None));
+    assert_eq!(back, Some((0, Some(vec![q_right_same_band, q_left]))));
+    assert_visible_eq(&slots[active], &frame, width, height, stride);
+
+    patch(&mut frame, 7, &[q_parent_left]);
+    let (copied, alloc) = apply_remote_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[true, false],
+        &frame,
+        Some(&[q_parent_left]),
+        stride,
+    );
+    assert_eq!(
+        (active, slots.len(), copied, alloc),
+        (0, 2, 128 * 128 * 4, None)
+    );
+    assert_eq!(back, Some((1, Some(vec![q_parent_left]))));
+    assert_visible_eq(&slots[active], &frame, width, height, stride);
+
+    // 6. Non-incremental full frame copies 0 bytes and marks back slot `None`.
+    let full_frame = make_frame(9);
+    let (copied, alloc) = apply_remote_frame(
+        &mut active,
+        &mut back,
+        &mut slots,
+        &[false, true],
+        &full_frame,
+        None,
+        stride,
+    );
+    assert_eq!((active, slots.len(), copied, alloc), (1, 2, 0, None));
+    assert_eq!(back, Some((0, None)));
+    assert_visible_eq(&slots[active], &full_frame, width, height, stride);
+}
+
 #[test]
 fn test_capabilities_latch_single_assignment() {
     let latch = CapabilitiesLatch::default();

@@ -95,6 +95,11 @@ use smithay_client_toolkit::shm::Shm;
 use crate::client_utils::FrameDamage;
 use crate::client_utils::HostRegistryTeardown;
 use crate::client_utils::SeatObject;
+use crate::client_utils::SwapchainStep;
+use crate::client_utils::advance_two_slot_swapchain;
+use crate::client_utils::combine_rect_history;
+use crate::client_utils::rect_covered_by;
+use crate::client_utils::snapshot_rect_history;
 use crate::constants;
 use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
@@ -111,6 +116,7 @@ use crate::serialization::Event;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
+use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Point;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::BufferFormat;
@@ -3337,6 +3343,102 @@ impl SinglePixelSurfaceBuffer {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum SlotCopyRegion<'a> {
+    Full,
+    Rects(&'a [TileRect]),
+}
+
+fn copy_slot_region_direct(
+    src: &[u8],
+    dst: &mut [u8],
+    byte_len: usize,
+    stride: usize,
+    region: SlotCopyRegion<'_>,
+) -> usize {
+    match region {
+        SlotCopyRegion::Full => {
+            dst[..byte_len].copy_from_slice(&src[..byte_len]);
+            byte_len
+        },
+        SlotCopyRegion::Rects(rects) => {
+            let mut bytes_copied = 0;
+            for &rect in rects {
+                let x_bytes = rect.x as usize * 4;
+                let row_bytes = rect.w as usize * 4;
+                let y0 = rect.y as usize;
+                for ry in 0..rect.h as usize {
+                    let off = (y0 + ry) * stride + x_bytes;
+                    dst[off..off + row_bytes].copy_from_slice(&src[off..off + row_bytes]);
+                }
+                bytes_copied += rect.h as usize * row_bytes;
+            }
+            bytes_copied
+        },
+    }
+}
+
+fn copy_slot_region(
+    pool: &mut ShmSlotPool,
+    src_buf: &ShmBuffer,
+    dst_buf: &ShmBuffer,
+    byte_len: usize,
+    stride: usize,
+    region: SlotCopyRegion<'_>,
+) {
+    let (src, dst) = pool
+        .disjoint_buffer_slices(src_buf, dst_buf)
+        .expect("swapchain buffers must be disjoint slots in the same pool with released dst");
+    copy_slot_region_direct(src, dst, byte_len, stride, region);
+}
+
+fn prepare_remote_swapchain<P, B>(
+    pool: &mut P,
+    active_buffer: &mut B,
+    back_buffer: &mut Option<(B, Option<Vec<TileRect>>)>,
+    cur_rects: Option<&[TileRect]>,
+    is_released: impl FnMut(&mut P, &B) -> bool,
+    alloc_buffer: impl FnOnce(&mut P, bool) -> Result<B>,
+    copy_region: impl FnOnce(&mut P, &B, &B, SlotCopyRegion<'_>),
+) -> Result<()> {
+    let step = advance_two_slot_swapchain(
+        pool,
+        active_buffer,
+        back_buffer,
+        cur_rects,
+        is_released,
+        combine_rect_history,
+        snapshot_rect_history,
+        alloc_buffer,
+    )?;
+    if let Some(cur) = cur_rects {
+        let prev_rects = match step {
+            SwapchainStep::ReusedActive => return Ok(()),
+            SwapchainStep::Swapped { prev_history } => prev_history,
+            SwapchainStep::Allocated => None,
+        };
+        let old_active = &back_buffer.as_ref().unwrap().0;
+        match prev_rects {
+            Some(prev) => {
+                let to_copy: Vec<TileRect> = prev
+                    .into_iter()
+                    .filter(|&r| !rect_covered_by(r, cur))
+                    .collect();
+                if !to_copy.is_empty() {
+                    copy_region(
+                        pool,
+                        old_active,
+                        active_buffer,
+                        SlotCopyRegion::Rects(&to_copy),
+                    );
+                }
+            },
+            None => copy_region(pool, old_active, active_buffer, SlotCopyRegion::Full),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum RemoteBufferState {
     Prepared,
     Dirty,
@@ -3347,6 +3449,10 @@ pub enum RemoteBufferState {
 pub struct RemoteBuffer {
     pub metadata: BufferMetadata,
     pub active_buffer: ShmBuffer,
+    /// Previous swapchain slot and the 2D tile rects written to `active_buffer`
+    /// since this slot was last current (`None` requires a full copy from
+    /// `active_buffer` on next incremental reuse).
+    back_buffer: Option<(ShmBuffer, Option<Vec<TileRect>>)>,
     pub state: RemoteBufferState,
 }
 
@@ -3365,26 +3471,48 @@ impl RemoteBuffer {
         Ok(Self {
             metadata,
             active_buffer,
+            back_buffer: None,
             state: RemoteBufferState::Prepared,
         })
     }
 
     #[instrument(skip_all, level = "debug")]
-    fn canvas<'a>(&mut self, pool: &'a mut ShmSlotPool) -> Result<&'a mut [u8]> {
-        if pool.is_released(&self.active_buffer) {
-            return pool.canvas(&self.active_buffer).location(loc!());
-        }
-        // This should be rare, but if the compositor has not released the
-        // previous buffer, allocate a fresh double-buffered slot.
-        debug!("creating new buffer");
-        self.active_buffer = pool
-            .create_buffer(
-                self.metadata.width,
-                self.metadata.height,
-                self.metadata.stride,
-                self.metadata.format.into_sctk(),
-            )
-            .location(loc!())?;
+    fn canvas<'a>(
+        &mut self,
+        incremental_rects: Option<&[TileRect]>,
+        pool: &'a mut ShmSlotPool,
+    ) -> Result<&'a mut [u8]> {
+        let metadata = self.metadata;
+        let stride = metadata.stride as usize;
+        let byte_len = metadata.height as usize * stride;
+        prepare_remote_swapchain(
+            pool,
+            &mut self.active_buffer,
+            &mut self.back_buffer,
+            incremental_rects,
+            |pool, buf| pool.is_released(buf),
+            |pool, back_buffer_held| {
+                debug!(
+                    back_buffer_held,
+                    incremental = incremental_rects.is_some(),
+                    tiles = incremental_rects.map_or(0, <[_]>::len),
+                    width = metadata.width,
+                    height = metadata.height,
+                    "creating new buffer",
+                );
+                pool.create_buffer(
+                    metadata.width,
+                    metadata.height,
+                    metadata.stride,
+                    metadata.format.into_sctk(),
+                )
+                .location(loc!())
+            },
+            |pool, src_buf, dst_buf, region| {
+                copy_slot_region(pool, src_buf, dst_buf, byte_len, stride, region);
+            },
+        )
+        .location(loc!())?;
         pool.canvas(&self.active_buffer).location(loc!())
     }
 }
@@ -3686,9 +3814,10 @@ impl RemoteSurface {
     }
 
     #[instrument(skip(self, pool), level = "debug")]
-    pub(crate) fn prepare_buffer<'a>(
+    pub(crate) fn prepare_buffer_canvas<'a>(
         &mut self,
         metadata: BufferMetadata,
+        incremental_rects: Option<&[TileRect]>,
         pool: &'a mut ShmSlotPool,
     ) -> Result<&'a mut [u8]> {
         metadata.validate().location(loc!())?;
@@ -3698,12 +3827,18 @@ impl RemoteSurface {
                 buffer
             },
             _ => {
+                if incremental_rects.is_some() {
+                    bail!(
+                        "received incremental tile update without a matching buffer ({:?} -> {metadata:?})",
+                        self.buffer.as_ref().map(|b| b.metadata)
+                    );
+                }
                 self.frame_damage = FrameDamage::Full;
                 self.buffer = Some(RemoteBuffer::new(metadata, pool).location(loc!())?);
                 self.buffer.as_mut().unwrap()
             },
         };
-        buffer.canvas(pool).location(loc!())
+        buffer.canvas(incremental_rects, pool).location(loc!())
     }
 
     #[instrument(skip(self), level = "debug")]

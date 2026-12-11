@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use anyhow::Result;
 use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
 use smithay_client_toolkit::primary_selection::device::PrimarySelectionDevice;
 use smithay_client_toolkit::reexports::client::Connection;
@@ -22,6 +23,9 @@ use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 
 use crate::constants;
+use crate::filtering;
+use crate::serialization::framing::RowBand;
+use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Rectangle;
 
 // TODO: Drop `HostRegistryTeardown` once `smithay-client-toolkit` (currently
@@ -150,6 +154,122 @@ impl FrameDamage {
             },
         }
     }
+}
+
+/// Merges `cur` into a back slot's stale row-band history `prev`, returning
+/// `None` if either is a full-frame update or the union covers `>= 75%` of
+/// `height`.
+pub(crate) fn combine_band_history(
+    prev: Option<Vec<RowBand>>,
+    cur: Option<&[RowBand]>,
+    height: i32,
+) -> Option<Vec<RowBand>> {
+    let (mut prev, cur) = (prev?, cur?);
+    prev.extend_from_slice(cur);
+    filtering::merge_row_bands(prev, height)
+}
+
+/// Maximum number of 2D dirty tile rects retained in a back slot's history
+/// before promoting to full-slot stale (`None`).
+pub(crate) const MAX_TRACKED_DIRTY_RECTS: usize = 128;
+
+/// Returns `true` if `outer` completely covers `inner`.
+#[inline]
+pub(crate) fn rect_contains(outer: TileRect, inner: TileRect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && u64::from(inner.x) + u64::from(inner.w) <= u64::from(outer.x) + u64::from(outer.w)
+        && u64::from(inner.y) + u64::from(inner.h) <= u64::from(outer.y) + u64::from(outer.h)
+}
+
+/// Returns `true` if `rect` is completely covered by some single rect in `cover`.
+#[inline]
+pub(crate) fn rect_covered_by(rect: TileRect, cover: &[TileRect]) -> bool {
+    cover.iter().any(|&c| rect_contains(c, rect))
+}
+
+/// Captures a frame's 2D dirty tile rects as initial back-slot history,
+/// promoting to `None` (full-slot stale) on full frames or when exceeding
+/// [`MAX_TRACKED_DIRTY_RECTS`].
+pub(crate) fn snapshot_rect_history(cur: Option<&[TileRect]>) -> Option<Vec<TileRect>> {
+    cur.filter(|rects| rects.len() <= MAX_TRACKED_DIRTY_RECTS)
+        .map(ToOwned::to_owned)
+}
+
+/// Merges `cur` into a back slot's stale 2D tile-rect history `prev`, returning
+/// `None` if either is a full-frame update or the deduplicated list exceeds
+/// [`MAX_TRACKED_DIRTY_RECTS`].
+pub(crate) fn combine_rect_history(
+    prev: Option<Vec<TileRect>>,
+    cur: Option<&[TileRect]>,
+) -> Option<Vec<TileRect>> {
+    let (mut prev, cur) = (prev?, cur?);
+    for &rect in cur {
+        if rect_covered_by(rect, &prev) {
+            continue;
+        }
+        prev.retain(|&existing| !rect_contains(rect, existing));
+        if prev.len() >= MAX_TRACKED_DIRTY_RECTS {
+            return None;
+        }
+        prev.push(rect);
+    }
+    Some(prev)
+}
+
+/// Outcome of advancing a lazy 2-slot swapchain for a frame update.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum SwapchainStep<H> {
+    /// `active_buffer` was released and reused in place.
+    ReusedActive,
+    /// `active_buffer` was held; swapped to the released back slot whose stale
+    /// region history relative to the previous active slot was `prev_history`.
+    /// The previous active slot is now stored in `back_buffer`.
+    Swapped { prev_history: H },
+    /// Allocated a fresh slot because no released back slot was available. The
+    /// previous active slot is now stored in `back_buffer`.
+    Allocated,
+}
+
+/// Advances a lazy 2-slot swapchain, maintaining `back_buffer`'s stale region
+/// history `H` relative to `active_buffer`.
+///
+/// `alloc_buffer` receives `back_buffer_held`: `false` on first-time lazy
+/// double-buffer allocation and `true` when both slots are held by the
+/// compositor (triple-buffer fallback). On allocation error, `active_buffer`
+/// and `back_buffer` are left unchanged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_two_slot_swapchain<P, B, H: Default, C: Copy>(
+    pool: &mut P,
+    active_buffer: &mut B,
+    back_buffer: &mut Option<(B, H)>,
+    cur: C,
+    mut is_released: impl FnMut(&mut P, &B) -> bool,
+    combine: impl FnOnce(H, C) -> H,
+    snapshot: impl FnOnce(C) -> H,
+    alloc_buffer: impl FnOnce(&mut P, bool) -> Result<B>,
+) -> Result<SwapchainStep<H>> {
+    if is_released(pool, active_buffer) {
+        if let Some((_, back_history)) = back_buffer {
+            *back_history = combine(std::mem::take(back_history), cur);
+        }
+        return Ok(SwapchainStep::ReusedActive);
+    }
+
+    if let Some((back_buf, prev_history)) = back_buffer.take() {
+        if is_released(pool, &back_buf) {
+            let old_active = std::mem::replace(active_buffer, back_buf);
+            *back_buffer = Some((old_active, snapshot(cur)));
+            return Ok(SwapchainStep::Swapped { prev_history });
+        }
+        *back_buffer = Some((back_buf, prev_history));
+    }
+
+    let back_buffer_held = back_buffer.is_some();
+    let new_buffer = alloc_buffer(pool, back_buffer_held)?;
+    let old_active = std::mem::replace(active_buffer, new_buffer);
+    *back_buffer = Some((old_active, snapshot(cur)));
+    Ok(SwapchainStep::Allocated)
 }
 
 #[cfg(test)]

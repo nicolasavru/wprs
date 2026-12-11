@@ -14,6 +14,7 @@
 
 //! Fused 2D tile forward filtering and compression.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -21,7 +22,14 @@ use crate::buffer_pointer::BufferPointer;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
 use crate::filtering::ensure_len;
-use crate::filtering::partition_tiles;
+use crate::filtering::phase_a::BaseScanEntry;
+use crate::filtering::phase_a::ScanSubBand;
+use crate::filtering::phase_a::ShadowRows;
+use crate::filtering::phase_a::copy_rect_to_shadow;
+use crate::filtering::phase_a::diff_and_update_row_band_2d;
+use crate::filtering::phase_a::diff_and_update_strip;
+use crate::filtering::phase_a::plan_incremental_scan;
+use crate::filtering::phase_a::tile_quadrants;
 use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::framing::AlphaChannel;
@@ -30,6 +38,7 @@ use crate::serialization::framing::CompressedTiles;
 use crate::serialization::framing::EncodedBytes;
 use crate::serialization::framing::RawBufferHeader;
 use crate::serialization::framing::RowBand;
+use crate::serialization::framing::SUBTILE_W;
 use crate::serialization::framing::StreamingCompressedTiles;
 use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TILE_W;
@@ -131,13 +140,13 @@ fn filter_tile<K: RowKernel, const HAS_ALPHA: bool>(
     stride_px: usize,
     rect: TileRect,
     state: &mut CompressorWorkerState,
-) -> CompressedTile {
+) -> TilePayload {
     let x0 = rect.x as usize;
     let y0 = rect.y as usize;
     let tw = rect.w as usize;
     let th = rect.h as usize;
     let n_px = tw * th;
-    debug_assert!(n_px > 0 && n_px <= TILE_PIXELS);
+    assert!(n_px > 0 && n_px <= TILE_PIXELS);
 
     if let Some((n_colors, packed_len)) = state
         .palette
@@ -145,10 +154,7 @@ fn filter_tile<K: RowKernel, const HAS_ALPHA: bool>(
     {
         if n_colors == 1 {
             let px = state.palette.palette[0].to_le_bytes();
-            return CompressedTile {
-                rect,
-                payload: TilePayload::Solid(px),
-            };
+            return TilePayload::Solid(px);
         }
         let pal_has_alpha = HAS_ALPHA
             && state.palette.palette[..n_colors]
@@ -165,13 +171,10 @@ fn filter_tile<K: RowKernel, const HAS_ALPHA: bool>(
             &mut state.zstd_scratch,
             &state.palette.packed[..packed_len],
         );
-        return CompressedTile {
-            rect,
-            payload: TilePayload::Palette {
-                has_alpha: pal_has_alpha,
-                palette: palette_bytes,
-                data,
-            },
+        return TilePayload::Palette {
+            has_alpha: pal_has_alpha,
+            palette: palette_bytes,
+            data,
         };
     }
 
@@ -258,23 +261,24 @@ fn filter_tile<K: RowKernel, const HAS_ALPHA: bool>(
         }
     };
 
-    CompressedTile {
-        rect,
-        payload: TilePayload::AosZstd {
-            predictors,
-            color,
-            alpha,
-        },
+    TilePayload::AosZstd {
+        predictors,
+        color,
+        alpha,
     }
 }
 
+/// Streams a full (`incremental = false`) frame covering the entire buffer.
+/// When `shadow_out` is `Some`, each worker copies its tile from `data` into
+/// `shadow_out` and encodes from that L2-hot copy so `shadow_out` always
+/// matches the transmitted pixels even if shared memory mutates concurrently.
 #[instrument(skip_all, level = "debug")]
-pub fn filter_and_compress_streaming(
+pub fn filter_and_compress_full_streaming(
     data: BufferPointer<u8>,
     client: ClientId,
     surface: WlSurfaceId,
     metadata: BufferMetadata,
-    bands: Option<Vec<RowBand>>,
+    shadow_out: Option<&mut Vec<u8>>,
     compressor: &mut ShardingCompressor,
     on_stream_ready: impl FnOnce(StreamingCompressedTiles),
 ) {
@@ -282,30 +286,273 @@ pub fn filter_and_compress_streaming(
     let total_pixels = metadata
         .validate()
         .expect("server passed invalid BufferMetadata");
-    assert!(data.len() >= total_pixels * 4);
-    // SAFETY: Vec4u8 is a repr(C, packed) wrapper around [u8; 4].
-    let aos = unsafe { data.cast::<Vec4u8>() };
-    let stride_px = (metadata.stride as usize) / 4;
+    let byte_len = total_pixels * 4;
+    assert!(data.len() >= byte_len);
+
+    let stride = metadata.stride as usize;
+    let stride_px = stride / 4;
     let has_alpha = metadata.format == BufferFormat::Argb8888;
-    let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
-
-    let tile_rects =
-        partition_tiles(&metadata, bands.as_deref()).expect("server generated invalid row bands");
+    let tile_rects: Vec<TileRect> = plan_incremental_scan(&metadata, None)
+        .expect("full-frame tile plan cannot fail")
+        .1
+        .into_iter()
+        .map(BaseScanEntry::rect)
+        .collect();
     let n_tiles = tile_rects.len();
+    let rects_for_workers = tile_rects.clone();
 
+    let shadow_rows = shadow_out.map(|shadow| {
+        if shadow.len() < byte_len {
+            shadow.resize(byte_len, 0);
+        } else {
+            shadow.truncate(byte_len);
+            if shadow.capacity() > byte_len.saturating_mul(2) {
+                shadow.shrink_to(byte_len);
+            }
+        }
+        ShadowRows {
+            base: shadow.as_mut_ptr(),
+            stride,
+        }
+    });
+
+    let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
     let header = RawBufferHeader {
         frame_seq: 0,
         client,
         surface,
         metadata,
-        n_tiles: n_tiles as u32,
-        bands,
+        incremental: false,
+        tile_rects,
     };
     on_stream_ready(StreamingCompressedTiles {
         header,
         tiles: tiles_rx,
     });
 
+    // SAFETY: Vec4u8 is a repr(C, packed) wrapper around [u8; 4].
+    let aos = unsafe { data.cast::<Vec4u8>() };
+    let next_tile = AtomicUsize::new(0);
+    compressor.pool.execute(n_tiles, |state| {
+        let mut disconnected = false;
+        loop {
+            let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
+            if tile_idx >= n_tiles {
+                break;
+            }
+            let rect = rects_for_workers[tile_idx];
+            let shadow_ptr;
+            let encode_aos = if let Some(shadow) = &shadow_rows {
+                // SAFETY: `rects_for_workers` are pairwise disjoint and in-bounds,
+                // and each `tile_idx` is claimed once.
+                unsafe { copy_rect_to_shadow(data, shadow, stride, rect) };
+                if disconnected {
+                    continue;
+                }
+                shadow_ptr = shadow.base.cast_const().cast::<Vec4u8>();
+                // SAFETY: `shadow.base` is valid for `total_pixels` `Vec4u8`s and
+                // this worker holds exclusive access to `rect`'s pixels after the
+                // `&mut [u8]` row writes in `copy_rect_to_shadow` ended.
+                unsafe { BufferPointer::new(&shadow_ptr, total_pixels) }
+            } else {
+                aos
+            };
+            let payload = if has_alpha {
+                filter_tile::<arch::Kernel, true>(encode_aos, stride_px, rect, state)
+            } else {
+                filter_tile::<arch::Kernel, false>(encode_aos, stride_px, rect, state)
+            };
+
+            if tiles_tx
+                .send(CompressedTile {
+                    tile_idx: tile_idx as u32,
+                    payload,
+                })
+                .is_err()
+            {
+                if shadow_rows.is_some() {
+                    disconnected = true;
+                } else {
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// Diffs `data` against `shadow` across `bands` (or the full frame when `bands`
+/// is `None`), updates `shadow` for every changed `128x128` quadrant or
+/// `< 8`-row 1D strip, and streams only the dirty tiles (`incremental = true`)
+/// from `shadow`.
+///
+/// Returns the transmitted dirty [`TileRect`]s in deterministic raster order.
+/// When no pixels changed, returns an empty `Vec` without invoking
+/// `on_stream_ready`.
+#[instrument(skip_all, level = "debug")]
+#[allow(clippy::too_many_arguments)]
+pub fn filter_and_compress_incremental_streaming(
+    data: BufferPointer<u8>,
+    client: ClientId,
+    surface: WlSurfaceId,
+    metadata: BufferMetadata,
+    bands: Option<&[RowBand]>,
+    shadow: &mut [u8],
+    compressor: &mut ShardingCompressor,
+    on_stream_ready: impl FnOnce(StreamingCompressedTiles),
+) -> Vec<TileRect> {
+    assert!(data.len().is_multiple_of(4));
+    let total_pixels = metadata
+        .validate()
+        .expect("server passed invalid BufferMetadata");
+    let byte_len = total_pixels * 4;
+    assert!(data.len() >= byte_len);
+    assert!(shadow.len() >= byte_len);
+
+    let (sub_bands, base_entries, total_slots) =
+        plan_incremental_scan(&metadata, bands).expect("server generated invalid row bands");
+    if sub_bands.is_empty() {
+        return Vec::new();
+    }
+
+    let width = metadata.width as usize;
+    let stride = metadata.stride as usize;
+    let stride_px = stride / 4;
+    let has_alpha = metadata.format == BufferFormat::Argb8888;
+    let n_qx = width.div_ceil(SUBTILE_W);
+    let n_sub = sub_bands.len();
+    let dirty_flags: Vec<AtomicBool> = (0..total_slots).map(|_| AtomicBool::new(false)).collect();
+    // SAFETY: Vec4u8 is a repr(C, packed) wrapper around [u8; 4].
+    let aos = unsafe { data.cast::<Vec4u8>() };
+
+    // Phase A: parallel linear horizontal-band dirty scan + shadow update.
+    {
+        let shadow_rows = ShadowRows {
+            base: shadow.as_mut_ptr(),
+            stride,
+        };
+        let next_sub = AtomicUsize::new(0);
+        compressor.pool.execute(n_sub, |_| {
+            loop {
+                let idx = next_sub.fetch_add(1, Ordering::Relaxed);
+                if idx >= n_sub {
+                    break;
+                }
+                match sub_bands[idx] {
+                    ScanSubBand::Strip1D { rect, slot_idx } => {
+                        let dirty = if has_alpha {
+                            // SAFETY: `sub_bands` cover disjoint regions in `shadow`.
+                            unsafe {
+                                diff_and_update_strip::<true>(aos, &shadow_rows, stride_px, rect)
+                            }
+                        } else {
+                            // SAFETY: `sub_bands` cover disjoint regions in `shadow`.
+                            unsafe {
+                                diff_and_update_strip::<false>(aos, &shadow_rows, stride_px, rect)
+                            }
+                        };
+                        if dirty {
+                            dirty_flags[slot_idx].store(true, Ordering::Relaxed);
+                        }
+                    },
+                    ScanSubBand::RowBand2D { y0, y1, slot_base } => {
+                        let slots = &dirty_flags[slot_base..slot_base + n_qx];
+                        if has_alpha {
+                            // SAFETY: `sub_bands` cover disjoint row ranges in `shadow`.
+                            unsafe {
+                                diff_and_update_row_band_2d::<true>(
+                                    data,
+                                    aos,
+                                    &shadow_rows,
+                                    width,
+                                    stride,
+                                    y0 as usize,
+                                    y1 as usize,
+                                    slots,
+                                );
+                            }
+                        } else {
+                            // SAFETY: `sub_bands` cover disjoint row ranges in `shadow`.
+                            unsafe {
+                                diff_and_update_row_band_2d::<false>(
+                                    data,
+                                    aos,
+                                    &shadow_rows,
+                                    width,
+                                    stride,
+                                    y0 as usize,
+                                    y1 as usize,
+                                    slots,
+                                );
+                            }
+                        }
+                    },
+                }
+            }
+        });
+    }
+
+    let mut dirty_tiles = Vec::new();
+    for entry in &base_entries {
+        match *entry {
+            BaseScanEntry::Strip1D { rect, slot_idx } => {
+                if dirty_flags[slot_idx].load(Ordering::Relaxed) {
+                    dirty_tiles.push(rect);
+                }
+            },
+            BaseScanEntry::Tile2D {
+                rect,
+                quad_slots,
+                n_quads,
+            } => {
+                let mut mask = 0u8;
+                for (q, &slot) in quad_slots[..n_quads].iter().enumerate() {
+                    if dirty_flags[slot].load(Ordering::Relaxed) {
+                        mask |= 1u8 << q;
+                    }
+                }
+                if mask == 0 {
+                    continue;
+                }
+                let all_mask = (1u8 << n_quads) - 1;
+                if mask == all_mask {
+                    dirty_tiles.push(rect);
+                } else {
+                    let (quads, _) = tile_quadrants(rect);
+                    for (q, &quad) in quads[..n_quads].iter().enumerate() {
+                        if (mask & (1u8 << q)) != 0 {
+                            dirty_tiles.push(quad);
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    if dirty_tiles.is_empty() {
+        return dirty_tiles;
+    }
+
+    // Phase B: stream dirty tiles encoded directly from the updated `shadow`
+    // buffer so transmitted pixels are guaranteed consistent with `shadow`.
+    let n_tiles = dirty_tiles.len();
+    let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+    let header = RawBufferHeader {
+        frame_seq: 0,
+        client,
+        surface,
+        metadata,
+        incremental: true,
+        tile_rects: dirty_tiles.clone(),
+    };
+    on_stream_ready(StreamingCompressedTiles {
+        header,
+        tiles: tiles_rx,
+    });
+
+    let shadow_ptr = shadow.as_ptr().cast::<Vec4u8>();
+    // SAFETY: `shadow` has length `>= total_pixels * 4`, Phase A workers have
+    // joined, and `Vec4u8` is `repr(C, packed)` with alignment 1.
+    let shadow_aos = unsafe { BufferPointer::new(&shadow_ptr, total_pixels) };
     let next_tile = AtomicUsize::new(0);
     compressor.pool.execute(n_tiles, |state| {
         loop {
@@ -313,18 +560,26 @@ pub fn filter_and_compress_streaming(
             if tile_idx >= n_tiles {
                 break;
             }
-            let rect = tile_rects[tile_idx];
-            let tile = if has_alpha {
-                filter_tile::<arch::Kernel, true>(aos, stride_px, rect, state)
+            let rect = dirty_tiles[tile_idx];
+            let payload = if has_alpha {
+                filter_tile::<arch::Kernel, true>(shadow_aos, stride_px, rect, state)
             } else {
-                filter_tile::<arch::Kernel, false>(aos, stride_px, rect, state)
+                filter_tile::<arch::Kernel, false>(shadow_aos, stride_px, rect, state)
             };
 
-            if tiles_tx.send(tile).is_err() {
+            if tiles_tx
+                .send(CompressedTile {
+                    tile_idx: tile_idx as u32,
+                    payload,
+                })
+                .is_err()
+            {
                 break;
             }
         }
     });
+
+    dirty_tiles
 }
 
 #[instrument(skip_all, level = "debug")]
@@ -334,7 +589,7 @@ pub fn filter_and_compress(
     compressor: &mut ShardingCompressor,
 ) -> CompressedTiles {
     let mut streaming_opt = None;
-    filter_and_compress_streaming(
+    filter_and_compress_full_streaming(
         data,
         ClientId(0),
         WlSurfaceId(0),
@@ -345,7 +600,13 @@ pub fn filter_and_compress(
             streaming_opt = Some(streaming);
         },
     );
-    let mut tiles: Vec<CompressedTile> = streaming_opt.unwrap().tiles.into_iter().collect();
-    tiles.sort_by_key(|t| (t.rect.y, t.rect.x));
-    CompressedTiles { metadata, tiles }
+    let streaming = streaming_opt.unwrap();
+    let tile_rects = streaming.header.tile_rects;
+    let mut tiles: Vec<CompressedTile> = streaming.tiles.into_iter().collect();
+    tiles.sort_by_key(|t| t.tile_idx);
+    CompressedTiles {
+        metadata,
+        tile_rects,
+        tiles,
+    }
 }

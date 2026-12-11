@@ -45,6 +45,7 @@ use smithay::wayland::shm::BufferAccessError;
 use smithay::wayland::shm::BufferData;
 
 use crate::buffer_pointer::BufferPointer;
+use crate::constants;
 use crate::prelude::*;
 use crate::serialization::geometry::Rectangle as SerRectangle;
 use crate::serialization::wayland::AxisScroll;
@@ -648,6 +649,20 @@ fn surface_damage_to_buffer(
         ),
         &oriented_size,
     )
+}
+
+/// Bounds retained `SurfaceAttributes::damage` at `SENT_DAMAGE_LIMIT` by
+/// collapsing it to a single full-buffer rect so damage queued across failed
+/// or bufferless commits cannot grow without bound or be clipped by an offset
+/// `wp_viewport` source crop.
+pub fn cap_surface_damage(damage: &mut Vec<Damage>) {
+    if damage.len() >= constants::SENT_DAMAGE_LIMIT {
+        damage.clear();
+        damage.push(Damage::Buffer(Rectangle::new(
+            (0, 0).into(),
+            (i32::MAX, i32::MAX).into(),
+        )));
+    }
 }
 
 /// Converts committed damage to buffer-pixel rects. Callers must pass

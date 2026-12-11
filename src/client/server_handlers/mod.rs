@@ -96,7 +96,7 @@ impl WprsClientState {
                 .location(loc!())?;
 
             let canvas = remote_surface
-                .prepare_buffer(metadata, &mut self.pool)
+                .prepare_buffer_canvas(metadata, validated.incremental_tile_rects(), &mut self.pool)
                 .location(loc!())?;
             filtering::decompress_and_unfilter_streaming(validated, &mut self.decompressor, canvas)
                 .location(loc!())

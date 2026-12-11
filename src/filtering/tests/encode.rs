@@ -20,17 +20,20 @@ use super::test_vec;
 use super::with_test_codec;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::ValidatedTileStream;
-use crate::filtering::compute_partial_row_bands;
 use crate::filtering::decompress_and_unfilter_streaming;
-use crate::filtering::filter_and_compress_streaming;
+use crate::filtering::filter_and_compress_full_streaming;
+use crate::filtering::filter_and_compress_incremental_streaming;
 use crate::serialization::ClientId;
 use crate::serialization::framing::AlphaChannel;
 use crate::serialization::framing::CompressedTileStream;
+use crate::serialization::framing::RowBand;
+use crate::serialization::framing::StreamingCompressedTiles;
 use crate::serialization::framing::TilePayload;
-use crate::serialization::geometry::Rectangle;
+use crate::serialization::framing::TileRect;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::sharding_compression::ShardingDecompressor;
 
 #[test]
 #[cfg_attr(miri, ignore)]
@@ -285,104 +288,284 @@ proptest! {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn test_partial_row_bands_streaming_roundtrip() {
+fn test_incremental_quadrant_skip_and_shadow_sync() {
     with_test_codec(|compressor, decompressor| {
+        let tr = |x, y, w, h| TileRect { x, y, w, h };
+
         for format in [BufferFormat::Argb8888, BufferFormat::Xrgb8888] {
             for pad_bytes in [0i32, 16i32] {
-                let width = 480i32;
-                let height = 600i32;
+                let width = 400i32;
+                let height = 360i32;
                 let stride = width * 4 + pad_bytes;
-                let len = (stride * height) as usize;
-                let mut frame0 = test_vec(len);
-                let frame1: Vec<u8> = (0..len).map(|i| ((i * 11 + 7) % 255) as u8).collect();
-                let mut frame1_expected = frame1.clone();
-                if format == BufferFormat::Xrgb8888 {
-                    for px in frame0.as_chunks_mut::<4>().0 {
-                        px[3] = 0xFF;
-                    }
-                    for px in frame1_expected.as_chunks_mut::<4>().0 {
-                        px[3] = 0xFF;
-                    }
-                }
-
-                // Band 1: 1 row (`< 8` -> 1D strip fallback); Band 2: 180 rows (2D tiles).
-                let partial_bands = compute_partial_row_bands(
-                    &[
-                        Rectangle::new(0, 3, width, 1),
-                        Rectangle::new(50, 300, 100, 180),
-                    ],
+                let stride_us = stride as usize;
+                let vis_bytes = (width * 4) as usize;
+                let len = stride_us * height as usize;
+                let metadata = BufferMetadata {
                     width,
                     height,
-                )
-                .unwrap();
+                    stride,
+                    format,
+                };
 
-                for bands_case in [None, Some(Vec::new()), Some(partial_bands)] {
-                    let metadata = BufferMetadata {
-                        width,
-                        height,
-                        stride,
-                        format,
-                    };
-                    let ptr = frame1.as_ptr();
-                    // SAFETY: `frame1` outlives `buf_ptr` for the duration of this test.
-                    let buf_ptr = unsafe { BufferPointer::new(&ptr, len) };
+                let mut frame = test_vec(len);
+                let mut shadow = Vec::new();
+                let mut client_canvas = AlignedVec::<64>::with_capacity(len);
+                client_canvas.resize(len, 0xCC);
 
-                    let mut streaming_opt = None;
-                    filter_and_compress_streaming(
-                        buf_ptr,
-                        ClientId(1),
-                        WlSurfaceId(2),
-                        metadata,
-                        bands_case.clone(),
-                        compressor,
-                        |s| streaming_opt = Some(s),
-                    );
+                let apply_stream = |streaming: StreamingCompressedTiles,
+                                    decomp: &mut ShardingDecompressor,
+                                    canvas: &mut [u8]| {
                     let mut wire = Vec::new();
-                    streaming_opt.unwrap().framed_write(&mut wire).unwrap();
-
-                    let mut client_canvas = AlignedVec::<64>::with_capacity(len);
-                    client_canvas.extend_from_slice(&frame0);
-                    let mut wire_slice = wire.as_slice();
-                    let mut tile_stream_opt = None;
-                    CompressedTileStream::read_from_stream(&mut wire_slice, |tile_stream| {
-                        tile_stream_opt = Some(tile_stream);
+                    streaming.framed_write(&mut wire).unwrap();
+                    let mut rdr = wire.as_slice();
+                    let mut rx_stream = None;
+                    CompressedTileStream::read_from_stream(&mut rdr, |s| {
+                        rx_stream = Some(s);
                         Ok(())
                     })
                     .unwrap();
-                    decompress_and_unfilter_streaming(
-                        ValidatedTileStream::new(tile_stream_opt.unwrap()).unwrap(),
-                        decompressor,
-                        &mut client_canvas,
-                    )
-                    .unwrap();
+                    assert!(rdr.is_empty());
+                    let validated = ValidatedTileStream::new(rx_stream.unwrap()).unwrap();
+                    decompress_and_unfilter_streaming(validated, decomp, canvas).unwrap();
+                };
 
-                    let visible_bytes = (width * 4) as usize;
-                    let stride_us = stride as usize;
+                let check_canvas = |canvas: &[u8], expected: &[u8]| {
                     for y in 0..height as usize {
-                        let row_damaged = match &bands_case {
-                            None => true,
-                            Some(bs) => bs
-                                .iter()
-                                .any(|b| (b.y0 as usize..b.y1 as usize).contains(&y)),
-                        };
-                        let row_off = y * stride_us;
-                        let exp_row = if row_damaged {
-                            &frame1_expected[row_off..row_off + visible_bytes]
-                        } else {
-                            &frame0[row_off..row_off + visible_bytes]
-                        };
+                        let row = y * stride_us;
+                        for x in 0..width as usize {
+                            let px = row + x * 4;
+                            let exp_a = if format == BufferFormat::Xrgb8888 {
+                                0xFF
+                            } else {
+                                expected[px + 3]
+                            };
+                            assert_eq!(
+                                &canvas[px..px + 4],
+                                &[expected[px], expected[px + 1], expected[px + 2], exp_a],
+                                "pixel ({x},{y}) mismatch (format={format:?}, pad={pad_bytes})"
+                            );
+                        }
                         assert_eq!(
-                            &client_canvas[row_off..row_off + visible_bytes],
-                            exp_row,
-                            "row {y} mismatch (format={format:?}, pad={pad_bytes})"
-                        );
-                        // Stride padding bytes must remain untouched.
-                        assert_eq!(
-                            &client_canvas[row_off + visible_bytes..row_off + stride_us],
-                            &frame0[row_off + visible_bytes..row_off + stride_us],
+                            &canvas[row + vis_bytes..row + stride_us],
+                            &vec![0xCCu8; pad_bytes as usize][..],
                             "stride padding modified on row {y}"
                         );
                     }
+                };
+
+                let set_px = |buf: &mut [u8], x: usize, y: usize, bgr_xor: u8, a_xor: u8| {
+                    let off = y * stride_us + x * 4;
+                    buf[off] ^= bgr_xor;
+                    buf[off + 1] ^= bgr_xor.rotate_left(1);
+                    buf[off + 2] ^= bgr_xor.rotate_left(2);
+                    buf[off + 3] ^= a_xor;
+                };
+
+                // Step 0: Initial full sync populates `shadow` and client canvas.
+                {
+                    let ptr = frame.as_ptr();
+                    // SAFETY: `frame` outlives `bp`.
+                    let bp = unsafe { BufferPointer::new(&ptr, len) };
+                    let mut streaming = None;
+                    filter_and_compress_full_streaming(
+                        bp,
+                        ClientId(1),
+                        WlSurfaceId(2),
+                        metadata,
+                        Some(&mut shadow),
+                        compressor,
+                        |s| streaming = Some(s),
+                    );
+                    apply_stream(streaming.unwrap(), decompressor, &mut client_canvas);
+                }
+                check_canvas(&client_canvas, &frame);
+
+                // Step 1: Zero-dirty full-frame scan -> returns empty and NEVER calls `on_stream_ready`.
+                {
+                    let ptr = frame.as_ptr();
+                    // SAFETY: `frame` outlives `bp`.
+                    let bp = unsafe { BufferPointer::new(&ptr, len) };
+                    let mut called = false;
+                    let dirty = filter_and_compress_incremental_streaming(
+                        bp,
+                        ClientId(1),
+                        WlSurfaceId(2),
+                        metadata,
+                        None,
+                        &mut shadow,
+                        compressor,
+                        |_| called = true,
+                    );
+                    assert!(dirty.is_empty());
+                    assert!(!called);
+                }
+
+                // Step 2: Perturbing ONLY the alpha/X byte -> skipped on Xrgb8888,
+                // caught on Argb8888!
+                set_px(&mut frame, 10, 20, 0, 0x55);
+                {
+                    let ptr = frame.as_ptr();
+                    // SAFETY: `frame` outlives `bp`.
+                    let bp = unsafe { BufferPointer::new(&ptr, len) };
+                    let mut streaming = None;
+                    let dirty = filter_and_compress_incremental_streaming(
+                        bp,
+                        ClientId(1),
+                        WlSurfaceId(2),
+                        metadata,
+                        None,
+                        &mut shadow,
+                        compressor,
+                        |s| streaming = Some(s),
+                    );
+                    if format == BufferFormat::Xrgb8888 {
+                        assert!(dirty.is_empty());
+                        assert!(streaming.is_none());
+                    } else {
+                        assert_eq!(dirty, vec![tr(0, 0, 128, 128)]);
+                        apply_stream(streaming.unwrap(), decompressor, &mut client_canvas);
+                    }
+                }
+                check_canvas(&client_canvas, &frame);
+
+                // Step 3: 1 dirty quadrant in (0,0,256,256) + 2 dirty quadrants in clipped
+                // right edge (256,0,144,256) + 1 dirty quadrant in bottom edge (0,256,256,104).
+                set_px(&mut frame, 150, 10, 0x33, 0);
+                set_px(&mut frame, 390, 5, 0x44, 0);
+                set_px(&mut frame, 260, 200, 0x55, 0);
+                set_px(&mut frame, 200, 300, 0x66, 0);
+                {
+                    let ptr = frame.as_ptr();
+                    // SAFETY: `frame` outlives `bp`.
+                    let bp = unsafe { BufferPointer::new(&ptr, len) };
+                    let mut streaming = None;
+                    let dirty = filter_and_compress_incremental_streaming(
+                        bp,
+                        ClientId(1),
+                        WlSurfaceId(2),
+                        metadata,
+                        None,
+                        &mut shadow,
+                        compressor,
+                        |s| streaming = Some(s),
+                    );
+                    assert_eq!(
+                        dirty,
+                        vec![
+                            tr(128, 0, 128, 128),
+                            tr(384, 0, 16, 128),
+                            tr(256, 128, 128, 128),
+                            tr(128, 256, 128, 104),
+                        ]
+                    );
+                    apply_stream(streaming.unwrap(), decompressor, &mut client_canvas);
+                }
+                check_canvas(&client_canvas, &frame);
+
+                // Step 4: All 4 quadrants dirty in (0,0,256,256) -> coalesces to ONE `256x256`
+                // tile! Also all 2 quadrants dirty in bottom-right (256,256,144,104) -> ONE
+                // `144x104` tile!
+                set_px(&mut frame, 1, 1, 0x11, 0);
+                set_px(&mut frame, 130, 1, 0x11, 0);
+                set_px(&mut frame, 1, 130, 0x11, 0);
+                set_px(&mut frame, 130, 130, 0x11, 0);
+                set_px(&mut frame, 260, 260, 0x22, 0);
+                set_px(&mut frame, 395, 355, 0x22, 0);
+                {
+                    let ptr = frame.as_ptr();
+                    // SAFETY: `frame` outlives `bp`.
+                    let bp = unsafe { BufferPointer::new(&ptr, len) };
+                    let mut streaming = None;
+                    let dirty = filter_and_compress_incremental_streaming(
+                        bp,
+                        ClientId(1),
+                        WlSurfaceId(2),
+                        metadata,
+                        None,
+                        &mut shadow,
+                        compressor,
+                        |s| streaming = Some(s),
+                    );
+                    assert_eq!(dirty, vec![tr(0, 0, 256, 256), tr(256, 256, 144, 104)]);
+                    apply_stream(streaming.unwrap(), decompressor, &mut client_canvas);
+                }
+                check_canvas(&client_canvas, &frame);
+
+                // Step 5: `< 8`-row partial band (1D strip): unchanged -> skipped;
+                // changed -> emits single 1D strip and updates shadow.
+                let thin_band = [RowBand { y0: 40, y1: 43 }];
+                {
+                    let ptr = frame.as_ptr();
+                    // SAFETY: `frame` outlives `bp`.
+                    let bp = unsafe { BufferPointer::new(&ptr, len) };
+                    let dirty = filter_and_compress_incremental_streaming(
+                        bp,
+                        ClientId(1),
+                        WlSurfaceId(2),
+                        metadata,
+                        Some(&thin_band),
+                        &mut shadow,
+                        compressor,
+                        |_| panic!("unchanged 1D strip must not emit stream"),
+                    );
+                    assert!(dirty.is_empty());
+                }
+                set_px(&mut frame, 300, 41, 0x77, 0);
+                {
+                    let ptr = frame.as_ptr();
+                    // SAFETY: `frame` outlives `bp`.
+                    let bp = unsafe { BufferPointer::new(&ptr, len) };
+                    let mut streaming = None;
+                    let dirty = filter_and_compress_incremental_streaming(
+                        bp,
+                        ClientId(1),
+                        WlSurfaceId(2),
+                        metadata,
+                        Some(&thin_band),
+                        &mut shadow,
+                        compressor,
+                        |s| streaming = Some(s),
+                    );
+                    assert_eq!(dirty, vec![tr(0, 40, 400, 3)]);
+                    apply_stream(streaming.unwrap(), decompressor, &mut client_canvas);
+                }
+                check_canvas(&client_canvas, &frame);
+
+                // Step 6: Immediately re-scanning the full frame sees 0 dirty tiles,
+                // proving the shadow buffer stayed bit-exact across all edits.
+                {
+                    let ptr = frame.as_ptr();
+                    // SAFETY: `frame` outlives `bp`.
+                    let bp = unsafe { BufferPointer::new(&ptr, len) };
+                    let dirty = filter_and_compress_incremental_streaming(
+                        bp,
+                        ClientId(1),
+                        WlSurfaceId(2),
+                        metadata,
+                        None,
+                        &mut shadow,
+                        compressor,
+                        |_| panic!("shadow desynchronized after multi-frame edits"),
+                    );
+                    assert!(dirty.is_empty());
+                }
+
+                // Step 7: Empty bands slice returns empty immediately.
+                {
+                    let ptr = frame.as_ptr();
+                    // SAFETY: `frame` outlives `bp`.
+                    let bp = unsafe { BufferPointer::new(&ptr, len) };
+                    let dirty = filter_and_compress_incremental_streaming(
+                        bp,
+                        ClientId(1),
+                        WlSurfaceId(2),
+                        metadata,
+                        Some(&[]),
+                        &mut shadow,
+                        compressor,
+                        |_| panic!("empty bands must not emit stream"),
+                    );
+                    assert!(dirty.is_empty());
                 }
             }
         }

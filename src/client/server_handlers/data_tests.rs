@@ -6946,12 +6946,7 @@ fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
         };
         let (tx, rx) = crossbeam_channel::bounded(1);
         tx.send(Ok(CompressedTile {
-            rect: TileRect {
-                x: 0,
-                y: 0,
-                w: 4,
-                h: 4,
-            },
+            tile_idx: 0,
             payload: TilePayload::Solid([fill; 4]),
         }))
         .unwrap();
@@ -6963,8 +6958,13 @@ fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
                     client: client_id,
                     surface: surface_id,
                     metadata: meta,
-                    n_tiles: 1,
-                    bands: None,
+                    incremental: false,
+                    tile_rects: vec![TileRect {
+                        x: 0,
+                        y: 0,
+                        w: 4,
+                        h: 4,
+                    }],
                 },
                 tiles: rx,
             }));
@@ -14772,12 +14772,7 @@ fn test_wprsc_frame_ack_on_raw_buffer() {
     let make_stream = |frame_seq: u64, fill: u8| {
         let (tx, rx) = crossbeam_channel::bounded(1);
         tx.send(Ok(CompressedTile {
-            rect: TileRect {
-                x: 0,
-                y: 0,
-                w: 4,
-                h: 4,
-            },
+            tile_idx: 0,
             payload: TilePayload::Solid([fill; 4]),
         }))
         .unwrap();
@@ -14793,8 +14788,13 @@ fn test_wprsc_frame_ack_on_raw_buffer() {
                     stride: 16,
                     format: BufferFormat::Argb8888,
                 },
-                n_tiles: 1,
-                bands: None,
+                incremental: false,
+                tile_rects: vec![TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 4,
+                    h: 4,
+                }],
             },
             tiles: rx,
         }

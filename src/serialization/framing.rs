@@ -42,9 +42,19 @@ pub const TILE_W: usize = 256;
 /// Nominal 2D tile height in pixels.
 pub const TILE_H: usize = 256;
 
+/// Sub-tile quadrant width in pixels for incremental dirty-region skipping.
+pub const SUBTILE_W: usize = 128;
+
+/// Sub-tile quadrant height in pixels for incremental dirty-region skipping.
+pub const SUBTILE_H: usize = 128;
+
 /// Maximum pixels in any self-contained L2-resident tile (`256 * 256 = 65,536`,
 /// `192 KiB` packed 3-byte `SubGreen(BGR)` payload).
 pub const TILE_PIXELS: usize = TILE_W * TILE_H;
+
+/// Upper bound on planned tiles in a single [`RawBufferHeader`] (covers 8K
+/// down to `16x16` tiles while capping header memory at `<= 4 MiB`).
+pub const MAX_FRAME_TILES: usize = 262_144;
 
 /// Returns the exact bitpacked index byte length for `n_pixels` pixels indexed
 /// into an `n_colors`-entry palette (`1`/`2`/`4`/`8` bpp for `2`/`3..=4`/
@@ -480,14 +490,16 @@ pub struct RawBufferHeader {
     pub client: ClientId,
     pub surface: WlSurfaceId,
     pub metadata: BufferMetadata,
-    pub n_tiles: u32,
-    pub bands: Option<Vec<RowBand>>,
+    pub incremental: bool,
+    pub tile_rects: Vec<TileRect>,
 }
 
 const RAW_BUFFER_HEADER_LEN: usize = 42;
 
 impl Framed for RawBufferHeader {
     fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        let n_tiles = u32::try_from(self.tile_rects.len())
+            .context(loc!(), "tile_rects length exceeds u32::MAX")?;
         write_fixed::<RAW_BUFFER_HEADER_LEN, _>(stream, |cur| {
             cur.put_u64(self.frame_seq);
             cur.put_u64(self.client.0);
@@ -496,25 +508,18 @@ impl Framed for RawBufferHeader {
             cur.put_i32(self.metadata.height);
             cur.put_i32(self.metadata.stride);
             cur.put_u8(self.metadata.format.into());
-            cur.put_u32(self.n_tiles);
-            cur.put_u8(u8::from(self.bands.is_some()));
+            cur.put_u8(u8::from(self.incremental));
+            cur.put_u32(n_tiles);
         })
         .location(loc!())?;
-        if let Some(bands) = &self.bands {
-            bands.len().framed_write(stream).location(loc!())?;
-            for band in bands {
-                write_fixed::<8, _>(stream, |cur| {
-                    cur.put_u32(band.y0);
-                    cur.put_u32(band.y1);
-                })
-                .location(loc!())?;
-            }
+        for &rect in &self.tile_rects {
+            rect.write_framed(stream).location(loc!())?;
         }
         Ok(())
     }
 
     fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
-        let (frame_seq, client, surface, metadata, n_tiles, has_bands) =
+        let (frame_seq, client, surface, metadata, incremental, n_tiles) =
             read_fixed::<RAW_BUFFER_HEADER_LEN, _, _>(stream, |cur| {
                 let frame_seq = cur.get_u64();
                 let client = ClientId(cur.get_u64());
@@ -523,12 +528,12 @@ impl Framed for RawBufferHeader {
                 let height = cur.get_i32();
                 let stride = cur.get_i32();
                 let format = decode_tag::<BufferFormat>(cur.get_u8(), "BufferFormat")?;
-                let n_tiles = cur.get_u32();
-                let has_bands = match cur.get_u8() {
+                let incremental = match cur.get_u8() {
                     0 => false,
                     1 => true,
-                    tag => bail!("invalid bands tag: {tag}"),
+                    tag => bail!("invalid incremental tag: {tag}"),
                 };
+                let n_tiles = cur.get_u32() as usize;
                 Ok((
                     frame_seq,
                     client,
@@ -539,41 +544,36 @@ impl Framed for RawBufferHeader {
                         stride,
                         format,
                     },
+                    incremental,
                     n_tiles,
-                    has_bands,
                 ))
             })
             .location(loc!())?;
-        let bands = if has_bands {
-            let n_bands = u32::framed_read(stream).location(loc!())? as usize;
-            if metadata.height < 0 || n_bands > metadata.height as usize {
-                bail!(
-                    "invalid band count {n_bands} for buffer height {}",
-                    metadata.height
-                );
-            }
-            let mut bands = Vec::with_capacity(n_bands.min(1024));
-            for _ in 0..n_bands {
-                let band = read_fixed::<8, _, _>(stream, |cur| {
-                    Ok(RowBand {
-                        y0: cur.get_u32(),
-                        y1: cur.get_u32(),
-                    })
-                })
+        metadata.validate().location(loc!())?;
+        let width_u32 = metadata.width as u32;
+        let height_u32 = metadata.height as u32;
+        let max_tiles = (u64::from(width_u32) * u64::from(height_u32)).min(MAX_FRAME_TILES as u64);
+        if n_tiles as u64 > max_tiles {
+            bail!(
+                "tile count {n_tiles} exceeds maximum {max_tiles} for {}x{}",
+                metadata.width,
+                metadata.height
+            );
+        }
+        let mut tile_rects = Vec::with_capacity(n_tiles.min(1024));
+        for _ in 0..n_tiles {
+            let (rect, _) = TileRect::read_framed(stream).location(loc!())?;
+            rect.validate_in_bounds(width_u32, height_u32)
                 .location(loc!())?;
-                bands.push(band);
-            }
-            Some(bands)
-        } else {
-            None
-        };
+            tile_rects.push(rect);
+        }
         Ok(Self {
             frame_seq,
             client,
             surface,
             metadata,
-            n_tiles,
-            bands,
+            incremental,
+            tile_rects,
         })
     }
 }
@@ -1003,7 +1003,7 @@ impl fmt::Debug for TilePayload {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct CompressedTile {
-    pub rect: TileRect,
+    pub tile_idx: u32,
     pub payload: TilePayload,
 }
 
@@ -1012,24 +1012,41 @@ impl CompressedTile {
         self.payload.payload_len()
     }
 
-    fn write_framed<W: Write>(&self, has_alpha: bool, stream: &mut W) -> Result<()> {
-        let pixels = self.rect.checked_pixels().location(loc!())?;
-        self.rect.write_framed(stream).location(loc!())?;
+    fn write_framed<W: Write>(
+        &self,
+        rect: TileRect,
+        has_alpha: bool,
+        stream: &mut W,
+    ) -> Result<()> {
+        let pixels = rect.checked_pixels().location(loc!())?;
+        self.tile_idx.framed_write(stream).location(loc!())?;
         self.payload
-            .write_framed(self.rect, pixels, has_alpha, stream)
+            .write_framed(rect, pixels, has_alpha, stream)
             .location(loc!())
     }
 
-    fn read_framed<R: Read>(has_alpha: bool, stream: &mut R) -> Result<Self> {
-        let (rect, pixels) = TileRect::read_framed(stream).location(loc!())?;
+    fn read_framed<R: Read>(
+        tile_rects: &[TileRect],
+        has_alpha: bool,
+        stream: &mut R,
+    ) -> Result<Self> {
+        let tile_idx = u32::framed_read(stream).location(loc!())?;
+        let rect = *tile_rects.get(tile_idx as usize).with_context(loc!(), || {
+            format!(
+                "tile_idx {tile_idx} out of bounds for {} tiles",
+                tile_rects.len()
+            )
+        })?;
+        let pixels = rect.checked_pixels().location(loc!())?;
         let payload = TilePayload::read_framed(rect, pixels, has_alpha, stream).location(loc!())?;
-        Ok(Self { rect, payload })
+        Ok(Self { tile_idx, payload })
     }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct CompressedTiles {
     pub metadata: BufferMetadata,
+    pub tile_rects: Vec<TileRect>,
     pub tiles: Vec<CompressedTile>,
 }
 
@@ -1052,24 +1069,25 @@ impl StreamingCompressedTiles {
             BufferFormat::Argb8888 => 4,
             BufferFormat::Xrgb8888 => 3,
         };
-        let row_pixels = self.header.metadata.width as usize;
-        match &self.header.bands {
-            None => (self.header.metadata.height as usize) * row_pixels * n_channels,
-            Some(bands) => {
-                let damaged_rows: usize = bands.iter().map(|b| (b.y1 - b.y0) as usize).sum();
-                damaged_rows * row_pixels * n_channels
-            },
-        }
+        let total_pixels: usize = self
+            .header
+            .tile_rects
+            .iter()
+            .map(|r| r.w as usize * r.h as usize)
+            .sum();
+        total_pixels * n_channels
     }
 
     pub fn framed_write<W: Write>(self, stream: &mut W) -> Result<usize> {
         let has_alpha = self.header.metadata.format == BufferFormat::Argb8888;
         self.header.framed_write(stream).location(loc!())?;
         // Flush the header immediately so `wprsc` can prepare the destination
-        // `wl_shm` canvas while the first tile is still compressing.
+        // `wl_shm` canvas (including any 2-slot swapchain rect copies) while
+        // the first tile is still compressing.
         stream.flush().location(loc!())?;
 
-        let mut remaining = self.header.n_tiles as usize;
+        let tile_rects = &self.header.tile_rects;
+        let mut remaining = tile_rects.len();
         let mut total_compressed_size = 0;
 
         while remaining > 0 {
@@ -1077,19 +1095,39 @@ impl StreamingCompressedTiles {
                 .tiles
                 .recv()
                 .context(loc!(), "tile sender dropped before sending all tiles")?;
+            let rect = *tile_rects
+                .get(tile.tile_idx as usize)
+                .with_context(loc!(), || {
+                    format!(
+                        "tile_idx {} out of bounds for {} tiles",
+                        tile.tile_idx,
+                        tile_rects.len()
+                    )
+                })?;
             let mut batch_bytes = tile.compressed_len();
             total_compressed_size += batch_bytes;
-            tile.write_framed(has_alpha, stream).location(loc!())?;
+            tile.write_framed(rect, has_alpha, stream)
+                .location(loc!())?;
             remaining -= 1;
 
             while remaining > 0
                 && batch_bytes < MAX_COALESCED_TILE_BYTES
                 && let Ok(tile) = self.tiles.try_recv()
             {
+                let rect = *tile_rects
+                    .get(tile.tile_idx as usize)
+                    .with_context(loc!(), || {
+                        format!(
+                            "tile_idx {} out of bounds for {} tiles",
+                            tile.tile_idx,
+                            tile_rects.len()
+                        )
+                    })?;
                 let tile_len = tile.compressed_len();
                 batch_bytes += tile_len;
                 total_compressed_size += tile_len;
-                tile.write_framed(has_alpha, stream).location(loc!())?;
+                tile.write_framed(rect, has_alpha, stream)
+                    .location(loc!())?;
                 remaining -= 1;
             }
 
@@ -1112,7 +1150,8 @@ impl CompressedTileStream {
     {
         let header = RawBufferHeader::framed_read(stream).location(loc!())?;
         let has_alpha = header.metadata.format == BufferFormat::Argb8888;
-        let n_tiles = header.n_tiles;
+        let tile_rects = header.tile_rects.clone();
+        let n_tiles = tile_rects.len();
         let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
         on_stream(Self {
             header,
@@ -1121,7 +1160,7 @@ impl CompressedTileStream {
         .location(loc!())?;
 
         for _ in 0..n_tiles {
-            match CompressedTile::read_framed(has_alpha, stream) {
+            match CompressedTile::read_framed(&tile_rects, has_alpha, stream) {
                 Ok(tile) => {
                     // Drain all `n_tiles` off `stream` even if the consumer dropped
                     // `tiles_rx` early (e.g. when `handle_buffer` fails to decode) so

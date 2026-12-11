@@ -67,7 +67,6 @@ use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
 
 use crate::args;
 use crate::compositor_utils;
-use crate::filtering;
 use crate::pipe_pump;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
@@ -129,8 +128,9 @@ use crate::server::fallback_fractional_scale;
 use crate::server::proto_conv::ClientSurfaceExt;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
-use crate::server::proto_conv::SurfaceStateExt;
 use crate::server::proto_conv::WlSurfaceIdExt;
+use crate::server::smithay_handlers::EncodeBufferOutcome;
+use crate::server::smithay_handlers::ScanDamage;
 use crate::server::smithay_handlers::get_surface_z_order;
 use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::touch::ServerTouchState;
@@ -1401,60 +1401,33 @@ impl WprsServerState {
                             surface_id
                         );
                         tracked.state.buffer = None;
+                        self.session_mut().clear_synced_buffer(surface_id);
                         return Ok(false);
                     };
-                    let mut raw_buffer_sent = false;
-                    let writer = self.serializer.writer();
-                    let frame_backpressure = &mut self.session.as_mut().unwrap().frame_backpressure;
-                    let flush_buf_res = compositor_utils::with_buffer_contents(
-                        &wl_buffer,
-                        |data, spec| -> Result<_> {
-                            let metadata = surface_state_to_send
-                                .set_smithay_external_buffer(&spec)
-                                .location(loc!())?;
-                            filtering::filter_and_compress_streaming(
-                                data,
-                                surface_state_to_send.client,
-                                surface_id,
-                                metadata,
-                                None,
-                                &mut self.compressor,
-                                |mut tiles| {
-                                    raw_buffer_sent = true;
-                                    tiles.header.frame_seq = frame_backpressure.allocate_seq();
-                                    writer.send(SendType::RawBuffer(tiles));
-                                },
-                            );
-                            Ok(())
-                        },
-                    );
-                    match flush_buf_res {
-                        Ok(Ok(())) => {
-                            surface_state_to_send.damage = pending_damage_rects;
+                    let scan_damage = match &pending_damage_rects {
+                        Some(rects) => ScanDamage::BufferRects(rects),
+                        None => ScanDamage::Full,
+                    };
+                    match self.encode_and_send_buffer(&wl_buffer, &mut tracked.state, scan_damage) {
+                        EncodeBufferOutcome::Sent { metadata, damage } => {
+                            surface_state_to_send.buffer = Some(BufferAssignment::New(metadata));
+                            surface_state_to_send.damage = damage;
                             has_buffer_to_send = true;
                         },
-                        Ok(Err(err)) => {
-                            return Err(err).location(loc!());
+                        EncodeBufferOutcome::Unchanged => {},
+                        EncodeBufferOutcome::FaultedAfterSend => {
+                            tracked.state.buffer = None;
+                            surface_state_to_send.buffer = Some(BufferAssignment::Removed);
+                            surface_state_to_send.damage = None;
+                            has_buffer_to_send = true;
                         },
-                        Err(err) => {
-                            // `with_buffer_contents` reports SIGBUS as
-                            // `Err(BadMap)` after the closure returns, so
-                            // `raw_buffer_sent` may already be `true`.
-                            if raw_buffer_sent {
-                                warn!(
-                                    "shm buffer faulted during deferred flush ({err:?}); detaching remote surface buffer"
-                                );
-                                tracked.state.buffer = None;
-                                surface_state_to_send.buffer = Some(BufferAssignment::Removed);
-                                surface_state_to_send.damage = None;
-                                has_buffer_to_send = true;
-                            } else {
-                                return Err(err).location(loc!());
-                            }
+                        EncodeBufferOutcome::Failed(err) => {
+                            return Err(err).location(loc!());
                         },
                     }
                 },
                 Some(BufferAssignment::SinglePixel(spb)) => {
+                    self.session_mut().clear_synced_buffer(surface_id);
                     surface_state_to_send.buffer = Some(BufferAssignment::SinglePixel(*spb));
                     surface_state_to_send.damage = None;
                     has_buffer_to_send = true;
@@ -1673,57 +1646,28 @@ impl WprsServerState {
                         }
                         match committed_wl_buffer(surface_data) {
                             Some(wl_buffer) => {
-                                let mut raw_buffer_sent = false;
-                                let writer = self.serializer.writer();
-                                let frame_backpressure =
-                                    &mut self.session.as_mut().unwrap().frame_backpressure;
-                                let sync_res = compositor_utils::with_buffer_contents(
+                                match self.encode_and_send_buffer(
                                     &wl_buffer,
-                                    |data, spec| -> Result<_> {
-                                        let metadata = surface_state_to_send
-                                            .set_smithay_external_buffer(&spec)
-                                            .location(loc!())?;
-                                        filtering::filter_and_compress_streaming(
-                                            data,
-                                            surface_state_to_send.client,
-                                            surface_id,
-                                            metadata,
-                                            None,
-                                            &mut self.compressor,
-                                            |mut tiles| {
-                                                raw_buffer_sent = true;
-                                                tiles.header.frame_seq =
-                                                    frame_backpressure.allocate_seq();
-                                                writer.send(SendType::RawBuffer(tiles));
-                                            },
-                                        );
-                                        Ok(())
+                                    &mut surface_state_to_send,
+                                    ScanDamage::Full,
+                                ) {
+                                    EncodeBufferOutcome::Sent { metadata, .. } => {
+                                        surface_state_to_send.buffer =
+                                            Some(BufferAssignment::New(metadata));
                                     },
-                                );
-                                match sync_res {
-                                    Ok(Ok(())) => {},
-                                    Ok(Err(err)) => {
-                                        warn!(
-                                            "skipping invalid buffer during surface sync: {err:?}"
-                                        );
+                                    EncodeBufferOutcome::Unchanged => {
                                         surface_state_to_send.buffer = None;
                                     },
-                                    Err(err) => {
-                                        // `with_buffer_contents` reports
-                                        // SIGBUS as `Err(BadMap)` after the
-                                        // closure returns, so
-                                        // `raw_buffer_sent` may already be
-                                        // `true`.
+                                    EncodeBufferOutcome::FaultedAfterSend => {
+                                        tracked.state.buffer = None;
+                                        surface_state_to_send.buffer =
+                                            Some(BufferAssignment::Removed);
+                                    },
+                                    EncodeBufferOutcome::Failed(err) => {
                                         warn!(
                                             "skipping unreadable shm buffer during surface sync: {err:?}"
                                         );
-                                        if raw_buffer_sent {
-                                            tracked.state.buffer = None;
-                                            surface_state_to_send.buffer =
-                                                Some(BufferAssignment::Removed);
-                                        } else {
-                                            surface_state_to_send.buffer = None;
-                                        }
+                                        surface_state_to_send.buffer = None;
                                     },
                                 }
                             },
