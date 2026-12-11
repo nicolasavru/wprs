@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 import argparse
-from collections.abc import Mapping, Sequence
+import collections
+from collections.abc import Iterable, Mapping, Sequence
 import dataclasses
+import datetime
 import hashlib
 import json
 import os
+import re
 import secrets
 import shlex
+import shutil
+import signal
 import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from types import TracebackType
-
-import psutil
+from typing import TypeVar, overload
 
 
 original_excepthook = sys.excepthook
@@ -42,12 +47,47 @@ def boolean(arg: str) -> bool:
     raise ValueError(f"Expected 'true' or 'false', got {arg!r}.")
 
 
+def _positive_int(arg: str) -> int:
+  try:
+    value = int(arg)
+  except ValueError as ex:
+    raise argparse.ArgumentTypeError(
+        f'Expected a positive integer, got {arg!r}.'
+    ) from ex
+
+  if value <= 0:
+    raise argparse.ArgumentTypeError(
+        f'Expected a positive integer, got {arg!r}.'
+    )
+  else:
+    return value
+
+
 def xdg_runtime_dir() -> str | None:
   return os.getenv('XDG_RUNTIME_DIR')
 
 
 def socket_dir() -> str:
   return xdg_runtime_dir() or os.getenv('TMPDIR') or '/tmp'
+
+
+def wprs_state_dir() -> str:
+  xdg_state = os.getenv('XDG_STATE_HOME')
+  if xdg_state and os.path.isabs(xdg_state):
+    base = xdg_state
+  else:
+    base = os.path.join(os.path.expanduser('~'), '.local', 'state')
+
+  return os.path.join(base, 'wprs')
+
+
+def sessions_dir() -> str:
+  return os.path.join(socket_dir(), 'wprs', 'sessions')
+
+
+def _ensure_private_dir(path: str) -> None:
+  os.makedirs(path, mode=0o700, exist_ok=True)
+  os.chmod(path, 0o700)
 
 
 def unlink_if_exists(path: str) -> None:
@@ -88,7 +128,7 @@ def clear_caches() -> None:
 def get_hashed_destination_params(args: argparse.Namespace) -> str:
   """Returns a stable hash identifying the SSH destination parameters.
 
-  This keeps local socket and PID file paths unique per destination. It is
+  This keeps local socket and session file paths unique per destination. It is
   conceptually inspired by OpenSSH's %C token (see ControlPath and TOKENS in
   `man ssh_config`), though it is not expected to be byte-compatible with
   OpenSSH's implementation.
@@ -153,15 +193,214 @@ def get_wprs_control_socket_path(args: argparse.Namespace) -> str:
   )
 
 
-def get_wprs_pid_file(args: argparse.Namespace) -> str:
-  return os.path.join(
-      socket_dir(), f'wprsc_{get_hashed_destination_params(args)}.pid'
+def _legacy_wprs_pid_file(destination_hash: str) -> str:
+  return os.path.join(socket_dir(), f'wprsc_{destination_hash}.pid')
+
+
+_SESSION_RECORD_VERSION = 1
+_SAFE_SLUG_RE = re.compile(r'[^A-Za-z0-9._-]+')
+
+
+def session_slug(destination: str) -> str:
+  sanitized = _SAFE_SLUG_RE.sub('_', destination).lstrip('._')[:48]
+  return sanitized or 'session'
+
+
+def session_file_path(destination: str, destination_hash: str) -> str:
+  slug = session_slug(destination)
+  return os.path.join(sessions_dir(), f'{slug}-{destination_hash[:12]}.json')
+
+
+def _require_str(mapping: Mapping[str, object], key: str) -> str:
+  value = mapping.get(key)
+  if not isinstance(value, str):
+    raise ValueError(f'Expected string for {key!r}.')
+  else:
+    return value
+
+
+def _require_optional_str(
+    mapping: Mapping[str, object], key: str
+) -> str | None:
+  value = mapping.get(key)
+  if value is not None and not isinstance(value, str):
+    raise ValueError(f'Expected string or null for {key!r}.')
+  else:
+    return value
+
+
+def _require_optional_int(
+    mapping: Mapping[str, object], key: str
+) -> int | None:
+  value = mapping.get(key)
+  if value is not None and (
+      isinstance(value, bool) or not isinstance(value, int)
+  ):
+    raise ValueError(f'Expected integer or null for {key!r}.')
+  else:
+    return value
+
+
+def _require_str_list(mapping: Mapping[str, object], key: str) -> list[str]:
+  value = mapping.get(key)
+  if not isinstance(value, list):
+    raise ValueError(f'Expected list of strings for {key!r}.')
+
+  items: list[str] = []
+  for item in value:
+    if not isinstance(item, str):
+      raise ValueError(f'Expected list of strings for {key!r}.')
+
+    items.append(item)
+
+  return items
+
+
+def _require_str_dict(
+    mapping: Mapping[str, object], key: str
+) -> dict[str, str]:
+  value = mapping.get(key)
+  if not isinstance(value, dict):
+    raise ValueError(f'Expected string mapping for {key!r}.')
+
+  items: dict[str, str] = {}
+  for k, v in value.items():
+    if not isinstance(k, str) or not isinstance(v, str):
+      raise ValueError(f'Expected string mapping for {key!r}.')
+
+    items[k] = v
+
+  return items
+
+
+@dataclasses.dataclass
+class SessionRecord:
+  version: int
+  destination: str
+  destination_hash: str
+  supervisor: str
+  unit_name: str | None
+  pid: int | None
+  log_file: str | None
+  socket_path: str
+  control_socket_path: str
+  wprsc_cmd: list[str]
+  wprsc_env: dict[str, str]
+  ssh_tunnel_args: list[str]
+  started_at: str
+
+  @classmethod
+  def from_dict(cls, data: object) -> 'SessionRecord':
+    if not isinstance(data, dict):
+      raise ValueError('Expected JSON object for session record.')
+
+    version = data.get('version')
+    if isinstance(version, bool) or version != _SESSION_RECORD_VERSION:
+      raise ValueError(f'Unsupported session record version: {version!r}.')
+
+    supervisor = _require_str(data, 'supervisor')
+    if supervisor not in ('systemd', 'detached'):
+      raise ValueError(f'Unsupported session supervisor: {supervisor!r}.')
+
+    return cls(
+        version=_SESSION_RECORD_VERSION,
+        destination=_require_str(data, 'destination'),
+        destination_hash=_require_str(data, 'destination_hash'),
+        supervisor=supervisor,
+        unit_name=_require_optional_str(data, 'unit_name'),
+        pid=_require_optional_int(data, 'pid'),
+        log_file=_require_optional_str(data, 'log_file'),
+        socket_path=_require_str(data, 'socket_path'),
+        control_socket_path=_require_str(data, 'control_socket_path'),
+        wprsc_cmd=_require_str_list(data, 'wprsc_cmd'),
+        wprsc_env=_require_str_dict(data, 'wprsc_env'),
+        ssh_tunnel_args=_require_str_list(data, 'ssh_tunnel_args'),
+        started_at=_require_str(data, 'started_at'),
+    )
+
+
+def load_session_file(path: str) -> SessionRecord | None:
+  try:
+    with open(path, 'r', encoding='utf-8') as f:
+      data = json.load(f)
+
+    return SessionRecord.from_dict(data)
+  except FileNotFoundError:
+    return None
+  except (OSError, ValueError, TypeError) as ex:
+    print(
+        f'Warning: Ignoring invalid session file {path}: {ex}',
+        file=sys.stderr,
+    )
+    return None
+
+
+def load_all_sessions() -> list[tuple[str, SessionRecord]]:
+  dir_path = sessions_dir()
+  try:
+    entries = sorted(os.listdir(dir_path))
+  except FileNotFoundError:
+    return []
+
+  sessions: list[tuple[str, SessionRecord]] = []
+  for name in entries:
+    if not name.endswith('.json'):
+      continue
+
+    full_path = os.path.join(dir_path, name)
+    record = load_session_file(full_path)
+    if record is not None:
+      sessions.append((full_path, record))
+
+  sessions.sort(key=lambda item: (item[1].destination, item[1].destination_hash))
+  return sessions
+
+
+def find_session_by_hash(
+    destination_hash: str,
+) -> tuple[str, SessionRecord] | None:
+  for path, record in load_all_sessions():
+    if record.destination_hash == destination_hash:
+      return (path, record)
+
+  return None
+
+
+def save_session_record(record: SessionRecord) -> str:
+  parent_dir = os.path.join(socket_dir(), 'wprs')
+  _ensure_private_dir(parent_dir)
+  dir_path = sessions_dir()
+  _ensure_private_dir(dir_path)
+  target_path = session_file_path(record.destination, record.destination_hash)
+  fd, tmp_path = tempfile.mkstemp(
+      prefix='.session-', suffix='.tmp', dir=dir_path
   )
+  try:
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+      json.dump(dataclasses.asdict(record), f, indent=2)
+      f.write('\n')
 
+    os.replace(tmp_path, target_path)
+  except OSError:
+    unlink_if_exists(tmp_path)
+    raise
 
-def _unlink_local_wprs_sockets(args: argparse.Namespace) -> None:
-  unlink_if_exists(get_wprs_socket_path(args))
-  unlink_if_exists(get_wprs_control_socket_path(args))
+  # Remove any stale session file for the same destination hash under another
+  # alias so `wprs list` never reports duplicate records.
+  suffix = f'-{record.destination_hash[:12]}.json'
+  for name in os.listdir(dir_path):
+    if not name.endswith(suffix):
+      continue
+
+    other_path = os.path.join(dir_path, name)
+    if other_path == target_path:
+      continue
+
+    other = load_session_file(other_path)
+    if other is not None and other.destination_hash == record.destination_hash:
+      unlink_if_exists(other_path)
+
+  return target_path
 
 
 def start_ssh_tunnel(args: argparse.Namespace) -> None:
@@ -175,18 +414,39 @@ def start_ssh_tunnel(args: argparse.Namespace) -> None:
       + [args.destination]
   )
   print(f'Starting SSH tunnel: {cmd!r}')
-  subprocess.run(cmd, env=os.environ, check=True, start_new_session=True)
+  # Keep TTY attached during initial auth; OpenSSH `-f` detaches after auth.
+  subprocess.run(cmd, env=os.environ, check=True)
+
+
+def _stop_ssh_tunnel_for(
+    destination: str,
+    socket_path: str,
+    ssh_tunnel_args: Sequence[str] = (),
+) -> None:
+  cmd = (
+      ssh_common_args()
+      + list(ssh_tunnel_args)
+      + ['-O', 'exit', destination]
+  )
+  print(f'Stopping SSH tunnel: {cmd!r}')
+  subprocess.run(cmd, env=os.environ)
+  unlink_if_exists(socket_path)
 
 
 def stop_ssh_tunnel(args: argparse.Namespace) -> None:
-  cmd = ssh_common_args() + ['-O', 'exit', args.destination]
-  print(f'Stopping SSH tunnel: {cmd!r}')
-  subprocess.run(cmd, env=os.environ)
-  _unlink_local_wprs_sockets(args)
+  _stop_ssh_tunnel_for(
+      args.destination,
+      get_wprs_socket_path(args),
+      args.additional_ssh_tunnel_args,
+  )
 
 
 def check_ssh_tunnel(args: argparse.Namespace) -> bool:
-  cmd = ssh_common_args() + ['-O', 'check', args.destination]
+  cmd = (
+      ssh_common_args()
+      + list(args.additional_ssh_tunnel_args)
+      + ['-O', 'check', args.destination]
+  )
   print(f'Checking SSH tunnel: {cmd!r}')
   return subprocess.run(cmd, env=os.environ).returncode == 0
 
@@ -290,7 +550,6 @@ def _wprs_socket_forward_args(args: argparse.Namespace) -> list[str]:
   remote_dir = remote_socket_dir(args)
   return [
       '-L', f'{get_wprs_socket_path(args)}:{remote_dir}/wprs.sock',
-      '-L', f'{get_wprs_control_socket_path(args)}:{remote_dir}/wprsc-ctrl.sock',
   ]
 
 
@@ -301,7 +560,7 @@ def forward_wprs_sock(args: argparse.Namespace) -> None:
       + _wprs_socket_forward_args(args)
       + [args.destination]
   )
-  print(f'Forwarding wprs sockets: {cmd!r}')
+  print(f'Forwarding wprs socket: {cmd!r}')
   subprocess.run(cmd, env=os.environ, check=True)
 
 
@@ -377,26 +636,6 @@ def create_ssh_auth_sock_symlink(args: argparse.Namespace) -> None:
   subprocess.run(cmd, env=os.environ, check=True)
 
 
-def wprsc_pid(args: argparse.Namespace) -> int | None:
-  try:
-    with open(get_wprs_pid_file(args), 'r', encoding='utf-8') as f:
-      return int(f.read().strip())
-
-  except (FileNotFoundError, ValueError):
-    return None
-
-
-def wprsc_proc(args: argparse.Namespace) -> psutil.Process | None:
-  pid = wprsc_pid(args)
-  if pid is None:
-    return None
-
-  try:
-    return psutil.Process(pid)
-  except psutil.NoSuchProcess:
-    return None
-
-
 def wprsc_env(wayland_debug: bool) -> dict[str, str]:
   return {
       'WAYLAND_DEBUG': str(int(wayland_debug)),
@@ -404,22 +643,316 @@ def wprsc_env(wayland_debug: bool) -> dict[str, str]:
   }
 
 
+_SYSTEMD_FORWARDED_ENV_VARS = (
+    'WAYLAND_DISPLAY',
+    'XDG_RUNTIME_DIR',
+    'XDG_CURRENT_DESKTOP',
+    'XDG_STATE_HOME',
+    'XDG_CONFIG_HOME',
+    'XCURSOR_THEME',
+    'XCURSOR_SIZE',
+    'DBUS_SESSION_BUS_ADDRESS',
+    'PATH',
+    'HOME',
+    'LANG',
+    'LC_ALL',
+)
+
+
+def _systemd_wprsc_env(wayland_debug: bool) -> dict[str, str]:
+  env = {
+      var: os.environ[var]
+      for var in _SYSTEMD_FORWARDED_ENV_VARS
+      if var in os.environ
+  }
+  env.update(wprsc_env(wayland_debug))
+  return env
+
+
+def systemd_unit_name(destination_hash: str) -> str:
+  return f'wprs-wprsc-{destination_hash[:12]}.service'
+
+
+def has_systemd_user() -> bool:
+  if not shutil.which('systemd-run') or not shutil.which('systemctl'):
+    return False
+
+  try:
+    proc = subprocess.run(
+        ['systemctl', '--user', 'is-system-running'],
+        env=os.environ,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+  except (OSError, subprocess.TimeoutExpired):
+    return False
+
+  return proc.stdout.strip() in ('running', 'degraded', 'starting')
+
+
+def _reset_failed_systemd_unit(unit_name: str) -> None:
+  try:
+    subprocess.run(
+        ['systemctl', '--user', 'reset-failed', unit_name],
+        env=os.environ,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=5,
+    )
+  except (OSError, subprocess.TimeoutExpired):
+    pass
+
+
+def _get_systemd_main_pid(unit_name: str) -> int | None:
+  try:
+    proc = subprocess.run(
+        ['systemctl', '--user', 'show', '-p', 'MainPID', '--value', unit_name],
+        env=os.environ,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+  except (OSError, subprocess.TimeoutExpired):
+    return None
+
+  if proc.returncode != 0:
+    return None
+
+  try:
+    pid = int(proc.stdout.strip())
+  except ValueError:
+    return None
+
+  return pid if pid > 0 else None
+
+
+def is_systemd_unit_active(unit_name: str) -> bool:
+  try:
+    proc = subprocess.run(
+        ['systemctl', '--user', 'is-active', unit_name],
+        env=os.environ,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+  except (OSError, subprocess.TimeoutExpired):
+    return False
+
+  return proc.stdout.strip() in ('active', 'activating', 'reloading')
+
+
+def stop_systemd_unit(unit_name: str) -> None:
+  print(f'Stopping wprsc systemd unit {unit_name}.')
+  try:
+    subprocess.run(
+        ['systemctl', '--user', 'stop', unit_name],
+        env=os.environ,
+        timeout=10,
+    )
+  except (OSError, subprocess.TimeoutExpired) as ex:
+    print(
+        f'Warning: Failed to stop systemd unit {unit_name}: {ex}',
+        file=sys.stderr,
+    )
+
+  _reset_failed_systemd_unit(unit_name)
+
+
+def is_pid_alive(pid: int) -> bool:
+  if pid <= 0:
+    return False
+
+  try:
+    os.kill(pid, 0)
+  except ProcessLookupError:
+    return False
+  except PermissionError:
+    pass
+
+  if sys.platform.startswith('linux') and os.path.isdir('/proc'):
+    try:
+      with open(f'/proc/{pid}/stat', 'r', encoding='utf-8') as f:
+        stat_text = f.read()
+
+    except FileNotFoundError:
+      return False
+    except OSError:
+      return True
+
+    rparen = stat_text.rfind(')')
+    if rparen != -1:
+      rest = stat_text[rparen + 1 :].lstrip()
+      if rest.startswith('Z'):
+        return False
+
+  return True
+
+
+def stop_detached_pid(
+    pid: int,
+    timeout_s: float = 2.0,
+    poll_interval_s: float = 0.05,
+) -> None:
+  if pid <= 0:
+    return
+
+  print(f'Stopping wprsc ({pid}).')
+  try:
+    os.killpg(pid, signal.SIGTERM)
+  except (ProcessLookupError, PermissionError):
+    try:
+      os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+      return
+    except PermissionError as ex:
+      print(
+          f'Warning: Failed to stop wprsc ({pid}): {ex}',
+          file=sys.stderr,
+      )
+      return
+
+  deadline = time.monotonic() + timeout_s
+  while is_pid_alive(pid):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+      break
+
+    time.sleep(min(poll_interval_s, remaining))
+
+
+def is_session_alive(record: SessionRecord) -> bool:
+  if record.supervisor == 'systemd':
+    return (
+        record.unit_name is not None
+        and is_systemd_unit_active(record.unit_name)
+    )
+  elif record.supervisor == 'detached':
+    return record.pid is not None and is_pid_alive(record.pid)
+  else:
+    return False
+
+
+def stop_session_wprsc(record: SessionRecord) -> None:
+  if record.supervisor == 'systemd' and record.unit_name:
+    stop_systemd_unit(record.unit_name)
+  elif record.supervisor == 'detached' and record.pid is not None:
+    stop_detached_pid(record.pid)
+
+
+def _start_systemd_wprsc(
+    args: argparse.Namespace,
+    dest_hash: str,
+    cmd: Sequence[str],
+    wayland_debug: bool,
+) -> tuple[str, int | None]:
+  unit_name = systemd_unit_name(dest_hash)
+  _reset_failed_systemd_unit(unit_name)
+  systemd_env = _systemd_wprsc_env(wayland_debug)
+  systemd_cmd = [
+      'systemd-run',
+      '--user',
+      f'--unit={unit_name}',
+      f'--description=wprsc session for {args.destination}',
+      '--property=CollectMode=inactive-or-failed',
+      '--property=Slice=app.slice',
+      '--property=StandardInput=null',
+      '--property=StandardOutput=journal',
+      '--property=StandardError=journal',
+      *[f'--setenv={k}={v}' for k, v in systemd_env.items()],
+      '--',
+      *cmd,
+  ]
+  print(f'Starting supervised wprsc ({unit_name}): {list(cmd)!r}')
+  subprocess.run(systemd_cmd, env=os.environ, check=True)
+  return unit_name, _get_systemd_main_pid(unit_name)
+
+
+def _start_detached_wprsc(
+    dest_hash: str,
+    cmd: Sequence[str],
+    wayland_debug: bool,
+) -> tuple[int, str]:
+  state_dir = wprs_state_dir()
+  _ensure_private_dir(state_dir)
+  log_file = os.path.join(state_dir, f'wprsc-{dest_hash[:12]}.log')
+  fd = os.open(log_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+  try:
+    os.fchmod(fd, 0o600)
+    log_fp = os.fdopen(fd, 'ab')
+  except OSError:
+    os.close(fd)
+    raise
+
+  env = os.environ | wprsc_env(wayland_debug)
+  print(f'Starting detached wprsc (log: {log_file}): {list(cmd)!r}')
+  with log_fp:
+    proc = subprocess.Popen(
+        list(cmd),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=log_fp,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        close_fds=True,
+    )
+
+  return proc.pid, log_file
+
+
 def start_wprsc(
     args: argparse.Namespace, cmd: list[str], wayland_debug: bool
-) -> None:
-  env = os.environ | wprsc_env(wayland_debug)
-  print(f'Executing wprsc: {cmd!r}')
-  proc = subprocess.Popen(cmd, env=env, start_new_session=True)
-  with open(get_wprs_pid_file(args), 'w', encoding='utf-8') as f:
-    f.write(str(proc.pid))
+) -> SessionRecord:
+  dest_hash = get_hashed_destination_params(args)
+  started_at = datetime.datetime.now(datetime.timezone.utc).strftime(
+      '%Y-%m-%dT%H:%M:%SZ'
+  )
+  if has_systemd_user():
+    supervisor = 'systemd'
+    unit_name: str | None
+    pid: int | None
+    log_file: str | None
+    unit_name, pid = _start_systemd_wprsc(args, dest_hash, cmd, wayland_debug)
+    log_file = None
+  else:
+    supervisor = 'detached'
+    unit_name = None
+    pid, log_file = _start_detached_wprsc(dest_hash, cmd, wayland_debug)
+
+  record = SessionRecord(
+      version=_SESSION_RECORD_VERSION,
+      destination=args.destination,
+      destination_hash=dest_hash,
+      supervisor=supervisor,
+      unit_name=unit_name,
+      pid=pid,
+      log_file=log_file,
+      socket_path=get_wprs_socket_path(args),
+      control_socket_path=get_wprs_control_socket_path(args),
+      wprsc_cmd=list(cmd),
+      wprsc_env=wprsc_env(wayland_debug),
+      ssh_tunnel_args=list(args.additional_ssh_tunnel_args),
+      started_at=started_at,
+  )
+  save_session_record(record)
+  return record
 
 
 def stop_wprsc(args: argparse.Namespace) -> None:
-  if (proc := wprsc_proc(args)) is not None:
-    print(f'Stopping wprsc ({proc.pid}).')
-    proc.terminate()
+  dest_hash = get_hashed_destination_params(args)
+  session_entry = find_session_by_hash(dest_hash)
+  if session_entry is not None:
+    session_path, record = session_entry
+    stop_session_wprsc(record)
+    unlink_if_exists(record.control_socket_path)
+    unlink_if_exists(session_path)
+  else:
+    unit_name = systemd_unit_name(dest_hash)
+    if has_systemd_user() and is_systemd_unit_active(unit_name):
+      stop_systemd_unit(unit_name)
 
-  unlink_if_exists(get_wprs_pid_file(args))
+  unlink_if_exists(get_wprs_control_socket_path(args))
+  unlink_if_exists(_legacy_wprs_pid_file(dest_hash))
 
 
 @dataclasses.dataclass
@@ -499,20 +1032,15 @@ def maybe_start_wprsc(args: argparse.Namespace) -> Capabilities | None:
       + get_title_prefix(args)
       + socket_args
   )
-  should_start_wprsc = False
-  proc = wprsc_proc(args)
-
-  if proc is None:
-    should_start_wprsc = True
-  else:
-    if proc.cmdline() != cmd:
-      should_start_wprsc = True
-
-    wprsc_proc_env = proc.environ()
-    for k, v in wprsc_env(args.wprsc_wayland_debug).items():
-      if wprsc_proc_env.get(k) != v:
-        should_start_wprsc = True
-
+  dest_hash = get_hashed_destination_params(args)
+  session_entry = find_session_by_hash(dest_hash)
+  expected_env = wprsc_env(args.wprsc_wayland_debug)
+  should_start_wprsc = (
+      session_entry is None
+      or not is_session_alive(session_entry[1])
+      or session_entry[1].wprsc_cmd != cmd
+      or session_entry[1].wprsc_env != expected_env
+  )
   if should_start_wprsc:
     stop_wprsc(args)
     start_wprsc(args, cmd, args.wprsc_wayland_debug)
@@ -662,9 +1190,55 @@ def detach(args: argparse.Namespace) -> None:
   clear_caches()
 
 
+def detach_all() -> int:
+  sessions = load_all_sessions()
+  if not sessions:
+    print('No wprs sessions to detach.')
+    clear_caches()
+    return 0
+
+  had_error = False
+  for session_path, record in sessions:
+    session_errors: list[str] = []
+    try:
+      stop_session_wprsc(record)
+    except (OSError, subprocess.SubprocessError) as ex:
+      session_errors.append(f'stop wprsc: {ex}')
+
+    try:
+      _stop_ssh_tunnel_for(
+          record.destination,
+          record.socket_path,
+          record.ssh_tunnel_args,
+      )
+    except (OSError, subprocess.SubprocessError) as ex:
+      session_errors.append(f'stop SSH tunnel: {ex}')
+
+    for path in (
+        record.socket_path,
+        record.control_socket_path,
+        session_path,
+    ):
+      try:
+        unlink_if_exists(path)
+      except OSError as ex:
+        session_errors.append(f'unlink {path}: {ex}')
+
+    if session_errors:
+      had_error = True
+      joined = '; '.join(session_errors)
+      print(
+          f'Error detaching session {record.destination!r}: {joined}',
+          file=sys.stderr,
+      )
+
+  clear_caches()
+  return 1 if had_error else 0
+
+
 def attach(args: argparse.Namespace) -> Capabilities | None:
   if not check_ssh_tunnel(args):
-    _unlink_local_wprs_sockets(args)
+    unlink_if_exists(get_wprs_socket_path(args))
     start_ssh_tunnel(args)
     wait_for_ssh_tunnel(args)
 
@@ -676,7 +1250,7 @@ def attach(args: argparse.Namespace) -> Capabilities | None:
       time.sleep(0.25)
       try:
         cancel_socket_forwards(args)
-        _unlink_local_wprs_sockets(args)
+        unlink_if_exists(get_wprs_socket_path(args))
         forward_sockets(args)
         retried = True
       except subprocess.CalledProcessError:
@@ -704,9 +1278,240 @@ def restart_wprsd(args: argparse.Namespace) -> None:
   detach(args)
 
 
+def list_sessions() -> int:
+  sessions = load_all_sessions()
+  if not sessions:
+    print('No wprs sessions found.')
+    return 0
+
+  rows: list[tuple[str, str, str, str, str]] = [
+      ('DESTINATION', 'STATUS', 'SUPERVISOR', 'TARGET', 'STARTED'),
+  ]
+  for _, record in sessions:
+    status = 'active' if is_session_alive(record) else 'stopped'
+    if record.supervisor == 'systemd' and record.unit_name:
+      target = record.unit_name
+    elif record.pid is not None:
+      target = f'pid={record.pid}'
+    else:
+      target = '-'
+
+    rows.append((
+        record.destination,
+        status,
+        record.supervisor,
+        target,
+        record.started_at,
+    ))
+
+  widths = [max(len(row[col]) for row in rows) for col in range(len(rows[0]))]
+  for row in rows:
+    line = '  '.join(
+        cell.ljust(widths[col]) if col < len(widths) - 1 else cell
+        for col, cell in enumerate(row)
+    )
+    print(line)
+
+  return 0
+
+
+def _find_session_for_logs(args: argparse.Namespace) -> SessionRecord | None:
+  sessions = load_all_sessions()
+  if not sessions:
+    return None
+
+  exact_matches = [
+      record for _, record in sessions if record.destination == args.destination
+  ]
+  if len(exact_matches) == 1:
+    return exact_matches[0]
+
+  try:
+    dest_hash = get_hashed_destination_params(args)
+  except (subprocess.CalledProcessError, OSError):
+    dest_hash = None
+
+  if dest_hash is not None:
+    matched = next(
+        (record for _, record in sessions if record.destination_hash == dest_hash),
+        None,
+    )
+    if matched is not None:
+      return matched
+
+  return exact_matches[0] if exact_matches else None
+
+
+def show_logs(args: argparse.Namespace) -> int:
+  record = _find_session_for_logs(args)
+  if record is None:
+    print(
+        f'No wprs session found for destination {args.destination!r}.',
+        file=sys.stderr,
+    )
+    return 1
+
+  if record.supervisor == 'systemd' and record.unit_name:
+    cmd = [
+        'journalctl',
+        '--user',
+        '-u',
+        record.unit_name,
+        '-n',
+        str(args.lines),
+    ]
+    if args.follow:
+      cmd.append('-f')
+
+    try:
+      return subprocess.run(cmd, env=os.environ).returncode
+    except FileNotFoundError:
+      print('Error: journalctl was not found in PATH.', file=sys.stderr)
+      return 1
+    except KeyboardInterrupt:
+      return 130
+
+  elif record.supervisor == 'detached' and record.log_file:
+    if not os.path.isfile(record.log_file):
+      print(
+          f'Log file not found for destination {args.destination!r}:'
+          f' {record.log_file}',
+          file=sys.stderr,
+      )
+      return 1
+
+    if args.follow:
+      cmd = ['tail', '-n', str(args.lines), '-f', record.log_file]
+      try:
+        return subprocess.run(cmd, env=os.environ).returncode
+      except FileNotFoundError:
+        print('Error: tail was not found in PATH.', file=sys.stderr)
+        return 1
+      except KeyboardInterrupt:
+        return 130
+
+    else:
+      try:
+        with open(
+            record.log_file, 'r', encoding='utf-8', errors='replace'
+        ) as f:
+          tail_lines = collections.deque(f, maxlen=args.lines)
+
+      except OSError as ex:
+        print(
+            f'Failed to read log file {record.log_file}: {ex}',
+            file=sys.stderr,
+        )
+        return 1
+
+      sys.stdout.write(''.join(tail_lines))
+      return 0
+
+  else:
+    print(
+        f'No log source recorded for destination {args.destination!r}.',
+        file=sys.stderr,
+    )
+    return 1
+
+
+_DEST_SUBCOMMANDS = frozenset(
+    ('attach', 'detach', 'run', 'restart-wprsd', 'logs')
+)
+
+
+def _normalize_cli_argv(
+    argv: Sequence[str],
+    value_options: frozenset[str],
+) -> list[str]:
+  args = list(argv)
+  idx = 0
+  while idx < len(args):
+    token = args[idx]
+    if token == '--' or token in ('-h', '--help'):
+      return args
+
+    if token.startswith('-'):
+      opt_name, sep, _ = token.partition('=')
+      if opt_name in value_options:
+        idx += 1 if sep else 2
+        continue
+
+      return args
+
+    break
+
+  if idx + 1 < len(args) and args[idx + 1] in _DEST_SUBCOMMANDS:
+    return args[:idx] + [args[idx + 1], args[idx]] + args[idx + 2 :]
+  else:
+    return args
+
+
+_N = TypeVar('_N')
+
+
+class _WprsArgumentParser(argparse.ArgumentParser):
+  """ArgumentParser supporting both `<destination> <subcmd>` and top-level forms."""
+
+  def _value_option_strings(self) -> frozenset[str]:
+    return frozenset(
+        opt
+        for action in self._actions
+        if action.option_strings and action.nargs != 0
+        for opt in action.option_strings
+    )
+
+  @overload
+  def parse_args(
+      self, args: Iterable[str] | None = None, namespace: None = None
+  ) -> argparse.Namespace: ...
+
+  @overload
+  def parse_args(
+      self, args: Iterable[str] | None, namespace: _N
+  ) -> _N: ...
+
+  @overload
+  def parse_args(self, *, namespace: _N) -> _N: ...
+
+  def parse_args(
+      self,
+      args: Iterable[str] | None = None,
+      namespace: _N | None = None,
+  ) -> argparse.Namespace | _N:
+    raw_args = list(sys.argv[1:] if args is None else args)
+    normalized = _normalize_cli_argv(raw_args, self._value_option_strings())
+    if namespace is None:
+      parsed: argparse.Namespace | _N = super().parse_args(normalized)
+    else:
+      parsed = super().parse_args(normalized, namespace)
+
+    subcmd = getattr(parsed, 'subcommands', None)
+    if subcmd is None:
+      self.error('A subcommand must be provided.')
+
+    if subcmd == 'detach':
+      has_all = bool(getattr(parsed, 'all', False))
+      has_dest = getattr(parsed, 'destination', None) is not None
+      if has_all and has_dest:
+        self.error('Cannot specify both a destination and --all.')
+
+      if not has_all and not has_dest:
+        self.error('detach requires a destination or --all.')
+
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
-  parser = argparse.ArgumentParser(
+  parser = _WprsArgumentParser(
       prog='wprs',
+      usage=(
+          '%(prog)s [options] <destination>'
+          ' {attach,detach,run,restart-wprsd,logs} ...\n'
+          '       %(prog)s [options] list\n'
+          '       %(prog)s [options] logs [-f] [-n LINES] <destination>\n'
+          '       %(prog)s [options] detach --all'
+      ),
       description='A launcher/control script for wprsc.',
   )
   parser.add_argument(
@@ -797,32 +1602,76 @@ def build_parser() -> argparse.ArgumentParser:
       default=False,
   )
 
-  parser.add_argument('destination')
+  subparsers = parser.add_subparsers(
+      title='subcommands',
+      dest='subcommands',
+      parser_class=argparse.ArgumentParser,
+  )
 
-  subparsers = parser.add_subparsers(title='subcommands', dest='subcommands')
-  subparsers.add_parser(
+  parser_attach = subparsers.add_parser(
       'attach',
       help='Start wprsc and connect to a remote wprsd session.',
   )
-  subparsers.add_parser(
+  parser_attach.add_argument('destination')
+
+  parser_detach = subparsers.add_parser(
       'detach',
-      help='Stop wprsc. The remote wprsd session will persist.',
+      help=(
+          'Stop wprsc (or all recorded sessions with --all). The remote wprsd'
+          ' session will persist.'
+      ),
+  )
+  parser_detach.add_argument('destination', nargs='?')
+  parser_detach.add_argument(
+      '--all',
+      action='store_true',
+      default=False,
+      help='Detach all recorded local wprs sessions.',
   )
 
   parser_run = subparsers.add_parser(
       'run',
       help='Run a remote application under wprs, attaching if necessary.',
   )
+  parser_run.add_argument('destination')
   parser_run.add_argument('remote_command')
   parser_run.add_argument('argument', nargs='*')
 
-  subparsers.add_parser(
+  parser_restart = subparsers.add_parser(
       'restart-wprsd',
       help=(
           'Restart the remote wprsd, useful if it is stuck or in a bad state.'
           ' This will terminate any remote applications running against wprsd.'
       ),
   )
+  parser_restart.add_argument('destination')
+
+  parser_list = subparsers.add_parser(
+      'list',
+      help='List recorded local wprs sessions and their status.',
+  )
+  parser_list.set_defaults(destination=None)
+
+  parser_logs = subparsers.add_parser(
+      'logs',
+      help='Show logs for a local wprsc session.',
+  )
+  parser_logs.add_argument(
+      '-f',
+      '--follow',
+      action='store_true',
+      default=False,
+      help='Follow log output.',
+  )
+  parser_logs.add_argument(
+      '-n',
+      '--lines',
+      type=_positive_int,
+      default=100,
+      help='Number of recent log lines to show (default: 100).',
+  )
+  parser_logs.add_argument('destination')
+
   return parser
 
 
@@ -832,13 +1681,22 @@ def main(argv: Sequence[str] | None = None) -> int:
   parser = build_parser()
   parsed_args = parser.parse_args(argv)
   _print_stacktrace = parsed_args.debug
+  if parsed_args.subcommands == 'list':
+    return list_sessions()
+  elif parsed_args.subcommands == 'logs':
+    return show_logs(parsed_args)
+
   print(f'Args: {parsed_args}')
   if parsed_args.subcommands == 'attach':
     attach(parsed_args)
     return 0
   elif parsed_args.subcommands == 'detach':
-    detach(parsed_args)
-    return 0
+    if parsed_args.all:
+      return detach_all()
+    else:
+      detach(parsed_args)
+      return 0
+
   elif parsed_args.subcommands == 'run':
     return run(parsed_args)
   elif parsed_args.subcommands == 'restart-wprsd':

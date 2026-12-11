@@ -11,5 +11,5 @@ Rules-Requires-Root: no
 Package: wprs
 Architecture: i386 amd64
 Depends: ${misc:Depends}, ${shlibs:Depends}
-Recommends: python3, python3-psutil, openssh-client, openssh-server
+Recommends: python3, openssh-client, openssh-server
 Description: xpra, but for wayland, and written in rust
