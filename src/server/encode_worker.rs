@@ -46,6 +46,10 @@ use crate::serialization::VideoFrame;
 use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::CopyRect;
+#[cfg(feature = "av1")]
+use crate::serialization::framing::SUBTILE_H;
+#[cfg(feature = "av1")]
+use crate::serialization::framing::SUBTILE_W;
 use crate::serialization::framing::TileRect;
 #[cfg(feature = "av1")]
 use crate::serialization::wayland::ContentType;
@@ -58,6 +62,27 @@ use crate::video::box_downscale_2x_bgra;
 use crate::video::svt_av1::Av1Encoder;
 #[cfg(feature = "av1")]
 use crate::video::svt_av1::Av1EncoderConfig;
+#[cfg(feature = "av1")]
+use crate::video::tracker::VideoRect;
+
+#[cfg(feature = "av1")]
+fn collect_dirty_grid_tiles(rects: &[TileRect]) -> Vec<(u16, u16)> {
+    let mut coords = Vec::new();
+    for &rect in rects {
+        let tx0 = (rect.x as usize) / SUBTILE_W;
+        let ty0 = (rect.y as usize) / SUBTILE_H;
+        let tx1 = ((rect.x + rect.w) as usize).div_ceil(SUBTILE_W);
+        let ty1 = ((rect.y + rect.h) as usize).div_ceil(SUBTILE_H);
+        for ty in ty0..ty1 {
+            for tx in tx0..tx1 {
+                coords.push((tx as u16, ty as u16));
+            }
+        }
+    }
+    coords.sort_unstable();
+    coords.dedup();
+    coords
+}
 
 /// Codec-specific Phase-B payload for an [`EncodeJob`].
 pub(crate) enum EncodeJobKind {
@@ -78,6 +103,7 @@ pub(crate) enum EncodeJobKind {
     Video {
         client: ClientId,
         color_space: VideoColorSpace,
+        dst_rect: VideoRect,
         encoded_width: u32,
         encoded_height: u32,
         fps_num: u32,
@@ -108,13 +134,16 @@ pub(crate) struct EncodeJob {
 #[cfg(feature = "av1")]
 pub(crate) enum EncodeJobOutcome {
     Tiles {
+        is_hybrid_frame: bool,
         dirty_pixels: u64,
         photo_pixels: u64,
+        dirty_photo_tiles: Vec<(u16, u16)>,
         had_copy_rects: bool,
         has_translucent_alpha: bool,
         content_type: ContentType,
     },
     Video {
+        dst_rect: VideoRect,
         encoder: Option<Av1Encoder>,
         encode_duration: Duration,
         failed: bool,
@@ -172,6 +201,15 @@ fn run_encode_job(
             tiles_tx,
         } => {
             let is_incremental = prepared.is_incremental();
+            #[cfg(feature = "av1")]
+            let is_hybrid_frame = tier0_mode.is_some();
+            #[cfg(feature = "av1")]
+            let video_content_dirty_tiles = if is_hybrid_frame && content_type == ContentType::Video
+            {
+                collect_dirty_grid_tiles(prepared.tile_rects())
+            } else {
+                Vec::new()
+            };
             let stats = filtering::encode_prepared_frame_with_stats(
                 prepared,
                 &mut job.synced.shadow,
@@ -182,6 +220,14 @@ fn run_encode_job(
                 track_lossy,
             );
             let encode_done_at = Instant::now();
+            #[cfg(feature = "av1")]
+            let dirty_photo_tiles = if !is_hybrid_frame || stats.disconnected {
+                Vec::new()
+            } else if content_type == ContentType::Video && !stats.has_translucent_alpha {
+                video_content_dirty_tiles
+            } else {
+                stats.dirty_photo_tiles
+            };
 
             if !is_incremental {
                 job.synced.degraded_quads.clear();
@@ -217,8 +263,10 @@ fn run_encode_job(
                 synced: job.synced,
                 #[cfg(feature = "av1")]
                 outcome: EncodeJobOutcome::Tiles {
+                    is_hybrid_frame,
                     dirty_pixels: stats.dirty_pixels,
                     photo_pixels: stats.photo_pixels,
+                    dirty_photo_tiles,
                     had_copy_rects,
                     has_translucent_alpha: stats.has_translucent_alpha,
                     content_type,
@@ -229,6 +277,7 @@ fn run_encode_job(
         EncodeJobKind::Video {
             client,
             color_space,
+            dst_rect,
             encoded_width,
             encoded_height,
             fps_num,
@@ -264,19 +313,31 @@ fn run_encode_job(
                     let metadata = job.synced.metadata;
                     let raw = job.synced.shadow.pixels();
                     let stride = metadata.stride as usize;
-                    let pkt_res = if encoded_width == width && encoded_height == height {
-                        enc.encode_bgra(raw, stride, force_keyframe, target_bitrate_kbps)
-                    } else {
-                        let (dw, dh) =
-                            box_downscale_2x_bgra(raw, stride, width, height, downscale_scratch);
-                        assert_eq!((dw, dh), (encoded_width, encoded_height));
-                        enc.encode_bgra(
-                            downscale_scratch,
-                            (encoded_width as usize) * 4,
-                            force_keyframe,
-                            target_bitrate_kbps,
-                        )
-                    };
+                    assert!(
+                        dst_rect.fits_within(width, height),
+                        "AV1 video dst_rect {dst_rect:?} exceeds surface {width}x{height}."
+                    );
+                    let offset = (dst_rect.y as usize) * stride + (dst_rect.x as usize) * 4;
+                    let sub_raw = &raw[offset..];
+                    let pkt_res =
+                        if encoded_width == dst_rect.width && encoded_height == dst_rect.height {
+                            enc.encode_bgra(sub_raw, stride, force_keyframe, target_bitrate_kbps)
+                        } else {
+                            let (dw, dh) = box_downscale_2x_bgra(
+                                sub_raw,
+                                stride,
+                                dst_rect.width,
+                                dst_rect.height,
+                                downscale_scratch,
+                            );
+                            assert_eq!((dw, dh), (encoded_width, encoded_height));
+                            enc.encode_bgra(
+                                downscale_scratch,
+                                (encoded_width as usize) * 4,
+                                force_keyframe,
+                                target_bitrate_kbps,
+                            )
+                        };
                     match pkt_res {
                         Ok(pkt) => {
                             let frame = VideoFrame {
@@ -286,6 +347,10 @@ fn run_encode_job(
                                 metadata,
                                 codec: VideoCodec::Av1,
                                 color_space,
+                                dst_x: dst_rect.x,
+                                dst_y: dst_rect.y,
+                                dst_width: dst_rect.width,
+                                dst_height: dst_rect.height,
                                 encoded_width,
                                 encoded_height,
                                 is_keyframe: pkt.is_keyframe,
@@ -317,7 +382,28 @@ fn run_encode_job(
 
             let encode_done_at = Instant::now();
             let encode_duration = encode_done_at.saturating_duration_since(encode_started_at);
-            job.synced.degraded_quads.clear();
+            if dst_rect.is_full_surface(width, height) {
+                job.synced.degraded_quads.clear();
+            } else if !job.synced.degraded_quads.is_empty() {
+                let tx0 = (dst_rect.x as usize) / SUBTILE_W;
+                let ty0 = (dst_rect.y as usize) / SUBTILE_H;
+                let tx1 = ((dst_rect.x + dst_rect.width) as usize).div_ceil(SUBTILE_W);
+                let ty1 = ((dst_rect.y + dst_rect.height) as usize).div_ceil(SUBTILE_H);
+                for ty in ty0..ty1 {
+                    let y = (ty * SUBTILE_H) as u32;
+                    let h = (height - y).min(SUBTILE_H as u32);
+                    for tx in tx0..tx1 {
+                        let x = (tx * SUBTILE_W) as u32;
+                        let w = (width - x).min(SUBTILE_W as u32);
+                        job.synced.degraded_quads.apply_tile_mask(
+                            width,
+                            height,
+                            TileRect { x, y, w, h },
+                            0,
+                        );
+                    }
+                }
+            }
 
             EncodeJobDone {
                 surface_id: job.surface_id,
@@ -329,6 +415,7 @@ fn run_encode_job(
                 tile_cache: job.tile_cache,
                 synced: job.synced,
                 outcome: EncodeJobOutcome::Video {
+                    dst_rect,
                     encoder: returned_encoder,
                     encode_duration,
                     failed,

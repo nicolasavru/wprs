@@ -239,6 +239,10 @@ impl VideoDecoderMap {
         client = video_frame.client.0,
         surface = video_frame.surface.0,
         frame_seq = video_frame.frame_seq,
+        dst_x = video_frame.dst_x,
+        dst_y = video_frame.dst_y,
+        dst_w = video_frame.dst_width,
+        dst_h = video_frame.dst_height,
         encoded_w = video_frame.encoded_width,
         encoded_h = video_frame.encoded_height,
         payload_len = video_frame.payload.len(),
@@ -258,8 +262,8 @@ fn decode_video_frame(
         surface: video_frame.surface,
     };
     let metadata = video_frame.metadata;
-    let display_w = metadata.width as u32;
-    let display_h = metadata.height as u32;
+    let dst_rect = video_frame.dst_rect();
+    let is_full = video_frame.is_full_surface();
 
     let mut buffer = match prev_buffer {
         Some(mut buffer) if buffer.metadata == metadata => {
@@ -267,60 +271,86 @@ fn decode_video_frame(
             buffer
         },
         other => {
+            if !is_full {
+                let prev_meta = other.as_ref().map(|b| b.metadata);
+                drop(other);
+                bail!(
+                    "received sub-rect video update without a matching buffer ({prev_meta:?} -> {metadata:?})",
+                );
+            }
             drop(other);
             RemoteBuffer::new(metadata, pool).location(loc!())?
         },
     };
 
-    let (canvas, canvas_stride) = buffer
-        .canvas(None, &[], pool, decompressor)
-        .location(loc!())?;
-
-    let decode_res = match video_frame.codec {
-        VideoCodec::Av1 => {
-            let needs_new = video_decoders
-                .decoders
-                .get(&key)
-                .is_none_or(|&(ew, eh, _)| {
-                    ew != video_frame.encoded_width || eh != video_frame.encoded_height
-                });
-            if needs_new {
-                let n_threads = default_worker_count().get().min(4) as u32;
-                let decoder = Av1Decoder::new(n_threads).location(loc!())?;
-                video_decoders.decoders.insert(
-                    key,
-                    (
-                        video_frame.encoded_width,
-                        video_frame.encoded_height,
-                        decoder,
-                    ),
-                );
-            }
-            let (_, _, decoder) = video_decoders
-                .decoders
-                .get_mut(&key)
-                .expect("video decoder inserted above");
-            decoder.decode_to_bgra(
-                &video_frame.payload,
-                video_frame.encoded_width,
-                video_frame.encoded_height,
-                video_frame.color_space,
-                canvas,
-                canvas_stride,
-                display_w,
-                display_h,
-            )
-        },
+    let decode_into = |dst_full: &mut [u8],
+                       dst_stride: usize,
+                       video_decoders: &mut VideoDecoderMap|
+     -> Result<()> {
+        let offset = (dst_rect.y as usize) * dst_stride + (dst_rect.x as usize) * 4;
+        let decode_res = match video_frame.codec {
+            VideoCodec::Av1 => {
+                let needs_new = video_decoders
+                    .decoders
+                    .get(&key)
+                    .is_none_or(|&(ew, eh, _)| {
+                        ew != video_frame.encoded_width || eh != video_frame.encoded_height
+                    });
+                if needs_new {
+                    let n_threads = default_worker_count().get().min(4) as u32;
+                    let decoder = Av1Decoder::new(n_threads).location(loc!())?;
+                    video_decoders.decoders.insert(
+                        key,
+                        (
+                            video_frame.encoded_width,
+                            video_frame.encoded_height,
+                            decoder,
+                        ),
+                    );
+                }
+                let (_, _, decoder) = video_decoders
+                    .decoders
+                    .get_mut(&key)
+                    .expect("video decoder inserted above");
+                decoder.decode_to_bgra(
+                    &video_frame.payload,
+                    video_frame.encoded_width,
+                    video_frame.encoded_height,
+                    video_frame.color_space,
+                    &mut dst_full[offset..],
+                    dst_stride,
+                    dst_rect.w,
+                    dst_rect.h,
+                )
+            },
+        };
+        if let Err(err) = decode_res {
+            video_decoders.decoders.remove(&key);
+            return Err(err).location(loc!());
+        }
+        Ok(())
     };
-    if let Err(err) = decode_res {
-        video_decoders.decoders.remove(&key);
-        return Err(err).location(loc!());
-    }
 
-    Ok(DecodedFrame {
-        buffer,
-        damage: DecodedDamage::full(),
-    })
+    if is_full {
+        let (canvas, canvas_stride) = buffer
+            .canvas(None, &[], pool, decompressor)
+            .location(loc!())?;
+        decode_into(canvas, canvas_stride, video_decoders)?;
+        Ok(DecodedFrame {
+            buffer,
+            damage: DecodedDamage::full(),
+        })
+    } else {
+        let rects = [dst_rect];
+        let (canvas, canvas_stride) = buffer
+            .canvas(Some(&rects), &[], pool, decompressor)
+            .location(loc!())?;
+        decode_into(canvas, canvas_stride, video_decoders)?;
+        Ok(DecodedFrame {
+            buffer,
+            damage: DecodedDamage::from_incremental(&[], &rects),
+        })
+    }
 }
 
 #[cfg(not(feature = "av1"))]

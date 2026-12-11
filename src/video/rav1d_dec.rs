@@ -136,6 +136,9 @@ impl Av1Decoder {
         if payload.is_empty() {
             bail!("Empty AV1 frame payload.");
         }
+        if display_w == 0 || display_h == 0 {
+            bail!("Invalid destination dimensions: {display_w}x{display_h}.");
+        }
         let dst_row_bytes = (display_w as usize) * 4;
         if dst_stride < dst_row_bytes {
             bail!("Destination BGRA stride {dst_stride} < display_w * 4 ({dst_row_bytes}).");
@@ -182,15 +185,38 @@ impl Av1Decoder {
         };
 
         if expected_encoded_w == display_w && expected_encoded_h == display_h {
-            yuv::yuv420_to_bgra(
-                &planar,
-                dst_bgra,
-                dst_stride as u32,
-                range,
-                YuvStandardMatrix::Bt709,
-            )
-            .map_err(|err| anyhow!("I420 -> BGRA conversion failed: {err}"))
-            .location(loc!())?;
+            if dst_bgra.len() >= (display_h as usize) * dst_stride {
+                yuv::yuv420_to_bgra(
+                    &planar,
+                    dst_bgra,
+                    dst_stride as u32,
+                    range,
+                    YuvStandardMatrix::Bt709,
+                )
+                .map_err(|err| anyhow!("I420 -> BGRA conversion failed: {err}"))
+                .location(loc!())?;
+            } else {
+                // Tight bottom-right sub-rect slice (`(h - 1) * stride + row_bytes < h * stride`):
+                // convert into tightly packed scratch and copy row-by-row so `yuv` never
+                // rejects or overreads trailing stride padding on the last row.
+                let scratch_len = dst_row_bytes * (display_h as usize);
+                self.upscale_scratch.resize(scratch_len, 0);
+                yuv::yuv420_to_bgra(
+                    &planar,
+                    &mut self.upscale_scratch,
+                    dst_row_bytes as u32,
+                    range,
+                    YuvStandardMatrix::Bt709,
+                )
+                .map_err(|err| anyhow!("I420 -> BGRA sub-rect conversion failed: {err}"))
+                .location(loc!())?;
+                for y in 0..display_h as usize {
+                    let src_off = y * dst_row_bytes;
+                    let dst_off = y * dst_stride;
+                    dst_bgra[dst_off..dst_off + dst_row_bytes]
+                        .copy_from_slice(&self.upscale_scratch[src_off..src_off + dst_row_bytes]);
+                }
+            }
         } else {
             let enc_stride = (expected_encoded_w as usize) * 4;
             let scratch_len = enc_stride * (expected_encoded_h as usize);

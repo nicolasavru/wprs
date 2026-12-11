@@ -58,6 +58,8 @@ use crate::filtering::scroll::FrameHints;
 use crate::filtering::scroll::LastCopyRects;
 use crate::filtering::tile_cache::ColdSubQuads;
 use crate::filtering::tile_cache::ColdTileOutcome;
+use crate::filtering::tile_cache::LOSSY_MASK_FULL;
+use crate::filtering::tile_cache::LOSSY_MASK_SPLIT;
 use crate::filtering::tile_cache::ServerTileCache;
 use crate::filtering::tile_cache::SlotScans;
 use crate::filtering::tile_cache::SyncColdOutcomes;
@@ -68,6 +70,8 @@ use crate::filtering::tile_cache::extract_region_lossy_mask;
 use crate::filtering::tile_cache::pack_put_result;
 use crate::filtering::tile_cache::payload_lossless_promotion_mask;
 use crate::filtering::tile_cache::payload_lossy_mask;
+use crate::filtering::tile_cache::quadrant_region;
+use crate::filtering::tile_cache::region_promote_bit;
 use crate::filtering::tile_hash;
 use crate::filtering::tile_hash::RectScanMeta;
 use crate::filtering::view::DisjointImageMut;
@@ -2169,6 +2173,13 @@ pub struct EncodeFrameStats {
     /// pair per streamed tile indicating which quadrants carried sub-Tier-0 JPEG
     /// payloads (`LOSSY_MASK_*`) vs. sharp/lossless (`0`). Empty otherwise.
     pub tile_lossy_masks: Vec<(TileRect, u8)>,
+    /// Deduplicated `128x128` grid coordinates `(tx, ty)` of dirty tiles or
+    /// quadrants encoded as opaque non-`TextSafe` `LeafPayload::Jpeg` photo
+    /// payloads (empty in `Lossless` mode or on stream disconnect).
+    pub dirty_photo_tiles: Vec<(u16, u16)>,
+    /// Whether the tile stream disconnected mid-frame, causing `ServerTileCache`
+    /// to call `reset_for_peer()` instead of committing `cache_plan`.
+    pub disconnected: bool,
 }
 #[inline(always)]
 fn alpha_channel_is_translucent(alpha: &AlphaChannel) -> bool {
@@ -2210,6 +2221,74 @@ fn tile_video_stats(rect: TileRect, tile: &CompressedTile, has_alpha: bool) -> (
         TilePayload::CacheHit(_) => (area, 0, false),
     }
 }
+
+#[inline(always)]
+fn tile_opaque_photo_mask(rect: TileRect, payload: &TilePayload, has_alpha: bool) -> u8 {
+    match payload {
+        TilePayload::Leaf(LeafPayload::Jpeg { alpha, .. }) => {
+            if !has_alpha || !alpha_channel_is_translucent(alpha) {
+                LOSSY_MASK_FULL
+            } else {
+                0
+            }
+        },
+        TilePayload::Split(subs) => {
+            let mut mask = 0u8;
+            for sub in subs {
+                if let LeafPayload::Jpeg { alpha, .. } = &sub.payload
+                    && (!has_alpha || !alpha_channel_is_translucent(alpha))
+                {
+                    mask |= region_promote_bit(quadrant_region(rect, sub.rect));
+                }
+            }
+            if mask != 0 {
+                mask | LOSSY_MASK_SPLIT
+            } else {
+                0
+            }
+        },
+        TilePayload::Leaf(
+            LeafPayload::Solid(_) | LeafPayload::Palette { .. } | LeafPayload::AosZstd { .. },
+        )
+        | TilePayload::CacheHit(_) => 0,
+    }
+}
+
+fn push_grid_coords_for_rect(rect: TileRect, out: &mut Vec<(u16, u16)>) {
+    let tx0 = (rect.x as usize) / SUBTILE_W;
+    let ty0 = (rect.y as usize) / SUBTILE_H;
+    let tx1 = ((rect.x + rect.w) as usize).div_ceil(SUBTILE_W);
+    let ty1 = ((rect.y + rect.h) as usize).div_ceil(SUBTILE_H);
+    for ty in ty0..ty1 {
+        for tx in tx0..tx1 {
+            out.push((tx as u16, ty as u16));
+        }
+    }
+}
+
+fn collect_dirty_photo_tiles(tiles: &[TileRect], photo_masks: &[AtomicU8]) -> Vec<(u16, u16)> {
+    let mut coords = Vec::new();
+    for (&rect, raw_mask) in tiles.iter().zip(photo_masks.iter()) {
+        let mask = raw_mask.load(Ordering::Relaxed);
+        if mask == 0 {
+            continue;
+        }
+        if (mask & LOSSY_MASK_SPLIT) != 0 {
+            let (quads, n_quads) = tile_quadrants(rect);
+            for &qrect in &quads[..n_quads] {
+                let bit = region_promote_bit(quadrant_region(rect, qrect));
+                if (mask & bit) != 0 {
+                    push_grid_coords_for_rect(qrect, &mut coords);
+                }
+            }
+        } else if (mask & LOSSY_MASK_FULL) != 0 {
+            push_grid_coords_for_rect(rect, &mut coords);
+        }
+    }
+    coords.sort_unstable();
+    coords.dedup();
+    coords
+}
 /// Maximum dirty tiles bucketed on the stack for Phase B home queues before
 /// spilling to heap (`512` covers 4K full-quadrant cropped frames with zero
 /// heap allocation).
@@ -2234,6 +2313,7 @@ fn run_phase_b_exact_affinity(
     metas: Option<&[TileEncodeMeta]>,
     put_results: &[AtomicU64],
     lossy_masks: &[AtomicU8],
+    photo_masks: &[AtomicU8],
     wire_bytes_total: &AtomicU64,
     dirty_pixels_total: &AtomicU64,
     photo_pixels_total: &AtomicU64,
@@ -2346,6 +2426,12 @@ fn run_phase_b_exact_affinity(
             local_dirty_pixels += dirty_px;
             local_photo_pixels += photo_px;
             local_translucent |= translucent;
+            if !photo_masks.is_empty() {
+                let photo_mask = tile_opaque_photo_mask(rect, &tile.payload, has_alpha);
+                if photo_mask != 0 {
+                    photo_masks[tile_idx].store(photo_mask, Ordering::Relaxed);
+                }
+            }
             if tiles_tx.send(tile).is_err() {
                 disconnected.store(true, Ordering::Relaxed);
                 break;
@@ -2405,6 +2491,11 @@ fn encode_prepared_frame_inner(
     } else {
         Vec::new()
     };
+    let photo_masks: Vec<AtomicU8> = if matches!(mode, CompressionMode::Hybrid { .. }) {
+        (0..n_tiles).map(|_| AtomicU8::new(0)).collect()
+    } else {
+        Vec::new()
+    };
     let wire_bytes_total = AtomicU64::new(0);
     let dirty_pixels_total = AtomicU64::new(0);
     let photo_pixels_total = AtomicU64::new(0);
@@ -2432,6 +2523,7 @@ fn encode_prepared_frame_inner(
                 metas,
                 &put_results,
                 &lossy_masks,
+                &photo_masks,
                 &wire_bytes_total,
                 &dirty_pixels_total,
                 &photo_pixels_total,
@@ -2476,6 +2568,12 @@ fn encode_prepared_frame_inner(
                     local_dirty_pixels += dirty_px;
                     local_photo_pixels += photo_px;
                     local_translucent |= translucent;
+                    if !photo_masks.is_empty() {
+                        let photo_mask = tile_opaque_photo_mask(rect, &tile.payload, has_alpha);
+                        if photo_mask != 0 {
+                            photo_masks[tile_idx].store(photo_mask, Ordering::Relaxed);
+                        }
+                    }
                     if tiles_tx.send(tile).is_err() {
                         disconnected.store(true, Ordering::Relaxed);
                         break;
@@ -2548,6 +2646,12 @@ fn encode_prepared_frame_inner(
         }
     }
 
+    let dirty_photo_tiles = if !photo_masks.is_empty() && !was_disconnected {
+        collect_dirty_photo_tiles(tiles_slice, &photo_masks)
+    } else {
+        Vec::new()
+    };
+
     let tiles = match prepared.cache_plan {
         Some(plan) => plan.tile_rects,
         None => prepared.uncached_tiles,
@@ -2558,6 +2662,8 @@ fn encode_prepared_frame_inner(
         photo_pixels: photo_pixels_total.into_inner(),
         has_translucent_alpha: translucent_seen.into_inner(),
         tile_lossy_masks,
+        dirty_photo_tiles,
+        disconnected: was_disconnected,
     };
     (tiles, stats)
 }

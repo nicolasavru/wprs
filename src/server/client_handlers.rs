@@ -146,6 +146,8 @@ use crate::server::smithay_handlers::ScanDamage;
 use crate::server::smithay_handlers::get_surface_z_order;
 use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::touch::ServerTouchState;
+#[cfg(feature = "av1")]
+use crate::video::tracker::PendingVideoRefresh;
 
 fn committed_wl_buffer(surface_data: &SurfaceData) -> Option<WlBuffer> {
     if let Some(SmithayBufferAssignment::NewBuffer(buffer)) = &surface_data
@@ -1882,7 +1884,7 @@ impl WprsServerState {
         if !self.is_connected() || !self.can_start_encode() {
             return;
         }
-        let (synced_meta, needs_refresh) = {
+        let (synced_meta, pending_refresh) = {
             let session = self.session_ref();
             if session.session_locked
                 || session.is_surface_paused(surface_id)
@@ -1896,18 +1898,14 @@ impl WprsServerState {
             let Some(surface_state) = session.surfaces.get(&surface_id) else {
                 return;
             };
-            if !surface_state.video_tracker.is_active()
-                && !surface_state.video_tracker.needs_full_speshka_refresh()
-            {
+            let pending_refresh = surface_state.video_tracker.pending_video_refresh();
+            if !surface_state.video_tracker.is_active() && pending_refresh.is_none() {
                 return;
             }
             let Some(synced) = surface_state.synced_buffer.as_ref() else {
                 return;
             };
-            (
-                synced.metadata,
-                surface_state.video_tracker.needs_full_speshka_refresh(),
-            )
+            (synced.metadata, pending_refresh)
         };
 
         let Ok((_, _, surface)) = self.object_client_surface_from_id(&surface_id) else {
@@ -1978,9 +1976,9 @@ impl WprsServerState {
         // Exit AV1 mode and tear down the per-surface encoder immediately to
         // reclaim its memory/threads before sending the native-res lossless refresh.
         self.session_mut().clear_surface_video_state(surface_id);
-        if !needs_refresh {
+        let Some(pending_refresh) = pending_refresh else {
             return;
-        }
+        };
         let Some(mut synced) = self
             .session_mut()
             .surfaces
@@ -1997,15 +1995,45 @@ impl WprsServerState {
             .tile_cache
             .as_mut()
             .expect("tile_cache must be owned before video lossless refresh");
-        let (header, prepared) = filtering::prepare_shadow_full_frame(
-            &mut synced.shadow,
-            surface_state_to_send.client,
-            surface_id,
-            synced.metadata,
-            CompressionMode::Lossless,
-            Some(tile_cache),
-            compressor,
-        );
+        let width_u32 = synced.metadata.width as u32;
+        let height_u32 = synced.metadata.height as u32;
+        let (header, prepared, damage) = match pending_refresh {
+            PendingVideoRefresh::SubRect(rect)
+                if !rect.is_full_surface(width_u32, height_u32)
+                    && rect.fits_within(width_u32, height_u32) =>
+            {
+                let (header, prepared) = filtering::prepare_shadow_region_frame(
+                    &mut synced.shadow,
+                    surface_state_to_send.client,
+                    surface_id,
+                    synced.metadata,
+                    rect.to_tile_rect(),
+                    CompressionMode::Lossless,
+                    Some(tile_cache),
+                    compressor,
+                );
+                let damage = (header.tile_rects.len() < constants::SENT_DAMAGE_LIMIT).then(|| {
+                    header
+                        .tile_rects
+                        .iter()
+                        .map(|r| WprsRectangle::new(r.x as i32, r.y as i32, r.w as i32, r.h as i32))
+                        .collect()
+                });
+                (header, prepared, damage)
+            },
+            PendingVideoRefresh::FullSurface | PendingVideoRefresh::SubRect(_) => {
+                let (header, prepared) = filtering::prepare_shadow_full_frame(
+                    &mut synced.shadow,
+                    surface_state_to_send.client,
+                    surface_id,
+                    synced.metadata,
+                    CompressionMode::Lossless,
+                    Some(tile_cache),
+                    compressor,
+                );
+                (header, prepared, None)
+            },
+        };
         let metadata = synced.metadata;
         self.dispatch_prepared_frame(
             header,
@@ -2019,7 +2047,7 @@ impl WprsServerState {
 
         surface_state_to_send.buffer = Some(BufferAssignment::New(metadata));
         surface_state_to_send.buffer_delta = None;
-        surface_state_to_send.damage = None;
+        surface_state_to_send.damage = damage;
         let client_surface = surface_state_to_send.client_surface();
         self.serializer
             .writer()

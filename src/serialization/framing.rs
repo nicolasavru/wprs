@@ -2540,7 +2540,7 @@ impl CompressedTileStream {
 }
 
 /// Fixed big-endian byte length of a [`VideoFrame`] wire header.
-pub const VIDEO_FRAME_HEADER_LEN: usize = 52;
+pub const VIDEO_FRAME_HEADER_LEN: usize = 68;
 
 /// Maximum accepted [`VideoFrame`] encoded bitstream payload size (`16 MiB`).
 pub const MAX_VIDEO_FRAME_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -2567,6 +2567,14 @@ pub struct VideoFrame {
     pub metadata: BufferMetadata,
     pub codec: VideoCodec,
     pub color_space: VideoColorSpace,
+    /// Destination sub-rectangle origin X in native display buffer pixels.
+    pub dst_x: u32,
+    /// Destination sub-rectangle origin Y in native display buffer pixels.
+    pub dst_y: u32,
+    /// Destination sub-rectangle width in native display buffer pixels.
+    pub dst_width: u32,
+    /// Destination sub-rectangle height in native display buffer pixels.
+    pub dst_height: u32,
     pub encoded_width: u32,
     pub encoded_height: u32,
     pub is_keyframe: bool,
@@ -2583,6 +2591,10 @@ impl fmt::Debug for VideoFrame {
             .field("metadata", &self.metadata)
             .field("codec", &self.codec)
             .field("color_space", &self.color_space)
+            .field("dst_x", &self.dst_x)
+            .field("dst_y", &self.dst_y)
+            .field("dst_width", &self.dst_width)
+            .field("dst_height", &self.dst_height)
             .field("encoded_width", &self.encoded_width)
             .field("encoded_height", &self.encoded_height)
             .field("is_keyframe", &self.is_keyframe)
@@ -2592,13 +2604,32 @@ impl fmt::Debug for VideoFrame {
 }
 
 impl VideoFrame {
-    fn validate_encoded_and_payload(
+    #[allow(clippy::too_many_arguments)]
+    fn validate_dst_encoded_and_payload(
         display_w: u32,
         display_h: u32,
+        dst_x: u32,
+        dst_y: u32,
+        dst_width: u32,
+        dst_height: u32,
         encoded_width: u32,
         encoded_height: u32,
         payload_len: usize,
     ) -> Result<()> {
+        if dst_width == 0 || dst_height == 0 {
+            bail!("Invalid VideoFrame destination dimensions: {dst_width}x{dst_height}.");
+        }
+        if !dst_x
+            .checked_add(dst_width)
+            .is_some_and(|x2| x2 <= display_w)
+            || !dst_y
+                .checked_add(dst_height)
+                .is_some_and(|y2| y2 <= display_h)
+        {
+            bail!(
+                "VideoFrame destination rect ({dst_x}, {dst_y})+{dst_width}x{dst_height} exceeds display dimensions {display_w}x{display_h}."
+            );
+        }
         if encoded_width == 0
             || encoded_height == 0
             || encoded_width > MAX_VIDEO_ENCODED_WIDTH
@@ -2612,9 +2643,9 @@ impl VideoFrame {
                 "VideoFrame encoded pixel count {encoded_pixels} exceeds limit {MAX_VIDEO_ENCODED_PIXELS}."
             );
         }
-        if encoded_width > display_w || encoded_height > display_h {
+        if encoded_width > dst_width || encoded_height > dst_height {
             bail!(
-                "VideoFrame encoded dimensions {encoded_width}x{encoded_height} exceed display dimensions {display_w}x{display_h}."
+                "VideoFrame encoded dimensions {encoded_width}x{encoded_height} exceed destination dimensions {dst_width}x{dst_height}."
             );
         }
         if payload_len == 0 || payload_len > MAX_VIDEO_FRAME_PAYLOAD_BYTES {
@@ -2625,12 +2656,38 @@ impl VideoFrame {
         Ok(())
     }
 
+    /// Returns the destination rectangle in native display buffer coordinates.
+    #[inline]
+    pub const fn dst_rect(&self) -> TileRect {
+        TileRect {
+            x: self.dst_x,
+            y: self.dst_y,
+            w: self.dst_width,
+            h: self.dst_height,
+        }
+    }
+
+    /// Returns `true` when this video frame covers the entire display surface.
+    #[inline]
+    pub const fn is_full_surface(&self) -> bool {
+        self.metadata.width > 0
+            && self.metadata.height > 0
+            && self.dst_x == 0
+            && self.dst_y == 0
+            && self.dst_width == self.metadata.width as u32
+            && self.dst_height == self.metadata.height as u32
+    }
+
     /// Validates all header dimensions, metadata bounds, and payload size.
     pub fn validate(&self) -> Result<()> {
         self.metadata.validate().location(loc!())?;
-        Self::validate_encoded_and_payload(
+        Self::validate_dst_encoded_and_payload(
             self.metadata.width as u32,
             self.metadata.height as u32,
+            self.dst_x,
+            self.dst_y,
+            self.dst_width,
+            self.dst_height,
             self.encoded_width,
             self.encoded_height,
             self.payload.len(),
@@ -2666,6 +2723,10 @@ impl Framed for VideoFrame {
             cur.put_u8(self.codec.into());
             cur.put_u8(self.color_space.into());
             cur.put_u8(flags);
+            cur.put_u32(self.dst_x);
+            cur.put_u32(self.dst_y);
+            cur.put_u32(self.dst_width);
+            cur.put_u32(self.dst_height);
             cur.put_u32(self.encoded_width);
             cur.put_u32(self.encoded_height);
             cur.put_u32(payload_len);
@@ -2684,12 +2745,20 @@ impl Framed for VideoFrame {
             if (flags & !VIDEO_FRAME_FLAG_KEYFRAME) != 0 {
                 bail!("Invalid VideoFrame flags byte: 0x{flags:02x}.");
             }
+            let dst_x = cur.get_u32();
+            let dst_y = cur.get_u32();
+            let dst_width = cur.get_u32();
+            let dst_height = cur.get_u32();
             let encoded_width = cur.get_u32();
             let encoded_height = cur.get_u32();
             let payload_len = cur.get_u32() as usize;
-            Self::validate_encoded_and_payload(
+            Self::validate_dst_encoded_and_payload(
                 prefix.metadata.width as u32,
                 prefix.metadata.height as u32,
+                dst_x,
+                dst_y,
+                dst_width,
+                dst_height,
                 encoded_width,
                 encoded_height,
                 payload_len,
@@ -2703,6 +2772,10 @@ impl Framed for VideoFrame {
                     metadata: prefix.metadata,
                     codec,
                     color_space,
+                    dst_x,
+                    dst_y,
+                    dst_width,
+                    dst_height,
                     encoded_width,
                     encoded_height,
                     is_keyframe: (flags & VIDEO_FRAME_FLAG_KEYFRAME) != 0,

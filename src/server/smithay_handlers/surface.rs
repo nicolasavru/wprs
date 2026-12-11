@@ -107,6 +107,46 @@ use crate::video;
 use crate::video::VideoSnapshotStats;
 #[cfg(feature = "av1")]
 use crate::video::tracker::ActiveVideoDecision;
+#[cfg(feature = "av1")]
+use crate::video::tracker::ActiveVideoRegion;
+#[cfg(feature = "av1")]
+use crate::video::tracker::PendingVideoRefresh;
+#[cfg(feature = "av1")]
+use crate::video::tracker::VideoRect;
+
+#[cfg(feature = "av1")]
+fn damage_contained_in_video_rect(
+    scan_damage: ScanDamage<'_>,
+    surface_state: &SurfaceState,
+    metadata: BufferMetadata,
+    rect: VideoRect,
+) -> bool {
+    match scan_damage {
+        ScanDamage::Full | ScanDamage::Raw([]) | ScanDamage::BufferRects([]) => false,
+        ScanDamage::Raw(raw) => {
+            let rects = compositor_utils::damage_to_buffer_rects(
+                raw,
+                surface_state.buffer_scale,
+                surface_state
+                    .buffer_transform
+                    .unwrap_or(Transform::Normal)
+                    .into_smithay(),
+                surface_state.viewport_state.as_ref(),
+                Some((metadata.width, metadata.height)),
+            );
+            !rects.is_empty()
+                && rects
+                    .iter()
+                    .all(|r| rect.contains_i32_rect(r.loc.x, r.loc.y, r.size.w, r.size.h))
+        },
+        ScanDamage::BufferRects(rects) => {
+            !rects.is_empty()
+                && rects
+                    .iter()
+                    .all(|r| rect.contains_i32_rect(r.loc.x, r.loc.y, r.size.w, r.size.h))
+        },
+    }
+}
 
 impl CompositorHandler for WprsServerState {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -404,6 +444,7 @@ pub fn set_blur_region(surface_data: &SurfaceData, surface_state: &mut SurfaceSt
     };
 }
 
+#[derive(Copy, Clone)]
 pub(crate) enum ScanDamage<'a> {
     Full,
     Raw(&'a [Damage]),
@@ -534,6 +575,7 @@ impl WprsServerState {
         client: ClientId,
         surface_id: WlSurfaceId,
         synced: SyncedSurfaceBuffer,
+        dst_rect: VideoRect,
         encoded_width: u32,
         encoded_height: u32,
         target_bitrate_kbps: u32,
@@ -548,8 +590,8 @@ impl WprsServerState {
             let fps_num = session.link_estimator.target_framerate_hz().max(1);
             (conn_id, frame_seq, encoder, fps_num)
         };
-        let uncompressed_size = (synced.metadata.width as usize)
-            .saturating_mul(synced.metadata.height as usize)
+        let uncompressed_size = (dst_rect.width as usize)
+            .saturating_mul(dst_rect.height as usize)
             .saturating_mul(3);
 
         let (video_tx, video_rx) = crossbeam_channel::bounded(1);
@@ -595,6 +637,7 @@ impl WprsServerState {
                 kind: EncodeJobKind::Video {
                     client,
                     color_space: VideoColorSpace::Bt709Full,
+                    dst_rect,
                     encoded_width,
                     encoded_height,
                     fps_num,
@@ -626,6 +669,8 @@ impl WprsServerState {
                 synced: SyncedSurfaceBuffer,
                 metadata: BufferMetadata,
                 snapshot: filtering::IncrementalSnapshot,
+                #[cfg(feature = "av1")]
+                outside_subrect: Option<VideoRect>,
             },
             Full {
                 synced: SyncedSurfaceBuffer,
@@ -636,6 +681,7 @@ impl WprsServerState {
             Video {
                 synced: SyncedSurfaceBuffer,
                 metadata: BufferMetadata,
+                region: ActiveVideoRegion,
                 stats: VideoSnapshotStats,
             },
         }
@@ -655,35 +701,38 @@ impl WprsServerState {
                 .link_estimator
                 .video_link_snapshot(session.frame_backpressure.in_flight_count())
         };
-        let (prev_synced, pending_hint) = self.session_mut().take_buffer_encode_inputs(surface_id);
+        #[cfg_attr(not(feature = "av1"), allow(unused_mut))]
+        let (mut prev_synced, pending_hint) =
+            self.session_mut().take_buffer_encode_inputs(surface_id);
         let compression_mode = encode_params.mode;
 
         #[cfg(feature = "av1")]
-        let video_active_candidate = {
+        let video_active_region = {
             let has_scroll_hint =
                 pending_hint.is_some_and(|h| h.delta_logical.0 != 0.0 || h.delta_logical.1 != 0.0);
             let session = self.session_ref();
             let is_hybrid = matches!(session.compression_mode, CompressionMode::Hybrid { .. });
             let peer_supports_av1 = session.peer_supports_av1;
-            let surface_was_video = session
+            let active_region = session
                 .surfaces
                 .get(&surface_id)
-                .is_some_and(|s| s.video_tracker.is_active());
-            if surface_was_video
+                .and_then(|s| s.video_tracker.active_region());
+            if active_region.is_some()
                 && (!is_hybrid || !self.video_mode.enabled || !peer_supports_av1 || has_scroll_hint)
             {
                 self.session_mut().drop_surface_video_encoder(surface_id);
-                false
+                None
             } else {
-                surface_was_video
+                active_region
             }
         };
         #[cfg(feature = "av1")]
-        let force_full_speshka = self
-            .session_ref()
-            .surfaces
-            .get(&surface_id)
-            .is_some_and(|s| s.video_tracker.needs_full_speshka_refresh());
+        let force_full_speshka = video_active_region.is_none()
+            && self
+                .session_ref()
+                .surfaces
+                .get(&surface_id)
+                .is_some_and(|s| s.video_tracker.needs_full_speshka_refresh());
         #[cfg(not(feature = "av1"))]
         let force_full_speshka = false;
         #[cfg(feature = "av1")]
@@ -705,50 +754,118 @@ impl WprsServerState {
             compositor_utils::with_buffer_contents(wl_buffer, |data, spec| -> Result<_> {
                 let metadata = BufferMetadata::try_from_smithay(&spec).location(loc!())?;
                 #[cfg(feature = "av1")]
-                {
+                let mut outside_subrect: Option<VideoRect> = None;
+
+                #[cfg(feature = "av1")]
+                if let Some(region) = video_active_region {
                     let width_u32 = metadata.width as u32;
                     let height_u32 = metadata.height as u32;
-                    let video_dims_ok = width_u32 >= MIN_VIDEO_MODE_DIM
-                        && height_u32 >= MIN_VIDEO_MODE_DIM
-                        && u64::from(width_u32).saturating_mul(u64::from(height_u32))
-                            >= video_min_area_px;
-                    if video_active_candidate && video_dims_ok {
-                        let stride = metadata.stride as usize;
-                        let byte_len = (metadata.height as usize) * stride;
-                        let check_alpha = metadata.format == BufferFormat::Argb8888;
-                        let (mut synced, same_meta) = match prev_synced {
-                            Some(synced) if synced.metadata == metadata => (synced, true),
-                            other => {
-                                let shadow = other
-                                    .map_or_else(filtering::ShadowBuffer::new, |old| old.shadow);
-                                (
-                                    SyncedSurfaceBuffer {
-                                        metadata,
-                                        shadow,
-                                        last_active: Instant::now(),
-                                        degraded_quads: DegradedQuads::default(),
-                                        last_copy_rects: filtering::LastCopyRects::default(),
+                    let stride = metadata.stride as usize;
+                    let byte_len = (metadata.height as usize) * stride;
+                    let check_alpha = metadata.format == BufferFormat::Argb8888;
+                    match region {
+                        ActiveVideoRegion::FullSurface => {
+                            let video_dims_ok = width_u32 >= MIN_VIDEO_MODE_DIM
+                                && height_u32 >= MIN_VIDEO_MODE_DIM
+                                && u64::from(width_u32).saturating_mul(u64::from(height_u32))
+                                    >= video_min_area_px;
+                            if video_dims_ok {
+                                let (mut synced, same_meta) = match prev_synced.take() {
+                                    Some(synced) if synced.metadata == metadata => (synced, true),
+                                    other => {
+                                        let shadow = other
+                                            .map_or_else(filtering::ShadowBuffer::new, |old| {
+                                                old.shadow
+                                            });
+                                        (
+                                            SyncedSurfaceBuffer {
+                                                metadata,
+                                                shadow,
+                                                last_active: Instant::now(),
+                                                degraded_quads: DegradedQuads::default(),
+                                                last_copy_rects: filtering::LastCopyRects::default(
+                                                ),
+                                            },
+                                            false,
+                                        )
                                     },
-                                    false,
-                                )
-                            },
-                        };
-                        synced.last_copy_rects.clear();
-                        let shadow_raw = synced.shadow.ensure_raw_mut(compressor, byte_len);
-                        let stats = video::snapshot_video_buffer(
-                            data,
-                            stride,
-                            shadow_raw,
-                            metadata.width as usize,
-                            metadata.height as usize,
-                            same_meta,
-                            check_alpha,
-                        );
-                        return Ok(SnapshotOutcome::Video {
-                            synced,
-                            metadata,
-                            stats,
-                        });
+                                };
+                                synced.last_copy_rects.clear();
+                                let shadow_raw = synced.shadow.ensure_raw_mut(compressor, byte_len);
+                                let stats = video::snapshot_video_buffer(
+                                    data,
+                                    stride,
+                                    shadow_raw,
+                                    metadata.width as usize,
+                                    metadata.height as usize,
+                                    same_meta,
+                                    check_alpha,
+                                );
+                                return Ok(SnapshotOutcome::Video {
+                                    synced,
+                                    metadata,
+                                    region: ActiveVideoRegion::FullSurface,
+                                    stats,
+                                });
+                            }
+                        },
+                        ActiveVideoRegion::SubRect(rect) => {
+                            let rect_ok = rect.fits_within(width_u32, height_u32)
+                                && rect.width >= MIN_VIDEO_MODE_DIM
+                                && rect.height >= MIN_VIDEO_MODE_DIM
+                                && rect.area_px() >= video_min_area_px;
+                            if rect_ok
+                                && prev_synced
+                                    .as_ref()
+                                    .is_some_and(|synced| synced.metadata == metadata)
+                            {
+                                let mut synced = prev_synced
+                                    .take()
+                                    .expect("checked prev_synced.is_some() above");
+                                let damage_inside = damage_contained_in_video_rect(
+                                    scan_damage,
+                                    surface_state,
+                                    metadata,
+                                    rect,
+                                );
+                                let outside_changed = !damage_inside && {
+                                    let raw_shadow = synced.shadow.ensure_raw(compressor);
+                                    video::outside_subrect_changed(
+                                        data,
+                                        stride,
+                                        raw_shadow,
+                                        metadata.width as usize,
+                                        metadata.height as usize,
+                                        rect,
+                                        check_alpha,
+                                    )
+                                };
+                                if !outside_changed {
+                                    synced.last_copy_rects.clear();
+                                    let shadow_raw =
+                                        synced.shadow.ensure_raw_mut(compressor, byte_len);
+                                    let stats = video::copy_diff_video_subrect(
+                                        data,
+                                        stride,
+                                        shadow_raw,
+                                        metadata.width as usize,
+                                        metadata.height as usize,
+                                        rect,
+                                        check_alpha,
+                                    );
+                                    return Ok(SnapshotOutcome::Video {
+                                        synced,
+                                        metadata,
+                                        region: ActiveVideoRegion::SubRect(rect),
+                                        stats,
+                                    });
+                                }
+                                // Surrounding UI pixels changed: leave `synced.shadow` untouched
+                                // and fall through to incremental `speshka` for this commit.
+                                prev_synced = Some(synced);
+                                outside_subrect = Some(rect);
+                            }
+                        },
                     }
                 }
                 match prev_synced {
@@ -819,6 +936,8 @@ impl WprsServerState {
                                     synced,
                                     metadata,
                                     snapshot,
+                                    #[cfg(feature = "av1")]
+                                    outside_subrect,
                                 })
                             },
                         }
@@ -865,6 +984,8 @@ impl WprsServerState {
                 mut synced,
                 metadata,
                 snapshot,
+                #[cfg(feature = "av1")]
+                outside_subrect,
             })) => {
                 surface_state.buffer = Some(BufferAssignment::New(metadata));
                 let tile_cache = self
@@ -878,6 +999,38 @@ impl WprsServerState {
                     &mut synced.shadow,
                     Some(tile_cache),
                 );
+                #[cfg(feature = "av1")]
+                {
+                    if !header.copy_rects.is_empty()
+                        && let Some(surface_entry) =
+                            self.session_mut().surfaces.get_mut(&surface_state.id)
+                    {
+                        surface_entry
+                            .video_tracker
+                            .promote_dirty_video_refresh_to_full();
+                    }
+                    if let Some(active_rect) = outside_subrect {
+                        let outside_dirty_px: u64 = header
+                            .tile_rects
+                            .iter()
+                            .map(|&tile| active_rect.outside_area_of(tile))
+                            .sum();
+                        let exited = self
+                            .session_mut()
+                            .surfaces
+                            .get_mut(&surface_state.id)
+                            .is_some_and(|s| {
+                                s.video_tracker.note_outside_subrect_commit(
+                                    outside_dirty_px,
+                                    !header.copy_rects.is_empty(),
+                                )
+                            });
+                        if exited {
+                            self.session_mut()
+                                .drop_surface_video_encoder(surface_state.id);
+                        }
+                    }
+                }
                 let total_damage = header.copy_rects.len() + header.tile_rects.len();
                 let damage =
                     (total_damage < constants::SENT_DAMAGE_LIMIT).then(|| {
@@ -905,7 +1058,7 @@ impl WprsServerState {
                 snapshot,
             })) => {
                 #[cfg(feature = "av1")]
-                if video_active_candidate {
+                if video_active_region.is_some() {
                     self.session_mut()
                         .drop_surface_video_encoder(surface_state.id);
                 }
@@ -938,6 +1091,7 @@ impl WprsServerState {
             Ok(Ok(SnapshotOutcome::Video {
                 mut synced,
                 metadata,
+                region,
                 stats,
             })) => {
                 let now = Instant::now();
@@ -982,6 +1136,7 @@ impl WprsServerState {
                         EncodeBufferOutcome::Unchanged
                     },
                     ActiveVideoDecision::Encode {
+                        dst_rect,
                         encoded_width,
                         encoded_height,
                         target_bitrate_kbps,
@@ -992,37 +1147,97 @@ impl WprsServerState {
                             surface_state.client,
                             surface_state.id,
                             synced,
+                            dst_rect,
                             encoded_width,
                             encoded_height,
                             target_bitrate_kbps,
                             force_keyframe,
                         );
-                        EncodeBufferOutcome::Sent {
-                            metadata,
-                            damage: None,
-                        }
+                        let damage =
+                            (!dst_rect.is_full_surface(width_u32, height_u32)).then(|| {
+                                vec![Rectangle::new(
+                                    dst_rect.x as i32,
+                                    dst_rect.y as i32,
+                                    dst_rect.width as i32,
+                                    dst_rect.height as i32,
+                                )]
+                            });
+                        EncodeBufferOutcome::Sent { metadata, damage }
                     },
                     ActiveVideoDecision::ExitToSpeshka => {
+                        let pending_refresh = self
+                            .session_ref()
+                            .surfaces
+                            .get(&surface_state.id)
+                            .and_then(|s| s.video_tracker.pending_video_refresh());
                         self.session_mut()
                             .drop_surface_video_encoder(surface_state.id);
                         surface_state.buffer = Some(BufferAssignment::New(metadata));
+                        let scoped_region = match (region, pending_refresh) {
+                            (ActiveVideoRegion::SubRect(cur), None) => (!cur
+                                .is_full_surface(width_u32, height_u32)
+                                && cur.fits_within(width_u32, height_u32))
+                            .then_some(cur),
+                            (
+                                ActiveVideoRegion::SubRect(cur),
+                                Some(PendingVideoRefresh::SubRect(prev)),
+                            ) => {
+                                let merged = prev.union(cur);
+                                (!merged.is_full_surface(width_u32, height_u32)
+                                    && merged.fits_within(width_u32, height_u32))
+                                .then_some(merged)
+                            },
+                            _ => None,
+                        };
                         let compressor = self
                             .compressor
                             .as_mut()
-                            .expect("compressor must be owned before video exit full frame");
+                            .expect("compressor must be owned before video exit frame");
                         let tile_cache = self
                             .tile_cache
                             .as_mut()
-                            .expect("tile_cache must be owned before video exit full frame");
-                        let (header, prepared) = filtering::prepare_shadow_full_frame(
-                            &mut synced.shadow,
-                            surface_state.client,
-                            surface_state.id,
-                            metadata,
-                            encode_params.mode,
-                            Some(tile_cache),
-                            compressor,
-                        );
+                            .expect("tile_cache must be owned before video exit frame");
+                        let (header, prepared, damage) = if let Some(exit_rect) = scoped_region {
+                            let (header, prepared) = filtering::prepare_shadow_region_frame(
+                                &mut synced.shadow,
+                                surface_state.client,
+                                surface_state.id,
+                                metadata,
+                                exit_rect.to_tile_rect(),
+                                encode_params.mode,
+                                Some(tile_cache),
+                                compressor,
+                            );
+                            if let Some(surface_entry) =
+                                self.session_mut().surfaces.get_mut(&surface_state.id)
+                            {
+                                surface_entry.video_tracker.clear_full_speshka_refresh();
+                            }
+                            let damage = (header.tile_rects.len() < constants::SENT_DAMAGE_LIMIT)
+                                .then(|| {
+                                    header
+                                        .tile_rects
+                                        .iter()
+                                        .map(|r| {
+                                            Rectangle::new(
+                                                r.x as i32, r.y as i32, r.w as i32, r.h as i32,
+                                            )
+                                        })
+                                        .collect()
+                                });
+                            (header, prepared, damage)
+                        } else {
+                            let (header, prepared) = filtering::prepare_shadow_full_frame(
+                                &mut synced.shadow,
+                                surface_state.client,
+                                surface_state.id,
+                                metadata,
+                                encode_params.mode,
+                                Some(tile_cache),
+                                compressor,
+                            );
+                            (header, prepared, None)
+                        };
                         self.dispatch_prepared_frame(
                             header,
                             prepared,
@@ -1032,10 +1247,7 @@ impl WprsServerState {
                             encode_params.optimize_jpeg_coding,
                             surface_state.content_type,
                         );
-                        EncodeBufferOutcome::Sent {
-                            metadata,
-                            damage: None,
-                        }
+                        EncodeBufferOutcome::Sent { metadata, damage }
                     },
                 }
             },

@@ -94,6 +94,7 @@ use crate::sharding_compression::default_worker_count;
 use crate::utils::SerialMap;
 #[cfg(feature = "av1")]
 use crate::video::svt_av1::Av1Encoder;
+use crate::video::tracker::ActiveVideoRegion;
 #[cfg(feature = "av1")]
 use crate::video::tracker::SpeshkaFrameObservation;
 #[cfg(feature = "av1")]
@@ -1519,17 +1520,26 @@ impl WprsServerState {
 
     /// Returns whether `surface_id` is currently streaming in AV1 video mode.
     pub fn is_surface_in_video_mode(&self, surface_id: WlSurfaceId) -> bool {
+        self.surface_active_video_region(surface_id).is_some()
+    }
+
+    /// Returns the active AV1 video region (`FullSurface` or `SubRect`) for
+    /// `surface_id`, or `None` when the surface is not in video mode.
+    pub fn surface_active_video_region(
+        &self,
+        surface_id: WlSurfaceId,
+    ) -> Option<ActiveVideoRegion> {
         #[cfg(feature = "av1")]
         {
             self.session
                 .as_ref()
                 .and_then(|session| session.surfaces.get(&surface_id))
-                .is_some_and(|surface| surface.video_tracker.is_active())
+                .and_then(|surface| surface.video_tracker.active_region())
         }
         #[cfg(not(feature = "av1"))]
         {
             let _ = surface_id;
-            false
+            None
         }
     }
 
@@ -1848,13 +1858,16 @@ impl WprsServerState {
         {
             match done.outcome {
                 EncodeJobOutcome::Tiles {
+                    is_hybrid_frame,
                     dirty_pixels,
                     photo_pixels,
+                    dirty_photo_tiles,
                     had_copy_rects,
                     has_translucent_alpha,
                     content_type,
                 } => {
-                    if !in_flight.discard_shadow
+                    if is_hybrid_frame
+                        && !in_flight.discard_shadow
                         && matches!(session.compression_mode, CompressionMode::Hybrid { .. })
                         && self.video_mode.enabled
                         && session.peer_supports_av1
@@ -1873,6 +1886,7 @@ impl WprsServerState {
                                     had_copy_rects,
                                     has_translucent_alpha,
                                     content_type,
+                                    dirty_photo_tiles: &dirty_photo_tiles,
                                     now,
                                 },
                                 link,
@@ -1881,6 +1895,7 @@ impl WprsServerState {
                     }
                 },
                 EncodeJobOutcome::Video {
+                    dst_rect,
                     encoder,
                     encode_duration,
                     failed,
@@ -1903,8 +1918,8 @@ impl WprsServerState {
                             }
                             surface_state.video_tracker.record_encode_duration(
                                 &self.video_mode,
-                                display_w,
-                                display_h,
+                                dst_rect.width,
+                                dst_rect.height,
                                 encode_duration,
                                 now,
                             );
