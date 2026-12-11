@@ -14,7 +14,7 @@ error[E0597]: `a_ptr` does not live long enough
 error[E0597]: `a_ptr` does not live long enough
   --> tests/compile_fail/buffer_pointer.rs:35:41
    |
-32 |     let _bufptr: BufferPointer<*const u8> = unsafe {
+32 |     let _bufptr: BufferPointer<u8> = unsafe {
    |         ------- borrow later stored here
 33 |         let a = [0u32; 4];
 34 |         let a_ptr = a.as_ptr();

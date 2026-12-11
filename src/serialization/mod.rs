@@ -20,7 +20,6 @@ use std::io::Read;
 use std::io::Write;
 use std::mem;
 use std::net::Shutdown;
-use std::num::NonZeroUsize;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
@@ -58,12 +57,7 @@ use rkyv::util::AlignedVec;
 use sysctl::Ctl;
 use sysctl::Sysctl;
 
-use crate::arc_slice::ArcSlice;
 use crate::prelude::*;
-use crate::sharding_compression::CompressedShards;
-use crate::sharding_compression::ShardingCompressor;
-use crate::sharding_compression::ShardingDecompressor;
-use crate::sharding_compression::StreamingCompressedShards;
 use crate::utils;
 
 pub mod framing;
@@ -74,7 +68,11 @@ mod tests;
 pub mod wayland;
 pub mod xdg_shell;
 
+use framing::CompressedTileStream;
 use framing::Framed;
+use framing::ObjectCompressor;
+use framing::ObjectDecompressor;
+use framing::StreamingCompressedTiles;
 
 #[derive(Archive, Deserialize, Serialize, Debug, Copy, Clone, Hash, Eq, PartialEq)]
 pub struct ClientId(pub u64);
@@ -233,10 +231,7 @@ where
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
     Object(ST),
-    RawBuffer {
-        frame_seq: u64,
-        shards: StreamingCompressedShards,
-    },
+    RawBuffer(StreamingCompressedTiles),
 }
 
 impl<ST> fmt::Debug for SendType<ST>
@@ -248,13 +243,12 @@ where
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Object(obj) => write!(f, "Object({obj:?})"),
-            Self::RawBuffer { frame_seq, shards } => {
-                write!(
-                    f,
-                    "RawBuffer(seq={frame_seq}, [{:?}])",
-                    shards.uncompressed_size
-                )
-            },
+            Self::RawBuffer(tiles) => write!(
+                f,
+                "RawBuffer(seq={}, [{}])",
+                tiles.header.frame_seq,
+                tiles.uncompressed_size()
+            ),
         }
     }
 }
@@ -268,7 +262,7 @@ where
     Connected,
     Disconnected,
     Object(RT),
-    RawBuffer { frame_seq: u64, data: Vec<u8> },
+    RawBuffer(CompressedTileStream),
 }
 
 impl<RT> fmt::Debug for RecvType<RT>
@@ -282,9 +276,11 @@ where
             Self::Connected => write!(f, "Connected"),
             Self::Disconnected => write!(f, "Disconnected"),
             Self::Object(obj) => write!(f, "Object({obj:?})"),
-            Self::RawBuffer { frame_seq, data } => {
-                write!(f, "RawBuffer(seq={frame_seq}, [{:?}])", data.len())
-            },
+            Self::RawBuffer(tiles) => write!(
+                f,
+                "RawBuffer(seq={}, {:?}, {} tiles)",
+                tiles.header.frame_seq, tiles.header.metadata, tiles.header.n_tiles
+            ),
         }
     }
 }
@@ -531,10 +527,7 @@ where
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
     let mut stream = BufReader::with_capacity(256 * 1024, stream);
-
-    // TODO: try tuning this based on the number of cpus the machine has.
-    let mut decompressor =
-        ShardingDecompressor::new(NonZeroUsize::new(8).unwrap()).location(loc!())?;
+    let mut object_decompressor = ObjectDecompressor::new().location(loc!())?;
 
     Version::new().compare_and_warn(&Version::framed_read(&mut stream).location(loc!())?);
 
@@ -547,10 +540,8 @@ where
 
         match message_type {
             MessageType::Object => {
-                CompressedShards::streaming_framed_decompress_with(
-                    &mut stream,
-                    &mut decompressor,
-                    |buf| {
+                object_decompressor
+                    .read_framed_with(&mut stream, |buf| {
                         let obj = RecvType::Object(
                             debug_span!("deserialize")
                                 .in_scope(|| rkyv::from_bytes(buf))
@@ -563,26 +554,21 @@ where
                             .map_err(|e| anyhow!("{e}"))
                             .location(loc!())?;
                         Ok(())
-                    },
-                )
-                .location(loc!())?;
+                    })
+                    .location(loc!())?;
             },
             MessageType::RawBuffer => {
-                let frame_seq = u64::framed_read(&mut stream).location(loc!())?;
-                let obj = RecvType::RawBuffer {
-                    frame_seq,
-                    data: CompressedShards::streaming_framed_decompress_to_owned(
-                        &mut stream,
-                        &mut decompressor,
-                    )
-                    .location(loc!())?,
-                };
-                debug!("read obj: {obj:?}");
-                output_channel
-                    .send((conn_id, obj))
-                    // The error type is not Send + Sync, which anyhow requires.
-                    .map_err(|e| anyhow!("{e}"))
-                    .location(loc!())?;
+                CompressedTileStream::read_from_stream(&mut stream, |tile_stream| {
+                    let obj = RecvType::RawBuffer(tile_stream);
+                    debug!("read obj: {obj:?}");
+                    output_channel
+                        .send((conn_id, obj))
+                        // The error type is not Send + Sync, which anyhow requires.
+                        .map_err(|e| anyhow!("{e}"))
+                        .location(loc!())?;
+                    Ok(())
+                })
+                .location(loc!())?;
             },
         }
     }
@@ -601,10 +587,7 @@ where
         stream,
     );
 
-    // This compressor is only used for objects, not raw buffers, so it doesn't
-    // need a lot of threads,
-    let mut compressor =
-        ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).location(loc!())?;
+    let mut object_compressor = ObjectCompressor::new(1).location(loc!())?;
 
     Version::new().framed_write(&mut stream).location(loc!())?;
     stream.flush().location(loc!())?;
@@ -622,31 +605,23 @@ where
         .entered();
         let (uncompressed_size, compressed_size) = match obj {
             SendType::Object(obj) => {
-                let serialized_data = ArcSlice::new(
-                    debug_span!("serialize")
-                        .in_scope(|| rkyv::to_bytes::<RancorError>(&obj))
-                        .location(loc!())?,
-                );
-
-                let shards = compressor.compress(NonZeroUsize::new(1).unwrap(), serialized_data);
+                let serialized_data = debug_span!("serialize")
+                    .in_scope(|| rkyv::to_bytes::<RancorError>(&obj))
+                    .location(loc!())?;
                 MessageType::Object
                     .framed_write(&mut stream)
                     .location(loc!())?;
-                shards.framed_write(&mut stream).location(loc!())?;
-                (shards.uncompressed_size(), shards.size())
+                let compressed_size = object_compressor
+                    .write_framed(&serialized_data, &mut stream)
+                    .location(loc!())?;
+                (serialized_data.len(), compressed_size)
             },
-            SendType::RawBuffer {
-                frame_seq,
-                shards: streaming_shards,
-            } => {
-                let uncompressed_size = streaming_shards.uncompressed_size;
+            SendType::RawBuffer(streaming_tiles) => {
+                let uncompressed_size = streaming_tiles.uncompressed_size();
                 MessageType::RawBuffer
                     .framed_write(&mut stream)
                     .location(loc!())?;
-                frame_seq.framed_write(&mut stream).location(loc!())?;
-                let compressed_size = streaming_shards
-                    .framed_write(&mut stream)
-                    .location(loc!())?;
+                let compressed_size = streaming_tiles.framed_write(&mut stream).location(loc!())?;
                 (uncompressed_size, compressed_size)
             },
         };
@@ -654,7 +629,11 @@ where
 
         // metrics
         {
-            let compression_ratio = uncompressed_size as f64 / compressed_size as f64;
+            let compression_ratio = if compressed_size > 0 {
+                uncompressed_size as f64 / compressed_size as f64
+            } else {
+                1.0
+            };
             span.record("uncompressed_size", field::debug(uncompressed_size));
             span.record("compressed_size", compressed_size);
             span.record("compression_ratio", compression_ratio);

@@ -6923,10 +6923,13 @@ fn test_wprsc_toplevel_show_window_menu_wire() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
+    use crate::serialization::framing::CompressedTile;
+    use crate::serialization::framing::CompressedTileStream;
+    use crate::serialization::framing::RawBufferHeader;
+    use crate::serialization::framing::TilePayload;
+    use crate::serialization::framing::TileRect;
     use crate::serialization::geometry::Point;
-    use crate::serialization::wayland::Buffer;
     use crate::serialization::wayland::BufferAssignment;
-    use crate::serialization::wayland::BufferData;
     use crate::serialization::wayland::BufferFormat;
     use crate::serialization::wayland::BufferMetadata;
 
@@ -6941,15 +6944,32 @@ fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
             stride: 16,
             format: BufferFormat::Argb8888,
         };
-        h.client.handle_request(RecvType::RawBuffer {
-            frame_seq: 1,
-            data: vec![fill; 64],
-        });
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx.send(Ok(CompressedTile {
+            rect: TileRect {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 4,
+            },
+            payload: TilePayload::Solid([fill; 4]),
+        }))
+        .unwrap();
+        drop(tx);
+        h.client
+            .handle_request(RecvType::RawBuffer(CompressedTileStream {
+                header: RawBufferHeader {
+                    frame_seq: 1,
+                    client: client_id,
+                    surface: surface_id,
+                    metadata: meta,
+                    n_tiles: 1,
+                    bands: None,
+                },
+                tiles: rx,
+            }));
         let mut st = make_client_surface_state(client_id, surface_id, None);
-        st.buffer = Some(BufferAssignment::New(Buffer {
-            metadata: meta,
-            data: BufferData::External,
-        }));
+        st.buffer = Some(BufferAssignment::New(meta));
         st.buffer_delta = delta;
         h.client
             .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
@@ -14741,15 +14761,50 @@ fn test_wprsc_xdg_toplevel_drag_v1_missing_global_and_dynamic_registry_lifecycle
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_wprsc_frame_ack_on_raw_buffer() {
+    use crate::serialization::framing::CompressedTile;
+    use crate::serialization::framing::CompressedTileStream;
+    use crate::serialization::framing::RawBufferHeader;
+    use crate::serialization::framing::TilePayload;
+    use crate::serialization::framing::TileRect;
+    use crate::serialization::wayland::BufferFormat;
+    use crate::serialization::wayland::BufferMetadata;
+
+    let make_stream = |frame_seq: u64, fill: u8| {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx.send(Ok(CompressedTile {
+            rect: TileRect {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 4,
+            },
+            payload: TilePayload::Solid([fill; 4]),
+        }))
+        .unwrap();
+        drop(tx);
+        CompressedTileStream {
+            header: RawBufferHeader {
+                frame_seq,
+                client: ClientId(1),
+                surface: WlSurfaceId(500),
+                metadata: BufferMetadata {
+                    width: 4,
+                    height: 4,
+                    stride: 16,
+                    format: BufferFormat::Argb8888,
+                },
+                n_tiles: 1,
+                bands: None,
+            },
+            tiles: rx,
+        }
+    };
+
     let mut h = ClientDndHarness::new();
-    h.client.handle_request(RecvType::RawBuffer {
-        frame_seq: 11,
-        data: vec![0x42u8; 64],
-    });
-    h.client.handle_request(RecvType::RawBuffer {
-        frame_seq: 12,
-        data: vec![0x24u8; 64],
-    });
+    h.client
+        .handle_request(RecvType::RawBuffer(make_stream(11, 0x42)));
+    h.client
+        .handle_request(RecvType::RawBuffer(make_stream(12, 0x24)));
     assert_eq!(
         h.drain_events(),
         vec![Event::FrameAck { seq: 11 }, Event::FrameAck { seq: 12 }]

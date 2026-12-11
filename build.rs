@@ -27,8 +27,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     for rel_file in &schema.watched_files {
         println!("cargo:rerun-if-changed={rel_file}");
     }
-    if schema.digest.hashed_types.is_empty() {
-        return Err("Serialization schema extraction unexpectedly found 0 types.".into());
+    if schema.digest.hashed_types.is_empty() || schema.digest.hashed_consts.is_empty() {
+        return Err(format!(
+            "Serialization schema extraction unexpectedly found {} types and {} constants.",
+            schema.digest.hashed_types.len(),
+            schema.digest.hashed_consts.len(),
+        )
+        .into());
     }
     assert_eq!(
         schema.digest.hash.len(),

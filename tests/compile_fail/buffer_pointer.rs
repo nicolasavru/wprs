@@ -29,7 +29,7 @@ fn does_not_compile_when_lifetime_of_ptr_too_short() {
 }
 
 fn cast_does_not_extend_lifetime() {
-    let _bufptr: BufferPointer<*const u8> = unsafe {
+    let _bufptr: BufferPointer<u8> = unsafe {
         let a = [0u32; 4];
         let a_ptr = a.as_ptr();
         let bufptr = BufferPointer::new(&a_ptr, a.len());

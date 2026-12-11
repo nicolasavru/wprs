@@ -61,13 +61,14 @@ fn test_server_accept_and_reconnect_teardown() {
         MessageType::framed_read(&mut stream).unwrap(),
         MessageType::Object
     );
-    let mut decompressor = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+    let mut object_decompressor = ObjectDecompressor::new().unwrap();
     let mut decoded_req = None;
-    CompressedShards::streaming_framed_decompress_with(&mut stream, &mut decompressor, |buf| {
-        decoded_req = Some(rkyv::from_bytes::<Request, RancorError>(buf).location(loc!())?);
-        Ok(())
-    })
-    .unwrap();
+    object_decompressor
+        .read_framed_with(&mut stream, |buf| {
+            decoded_req = Some(rkyv::from_bytes::<Request, RancorError>(buf).location(loc!())?);
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(decoded_req, Some(expected_req));
 
     // Dropping `stream` ends `read_loop` and tears down `write_loop`,
@@ -89,11 +90,12 @@ fn test_server_accept_and_reconnect_teardown() {
         surface_id: wayland::WlSurfaceId(11),
         payload: wayland::SurfaceEventPayload::OutputsChanged(vec![wayland::Output { id: 3 }]),
     });
-    let serialized_event = ArcSlice::new(rkyv::to_bytes::<RancorError>(&expected_event).unwrap());
+    let serialized_event = rkyv::to_bytes::<RancorError>(&expected_event).unwrap();
     MessageType::Object.framed_write(&mut stream2).unwrap();
-    let mut compressor = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
-    let shards = compressor.compress(NonZeroUsize::new(1).unwrap(), serialized_event);
-    shards.framed_write(&mut stream2).unwrap();
+    let mut object_compressor = ObjectCompressor::new(1).unwrap();
+    object_compressor
+        .write_framed(&serialized_event, &mut stream2)
+        .unwrap();
 
     let (ev_c2, event_msg) = reader.recv().unwrap();
     assert_eq!(ev_c2, c2);

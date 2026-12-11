@@ -192,6 +192,12 @@ version = ""
             "mod.rs::Request",
             "mod.rs::Event",
             "mod.rs::MessageType",
+            "framing.rs::RawBufferHeader",
+            "framing.rs::RowBand",
+            "framing.rs::TileRect",
+            "framing.rs::CompressionTag",
+            "framing.rs::AlphaChannelTag",
+            "framing.rs::PayloadTag",
             "geometry.rs::Point",
             "geometry.rs::Size",
             "geometry.rs::Rectangle",
@@ -224,10 +230,17 @@ version = ""
             .iter()
             .map(String::as_str)
             .collect();
-        assert!(
-            hashed_consts.contains("tablet.rs::MAX_TABLET_PAD_GROUPS"),
-            "wire constant tablet.rs::MAX_TABLET_PAD_GROUPS missing from hashed set"
-        );
+        for expected_const in [
+            "framing.rs::TILE_W",
+            "framing.rs::TILE_H",
+            "framing.rs::TILE_PIXELS",
+            "tablet.rs::MAX_TABLET_PAD_GROUPS",
+        ] {
+            assert!(
+                hashed_consts.contains(expected_const),
+                "wire constant {expected_const} missing from hashed set"
+            );
+        }
         assert!(
             !hashed_consts.contains("mod.rs::CHANNEL_SIZE"),
             "non-wire constant mod.rs::CHANNEL_SIZE must NOT be hashed"
