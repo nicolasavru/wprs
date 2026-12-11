@@ -250,7 +250,7 @@ impl<'a, T> DisjointImageMut<'a, MaybeUninit<T>> {
 /// once carved out of a [`DisjointImageMut`], Rust's borrow checker enforces
 /// exclusive access to its rectangle and exposes safe row slicing and sub-tile
 /// carving.
-pub(crate) struct TileViewMut<'a, T> {
+pub struct TileViewMut<'a, T> {
     // Safety invariant: when `height > 0`, `width <= stride` and for every
     // `ry in 0..height`, `[base + ry * stride, base + ry * stride + width)`
     // lies within a single allocated object, is properly aligned and valid for
@@ -271,6 +271,47 @@ unsafe impl<T: Send> Send for TileViewMut<'_, T> {}
 unsafe impl<T: Sync> Sync for TileViewMut<'_, T> {}
 
 impl<'a, T> TileViewMut<'a, T> {
+    /// Constructs a validated 2D mutable view over `buf`.
+    ///
+    /// # Panics
+    /// Panics if `height > 0` and either `width > stride` or
+    /// `(height - 1) * stride + width > buf.len()`.
+    #[inline]
+    pub(crate) fn from_slice(buf: &'a mut [T], width: usize, height: usize, stride: usize) -> Self {
+        if height > 0 {
+            assert!(
+                width <= stride,
+                "TileViewMut width ({width}) exceeds stride ({stride})."
+            );
+            let required = (height - 1)
+                .checked_mul(stride)
+                .and_then(|v| v.checked_add(width))
+                .expect("TileViewMut extent overflow.");
+            assert!(
+                required <= buf.len(),
+                "TileViewMut extent ({required}) exceeds slice length ({}).",
+                buf.len()
+            );
+        }
+        Self {
+            base: buf.as_mut_ptr(),
+            stride,
+            width,
+            height,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Constructs a validated contiguous (`stride == width`) 2D mutable view
+    /// over `buf`.
+    ///
+    /// # Panics
+    /// Panics if `width * height > buf.len()`.
+    #[inline]
+    pub(crate) fn from_contiguous_slice(buf: &'a mut [T], width: usize, height: usize) -> Self {
+        Self::from_slice(buf, width, height, width)
+    }
+
     /// Width of the tile in elements of `T`.
     #[inline(always)]
     pub(crate) fn width(&self) -> usize {

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::mem::MaybeUninit;
+
 use super::*;
 use crate::serialization::framing::AlphaChannel;
 use crate::serialization::framing::L2_SLOT_OVERHEAD_BYTES;
@@ -39,8 +41,12 @@ fn make_synthetic_payload(id: u64, raw_len: usize) -> TilePayload {
     })
 }
 
-fn drive_server_strip_frame(
+/// Drives one synthetic frame through `ServerTileCache::plan_frame` ->
+/// `ServerTileCache::commit_frame` and lockstep `ClientTileCache::commit_frame_s3fifo`,
+/// asserting exact S3-FIFO state parity on every single frame.
+fn drive_synthetic_frame(
     srv: &mut ServerTileCache,
+    cli: &mut ClientTileCache,
     tile_ids: &[u64],
     raw_payload_bytes: usize,
     has_alpha: bool,
@@ -63,19 +69,31 @@ fn drive_server_strip_frame(
         has_alpha,
         CompressionMode::Lossless,
     );
+    if let Some(reset) = plan.reset_tile_cache {
+        cli.apply_header_ops(Some(reset)).unwrap();
+    }
+
     let n = plan.tile_rects.len();
     let put_results: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
+    let hit_refs: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+    let mut frame_puts: Vec<Option<FramePut>> = (0..n).map(|_| None).collect();
     let mut hits = 0usize;
     let mut puts = Vec::new();
     for (tile_idx, action) in plan.actions.iter().enumerate() {
         match *action {
-            TileCacheAction::Hit(_) => {
+            TileCacheAction::Hit(hit_ref) => {
                 hits += 1;
+                hit_refs[tile_idx].store(hit_ref.to_u24().unwrap() + 1, Ordering::Relaxed);
             },
             TileCacheAction::Put(put) => {
                 let payload = make_synthetic_payload(tile_ids[tile_idx], raw_payload_bytes);
                 let l2_bytes = payload.l2_cached_bytes();
                 put_results[tile_idx].store(pack_put_result(l2_bytes, 0), Ordering::Relaxed);
+                frame_puts[tile_idx] = Some(FramePut {
+                    put,
+                    rect: plan.tile_rects[tile_idx],
+                    payload,
+                });
                 puts.push(put);
             },
             TileCacheAction::Uncached => {},
@@ -83,12 +101,21 @@ fn drive_server_strip_frame(
     }
     let put_count = puts.len();
     srv.commit_frame(&plan, &put_results, has_alpha, CompressionMode::Lossless);
+    cli.commit_frame_s3fifo(&hit_refs, frame_puts, has_alpha)
+        .unwrap();
+
+    assert_eq!(srv.occupied_slots(), cli.occupied_slots());
+    assert_eq!(srv.used_bytes(), cli.used_bytes());
+    assert_eq!(srv.small_slots(), cli.small_slots());
+    assert_eq!(srv.main_slots(), cli.main_slots());
+    assert_eq!(srv.l2_slot_states(), cli.l2_slot_states());
     assert!(srv.used_bytes() <= srv.config().l2_budget_bytes as usize);
     (hits, put_count, puts)
 }
 
-fn drive_server_tile2d_frame(
+fn drive_tile2d_frame(
     srv: &mut ServerTileCache,
+    cli: &mut ClientTileCache,
     tiles: &[(TileRect, [u64; 4], u8)],
     raw_payload_bytes: usize,
     has_alpha: bool,
@@ -111,22 +138,46 @@ fn drive_server_tile2d_frame(
     }
 
     let plan = srv.plan_frame(&entries, None, &hashes, has_alpha, mode);
+    if let Some(reset) = plan.reset_tile_cache {
+        cli.apply_header_ops(Some(reset)).unwrap();
+    }
     let n = plan.tile_rects.len();
     let put_results: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
+    let hit_refs: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+    let mut frame_puts: Vec<Option<FramePut>> = (0..n).map(|_| None).collect();
+
     for (tile_idx, action) in plan.actions.iter().enumerate() {
-        if let TileCacheAction::Put(_) = *action {
-            let promo_mask = tiles
-                .iter()
-                .find(|&&(r, ..)| r == plan.tile_rects[tile_idx])
-                .map_or(0, |t| t.2);
-            let payload = make_synthetic_payload(tile_idx as u64 + 1, raw_payload_bytes);
-            put_results[tile_idx].store(
-                pack_put_result(payload.l2_cached_bytes(), promo_mask),
-                Ordering::Relaxed,
-            );
+        match *action {
+            TileCacheAction::Hit(hit_ref) => {
+                hit_refs[tile_idx].store(hit_ref.to_u24().unwrap() + 1, Ordering::Relaxed);
+            },
+            TileCacheAction::Put(put) => {
+                let promo_mask = tiles
+                    .iter()
+                    .find(|&&(r, ..)| r == plan.tile_rects[tile_idx])
+                    .map_or(0, |t| t.2);
+                let payload = make_synthetic_payload(tile_idx as u64 + 1, raw_payload_bytes);
+                put_results[tile_idx].store(
+                    pack_put_result(payload.l2_cached_bytes(), promo_mask),
+                    Ordering::Relaxed,
+                );
+                frame_puts[tile_idx] = Some(FramePut {
+                    put,
+                    rect: plan.tile_rects[tile_idx],
+                    payload,
+                });
+            },
+            TileCacheAction::Uncached => {},
         }
     }
     srv.commit_frame(&plan, &put_results, has_alpha, mode);
+    cli.commit_frame_s3fifo(&hit_refs, frame_puts, has_alpha)
+        .unwrap();
+    assert_eq!(srv.occupied_slots(), cli.occupied_slots());
+    assert_eq!(srv.used_bytes(), cli.used_bytes());
+    assert_eq!(srv.small_slots(), cli.small_slots());
+    assert_eq!(srv.main_slots(), cli.main_slots());
+    assert_eq!(srv.l2_slot_states(), cli.l2_slot_states());
     assert!(srv.used_bytes() <= srv.config().l2_budget_bytes as usize);
     (plan.actions, plan.tile_rects)
 }
@@ -190,16 +241,17 @@ fn test_tile_cache_config_and_hit_ref_validation() {
 }
 
 #[test]
-fn test_s3fifo_server_scan_resistance_and_ghost_promotion() {
+fn test_s3fifo_scan_resistance_ghost_promotion_and_lru_comparison() {
     let raw_len = 128usize;
     let tile_cost = raw_len + L2_SLOT_OVERHEAD_BYTES;
     assert_eq!(tile_cost, 256);
     let capacity_tiles = 20usize;
     let cfg = TileCacheConfig::new((tile_cost * capacity_tiles) as u32, 64).unwrap();
     let mut srv = ServerTileCache::with_config(cfg);
+    let mut cli = ClientTileCache::with_budgets(0, cfg);
 
     let init_ids: Vec<u64> = (1..=20).collect();
-    let (h0, p0, puts0) = drive_server_strip_frame(&mut srv, &init_ids, raw_len, false);
+    let (h0, p0, puts0) = drive_synthetic_frame(&mut srv, &mut cli, &init_ids, raw_len, false);
     assert_eq!(h0, 0);
     assert_eq!(p0, 20);
     assert!(puts0.iter().all(|p| !p.admit_main));
@@ -207,12 +259,12 @@ fn test_s3fifo_server_scan_resistance_and_ghost_promotion() {
     assert_eq!(srv.main_slots(), 0);
     assert_eq!(srv.ghost_len(), 0);
 
-    let (h_ev, p_ev, _) = drive_server_strip_frame(&mut srv, &[21, 22], raw_len, false);
+    let (h_ev, p_ev, _) = drive_synthetic_frame(&mut srv, &mut cli, &[21, 22], raw_len, false);
     assert_eq!(h_ev, 0);
     assert_eq!(p_ev, 2);
     assert_eq!(srv.ghost_len(), 2);
 
-    let (h1, p1, puts1) = drive_server_strip_frame(&mut srv, &[1, 2], raw_len, false);
+    let (h1, p1, puts1) = drive_synthetic_frame(&mut srv, &mut cli, &[1, 2], raw_len, false);
     assert_eq!(h1, 0);
     assert_eq!(p1, 2);
     assert!(
@@ -224,9 +276,9 @@ fn test_s3fifo_server_scan_resistance_and_ghost_promotion() {
     // Warm an 8-tile working set into Main and stream 40 one-hit scan tiles
     // (2x total cache capacity). S3-FIFO keeps 8/8 while equivalent LRU hits 0/8.
     let working_set: Vec<u64> = (100..108).collect();
-    drive_server_strip_frame(&mut srv, &working_set, raw_len, false);
-    drive_server_strip_frame(&mut srv, &working_set, raw_len, false);
-    let (warm_hits, _, _) = drive_server_strip_frame(&mut srv, &working_set, raw_len, false);
+    drive_synthetic_frame(&mut srv, &mut cli, &working_set, raw_len, false);
+    drive_synthetic_frame(&mut srv, &mut cli, &working_set, raw_len, false);
+    let (warm_hits, _, _) = drive_synthetic_frame(&mut srv, &mut cli, &working_set, raw_len, false);
     assert_eq!(warm_hits, working_set.len());
 
     let mut lru: VecDeque<u64> = working_set.iter().copied().collect();
@@ -245,7 +297,7 @@ fn test_s3fifo_server_scan_resistance_and_ghost_promotion() {
     };
     for chunk in 0..5u64 {
         let scan_ids: Vec<u64> = (0..8).map(|i| 1000 + chunk * 8 + i).collect();
-        let (sh, _, _) = drive_server_strip_frame(&mut srv, &scan_ids, raw_len, false);
+        let (sh, _, _) = drive_synthetic_frame(&mut srv, &mut cli, &scan_ids, raw_len, false);
         assert_eq!(sh, 0);
         for &id in &scan_ids {
             assert!(!lru_access(&mut lru, id));
@@ -254,7 +306,7 @@ fn test_s3fifo_server_scan_resistance_and_ghost_promotion() {
     assert!(srv.main_slots() >= working_set.len());
 
     let (s3_ret_hits, s3_ret_puts, _) =
-        drive_server_strip_frame(&mut srv, &working_set, raw_len, false);
+        drive_synthetic_frame(&mut srv, &mut cli, &working_set, raw_len, false);
     let lru_ret_hits = working_set
         .iter()
         .filter(|&&id| lru_access(&mut lru, id))
@@ -265,11 +317,377 @@ fn test_s3fifo_server_scan_resistance_and_ghost_promotion() {
 }
 
 #[test]
+fn test_s3fifo_widened_slot_id_over_1024_and_lazy_growth() {
+    // 1. Lazy growth: default `256 MiB` L1 + `256 MiB` L2 must not eagerly
+    //    allocate full slot tables or L1 buffers.
+    let mut srv_def = ServerTileCache::new();
+    let mut cli_def = ClientTileCache::new();
+    assert_eq!(srv_def.l2_table_len(), 0);
+    assert_eq!(cli_def.l2_table_len(), 0);
+    assert_eq!(cli_def.l1_capacity_bytes(), 0);
+
+    let raw_len = 128usize;
+    drive_synthetic_frame(&mut srv_def, &mut cli_def, &[1, 2, 3], raw_len, false);
+    assert!(srv_def.l2_table_len() <= 8);
+    assert!(cli_def.l2_table_len() <= 8);
+    assert_eq!(cli_def.l1_occupied_slots(), 0);
+    assert_eq!(cli_def.l1_used_bytes(), 0);
+    assert_eq!(cli_def.l1_capacity_bytes(), 0);
+    assert_eq!(cli_def.used_bytes(), 3 * 256);
+
+    // 2. Widened `slot_id > 1024`: populate 1,600 live compressed slots and
+    //    verify 21-bit `CacheHitRef` roundtrip and exact lockstep.
+    if !cfg!(miri) {
+        let cfg = TileCacheConfig::new(2 * 1024 * 1024, 4096).unwrap();
+        let mut srv = ServerTileCache::with_config(cfg);
+        let mut cli = ClientTileCache::with_budgets(0, cfg);
+        let mut max_slot_id = 0u32;
+        for batch in 0..16u64 {
+            let ids: Vec<u64> = (0..100).map(|i| batch * 100 + i + 1).collect();
+            let (hits, puts, put_meta) =
+                drive_synthetic_frame(&mut srv, &mut cli, &ids, raw_len, false);
+            assert_eq!(hits, 0);
+            assert_eq!(puts, 100);
+            for p in put_meta {
+                max_slot_id = max_slot_id.max(p.slot_id);
+            }
+        }
+        assert!(max_slot_id >= 1599);
+        assert_eq!(srv.occupied_slots(), 1600);
+        assert_eq!(cli.occupied_slots(), 1600);
+
+        let high_ids: Vec<u64> = (1501..=1600).collect();
+        let (high_hits, high_puts, _) =
+            drive_synthetic_frame(&mut srv, &mut cli, &high_ids, raw_len, false);
+        assert_eq!(high_hits, 100);
+        assert_eq!(high_puts, 0);
+    }
+}
+
+#[test]
+fn test_s3fifo_untrusted_wire_rejections() {
+    let cfg = TileCacheConfig::new(64 * 1024, 256).unwrap();
+    let mut cli = ClientTileCache::with_budgets(64 * 1024, cfg);
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 16,
+        h: 16,
+    };
+
+    // 1. Server announcing a budget or slot limit above client's configured L2 is rejected.
+    let oversized_budget = TileCacheConfig::new(128 * 1024, 256).unwrap();
+    assert!(cli.apply_header_ops(Some(oversized_budget)).is_err());
+    let oversized_slots = TileCacheConfig::new(64 * 1024, 512).unwrap();
+    assert!(cli.apply_header_ops(Some(oversized_slots)).is_err());
+
+    // Populate valid slot 0 (16x16, XRGB / has_alpha = false).
+    let put0 = FramePut {
+        put: CachePut::small(0),
+        rect,
+        payload: TilePayload::Leaf(LeafPayload::Solid([1, 2, 3, 0xFF])),
+    };
+    cli.commit_frame_s3fifo(&[], vec![Some(put0)], false)
+        .unwrap();
+
+    let hit_full = |slot_id: u32| {
+        CacheHitRef {
+            slot_id,
+            region: CacheHitRegion::Full,
+        }
+        .to_u24()
+        .unwrap()
+            + 1
+    };
+
+    // 2. Hit on empty/evicted slot returns Err.
+    let empty_hit = [AtomicU32::new(hit_full(1))];
+    assert!(
+        cli.prepare_step2_hits(&empty_hit, &[rect], &[], false)
+            .is_err()
+    );
+    assert!(cli.validate_puts_only_hits(&empty_hit).is_err());
+
+    // 3. Hit with out-of-range slot_id returns Err.
+    let oob_hit = [AtomicU32::new(hit_full(cfg.slot_id_limit() as u32 + 5))];
+    assert!(
+        cli.prepare_step2_hits(&oob_hit, &[rect], &[], false)
+            .is_err()
+    );
+
+    // 4. Format (`has_alpha`) mismatch returns Err.
+    let alpha_mismatch = [AtomicU32::new(hit_full(0))];
+    assert!(
+        cli.prepare_step2_hits(&alpha_mismatch, &[rect], &[], true)
+            .is_err()
+    );
+
+    // 5. Dimension mismatch returns Err.
+    let bad_rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 32,
+        h: 16,
+    };
+    assert!(
+        cli.prepare_step2_hits(&alpha_mismatch, &[bad_rect], &[], false)
+            .is_err()
+    );
+
+    // 6. Duplicate `CachePut` slot_id in same frame returns Err and cleans pending state.
+    let dup_puts = vec![
+        Some(FramePut {
+            put: CachePut::small(2),
+            rect,
+            payload: TilePayload::Leaf(LeafPayload::Solid([4, 5, 6, 0xFF])),
+        }),
+        Some(FramePut {
+            put: CachePut::small(2),
+            rect,
+            payload: TilePayload::Leaf(LeafPayload::Solid([7, 8, 9, 0xFF])),
+        }),
+    ];
+    assert!(cli.install_pending_puts(&dup_puts).is_err());
+    assert_eq!(cli.l2_slot_state(2), None);
+
+    // 7. `CachePut` overwriting an occupied slot returns Err.
+    let overwrite_puts = vec![Some(FramePut {
+        put: CachePut::small(0),
+        rect,
+        payload: TilePayload::Leaf(LeafPayload::Solid([4, 5, 6, 0xFF])),
+    })];
+    assert!(cli.install_pending_puts(&overwrite_puts).is_err());
+
+    // 8. `CachePut` with out-of-range slot_id returns Err.
+    let oob_puts = vec![Some(FramePut {
+        put: CachePut::small(cfg.slot_id_limit() as u32),
+        rect,
+        payload: TilePayload::Leaf(LeafPayload::Solid([4, 5, 6, 0xFF])),
+    })];
+    assert!(cli.install_pending_puts(&oob_puts).is_err());
+
+    // 9. `commit_frame_s3fifo` targeting an occupied slot returns Err.
+    let bad_commit = vec![Some(FramePut {
+        put: CachePut::small(0),
+        rect,
+        payload: TilePayload::Leaf(LeafPayload::Solid([9, 9, 9, 0xFF])),
+    })];
+    assert!(cli.commit_frame_s3fifo(&[], bad_commit, false).is_err());
+}
+
+#[test]
+fn test_client_l1_lazy_promotion_pinning_rollback_and_recycling() {
+    let tile_w = 16u32;
+    let tile_h = 16u32;
+    let tile_bytes = (tile_w * tile_h * 4) as usize; // 1024 B
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: tile_w,
+        h: tile_h,
+    };
+    let cfg = TileCacheConfig::new(64 * 1024, 64).unwrap();
+    // L1 fits exactly 2 tiles (2048 B).
+    let mut cli = ClientTileCache::with_budgets(tile_bytes * 2, cfg);
+
+    // Admit 3 tiles into L2; cold `CachePut` must NOT allocate any L1 memory.
+    let puts: Vec<Option<FramePut>> = (0..3u32)
+        .map(|slot_id| {
+            Some(FramePut {
+                put: CachePut::small(slot_id),
+                rect,
+                payload: make_synthetic_payload(u64::from(slot_id) + 1, 64),
+            })
+        })
+        .collect();
+    cli.commit_frame_s3fifo(&[], puts, false).unwrap();
+    assert_eq!(cli.occupied_slots(), 3);
+    assert_eq!(cli.l1_occupied_slots(), 0);
+    assert_eq!(cli.l1_used_bytes(), 0);
+    assert_eq!(cli.l1_capacity_bytes(), 0);
+
+    let hit_ref = |slot_id: u32| {
+        CacheHitRef {
+            slot_id,
+            region: CacheHitRegion::Full,
+        }
+        .to_u24()
+        .unwrap()
+            + 1
+    };
+
+    // Frame 1: hit slot 0 twice (same slot -> 1 promote + 1 deferred) and slot 1 once.
+    let hits_f1 = [
+        AtomicU32::new(hit_ref(0)),
+        AtomicU32::new(hit_ref(0)),
+        AtomicU32::new(hit_ref(1)),
+    ];
+    let plan1 = cli
+        .prepare_step2_hits(&hits_f1, &[rect, rect, rect], &[], false)
+        .unwrap();
+    assert!(plan1.l1_ready_hits.is_empty());
+    assert_eq!(plan1.l1_promote_jobs.len(), 2);
+    assert_eq!(plan1.deferred_same_slot_hits.len(), 1);
+    assert!(plan1.direct_l2_hits.is_empty());
+
+    // Execute Step-2 promotions via `SyncL1Slots` + RAII `ClaimedL1Slot`.
+    {
+        let (sync_l1, l2_slots) = cli.step2_views();
+        for (worker_idx, &job) in plan1.l1_promote_jobs.iter().enumerate() {
+            assert!(matches!(
+                l2_slots[job.l2_slot as usize],
+                L2Slot::Occupied(_)
+            ));
+            // SAFETY: `prepare_step2_hits` assigned disjoint `l1_idx` per promote job.
+            let mut claimed = unsafe { sync_l1.claim_l1_slot(worker_idx, job) };
+            let fill = Vec4u8(job.l2_slot as u8, 0x22, 0x33, 0xFF);
+            {
+                let mut view = claimed.pixels_spare_view_mut();
+                for ry in 0..view.height() {
+                    view.row_mut(ry).fill(MaybeUninit::new(fill));
+                }
+            }
+            // SAFETY: Every pixel in `0..slot_w * slot_h` was initialized above.
+            let pixels = unsafe { claimed.commit() };
+            assert_eq!(pixels.len(), (tile_w * tile_h) as usize);
+            assert_eq!(pixels[0], fill);
+        }
+        // Deferred same-slot hit reads the newly-promoted L1 buffer.
+        let (src_px, stride) = unsafe { sync_l1.hit_src(plan1.deferred_same_slot_hits[0]) };
+        assert_eq!(stride, tile_w as usize);
+        assert_eq!(src_px[0], Vec4u8(0, 0x22, 0x33, 0xFF));
+    }
+    cli.finalize_step2_promotions(&plan1.l1_promote_jobs);
+    assert_eq!(cli.l1_occupied_slots(), 2);
+    assert_eq!(cli.l1_used_bytes(), tile_bytes * 2);
+    assert!(cli.l2_slot_state(0).unwrap().2);
+    assert!(cli.l2_slot_state(1).unwrap().2);
+    assert!(!cli.l2_slot_state(2).unwrap().2);
+
+    // Frame 2: hit slots 0, 1 (both warm L1 -> pinned!) AND slot 2 (L2 miss).
+    // Because slots 0 and 1 are pinned for Frame 2, slot 2 MUST NOT evict them
+    // and falls back cleanly to `direct_l2_hits`.
+    let hits_f2 = [
+        AtomicU32::new(hit_ref(0)),
+        AtomicU32::new(hit_ref(1)),
+        AtomicU32::new(hit_ref(2)),
+    ];
+    let plan2 = cli
+        .prepare_step2_hits(&hits_f2, &[rect, rect, rect], &[], false)
+        .unwrap();
+    assert_eq!(plan2.l1_ready_hits.len(), 2);
+    assert!(plan2.l1_promote_jobs.is_empty());
+    assert_eq!(plan2.direct_l2_hits.len(), 1);
+    assert!(matches!(
+        plan2.direct_l2_hits[0].source,
+        L2HitSource::Occupied(2)
+    ));
+
+    // Frame 3: hit slot 2 alone -> evicts LRU tail (slot 0), reserves L1 for
+    // slot 2, then drops `ClaimedL1Slot` WITHOUT `commit()` to test RAII rollback.
+    let hits_f3 = [AtomicU32::new(hit_ref(2))];
+    let plan3 = cli
+        .prepare_step2_hits(&hits_f3, &[rect], &[], false)
+        .unwrap();
+    assert_eq!(plan3.l1_promote_jobs.len(), 1);
+    {
+        let (sync_l1, _) = cli.step2_views();
+        let claimed = unsafe { sync_l1.claim_l1_slot(0, plan3.l1_promote_jobs[0]) };
+        drop(claimed);
+    }
+    cli.finalize_step2_promotions(&plan3.l1_promote_jobs);
+    assert_eq!(cli.l1_occupied_slots(), 1);
+    assert_eq!(cli.l1_used_bytes(), tile_bytes);
+    assert!(!cli.l2_slot_state(2).unwrap().2);
+
+    // `256 KiB` (`TILE_PIXELS`) buffer recycling across `reset_in_band` resyncs
+    // and full release via `clear_and_trim()`.
+    let full_rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 256,
+        h: 256,
+    };
+    let full_bytes = TILE_PIXELS * 4;
+    let mut cli_256k = ClientTileCache::with_budgets(full_bytes * 2, cfg);
+    cli_256k
+        .commit_frame_s3fifo(
+            &[],
+            vec![Some(FramePut {
+                put: CachePut::small(0),
+                rect: full_rect,
+                payload: make_synthetic_payload(1, 64),
+            })],
+            false,
+        )
+        .unwrap();
+    let hit_256k = [AtomicU32::new(hit_ref(0))];
+    let p_256k = cli_256k
+        .prepare_step2_hits(&hit_256k, &[full_rect], &[], false)
+        .unwrap();
+    {
+        let (sync_l1, _) = cli_256k.step2_views();
+        let mut claimed = unsafe { sync_l1.claim_l1_slot(0, p_256k.l1_promote_jobs[0]) };
+        {
+            let mut view = claimed.pixels_spare_view_mut();
+            for ry in 0..view.height() {
+                view.row_mut(ry)
+                    .fill(MaybeUninit::new(Vec4u8(7, 8, 9, 0xFF)));
+            }
+        }
+        unsafe { claimed.commit() };
+    }
+    cli_256k.finalize_step2_promotions(&p_256k.l1_promote_jobs);
+    let (ptr_before, cap_before) = cli_256k.l1_slot_buf_info(0).unwrap();
+    assert_eq!(cap_before, TILE_PIXELS);
+
+    // Active resync keeps the 256 KiB buffer in the worker recycle shard.
+    cli_256k.reset_in_band(cfg).unwrap();
+    assert_eq!(cli_256k.l1_occupied_slots(), 0);
+    assert_eq!(cli_256k.l1_capacity_bytes(), full_bytes);
+
+    // Re-admitting and promoting reuses the exact recycled 256 KiB allocation.
+    cli_256k
+        .commit_frame_s3fifo(
+            &[],
+            vec![Some(FramePut {
+                put: CachePut::small(0),
+                rect: full_rect,
+                payload: make_synthetic_payload(2, 64),
+            })],
+            false,
+        )
+        .unwrap();
+    let p_256k_2 = cli_256k
+        .prepare_step2_hits(&hit_256k, &[full_rect], &[], false)
+        .unwrap();
+    {
+        let (sync_l1, _) = cli_256k.step2_views();
+        let mut claimed = unsafe { sync_l1.claim_l1_slot(0, p_256k_2.l1_promote_jobs[0]) };
+        {
+            let mut view = claimed.pixels_spare_view_mut();
+            for ry in 0..view.height() {
+                view.row_mut(ry)
+                    .fill(MaybeUninit::new(Vec4u8(1, 2, 3, 0xFF)));
+            }
+        }
+        unsafe { claimed.commit() };
+    }
+    cli_256k.finalize_step2_promotions(&p_256k_2.l1_promote_jobs);
+    let (ptr_after, _) = cli_256k.l1_slot_buf_info(0).unwrap();
+    assert_eq!(ptr_after, ptr_before);
+
+    cli_256k.clear_and_trim();
+    assert_eq!(cli_256k.occupied_slots(), 0);
+    assert_eq!(cli_256k.l1_occupied_slots(), 0);
+    assert_eq!(cli_256k.l1_capacity_bytes(), 0);
+}
+
+#[test]
 fn test_flat_server_slot_compactness_and_metadata_hygiene() {
     assert_eq!(std::mem::size_of::<ServerSlot>(), 32);
     assert_eq!(std::mem::size_of::<GhostSlot>(), 32);
 
-    // 1. Lazy growth: fresh default cache allocates 0 heap bytes.
     let mut srv = ServerTileCache::new();
     assert_eq!(srv.metadata_bytes(), 0);
     assert_eq!(srv.l2_table_len(), 0);
@@ -277,11 +695,9 @@ fn test_flat_server_slot_compactness_and_metadata_hygiene() {
     assert_eq!(srv.ghost_arena_len(), 0);
     assert_eq!(srv.index_len(), 0);
 
-    // 2. Max-dimension 65536x1 and 1x65536 Strip1D tiles roundtrip losslessly
-    //    through `w_minus_1` / `h_minus_1` in both `ServerSlot` and `GhostSlot`,
-    //    and never collide with 1x1 tiles sharing the same hash.
     let tiny_cfg = TileCacheConfig::new(512, 2).unwrap();
     let mut srv_edge = ServerTileCache::with_config(tiny_cfg);
+    let mut cli_edge = ClientTileCache::with_budgets(0, tiny_cfg);
     let strip_wide = TileRect {
         x: 0,
         y: 0,
@@ -300,41 +716,66 @@ fn test_flat_server_slot_compactness_and_metadata_hygiene() {
         w: 1,
         h: 1,
     };
-    let run_strip =
-        |srv: &mut ServerTileCache, items: &[(TileRect, u64)]| -> Vec<TileCacheAction> {
-            let entries: Vec<BaseScanEntry> = items
-                .iter()
-                .enumerate()
-                .map(|(i, &(rect, _))| BaseScanEntry::Strip1D { rect, slot_idx: i })
-                .collect();
-            let hashes: Vec<TileHash> = items.iter().map(|&(_, id)| make_hash(id)).collect();
-            let plan = srv.plan_frame(&entries, None, &hashes, false, CompressionMode::Lossless);
-            let n = plan.tile_rects.len();
-            let put_results: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
-            for (idx, &act) in plan.actions.iter().enumerate() {
-                if let TileCacheAction::Put(_) = act {
+    let run_strip = |srv: &mut ServerTileCache,
+                     cli: &mut ClientTileCache,
+                     items: &[(TileRect, u64)]|
+     -> Vec<TileCacheAction> {
+        let entries: Vec<BaseScanEntry> = items
+            .iter()
+            .enumerate()
+            .map(|(i, &(rect, _))| BaseScanEntry::Strip1D { rect, slot_idx: i })
+            .collect();
+        let hashes: Vec<TileHash> = items.iter().map(|&(_, id)| make_hash(id)).collect();
+        let plan = srv.plan_frame(&entries, None, &hashes, false, CompressionMode::Lossless);
+        let n = plan.tile_rects.len();
+        let put_results: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
+        let hit_refs: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+        let mut frame_puts: Vec<Option<FramePut>> = (0..n).map(|_| None).collect();
+        for (idx, &act) in plan.actions.iter().enumerate() {
+            match act {
+                TileCacheAction::Hit(hr) => {
+                    hit_refs[idx].store(hr.to_u24().unwrap() + 1, Ordering::Relaxed);
+                },
+                TileCacheAction::Put(put) => {
                     let payload = make_synthetic_payload(idx as u64 + 1, 128);
                     put_results[idx].store(
                         pack_put_result(payload.l2_cached_bytes(), 0),
                         Ordering::Relaxed,
                     );
-                }
+                    frame_puts[idx] = Some(FramePut {
+                        put,
+                        rect: plan.tile_rects[idx],
+                        payload,
+                    });
+                },
+                TileCacheAction::Uncached => {},
             }
-            srv.commit_frame(&plan, &put_results, false, CompressionMode::Lossless);
-            plan.actions
-        };
+        }
+        srv.commit_frame(&plan, &put_results, false, CompressionMode::Lossless);
+        cli.commit_frame_s3fifo(&hit_refs, frame_puts, false)
+            .unwrap();
+        assert_eq!(srv.l2_slot_states(), cli.l2_slot_states());
+        plan.actions
+    };
 
-    let acts0 = run_strip(&mut srv_edge, &[(strip_wide, 42), (strip_tall, 42)]);
+    let acts0 = run_strip(
+        &mut srv_edge,
+        &mut cli_edge,
+        &[(strip_wide, 42), (strip_tall, 42)],
+    );
     assert!(matches!(acts0[0], TileCacheAction::Put(p) if !p.admit_main));
     assert!(matches!(acts0[1], TileCacheAction::Put(p) if !p.admit_main));
-    let acts1 = run_strip(&mut srv_edge, &[(tile_1x1, 42)]);
+    let acts1 = run_strip(&mut srv_edge, &mut cli_edge, &[(tile_1x1, 42)]);
     assert!(matches!(acts1[0], TileCacheAction::Put(p) if !p.admit_main));
     assert_eq!(srv_edge.ghost_len(), 1);
-    let acts2 = run_strip(&mut srv_edge, &[(strip_tall, 42), (strip_wide, 42)]);
+    let acts2 = run_strip(
+        &mut srv_edge,
+        &mut cli_edge,
+        &[(strip_tall, 42), (strip_wide, 42)],
+    );
     assert!(matches!(acts2[0], TileCacheAction::Hit(_)));
     assert!(matches!(acts2[1], TileCacheAction::Put(p) if p.admit_main));
 
-    // 3. `reconfigure(DISABLED)` drops backing memory even on small caches.
     assert!(srv_edge.metadata_bytes() > 0);
     srv_edge.reconfigure(TileCacheConfig::DISABLED);
     assert_eq!(srv_edge.metadata_bytes(), 0);
@@ -343,13 +784,13 @@ fn test_flat_server_slot_compactness_and_metadata_hygiene() {
     assert_eq!(srv_edge.ghost_arena_len(), 0);
     assert_eq!(srv_edge.index_len(), 0);
 
-    // 4. `clear()` drops oversized backing (> 2048 slots) cleanly to 0 bytes.
     if !cfg!(miri) {
         let big_cfg = TileCacheConfig::new(16 * 1024 * 1024, 4096).unwrap();
         let mut srv_big = ServerTileCache::with_config(big_cfg);
+        let mut cli_big = ClientTileCache::with_budgets(0, big_cfg);
         for batch in 0..25u64 {
             let ids: Vec<u64> = (0..100).map(|i| batch * 100 + i + 1).collect();
-            drive_server_strip_frame(&mut srv_big, &ids, 128, false);
+            drive_synthetic_frame(&mut srv_big, &mut cli_big, &ids, 128, false);
         }
         assert!(srv_big.l2_table_len() > 2048);
         assert!(srv_big.metadata_bytes() > 0);
@@ -408,14 +849,13 @@ fn test_flat_sub_hashes_freelist_recycling_and_ghost_ring_churn() {
     assert!(g3.contains(seed, &gkey(5)));
     assert_eq!(g3.slots.len(), 3);
 
-    // Splittable 256x256 insert/evict churn with Ghost hits: arenas must stay
-    // strictly bounded (`<= max_slots`).
     let raw_len = 384usize;
     let max_slots = if cfg!(miri) { 16u32 } else { 64u32 };
     let rounds = if cfg!(miri) { 20u64 } else { 250u64 };
     let batch_len = if cfg!(miri) { 6u64 } else { 20u64 };
     let cfg = TileCacheConfig::new(max_slots * 512, max_slots).unwrap();
     let mut srv = ServerTileCache::with_config(cfg);
+    let mut cli = ClientTileCache::with_budgets(0, cfg);
 
     let mut next_id = 1u64;
     let mut ghost_admissions = 0usize;
@@ -440,8 +880,14 @@ fn test_flat_sub_hashes_freelist_recycling_and_ghost_ring_churn() {
                 0u8,
             ));
         }
-        let (acts, _) =
-            drive_server_tile2d_frame(&mut srv, &batch, raw_len, false, CompressionMode::Lossless);
+        let (acts, _) = drive_tile2d_frame(
+            &mut srv,
+            &mut cli,
+            &batch,
+            raw_len,
+            false,
+            CompressionMode::Lossless,
+        );
         for a in acts {
             if matches!(a, TileCacheAction::Put(p) if p.admit_main) {
                 ghost_admissions += 1;
@@ -458,9 +904,10 @@ fn test_flat_sub_hashes_freelist_recycling_and_ghost_ring_churn() {
 }
 
 #[test]
-fn test_flat_server_subquads_hybrid_promotion_cold_fill_and_scale() {
+fn test_flat_server_client_lockstep_subquads_hybrid_cold_fill_and_scale() {
     let cfg_sub = TileCacheConfig::new(4 * 1024 * 1024, 1024).unwrap();
     let mut srv_sub = ServerTileCache::with_config(cfg_sub);
+    let mut cli_sub = ClientTileCache::with_budgets(0, cfg_sub);
 
     let r_200x100 = TileRect {
         x: 0,
@@ -500,8 +947,9 @@ fn test_flat_server_subquads_hybrid_promotion_cold_fill_and_scale() {
         subsamp: JpegSubsamp::Sub420,
     };
 
-    let (acts_init, _) = drive_server_tile2d_frame(
+    let (acts_init, _) = drive_tile2d_frame(
         &mut srv_sub,
+        &mut cli_sub,
         &[
             (r_200x100, [10, 11, 0, 0], PROMOTE_ALL),
             (r_100x200, [20, 21, 0, 0], PROMOTE_ALL),
@@ -592,7 +1040,6 @@ fn test_flat_server_subquads_hybrid_promotion_cold_fill_and_scale() {
         })
     );
 
-    // Hybrid lossless/lossy quadrant promotion isolation on `slot_256x256`.
     assert_eq!(
         srv_sub.lookup(make_hash(40), 128, 128, false, CompressionMode::Lossless),
         Some(CacheHitRef {
@@ -632,7 +1079,6 @@ fn test_flat_server_subquads_hybrid_promotion_cold_fill_and_scale() {
         );
     }
 
-    // `ColdFillDedup` reuse (Lossless fast path, Hybrid fallback, and `abort_cold_fill`).
     for &(mode, promo) in &[
         (CompressionMode::Lossless, 0u8),
         (hybrid_420, PROMOTE_TOP_LEFT | PROMOTE_BOTTOM_RIGHT),
@@ -726,10 +1172,10 @@ fn test_flat_server_subquads_hybrid_promotion_cold_fill_and_scale() {
     assert_eq!(srv_abort.index_len(), 0);
     assert_eq!(srv_abort.take_reset_pending(), Some(cfg_sub));
 
-    // 10k-slot scale check (scaled down under Miri).
     if !cfg!(miri) {
         let cfg_10k = TileCacheConfig::new(64 * 1024 * 1024, 10_000).unwrap();
         let mut srv_10k = ServerTileCache::with_config(cfg_10k);
+        let mut cli_10k = ClientTileCache::with_budgets(0, cfg_10k);
         let shapes = [
             TileRect {
                 x: 0,
@@ -771,9 +1217,17 @@ fn test_flat_server_subquads_hybrid_promotion_cold_fill_and_scale() {
                 batch.push((rect, [id, id + 1, id + 2, id + 3], 0u8));
                 id += 4;
             }
-            drive_server_tile2d_frame(&mut srv_10k, &batch, 128, false, CompressionMode::Lossless);
+            drive_tile2d_frame(
+                &mut srv_10k,
+                &mut cli_10k,
+                &batch,
+                128,
+                false,
+                CompressionMode::Lossless,
+            );
         }
         assert_eq!(srv_10k.occupied_slots(), 10_000);
+        assert_eq!(cli_10k.occupied_slots(), 10_000);
         assert_eq!(srv_10k.ghost_len(), 500);
         assert!(
             srv_10k.metadata_bytes() < 3 * 1024 * 1024,
@@ -797,8 +1251,9 @@ fn test_flat_server_subquads_hybrid_promotion_cold_fill_and_scale() {
                 0u8,
             ));
         }
-        let (hit_acts, _) = drive_server_tile2d_frame(
+        let (hit_acts, _) = drive_tile2d_frame(
             &mut srv_10k,
+            &mut cli_10k,
             &hit_batch,
             128,
             false,

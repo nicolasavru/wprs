@@ -12,29 +12,46 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Lockstep S3-FIFO connection-wide inter-frame tile cache metadata directory
-//! (`wprsd` flat-arena [`ServerTileCache`] indexed by `hashbrown::HashTable`).
+//! Lockstep S3-FIFO compressed L2 + client-local raw L1 connection-wide tile
+//! cache (`wprsd` flat-arena [`ServerTileCache`] and `wprsc` two-tier
+//! [`ClientTileCache`]).
 //!
-//! - **Compressed L2 (lockstep S3-FIFO)**: `wprsd` mirrors `wprsc`'s `Small`
-//!   (`10%`) and `Main` (`90%`) FIFOs plus a bounded `Ghost` ring
-//!   (`<= max_slots` entries) without storing pixel payloads, keeping each
-//!   128-bit [`TileHash`] once inside compact 32-byte arenas indexed by 4-byte
-//!   `hashbrown::HashTable<u32>` handles.
+//! - **Compressed L2 (lockstep S3-FIFO)**: `wprsc` retains wire-compressed
+//!   [`TilePayload`]s inside `Small` (`10%`) and `Main` (`90%`) FIFOs bounded
+//!   by the negotiated [`TileCacheConfig`] (`l2_budget_bytes` and `max_slots`),
+//!   while `wprsd` mirrors the exact same S3-FIFO metadata plus a bounded
+//!   `Ghost` ring (`<= max_slots` entries) without storing pixel payloads,
+//!   keeping each 128-bit [`TileHash`] once inside compact 32-byte arenas
+//!   indexed by 4-byte `hashbrown::HashTable<u32>` handles.
 //! - **Deterministic zero-eviction-wire lockstep**: Each frame draws `CachePut`
 //!   `slot_id`s from per-frame headroom (`slot_id_limit = max_slots +
 //!   max_frame_puts`), so live L2 slots are never overwritten during parallel
-//!   decode. Once Phase B joins, `wprsd` and `wprsc` execute the exact same
-//!   3-sub-pass S3-FIFO commit (`3a` inter-frame `CacheHit` frequency bumps ->
-//!   `3b` `CachePut` evictions/admissions in `tile_idx` order using
-//!   deterministic [`TilePayload::l2_cached_bytes`] -> `3c` intra-frame
-//!   `CacheHit` frequency bumps). `wprsd` signals `Ghost` hits with a single
-//!   header tag bit ([`CachePut::admit_main`]).
+//!   decode. After Phase B (`wprsd`) and Step 2 (`wprsc`) join, both sides run
+//!   the exact same 3-sub-pass S3-FIFO commit (`3a` inter-frame `CacheHit`
+//!   frequency bumps -> `3b` `CachePut` evictions/admissions in `tile_idx`
+//!   order using deterministic [`TilePayload::l2_cached_bytes`] -> `3c`
+//!   intra-frame `CacheHit` frequency bumps). `wprsd` signals `Ghost` hits with
+//!   a single header tag bit ([`CachePut::admit_main`]).
+//! - **Optional raw L1 (`wprsc`-local)**: Populated lazily **only** on L2
+//!   cache hits (`0` disables L1), bounded by `configured_l1_bytes` via an
+//!   intrusive O(1) LRU list. Cold `CachePut` tiles decode directly into
+//!   `wl_shm` without touching L1.
+//! - **Lazy growth**: Both L1 and L2 start empty and grow on demand, so small
+//!   sessions and cold 4K frames allocate only a few MiB rather than the full
+//!   configured budget.
 
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::hash::Hasher;
+use std::marker::PhantomData;
+use std::mem::MaybeUninit;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use hashbrown::HashTable;
@@ -46,18 +63,23 @@ use crate::filtering::phase_a::tile_quadrants;
 use crate::filtering::tile_hash::TileHash;
 use crate::filtering::tile_hash::TileHashKey;
 use crate::filtering::tile_hash::combine_quad_hashes;
+use crate::filtering::view::TileViewMut;
+use crate::prelude::*;
 use crate::serialization::framing::CacheHitRef;
 use crate::serialization::framing::CacheHitRegion;
 use crate::serialization::framing::CachePut;
 use crate::serialization::framing::CompressionMode;
+use crate::serialization::framing::DEFAULT_TILE_CACHE_L1_BYTES;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::LeafPayload;
+use crate::serialization::framing::MAX_TILE_CACHE_L1_BYTES;
 use crate::serialization::framing::SUBTILE_H;
 use crate::serialization::framing::SUBTILE_W;
 use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TileCacheConfig;
 use crate::serialization::framing::TilePayload;
 use crate::serialization::framing::TileRect;
+use crate::vec4u8::Vec4u8;
 
 /// Promotion bitmask flags applied during post-Phase-B commit in
 /// [`CompressionMode::Hybrid`] when a tile or sub-quadrant encoded losslessly
@@ -2050,6 +2072,1407 @@ impl ServerTileCache {
                 slot.freq = (slot.freq + 1).min(S3FIFO_MAX_FREQ);
             }
         }
+    }
+}
+
+/// Fast per-instance randomly-seeded hasher for short-lived frame-local slot
+/// dedup maps.
+#[derive(Debug, Copy, Clone)]
+struct TileHashBuildHasher {
+    seed: u64,
+}
+
+impl TileHashBuildHasher {
+    fn new() -> Self {
+        Self {
+            seed: RandomState::new().hash_one(0u64),
+        }
+    }
+}
+
+struct TileHashHasher {
+    state: u64,
+}
+
+impl TileHashHasher {
+    #[inline(always)]
+    fn mix(&mut self, word: u64) {
+        self.state = (self.state.rotate_left(5) ^ word).wrapping_mul(FX_MIX_K);
+    }
+}
+
+impl Hasher for TileHashHasher {
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &c in chunks {
+            self.mix(u64::from_ne_bytes(c));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.mix(u64::from_ne_bytes(tail));
+        }
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+}
+
+impl BuildHasher for TileHashBuildHasher {
+    type Hasher = TileHashHasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        TileHashHasher { state: self.seed }
+    }
+}
+
+/// Number of cache-line-aligned per-worker recycle stacks for `256 KiB`
+/// (`TILE_PIXELS`) client L1 pixel buffers. Power of two for cheap masking.
+const RECYCLE_SHARDS: usize = 32;
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct RecycleShard(Mutex<Vec<Vec<Vec4u8>>>);
+
+#[derive(Debug)]
+pub struct L2Entry {
+    pub w: u32,
+    pub h: u32,
+    pub has_alpha: bool,
+    pub freq: u8,
+    pub l2_bytes: usize,
+    /// Index into [`ClientTileCache::l1_entries`], or [`NONE_SLOT`] when this
+    /// tile is not currently decoded in L1.
+    pub l1_idx: u32,
+    /// Wire-compressed tile payload (`Split` sub-tile rects normalized to
+    /// `(0, 0)` so the slot can decode at any destination `(x, y)`).
+    pub payload: TilePayload,
+}
+
+#[derive(Debug)]
+pub enum L2Slot {
+    Empty,
+    /// Temporary marker installed during Step 2 for a Frame-N `CachePut` stored
+    /// in `frame_puts[put_tile_idx]` so intra-frame `CacheHit`s resolve in O(1).
+    PendingPut(usize),
+    Occupied(L2Entry),
+}
+
+#[derive(Debug)]
+pub struct L1Entry {
+    pub occupied: bool,
+    pub l2_slot: u32,
+    pub w: u32,
+    pub h: u32,
+    owner_shard: u8,
+    lru_prev: u32,
+    lru_next: u32,
+    pinned_gen: u64,
+    pub pixels: Vec<Vec4u8>,
+}
+
+impl L1Entry {
+    fn empty() -> Self {
+        Self {
+            occupied: false,
+            l2_slot: NONE_SLOT,
+            w: 0,
+            h: 0,
+            owner_shard: 0,
+            lru_prev: NONE_SLOT,
+            lru_next: NONE_SLOT,
+            pinned_gen: 0,
+            pixels: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn byte_len(&self) -> usize {
+        self.w as usize * self.h as usize * 4
+    }
+
+    #[inline]
+    fn capacity_bytes(&self) -> usize {
+        self.pixels.capacity() * std::mem::size_of::<Vec4u8>()
+    }
+
+    #[inline]
+    fn evict_keep_capacity(&mut self, recycled_shard: &mut Vec<Vec<Vec4u8>>) -> bool {
+        self.occupied = false;
+        self.l2_slot = NONE_SLOT;
+        self.w = 0;
+        self.h = 0;
+        self.pixels.clear();
+        if self.pixels.capacity() == TILE_PIXELS {
+            recycled_shard.push(std::mem::take(&mut self.pixels));
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn release_memory(&mut self) {
+        self.occupied = false;
+        self.l2_slot = NONE_SLOT;
+        self.w = 0;
+        self.h = 0;
+        self.pixels = Vec::new();
+    }
+}
+
+/// Pre-validated Step-2 warm L1 blit source descriptor.
+#[derive(Debug, Copy, Clone)]
+pub struct ValidatedCacheHit {
+    pub tile_idx: usize,
+    pub l1_idx: u32,
+    pub src_x: usize,
+    pub src_y: usize,
+}
+
+/// Pre-validated Step-2 L2->L1 promotion + blit job.
+#[derive(Debug, Copy, Clone)]
+pub struct L1PromoteJob {
+    pub tile_idx: usize,
+    pub l2_slot: u32,
+    pub l1_idx: u32,
+    pub slot_w: u32,
+    pub slot_h: u32,
+    pub src_x: usize,
+    pub src_y: usize,
+}
+
+/// Source payload location for a Step-2 direct L2 decode (when `L1 == 0`, L1
+/// is full of pinned hits, or an intra-frame hit targets a Frame-N `CachePut`).
+#[derive(Debug, Copy, Clone)]
+pub enum L2HitSource {
+    Occupied(u32),
+    PendingPut(usize),
+}
+
+/// Pre-validated Step-2 direct L2 decode job (no L1 insertion).
+#[derive(Debug, Copy, Clone)]
+pub struct DirectL2Hit {
+    pub tile_idx: usize,
+    pub source: L2HitSource,
+    pub slot_w: u32,
+    pub slot_h: u32,
+    pub region: CacheHitRegion,
+    pub src_x: usize,
+    pub src_y: usize,
+}
+
+/// Partitioned Step-2 `CacheHit` execution plan produced before parallel work.
+pub struct Step2HitPlan {
+    pub l1_ready_hits: Vec<ValidatedCacheHit>,
+    pub l1_promote_jobs: Vec<L1PromoteJob>,
+    pub direct_l2_hits: Vec<DirectL2Hit>,
+    pub deferred_same_slot_hits: Vec<ValidatedCacheHit>,
+}
+
+/// Owned `CachePut` tile captured during Step 1 for Step-2 intra-frame hits
+/// and Step-3 S3-FIFO admission.
+pub struct FramePut {
+    pub put: CachePut,
+    pub rect: TileRect,
+    pub payload: TilePayload,
+}
+
+/// RAII guard for an exclusively-claimed Step-2 L1 slot undergoing L2->L1
+/// decode.
+///
+/// Created by [`SyncL1Slots::claim_l1_slot`], which clears the entry
+/// (`occupied = false`, `w = 0`, `h = 0`, `pixels.clear()`) and ensures at
+/// least `slot_w * slot_h` pixels of uninitialized backing capacity. Callers
+/// decode directly into [`Self::pixels_spare_view_mut`] and finalize with
+/// [`Self::commit`].
+///
+/// If dropped without calling [`Self::commit`] (for example on an early `?`
+/// decode error or panic unwind), [`Drop`] releases the entry's pixel storage
+/// so uninitialized pixels or stale metadata are never exposed.
+pub struct ClaimedL1Slot<'a> {
+    // Safety invariant: when `Some(entry)`, `entry.pixels.capacity() >= w * h`,
+    // `entry.pixels.is_empty()`, and `entry` is exclusively owned by this
+    // guard for `'a`.
+    entry: Option<&'a mut L1Entry>,
+    w: u32,
+    h: u32,
+}
+
+impl<'a> ClaimedL1Slot<'a> {
+    /// Returns an exclusively-owned contiguous (`stride == w`) uninitialized
+    /// tile view over the slot's backing storage (`w * h` pixels).
+    #[inline(always)]
+    pub fn pixels_spare_view_mut(&mut self) -> TileViewMut<'_, MaybeUninit<Vec4u8>> {
+        let entry = self
+            .entry
+            .as_mut()
+            .expect("ClaimedL1Slot accessed after commit.");
+        let w = self.w as usize;
+        let h = self.h as usize;
+        let n_px = w * h;
+        TileViewMut::from_contiguous_slice(&mut entry.pixels.spare_capacity_mut()[..n_px], w, h)
+    }
+
+    /// Marks the slot valid after every pixel in `0..w * h` has been
+    /// initialized, returning an immutable slice of the L2-hot pixels for
+    /// immediate non-temporal streaming blit into the frame buffer.
+    ///
+    /// # Safety
+    /// Caller must have initialized all `w * h` pixels via
+    /// [`Self::pixels_spare_view_mut`].
+    #[inline]
+    pub unsafe fn commit(mut self) -> &'a [Vec4u8] {
+        let entry = self
+            .entry
+            .take()
+            .expect("ClaimedL1Slot::commit called on already-consumed guard.");
+        let n_px = self.w as usize * self.h as usize;
+        // SAFETY: `claim_l1_slot` ensured `capacity >= n_px` and cleared
+        // `pixels`, and caller guarantees all `n_px` pixels are initialized.
+        unsafe { entry.pixels.set_len(n_px) };
+        entry.w = self.w;
+        entry.h = self.h;
+        entry.occupied = true;
+        &entry.pixels
+    }
+}
+
+impl Drop for ClaimedL1Slot<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            entry.release_memory();
+        }
+    }
+}
+
+/// Lifetime-tied handle to [`ClientTileCache::l1_entries`] and its per-worker
+/// `256 KiB` recycle shards enabling parallel Step-2 L1 reads (on warm hits)
+/// and L1 writes (on disjoint newly-promoted slots) without creating a
+/// spanning `&[L1Entry]` slice.
+pub struct SyncL1Slots<'a> {
+    // Safety invariant: `base` points to `len` initialized `L1Entry` elements
+    // owned by the borrowed `ClientTileCache` for `'a`, and `l1_entries` is
+    // not resized or reallocated while `'a` is active.
+    base: *mut L1Entry,
+    len: usize,
+    recycled_256k: &'a [RecycleShard; RECYCLE_SHARDS],
+    recycled_256k_count: &'a AtomicUsize,
+    _marker: PhantomData<&'a mut [L1Entry]>,
+}
+
+// SAFETY: Step 2 partitions `l1_entries` into strictly disjoint read-only
+// (`l1_ready_hits`) and exclusively-owned writable (`l1_promote_jobs`) index
+// sets, `recycled_256k` shards are synchronized by `Mutex`,
+// `recycled_256k_count` is atomic, and `'a` prevents `ClientTileCache` from
+// being mutated or dropped until Step 2's `WorkerPool::execute` joins.
+unsafe impl Send for SyncL1Slots<'_> {}
+// SAFETY: Same as `Send`.
+unsafe impl Sync for SyncL1Slots<'_> {}
+
+impl SyncL1Slots<'_> {
+    /// # Safety
+    /// Caller must guarantee `l1_idx < self.len`.
+    #[inline]
+    unsafe fn entry_ptr(&self, l1_idx: u32) -> *mut L1Entry {
+        assert!((l1_idx as usize) < self.len, "L1 index out of bounds.");
+        // SAFETY: Bounds checked above; `base` points to `self.len` entries.
+        unsafe { self.base.add(l1_idx as usize) }
+    }
+
+    #[inline(never)]
+    fn pop_recycled_256k(&self, shard_idx: usize) -> Option<Vec<Vec4u8>> {
+        let pop_from = |idx: usize| -> Option<Vec<Vec4u8>> {
+            let mut stack = self.recycled_256k[idx].0.lock().unwrap();
+            let buf = stack.pop()?;
+            self.recycled_256k_count.fetch_sub(1, Ordering::Relaxed);
+            Some(buf)
+        };
+        if let Some(buf) = pop_from(shard_idx) {
+            return Some(buf);
+        }
+        if self.recycled_256k_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        for off in 1..RECYCLE_SHARDS {
+            if let Some(buf) = pop_from((shard_idx + off) & (RECYCLE_SHARDS - 1)) {
+                return Some(buf);
+            }
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn push_recycled_256k(&self, owner_shard: usize, buf: Vec<Vec4u8>) {
+        let mut stack = self.recycled_256k[owner_shard].0.lock().unwrap();
+        stack.push(buf);
+        self.recycled_256k_count.fetch_add(1, Ordering::Release);
+    }
+
+    /// Returns the source pixel slice starting at `(hit.src_x, hit.src_y)` and
+    /// row stride (`entry.w`) for a pre-validated warm L1 hit.
+    ///
+    /// # Safety
+    /// Caller must guarantee `hit.l1_idx < self.len`, that `entry` is occupied
+    /// and not concurrently mutated, and that `(hit.src_x, hit.src_y)` is in
+    /// bounds.
+    #[inline]
+    pub unsafe fn hit_src(&self, hit: ValidatedCacheHit) -> (&[Vec4u8], usize) {
+        // SAFETY: Caller guarantees `hit.l1_idx` is occupied and read-only during Step 2.
+        let entry = unsafe { &*self.entry_ptr(hit.l1_idx) };
+        let w = entry.w as usize;
+        let start = hit.src_y * w + hit.src_x;
+        (&entry.pixels[start..], w)
+    }
+
+    /// Claims exclusive ownership of `job.l1_idx` for a Step-2 L2->L1
+    /// promotion, reserving uninitialized backing storage for
+    /// `job.slot_w * job.slot_h` pixels and returning an RAII
+    /// [`ClaimedL1Slot`] guard that auto-invalidates on drop unless
+    /// [`ClaimedL1Slot::commit`] is called.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive ownership of `job.l1_idx < self.len` across
+    /// all concurrent Step-2 workers for the lifetime of the returned guard.
+    #[inline]
+    pub unsafe fn claim_l1_slot(&self, worker_idx: usize, job: L1PromoteJob) -> ClaimedL1Slot<'_> {
+        let tw = job.slot_w as usize;
+        let th = job.slot_h as usize;
+        let n_px = tw * th;
+        let shard_idx = worker_idx & (RECYCLE_SHARDS - 1);
+
+        // SAFETY: Caller holds exclusive ownership of `job.l1_idx`.
+        let entry = unsafe { &mut *self.entry_ptr(job.l1_idx) };
+        entry.occupied = false;
+        entry.w = 0;
+        entry.h = 0;
+        entry.pixels.clear();
+
+        if n_px == TILE_PIXELS {
+            if entry.pixels.capacity() < TILE_PIXELS {
+                if self.recycled_256k_count.load(Ordering::Acquire) != 0
+                    && let Some(buf) = self.pop_recycled_256k(shard_idx)
+                {
+                    entry.pixels = buf;
+                } else {
+                    entry.pixels.reserve_exact(TILE_PIXELS);
+                }
+            }
+        } else {
+            if entry.pixels.capacity() == TILE_PIXELS {
+                let owner = entry.owner_shard as usize;
+                let buf = std::mem::take(&mut entry.pixels);
+                self.push_recycled_256k(owner, buf);
+            }
+            if entry.pixels.capacity() < n_px {
+                entry.pixels.reserve_exact(n_px);
+            } else if entry.pixels.capacity() > n_px.saturating_mul(2) {
+                entry.pixels.shrink_to(n_px);
+            }
+        }
+        entry.owner_shard = shard_idx as u8;
+        ClaimedL1Slot {
+            entry: Some(entry),
+            w: job.slot_w,
+            h: job.slot_h,
+        }
+    }
+}
+
+/// Resolves `(src_x, src_y, region_w, region_h)` within a `slot_w x slot_h`
+/// cached tile for `region`.
+#[inline]
+fn resolve_hit_region(
+    slot_w: u32,
+    slot_h: u32,
+    region: CacheHitRegion,
+) -> Result<(usize, usize, u32, u32)> {
+    let sw = SUBTILE_W as u32;
+    let sh = SUBTILE_H as u32;
+    match region {
+        CacheHitRegion::Full => Ok((0, 0, slot_w, slot_h)),
+        CacheHitRegion::TopLeft => {
+            if slot_w <= sw && slot_h <= sh {
+                bail!("TopLeft region on non-splittable slot {slot_w}x{slot_h}.");
+            }
+            Ok((0, 0, slot_w.min(sw), slot_h.min(sh)))
+        },
+        CacheHitRegion::TopRight => {
+            if slot_w <= sw {
+                bail!("TopRight region on narrow slot {slot_w}x{slot_h}.");
+            }
+            Ok((SUBTILE_W, 0, slot_w - sw, slot_h.min(sh)))
+        },
+        CacheHitRegion::BottomLeft => {
+            if slot_h <= sh {
+                bail!("BottomLeft region on short slot {slot_w}x{slot_h}.");
+            }
+            Ok((0, SUBTILE_H, slot_w.min(sw), slot_h - sh))
+        },
+        CacheHitRegion::BottomRight => {
+            if slot_w <= sw || slot_h <= sh {
+                bail!("BottomRight region on slot {slot_w}x{slot_h}.");
+            }
+            Ok((SUBTILE_W, SUBTILE_H, slot_w - sw, slot_h - sh))
+        },
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+fn release_freed_heap_to_os() {
+    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and returns unused
+    // non-mmap heap pages to the OS after large cache clears.
+    unsafe {
+        nix::libc::malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu", not(miri))))]
+fn release_freed_heap_to_os() {}
+
+/// Two-tier connection-wide tile cache owned by `wprsc`:
+/// - **L2**: compressed S3-FIFO (`Small` 10% + `Main` 90%) in lockstep with
+///   [`ServerTileCache`], bounded by `active_l2` (`<= configured_l2`).
+/// - **L1**: strictly client-local raw decoded LRU pixel cache, populated
+///   lazily on L2 cache hits (`0` disables L1).
+#[derive(Debug)]
+pub struct ClientTileCache {
+    configured_l1_bytes: usize,
+    configured_l2: TileCacheConfig,
+    active_l2: TileCacheConfig,
+
+    l2_slots: Vec<L2Slot>,
+    small_queue: VecDeque<u32>,
+    main_queue: VecDeque<u32>,
+    small_bytes: usize,
+    main_bytes: usize,
+    l2_used_bytes: usize,
+    l2_occupied_count: usize,
+
+    l1_entries: Vec<L1Entry>,
+    l1_free_list: Vec<u32>,
+    l1_lru_head: u32,
+    l1_lru_tail: u32,
+    l1_used_bytes: usize,
+    l1_occupied_count: usize,
+    l1_gen: u64,
+    recycled_256k: Box<[RecycleShard; RECYCLE_SHARDS]>,
+    recycled_256k_count: AtomicUsize,
+}
+
+impl Default for ClientTileCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClientTileCache {
+    pub fn new() -> Self {
+        Self::with_budgets(DEFAULT_TILE_CACHE_L1_BYTES, TileCacheConfig::DEFAULT)
+    }
+
+    pub fn with_budgets(l1_budget_bytes: usize, l2_config: TileCacheConfig) -> Self {
+        let clamped_l1 = l1_budget_bytes.min(MAX_TILE_CACHE_L1_BYTES);
+        let clamped_l2 = l2_config.clamped();
+        Self {
+            configured_l1_bytes: clamped_l1,
+            configured_l2: clamped_l2,
+            active_l2: clamped_l2,
+            l2_slots: Vec::new(),
+            small_queue: VecDeque::new(),
+            main_queue: VecDeque::new(),
+            small_bytes: 0,
+            main_bytes: 0,
+            l2_used_bytes: 0,
+            l2_occupied_count: 0,
+            l1_entries: Vec::new(),
+            l1_free_list: Vec::new(),
+            l1_lru_head: NONE_SLOT,
+            l1_lru_tail: NONE_SLOT,
+            l1_used_bytes: 0,
+            l1_occupied_count: 0,
+            l1_gen: 0,
+            recycled_256k: Box::new(std::array::from_fn(|_| RecycleShard::default())),
+            recycled_256k_count: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn configured_l1_bytes(&self) -> usize {
+        self.configured_l1_bytes
+    }
+
+    #[inline]
+    pub fn configured_l2(&self) -> TileCacheConfig {
+        self.configured_l2
+    }
+
+    #[inline]
+    pub fn active_l2(&self) -> TileCacheConfig {
+        self.active_l2
+    }
+
+    /// Number of occupied compressed L2 slots.
+    #[inline]
+    pub fn occupied_slots(&self) -> usize {
+        self.l2_occupied_count
+    }
+
+    /// Compressed L2 byte usage (matching [`ServerTileCache::used_bytes`]).
+    #[inline]
+    pub fn used_bytes(&self) -> usize {
+        self.l2_used_bytes
+    }
+
+    #[inline]
+    pub fn small_slots(&self) -> usize {
+        self.small_queue.len()
+    }
+
+    #[inline]
+    pub fn main_slots(&self) -> usize {
+        self.main_queue.len()
+    }
+
+    #[inline]
+    pub fn l1_occupied_slots(&self) -> usize {
+        self.l1_occupied_count
+    }
+
+    #[inline]
+    pub fn l1_used_bytes(&self) -> usize {
+        self.l1_used_bytes
+    }
+
+    #[inline]
+    pub fn l2_table_len(&self) -> usize {
+        self.l2_slots.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn l1_capacity_bytes(&self) -> usize {
+        let entry_cap = self
+            .l1_entries
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(e.capacity_bytes()));
+        let recycled_cap = self.recycled_256k.iter().fold(0usize, |acc, shard| {
+            let stack = shard.0.lock().unwrap();
+            let bytes = stack.iter().fold(0usize, |b, v| {
+                b.saturating_add(v.capacity() * std::mem::size_of::<Vec4u8>())
+            });
+            acc.saturating_add(bytes)
+        });
+        entry_cap.saturating_add(recycled_cap)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn l2_slot_state(&self, slot_id: u32) -> Option<(u8, usize, bool)> {
+        match self.l2_slots.get(slot_id as usize)? {
+            L2Slot::Occupied(entry) => {
+                Some((entry.freq, entry.l2_bytes, entry.l1_idx != NONE_SLOT))
+            },
+            L2Slot::Empty | L2Slot::PendingPut(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn l2_slot_states(&self) -> Vec<(u32, u8, usize)> {
+        self.l2_slots
+            .iter()
+            .enumerate()
+            .filter_map(|(id, slot)| match slot {
+                L2Slot::Occupied(entry) => Some((id as u32, entry.freq, entry.l2_bytes)),
+                L2Slot::Empty | L2Slot::PendingPut(_) => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn l1_slot_buf_info(&self, l2_slot_id: u32) -> Option<(*const Vec4u8, usize)> {
+        let L2Slot::Occupied(entry) = self.l2_slots.get(l2_slot_id as usize)? else {
+            return None;
+        };
+        if entry.l1_idx == NONE_SLOT {
+            return None;
+        }
+        let l1 = &self.l1_entries[entry.l1_idx as usize];
+        Some((l1.pixels.as_ptr(), l1.pixels.capacity()))
+    }
+
+    /// Unconditionally clears both L2 and L1 and drops all backing allocations.
+    pub fn clear(&mut self) {
+        self.clear_inner();
+    }
+
+    /// Clears both L2 and L1, drops all backing allocations, and asks glibc to
+    /// return freed heap pages to the OS when releasing `>= 1 MiB` (call on
+    /// peer disconnect).
+    pub fn clear_and_trim(&mut self) {
+        let released = self.clear_inner();
+        if released >= 1024 * 1024 {
+            release_freed_heap_to_os();
+        }
+    }
+
+    fn clear_inner(&mut self) -> usize {
+        let recycled_count = *self.recycled_256k_count.get_mut();
+        let released = self
+            .l2_used_bytes
+            .saturating_add(self.l1_used_bytes)
+            .saturating_add(recycled_count.saturating_mul(TILE_PIXELS * 4));
+
+        self.l2_slots = Vec::new();
+        self.small_queue = VecDeque::new();
+        self.main_queue = VecDeque::new();
+        self.small_bytes = 0;
+        self.main_bytes = 0;
+        self.l2_used_bytes = 0;
+        self.l2_occupied_count = 0;
+
+        self.l1_entries = Vec::new();
+        self.l1_free_list = Vec::new();
+        self.l1_lru_head = NONE_SLOT;
+        self.l1_lru_tail = NONE_SLOT;
+        self.l1_used_bytes = 0;
+        self.l1_occupied_count = 0;
+        if recycled_count != 0 {
+            for shard in self.recycled_256k.iter_mut() {
+                let stack = shard.0.get_mut().unwrap();
+                stack.clear();
+                stack.shrink_to_fit();
+            }
+            *self.recycled_256k_count.get_mut() = 0;
+        }
+
+        self.active_l2 = self.configured_l2;
+        released
+    }
+
+    /// Applies an in-band `reset_tile_cache: Some(cfg)` from a frame header,
+    /// clearing L2 and L1 and adopting `cfg` when it lies within
+    /// `self.configured_l2`. Rejects any server config that exceeds this
+    /// client's local L2 cap.
+    pub fn reset_in_band(&mut self, cfg: TileCacheConfig) -> Result<()> {
+        cfg.validate().location(loc!())?;
+        if cfg.is_enabled()
+            && (!self.configured_l2.is_enabled()
+                || cfg.l2_budget_bytes > self.configured_l2.l2_budget_bytes
+                || cfg.max_slots > self.configured_l2.max_slots)
+        {
+            bail!(
+                "In-band reset_tile_cache ({cfg:?}) exceeds client configured L2 cap ({:?}).",
+                self.configured_l2
+            );
+        }
+
+        self.l2_slots.clear();
+        if self.l2_slots.capacity() > 4096 {
+            self.l2_slots.shrink_to(0);
+        }
+        self.small_queue.clear();
+        self.main_queue.clear();
+        self.small_bytes = 0;
+        self.main_bytes = 0;
+        self.l2_used_bytes = 0;
+        self.l2_occupied_count = 0;
+
+        if !cfg.is_enabled() || self.configured_l1_bytes == 0 {
+            let had_l1 = self.l1_used_bytes != 0 || *self.recycled_256k_count.get_mut() != 0;
+            self.l1_entries = Vec::new();
+            self.l1_free_list = Vec::new();
+            self.l1_lru_head = NONE_SLOT;
+            self.l1_lru_tail = NONE_SLOT;
+            self.l1_used_bytes = 0;
+            self.l1_occupied_count = 0;
+            for shard in self.recycled_256k.iter_mut() {
+                let stack = shard.0.get_mut().unwrap();
+                stack.clear();
+                stack.shrink_to_fit();
+            }
+            *self.recycled_256k_count.get_mut() = 0;
+            if had_l1 {
+                release_freed_heap_to_os();
+            }
+        } else if self.l1_occupied_count != 0 {
+            // Keep `256 KiB` L1 buffers warm in per-worker recycle stacks on
+            // active resyncs so immediate re-warming avoids page-fault churn.
+            let mut added = 0usize;
+            self.l1_free_list.clear();
+            for (idx, entry) in self.l1_entries.iter_mut().enumerate() {
+                entry.lru_prev = NONE_SLOT;
+                entry.lru_next = NONE_SLOT;
+                if entry.occupied {
+                    let stack = self.recycled_256k[entry.owner_shard as usize]
+                        .0
+                        .get_mut()
+                        .unwrap();
+                    if entry.evict_keep_capacity(stack) {
+                        added += 1;
+                    }
+                }
+                self.l1_free_list.push(idx as u32);
+            }
+            *self.recycled_256k_count.get_mut() += added;
+            self.l1_lru_head = NONE_SLOT;
+            self.l1_lru_tail = NONE_SLOT;
+            self.l1_used_bytes = 0;
+            self.l1_occupied_count = 0;
+            self.trim_l1_capacity();
+        }
+
+        self.active_l2 = if cfg.is_enabled() {
+            cfg
+        } else {
+            TileCacheConfig::DISABLED
+        };
+        Ok(())
+    }
+
+    /// Applies header-level cache control (`reset_tile_cache`) before Step-1
+    /// decoding begins.
+    pub fn apply_header_ops(&mut self, reset_tile_cache: Option<TileCacheConfig>) -> Result<()> {
+        if let Some(cfg) = reset_tile_cache {
+            self.reset_in_band(cfg).location(loc!())?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn l1_lru_unlink(&mut self, l1_idx: u32) {
+        let idx = l1_idx as usize;
+        let prev = self.l1_entries[idx].lru_prev;
+        let next = self.l1_entries[idx].lru_next;
+        if prev != NONE_SLOT {
+            self.l1_entries[prev as usize].lru_next = next;
+        } else {
+            self.l1_lru_head = next;
+        }
+        if next != NONE_SLOT {
+            self.l1_entries[next as usize].lru_prev = prev;
+        } else {
+            self.l1_lru_tail = prev;
+        }
+        self.l1_entries[idx].lru_prev = NONE_SLOT;
+        self.l1_entries[idx].lru_next = NONE_SLOT;
+    }
+
+    #[inline]
+    fn l1_lru_push_front(&mut self, l1_idx: u32) {
+        let idx = l1_idx as usize;
+        let old_head = self.l1_lru_head;
+        self.l1_entries[idx].lru_prev = NONE_SLOT;
+        self.l1_entries[idx].lru_next = old_head;
+        if old_head != NONE_SLOT {
+            self.l1_entries[old_head as usize].lru_prev = l1_idx;
+        } else {
+            self.l1_lru_tail = l1_idx;
+        }
+        self.l1_lru_head = l1_idx;
+    }
+
+    #[inline]
+    fn l1_touch_and_pin(&mut self, l1_idx: u32) {
+        let idx = l1_idx as usize;
+        assert!(self.l1_entries[idx].occupied);
+        self.l1_entries[idx].pinned_gen = self.l1_gen;
+        if self.l1_lru_head != l1_idx {
+            self.l1_lru_unlink(l1_idx);
+            self.l1_lru_push_front(l1_idx);
+        }
+    }
+
+    fn l1_evict_entry(&mut self, l1_idx: u32) {
+        let idx = l1_idx as usize;
+        assert!(self.l1_entries[idx].occupied);
+        let l2_slot = self.l1_entries[idx].l2_slot;
+        let bytes = self.l1_entries[idx].byte_len();
+        let owner = self.l1_entries[idx].owner_shard as usize;
+
+        self.l1_lru_unlink(l1_idx);
+        if l2_slot != NONE_SLOT
+            && let Some(L2Slot::Occupied(l2)) = self.l2_slots.get_mut(l2_slot as usize)
+            && l2.l1_idx == l1_idx
+        {
+            l2.l1_idx = NONE_SLOT;
+        }
+
+        let stack = self.recycled_256k[owner].0.get_mut().unwrap();
+        if self.l1_entries[idx].evict_keep_capacity(stack) {
+            *self.recycled_256k_count.get_mut() += 1;
+        }
+        self.l1_used_bytes -= bytes;
+        self.l1_occupied_count -= 1;
+        self.l1_free_list.push(l1_idx);
+    }
+
+    /// Reserves an unpinned L1 slot for a Step-2 L2->L1 promotion of
+    /// `(l2_slot, w, h)`. Returns `None` without evicting when L1 is disabled
+    /// or pinned hits fill the L1 budget.
+    fn l1_alloc_for_promote(&mut self, l2_slot: u32, w: u32, h: u32) -> Option<u32> {
+        let need_bytes = w as usize * h as usize * 4;
+        if self.configured_l1_bytes == 0 || need_bytes > self.configured_l1_bytes {
+            return None;
+        }
+        let mut bytes_to_free = self
+            .l1_used_bytes
+            .saturating_add(need_bytes)
+            .saturating_sub(self.configured_l1_bytes);
+        if bytes_to_free > 0 {
+            let mut freeable = 0usize;
+            let mut cur = self.l1_lru_tail;
+            while cur != NONE_SLOT && freeable < bytes_to_free {
+                let entry = &self.l1_entries[cur as usize];
+                if entry.pinned_gen != self.l1_gen {
+                    freeable += entry.byte_len();
+                }
+                cur = entry.lru_prev;
+            }
+            if freeable < bytes_to_free {
+                return None;
+            }
+            let mut cur = self.l1_lru_tail;
+            while cur != NONE_SLOT && bytes_to_free > 0 {
+                let prev = self.l1_entries[cur as usize].lru_prev;
+                if self.l1_entries[cur as usize].pinned_gen != self.l1_gen {
+                    let freed = self.l1_entries[cur as usize].byte_len();
+                    self.l1_evict_entry(cur);
+                    bytes_to_free = bytes_to_free.saturating_sub(freed);
+                }
+                cur = prev;
+            }
+        }
+
+        let l1_idx = if let Some(idx) = self.l1_free_list.pop() {
+            idx
+        } else {
+            let idx = self.l1_entries.len() as u32;
+            self.l1_entries.push(L1Entry::empty());
+            idx
+        };
+
+        let entry = &mut self.l1_entries[l1_idx as usize];
+        entry.occupied = false;
+        entry.l2_slot = l2_slot;
+        entry.w = w;
+        entry.h = h;
+        entry.pinned_gen = self.l1_gen;
+        self.l1_lru_push_front(l1_idx);
+        self.l1_used_bytes += need_bytes;
+        self.l1_occupied_count += 1;
+        Some(l1_idx)
+    }
+
+    /// Trims excess backing capacity across recycled stacks and L1 entries so
+    /// total retained L1 capacity never exceeds `self.configured_l1_bytes`.
+    pub fn trim_l1_capacity(&mut self) {
+        let budget = self.configured_l1_bytes;
+        let mut capacity_bytes = self
+            .l1_entries
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(e.capacity_bytes()));
+        let mut recycled_count = *self.recycled_256k_count.get_mut();
+        if recycled_count != 0 {
+            recycled_count = 0;
+            for shard in self.recycled_256k.iter_mut() {
+                let stack = shard.0.get_mut().unwrap();
+                recycled_count += stack.len();
+                for buf in stack.iter() {
+                    capacity_bytes = capacity_bytes
+                        .saturating_add(buf.capacity() * std::mem::size_of::<Vec4u8>());
+                }
+            }
+            *self.recycled_256k_count.get_mut() = recycled_count;
+        }
+
+        if capacity_bytes <= budget {
+            return;
+        }
+        if recycled_count != 0 {
+            for shard in self.recycled_256k.iter_mut() {
+                let stack = shard.0.get_mut().unwrap();
+                while capacity_bytes > budget {
+                    let Some(buf) = stack.pop() else {
+                        break;
+                    };
+                    recycled_count -= 1;
+                    capacity_bytes -= buf.capacity() * std::mem::size_of::<Vec4u8>();
+                }
+                if capacity_bytes <= budget {
+                    break;
+                }
+            }
+            *self.recycled_256k_count.get_mut() = recycled_count;
+        }
+        if capacity_bytes > budget {
+            for entry in &mut self.l1_entries {
+                if !entry.occupied {
+                    let cap = entry.capacity_bytes();
+                    if cap != 0 {
+                        entry.release_memory();
+                        capacity_bytes -= cap;
+                        if capacity_bytes <= budget {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if capacity_bytes > budget {
+            for entry in &mut self.l1_entries {
+                if entry.occupied {
+                    let old_cap = entry.capacity_bytes();
+                    let live = entry.byte_len();
+                    if old_cap > live {
+                        entry.pixels.shrink_to_fit();
+                        let new_cap = entry.capacity_bytes();
+                        capacity_bytes -= old_cap.saturating_sub(new_cap);
+                        if capacity_bytes <= budget {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Installs temporary [`L2Slot::PendingPut`] markers for every `FramePut`.
+    /// Returns the list of installed `slot_id`s (to be cleared via
+    /// [`Self::clear_pending_puts`] on both normal completion and error paths).
+    pub fn install_pending_puts(&mut self, frame_puts: &[Option<FramePut>]) -> Result<Vec<u32>> {
+        let limit = self.active_l2.slot_id_limit();
+        let mut installed = Vec::new();
+        for (tile_idx, slot_opt) in frame_puts.iter().enumerate() {
+            let Some(fp) = slot_opt.as_ref() else {
+                continue;
+            };
+            let slot_id = fp.put.slot_id;
+            let idx = slot_id as usize;
+            if idx >= limit {
+                self.clear_pending_puts(&installed);
+                bail!("CachePut slot_id {slot_id} out of range (limit {limit}).");
+            }
+            if self.l2_slots.len() <= idx {
+                self.l2_slots.resize_with(idx + 1, || L2Slot::Empty);
+            }
+            match &self.l2_slots[idx] {
+                L2Slot::Empty => {},
+                L2Slot::PendingPut(_) => {
+                    self.clear_pending_puts(&installed);
+                    bail!("Duplicate CachePut slot_id {slot_id} in frame.");
+                },
+                L2Slot::Occupied(_) => {
+                    self.clear_pending_puts(&installed);
+                    bail!("CachePut slot_id {slot_id} overwrites occupied L2 slot.");
+                },
+            }
+            self.l2_slots[idx] = L2Slot::PendingPut(tile_idx);
+            installed.push(slot_id);
+        }
+        Ok(installed)
+    }
+
+    /// Removes all temporary [`L2Slot::PendingPut`] markers installed by
+    /// [`Self::install_pending_puts`].
+    pub fn clear_pending_puts(&mut self, pending_slots: &[u32]) {
+        for &slot_id in pending_slots {
+            if let Some(slot) = self.l2_slots.get_mut(slot_id as usize)
+                && matches!(slot, L2Slot::PendingPut(_))
+            {
+                *slot = L2Slot::Empty;
+            }
+        }
+    }
+
+    /// Validates that every recorded `CacheHit` in `puts_only` mode references
+    /// either a live L2 slot or an installed Frame-N [`L2Slot::PendingPut`].
+    pub fn validate_puts_only_hits(&self, hit_refs: &[AtomicU32]) -> Result<()> {
+        for cell in hit_refs {
+            let raw = cell.load(Ordering::Relaxed);
+            if raw == 0 {
+                continue;
+            }
+            let hit_ref = CacheHitRef::from_u24(raw - 1).location(loc!())?;
+            if matches!(
+                self.l2_slots.get(hit_ref.slot_id as usize),
+                None | Some(L2Slot::Empty)
+            ) {
+                bail!(
+                    "CacheHit references empty slot {} in puts-only mode.",
+                    hit_ref.slot_id
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates all Step-2 `CacheHit`s, pins warm L1 hits upfront so L2->L1
+    /// promotions cannot evict them, allocates disjoint L1 target slots for
+    /// unique L2 misses, and partitions jobs for parallel Step-2 execution.
+    pub fn prepare_step2_hits(
+        &mut self,
+        hit_refs: &[AtomicU32],
+        tile_rects: &[TileRect],
+        frame_puts: &[Option<FramePut>],
+        has_alpha: bool,
+    ) -> Result<Step2HitPlan> {
+        self.l1_gen = self.l1_gen.wrapping_add(1).max(1);
+
+        // Pre-pass: touch and pin every already-warm L1 hit BEFORE any L2->L1
+        // promotion can evict from the L1 LRU tail.
+        let mut decoded_hits = Vec::new();
+        for (tile_idx, cell) in hit_refs.iter().enumerate() {
+            let raw = cell.load(Ordering::Relaxed);
+            if raw == 0 {
+                continue;
+            }
+            let hit_ref = CacheHitRef::from_u24(raw - 1).location(loc!())?;
+            let dst_rect = tile_rects[tile_idx];
+            match self.l2_slots.get(hit_ref.slot_id as usize) {
+                None | Some(L2Slot::Empty) => {
+                    bail!("CacheHit references empty slot {}.", hit_ref.slot_id);
+                },
+                Some(L2Slot::PendingPut(put_idx)) => {
+                    let fp = frame_puts[*put_idx]
+                        .as_ref()
+                        .expect("PendingPut index must be valid.");
+                    let (src_x, src_y, exp_w, exp_h) =
+                        resolve_hit_region(fp.rect.w, fp.rect.h, hit_ref.region)
+                            .location(loc!())?;
+                    if exp_w != dst_rect.w || exp_h != dst_rect.h {
+                        bail!(
+                            "CacheHit pending slot {} ({:?}) dimensions {exp_w}x{exp_h} != tile rect {}x{}.",
+                            hit_ref.slot_id,
+                            hit_ref.region,
+                            dst_rect.w,
+                            dst_rect.h
+                        );
+                    }
+                    decoded_hits.push((
+                        tile_idx,
+                        hit_ref,
+                        L2HitSource::PendingPut(*put_idx),
+                        fp.rect.w,
+                        fp.rect.h,
+                        src_x,
+                        src_y,
+                    ));
+                },
+                Some(L2Slot::Occupied(entry)) => {
+                    if entry.has_alpha != has_alpha {
+                        bail!(
+                            "CacheHit slot {} has_alpha={} does not match frame has_alpha={has_alpha}.",
+                            hit_ref.slot_id,
+                            entry.has_alpha
+                        );
+                    }
+                    let (src_x, src_y, exp_w, exp_h) =
+                        resolve_hit_region(entry.w, entry.h, hit_ref.region).location(loc!())?;
+                    if exp_w != dst_rect.w || exp_h != dst_rect.h {
+                        bail!(
+                            "CacheHit slot {} ({:?}) dimensions {exp_w}x{exp_h} != tile rect {}x{}.",
+                            hit_ref.slot_id,
+                            hit_ref.region,
+                            dst_rect.w,
+                            dst_rect.h
+                        );
+                    }
+                    let (w, h, l1_idx) = (entry.w, entry.h, entry.l1_idx);
+                    if l1_idx != NONE_SLOT {
+                        self.l1_touch_and_pin(l1_idx);
+                    }
+                    decoded_hits.push((
+                        tile_idx,
+                        hit_ref,
+                        L2HitSource::Occupied(hit_ref.slot_id),
+                        w,
+                        h,
+                        src_x,
+                        src_y,
+                    ));
+                },
+            }
+        }
+
+        let mut l1_ready_hits = Vec::new();
+        let mut l1_promote_jobs = Vec::new();
+        let mut direct_l2_hits = Vec::new();
+        let mut deferred_same_slot_hits = Vec::new();
+        let mut promoted_this_frame: HashMap<u32, u32, TileHashBuildHasher> =
+            HashMap::with_hasher(TileHashBuildHasher::new());
+
+        for (tile_idx, hit_ref, source, slot_w, slot_h, src_x, src_y) in decoded_hits {
+            match source {
+                L2HitSource::PendingPut(_) => {
+                    direct_l2_hits.push(DirectL2Hit {
+                        tile_idx,
+                        source,
+                        slot_w,
+                        slot_h,
+                        region: hit_ref.region,
+                        src_x,
+                        src_y,
+                    });
+                },
+                L2HitSource::Occupied(slot_id) => {
+                    let l1_idx = match &self.l2_slots[slot_id as usize] {
+                        L2Slot::Occupied(entry) => entry.l1_idx,
+                        _ => unreachable!("validated Occupied above"),
+                    };
+                    if l1_idx != NONE_SLOT {
+                        l1_ready_hits.push(ValidatedCacheHit {
+                            tile_idx,
+                            l1_idx,
+                            src_x,
+                            src_y,
+                        });
+                    } else if let Some(&assigned_l1) = promoted_this_frame.get(&slot_id) {
+                        deferred_same_slot_hits.push(ValidatedCacheHit {
+                            tile_idx,
+                            l1_idx: assigned_l1,
+                            src_x,
+                            src_y,
+                        });
+                    } else if let Some(new_l1) = self.l1_alloc_for_promote(slot_id, slot_w, slot_h)
+                    {
+                        promoted_this_frame.insert(slot_id, new_l1);
+                        l1_promote_jobs.push(L1PromoteJob {
+                            tile_idx,
+                            l2_slot: slot_id,
+                            l1_idx: new_l1,
+                            slot_w,
+                            slot_h,
+                            src_x,
+                            src_y,
+                        });
+                    } else {
+                        direct_l2_hits.push(DirectL2Hit {
+                            tile_idx,
+                            source,
+                            slot_w,
+                            slot_h,
+                            region: hit_ref.region,
+                            src_x,
+                            src_y,
+                        });
+                    }
+                },
+            }
+        }
+
+        Ok(Step2HitPlan {
+            l1_ready_hits,
+            l1_promote_jobs,
+            direct_l2_hits,
+            deferred_same_slot_hits,
+        })
+    }
+
+    /// Returns disjoint references to `(SyncL1Slots, &[L2Slot])` for parallel
+    /// Step-2 workers without aliasing `l1_entries` and `l2_slots`.
+    #[inline]
+    pub fn step2_views(&mut self) -> (SyncL1Slots<'_>, &[L2Slot]) {
+        let sync_l1 = SyncL1Slots {
+            base: self.l1_entries.as_mut_ptr(),
+            len: self.l1_entries.len(),
+            recycled_256k: &self.recycled_256k,
+            recycled_256k_count: &self.recycled_256k_count,
+            _marker: PhantomData,
+        };
+        (sync_l1, &self.l2_slots)
+    }
+
+    /// Links every succeeded Step-2 L2->L1 promotion into its [`L2Entry`],
+    /// rolls back any failed/unreached promotion cleanly, and trims L1 capacity
+    /// to `configured_l1_bytes`.
+    pub fn finalize_step2_promotions(&mut self, promote_jobs: &[L1PromoteJob]) {
+        if promote_jobs.is_empty() {
+            return;
+        }
+        for job in promote_jobs {
+            let l1_idx = job.l1_idx as usize;
+            if self.l1_entries[l1_idx].occupied {
+                if let L2Slot::Occupied(entry) = &mut self.l2_slots[job.l2_slot as usize] {
+                    entry.l1_idx = job.l1_idx;
+                }
+            } else {
+                // Roll back reserved L1 entry after a Step-2 decode error.
+                // `ClaimedL1Slot::drop` zeroes `entry.{w, h}`, so compute the
+                // reserved byte count from `job.{slot_w, slot_h}`.
+                let bytes = job.slot_w as usize * job.slot_h as usize * 4;
+                self.l1_lru_unlink(job.l1_idx);
+                self.l1_entries[l1_idx].release_memory();
+                self.l1_used_bytes -= bytes;
+                self.l1_occupied_count -= 1;
+                self.l1_free_list.push(job.l1_idx);
+            }
+        }
+        self.trim_l1_capacity();
+    }
+
+    fn evict_l2_slot(&mut self, slot_id: u32) {
+        let prev = std::mem::replace(&mut self.l2_slots[slot_id as usize], L2Slot::Empty);
+        let L2Slot::Occupied(entry) = prev else {
+            unreachable!("evict_l2_slot called on non-occupied slot {slot_id}");
+        };
+        if entry.l1_idx != NONE_SLOT {
+            self.l1_evict_entry(entry.l1_idx);
+        }
+        self.l2_used_bytes -= entry.l2_bytes;
+        self.l2_occupied_count -= 1;
+    }
+
+    fn evict_l2_for_insert(&mut self, need_bytes: usize) -> bool {
+        let max_slots = self.active_l2.max_slots as usize;
+        let budget = self.active_l2.l2_budget_bytes as usize;
+        assert!(need_bytes <= budget && max_slots > 0);
+        let mut evicted_any_l1 = false;
+        while self.l2_occupied_count >= max_slots || self.l2_used_bytes + need_bytes > budget {
+            assert!(self.l2_occupied_count > 0);
+            if should_evict_from_small(
+                self.active_l2,
+                self.small_queue.len(),
+                self.small_bytes,
+                self.main_queue.is_empty(),
+            ) {
+                let slot_id = self
+                    .small_queue
+                    .pop_front()
+                    .expect("S3-FIFO small_queue must be non-empty.");
+                let (slot_bytes, freq, has_l1) = match &self.l2_slots[slot_id as usize] {
+                    L2Slot::Occupied(e) => (e.l2_bytes, e.freq, e.l1_idx != NONE_SLOT),
+                    _ => unreachable!("small_queue slot not occupied"),
+                };
+                self.small_bytes -= slot_bytes;
+                if freq > 0 {
+                    if let L2Slot::Occupied(e) = &mut self.l2_slots[slot_id as usize] {
+                        e.freq = 0;
+                    }
+                    self.main_queue.push_back(slot_id);
+                    self.main_bytes += slot_bytes;
+                } else {
+                    evicted_any_l1 |= has_l1;
+                    self.evict_l2_slot(slot_id);
+                }
+            } else {
+                let slot_id = self
+                    .main_queue
+                    .pop_front()
+                    .expect("S3-FIFO main_queue must be non-empty.");
+                let (slot_bytes, freq, has_l1) = match &self.l2_slots[slot_id as usize] {
+                    L2Slot::Occupied(e) => (e.l2_bytes, e.freq, e.l1_idx != NONE_SLOT),
+                    _ => unreachable!("main_queue slot not occupied"),
+                };
+                if freq > 0 {
+                    if let L2Slot::Occupied(e) = &mut self.l2_slots[slot_id as usize] {
+                        e.freq -= 1;
+                    }
+                    self.main_queue.push_back(slot_id);
+                } else {
+                    self.main_bytes -= slot_bytes;
+                    evicted_any_l1 |= has_l1;
+                    self.evict_l2_slot(slot_id);
+                }
+            }
+        }
+        evicted_any_l1
+    }
+
+    /// Commits Frame N's `CacheHit` frequency bumps and `CachePut` L2
+    /// admissions in deterministic lockstep with [`ServerTileCache::commit_frame`]:
+    /// `3a` inter-frame hits -> `3b` puts in `tile_idx` order -> `3c`
+    /// intra-frame hits.
+    ///
+    /// Caller must have removed temporary [`L2Slot::PendingPut`] markers via
+    /// [`Self::clear_pending_puts`] first.
+    pub fn commit_frame_s3fifo(
+        &mut self,
+        hit_refs: &[AtomicU32],
+        frame_puts: Vec<Option<FramePut>>,
+        has_alpha: bool,
+    ) -> Result<()> {
+        if !self.active_l2.is_enabled() {
+            return Ok(());
+        }
+
+        let mut intra_frame_hits = Vec::new();
+
+        // Sub-pass 3a: inter-frame CacheHit frequency bumps in `tile_idx` order.
+        for cell in hit_refs {
+            let raw = cell.load(Ordering::Relaxed);
+            if raw == 0 {
+                continue;
+            }
+            let hit_ref = CacheHitRef::from_u24(raw - 1).location(loc!())?;
+            if let Some(L2Slot::Occupied(entry)) = self.l2_slots.get_mut(hit_ref.slot_id as usize) {
+                entry.freq = (entry.freq + 1).min(S3FIFO_MAX_FREQ);
+            } else {
+                intra_frame_hits.push(hit_ref.slot_id);
+            }
+        }
+
+        // Sub-pass 3b: CachePut evictions & admissions in `tile_idx` order.
+        let budget = self.active_l2.l2_budget_bytes as usize;
+        let limit = self.active_l2.slot_id_limit();
+        let mut evicted_any_l1 = false;
+        for fp in frame_puts.into_iter().flatten() {
+            let l2_bytes = fp.payload.l2_cached_bytes();
+            if l2_bytes == 0 || l2_bytes > budget {
+                continue;
+            }
+            let slot_id = fp.put.slot_id;
+            let idx = slot_id as usize;
+            if idx >= limit {
+                bail!("CachePut slot_id {slot_id} out of range (limit {limit}).");
+            }
+            if self.l2_slots.len() <= idx {
+                self.l2_slots.resize_with(idx + 1, || L2Slot::Empty);
+            }
+            if !matches!(self.l2_slots[idx], L2Slot::Empty) {
+                bail!("CachePut slot_id {slot_id} targets non-empty L2 slot.");
+            }
+            evicted_any_l1 |= self.evict_l2_for_insert(l2_bytes);
+
+            self.l2_slots[idx] = L2Slot::Occupied(L2Entry {
+                w: fp.rect.w,
+                h: fp.rect.h,
+                has_alpha,
+                freq: 0,
+                l2_bytes,
+                l1_idx: NONE_SLOT,
+                payload: fp.payload,
+            });
+            self.l2_used_bytes += l2_bytes;
+            self.l2_occupied_count += 1;
+            if fp.put.admit_main {
+                self.main_queue.push_back(slot_id);
+                self.main_bytes += l2_bytes;
+            } else {
+                self.small_queue.push_back(slot_id);
+                self.small_bytes += l2_bytes;
+            }
+        }
+
+        // Sub-pass 3c: intra-frame CacheHit frequency bumps in `tile_idx` order.
+        for slot_id in intra_frame_hits {
+            if let Some(L2Slot::Occupied(entry)) = self.l2_slots.get_mut(slot_id as usize) {
+                entry.freq = (entry.freq + 1).min(S3FIFO_MAX_FREQ);
+            }
+        }
+
+        if evicted_any_l1 {
+            self.trim_l1_capacity();
+        }
+        Ok(())
     }
 }
 
