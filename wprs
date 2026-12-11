@@ -133,7 +133,7 @@ def socket_dir() -> str:
   return xdg_runtime_dir() or os.getenv('TMPDIR') or '/tmp'
 
 
-def get_hashed_destination_params():
+def get_hashed_destination_params() -> str:
   """This allows keeping file paths for sockets etc unique.
 
   This is conceptually inspired by %C, see ControlPath and TOKENS in
@@ -165,11 +165,11 @@ def get_hashed_destination_params():
   )
 
 
-def get_wprs_socket_path():
+def get_wprs_socket_path() -> str:
   return os.path.join(socket_dir(), f'wprs_{get_hashed_destination_params()}.sock')
 
 
-def get_wprs_control_socket_path():
+def get_wprs_control_socket_path() -> str:
   return os.path.join(socket_dir(),
                       f'wprsc-ctrl_{get_hashed_destination_params()}.sock')
 
@@ -277,7 +277,7 @@ def create_ssh_auth_sock_symlink() -> None:
   subprocess.run(cmd, env=os.environ, check=True)
 
 
-def get_wprs_pid_file():
+def get_wprs_pid_file() -> str:
   return os.path.join(socket_dir(),
                       f'wprsc_{get_hashed_destination_params()}.pid')
 
@@ -334,7 +334,7 @@ class Response:
   def from_json(cls, s: str) -> 'Response':
     return cls(**json.loads(s))
 
-  def is_ok(self):
+  def is_ok(self) -> bool:
     return self.status == 'Ok'
 
   def payload_if_ok(self) -> str:
@@ -372,7 +372,7 @@ def query_capabilities() -> Capabilities | None:
       i+=1
       time.sleep(1)
 
-def get_title_prefix() -> [str]:
+def get_title_prefix() -> list[str]:
   param = '--title-prefix='
   if args.title_prefix:
     return [f'{param}{args.title_prefix}: ']
@@ -433,14 +433,15 @@ def run_remote_command(cmd: list[str], env: dict[str, str]) -> None:
 def get_x_cursor_size() -> str:
   default = '24'
 
-  if xcurser_size := os.getenv('XCURSOR_SIZE'):
-    return xcurser_size
+  if xcursor_size := os.getenv('XCURSOR_SIZE'):
+    return xcursor_size
 
   cmd = ['xrdb', '-query', '-get', 'Xcursor.size']
   print(f'Executing local command: {cmd!r}')
 
   try:
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=sys.stderr, close_fds=True)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=sys.stderr,
+                            close_fds=True, text=True)
   except FileNotFoundError:
     return default
 
