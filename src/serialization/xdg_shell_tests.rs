@@ -136,3 +136,36 @@ fn test_toplevel_set_parent_cross_client_wire_roundtrip() {
         rkyv::from_bytes::<XdgToplevelState, rkyv::rancor::Error>(&state_bytes).unwrap();
     assert_eq!(decoded_state, state);
 }
+
+#[test]
+fn test_window_state_suspended_wire_roundtrip() {
+    assert!(WindowState::SUSPENDED.is_suspended());
+    assert!(!WindowState::ACTIVATED.is_suspended());
+
+    let combined = WindowState::ACTIVATED
+        | WindowState::MAXIMIZED
+        | WindowState::TILED_LEFT
+        | WindowState::SUSPENDED;
+    assert!(combined.is_suspended());
+
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&combined).unwrap();
+    let decoded = rkyv::from_bytes::<WindowState, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, combined);
+    assert!(decoded.is_suspended());
+
+    let configure = ToplevelConfigure {
+        surface_id: WlSurfaceId(42),
+        new_size: Size {
+            w: NonZeroU32::new(640),
+            h: NonZeroU32::new(480),
+        },
+        suggested_bounds: Some(Size { w: 1920, h: 1080 }),
+        decoration_mode: DecorationMode::Server,
+        state: combined,
+    };
+    let cfg_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&configure).unwrap();
+    let decoded_cfg =
+        rkyv::from_bytes::<ToplevelConfigure, rkyv::rancor::Error>(&cfg_bytes).unwrap();
+    assert_eq!(decoded_cfg, configure);
+    assert!(decoded_cfg.state.is_suspended());
+}

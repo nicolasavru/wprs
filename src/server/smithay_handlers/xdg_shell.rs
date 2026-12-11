@@ -350,6 +350,7 @@ impl WprsServerState {
                     if tracked.state.buffer.is_some()
                         && !self.active_session().is_some_and(|session| {
                             session.frame_backpressure.is_deferred(surface_id)
+                                || session.is_surface_paused(surface_id)
                         })
                     {
                         tracked.dirty = false;
@@ -739,9 +740,10 @@ impl XdgShellHandler for WprsServerState {
                         payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                     })));
                 if tracked.state.buffer.is_some()
-                    && !self
-                        .active_session()
-                        .is_some_and(|session| session.frame_backpressure.is_deferred(surface_id))
+                    && !self.active_session().is_some_and(|session| {
+                        session.frame_backpressure.is_deferred(surface_id)
+                            || session.is_surface_paused(surface_id)
+                    })
                 {
                     tracked.dirty = false;
                 }

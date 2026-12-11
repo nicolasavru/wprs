@@ -19,6 +19,7 @@ use std::collections::hash_map::Entry;
 use std::mem;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -63,6 +64,7 @@ use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
 
 use crate::args;
 use crate::compositor_utils;
+use crate::filtering;
 use crate::pipe_pump;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
@@ -72,6 +74,7 @@ use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::geometry::Point;
 use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::BufferData;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
@@ -124,6 +127,7 @@ use crate::server::fallback_fractional_scale;
 use crate::server::proto_conv::ClientSurfaceExt;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
+use crate::server::proto_conv::SurfaceStateExt;
 use crate::server::proto_conv::WlSurfaceIdExt;
 use crate::server::smithay_handlers::committed_subsurface_location;
 use crate::server::smithay_handlers::get_surface_z_order;
@@ -1413,10 +1417,39 @@ impl WprsServerState {
 
             let mut has_buffer_to_send = false;
             match &tracked.state.buffer {
-                Some(BufferAssignment::New(_)) => {
-                    let raw_buffer_to_send = surface_state_to_send
-                        .update_with_external_buffer(&tracked.state.buffer)
-                        .location(loc!())?;
+                Some(BufferAssignment::New(buf)) => {
+                    let raw_buffer_to_send = match &buf.data {
+                        BufferData::Compressed(_) => surface_state_to_send
+                            .update_with_external_buffer(&tracked.state.buffer)
+                            .location(loc!())?,
+                        BufferData::External => {
+                            let Some(wl_buffer) = tracked.committed_wl_buffer.clone() else {
+                                warn!(
+                                    "surface {:?} had deferred External buffer without committed WlBuffer; clearing buffer",
+                                    surface_id
+                                );
+                                tracked.state.buffer = None;
+                                return Ok(false);
+                            };
+                            compositor_utils::with_buffer_contents(
+                                &wl_buffer,
+                                |data, spec| -> Result<_> {
+                                    surface_state_to_send
+                                        .set_smithay_external_buffer(&spec)
+                                        .location(loc!())?;
+                                    Ok(Arc::new(filtering::filter_and_compress(
+                                        data,
+                                        &mut self.compressor,
+                                    )))
+                                },
+                            )
+                            .location(loc!())?
+                            .location(loc!())?
+                        },
+                        BufferData::Uncompressed(_) => {
+                            bail!("unexpected Uncompressed buffer in server SurfaceState");
+                        },
+                    };
                     let frame_seq = self.session_mut().frame_backpressure.allocate_seq();
                     self.serializer.writer().send(SendType::RawBuffer {
                         frame_seq,
@@ -1553,6 +1586,9 @@ impl WprsServerState {
             let Some(surface_id) = self.session_mut().frame_backpressure.pop_deferred() else {
                 break;
             };
+            if self.session_ref().is_surface_paused(surface_id) {
+                continue;
+            }
             self.flush_deferred_surface(surface_id);
         }
         self.flush_ready_deferred_sync_ancestors();
@@ -1627,22 +1663,71 @@ impl WprsServerState {
                 let mut surface_state_to_send = surface_state.clone_without_buffer();
 
                 match &surface_state.buffer {
-                    Some(BufferAssignment::New(_)) => {
+                    Some(BufferAssignment::New(buf)) => {
                         if !self.session_ref().frame_backpressure.has_credit() {
                             tracked.pending_damage.mark_full();
                             tracked.dirty = true;
                             self.session_mut().frame_backpressure.defer(surface_id);
                             return;
                         }
-                        let raw_buffer_to_send = surface_state_to_send
-                            .update_with_external_buffer(&surface_state.buffer)
-                            .unwrap();
-                        let frame_seq = self.session_mut().frame_backpressure.allocate_seq();
+                        let raw_buffer_to_send = match &buf.data {
+                            BufferData::Compressed(_) => Some(
+                                surface_state_to_send
+                                    .update_with_external_buffer(&surface_state.buffer)
+                                    .unwrap(),
+                            ),
+                            BufferData::External => match tracked.committed_wl_buffer.clone() {
+                                Some(wl_buffer) => {
+                                    match compositor_utils::with_buffer_contents(
+                                        &wl_buffer,
+                                        |data, spec| -> Result<_> {
+                                            surface_state_to_send
+                                                .set_smithay_external_buffer(&spec)
+                                                .location(loc!())?;
+                                            Ok(Arc::new(filtering::filter_and_compress(
+                                                data,
+                                                &mut self.compressor,
+                                            )))
+                                        },
+                                    ) {
+                                        Ok(Ok(shards)) => Some(shards),
+                                        Ok(Err(err)) => {
+                                            warn!(
+                                                "skipping invalid buffer during surface sync: {err:?}"
+                                            );
+                                            surface_state_to_send.buffer = None;
+                                            None
+                                        },
+                                        Err(err) => {
+                                            warn!(
+                                                "skipping unreadable shm buffer during surface sync: {err:?}"
+                                            );
+                                            surface_state_to_send.buffer = None;
+                                            None
+                                        },
+                                    }
+                                },
+                                None => {
+                                    warn!(
+                                        "surface {:?} had BufferAssignment::New without committed WlBuffer; clearing buffer for sync",
+                                        surface_id
+                                    );
+                                    surface_state_to_send.buffer = None;
+                                    None
+                                },
+                            },
+                            BufferData::Uncompressed(_) => {
+                                unreachable!("server SurfaceState never holds Uncompressed buffer")
+                            },
+                        };
+                        if let Some(raw_buffer_to_send) = raw_buffer_to_send {
+                            let frame_seq = self.session_mut().frame_backpressure.allocate_seq();
 
-                        self.serializer.writer().send(SendType::RawBuffer {
-                            frame_seq,
-                            shards: raw_buffer_to_send,
-                        });
+                            self.serializer.writer().send(SendType::RawBuffer {
+                                frame_seq,
+                                shards: raw_buffer_to_send,
+                            });
+                        }
                     },
                     Some(BufferAssignment::SinglePixel(spb)) => {
                         surface_state_to_send.buffer = Some(BufferAssignment::SinglePixel(*spb));
@@ -2108,6 +2193,36 @@ impl WprsServerState {
                         user_data.borrow_mut().set_preferred_scale(scale);
                     }
                 });
+                return Ok(());
+            },
+            SurfaceEventPayload::Paused(paused) => {
+                let surface_id = surface_event.surface_id;
+                let was_paused = self.session_mut().set_surface_paused(surface_id, paused);
+                if !paused && was_paused {
+                    let needs_flush = self
+                        .object_client_surface_from_id(&surface_id)
+                        .ok()
+                        .is_some_and(|(_, _, surface)| {
+                            surface.is_alive()
+                                && compositor::with_states(&surface, |surface_data| {
+                                    surface_data
+                                        .data_map
+                                        .get::<LockedSurfaceState>()
+                                        .is_some_and(|locked| {
+                                            let tracked = locked.0.lock().unwrap();
+                                            tracked.has_committed
+                                                && tracked.dirty
+                                                && tracked.state.buffer.is_some()
+                                        })
+                                })
+                        });
+                    if needs_flush {
+                        self.session_mut().frame_backpressure.defer(surface_id);
+                        self.flush_deferred_surfaces();
+                    } else {
+                        self.release_held_frame_callbacks(surface_id);
+                    }
+                }
                 return Ok(());
             },
             SurfaceEventPayload::OutputsChanged(outputs) => outputs,

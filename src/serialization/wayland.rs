@@ -1545,6 +1545,15 @@ impl SurfaceState {
         Ok(())
     }
 
+    pub fn set_external_buffer(&mut self, metadata: BufferMetadata) -> Result<BufferMetadata> {
+        metadata.validate().location(loc!())?;
+        self.buffer = Some(BufferAssignment::New(Buffer {
+            metadata,
+            data: BufferData::External,
+        }));
+        Ok(metadata)
+    }
+
     pub fn update_with_external_buffer(
         &mut self,
         buffer: &Option<BufferAssignment>,
@@ -1933,6 +1942,7 @@ pub fn fractional_scale_to_f64(scale120: u32) -> Option<f64> {
 pub enum SurfaceEventPayload {
     OutputsChanged(Vec<Output>),
     PreferredFractionalScale(u32),
+    Paused(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Deserialize, Serialize)]

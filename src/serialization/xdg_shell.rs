@@ -162,6 +162,11 @@ impl WindowState {
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
+
+    #[inline]
+    pub const fn is_suspended(self) -> bool {
+        self.contains(Self::SUSPENDED)
+    }
 }
 
 impl BitOr for WindowState {
