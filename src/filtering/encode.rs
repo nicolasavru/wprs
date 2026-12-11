@@ -167,20 +167,24 @@ fn encode_palette_from_parts<const HAS_ALPHA: bool>(
 }
 
 pub(crate) fn try_encode_palette_leaf<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
     img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
     all_opaque: bool,
     state: &mut CompressorWorkerState,
 ) -> Option<LeafPayload> {
-    let Ok((n_colors, packed_len)) = state.palette.try_encode_2d::<HAS_ALPHA>(img, rect) else {
+    let Ok(n_colors) = state.palette.try_encode_2d::<HAS_ALPHA>(img, rect) else {
         return None;
     };
     if n_colors == 1 {
         return Some(LeafPayload::Solid(state.palette.palette[0].to_le_bytes()));
     }
+    let n_px = rect.w as usize * rect.h as usize;
+    state.palette.pack_indices_range(tier, 0, n_px, n_colors);
+    let packed = state.palette.packed_indices(0, n_px, n_colors);
     Some(encode_palette_from_parts::<HAS_ALPHA>(
         &state.palette.palette[..n_colors],
-        &state.palette.packed[..packed_len],
+        packed,
         all_opaque,
         &mut state.compressor,
         &mut state.zstd_scratch,
@@ -352,7 +356,9 @@ pub(crate) fn filter_lossless_leaf<const HAS_ALPHA: bool>(
     if let Some(px) = meta.solid_px {
         return LeafPayload::Solid(px);
     }
-    if let Some(leaf) = try_encode_palette_leaf::<HAS_ALPHA>(img, rect, meta.all_opaque, state) {
+    if let Some(leaf) =
+        try_encode_palette_leaf::<HAS_ALPHA>(tier, img, rect, meta.all_opaque, state)
+    {
         return leaf;
     }
     if HAS_ALPHA && !meta.all_opaque {
@@ -443,10 +449,12 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
         return TilePayload::Leaf(match scan {
             HybridScan::Solid(px) => LeafPayload::Solid(px),
             HybridScan::Palette { n_colors } => {
-                let packed_len = state.palette.pack_indices_range(0, tw * th, n_colors);
+                let n_px = tw * th;
+                state.palette.pack_indices_range(tier, 0, n_px, n_colors);
+                let packed = state.palette.packed_indices(0, n_px, n_colors);
                 encode_palette_from_parts::<HAS_ALPHA>(
                     &state.palette.palette[..n_colors],
-                    &state.palette.packed[..packed_len],
+                    packed,
                     meta.tile.all_opaque,
                     &mut state.compressor,
                     &mut state.zstd_scratch,
@@ -473,15 +481,18 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     // `<= 256` unique colors — every quadrant is guaranteed `TextSafe`, so emit
     // the encoded `Solid`/`Palette` leaf directly without re-scanning.
     let ovf_ry = match state.palette.try_encode_2d::<HAS_ALPHA>(img, rect) {
-        Ok((n_colors, packed_len)) => {
+        Ok(n_colors) => {
             if n_colors == 1 {
                 return TilePayload::Leaf(LeafPayload::Solid(
                     state.palette.palette[0].to_le_bytes(),
                 ));
             }
+            let n_px = tw * th;
+            state.palette.pack_indices_range(tier, 0, n_px, n_colors);
+            let packed = state.palette.packed_indices(0, n_px, n_colors);
             return TilePayload::Leaf(encode_palette_from_parts::<HAS_ALPHA>(
                 &state.palette.palette[..n_colors],
-                &state.palette.packed[..packed_len],
+                packed,
                 meta.tile.all_opaque,
                 &mut state.compressor,
                 &mut state.zstd_scratch,
@@ -556,13 +567,14 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                     HybridScan::Solid(px) => LeafPayload::Solid(px),
                     HybridScan::Palette { n_colors } => {
                         let q_px = qrect.w as usize * qrect.h as usize;
-                        let packed_len =
-                            state
-                                .palette
-                                .pack_indices_range(q * SUBTILE_PIXELS, q_px, n_colors);
+                        let start = q * SUBTILE_PIXELS;
+                        state
+                            .palette
+                            .pack_indices_range(tier, start, q_px, n_colors);
+                        let packed = state.palette.packed_indices(start, q_px, n_colors);
                         encode_palette_from_parts::<HAS_ALPHA>(
                             &state.palette.quad_palette(q)[..n_colors],
-                            &state.palette.packed[..packed_len],
+                            packed,
                             qmeta.all_opaque,
                             &mut state.compressor,
                             &mut state.zstd_scratch,

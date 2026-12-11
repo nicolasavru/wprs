@@ -95,6 +95,8 @@ pub use tile_cache::ClientTileCache;
 pub use tile_cache::ServerTileCache;
 
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::palette::MAX_PALETTE_COLORS;
+use crate::filtering::palette::PaletteLut4;
 use crate::vec4u8::Vec4u8;
 
 /// Minimum band height (rows) to partition into `256x256` 2D tiles. Bands
@@ -199,11 +201,89 @@ pub(crate) trait AosKernel: Copy {
     fn row_sub1_inverse(self, src: &[u8], dst: &mut [u8]);
 }
 
-/// Unified architecture row-kernel supertrait combining [`RowDiffKernel`] and
-/// [`AosKernel`].
-pub(crate) trait RowKernel: RowDiffKernel + AosKernel {}
+/// Architecture-specific palette bitpacking, validation, and row-decoding
+/// kernels.
+pub(crate) trait PaletteKernel: Copy {
+    /// Validates that every active palette index in `packed` is `< n_colors`
+    /// (`2..=256`). Trailing padding bits in any partial final byte must
+    /// already have been verified zero by the caller.
+    fn validate_palette_indices(self, n_colors: usize, packed: &[u8]) -> bool;
 
-impl<T: RowDiffKernel + AosKernel> RowKernel for T {}
+    /// Bitpacks `indices` (each element in `0..n_colors`) into `packed` for
+    /// `n_colors` (`1..=256`), zero-filling any trailing padding bits and
+    /// returning the number of packed bytes written.
+    fn pack_palette_indices(self, indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize;
+
+    /// Decodes one 1-bpp (`2`-color) palette row (`dst.len()` pixels) starting
+    /// at pixel offset `idx_pos` in `packed`.
+    ///
+    /// # Safety
+    /// `packed` must contain at least `(idx_pos + dst.len()).div_ceil(8)` bytes.
+    /// When `STREAM` is `true`,
+    /// `(dst.as_mut_ptr() as usize).is_multiple_of(RowDiffKernel::STREAM_ALIGN)`,
+    /// `dst.len().is_multiple_of(16)`, and `idx_pos.is_multiple_of(8)` must hold.
+    unsafe fn decode_palette_1bpp_row<const STREAM: bool>(
+        self,
+        c0: Vec4u8,
+        c1: Vec4u8,
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    );
+
+    /// Decodes one 2-bpp (`3..=4`-color) palette row (`dst.len()` pixels)
+    /// starting at pixel offset `idx_pos` in `packed`.
+    ///
+    /// # Safety
+    /// `packed` must contain at least `(idx_pos + dst.len()).div_ceil(4)` bytes.
+    /// When `STREAM` is `true`,
+    /// `(dst.as_mut_ptr() as usize).is_multiple_of(RowDiffKernel::STREAM_ALIGN)`,
+    /// `dst.len().is_multiple_of(16)`, and `idx_pos.is_multiple_of(4)` must hold.
+    unsafe fn decode_palette_2bpp_row<const STREAM: bool>(
+        self,
+        lut: &[Vec4u8; 4],
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    );
+
+    /// Decodes one 4-bpp (`5..=16`-color) palette row (`dst.len()` pixels)
+    /// starting at pixel offset `idx_pos` in `packed`.
+    ///
+    /// # Safety
+    /// `packed` must contain at least `(idx_pos + dst.len()).div_ceil(2)` bytes.
+    /// When `STREAM` is `true`,
+    /// `(dst.as_mut_ptr() as usize).is_multiple_of(RowDiffKernel::STREAM_ALIGN)`,
+    /// `dst.len().is_multiple_of(16)`, and `idx_pos.is_multiple_of(2)` must hold.
+    unsafe fn decode_palette_4bpp_row<const STREAM: bool>(
+        self,
+        lut: &PaletteLut4,
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    );
+
+    /// Decodes one 8-bpp (`17..=256`-color) palette row (`dst.len()` pixels)
+    /// from `packed_row` (`packed_row.len() == dst.len()`), where each `lut[i]`
+    /// holds `[b, g, r, a]` in native-endian `u32` byte order.
+    ///
+    /// # Safety
+    /// `packed_row.len() == dst.len()` must hold. When `STREAM` is `true`,
+    /// `(dst.as_mut_ptr() as usize).is_multiple_of(RowDiffKernel::STREAM_ALIGN)`
+    /// and `dst.len().is_multiple_of(16)` must hold.
+    unsafe fn decode_palette_8bpp_row<const STREAM: bool>(
+        self,
+        lut: &[u32; MAX_PALETTE_COLORS],
+        packed_row: &[u8],
+        dst: &mut [MaybeUninit<Vec4u8>],
+    );
+}
+
+/// Unified architecture row-kernel supertrait combining [`RowDiffKernel`],
+/// [`AosKernel`], and [`PaletteKernel`].
+pub(crate) trait RowKernel: RowDiffKernel + AosKernel + PaletteKernel {}
+
+impl<T: RowDiffKernel + AosKernel + PaletteKernel> RowKernel for T {}
 
 #[inline]
 pub(crate) fn predictor_at(predictors: &[u8], ry: usize) -> u8 {

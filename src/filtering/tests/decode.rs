@@ -12,11 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
+use std::num::NonZeroUsize;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+
 use super::fill_smooth_photo;
 use super::test_vec;
 use super::with_test_codec;
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::ClientTileCache;
+use crate::filtering::ServerTileCache;
 use crate::filtering::ValidatedTileStream;
+use crate::filtering::arch;
+use crate::filtering::decode::unfilter_tiles_parallel_with_tier;
 use crate::filtering::decompress_and_unfilter;
 use crate::filtering::decompress_and_unfilter_streaming;
 use crate::filtering::filter_and_compress;
@@ -36,6 +45,8 @@ use crate::serialization::framing::TileRect;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::sharding_compression::ShardingCompressor;
+use crate::sharding_compression::ShardingDecompressor;
 
 #[test]
 #[cfg_attr(miri, ignore)]
@@ -604,4 +615,225 @@ fn test_jpeg_and_split_decoder_errors() {
             assert!(decompress_and_unfilter(&bad, decompressor, &mut out_256).is_err());
         }
     });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_palette_streaming_roundtrip_and_malformed_unfilter_all_tiers() {
+    use rkyv::util::AlignedVec;
+
+    let mut comp = ShardingCompressor::new(NonZeroUsize::new(2).unwrap(), 1).unwrap();
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
+
+    // Full encode + decode roundtrip for 1/2/4/8-bpp palette frames across
+    // cached (`tile_cache = Some`) and uncached (`tile_cache = None`, direct
+    // `allow_stream = true` NT stores) with both opaque Xrgb8888 and
+    // translucent Argb8888 formats.
+    for &(w, h) in &[(256usize, 256usize), (305, 193)] {
+        let stride = w * 4;
+        for n_colors in [2usize, 3, 4, 5, 15, 16, 17, 128, 255, 256] {
+            for format in [BufferFormat::Xrgb8888, BufferFormat::Argb8888] {
+                let mut src = vec![0u8; h * stride];
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = y * w + x;
+                        let c = if i < n_colors {
+                            i
+                        } else {
+                            (i.wrapping_mul(31) ^ (y * 17)) % n_colors
+                        };
+                        let off = y * stride + x * 4;
+                        src[off] = (c.wrapping_mul(17) & 0xFF) as u8;
+                        src[off + 1] = (c.wrapping_mul(53).wrapping_add(9) & 0xFF) as u8;
+                        src[off + 2] = (c.wrapping_mul(97).wrapping_add(23) & 0xFF) as u8;
+                        src[off + 3] = if format == BufferFormat::Argb8888 {
+                            0x50 + ((c * 13) & 0xAF) as u8
+                        } else {
+                            0xFF
+                        };
+                    }
+                }
+                let meta = BufferMetadata {
+                    width: w as i32,
+                    height: h as i32,
+                    stride: stride as i32,
+                    format,
+                };
+
+                for use_cache in [false, true] {
+                    let mut srv = ServerTileCache::new();
+                    let mut cli = ClientTileCache::new();
+                    let ptr = src.as_ptr();
+                    // SAFETY: `src` outlives `bp` for this iteration.
+                    let bp = unsafe { BufferPointer::new(&ptr, src.len()) };
+                    let mut stream_opt = None;
+                    filter_and_compress_full_streaming(
+                        bp,
+                        ClientId(1),
+                        WlSurfaceId(1),
+                        meta,
+                        CompressionMode::Lossless,
+                        None,
+                        use_cache.then_some(&mut srv),
+                        &mut comp,
+                        |s| stream_opt = Some(s),
+                    );
+                    let mut wire = Vec::new();
+                    stream_opt.unwrap().framed_write(&mut wire).unwrap();
+
+                    let mut dec_stream = None;
+                    let mut rdr = wire.as_slice();
+                    CompressedTileStream::read_from_stream(&mut rdr, |s| {
+                        dec_stream = Some(s);
+                        Ok(())
+                    })
+                    .unwrap();
+                    let validated = ValidatedTileStream::new(dec_stream.unwrap()).unwrap();
+                    let mut dst: AlignedVec<64> = AlignedVec::with_capacity(src.len());
+                    dst.resize(src.len(), 0xEE);
+                    decompress_and_unfilter_streaming(
+                        validated,
+                        &mut decomp,
+                        &mut dst,
+                        use_cache.then_some(&mut cli),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        dst.as_slice(),
+                        src.as_slice(),
+                        "roundtrip mismatch {w}x{h} n_colors={n_colors} fmt={format:?} cache={use_cache}"
+                    );
+                }
+            }
+        }
+    }
+
+    // End-to-end malformed `LeafPayload::Palette` rejection through
+    // `unfilter_tiles_parallel_with_tier` across every compiled tier,
+    // verifying zero partial canvas corruption.
+    let malformed_cases: Vec<(&str, LeafPayload)> = vec![
+        (
+            "bad_pal_len_not_mult_3",
+            LeafPayload::Palette {
+                has_alpha: false,
+                palette: vec![1, 2, 3, 4],
+                data: EncodedBytes::Uncompressed(vec![0; 32]),
+            },
+        ),
+        (
+            "n_colors_0",
+            LeafPayload::Palette {
+                has_alpha: false,
+                palette: vec![],
+                data: EncodedBytes::Uncompressed(vec![]),
+            },
+        ),
+        (
+            "n_colors_1",
+            LeafPayload::Palette {
+                has_alpha: false,
+                palette: vec![1, 2, 3],
+                data: EncodedBytes::Uncompressed(vec![]),
+            },
+        ),
+        (
+            "n_colors_257",
+            LeafPayload::Palette {
+                has_alpha: false,
+                palette: vec![0; 257 * 3],
+                data: EncodedBytes::Uncompressed(vec![0; 64 * 4]),
+            },
+        ),
+        (
+            "wrong_packed_len",
+            LeafPayload::Palette {
+                has_alpha: false,
+                palette: vec![0; 2 * 3],
+                data: EncodedBytes::Uncompressed(vec![0; 31]),
+            },
+        ),
+        (
+            "oob_2bpp_tail",
+            LeafPayload::Palette {
+                has_alpha: false,
+                palette: vec![1; 3 * 3],
+                data: EncodedBytes::Uncompressed({
+                    let mut v = vec![0b10_01_00_10u8; 64];
+                    v[63] = 0b1100_0000;
+                    v
+                }),
+            },
+        ),
+        (
+            "oob_4bpp_mid",
+            LeafPayload::Palette {
+                has_alpha: true,
+                palette: vec![1; 15 * 4],
+                data: EncodedBytes::Uncompressed({
+                    let mut v = vec![0xE3u8; 128];
+                    v[63] = 0xF0;
+                    v
+                }),
+            },
+        ),
+        (
+            "oob_8bpp_mid",
+            LeafPayload::Palette {
+                has_alpha: false,
+                palette: vec![1; 255 * 3],
+                data: EncodedBytes::Uncompressed({
+                    let mut v = vec![254u8; 256];
+                    v[129] = 255;
+                    v
+                }),
+            },
+        ),
+    ];
+
+    let meta = BufferMetadata {
+        width: 64,
+        height: 4,
+        stride: 64 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    let tile_rects = [TileRect {
+        x: 0,
+        y: 0,
+        w: 64,
+        h: 4,
+    }];
+    for tier in arch::Tier::supported_tiers() {
+        for (name, payload) in &malformed_cases {
+            let mut canvas: AlignedVec<64> = AlignedVec::with_capacity(64 * 4 * 4);
+            canvas.resize(64 * 4 * 4, 0xA5);
+            let tile = CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::Leaf(payload.clone()),
+            };
+            let emitted = AtomicBool::new(false);
+            // SAFETY: `tile_rects` is validated within `meta` and `canvas` has exact frame byte length.
+            let res = unsafe {
+                unfilter_tiles_parallel_with_tier(
+                    tier,
+                    &mut decomp,
+                    meta,
+                    canvas.len(),
+                    None,
+                    &tile_rects,
+                    Some(&mut canvas),
+                    None,
+                    || (!emitted.swap(true, Ordering::Relaxed)).then(|| Ok(Cow::Borrowed(&tile))),
+                )
+            };
+            assert!(
+                res.is_err(),
+                "tier={tier:?} accepted malformed palette case {name}"
+            );
+            assert!(
+                canvas.iter().all(|&b| b == 0xA5),
+                "tier={tier:?} partially corrupted canvas on malformed case {name}"
+            );
+        }
+    }
 }

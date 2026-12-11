@@ -21,6 +21,8 @@
 use std::mem::MaybeUninit;
 
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::palette::MAX_PALETTE_COLORS;
+use crate::filtering::palette::validate_palette_indices_scalar;
 use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
 use crate::vec4u8::Vec4u8;
 
@@ -96,6 +98,24 @@ pub(super) unsafe trait SimdBytes: Copy {
     /// Caller must run under the implementor's required target features.
     unsafe fn andnot(self, rhs: Self) -> Self;
 
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn max_u8(self, rhs: Self) -> Self;
+
+    /// Logically shifts each 16-bit lane right by 1 bit; bits shifted into bit
+    /// 7 of each byte are unspecified and masked by the caller.
+    ///
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn shr_u16_1(self) -> Self;
+
+    /// Logically shifts each byte whose low nibble is already zero right by 4
+    /// bits.
+    ///
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn shr_u16_4_hi_nibbles(self) -> Self;
+
     /// Prepends `prev[Self::BYTES - 1]` into lane 0 and shifts `self` up by 1
     /// byte (`out[0] = prev[BYTES - 1]`, `out[k] = self[k - 1]`).
     ///
@@ -115,6 +135,13 @@ pub(super) unsafe trait SimdBytes: Copy {
     /// # Safety
     /// Caller must run under the implementor's required target features.
     unsafe fn any_nonzero(self) -> bool;
+
+    /// Returns `true` iff any unsigned byte of `self` is strictly greater than
+    /// `limit`.
+    ///
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn any_gt_u8(self, limit: u8) -> bool;
 
     /// Returns `true` iff any 4-byte pixel lane in `self` is non-zero
     /// (ignoring byte 3 when `!HAS_ALPHA`).
@@ -445,6 +472,82 @@ pub(super) unsafe fn copy_and_scan_row<V: SimdBytes, const HAS_ALPHA: bool>(
     }
 }
 
+/// Shared packed palette-index bounds validator for non-power-of-two palette
+/// counts (`3`, `5..=15`, `17..=255`).
+///
+/// # Safety
+/// Caller must run under `V`'s required target features.
+#[inline(always)]
+pub(super) unsafe fn validate_palette_indices<V: SimdBytes>(
+    n_colors: usize,
+    packed: &[u8],
+) -> bool {
+    let len = packed.len();
+    // SAFETY: Caller runs under `V`'s required target features and all vector
+    // offsets stay strictly within `0..len`.
+    unsafe {
+        if n_colors == 3 {
+            let lim2 = len & !(2 * V::BYTES - 1);
+            let mut acc0 = V::zero();
+            let mut acc1 = V::zero();
+            let mut i = 0usize;
+            while i < lim2 {
+                let v0 = V::loadu(packed.as_ptr().add(i));
+                let v1 = V::loadu(packed.as_ptr().add(i + V::BYTES));
+                acc0 = acc0.or(v0.and(v0.shr_u16_1()));
+                acc1 = acc1.or(v1.and(v1.shr_u16_1()));
+                i += 2 * V::BYTES;
+            }
+            if i + V::BYTES <= len {
+                let v = V::loadu(packed.as_ptr().add(i));
+                acc0 = acc0.or(v.and(v.shr_u16_1()));
+                i += V::BYTES;
+            }
+            if acc0.or(acc1).and(V::splat_u8(0x55)).any_nonzero() {
+                return false;
+            }
+            validate_palette_indices_scalar(3, &packed[i..])
+        } else if (5..16).contains(&n_colors) {
+            let lim = len & !(V::BYTES - 1);
+            let mask_0f = V::splat_u8(0x0F);
+            let mut max_lo = V::zero();
+            let mut max_hi = V::zero();
+            let mut i = 0usize;
+            while i < lim {
+                let v = V::loadu(packed.as_ptr().add(i));
+                max_lo = max_lo.max_u8(v.and(mask_0f));
+                max_hi = max_hi.max_u8(mask_0f.andnot(v));
+                i += V::BYTES;
+            }
+            let combined = max_lo.max_u8(max_hi.shr_u16_4_hi_nibbles());
+            if combined.any_gt_u8((n_colors - 1) as u8) {
+                return false;
+            }
+            validate_palette_indices_scalar(n_colors, &packed[lim..])
+        } else if (17..MAX_PALETTE_COLORS).contains(&n_colors) {
+            let lim2 = len & !(2 * V::BYTES - 1);
+            let mut max0 = V::zero();
+            let mut max1 = V::zero();
+            let mut i = 0usize;
+            while i < lim2 {
+                max0 = max0.max_u8(V::loadu(packed.as_ptr().add(i)));
+                max1 = max1.max_u8(V::loadu(packed.as_ptr().add(i + V::BYTES)));
+                i += 2 * V::BYTES;
+            }
+            if i + V::BYTES <= len {
+                max0 = max0.max_u8(V::loadu(packed.as_ptr().add(i)));
+                i += V::BYTES;
+            }
+            if max0.max_u8(max1).any_gt_u8((n_colors - 1) as u8) {
+                return false;
+            }
+            validate_palette_indices_scalar(n_colors, &packed[i..])
+        } else {
+            true
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86_avx512 {
     use std::arch::x86_64::__m512i;
@@ -454,14 +557,17 @@ mod x86_avx512 {
     use std::arch::x86_64::_mm512_cmpeq_epi8_mask;
     use std::arch::x86_64::_mm512_cmpneq_epi8_mask;
     use std::arch::x86_64::_mm512_loadu_si512;
+    use std::arch::x86_64::_mm512_max_epu8;
     use std::arch::x86_64::_mm512_or_si512;
     use std::arch::x86_64::_mm512_permutex2var_epi8;
     use std::arch::x86_64::_mm512_set1_epi8;
     use std::arch::x86_64::_mm512_set1_epi32;
     use std::arch::x86_64::_mm512_setzero_si512;
+    use std::arch::x86_64::_mm512_srli_epi16;
     use std::arch::x86_64::_mm512_storeu_si512;
     use std::arch::x86_64::_mm512_stream_si512;
     use std::arch::x86_64::_mm512_sub_epi8;
+    use std::arch::x86_64::_mm512_subs_epu8;
     use std::arch::x86_64::_mm512_test_epi32_mask;
     use std::arch::x86_64::_mm512_xor_si512;
 
@@ -565,6 +671,24 @@ mod x86_avx512 {
 
         #[inline]
         #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn max_u8(self, rhs: Self) -> Self {
+            Self(_mm512_max_epu8(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn shr_u16_1(self) -> Self {
+            Self(_mm512_srli_epi16::<1>(self.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn shr_u16_4_hi_nibbles(self) -> Self {
+            Self(_mm512_srli_epi16::<4>(self.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
         unsafe fn shift_in_last_byte(self, prev: Self) -> Self {
             // SAFETY: `SHIFT_LEFT1_IDX` is a 64-byte initialized constant array.
             let idx = unsafe { _mm512_loadu_si512(SHIFT_LEFT1_IDX.as_ptr().cast()) };
@@ -581,6 +705,13 @@ mod x86_avx512 {
         #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
         unsafe fn any_nonzero(self) -> bool {
             _mm512_cmpneq_epi8_mask(self.0, _mm512_setzero_si512()) != 0
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn any_gt_u8(self, limit: u8) -> bool {
+            let excess = _mm512_subs_epu8(self.0, _mm512_set1_epi8(limit.cast_signed()));
+            _mm512_cmpneq_epi8_mask(excess, _mm512_setzero_si512()) != 0
         }
 
         #[inline]
@@ -627,15 +758,18 @@ mod x86_avx2 {
     use std::arch::x86_64::_mm256_castsi256_ps;
     use std::arch::x86_64::_mm256_cmpeq_epi32;
     use std::arch::x86_64::_mm256_loadu_si256;
+    use std::arch::x86_64::_mm256_max_epu8;
     use std::arch::x86_64::_mm256_movemask_ps;
     use std::arch::x86_64::_mm256_or_si256;
     use std::arch::x86_64::_mm256_permute2x128_si256;
     use std::arch::x86_64::_mm256_set1_epi8;
     use std::arch::x86_64::_mm256_set1_epi32;
     use std::arch::x86_64::_mm256_setzero_si256;
+    use std::arch::x86_64::_mm256_srli_epi16;
     use std::arch::x86_64::_mm256_storeu_si256;
     use std::arch::x86_64::_mm256_stream_si256;
     use std::arch::x86_64::_mm256_sub_epi8;
+    use std::arch::x86_64::_mm256_subs_epu8;
     use std::arch::x86_64::_mm256_testz_si256;
     use std::arch::x86_64::_mm256_xor_si256;
 
@@ -728,6 +862,24 @@ mod x86_avx2 {
 
         #[inline]
         #[target_feature(enable = "avx2")]
+        unsafe fn max_u8(self, rhs: Self) -> Self {
+            Self(_mm256_max_epu8(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn shr_u16_1(self) -> Self {
+            Self(_mm256_srli_epi16::<1>(self.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn shr_u16_4_hi_nibbles(self) -> Self {
+            Self(_mm256_srli_epi16::<4>(self.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
         unsafe fn shift_in_last_byte(self, prev: Self) -> Self {
             let prev_lane = _mm256_permute2x128_si256::<0x21>(prev.0, self.0);
             Self(_mm256_alignr_epi8::<15>(self.0, prev_lane))
@@ -744,6 +896,13 @@ mod x86_avx2 {
         #[target_feature(enable = "avx2")]
         unsafe fn any_nonzero(self) -> bool {
             _mm256_testz_si256(self.0, self.0) == 0
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn any_gt_u8(self, limit: u8) -> bool {
+            let excess = _mm256_subs_epu8(self.0, _mm256_set1_epi8(limit.cast_signed()));
+            _mm256_testz_si256(excess, excess) == 0
         }
 
         #[inline]
@@ -803,15 +962,18 @@ mod x86_ssse3 {
     use std::arch::x86_64::_mm_cmpeq_epi8;
     use std::arch::x86_64::_mm_cmpeq_epi32;
     use std::arch::x86_64::_mm_loadu_si128;
+    use std::arch::x86_64::_mm_max_epu8;
     use std::arch::x86_64::_mm_movemask_epi8;
     use std::arch::x86_64::_mm_movemask_ps;
     use std::arch::x86_64::_mm_or_si128;
     use std::arch::x86_64::_mm_set1_epi8;
     use std::arch::x86_64::_mm_set1_epi32;
     use std::arch::x86_64::_mm_setzero_si128;
+    use std::arch::x86_64::_mm_srli_epi16;
     use std::arch::x86_64::_mm_storeu_si128;
     use std::arch::x86_64::_mm_stream_si128;
     use std::arch::x86_64::_mm_sub_epi8;
+    use std::arch::x86_64::_mm_subs_epu8;
     use std::arch::x86_64::_mm_xor_si128;
 
     use super::SimdBytes;
@@ -903,6 +1065,24 @@ mod x86_ssse3 {
 
         #[inline]
         #[target_feature(enable = "ssse3")]
+        unsafe fn max_u8(self, rhs: Self) -> Self {
+            Self(_mm_max_epu8(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn shr_u16_1(self) -> Self {
+            Self(_mm_srli_epi16::<1>(self.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn shr_u16_4_hi_nibbles(self) -> Self {
+            Self(_mm_srli_epi16::<4>(self.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
         unsafe fn shift_in_last_byte(self, prev: Self) -> Self {
             Self(_mm_alignr_epi8::<15>(self.0, prev.0))
         }
@@ -917,6 +1097,13 @@ mod x86_ssse3 {
         #[target_feature(enable = "ssse3")]
         unsafe fn any_nonzero(self) -> bool {
             _mm_movemask_epi8(_mm_cmpeq_epi8(self.0, _mm_setzero_si128())) != 0xFFFF
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn any_gt_u8(self, limit: u8) -> bool {
+            let excess = _mm_subs_epu8(self.0, _mm_set1_epi8(limit.cast_signed()));
+            _mm_movemask_epi8(_mm_cmpeq_epi8(excess, _mm_setzero_si128())) != 0xFFFF
         }
 
         #[inline]
@@ -973,11 +1160,13 @@ mod aarch64_neon {
     use std::arch::aarch64::vextq_u8;
     use std::arch::aarch64::vld1q_u8;
     use std::arch::aarch64::vld1q_u32;
+    use std::arch::aarch64::vmaxq_u8;
     use std::arch::aarch64::vmaxvq_u8;
     use std::arch::aarch64::vmaxvq_u32;
     use std::arch::aarch64::vorrq_u8;
     use std::arch::aarch64::vreinterpretq_u8_u32;
     use std::arch::aarch64::vreinterpretq_u32_u8;
+    use std::arch::aarch64::vshrq_n_u8;
     use std::arch::aarch64::vst1q_u8;
     use std::arch::aarch64::vsubq_u8;
     use std::arch::aarch64::vtstq_u32;
@@ -1067,6 +1256,24 @@ mod aarch64_neon {
         }
 
         #[inline(always)]
+        unsafe fn max_u8(self, rhs: Self) -> Self {
+            // SAFETY: NEON is mandatory on AArch64.
+            Self(unsafe { vmaxq_u8(self.0, rhs.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn shr_u16_1(self) -> Self {
+            // SAFETY: NEON is mandatory on AArch64.
+            Self(unsafe { vshrq_n_u8::<1>(self.0) })
+        }
+
+        #[inline(always)]
+        unsafe fn shr_u16_4_hi_nibbles(self) -> Self {
+            // SAFETY: NEON is mandatory on AArch64.
+            Self(unsafe { vshrq_n_u8::<4>(self.0) })
+        }
+
+        #[inline(always)]
         unsafe fn shift_in_last_byte(self, prev: Self) -> Self {
             // SAFETY: NEON is mandatory on AArch64.
             Self(unsafe { vextq_u8::<15>(prev.0, self.0) })
@@ -1082,6 +1289,12 @@ mod aarch64_neon {
         unsafe fn any_nonzero(self) -> bool {
             // SAFETY: NEON is mandatory on AArch64.
             unsafe { vmaxvq_u8(self.0) != 0 }
+        }
+
+        #[inline(always)]
+        unsafe fn any_gt_u8(self, limit: u8) -> bool {
+            // SAFETY: NEON is mandatory on AArch64.
+            unsafe { vmaxvq_u8(self.0) > limit }
         }
 
         #[inline(always)]

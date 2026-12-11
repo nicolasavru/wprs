@@ -224,6 +224,24 @@ impl FunctionAsm {
         hits
     }
 
+    /// Sums immediate `sub $imm, %rsp` allocations in the entry basic block
+    /// (before the first branch, call, or return).
+    fn prologue_stack_frame_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for insn in &self.insns {
+            if insn.mnemonic.starts_with('j')
+                || insn.mnemonic.starts_with("call")
+                || insn.mnemonic.starts_with("ret")
+            {
+                break;
+            }
+            if let Some(bytes) = parse_sub_rsp_imm(&insn.mnemonic, &insn.operands) {
+                total = total.saturating_add(bytes);
+            }
+        }
+        total
+    }
+
     /// Returns instructions inside true innermost call-free loops.
     ///
     /// A backward branch `(s, e)` is only accepted as a loop when `e` is
@@ -698,10 +716,19 @@ mod tests {
                 f.name.contains("arch::avx2::subgreen_bgr3_to_bgra_impl")
                     || f.name.contains("arch::avx2::row_sub3_inverse_impl")
                     || f.name.contains("arch::avx2::row_subup3_inverse_impl")
+                    || f.name.contains("arch::avx2::validate_palette_indices_impl")
+                    || f.name.contains("arch::avx2::decode_palette_")
             }) {
                 assert_no_stack_probes(func);
                 assert_no_forbidden_calls(func, &["wprs::filtering::"]);
                 assert_no_legacy_movntdq(func);
+                if !func.name.contains("decode_palette_8bpp_row_impl::<false>") {
+                    assert!(
+                        func.has_register("%ymm"),
+                        "Expected `%ymm` SIMD instructions in `{}`.",
+                        func.name,
+                    );
+                }
             }
 
             let avx2_jpeg_alpha =
@@ -754,16 +781,21 @@ mod tests {
             f.name.contains("arch::avx512::subgreen_bgr3_to_bgra_impl")
                 || f.name.contains("arch::avx512::row_sub3_inverse_impl")
                 || f.name.contains("arch::avx512::row_subup3_inverse_impl")
+                || f.name
+                    .contains("arch::avx512::validate_palette_indices_impl")
+                || f.name.contains("arch::avx512::decode_palette_")
         }) {
             assert_no_stack_probes(func);
             assert_no_forbidden_calls(func, &["wprs::filtering::"]);
             assert_no_legacy_movntdq(func);
             assert_no_masked_vmovdqu8_in_inner_loops(func);
-            assert!(
-                func.has_register("%zmm"),
-                "Expected `%zmm` SIMD instructions in `{}`.",
-                func.name,
-            );
+            if !func.name.contains("decode_palette_8bpp_row_impl::<false>") {
+                assert!(
+                    func.has_register("%zmm"),
+                    "Expected `%zmm` SIMD instructions in `{}`.",
+                    func.name,
+                );
+            }
         }
 
         let avx512_jpeg_alpha = bin.require_matching(
@@ -870,6 +902,27 @@ mod tests {
                 func.name,
             );
             assert_no_legacy_movntdq(func);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore)]
+    fn try_encode_2d_stack_frame_ceiling() {
+        const MAX_FRAME_BYTES: u64 = 128;
+
+        let bin = wprsd_asm();
+        let funcs = bin.require_matching("PaletteScratch::try_encode_2d", 2, |f| {
+            f.name.contains("PaletteScratch>::try_encode_2d")
+        });
+        for func in funcs {
+            assert_no_stack_probes(func);
+            assert_no_forbidden_calls(func, &["wprs::filtering::"]);
+            let frame_bytes = func.prologue_stack_frame_bytes();
+            assert!(
+                frame_bytes <= MAX_FRAME_BYTES,
+                "Stack frame for `{}` grew to {frame_bytes} B (ceiling {MAX_FRAME_BYTES} B; prevents regression to the old 672 B spilling frame).",
+                func.name,
+            );
         }
     }
 }

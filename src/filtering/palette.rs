@@ -20,7 +20,13 @@
 
 use std::mem::MaybeUninit;
 
+use crate::filtering::PaletteKernel;
+use crate::filtering::RowDiffKernel;
+use crate::filtering::RowKernel;
+use crate::filtering::arch;
+use crate::filtering::arch::WithRowKernel;
 use crate::filtering::view::ImagePointer;
+use crate::filtering::view::TileViewMut;
 use crate::prelude::*;
 use crate::serialization::framing::SUBTILE_H;
 use crate::serialization::framing::SUBTILE_W;
@@ -29,9 +35,64 @@ use crate::serialization::framing::TileRect;
 use crate::serialization::framing::packed_palette_indices_len;
 use crate::vec4u8::Vec4u8;
 
-const MAX_PALETTE_COLORS: usize = 256;
+pub(crate) const MAX_PALETTE_COLORS: usize = 256;
 const HASH_SLOTS: usize = 512;
 const HASH_MASK: usize = HASH_SLOTS - 1;
+
+/// Precomputed 4-bpp (`5..=16`-color) lookup tables in both AoS (`[Vec4u8; 16]`,
+/// 64-byte aligned for AVX-512 `vpermd` and scalar tails) and SoA per-channel
+/// 16-byte tables (`b, g, r, a` for AVX2/SSSE3 `pshufb` and NEON `vqtbl1q_u8`).
+#[repr(align(64))]
+pub(crate) struct PaletteLut4 {
+    pub(crate) colors: [Vec4u8; 16],
+    pub(crate) b: [u8; 16],
+    pub(crate) g: [u8; 16],
+    pub(crate) r: [u8; 16],
+    pub(crate) a: [u8; 16],
+}
+
+impl PaletteLut4 {
+    #[inline]
+    pub(crate) fn from_bytes(pal_has_alpha: bool, palette_bytes: &[u8], n_colors: usize) -> Self {
+        debug_assert!((5..=16).contains(&n_colors));
+        let mut lut = Self {
+            colors: [Vec4u8(0, 0, 0, 0xFF); 16],
+            b: [0; 16],
+            g: [0; 16],
+            r: [0; 16],
+            a: [0xFF; 16],
+        };
+        if pal_has_alpha {
+            for (i, chunk) in palette_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .take(n_colors)
+                .enumerate()
+            {
+                lut.colors[i] = Vec4u8(chunk[0], chunk[1], chunk[2], chunk[3]);
+                lut.b[i] = chunk[0];
+                lut.g[i] = chunk[1];
+                lut.r[i] = chunk[2];
+                lut.a[i] = chunk[3];
+            }
+        } else {
+            for (i, chunk) in palette_bytes
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .take(n_colors)
+                .enumerate()
+            {
+                lut.colors[i] = Vec4u8(chunk[0], chunk[1], chunk[2], 0xFF);
+                lut.b[i] = chunk[0];
+                lut.g[i] = chunk[1];
+                lut.r[i] = chunk[2];
+            }
+        }
+        lut
+    }
+}
 
 /// Maximum pixel count of one `128x128` split quadrant (`TILE_PIXELS / 4`).
 pub(crate) const SUBTILE_PIXELS: usize = SUBTILE_W * SUBTILE_H;
@@ -175,9 +236,15 @@ fn mg_push(c: u32, c0: &mut u32, n0: &mut usize, c1: &mut u32, n1: &mut usize) {
     }
 }
 
-fn pack_indices(indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
+#[inline(always)]
+pub(crate) fn pack_palette_indices_scalar(
+    indices: &[u8],
+    n_colors: usize,
+    packed: &mut [u8],
+) -> usize {
     let n = indices.len();
     let out_len = packed_palette_indices_len(n, n_colors);
+    debug_assert!(packed.len() >= out_len);
     if n_colors <= 1 {
         return 0;
     } else if n_colors <= 2 {
@@ -208,6 +275,106 @@ fn pack_indices(indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
         packed[..n].copy_from_slice(indices);
     }
     out_len
+}
+
+#[inline(always)]
+pub(crate) fn validate_palette_indices_scalar(n_colors: usize, packed: &[u8]) -> bool {
+    if n_colors == 3 {
+        let (chunks, tail) = packed.as_chunks::<8>();
+        let mut acc = 0u64;
+        for chunk in chunks {
+            let w = u64::from_ne_bytes(*chunk);
+            acc |= w & (w >> 1);
+        }
+        if (acc & 0x5555_5555_5555_5555) != 0 {
+            return false;
+        }
+        let mut tail_acc = 0u8;
+        for &b in tail {
+            tail_acc |= b & (b >> 1);
+        }
+        (tail_acc & 0x55) == 0
+    } else if (5..16).contains(&n_colors) {
+        let max_n = n_colors as u8;
+        packed
+            .iter()
+            .all(|&b| (b & 0x0F) < max_n && (b >> 4) < max_n)
+    } else if (17..MAX_PALETTE_COLORS).contains(&n_colors) {
+        let max_n = n_colors as u8;
+        packed.iter().all(|&v| v < max_n)
+    } else {
+        true
+    }
+}
+
+#[inline(always)]
+pub(crate) fn decode_palette_1bpp_scalar(
+    c0: Vec4u8,
+    c1: Vec4u8,
+    packed: &[u8],
+    idx_pos: usize,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let lut = [c0, c1];
+    for (pos, out) in (idx_pos..).zip(dst.iter_mut()) {
+        let b = packed[pos >> 3];
+        out.write(lut[usize::from((b >> (pos & 7)) & 1)]);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn decode_palette_2bpp_scalar(
+    lut: &[Vec4u8; 4],
+    packed: &[u8],
+    idx_pos: usize,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    for (pos, out) in (idx_pos..).zip(dst.iter_mut()) {
+        let b = packed[pos >> 2];
+        out.write(lut[usize::from((b >> ((pos & 3) * 2)) & 3)]);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn decode_palette_4bpp_scalar(
+    lut: &[Vec4u8; 16],
+    packed: &[u8],
+    idx_pos: usize,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    for (pos, out) in (idx_pos..).zip(dst.iter_mut()) {
+        let b = packed[pos >> 1];
+        let v = usize::from(if (pos & 1) == 0 { b & 0x0F } else { b >> 4 });
+        out.write(lut[v]);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn decode_palette_8bpp_scalar(
+    lut: &[u32; MAX_PALETTE_COLORS],
+    packed_row: &[u8],
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    debug_assert_eq!(packed_row.len(), dst.len());
+    for (out, &v) in dst.iter_mut().zip(packed_row) {
+        let [b, g, r, a] = lut[usize::from(v)].to_ne_bytes();
+        out.write(Vec4u8(b, g, r, a));
+    }
+}
+
+struct PackPaletteIndices<'a> {
+    indices: &'a [u8],
+    n_colors: usize,
+    packed: &'a mut [u8],
+}
+
+impl WithRowKernel for PackPaletteIndices<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn call<K: RowKernel>(self, kernel: K) -> usize {
+        kernel.pack_palette_indices(self.indices, self.n_colors, self.packed)
+    }
 }
 
 struct ColorTable {
@@ -671,7 +838,7 @@ pub(crate) struct PaletteScratch {
     pub(crate) palette: [u32; MAX_PALETTE_COLORS],
     quad_palettes: Option<Box<[[u32; MAX_PALETTE_COLORS]; 4]>>,
     indices: Vec<u8>,
-    pub(crate) packed: Vec<u8>,
+    packed: Vec<u8>,
 }
 
 /// Result of single-pass hybrid classification + palette construction for a
@@ -706,14 +873,19 @@ impl PaletteScratch {
             palette: [0; MAX_PALETTE_COLORS],
             quad_palettes: None,
             indices: vec![0; TILE_PIXELS],
-            packed: vec![0; TILE_PIXELS],
+            // 8-bpp palettes (`n_colors > 16`) are zero-copy directly from
+            // `self.indices`, so `self.packed` only ever holds `<= 4`-bpp data.
+            packed: vec![0; TILE_PIXELS / 2],
         }
     }
 
-    /// Scans `rect` in `img`. Returns `Ok((n_colors, packed_len))` if the tile
-    /// contains at most 256 unique colors, populating `self.palette[..n_colors]`
-    /// and `self.packed[..packed_len]`. Returns `Err(overflow_ry)` immediately
-    /// upon seeing a 257th unique color on row `overflow_ry`.
+    /// Scans `rect` in `img`. Returns `Ok(n_colors)` if the tile contains at
+    /// most 256 unique colors, populating `self.palette[..n_colors]` and
+    /// `self.indices[..tw * th]`. Callers then invoke
+    /// [`Self::pack_indices_range`] (a no-op for 8-bpp `17..=256`) and read
+    /// wire-ready bytes via [`Self::packed_indices`]. Returns
+    /// `Err(overflow_ry)` immediately upon seeing a 257th unique color on row
+    /// `overflow_ry`.
     ///
     /// Reads directly through [`ImagePointer`] without creating a shared
     /// `&[u8]` slice over client shm memory.
@@ -722,20 +894,22 @@ impl PaletteScratch {
         &mut self,
         img: ImagePointer<'_, Vec4u8>,
         rect: TileRect,
-    ) -> std::result::Result<(usize, usize), usize> {
+    ) -> std::result::Result<usize, usize> {
         let x0 = rect.x as usize;
         let y0 = rect.y as usize;
         let tw = rect.w as usize;
         let th = rect.h as usize;
         let n_px = tw * th;
         assert!(n_px > 0 && n_px <= TILE_PIXELS);
+        assert!(x0 + tw <= img.width() && y0 + th <= img.height());
 
         let cur_epoch = self.table.next_epoch();
         let alpha_or = if HAS_ALPHA { 0u32 } else { 0xFF00_0000u32 };
+        let stride_px = img.stride();
 
-        let first_row_ptr = img.sub_row(y0, x0, tw).ptr();
-        // SAFETY: `tw > 0` and `first_row_ptr` is valid for `tw` reads.
-        let first_c = unsafe { load_pixel_le(first_row_ptr, 0) } | alpha_or;
+        let mut row_ptr = img.sub_row(y0, x0, tw).ptr();
+        // SAFETY: `tw > 0` and `row_ptr` is valid for `tw` reads.
+        let first_c = unsafe { load_pixel_le(row_ptr, 0) } | alpha_or;
         let h0 = (first_c.wrapping_mul(0x9E37_79B1) >> 23) as usize & HASH_MASK;
         self.table.gens[h0] = cur_epoch;
         self.table.keys[h0] = first_c;
@@ -746,9 +920,7 @@ impl PaletteScratch {
         let mut last_color = first_c;
         let mut last_idx = 0u8;
 
-        for ry in 0..th {
-            let row_ptr = img.sub_row(y0 + ry, x0, tw).ptr();
-            let row_out = &mut self.indices[ry * tw..(ry + 1) * tw];
+        for (ry, row_out) in self.indices[..n_px].chunks_exact_mut(tw).enumerate() {
             let mut x = 0usize;
             while x < tw {
                 // SAFETY: `x < tw` and `row_ptr` is valid for `tw` reads.
@@ -799,13 +971,14 @@ impl PaletteScratch {
                 }
                 x += 1;
             }
+            if ry + 1 < th {
+                // SAFETY: Checked `y0 + th <= img.height()` and `x0 + tw <= img.width()`
+                // above, so advancing by `stride_px` stays strictly within `img`.
+                row_ptr = unsafe { row_ptr.add(stride_px) };
+            }
         }
 
-        if count == 1 {
-            return Ok((1, 0));
-        }
-        let packed_len = pack_indices(&self.indices[..n_px], count, &mut self.packed);
-        Ok((count, packed_len))
+        Ok(count)
     }
 
     /// Single-pass hybrid classification + palette construction for a
@@ -863,31 +1036,51 @@ impl PaletteScratch {
             .expect("quad_palettes initialized by scan_hybrid_quadrant")[q]
     }
 
-    /// Packs `self.indices[start..start + n_px]` into `self.packed` for a
-    /// `n_colors`-entry palette (`2..=256`), returning the packed byte length.
+    /// Packs `self.indices[start..start + n_px]` into `self.packed` for
+    /// 1/2/4-bpp palettes (`2..=16` colors); 8-bpp palettes (`17..=256`) are
+    /// zero-copy and read directly from `self.indices` via
+    /// [`Self::packed_indices`].
     #[inline]
-    pub(crate) fn pack_indices_range(
+    pub(super) fn pack_indices_range(
         &mut self,
+        tier: arch::Tier,
         start: usize,
         n_px: usize,
         n_colors: usize,
-    ) -> usize {
-        pack_indices(
-            &self.indices[start..start + n_px],
-            n_colors,
-            &mut self.packed,
-        )
+    ) {
+        if (2..=16).contains(&n_colors) {
+            tier.dispatch(PackPaletteIndices {
+                indices: &self.indices[start..start + n_px],
+                n_colors,
+                packed: &mut self.packed,
+            });
+        }
+    }
+
+    /// Returns the bitpacked index bytes for `n_px` pixels starting at
+    /// `self.indices[start..]` with `n_colors` palette entries: zero-copy
+    /// directly into `self.indices` for 8-bpp (`n_colors > 16`), or into
+    /// `self.packed` for 1/2/4-bpp (`2..=16`).
+    #[inline]
+    pub(crate) fn packed_indices(&self, start: usize, n_px: usize, n_colors: usize) -> &[u8] {
+        if n_colors <= 1 {
+            &[]
+        } else if n_colors > 16 {
+            &self.indices[start..start + n_px]
+        } else {
+            &self.packed[..packed_palette_indices_len(n_px, n_colors)]
+        }
     }
 }
 
-/// Validates `palette_bytes` and `packed`, returning the `[Vec4u8; 256]` lookup
-/// table and active color count `n_colors` (`2..=256`).
-pub(crate) fn prepare_palette_lut(
+/// Validates the palette table header (`palette_bytes` length and color count
+/// `2..=256`), returning `(n_colors, expected_packed_len)` for `n_pixels`.
+#[inline]
+pub(crate) fn parse_palette_header(
     pal_has_alpha: bool,
     palette_bytes: &[u8],
-    packed: &[u8],
     n_pixels: usize,
-) -> Result<([Vec4u8; MAX_PALETTE_COLORS], usize)> {
+) -> Result<(usize, usize)> {
     let entry_bytes = if pal_has_alpha { 4 } else { 3 };
     if !palette_bytes.len().is_multiple_of(entry_bytes) {
         bail!(
@@ -899,6 +1092,19 @@ pub(crate) fn prepare_palette_lut(
     if !(2..=MAX_PALETTE_COLORS).contains(&n_colors) {
         bail!("invalid palette color count {n_colors}");
     }
+    Ok((n_colors, packed_palette_indices_len(n_pixels, n_colors)))
+}
+
+/// Validates `packed.len()`, canonical zero trailing padding bits, and that
+/// every active palette index is `< n_colors` (using `kernel` SIMD for
+/// non-power-of-two palette counts `3`, `5..=15`, and `17..=255`).
+#[inline(always)]
+pub(crate) fn validate_palette_packed<K: PaletteKernel>(
+    kernel: K,
+    n_colors: usize,
+    packed: &[u8],
+    n_pixels: usize,
+) -> Result<()> {
     let expected_len = packed_palette_indices_len(n_pixels, n_colors);
     if packed.len() != expected_len {
         bail!(
@@ -906,9 +1112,6 @@ pub(crate) fn prepare_palette_lut(
             packed.len()
         );
     }
-
-    // Validate canonical zero padding bits in the trailing byte and out-of-range
-    // 8-bpp indices up front so row decoding needs no bounds checks on 8 bpp.
     if n_colors <= 2 {
         let rem = n_pixels & 7;
         if rem != 0 && (packed[n_pixels >> 3] >> rem) != 0 {
@@ -919,36 +1122,215 @@ pub(crate) fn prepare_palette_lut(
         if rem != 0 && (packed[n_pixels >> 2] >> (rem * 2)) != 0 {
             bail!("non-zero trailing bits in 2-bpp palette stream");
         }
+        if n_colors == 3 && !kernel.validate_palette_indices(n_colors, packed) {
+            bail!("palette index out of range for {n_colors}-color palette");
+        }
     } else if n_colors <= 16 {
         if (n_pixels & 1) != 0 && (packed[n_pixels >> 1] >> 4) != 0 {
             bail!("non-zero trailing bits in 4-bpp palette stream");
         }
-    } else if n_colors < MAX_PALETTE_COLORS && packed.iter().any(|&v| usize::from(v) >= n_colors) {
+        if n_colors < 16 && !kernel.validate_palette_indices(n_colors, packed) {
+            bail!("palette index out of range for {n_colors}-color palette");
+        }
+    } else if n_colors < MAX_PALETTE_COLORS && !kernel.validate_palette_indices(n_colors, packed) {
         bail!("palette index out of range for {n_colors}-color palette");
     }
+    Ok(())
+}
 
-    let mut lut = [Vec4u8(0, 0, 0, 0xFF); MAX_PALETTE_COLORS];
+#[inline(always)]
+fn read_palette_entry(pal_has_alpha: bool, palette_bytes: &[u8], idx: usize) -> Vec4u8 {
+    if pal_has_alpha {
+        let o = idx * 4;
+        Vec4u8(
+            palette_bytes[o],
+            palette_bytes[o + 1],
+            palette_bytes[o + 2],
+            palette_bytes[o + 3],
+        )
+    } else {
+        let o = idx * 3;
+        Vec4u8(
+            palette_bytes[o],
+            palette_bytes[o + 1],
+            palette_bytes[o + 2],
+            0xFF,
+        )
+    }
+}
+
+#[inline(always)]
+fn build_palette_lut8(
+    pal_has_alpha: bool,
+    palette_bytes: &[u8],
+    n_colors: usize,
+) -> [u32; MAX_PALETTE_COLORS] {
+    let mut lut = [0u32; MAX_PALETTE_COLORS];
     if pal_has_alpha {
         for (dst, chunk) in lut[..n_colors]
             .iter_mut()
             .zip(palette_bytes.as_chunks::<4>().0)
         {
-            *dst = Vec4u8(chunk[0], chunk[1], chunk[2], chunk[3]);
+            *dst = u32::from_ne_bytes(*chunk);
         }
     } else {
         for (dst, chunk) in lut[..n_colors]
             .iter_mut()
             .zip(palette_bytes.as_chunks::<3>().0)
         {
-            *dst = Vec4u8(chunk[0], chunk[1], chunk[2], 0xFF);
+            *dst = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], 0xFF]);
         }
     }
+    lut
+}
 
+/// Validates all palette indices up front (leaving `dst` untouched on error)
+/// and decodes the palette tile into `dst` via `kernel`, using non-temporal
+/// streaming stores when `allow_stream` is `true` and every row is aligned to
+/// `K::STREAM_ALIGN` with `dst.width() % 16 == 0`.
+///
+/// `palette_bytes` and `n_colors` must have been validated by
+/// [`parse_palette_header`]. Returns `Ok(streamed)` where `streamed` is `true`
+/// iff non-temporal stores were issued (caller must call
+/// `kernel.fence_stream()`).
+#[inline(always)]
+pub(crate) fn decode_palette_tile<K: RowDiffKernel + PaletteKernel>(
+    kernel: K,
+    pal_has_alpha: bool,
+    palette_bytes: &[u8],
+    n_colors: usize,
+    packed: &[u8],
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
+    allow_stream: bool,
+) -> Result<bool> {
+    let tw = dst.width();
+    let th = dst.height();
+    let n_px = tw * th;
+    validate_palette_packed(kernel, n_colors, packed, n_px).location(loc!())?;
+
+    let stream_rows = allow_stream
+        && K::STREAM_ALIGN > 1
+        && tw.is_multiple_of(16)
+        && (dst.as_mut_ptr() as usize).is_multiple_of(K::STREAM_ALIGN)
+        && (dst.stride() * 4).is_multiple_of(K::STREAM_ALIGN);
+
+    let mut idx_pos = 0usize;
+    if n_colors <= 2 {
+        let c0 = read_palette_entry(pal_has_alpha, palette_bytes, 0);
+        let c1 = read_palette_entry(pal_has_alpha, palette_bytes, 1);
+        if stream_rows {
+            for ry in 0..th {
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `stream_rows` verified `STREAM_ALIGN`, `tw % 16 == 0`,
+                // and `idx_pos % 8 == 0`, and `validate_palette_packed` checked `packed`.
+                unsafe { kernel.decode_palette_1bpp_row::<true>(c0, c1, packed, idx_pos, dst_row) };
+                idx_pos += tw;
+            }
+        } else {
+            for ry in 0..th {
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `validate_palette_packed` checked `packed` bounds for `tw * th`.
+                unsafe {
+                    kernel.decode_palette_1bpp_row::<false>(c0, c1, packed, idx_pos, dst_row);
+                }
+                idx_pos += tw;
+            }
+        }
+    } else if n_colors <= 4 {
+        let mut lut = [Vec4u8(0, 0, 0, 0xFF); 4];
+        for (i, slot) in lut[..n_colors].iter_mut().enumerate() {
+            *slot = read_palette_entry(pal_has_alpha, palette_bytes, i);
+        }
+        if stream_rows {
+            for ry in 0..th {
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `stream_rows` verified `STREAM_ALIGN`, `tw % 16 == 0`,
+                // and `idx_pos % 4 == 0`, and `validate_palette_packed` checked `packed`.
+                unsafe { kernel.decode_palette_2bpp_row::<true>(&lut, packed, idx_pos, dst_row) };
+                idx_pos += tw;
+            }
+        } else {
+            for ry in 0..th {
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `validate_palette_packed` checked `packed` bounds for `tw * th`.
+                unsafe { kernel.decode_palette_2bpp_row::<false>(&lut, packed, idx_pos, dst_row) };
+                idx_pos += tw;
+            }
+        }
+    } else if n_colors <= 16 {
+        let lut = PaletteLut4::from_bytes(pal_has_alpha, palette_bytes, n_colors);
+        if stream_rows {
+            for ry in 0..th {
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `stream_rows` verified `STREAM_ALIGN`, `tw % 16 == 0`,
+                // and `idx_pos % 2 == 0`, and `validate_palette_packed` checked `packed`.
+                unsafe { kernel.decode_palette_4bpp_row::<true>(&lut, packed, idx_pos, dst_row) };
+                idx_pos += tw;
+            }
+        } else {
+            for ry in 0..th {
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `validate_palette_packed` checked `packed` bounds for `tw * th`.
+                unsafe { kernel.decode_palette_4bpp_row::<false>(&lut, packed, idx_pos, dst_row) };
+                idx_pos += tw;
+            }
+        }
+    } else {
+        let lut = build_palette_lut8(pal_has_alpha, palette_bytes, n_colors);
+        if stream_rows {
+            for ry in 0..th {
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `stream_rows` verified `STREAM_ALIGN` and `tw % 16 == 0`.
+                unsafe {
+                    kernel.decode_palette_8bpp_row::<true>(
+                        &lut,
+                        &packed[idx_pos..idx_pos + tw],
+                        dst_row,
+                    );
+                }
+                idx_pos += tw;
+            }
+        } else {
+            for ry in 0..th {
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `STREAM = false` requires no extra alignment.
+                unsafe {
+                    kernel.decode_palette_8bpp_row::<false>(
+                        &lut,
+                        &packed[idx_pos..idx_pos + tw],
+                        dst_row,
+                    );
+                }
+                idx_pos += tw;
+            }
+        }
+    }
+    Ok(stream_rows)
+}
+
+/// Validates `palette_bytes` and `packed` up front (including all active 2/4/8-bpp
+/// indices via `kernel`), returning the `[Vec4u8; 256]` lookup table and active
+/// color count `n_colors` (`2..=256`).
+#[cfg(test)]
+pub(crate) fn prepare_palette_lut<K: PaletteKernel>(
+    kernel: K,
+    pal_has_alpha: bool,
+    palette_bytes: &[u8],
+    packed: &[u8],
+    n_pixels: usize,
+) -> Result<([Vec4u8; MAX_PALETTE_COLORS], usize)> {
+    let (n_colors, _) = parse_palette_header(pal_has_alpha, palette_bytes, n_pixels)?;
+    validate_palette_packed(kernel, n_colors, packed, n_pixels)?;
+    let mut lut = [Vec4u8(0, 0, 0, 0xFF); MAX_PALETTE_COLORS];
+    for (i, slot) in lut[..n_colors].iter_mut().enumerate() {
+        *slot = read_palette_entry(pal_has_alpha, palette_bytes, i);
+    }
     Ok((lut, n_colors))
 }
 
-/// Decodes one row (`dst_row.len()` pixels) from `packed` starting at pixel
-/// offset `*idx_pos`, advancing `*idx_pos` by `dst_row.len()`.
+/// Infallibly decodes one validated row (`dst_row.len()` pixels) from `packed`
+/// starting at pixel offset `*idx_pos`, advancing `*idx_pos` by `dst_row.len()`.
+#[cfg(test)]
 #[inline]
 pub(crate) fn decode_palette_row(
     lut: &[Vec4u8; MAX_PALETTE_COLORS],
@@ -956,43 +1338,24 @@ pub(crate) fn decode_palette_row(
     packed: &[u8],
     idx_pos: &mut usize,
     dst_row: &mut [MaybeUninit<Vec4u8>],
-) -> Result<()> {
-    let mut pos = *idx_pos;
+) {
+    let pos = *idx_pos;
     if n_colors <= 2 {
-        for dst in dst_row.iter_mut() {
-            let b = packed[pos >> 3];
-            dst.write(lut[usize::from((b >> (pos & 7)) & 1)]);
-            pos += 1;
-        }
+        decode_palette_1bpp_scalar(lut[0], lut[1], packed, pos, dst_row);
     } else if n_colors <= 4 {
-        for dst in dst_row.iter_mut() {
-            let b = packed[pos >> 2];
-            let v = usize::from((b >> ((pos & 3) * 2)) & 3);
-            if v >= n_colors {
-                bail!("2-bpp palette index {v} >= {n_colors}");
-            }
-            dst.write(lut[v]);
-            pos += 1;
-        }
+        let lut2: [Vec4u8; 4] = lut[..4].try_into().unwrap();
+        decode_palette_2bpp_scalar(&lut2, packed, pos, dst_row);
     } else if n_colors <= 16 {
-        for dst in dst_row.iter_mut() {
-            let b = packed[pos >> 1];
-            let v = usize::from(if (pos & 1) == 0 { b & 0x0F } else { b >> 4 });
-            if v >= n_colors {
-                bail!("4-bpp palette index {v} >= {n_colors}");
-            }
-            dst.write(lut[v]);
-            pos += 1;
-        }
+        let lut4: [Vec4u8; 16] = lut[..16].try_into().unwrap();
+        decode_palette_4bpp_scalar(&lut4, packed, pos, dst_row);
     } else {
-        let prow = &packed[pos..pos + dst_row.len()];
-        for (dst, &v) in dst_row.iter_mut().zip(prow) {
-            dst.write(lut[usize::from(v)]);
+        let mut lut8 = [0u32; MAX_PALETTE_COLORS];
+        for (dst, &px) in lut8.iter_mut().zip(lut.iter()) {
+            *dst = u32::from_ne_bytes([px.0, px.1, px.2, px.3]);
         }
-        pos += dst_row.len();
+        decode_palette_8bpp_scalar(&lut8, &packed[pos..pos + dst_row.len()], dst_row);
     }
-    *idx_pos = pos;
-    Ok(())
+    *idx_pos = pos + dst_row.len();
 }
 
 #[cfg(test)]

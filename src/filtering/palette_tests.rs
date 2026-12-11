@@ -14,8 +14,11 @@
 
 use super::*;
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::ScalarKernel;
+use crate::filtering::arch::Tier;
 
 fn encode_decode_palette_case(
+    tier: Tier,
     colors: &[Vec4u8],
     has_alpha: bool,
     tw: usize,
@@ -47,13 +50,16 @@ fn encode_decode_palette_case(
     } else {
         scratch.try_encode_2d::<false>(img, rect)
     };
-    let (n_colors, packed_len) = res.unwrap();
+    let n_colors = res.unwrap();
     assert_eq!(n_colors, colors.len());
+    scratch.pack_indices_range(tier, 0, tw * th, n_colors);
 
+    let packed = scratch.packed_indices(0, tw * th, n_colors);
     if n_colors == 1 {
-        assert_eq!(packed_len, 0);
+        assert!(packed.is_empty());
         return;
     }
+    assert_eq!(packed.len(), packed_palette_indices_len(tw * th, n_colors));
 
     let pal_has_alpha = has_alpha
         && scratch.palette[..n_colors]
@@ -64,14 +70,14 @@ fn encode_decode_palette_case(
         let b = c.to_le_bytes();
         pal_bytes.extend_from_slice(if pal_has_alpha { &b[..] } else { &b[..3] });
     }
-    let packed = &scratch.packed[..packed_len];
-    let (lut, dec_n) = prepare_palette_lut(pal_has_alpha, &pal_bytes, packed, tw * th).unwrap();
+    let (lut, dec_n) =
+        prepare_palette_lut(ScalarKernel, pal_has_alpha, &pal_bytes, packed, tw * th).unwrap();
     assert_eq!(dec_n, n_colors);
 
     let mut idx_pos = 0;
     let mut out_row = vec![std::mem::MaybeUninit::uninit(); tw];
     for ry in 0..th {
-        decode_palette_row(&lut, dec_n, packed, &mut idx_pos, &mut out_row).unwrap();
+        decode_palette_row(&lut, dec_n, packed, &mut idx_pos, &mut out_row);
         for (rx, slot) in out_row.iter().enumerate() {
             let mut exp = frame[(y0 + ry) * stride_px + x0 + rx];
             if !has_alpha {
@@ -85,23 +91,34 @@ fn encode_decode_palette_case(
 
 #[test]
 fn test_palette_1_2_4_8_bpp_and_overflow_bailout() {
-    // Test exact boundary color counts: 1, 2 (1bpp), 3, 4 (2bpp), 5, 16 (4bpp), 17, 256 (8bpp),
-    // with non-power-of-two odd pixel counts to exercise partial trailing bytes.
-    for n in [1usize, 2, 3, 4, 5, 16, 17, 256] {
-        let colors: Vec<Vec4u8> = (0..n)
-            .map(|i| Vec4u8(i as u8, (i * 3) as u8, (i * 7) as u8, 0xFF))
-            .collect();
-        encode_decode_palette_case(&colors, false, 19, 17, 24);
-        encode_decode_palette_case(&colors, true, 19, 17, 24);
-    }
+    // Test exact boundary color counts: 1, 2 (1bpp), 3, 4 (2bpp), 5, 15, 16 (4bpp),
+    // 17, 128, 255, 256 (8bpp), with odd and SIMD-crossing dimensions across all
+    // supported tiers.
+    let counts: &[usize] = if cfg!(miri) {
+        &[1, 2, 3, 4, 5, 16, 17, 256]
+    } else {
+        &[1, 2, 3, 4, 5, 15, 16, 17, 128, 255, 256]
+    };
+    for tier in Tier::supported_tiers() {
+        for &n in counts {
+            let colors: Vec<Vec4u8> = (0..n)
+                .map(|i| Vec4u8(i as u8, (i * 3) as u8, (i * 7) as u8, 0xFF))
+                .collect();
+            encode_decode_palette_case(tier, &colors, false, 19, 17, 24);
+            encode_decode_palette_case(tier, &colors, true, 19, 17, 24);
+            if !cfg!(miri) {
+                encode_decode_palette_case(tier, &colors, false, 65, 5, 72);
+            }
+        }
 
-    // Translucent palette entries (same RGB, different alpha).
-    let trans_colors = vec![
-        Vec4u8(10, 20, 30, 0x10),
-        Vec4u8(10, 20, 30, 0x80),
-        Vec4u8(10, 20, 30, 0xFF),
-    ];
-    encode_decode_palette_case(&trans_colors, true, 7, 5, 12);
+        // Translucent palette entries (same RGB, different alpha).
+        let trans_colors = vec![
+            Vec4u8(10, 20, 30, 0x10),
+            Vec4u8(10, 20, 30, 0x80),
+            Vec4u8(10, 20, 30, 0xFF),
+        ];
+        encode_decode_palette_case(tier, &trans_colors, true, 7, 5, 12);
+    }
 
     // 257 unique colors must return Err(overflow_ry) (early bailout).
     let pixels: Vec<Vec4u8> = (0..257u32)
@@ -150,31 +167,72 @@ fn test_palette_1_2_4_8_bpp_and_overflow_bailout() {
 
 #[test]
 fn test_palette_decode_rejects_malformed_inputs() {
-    // Out-of-range 2-bpp index (3 for a 3-color palette).
+    // Out-of-range 2-bpp index (3 for a 3-color palette) caught up front in
+    // `prepare_palette_lut` across start, mid-SIMD-chunk, and tail offsets.
     let pal3 = vec![1, 2, 3, 4, 5, 6, 7, 8, 9];
-    let (lut3, n3) = prepare_palette_lut(false, &pal3, &[0b11], 1).unwrap();
-    let mut row = [std::mem::MaybeUninit::uninit(); 1];
-    assert!(decode_palette_row(&lut3, n3, &[0b11], &mut 0, &mut row).is_err());
+    assert!(prepare_palette_lut(ScalarKernel, false, &pal3, &[0b11], 1).is_err());
+    for bad_byte in [0, 31, 63, 64, 129] {
+        for shift in [0u8, 2, 4, 6] {
+            let mut packed = vec![0b10_01_00_10u8; 130]; // valid 0/1/2 lanes only
+            packed[bad_byte] |= 0b11 << shift;
+            assert!(
+                prepare_palette_lut(ScalarKernel, false, &pal3, &packed, 130 * 4).is_err(),
+                "expected OOB 2-bpp rejection at byte={bad_byte} shift={shift}"
+            );
+        }
+    }
 
-    // Out-of-range 4-bpp index (10 for a 5-color palette).
+    // Out-of-range 4-bpp index (`>= n_colors` in lo or hi nibble) caught up front.
     let pal5 = vec![0u8; 5 * 3];
-    let (lut5, n5) = prepare_palette_lut(false, &pal5, &[0x0A], 1).unwrap();
-    assert!(decode_palette_row(&lut5, n5, &[0x0A], &mut 0, &mut row).is_err());
+    assert!(prepare_palette_lut(ScalarKernel, false, &pal5, &[0x0A], 1).is_err());
+    for bad_byte in [0, 31, 63, 64, 129] {
+        for bad_val in [0x05u8, 0x50u8, 0x0Fu8, 0xF0u8] {
+            let mut packed = vec![0x43u8; 130]; // valid 3/4 nibbles
+            packed[bad_byte] = bad_val;
+            assert!(
+                prepare_palette_lut(ScalarKernel, false, &pal5, &packed, 130 * 2).is_err(),
+                "expected OOB 4-bpp rejection at byte={bad_byte} val={bad_val:#x}"
+            );
+        }
+    }
 
-    // Out-of-range 8-bpp index (17 for a 17-color palette) caught in prepare_palette_lut.
+    // Out-of-range 8-bpp index (`>= n_colors`) caught up front across start/mid/tail.
     let pal17 = vec![0u8; 17 * 3];
-    assert!(prepare_palette_lut(false, &pal17, &[17], 1).is_err());
+    assert!(prepare_palette_lut(ScalarKernel, false, &pal17, &[17], 1).is_err());
+    for bad_byte in [0, 31, 63, 64, 127, 128, 131] {
+        let mut packed = vec![16u8; 132];
+        packed[bad_byte] = 17;
+        assert!(
+            prepare_palette_lut(ScalarKernel, false, &pal17, &packed, 132).is_err(),
+            "expected OOB 8-bpp rejection at byte={bad_byte}"
+        );
+    }
 
     // Non-zero trailing padding bits on 1/2/4-bpp.
     let pal2 = vec![0u8; 2 * 3];
-    assert!(prepare_palette_lut(false, &pal2, &[0b0000_0010], 1).is_err());
-    assert!(prepare_palette_lut(false, &pal3, &[0b0000_0100], 1).is_err());
-    assert!(prepare_palette_lut(false, &pal5, &[0x10], 1).is_err());
+    assert!(prepare_palette_lut(ScalarKernel, false, &pal2, &[0b0000_0010], 1).is_err());
+    assert!(prepare_palette_lut(ScalarKernel, false, &pal3, &[0b0000_0100], 1).is_err());
+    assert!(prepare_palette_lut(ScalarKernel, false, &pal5, &[0x10], 1).is_err());
 
-    // Invalid palette byte length / color count / packed length.
-    assert!(prepare_palette_lut(false, &[0, 1], &[0], 1).is_err());
-    assert!(prepare_palette_lut(false, &[0, 1, 2], &[], 1).is_err());
-    assert!(prepare_palette_lut(false, &pal2, &[0, 0], 1).is_err());
+    // Invalid palette byte length / color count (0, 1, 257) / packed length.
+    assert!(prepare_palette_lut(ScalarKernel, false, &[], &[], 1).is_err());
+    assert!(prepare_palette_lut(ScalarKernel, false, &[0, 1], &[0], 1).is_err());
+    assert!(prepare_palette_lut(ScalarKernel, false, &[0, 1, 2], &[], 1).is_err());
+    let pal257 = vec![0u8; 257 * 3];
+    assert!(prepare_palette_lut(ScalarKernel, false, &pal257, &[0], 1).is_err());
+    assert!(prepare_palette_lut(ScalarKernel, false, &pal2, &[0, 0], 1).is_err());
+
+    // Verify OOB index leaves destination frame untouched (zero partial corruption).
+    let sentinel = Vec4u8(0xDE, 0xAD, 0xBE, 0xEF);
+    let mut canvas = vec![MaybeUninit::new(sentinel); 16 * 4];
+    let dst = TileViewMut::from_contiguous_slice(&mut canvas, 16, 4);
+    let mut bad_2bpp = vec![0u8; 16]; // 64 pixels
+    bad_2bpp[15] = 0b1100_0000; // last pixel OOB for 3-color palette
+    assert!(decode_palette_tile(ScalarKernel, false, &pal3, 3, &bad_2bpp, dst, false).is_err());
+    for slot in &canvas {
+        // SAFETY: Every element was initialized to `sentinel`.
+        assert_eq!(unsafe { slot.assume_init() }, sentinel);
+    }
 }
 
 fn oracle_is_text_safe(frame: &[Vec4u8], stride_px: usize, rect: TileRect) -> bool {
@@ -208,13 +266,17 @@ fn assert_scan_matches_oracle(
     let bp = unsafe { BufferPointer::new(&ptr, frame.len()) };
     let img = ImagePointer::new(bp, stride_px, height, stride_px);
     let exp_text_safe = oracle_is_text_safe(frame, stride_px, rect);
+    let tier = Tier::detect();
     let ref_pal = if track_alpha {
         ref_scratch.try_encode_2d::<true>(img, rect)
     } else {
         ref_scratch.try_encode_2d::<false>(img, rect)
     };
-
     let n_px = rect.w as usize * rect.h as usize;
+    if let Ok(ref_n) = ref_pal {
+        ref_scratch.pack_indices_range(tier, 0, n_px, ref_n);
+    }
+
     let scan = if track_alpha {
         scratch.scan_hybrid_leaf::<true>(img, rect)
     } else {
@@ -222,21 +284,20 @@ fn assert_scan_matches_oracle(
     };
     assert_eq!(scan.is_text_safe(), exp_text_safe);
     match (scan, ref_pal) {
-        (HybridScan::Solid(px), Ok((1, 0))) => {
+        (HybridScan::Solid(px), Ok(1)) => {
             assert_eq!(px, ref_scratch.palette[0].to_le_bytes());
         },
-        (HybridScan::Palette { n_colors }, Ok((ref_n, ref_plen))) => {
+        (HybridScan::Palette { n_colors }, Ok(ref_n)) => {
             assert_eq!(n_colors, ref_n);
             assert_eq!(
                 scratch.palette[..n_colors],
                 ref_scratch.palette[..ref_n],
                 "palette table mismatch"
             );
-            let plen = scratch.pack_indices_range(0, n_px, n_colors);
-            assert_eq!(plen, ref_plen);
+            scratch.pack_indices_range(tier, 0, n_px, n_colors);
             assert_eq!(
-                scratch.packed[..plen],
-                ref_scratch.packed[..ref_plen],
+                scratch.packed_indices(0, n_px, n_colors),
+                ref_scratch.packed_indices(0, n_px, ref_n),
                 "packed indices mismatch"
             );
         },
@@ -261,8 +322,12 @@ fn assert_scan_matches_oracle(
                     scratch.quad_palette(q)[..n_colors],
                     ref_scratch.palette[..n_colors]
                 );
-                let plen = scratch.pack_indices_range(q * SUBTILE_PIXELS, n_px, n_colors);
-                assert_eq!(scratch.packed[..plen], ref_scratch.packed[..plen]);
+                let start = q * SUBTILE_PIXELS;
+                scratch.pack_indices_range(tier, start, n_px, n_colors);
+                assert_eq!(
+                    scratch.packed_indices(start, n_px, n_colors),
+                    ref_scratch.packed_indices(0, n_px, n_colors)
+                );
             }
         }
     }

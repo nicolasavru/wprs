@@ -25,37 +25,55 @@
 use std::arch::x86_64::__m128i;
 use std::arch::x86_64::__m256i;
 use std::arch::x86_64::__m512i;
+use std::arch::x86_64::_mm_loadl_epi64;
 use std::arch::x86_64::_mm_loadu_si128;
 use std::arch::x86_64::_mm_sfence;
+use std::arch::x86_64::_mm_srli_epi16;
 use std::arch::x86_64::_mm_storeu_si128;
+use std::arch::x86_64::_mm_unpacklo_epi8;
 use std::arch::x86_64::_mm256_loadu_si256;
+use std::arch::x86_64::_mm256_setr_epi32;
 use std::arch::x86_64::_mm256_storeu_si256;
 use std::arch::x86_64::_mm512_abs_epi8;
 use std::arch::x86_64::_mm512_add_epi8;
 use std::arch::x86_64::_mm512_add_epi64;
 use std::arch::x86_64::_mm512_alignr_epi32;
+use std::arch::x86_64::_mm512_and_si512;
+use std::arch::x86_64::_mm512_broadcast_i32x4;
 use std::arch::x86_64::_mm512_bslli_epi128;
+use std::arch::x86_64::_mm512_castsi256_si512;
 use std::arch::x86_64::_mm512_castsi512_si256;
+use std::arch::x86_64::_mm512_cvtepi16_epi8;
+use std::arch::x86_64::_mm512_cvtepi32_epi8;
+use std::arch::x86_64::_mm512_cvtepu8_epi32;
 use std::arch::x86_64::_mm512_extracti32x4_epi32;
 use std::arch::x86_64::_mm512_inserti32x4;
+use std::arch::x86_64::_mm512_inserti64x4;
 use std::arch::x86_64::_mm512_loadu_si512;
+use std::arch::x86_64::_mm512_madd_epi16;
+use std::arch::x86_64::_mm512_maddubs_epi16;
 use std::arch::x86_64::_mm512_mask_alignr_epi32;
+use std::arch::x86_64::_mm512_mask_blend_epi32;
 use std::arch::x86_64::_mm512_mask_storeu_epi8;
 use std::arch::x86_64::_mm512_maskz_loadu_epi8;
 use std::arch::x86_64::_mm512_maskz_permutexvar_epi8;
 use std::arch::x86_64::_mm512_maskz_sub_epi8;
 use std::arch::x86_64::_mm512_permutex2var_epi8;
 use std::arch::x86_64::_mm512_permutexvar_epi8;
+use std::arch::x86_64::_mm512_permutexvar_epi32;
 use std::arch::x86_64::_mm512_reduce_add_epi64;
 use std::arch::x86_64::_mm512_sad_epu8;
 use std::arch::x86_64::_mm512_set1_epi8;
+use std::arch::x86_64::_mm512_set1_epi16;
 use std::arch::x86_64::_mm512_set1_epi32;
 use std::arch::x86_64::_mm512_setzero_si512;
 use std::arch::x86_64::_mm512_shuffle_epi8;
+use std::arch::x86_64::_mm512_srlv_epi32;
 use std::arch::x86_64::_mm512_storeu_si512;
 use std::arch::x86_64::_mm512_stream_si512;
 use std::arch::x86_64::_mm512_sub_epi8;
 use std::arch::x86_64::_mm512_ternarylogic_epi32;
+use std::arch::x86_64::_mm512_test_epi8_mask;
 use std::arch::x86_64::_mm512_zextsi128_si512;
 use std::arch::x86_64::_mm512_zextsi256_si512;
 use std::mem::MaybeUninit;
@@ -64,8 +82,19 @@ use super::simd_bytes;
 use super::simd_bytes::Avx512Bytes;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::AosKernel;
+use crate::filtering::PaletteKernel;
 use crate::filtering::RowDiffKernel;
+use crate::filtering::palette::MAX_PALETTE_COLORS;
+use crate::filtering::palette::PaletteLut4;
+use crate::filtering::palette::decode_palette_1bpp_scalar;
+use crate::filtering::palette::decode_palette_2bpp_scalar;
+use crate::filtering::palette::decode_palette_4bpp_scalar;
+use crate::filtering::palette::decode_palette_8bpp_scalar;
+use crate::filtering::palette::pack_palette_indices_scalar;
+use crate::serialization::framing::packed_palette_indices_len;
 use crate::vec4u8::Vec4u8;
+
+const SHIFTS_2BPP_512: [u32; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30];
 
 /// In-lane `vpshufb` mask replicating each BGRA pixel's green channel into its
 /// B and R slots while zeroing G and A (`0x80`).
@@ -1119,5 +1148,386 @@ impl AosKernel for Kernel {
     fn row_sub1_inverse(self, src: &[u8], dst: &mut [u8]) {
         // SAFETY: `Kernel` witnesses AVX-512 support.
         unsafe { row_sub1_inverse_impl(src, dst) };
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn validate_palette_indices_impl(n_colors: usize, packed: &[u8]) -> bool {
+    // SAFETY: Caller enables `avx512bw,avx512vl,avx512vbmi`.
+    unsafe { simd_bytes::validate_palette_indices::<Avx512Bytes>(n_colors, packed) }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn pack_palette_indices_impl(indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
+    let n = indices.len();
+    let out_len = packed_palette_indices_len(n, n_colors);
+    debug_assert!(packed.len() >= out_len);
+    if n_colors <= 1 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI and `packed.len() >= out_len`.
+    unsafe {
+        let src = indices.as_ptr();
+        let dst = packed.as_mut_ptr();
+        if n_colors <= 2 {
+            let lim = (n / 64) * 64;
+            let ones = _mm512_set1_epi8(1);
+            let mut i = 0usize;
+            let mut oi = 0usize;
+            while i < lim {
+                let v = _mm512_loadu_si512(src.add(i).cast());
+                let mask = _mm512_test_epi8_mask(v, ones);
+                dst.add(oi).cast::<u64>().write_unaligned(mask.to_le());
+                i += 64;
+                oi += 8;
+            }
+            if lim < n {
+                pack_palette_indices_scalar(&indices[lim..], 2, &mut packed[oi..]);
+            }
+        } else if n_colors <= 4 {
+            let lim = (n / 64) * 64;
+            let mask3 = _mm512_set1_epi8(3);
+            let mul1 = _mm512_set1_epi16(0x0401);
+            let mul2 = _mm512_set1_epi32(0x0010_0001);
+            let mut i = 0usize;
+            let mut oi = 0usize;
+            while i < lim {
+                let v = _mm512_and_si512(_mm512_loadu_si512(src.add(i).cast()), mask3);
+                let t1 = _mm512_maddubs_epi16(v, mul1);
+                let t2 = _mm512_madd_epi16(t1, mul2);
+                _mm_storeu_si128(dst.add(oi).cast(), _mm512_cvtepi32_epi8(t2));
+                i += 64;
+                oi += 16;
+            }
+            if lim < n {
+                pack_palette_indices_scalar(&indices[lim..], 4, &mut packed[oi..]);
+            }
+        } else if n_colors <= 16 {
+            let lim = (n / 64) * 64;
+            let mask_0f = _mm512_set1_epi8(0x0F);
+            let mul16 = _mm512_set1_epi16(0x1001);
+            let mut i = 0usize;
+            let mut oi = 0usize;
+            while i < lim {
+                let v = _mm512_and_si512(_mm512_loadu_si512(src.add(i).cast()), mask_0f);
+                let t = _mm512_maddubs_epi16(v, mul16);
+                _mm256_storeu_si256(dst.add(oi).cast::<__m256i>(), _mm512_cvtepi16_epi8(t));
+                i += 64;
+                oi += 32;
+            }
+            if lim < n {
+                pack_palette_indices_scalar(&indices[lim..], 16, &mut packed[oi..]);
+            }
+        } else {
+            packed[..n].copy_from_slice(indices);
+        }
+    }
+    out_len
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn decode_palette_1bpp_row_impl<const STREAM: bool>(
+    c0: Vec4u8,
+    c1: Vec4u8,
+    packed: &[u8],
+    idx_pos: usize,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    debug_assert!(
+        !STREAM
+            || ((dst.as_mut_ptr() as usize).is_multiple_of(64)
+                && tw.is_multiple_of(16)
+                && (idx_pos & 7) == 0)
+    );
+    let head = if STREAM {
+        0
+    } else {
+        let h = ((8 - (idx_pos & 7)) & 7).min(tw);
+        if h != 0 {
+            decode_palette_1bpp_scalar(c0, c1, packed, idx_pos, &mut dst[..h]);
+        }
+        h
+    };
+    let mut x = head;
+    let mut pos = idx_pos + head;
+    if x + 16 <= tw {
+        debug_assert_eq!(pos & 7, 0);
+        let mut bi = pos >> 3;
+        let end = if STREAM { tw } else { x + ((tw - x) / 16) * 16 };
+        // SAFETY: Caller guarantees AVX-512BW/VL/VBMI, `packed` bounds, and
+        // 64-byte alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            let vc0 = _mm512_set1_epi32(u32::from_le_bytes([c0.0, c0.1, c0.2, c0.3]) as i32);
+            let vc1 = _mm512_set1_epi32(u32::from_le_bytes([c1.0, c1.1, c1.2, c1.3]) as i32);
+            let src = packed.as_ptr();
+            let out = dst.as_mut_ptr();
+            while x < end {
+                let mask = u16::from_le(src.add(bi).cast::<u16>().read_unaligned());
+                let px = _mm512_mask_blend_epi32(mask, vc0, vc1);
+                let p = out.add(x).cast::<__m512i>();
+                if STREAM {
+                    _mm512_stream_si512(p, px);
+                } else {
+                    _mm512_storeu_si512(p.cast(), px);
+                }
+                x += 16;
+                bi += 2;
+            }
+        }
+        pos = bi << 3;
+    }
+    if !STREAM && x < tw {
+        decode_palette_1bpp_scalar(c0, c1, packed, pos, &mut dst[x..]);
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn decode_palette_2bpp_row_impl<const STREAM: bool>(
+    lut: &[Vec4u8; 4],
+    packed: &[u8],
+    idx_pos: usize,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    debug_assert!(
+        !STREAM
+            || ((dst.as_mut_ptr() as usize).is_multiple_of(64)
+                && tw.is_multiple_of(16)
+                && (idx_pos & 3) == 0)
+    );
+    let head = if STREAM {
+        0
+    } else {
+        let h = ((4 - (idx_pos & 3)) & 3).min(tw);
+        if h != 0 {
+            decode_palette_2bpp_scalar(lut, packed, idx_pos, &mut dst[..h]);
+        }
+        h
+    };
+    let mut x = head;
+    let mut pos = idx_pos + head;
+    if x + 16 <= tw {
+        debug_assert_eq!(pos & 3, 0);
+        let mut bi = pos >> 2;
+        let end = if STREAM { tw } else { x + ((tw - x) / 16) * 16 };
+        // SAFETY: Caller guarantees AVX-512BW/VL/VBMI, `packed` bounds, and
+        // 64-byte alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            // Replicating `[c0, c1, c2, c3]` 4x across all 16 lanes makes
+            // `vpermd` (`idx[3:0]`) wrap modulo 4 with zero `vpand` mask.
+            let lut_512 = _mm512_broadcast_i32x4(_mm_loadu_si128(lut.as_ptr().cast()));
+            let shifts = _mm512_loadu_si512(SHIFTS_2BPP_512.as_ptr().cast());
+            let src = packed.as_ptr();
+            let out = dst.as_mut_ptr();
+            while x < end {
+                let w = u32::from_le(src.add(bi).cast::<u32>().read_unaligned());
+                let idx = _mm512_srlv_epi32(_mm512_set1_epi32(w as i32), shifts);
+                let px = _mm512_permutexvar_epi32(idx, lut_512);
+                let p = out.add(x).cast::<__m512i>();
+                if STREAM {
+                    _mm512_stream_si512(p, px);
+                } else {
+                    _mm512_storeu_si512(p.cast(), px);
+                }
+                x += 16;
+                bi += 4;
+            }
+        }
+        pos = bi << 2;
+    }
+    if !STREAM && x < tw {
+        decode_palette_2bpp_scalar(lut, packed, pos, &mut dst[x..]);
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn decode_palette_4bpp_row_impl<const STREAM: bool>(
+    lut: &PaletteLut4,
+    packed: &[u8],
+    idx_pos: usize,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    debug_assert!(
+        !STREAM
+            || ((dst.as_mut_ptr() as usize).is_multiple_of(64)
+                && tw.is_multiple_of(16)
+                && (idx_pos & 1) == 0)
+    );
+    let head = if STREAM {
+        0
+    } else {
+        let h = (idx_pos & 1).min(tw);
+        if h != 0 {
+            decode_palette_4bpp_scalar(&lut.colors, packed, idx_pos, &mut dst[..h]);
+        }
+        h
+    };
+    let mut x = head;
+    let mut pos = idx_pos + head;
+    if x + 16 <= tw {
+        debug_assert_eq!(pos & 1, 0);
+        let mut bi = pos >> 1;
+        let end = if STREAM { tw } else { x + ((tw - x) / 16) * 16 };
+        // SAFETY: Caller guarantees AVX-512BW/VL/VBMI, `packed` bounds, and
+        // 64-byte alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            let lut_512 = _mm512_loadu_si512(lut.colors.as_ptr().cast());
+            let src = packed.as_ptr();
+            let out = dst.as_mut_ptr();
+            while x < end {
+                // `vpermd` uses only bits `[3:0]` of each 32-bit index lane,
+                // so `raw64` and `raw64 >> 4` need no `0x0F` masking.
+                let raw64 = _mm_loadl_epi64(src.add(bi).cast());
+                let hi = _mm_srli_epi16::<4>(raw64);
+                let idx16 = _mm_unpacklo_epi8(raw64, hi);
+                let idx32 = _mm512_cvtepu8_epi32(idx16);
+                let px = _mm512_permutexvar_epi32(idx32, lut_512);
+                let p = out.add(x).cast::<__m512i>();
+                if STREAM {
+                    _mm512_stream_si512(p, px);
+                } else {
+                    _mm512_storeu_si512(p.cast(), px);
+                }
+                x += 16;
+                bi += 8;
+            }
+        }
+        pos = bi << 1;
+    }
+    if !STREAM && x < tw {
+        decode_palette_4bpp_scalar(&lut.colors, packed, pos, &mut dst[x..]);
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn decode_palette_8bpp_row_impl<const STREAM: bool>(
+    lut: &[u32; MAX_PALETTE_COLORS],
+    packed_row: &[u8],
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    debug_assert_eq!(packed_row.len(), tw);
+    debug_assert!(
+        !STREAM || ((dst.as_mut_ptr() as usize).is_multiple_of(64) && tw.is_multiple_of(16))
+    );
+    let lim = if STREAM { tw } else { (tw / 16) * 16 };
+    // SAFETY: Caller guarantees AVX-512F, `packed_row.len() == tw`, and
+    // 64-byte alignment on `dst` when `STREAM` is `true`.
+    unsafe {
+        let src = packed_row.as_ptr();
+        let out = dst.as_mut_ptr();
+        let mut x = 0usize;
+        while x < lim {
+            let w0 = u32::from_le(src.add(x).cast::<u32>().read_unaligned());
+            let w1 = u32::from_le(src.add(x + 4).cast::<u32>().read_unaligned());
+            let w2 = u32::from_le(src.add(x + 8).cast::<u32>().read_unaligned());
+            let w3 = u32::from_le(src.add(x + 12).cast::<u32>().read_unaligned());
+            let v0 = _mm256_setr_epi32(
+                lut[(w0 & 0xFF) as usize] as i32,
+                lut[((w0 >> 8) & 0xFF) as usize] as i32,
+                lut[((w0 >> 16) & 0xFF) as usize] as i32,
+                lut[(w0 >> 24) as usize] as i32,
+                lut[(w1 & 0xFF) as usize] as i32,
+                lut[((w1 >> 8) & 0xFF) as usize] as i32,
+                lut[((w1 >> 16) & 0xFF) as usize] as i32,
+                lut[(w1 >> 24) as usize] as i32,
+            );
+            let v1 = _mm256_setr_epi32(
+                lut[(w2 & 0xFF) as usize] as i32,
+                lut[((w2 >> 8) & 0xFF) as usize] as i32,
+                lut[((w2 >> 16) & 0xFF) as usize] as i32,
+                lut[(w2 >> 24) as usize] as i32,
+                lut[(w3 & 0xFF) as usize] as i32,
+                lut[((w3 >> 8) & 0xFF) as usize] as i32,
+                lut[((w3 >> 16) & 0xFF) as usize] as i32,
+                lut[(w3 >> 24) as usize] as i32,
+            );
+            if STREAM {
+                let v = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(v0), v1);
+                _mm512_stream_si512(out.add(x).cast::<__m512i>(), v);
+            } else {
+                let p = out.add(x).cast::<__m256i>();
+                _mm256_storeu_si256(p, v0);
+                _mm256_storeu_si256(p.add(1), v1);
+            }
+            x += 16;
+        }
+    }
+    if !STREAM && lim < tw {
+        decode_palette_8bpp_scalar(lut, &packed_row[lim..], &mut dst[lim..]);
+    }
+}
+
+impl PaletteKernel for Kernel {
+    #[inline(always)]
+    fn validate_palette_indices(self, n_colors: usize, packed: &[u8]) -> bool {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { validate_palette_indices_impl(n_colors, packed) }
+    }
+
+    #[inline(always)]
+    fn pack_palette_indices(self, indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { pack_palette_indices_impl(indices, n_colors, packed) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_1bpp_row<const STREAM: bool>(
+        self,
+        c0: Vec4u8,
+        c1: Vec4u8,
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
+        // and caller upholds `packed` and `STREAM` alignment invariants.
+        unsafe { decode_palette_1bpp_row_impl::<STREAM>(c0, c1, packed, idx_pos, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_2bpp_row<const STREAM: bool>(
+        self,
+        lut: &[Vec4u8; 4],
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
+        // and caller upholds `packed` and `STREAM` alignment invariants.
+        unsafe { decode_palette_2bpp_row_impl::<STREAM>(lut, packed, idx_pos, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_4bpp_row<const STREAM: bool>(
+        self,
+        lut: &PaletteLut4,
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
+        // and caller upholds `packed` and `STREAM` alignment invariants.
+        unsafe { decode_palette_4bpp_row_impl::<STREAM>(lut, packed, idx_pos, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_8bpp_row<const STREAM: bool>(
+        self,
+        lut: &[u32; MAX_PALETTE_COLORS],
+        packed_row: &[u8],
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
+        // and caller upholds `packed_row` and `STREAM` alignment invariants.
+        unsafe { decode_palette_8bpp_row_impl::<STREAM>(lut, packed_row, dst) }
     }
 }

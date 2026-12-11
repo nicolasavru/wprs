@@ -1276,7 +1276,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
             ));
         }
         if let Some(leaf) =
-            try_encode_palette_leaf::<HAS_ALPHA>(img, rect, meta.tile.all_opaque, state)
+            try_encode_palette_leaf::<HAS_ALPHA>(tier, img, rect, meta.tile.all_opaque, state)
         {
             return TilePayload::Leaf(leaf);
         }

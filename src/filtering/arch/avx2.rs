@@ -20,41 +20,77 @@ use std::arch::x86_64::__m256i;
 use std::arch::x86_64::_mm_add_epi8;
 use std::arch::x86_64::_mm_cvtsi64_si128;
 use std::arch::x86_64::_mm_cvtsi128_si32;
+use std::arch::x86_64::_mm_loadl_epi64;
 use std::arch::x86_64::_mm_loadu_si128;
 use std::arch::x86_64::_mm_set_epi8;
 use std::arch::x86_64::_mm_set1_epi8;
+use std::arch::x86_64::_mm_setr_epi8;
 use std::arch::x86_64::_mm_setzero_si128;
 use std::arch::x86_64::_mm_sfence;
 use std::arch::x86_64::_mm_shuffle_epi8;
 use std::arch::x86_64::_mm_slli_si128;
 use std::arch::x86_64::_mm_srli_si128;
+use std::arch::x86_64::_mm_storel_epi64;
 use std::arch::x86_64::_mm_storeu_si128;
 use std::arch::x86_64::_mm256_abs_epi8;
 use std::arch::x86_64::_mm256_add_epi8;
 use std::arch::x86_64::_mm256_add_epi64;
 use std::arch::x86_64::_mm256_alignr_epi8;
+use std::arch::x86_64::_mm256_and_si256;
+use std::arch::x86_64::_mm256_blendv_ps;
+use std::arch::x86_64::_mm256_broadcastsi128_si256;
+use std::arch::x86_64::_mm256_castps_si256;
+use std::arch::x86_64::_mm256_castsi256_ps;
 use std::arch::x86_64::_mm256_castsi256_si128;
 use std::arch::x86_64::_mm256_extracti128_si256;
 use std::arch::x86_64::_mm256_loadu_si256;
+use std::arch::x86_64::_mm256_madd_epi16;
+use std::arch::x86_64::_mm256_maddubs_epi16;
+use std::arch::x86_64::_mm256_movemask_epi8;
 use std::arch::x86_64::_mm256_or_si256;
+use std::arch::x86_64::_mm256_packus_epi16;
 use std::arch::x86_64::_mm256_permute2x128_si256;
+use std::arch::x86_64::_mm256_permute4x64_epi64;
+use std::arch::x86_64::_mm256_permutevar8x32_epi32;
 use std::arch::x86_64::_mm256_sad_epu8;
 use std::arch::x86_64::_mm256_set_epi8;
 use std::arch::x86_64::_mm256_set_m128i;
+use std::arch::x86_64::_mm256_set1_epi8;
+use std::arch::x86_64::_mm256_set1_epi16;
 use std::arch::x86_64::_mm256_set1_epi32;
+use std::arch::x86_64::_mm256_setr_epi8;
+use std::arch::x86_64::_mm256_setr_epi32;
 use std::arch::x86_64::_mm256_setzero_si256;
 use std::arch::x86_64::_mm256_shuffle_epi8;
+use std::arch::x86_64::_mm256_slli_epi16;
 use std::arch::x86_64::_mm256_slli_si256;
+use std::arch::x86_64::_mm256_sllv_epi32;
+use std::arch::x86_64::_mm256_srli_epi16;
+use std::arch::x86_64::_mm256_srlv_epi32;
 use std::arch::x86_64::_mm256_storeu_si256;
 use std::arch::x86_64::_mm256_stream_si256;
 use std::arch::x86_64::_mm256_sub_epi8;
+use std::arch::x86_64::_mm256_unpackhi_epi8;
+use std::arch::x86_64::_mm256_unpackhi_epi16;
+use std::arch::x86_64::_mm256_unpacklo_epi8;
+use std::arch::x86_64::_mm256_unpacklo_epi16;
+use std::arch::x86_64::_mm256_zextsi128_si256;
 use std::mem::MaybeUninit;
 
 use super::simd_bytes;
 use super::simd_bytes::Avx2Bytes;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::AosKernel;
+use crate::filtering::PaletteKernel;
 use crate::filtering::RowDiffKernel;
+use crate::filtering::palette::MAX_PALETTE_COLORS;
+use crate::filtering::palette::PaletteLut4;
+use crate::filtering::palette::decode_palette_1bpp_scalar;
+use crate::filtering::palette::decode_palette_2bpp_scalar;
+use crate::filtering::palette::decode_palette_4bpp_scalar;
+use crate::filtering::palette::decode_palette_8bpp_scalar;
+use crate::filtering::palette::pack_palette_indices_scalar;
+use crate::serialization::framing::packed_palette_indices_len;
 use crate::vec4u8::Vec4u8;
 
 #[target_feature(enable = "avx2")]
@@ -691,5 +727,518 @@ impl AosKernel for Kernel {
     fn row_sub1_inverse(self, src: &[u8], dst: &mut [u8]) {
         // SAFETY: `Kernel` witnesses AVX2 support.
         unsafe { row_sub1_inverse_impl(src, dst) };
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn validate_palette_indices_impl(n_colors: usize, packed: &[u8]) -> bool {
+    // SAFETY: Caller enables `avx2`.
+    unsafe { simd_bytes::validate_palette_indices::<Avx2Bytes>(n_colors, packed) }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn pack_palette_indices_impl(indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
+    let n = indices.len();
+    let out_len = packed_palette_indices_len(n, n_colors);
+    debug_assert!(packed.len() >= out_len);
+    if n_colors <= 1 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees AVX2 and `packed.len() >= out_len`.
+    unsafe {
+        let src = indices.as_ptr();
+        let dst = packed.as_mut_ptr();
+        if n_colors <= 2 {
+            let lim = (n / 32) * 32;
+            let mut i = 0usize;
+            let mut oi = 0usize;
+            while i < lim {
+                let v = _mm256_loadu_si256(src.add(i).cast());
+                let mask = _mm256_movemask_epi8(_mm256_slli_epi16::<7>(v)) as u32;
+                dst.add(oi).cast::<u32>().write_unaligned(mask.to_le());
+                i += 32;
+                oi += 4;
+            }
+            if lim < n {
+                pack_palette_indices_scalar(&indices[lim..], 2, &mut packed[oi..]);
+            }
+        } else if n_colors <= 4 {
+            let lim = (n / 32) * 32;
+            let mask3 = _mm256_set1_epi8(3);
+            let mul1 = _mm256_set1_epi16(0x0401);
+            let mul2 = _mm256_set1_epi32(0x0010_0001);
+            let shuf = _mm256_setr_epi8(
+                0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 4, 8, 12, -1, -1,
+                -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+            );
+            let gather_d = _mm256_setr_epi32(0, 4, 0, 0, 0, 0, 0, 0);
+            let mut i = 0usize;
+            let mut oi = 0usize;
+            while i < lim {
+                let v = _mm256_and_si256(_mm256_loadu_si256(src.add(i).cast()), mask3);
+                let t1 = _mm256_maddubs_epi16(v, mul1);
+                let t2 = _mm256_madd_epi16(t1, mul2);
+                let pk = _mm256_shuffle_epi8(t2, shuf);
+                let pk64 = _mm256_permutevar8x32_epi32(pk, gather_d);
+                _mm_storel_epi64(dst.add(oi).cast(), _mm256_castsi256_si128(pk64));
+                i += 32;
+                oi += 8;
+            }
+            if lim < n {
+                pack_palette_indices_scalar(&indices[lim..], 4, &mut packed[oi..]);
+            }
+        } else if n_colors <= 16 {
+            let lim64 = (n / 64) * 64;
+            let mask_0f = _mm256_set1_epi8(0x0F);
+            let mul16 = _mm256_set1_epi16(0x1001);
+            let mut i = 0usize;
+            let mut oi = 0usize;
+            while i < lim64 {
+                let v0 = _mm256_and_si256(_mm256_loadu_si256(src.add(i).cast()), mask_0f);
+                let v1 = _mm256_and_si256(_mm256_loadu_si256(src.add(i + 32).cast()), mask_0f);
+                let t0 = _mm256_maddubs_epi16(v0, mul16);
+                let t1 = _mm256_maddubs_epi16(v1, mul16);
+                let pk = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(t0, t1));
+                _mm256_storeu_si256(dst.add(oi).cast(), pk);
+                i += 64;
+                oi += 32;
+            }
+            if i + 32 <= n {
+                let v = _mm256_and_si256(_mm256_loadu_si256(src.add(i).cast()), mask_0f);
+                let t = _mm256_maddubs_epi16(v, mul16);
+                let pk = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(t, t));
+                _mm_storeu_si128(dst.add(oi).cast(), _mm256_castsi256_si128(pk));
+                i += 32;
+                oi += 16;
+            }
+            if i < n {
+                pack_palette_indices_scalar(&indices[i..], 16, &mut packed[oi..]);
+            }
+        } else {
+            packed[..n].copy_from_slice(indices);
+        }
+    }
+    out_len
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn decode_palette_1bpp_row_impl<const STREAM: bool>(
+    c0: Vec4u8,
+    c1: Vec4u8,
+    packed: &[u8],
+    idx_pos: usize,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    debug_assert!(
+        !STREAM
+            || ((dst.as_mut_ptr() as usize).is_multiple_of(32)
+                && tw.is_multiple_of(16)
+                && (idx_pos & 7) == 0)
+    );
+    let head = if STREAM {
+        0
+    } else {
+        let h = ((8 - (idx_pos & 7)) & 7).min(tw);
+        if h != 0 {
+            decode_palette_1bpp_scalar(c0, c1, packed, idx_pos, &mut dst[..h]);
+        }
+        h
+    };
+    let mut x = head;
+    let mut pos = idx_pos + head;
+    if x + 8 <= tw {
+        debug_assert_eq!(pos & 7, 0);
+        let mut bi = pos >> 3;
+        let end32 = x + ((tw - x) / 32) * 32;
+        let end8 = if STREAM { tw } else { x + ((tw - x) / 8) * 8 };
+        // SAFETY: Caller guarantees AVX2, `packed` bounds, and 32-byte
+        // alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            let vc0 =
+                _mm256_castsi256_ps(_mm256_set1_epi32(
+                    u32::from_le_bytes([c0.0, c0.1, c0.2, c0.3]) as i32,
+                ));
+            let vc1 =
+                _mm256_castsi256_ps(_mm256_set1_epi32(
+                    u32::from_le_bytes([c1.0, c1.1, c1.2, c1.3]) as i32,
+                ));
+            let sh0 = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
+            let sh1 = _mm256_setr_epi32(23, 22, 21, 20, 19, 18, 17, 16);
+            let sh2 = _mm256_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8);
+            let sh3 = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+            let src = packed.as_ptr();
+            let out = dst.as_mut_ptr();
+            while x < end32 {
+                let w = _mm256_set1_epi32(
+                    u32::from_le(src.add(bi).cast::<u32>().read_unaligned()) as i32
+                );
+                let p0 = _mm256_castps_si256(_mm256_blendv_ps(
+                    vc0,
+                    vc1,
+                    _mm256_castsi256_ps(_mm256_sllv_epi32(w, sh0)),
+                ));
+                let p1 = _mm256_castps_si256(_mm256_blendv_ps(
+                    vc0,
+                    vc1,
+                    _mm256_castsi256_ps(_mm256_sllv_epi32(w, sh1)),
+                ));
+                let p2 = _mm256_castps_si256(_mm256_blendv_ps(
+                    vc0,
+                    vc1,
+                    _mm256_castsi256_ps(_mm256_sllv_epi32(w, sh2)),
+                ));
+                let p3 = _mm256_castps_si256(_mm256_blendv_ps(
+                    vc0,
+                    vc1,
+                    _mm256_castsi256_ps(_mm256_sllv_epi32(w, sh3)),
+                ));
+                let p = out.add(x).cast::<__m256i>();
+                if STREAM {
+                    _mm256_stream_si256(p, p0);
+                    _mm256_stream_si256(p.add(1), p1);
+                    _mm256_stream_si256(p.add(2), p2);
+                    _mm256_stream_si256(p.add(3), p3);
+                } else {
+                    _mm256_storeu_si256(p, p0);
+                    _mm256_storeu_si256(p.add(1), p1);
+                    _mm256_storeu_si256(p.add(2), p2);
+                    _mm256_storeu_si256(p.add(3), p3);
+                }
+                x += 32;
+                bi += 4;
+            }
+            while x < end8 {
+                let b = _mm256_set1_epi8(*src.add(bi) as i8);
+                let px = _mm256_castps_si256(_mm256_blendv_ps(
+                    vc0,
+                    vc1,
+                    _mm256_castsi256_ps(_mm256_sllv_epi32(b, sh0)),
+                ));
+                let p = out.add(x).cast::<__m256i>();
+                if STREAM {
+                    _mm256_stream_si256(p, px);
+                } else {
+                    _mm256_storeu_si256(p, px);
+                }
+                x += 8;
+                bi += 1;
+            }
+        }
+        pos = bi << 3;
+    }
+    if !STREAM && x < tw {
+        decode_palette_1bpp_scalar(c0, c1, packed, pos, &mut dst[x..]);
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn decode_palette_2bpp_row_impl<const STREAM: bool>(
+    lut: &[Vec4u8; 4],
+    packed: &[u8],
+    idx_pos: usize,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    debug_assert!(
+        !STREAM
+            || ((dst.as_mut_ptr() as usize).is_multiple_of(32)
+                && tw.is_multiple_of(16)
+                && (idx_pos & 3) == 0)
+    );
+    let head = if STREAM {
+        0
+    } else {
+        let h = ((4 - (idx_pos & 3)) & 3).min(tw);
+        if h != 0 {
+            decode_palette_2bpp_scalar(lut, packed, idx_pos, &mut dst[..h]);
+        }
+        h
+    };
+    let mut x = head;
+    let mut pos = idx_pos + head;
+    if x + 8 <= tw {
+        debug_assert_eq!(pos & 3, 0);
+        let mut bi = pos >> 2;
+        let end16 = if STREAM { tw } else { x + ((tw - x) / 16) * 16 };
+        let end8 = x + ((tw - x) / 8) * 8;
+        // SAFETY: Caller guarantees AVX2, `packed` bounds, and 32-byte
+        // alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            // Replicating `[c0, c1, c2, c3]` into both 128-bit halves makes
+            // `vpermd` (`idx[2:0]`) wrap modulo 4 with zero `vpand` mask.
+            let lut_256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(lut.as_ptr().cast()));
+            let sh0 = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+            let sh1 = _mm256_setr_epi32(16, 18, 20, 22, 24, 26, 28, 30);
+            let src = packed.as_ptr();
+            let out = dst.as_mut_ptr();
+            while x < end16 {
+                let w = _mm256_set1_epi32(
+                    u32::from_le(src.add(bi).cast::<u32>().read_unaligned()) as i32
+                );
+                let p0 = _mm256_permutevar8x32_epi32(lut_256, _mm256_srlv_epi32(w, sh0));
+                let p1 = _mm256_permutevar8x32_epi32(lut_256, _mm256_srlv_epi32(w, sh1));
+                let p = out.add(x).cast::<__m256i>();
+                if STREAM {
+                    _mm256_stream_si256(p, p0);
+                    _mm256_stream_si256(p.add(1), p1);
+                } else {
+                    _mm256_storeu_si256(p, p0);
+                    _mm256_storeu_si256(p.add(1), p1);
+                }
+                x += 16;
+                bi += 4;
+            }
+            if !STREAM && x < end8 {
+                let w = _mm256_set1_epi32(i32::from(u16::from_le(
+                    src.add(bi).cast::<u16>().read_unaligned(),
+                )));
+                let p0 = _mm256_permutevar8x32_epi32(lut_256, _mm256_srlv_epi32(w, sh0));
+                let p = out.add(x).cast::<__m256i>();
+                _mm256_storeu_si256(p, p0);
+                x += 8;
+                bi += 2;
+            }
+        }
+        pos = bi << 2;
+    }
+    if !STREAM && x < tw {
+        decode_palette_2bpp_scalar(lut, packed, pos, &mut dst[x..]);
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn decode_palette_4bpp_row_impl<const STREAM: bool>(
+    lut: &PaletteLut4,
+    packed: &[u8],
+    idx_pos: usize,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    debug_assert!(
+        !STREAM
+            || ((dst.as_mut_ptr() as usize).is_multiple_of(32)
+                && tw.is_multiple_of(16)
+                && (idx_pos & 1) == 0)
+    );
+    let head = if STREAM {
+        0
+    } else {
+        let h = (idx_pos & 1).min(tw);
+        if h != 0 {
+            decode_palette_4bpp_scalar(&lut.colors, packed, idx_pos, &mut dst[..h]);
+        }
+        h
+    };
+    let mut x = head;
+    let mut pos = idx_pos + head;
+    if x + 16 <= tw {
+        debug_assert_eq!(pos & 1, 0);
+        let mut bi = pos >> 1;
+        let end32 = x + ((tw - x) / 32) * 32;
+        let end16 = if STREAM { tw } else { x + ((tw - x) / 16) * 16 };
+        // SAFETY: Caller guarantees AVX2, `packed` bounds, and 32-byte
+        // alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            let b_lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(lut.b.as_ptr().cast()));
+            let g_lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(lut.g.as_ptr().cast()));
+            let r_lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(lut.r.as_ptr().cast()));
+            let a_lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(lut.a.as_ptr().cast()));
+            // De-interleave 16-bit pairs into even/odd halves so in-lane
+            // AVX2 `unpacklo/hi` yields `[P0..7, P8..15, P16..23, P24..31]`
+            // with zero cross-lane output shuffles.
+            let deint_w = _mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
+            let mask_0f = _mm256_set1_epi8(0x0F);
+            let src = packed.as_ptr();
+            let out = dst.as_mut_ptr();
+            while x < end32 {
+                let raw = _mm_loadu_si128(src.add(bi).cast());
+                let grouped = _mm_shuffle_epi8(raw, deint_w);
+                let g256 = _mm256_permute4x64_epi64::<0x10>(_mm256_zextsi128_si256(grouped));
+                let lo = _mm256_and_si256(g256, mask_0f);
+                let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(g256), mask_0f);
+                let idx = _mm256_unpacklo_epi8(lo, hi);
+
+                let b = _mm256_shuffle_epi8(b_lut, idx);
+                let g = _mm256_shuffle_epi8(g_lut, idx);
+                let r = _mm256_shuffle_epi8(r_lut, idx);
+                let a = _mm256_shuffle_epi8(a_lut, idx);
+
+                let bg_lo = _mm256_unpacklo_epi8(b, g);
+                let bg_hi = _mm256_unpackhi_epi8(b, g);
+                let ra_lo = _mm256_unpacklo_epi8(r, a);
+                let ra_hi = _mm256_unpackhi_epi8(r, a);
+
+                let out0 = _mm256_unpacklo_epi16(bg_lo, ra_lo);
+                let out1 = _mm256_unpackhi_epi16(bg_lo, ra_lo);
+                let out2 = _mm256_unpacklo_epi16(bg_hi, ra_hi);
+                let out3 = _mm256_unpackhi_epi16(bg_hi, ra_hi);
+
+                let p = out.add(x).cast::<__m256i>();
+                if STREAM {
+                    _mm256_stream_si256(p, out0);
+                    _mm256_stream_si256(p.add(1), out1);
+                    _mm256_stream_si256(p.add(2), out2);
+                    _mm256_stream_si256(p.add(3), out3);
+                } else {
+                    _mm256_storeu_si256(p, out0);
+                    _mm256_storeu_si256(p.add(1), out1);
+                    _mm256_storeu_si256(p.add(2), out2);
+                    _mm256_storeu_si256(p.add(3), out3);
+                }
+                x += 32;
+                bi += 16;
+            }
+            if x < end16 {
+                let raw = _mm_loadl_epi64(src.add(bi).cast());
+                let grouped = _mm_shuffle_epi8(raw, deint_w);
+                let g256 = _mm256_permute4x64_epi64::<0x10>(_mm256_zextsi128_si256(grouped));
+                let lo = _mm256_and_si256(g256, mask_0f);
+                let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(g256), mask_0f);
+                let idx = _mm256_unpacklo_epi8(lo, hi);
+
+                let b = _mm256_shuffle_epi8(b_lut, idx);
+                let g = _mm256_shuffle_epi8(g_lut, idx);
+                let r = _mm256_shuffle_epi8(r_lut, idx);
+                let a = _mm256_shuffle_epi8(a_lut, idx);
+
+                let bg_lo = _mm256_unpacklo_epi8(b, g);
+                let ra_lo = _mm256_unpacklo_epi8(r, a);
+                let out0 = _mm256_unpacklo_epi16(bg_lo, ra_lo);
+                let out1 = _mm256_unpackhi_epi16(bg_lo, ra_lo);
+
+                let p = out.add(x).cast::<__m256i>();
+                if STREAM {
+                    _mm256_stream_si256(p, out0);
+                    _mm256_stream_si256(p.add(1), out1);
+                } else {
+                    _mm256_storeu_si256(p, out0);
+                    _mm256_storeu_si256(p.add(1), out1);
+                }
+                x += 16;
+                bi += 8;
+            }
+        }
+        pos = bi << 1;
+    }
+    if !STREAM && x < tw {
+        decode_palette_4bpp_scalar(&lut.colors, packed, pos, &mut dst[x..]);
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn decode_palette_8bpp_row_impl<const STREAM: bool>(
+    lut: &[u32; MAX_PALETTE_COLORS],
+    packed_row: &[u8],
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    debug_assert_eq!(packed_row.len(), tw);
+    debug_assert!(
+        !STREAM || ((dst.as_mut_ptr() as usize).is_multiple_of(32) && tw.is_multiple_of(16))
+    );
+    let lim = if STREAM { tw } else { (tw / 8) * 8 };
+    // SAFETY: Caller guarantees AVX2, `packed_row.len() == tw`, and 32-byte
+    // alignment on `dst` when `STREAM` is `true`.
+    unsafe {
+        let src = packed_row.as_ptr();
+        let out = dst.as_mut_ptr();
+        let mut x = 0usize;
+        while x < lim {
+            let w0 = u32::from_le(src.add(x).cast::<u32>().read_unaligned());
+            let w1 = u32::from_le(src.add(x + 4).cast::<u32>().read_unaligned());
+            let v = _mm256_setr_epi32(
+                lut[(w0 & 0xFF) as usize] as i32,
+                lut[((w0 >> 8) & 0xFF) as usize] as i32,
+                lut[((w0 >> 16) & 0xFF) as usize] as i32,
+                lut[(w0 >> 24) as usize] as i32,
+                lut[(w1 & 0xFF) as usize] as i32,
+                lut[((w1 >> 8) & 0xFF) as usize] as i32,
+                lut[((w1 >> 16) & 0xFF) as usize] as i32,
+                lut[(w1 >> 24) as usize] as i32,
+            );
+            let p = out.add(x).cast::<__m256i>();
+            if STREAM {
+                _mm256_stream_si256(p, v);
+            } else {
+                _mm256_storeu_si256(p, v);
+            }
+            x += 8;
+        }
+    }
+    if !STREAM && lim < tw {
+        decode_palette_8bpp_scalar(lut, &packed_row[lim..], &mut dst[lim..]);
+    }
+}
+
+impl PaletteKernel for Kernel {
+    #[inline(always)]
+    fn validate_palette_indices(self, n_colors: usize, packed: &[u8]) -> bool {
+        // SAFETY: `self` witnesses `avx2` support.
+        unsafe { validate_palette_indices_impl(n_colors, packed) }
+    }
+
+    #[inline(always)]
+    fn pack_palette_indices(self, indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
+        // SAFETY: `self` witnesses `avx2` support.
+        unsafe { pack_palette_indices_impl(indices, n_colors, packed) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_1bpp_row<const STREAM: bool>(
+        self,
+        c0: Vec4u8,
+        c1: Vec4u8,
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `avx2` support, and caller upholds
+        // `packed` and `STREAM` alignment invariants.
+        unsafe { decode_palette_1bpp_row_impl::<STREAM>(c0, c1, packed, idx_pos, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_2bpp_row<const STREAM: bool>(
+        self,
+        lut: &[Vec4u8; 4],
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `avx2` support, and caller upholds
+        // `packed` and `STREAM` alignment invariants.
+        unsafe { decode_palette_2bpp_row_impl::<STREAM>(lut, packed, idx_pos, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_4bpp_row<const STREAM: bool>(
+        self,
+        lut: &PaletteLut4,
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `avx2` support, and caller upholds
+        // `packed` and `STREAM` alignment invariants.
+        unsafe { decode_palette_4bpp_row_impl::<STREAM>(lut, packed, idx_pos, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_8bpp_row<const STREAM: bool>(
+        self,
+        lut: &[u32; MAX_PALETTE_COLORS],
+        packed_row: &[u8],
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `avx2` support, and caller upholds
+        // `packed_row` and `STREAM` alignment invariants.
+        unsafe { decode_palette_8bpp_row_impl::<STREAM>(lut, packed_row, dst) }
     }
 }

@@ -20,29 +20,56 @@ use std::arch::x86_64::_mm_abs_epi8;
 use std::arch::x86_64::_mm_add_epi8;
 use std::arch::x86_64::_mm_add_epi64;
 use std::arch::x86_64::_mm_alignr_epi8;
+use std::arch::x86_64::_mm_and_si128;
+use std::arch::x86_64::_mm_cmpeq_epi32;
 use std::arch::x86_64::_mm_cvtsi32_si128;
 use std::arch::x86_64::_mm_cvtsi128_si32;
+use std::arch::x86_64::_mm_loadl_epi64;
 use std::arch::x86_64::_mm_loadu_si128;
+use std::arch::x86_64::_mm_madd_epi16;
+use std::arch::x86_64::_mm_maddubs_epi16;
+use std::arch::x86_64::_mm_movemask_epi8;
 use std::arch::x86_64::_mm_or_si128;
+use std::arch::x86_64::_mm_packus_epi16;
 use std::arch::x86_64::_mm_sad_epu8;
 use std::arch::x86_64::_mm_set_epi8;
+use std::arch::x86_64::_mm_set_epi64x;
 use std::arch::x86_64::_mm_set1_epi8;
+use std::arch::x86_64::_mm_set1_epi16;
 use std::arch::x86_64::_mm_set1_epi32;
+use std::arch::x86_64::_mm_setr_epi8;
+use std::arch::x86_64::_mm_setr_epi32;
 use std::arch::x86_64::_mm_setzero_si128;
 use std::arch::x86_64::_mm_sfence;
 use std::arch::x86_64::_mm_shuffle_epi8;
+use std::arch::x86_64::_mm_slli_epi16;
 use std::arch::x86_64::_mm_slli_si128;
+use std::arch::x86_64::_mm_srli_epi16;
 use std::arch::x86_64::_mm_srli_si128;
 use std::arch::x86_64::_mm_storeu_si128;
 use std::arch::x86_64::_mm_stream_si128;
 use std::arch::x86_64::_mm_sub_epi8;
+use std::arch::x86_64::_mm_unpackhi_epi8;
+use std::arch::x86_64::_mm_unpackhi_epi16;
+use std::arch::x86_64::_mm_unpacklo_epi8;
+use std::arch::x86_64::_mm_unpacklo_epi16;
+use std::arch::x86_64::_mm_xor_si128;
 use std::mem::MaybeUninit;
 
 use super::simd_bytes;
 use super::simd_bytes::Ssse3Bytes;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::AosKernel;
+use crate::filtering::PaletteKernel;
 use crate::filtering::RowDiffKernel;
+use crate::filtering::palette::MAX_PALETTE_COLORS;
+use crate::filtering::palette::PaletteLut4;
+use crate::filtering::palette::decode_palette_1bpp_scalar;
+use crate::filtering::palette::decode_palette_2bpp_scalar;
+use crate::filtering::palette::decode_palette_4bpp_scalar;
+use crate::filtering::palette::decode_palette_8bpp_scalar;
+use crate::filtering::palette::pack_palette_indices_scalar;
+use crate::serialization::framing::packed_palette_indices_len;
 use crate::vec4u8::Vec4u8;
 
 #[target_feature(enable = "ssse3")]
@@ -630,5 +657,499 @@ impl AosKernel for Kernel {
     fn row_sub1_inverse(self, src: &[u8], dst: &mut [u8]) {
         // SAFETY: `Kernel` witnesses SSSE3 support.
         unsafe { row_sub1_inverse_impl(src, dst) };
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn validate_palette_indices_impl(n_colors: usize, packed: &[u8]) -> bool {
+    // SAFETY: Caller enables `ssse3`.
+    unsafe { simd_bytes::validate_palette_indices::<Ssse3Bytes>(n_colors, packed) }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn pack_palette_indices_impl(indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
+    let n = indices.len();
+    let out_len = packed_palette_indices_len(n, n_colors);
+    debug_assert!(packed.len() >= out_len);
+    if n_colors <= 1 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees SSSE3 and `packed.len() >= out_len`.
+    unsafe {
+        let src = indices.as_ptr();
+        let dst = packed.as_mut_ptr();
+        if n_colors <= 2 {
+            let lim = (n / 16) * 16;
+            let mut i = 0usize;
+            let mut oi = 0usize;
+            while i < lim {
+                let v = _mm_loadu_si128(src.add(i).cast());
+                let mask = _mm_movemask_epi8(_mm_slli_epi16::<7>(v)) as u16;
+                dst.add(oi).cast::<u16>().write_unaligned(mask.to_le());
+                i += 16;
+                oi += 2;
+            }
+            if lim < n {
+                pack_palette_indices_scalar(&indices[lim..], 2, &mut packed[oi..]);
+            }
+        } else if n_colors <= 4 {
+            let lim = (n / 16) * 16;
+            let mask3 = _mm_set1_epi8(3);
+            let mul1 = _mm_set1_epi16(0x0401);
+            let mul2 = _mm_set1_epi32(0x0010_0001);
+            let shuf = _mm_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+            let mut i = 0usize;
+            let mut oi = 0usize;
+            while i < lim {
+                let v = _mm_and_si128(_mm_loadu_si128(src.add(i).cast()), mask3);
+                let t1 = _mm_maddubs_epi16(v, mul1);
+                let t2 = _mm_madd_epi16(t1, mul2);
+                let pk = _mm_shuffle_epi8(t2, shuf);
+                dst.add(oi)
+                    .cast::<u32>()
+                    .write_unaligned((_mm_cvtsi128_si32(pk) as u32).to_le());
+                i += 16;
+                oi += 4;
+            }
+            if lim < n {
+                pack_palette_indices_scalar(&indices[lim..], 4, &mut packed[oi..]);
+            }
+        } else if n_colors <= 16 {
+            let lim = (n / 32) * 32;
+            let mask_0f = _mm_set1_epi8(0x0F);
+            let mul16 = _mm_set1_epi16(0x1001);
+            let mut i = 0usize;
+            let mut oi = 0usize;
+            while i < lim {
+                let v0 = _mm_and_si128(_mm_loadu_si128(src.add(i).cast()), mask_0f);
+                let v1 = _mm_and_si128(_mm_loadu_si128(src.add(i + 16).cast()), mask_0f);
+                let t0 = _mm_maddubs_epi16(v0, mul16);
+                let t1 = _mm_maddubs_epi16(v1, mul16);
+                _mm_storeu_si128(dst.add(oi).cast(), _mm_packus_epi16(t0, t1));
+                i += 32;
+                oi += 16;
+            }
+            if lim < n {
+                pack_palette_indices_scalar(&indices[lim..], 16, &mut packed[oi..]);
+            }
+        } else {
+            packed[..n].copy_from_slice(indices);
+        }
+    }
+    out_len
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn decode_palette_1bpp_row_impl<const STREAM: bool>(
+    c0: Vec4u8,
+    c1: Vec4u8,
+    packed: &[u8],
+    idx_pos: usize,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    debug_assert!(
+        !STREAM
+            || ((dst.as_mut_ptr() as usize).is_multiple_of(16)
+                && tw.is_multiple_of(16)
+                && (idx_pos & 7) == 0)
+    );
+    let head = if STREAM {
+        0
+    } else {
+        let h = ((8 - (idx_pos & 7)) & 7).min(tw);
+        if h != 0 {
+            decode_palette_1bpp_scalar(c0, c1, packed, idx_pos, &mut dst[..h]);
+        }
+        h
+    };
+    let mut x = head;
+    let mut pos = idx_pos + head;
+    if x + 8 <= tw {
+        debug_assert_eq!(pos & 7, 0);
+        let mut bi = pos >> 3;
+        let end = if STREAM { tw } else { x + ((tw - x) / 8) * 8 };
+        // SAFETY: Caller guarantees SSSE3, `packed` bounds, and 16-byte
+        // alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            let vc0 = _mm_set1_epi32(u32::from_le_bytes([c0.0, c0.1, c0.2, c0.3]) as i32);
+            let vc1 = _mm_set1_epi32(u32::from_le_bytes([c1.0, c1.1, c1.2, c1.3]) as i32);
+            let xdiff = _mm_xor_si128(vc0, vc1);
+            let bits_lo = _mm_setr_epi32(1, 2, 4, 8);
+            let bits_hi = _mm_setr_epi32(16, 32, 64, 128);
+            let src = packed.as_ptr();
+            let out = dst.as_mut_ptr();
+            while x < end {
+                let b = _mm_set1_epi32(i32::from(*src.add(bi)));
+                let m0 = _mm_cmpeq_epi32(_mm_and_si128(b, bits_lo), bits_lo);
+                let m1 = _mm_cmpeq_epi32(_mm_and_si128(b, bits_hi), bits_hi);
+                let p0 = _mm_xor_si128(vc0, _mm_and_si128(m0, xdiff));
+                let p1 = _mm_xor_si128(vc0, _mm_and_si128(m1, xdiff));
+                let p = out.add(x).cast::<__m128i>();
+                if STREAM {
+                    _mm_stream_si128(p, p0);
+                    _mm_stream_si128(p.add(1), p1);
+                } else {
+                    _mm_storeu_si128(p, p0);
+                    _mm_storeu_si128(p.add(1), p1);
+                }
+                x += 8;
+                bi += 1;
+            }
+        }
+        pos = bi << 3;
+    }
+    if !STREAM && x < tw {
+        decode_palette_1bpp_scalar(c0, c1, packed, pos, &mut dst[x..]);
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn store_16_indexed_bgra<const STREAM: bool>(
+    b_lut: __m128i,
+    g_lut: __m128i,
+    r_lut: __m128i,
+    a_lut: __m128i,
+    idx: __m128i,
+    out_p: *mut __m128i,
+) {
+    // SAFETY: Caller guarantees SSSE3, `out_p` writable for 64 bytes, and
+    // 16-byte alignment when `STREAM` is `true`.
+    unsafe {
+        let b = _mm_shuffle_epi8(b_lut, idx);
+        let g = _mm_shuffle_epi8(g_lut, idx);
+        let r = _mm_shuffle_epi8(r_lut, idx);
+        let a = _mm_shuffle_epi8(a_lut, idx);
+        let bg_lo = _mm_unpacklo_epi8(b, g);
+        let bg_hi = _mm_unpackhi_epi8(b, g);
+        let ra_lo = _mm_unpacklo_epi8(r, a);
+        let ra_hi = _mm_unpackhi_epi8(r, a);
+        let p0 = _mm_unpacklo_epi16(bg_lo, ra_lo);
+        let p1 = _mm_unpackhi_epi16(bg_lo, ra_lo);
+        let p2 = _mm_unpacklo_epi16(bg_hi, ra_hi);
+        let p3 = _mm_unpackhi_epi16(bg_hi, ra_hi);
+        if STREAM {
+            _mm_stream_si128(out_p, p0);
+            _mm_stream_si128(out_p.add(1), p1);
+            _mm_stream_si128(out_p.add(2), p2);
+            _mm_stream_si128(out_p.add(3), p3);
+        } else {
+            _mm_storeu_si128(out_p, p0);
+            _mm_storeu_si128(out_p.add(1), p1);
+            _mm_storeu_si128(out_p.add(2), p2);
+            _mm_storeu_si128(out_p.add(3), p3);
+        }
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn decode_palette_2bpp_row_impl<const STREAM: bool>(
+    lut: &[Vec4u8; 4],
+    packed: &[u8],
+    idx_pos: usize,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    debug_assert!(
+        !STREAM
+            || ((dst.as_mut_ptr() as usize).is_multiple_of(16)
+                && tw.is_multiple_of(16)
+                && (idx_pos & 3) == 0)
+    );
+    let head = if STREAM {
+        0
+    } else {
+        let h = ((4 - (idx_pos & 3)) & 3).min(tw);
+        if h != 0 {
+            decode_palette_2bpp_scalar(lut, packed, idx_pos, &mut dst[..h]);
+        }
+        h
+    };
+    let mut x = head;
+    let mut pos = idx_pos + head;
+    if x + 16 <= tw {
+        debug_assert_eq!(pos & 3, 0);
+        let mut bi = pos >> 2;
+        let end = if STREAM { tw } else { x + ((tw - x) / 16) * 16 };
+        // SAFETY: Caller guarantees SSSE3, `packed` bounds, and 16-byte
+        // alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            let b_lut = _mm_setr_epi8(
+                lut[0].0 as i8,
+                lut[1].0 as i8,
+                lut[2].0 as i8,
+                lut[3].0 as i8,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+            let g_lut = _mm_setr_epi8(
+                lut[0].1 as i8,
+                lut[1].1 as i8,
+                lut[2].1 as i8,
+                lut[3].1 as i8,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+            let r_lut = _mm_setr_epi8(
+                lut[0].2 as i8,
+                lut[1].2 as i8,
+                lut[2].2 as i8,
+                lut[3].2 as i8,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+            let a_lut = _mm_setr_epi8(
+                lut[0].3 as i8,
+                lut[1].3 as i8,
+                lut[2].3 as i8,
+                lut[3].3 as i8,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+            let mask3 = _mm_set1_epi8(3);
+            let src = packed.as_ptr();
+            let out = dst.as_mut_ptr();
+            while x < end {
+                let w = u32::from_le(src.add(bi).cast::<u32>().read_unaligned());
+                let v = _mm_cvtsi32_si128(w as i32);
+                let p0 = _mm_and_si128(v, mask3);
+                let p1 = _mm_and_si128(_mm_srli_epi16::<2>(v), mask3);
+                let p2 = _mm_and_si128(_mm_srli_epi16::<4>(v), mask3);
+                let p3 = _mm_and_si128(_mm_srli_epi16::<6>(v), mask3);
+                let idx = _mm_unpacklo_epi16(_mm_unpacklo_epi8(p0, p1), _mm_unpacklo_epi8(p2, p3));
+                store_16_indexed_bgra::<STREAM>(
+                    b_lut,
+                    g_lut,
+                    r_lut,
+                    a_lut,
+                    idx,
+                    out.add(x).cast::<__m128i>(),
+                );
+                x += 16;
+                bi += 4;
+            }
+        }
+        pos = bi << 2;
+    }
+    if !STREAM && x < tw {
+        decode_palette_2bpp_scalar(lut, packed, pos, &mut dst[x..]);
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn decode_palette_4bpp_row_impl<const STREAM: bool>(
+    lut: &PaletteLut4,
+    packed: &[u8],
+    idx_pos: usize,
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    debug_assert!(
+        !STREAM
+            || ((dst.as_mut_ptr() as usize).is_multiple_of(16)
+                && tw.is_multiple_of(16)
+                && (idx_pos & 1) == 0)
+    );
+    let head = if STREAM {
+        0
+    } else {
+        let h = (idx_pos & 1).min(tw);
+        if h != 0 {
+            decode_palette_4bpp_scalar(&lut.colors, packed, idx_pos, &mut dst[..h]);
+        }
+        h
+    };
+    let mut x = head;
+    let mut pos = idx_pos + head;
+    if x + 16 <= tw {
+        debug_assert_eq!(pos & 1, 0);
+        let mut bi = pos >> 1;
+        let end = if STREAM { tw } else { x + ((tw - x) / 16) * 16 };
+        // SAFETY: Caller guarantees SSSE3, `packed` bounds, and 16-byte
+        // alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            let b_lut = _mm_loadu_si128(lut.b.as_ptr().cast());
+            let g_lut = _mm_loadu_si128(lut.g.as_ptr().cast());
+            let r_lut = _mm_loadu_si128(lut.r.as_ptr().cast());
+            let a_lut = _mm_loadu_si128(lut.a.as_ptr().cast());
+            let mask_0f = _mm_set1_epi8(0x0F);
+            let src = packed.as_ptr();
+            let out = dst.as_mut_ptr();
+            while x < end {
+                let raw64 = _mm_loadl_epi64(src.add(bi).cast());
+                let lo = _mm_and_si128(raw64, mask_0f);
+                let hi = _mm_and_si128(_mm_srli_epi16::<4>(raw64), mask_0f);
+                let idx = _mm_unpacklo_epi8(lo, hi);
+                store_16_indexed_bgra::<STREAM>(
+                    b_lut,
+                    g_lut,
+                    r_lut,
+                    a_lut,
+                    idx,
+                    out.add(x).cast::<__m128i>(),
+                );
+                x += 16;
+                bi += 8;
+            }
+        }
+        pos = bi << 1;
+    }
+    if !STREAM && x < tw {
+        decode_palette_4bpp_scalar(&lut.colors, packed, pos, &mut dst[x..]);
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn decode_palette_8bpp_row_impl<const STREAM: bool>(
+    lut: &[u32; MAX_PALETTE_COLORS],
+    packed_row: &[u8],
+    dst: &mut [MaybeUninit<Vec4u8>],
+) {
+    let tw = dst.len();
+    debug_assert_eq!(packed_row.len(), tw);
+    debug_assert!(
+        !STREAM || ((dst.as_mut_ptr() as usize).is_multiple_of(16) && tw.is_multiple_of(16))
+    );
+    let lim = if STREAM { tw } else { (tw / 4) * 4 };
+    // SAFETY: Caller guarantees SSSE3, `packed_row.len() == tw`, and 16-byte
+    // alignment on `dst` when `STREAM` is `true`.
+    unsafe {
+        let src = packed_row.as_ptr();
+        let out = dst.as_mut_ptr();
+        let mut x = 0usize;
+        while x < lim {
+            let w = u32::from_le(src.add(x).cast::<u32>().read_unaligned());
+            let q0 = u64::from(lut[(w & 0xFF) as usize])
+                | (u64::from(lut[((w >> 8) & 0xFF) as usize]) << 32);
+            let q1 = u64::from(lut[((w >> 16) & 0xFF) as usize])
+                | (u64::from(lut[(w >> 24) as usize]) << 32);
+            if STREAM {
+                _mm_stream_si128(
+                    out.add(x).cast::<__m128i>(),
+                    _mm_set_epi64x(q1 as i64, q0 as i64),
+                );
+            } else {
+                let p = out.add(x).cast::<u64>();
+                p.write_unaligned(q0);
+                p.add(1).write_unaligned(q1);
+            }
+            x += 4;
+        }
+    }
+    if !STREAM && lim < tw {
+        decode_palette_8bpp_scalar(lut, &packed_row[lim..], &mut dst[lim..]);
+    }
+}
+
+impl PaletteKernel for Kernel {
+    #[inline(always)]
+    fn validate_palette_indices(self, n_colors: usize, packed: &[u8]) -> bool {
+        // SAFETY: `self` witnesses `ssse3` support.
+        unsafe { validate_palette_indices_impl(n_colors, packed) }
+    }
+
+    #[inline(always)]
+    fn pack_palette_indices(self, indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
+        // SAFETY: `self` witnesses `ssse3` support.
+        unsafe { pack_palette_indices_impl(indices, n_colors, packed) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_1bpp_row<const STREAM: bool>(
+        self,
+        c0: Vec4u8,
+        c1: Vec4u8,
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
+        // `packed` and `STREAM` alignment invariants.
+        unsafe { decode_palette_1bpp_row_impl::<STREAM>(c0, c1, packed, idx_pos, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_2bpp_row<const STREAM: bool>(
+        self,
+        lut: &[Vec4u8; 4],
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
+        // `packed` and `STREAM` alignment invariants.
+        unsafe { decode_palette_2bpp_row_impl::<STREAM>(lut, packed, idx_pos, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_4bpp_row<const STREAM: bool>(
+        self,
+        lut: &PaletteLut4,
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
+        // `packed` and `STREAM` alignment invariants.
+        unsafe { decode_palette_4bpp_row_impl::<STREAM>(lut, packed, idx_pos, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_8bpp_row<const STREAM: bool>(
+        self,
+        lut: &[u32; MAX_PALETTE_COLORS],
+        packed_row: &[u8],
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
+        // `packed_row` and `STREAM` alignment invariants.
+        unsafe { decode_palette_8bpp_row_impl::<STREAM>(lut, packed_row, dst) }
     }
 }

@@ -23,9 +23,18 @@ use std::ptr;
 
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::AosKernel;
+use crate::filtering::PaletteKernel;
 use crate::filtering::RowDiffKernel;
 #[cfg(doc)]
 use crate::filtering::RowKernel;
+use crate::filtering::palette::MAX_PALETTE_COLORS;
+use crate::filtering::palette::PaletteLut4;
+use crate::filtering::palette::decode_palette_1bpp_scalar;
+use crate::filtering::palette::decode_palette_2bpp_scalar;
+use crate::filtering::palette::decode_palette_4bpp_scalar;
+use crate::filtering::palette::decode_palette_8bpp_scalar;
+use crate::filtering::palette::pack_palette_indices_scalar;
+use crate::filtering::palette::validate_palette_indices_scalar;
 use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
 use crate::vec4u8::Vec4u8;
 
@@ -314,6 +323,62 @@ impl AosKernel for ScalarKernel {
             acc = acc.wrapping_add(src[j]);
             dst[j] = acc;
         }
+    }
+}
+
+impl PaletteKernel for ScalarKernel {
+    #[inline(always)]
+    fn validate_palette_indices(self, n_colors: usize, packed: &[u8]) -> bool {
+        validate_palette_indices_scalar(n_colors, packed)
+    }
+
+    #[inline(always)]
+    fn pack_palette_indices(self, indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
+        pack_palette_indices_scalar(indices, n_colors, packed)
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_1bpp_row<const STREAM: bool>(
+        self,
+        c0: Vec4u8,
+        c1: Vec4u8,
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        decode_palette_1bpp_scalar(c0, c1, packed, idx_pos, dst);
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_2bpp_row<const STREAM: bool>(
+        self,
+        lut: &[Vec4u8; 4],
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        decode_palette_2bpp_scalar(lut, packed, idx_pos, dst);
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_4bpp_row<const STREAM: bool>(
+        self,
+        lut: &PaletteLut4,
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        decode_palette_4bpp_scalar(&lut.colors, packed, idx_pos, dst);
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_8bpp_row<const STREAM: bool>(
+        self,
+        lut: &[u32; MAX_PALETTE_COLORS],
+        packed_row: &[u8],
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        decode_palette_8bpp_scalar(lut, packed_row, dst);
     }
 }
 
