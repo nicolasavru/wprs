@@ -655,10 +655,10 @@ mod tests {
 
             let avx2_copy = bin.require_matching(
                 "dispatch_unsafe_avx2_out_of_line::<CopyStridedRowsStream>",
-                1,
+                2,
                 |f| {
                     f.name.contains("arch::dispatch_unsafe_avx2_out_of_line::<")
-                        && f.name.contains("CopyStridedRowsStream")
+                        && f.name.contains("CopyStridedRowsStream<")
                 },
             );
             for func in avx2_copy {
@@ -755,11 +755,11 @@ mod tests {
 
         let avx512_copy = bin.require_matching(
             "dispatch_unsafe_avx512_out_of_line::<CopyStridedRowsStream>",
-            1,
+            2,
             |f| {
                 f.name
                     .contains("arch::dispatch_unsafe_avx512_out_of_line::<")
-                    && f.name.contains("CopyStridedRowsStream")
+                    && f.name.contains("CopyStridedRowsStream<")
             },
         );
         for func in avx512_copy {
@@ -967,10 +967,10 @@ mod tests {
 
             let avx2_copy = bin.require_matching(
                 "dispatch_unsafe_avx2_out_of_line::<CopyStridedRowsStream>",
-                1,
+                2,
                 |f| {
                     f.name.contains("arch::dispatch_unsafe_avx2_out_of_line::<")
-                        && f.name.contains("CopyStridedRowsStream")
+                        && f.name.contains("CopyStridedRowsStream<")
                 },
             );
             for func in avx2_copy {
@@ -1106,11 +1106,11 @@ mod tests {
 
         let avx512_copy = bin.require_matching(
             "dispatch_unsafe_avx512_out_of_line::<CopyStridedRowsStream>",
-            1,
+            2,
             |f| {
                 f.name
                     .contains("arch::dispatch_unsafe_avx512_out_of_line::<")
-                    && f.name.contains("CopyStridedRowsStream")
+                    && f.name.contains("CopyStridedRowsStream<")
             },
         );
         for func in avx512_copy {

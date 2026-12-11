@@ -496,6 +496,15 @@ fn copy_row_plan(
     }
 }
 
+/// Returns `true` when each copy row stripe jumps across at least one 4 KiB
+/// page boundary (breaking hardware stride prefetching) while remaining small
+/// enough to prefetch 2 rows ahead into L1d without evicting the active row.
+#[inline(always)]
+pub(super) fn should_prefetch_scroll_stripe(stride: usize, row_len: usize) -> bool {
+    stride.saturating_sub(row_len) >= super::prefetch::MIN_PAGE_STRIDE_BYTES
+        && row_len <= super::prefetch::MIN_PAGE_STRIDE_BYTES
+}
+
 /// Copies `rows` strided rows of `row_len` bytes from `src` to `dst`, advancing
 /// pointers by `step` bytes per row, using temporal `memcpy`.
 ///
@@ -511,13 +520,26 @@ pub(super) unsafe fn copy_strided_rows_temporal(
     rows: usize,
     row_len: usize,
     step: isize,
+    prefetch_src: bool,
 ) {
     if rows == 0 || row_len == 0 {
         return;
     }
     // SAFETY: Caller guarantees bounds and non-overlapping per-row copies.
     unsafe {
-        for _ in 0..rows {
+        let mut rem = rows;
+        if prefetch_src {
+            let pf_step = step * super::prefetch::SCROLL_DECODE_ROW_LOOKAHEAD as isize;
+            let pf_rows = rows.saturating_sub(super::prefetch::SCROLL_DECODE_ROW_LOOKAHEAD);
+            for _ in 0..pf_rows {
+                super::prefetch::row_t0(src.offset(pf_step), row_len);
+                ptr::copy_nonoverlapping(src, dst, row_len);
+                src = src.wrapping_offset(step);
+                dst = dst.wrapping_offset(step);
+            }
+            rem -= pf_rows;
+        }
+        for _ in 0..rem {
             ptr::copy_nonoverlapping(src, dst, row_len);
             src = src.wrapping_offset(step);
             dst = dst.wrapping_offset(step);
@@ -529,10 +551,13 @@ pub(super) unsafe fn copy_strided_rows_temporal(
 /// pointers by `step` bytes per row, using non-temporal streaming stores and a
 /// single trailing [`RowDiffKernel::fence_stream`].
 ///
+/// Specialized on `PREFETCH_SRC` so the non-prefetching full-width path stays
+/// single-loop and keeps `K::copy_bytes_stream` inlined in both variants.
+///
 /// # Safety
 /// Caller must uphold [`copy_strided_rows_temporal`] invariants.
 #[inline(always)]
-unsafe fn copy_strided_rows_stream_with<K: RowDiffKernel>(
+unsafe fn copy_strided_rows_stream_with<K: RowDiffKernel, const PREFETCH_SRC: bool>(
     kernel: K,
     mut src: *const u8,
     mut dst: *mut u8,
@@ -545,16 +570,29 @@ unsafe fn copy_strided_rows_stream_with<K: RowDiffKernel>(
     }
     // SAFETY: Caller guarantees bounds and non-overlapping per-row copies.
     unsafe {
-        for _ in 0..rows {
-            kernel.copy_bytes_stream(src, dst, row_len);
-            src = src.wrapping_offset(step);
-            dst = dst.wrapping_offset(step);
+        if PREFETCH_SRC {
+            let pf_step = step * super::prefetch::SCROLL_DECODE_ROW_LOOKAHEAD as isize;
+            for i in 0..rows {
+                if i + super::prefetch::SCROLL_DECODE_ROW_LOOKAHEAD < rows {
+                    // Never prefetch `dst` on NT streaming stores; only prefetch strided `src`.
+                    super::prefetch::row_t0(src.offset(pf_step), row_len);
+                }
+                kernel.copy_bytes_stream(src, dst, row_len);
+                src = src.wrapping_offset(step);
+                dst = dst.wrapping_offset(step);
+            }
+        } else {
+            for _ in 0..rows {
+                kernel.copy_bytes_stream(src, dst, row_len);
+                src = src.wrapping_offset(step);
+                dst = dst.wrapping_offset(step);
+            }
         }
     }
     kernel.fence_stream();
 }
 
-struct CopyStridedRowsStream {
+struct CopyStridedRowsStream<const PREFETCH_SRC: bool> {
     src: *const u8,
     dst: *mut u8,
     rows: usize,
@@ -562,7 +600,7 @@ struct CopyStridedRowsStream {
     step: isize,
 }
 
-impl UnsafeWithRowKernel for CopyStridedRowsStream {
+impl<const PREFETCH_SRC: bool> UnsafeWithRowKernel for CopyStridedRowsStream<PREFETCH_SRC> {
     type Output = ();
 
     #[inline(always)]
@@ -570,12 +608,19 @@ impl UnsafeWithRowKernel for CopyStridedRowsStream {
         if K::STREAM_ALIGN == 1 {
             // SAFETY: Caller upholds `copy_strided_rows_temporal` invariants.
             unsafe {
-                copy_strided_rows_temporal(self.src, self.dst, self.rows, self.row_len, self.step);
+                copy_strided_rows_temporal(
+                    self.src,
+                    self.dst,
+                    self.rows,
+                    self.row_len,
+                    self.step,
+                    PREFETCH_SRC,
+                );
             }
         } else {
             // SAFETY: Caller upholds `copy_strided_rows_stream_with` invariants.
             unsafe {
-                copy_strided_rows_stream_with(
+                copy_strided_rows_stream_with::<K, PREFETCH_SRC>(
                     kernel,
                     self.src,
                     self.dst,
@@ -600,16 +645,27 @@ unsafe fn copy_strided_rows_stream(
     rows: usize,
     row_len: usize,
     step: isize,
+    pf_src: bool,
 ) {
     // SAFETY: Caller upholds `copy_strided_rows_temporal` invariants.
     unsafe {
-        tier.dispatch_unsafe_out_of_line(CopyStridedRowsStream {
-            src,
-            dst,
-            rows,
-            row_len,
-            step,
-        });
+        if pf_src {
+            tier.dispatch_unsafe_out_of_line(CopyStridedRowsStream::<true> {
+                src,
+                dst,
+                rows,
+                row_len,
+                step,
+            });
+        } else {
+            tier.dispatch_unsafe_out_of_line(CopyStridedRowsStream::<false> {
+                src,
+                dst,
+                rows,
+                row_len,
+                step,
+            });
+        }
     }
 }
 
@@ -642,14 +698,15 @@ pub(super) unsafe fn copy_rect_rows(
     let (rows, row_len, first_src_row, first_dst_row, step) = copy_row_plan(
         stride, src_x, dst_x, row_bytes, src_y0, dst_y0, copy_h, rev, disjoint,
     );
+    let pf_src = should_prefetch_scroll_stripe(stride, row_len);
     // SAFETY: Caller guarantees bounds, ownership, and overlap invariants.
     unsafe {
         let s = src_base.add(first_src_row * stride + src_x);
         let d = dst_base.add(first_dst_row * stride + dst_x);
         if use_stream {
-            copy_strided_rows_stream(tier, s, d, rows, row_len, step);
+            copy_strided_rows_stream(tier, s, d, rows, row_len, step, pf_src);
         } else {
-            copy_strided_rows_temporal(s, d, rows, row_len, step);
+            copy_strided_rows_temporal(s, d, rows, row_len, step, pf_src);
         }
     }
 }
@@ -999,7 +1056,7 @@ fn run_full_copy_worker(
                 let s = src.add(start);
                 let d = dst.row_ptr(0, start);
                 if use_stream {
-                    copy_strided_rows_stream(tier, s, d, 1, len, 0);
+                    copy_strided_rows_stream(tier, s, d, 1, len, 0, false);
                 } else {
                     ptr::copy_nonoverlapping(s, d, len);
                 }
@@ -1092,6 +1149,7 @@ pub(super) fn copy_frame_region_pool_with<S: Send + 'static>(
                             1,
                             byte_len,
                             0,
+                            false,
                         );
                     }
                 } else {

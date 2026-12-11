@@ -44,6 +44,7 @@ use crate::filtering::phase_a::quad_grid_slot;
 use crate::filtering::phase_a::scroll_sub_band_range_if_2d;
 use crate::filtering::phase_a::tile_quadrants;
 use crate::filtering::phase_a::zero_shadow_row_padding;
+use crate::filtering::prefetch;
 use crate::filtering::scroll;
 use crate::filtering::scroll::FrameHints;
 use crate::filtering::scroll::LastCopyRects;
@@ -267,8 +268,28 @@ fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
 
     let mut predictors = vec![0u8; th.div_ceil(4)];
     let mut use_a = true;
+    let stride_px = img.stride();
+    let pf_rows = stride_px > tw
+        && stride_px * 4 >= prefetch::MIN_PAGE_STRIDE_BYTES
+        && th > prefetch::PHASE_B_ROW_LOOKAHEAD;
+    if pf_rows {
+        assert!(x0 + tw <= img.width() && y0 + th <= img.height());
+    }
     for (ry, filt_row) in filt_bgr.chunks_exact_mut(row_b).enumerate() {
         let row_ptr = img.sub_row(y0 + ry, x0, tw);
+        if pf_rows && ry + prefetch::PHASE_B_ROW_LOOKAHEAD < th {
+            // SAFETY: Asserted `x0 + tw <= img.width() && y0 + th <= img.height()` above
+            // and `ry + PHASE_B_ROW_LOOKAHEAD < th`.
+            unsafe {
+                prefetch::row_t0(
+                    row_ptr
+                        .ptr()
+                        .add(prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                        .cast::<u8>(),
+                    tw * 4,
+                );
+            }
+        }
 
         let (cur_raw, prev_raw): (&mut [u8], &[u8]) = if use_a {
             (raw_row_a, raw_row_b)

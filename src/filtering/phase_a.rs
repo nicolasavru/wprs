@@ -30,6 +30,7 @@ use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
 use crate::filtering::arch::UnsafeWithRowKernel;
+use crate::filtering::prefetch;
 use crate::filtering::tile_cache::SlotScans;
 use crate::filtering::tile_hash;
 use crate::filtering::tile_hash::RectScanMeta;
@@ -478,8 +479,17 @@ pub(crate) unsafe fn copy_and_scan_rect_to_shadow_with<K: RowDiffKernel, const H
                 .cast::<u32>()
                 .read_unaligned()
         });
+    let pf_rows = stride > row_bytes && stride >= prefetch::MIN_PAGE_STRIDE_BYTES;
     if !solid && (!HAS_ALPHA || !all_opaque) {
         for ry in 0..h {
+            if pf_rows && ry + prefetch::COLD_FILL_ROW_LOOKAHEAD < h {
+                let pf_off = (y0 + ry + prefetch::COLD_FILL_ROW_LOOKAHEAD) * stride + x_bytes;
+                // SAFETY: Validated `last_end <= src.len()` above and
+                // `ry + COLD_FILL_ROW_LOOKAHEAD < h`.
+                unsafe {
+                    prefetch::row_nta(src.ptr().add(pf_off), row_bytes);
+                }
+            }
             let row_off = (y0 + ry) * stride + x_bytes;
             // SAFETY: Validated `last_end <= src.len()` above, and caller
             // guarantees `rect` is in-bounds, non-overlapping with `src`, and
@@ -499,6 +509,14 @@ pub(crate) unsafe fn copy_and_scan_rect_to_shadow_with<K: RowDiffKernel, const H
     }
 
     for ry in 0..h {
+        if pf_rows && ry + prefetch::COLD_FILL_ROW_LOOKAHEAD < h {
+            let pf_off = (y0 + ry + prefetch::COLD_FILL_ROW_LOOKAHEAD) * stride + x_bytes;
+            // SAFETY: Validated `last_end <= src.len()` above and
+            // `ry + COLD_FILL_ROW_LOOKAHEAD < h`.
+            unsafe {
+                prefetch::row_nta(src.ptr().add(pf_off), row_bytes);
+            }
+        }
         let row_off = (y0 + ry) * stride + x_bytes;
         if !solid && (!HAS_ALPHA || !all_opaque) {
             // SAFETY: Validated `last_end <= src.len()` above, and caller
