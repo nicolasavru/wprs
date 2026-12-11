@@ -160,10 +160,10 @@ fn test_tablet_validation() {
 }
 
 // Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`/`ArchivedVec`
-// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag (passes under
-// `-Zmiri-tree-borrows`).
+// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag; run under Tree
+// Borrows via `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
 #[test]
-#[cfg_attr(miri, ignore)]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
 fn test_tablet_wire_rkyv_roundtrip() {
     let events = vec![
         Event::Tablet(TabletEvent::TabletAdded {

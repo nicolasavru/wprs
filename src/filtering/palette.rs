@@ -497,7 +497,7 @@ unsafe fn mg_count_suffix(suffix: MgSuffix<'_>, c0: u32, c1: u32, check1: bool) 
     (exact0, exact1)
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 mod mg_avx2 {
     use std::arch::x86_64::__m256i;
     use std::arch::x86_64::_mm_add_epi32;
@@ -989,7 +989,7 @@ impl ColorTable {
             ovf_x,
             pf_rows: stride_px > tw && stride_px * 4 >= super::prefetch::MIN_PAGE_STRIDE_BYTES,
         };
-        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        #[cfg(target_arch = "x86_64")]
         let early_ts = if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: `is_x86_feature_detected!("avx2")` verified AVX2 support;
             // the hoisted `assert!` above verified non-empty `rect`, in-bounds
@@ -1000,7 +1000,7 @@ impl ColorTable {
             // `img` and `(ovf_ry, ovf_x)` is in bounds.
             unsafe { mg_pass1_scalar(suffix, threshold, &mut state) }
         };
-        #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+        #[cfg(not(target_arch = "x86_64"))]
         // SAFETY: The hoisted `assert!` above verified `rect` lies within
         // `img` and `(ovf_ry, ovf_x)` is in bounds.
         let early_ts = unsafe { mg_pass1_scalar(suffix, threshold, &mut state) };

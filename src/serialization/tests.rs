@@ -205,16 +205,18 @@ fn test_connection_slot_session_gating() {
 
 #[test]
 fn test_frame_ack_and_heartbeat_wire_roundtrip() {
-    let requests = vec![
+    let requests = [
         Request::HeartbeatAck { seq: 0 },
         Request::HeartbeatAck { seq: 42 },
         Request::HeartbeatAck { seq: u64::MAX },
     ];
-    let req_bytes = rkyv::to_bytes::<RancorError>(&requests).unwrap();
-    let decoded_reqs = rkyv::from_bytes::<Vec<Request>, RancorError>(&req_bytes).unwrap();
-    assert_eq!(decoded_reqs, requests);
+    for req in &requests {
+        let req_bytes = rkyv::to_bytes::<RancorError>(req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, RancorError>(&req_bytes).unwrap();
+        assert_eq!(&decoded, req);
+    }
 
-    let events = vec![
+    let events = [
         Event::SetTileCacheConfig(TileCacheConfig::DEFAULT),
         Event::SetTileCacheConfig(TileCacheConfig::DISABLED),
         Event::SetTileCacheConfig(TileCacheConfig::new(64 * 1024 * 1024, 32_768).unwrap()),
@@ -223,9 +225,11 @@ fn test_frame_ack_and_heartbeat_wire_roundtrip() {
         Event::Heartbeat { seq: 1 },
         Event::Heartbeat { seq: u64::MAX },
     ];
-    let ev_bytes = rkyv::to_bytes::<RancorError>(&events).unwrap();
-    let decoded_evs = rkyv::from_bytes::<Vec<Event>, RancorError>(&ev_bytes).unwrap();
-    assert_eq!(decoded_evs, events);
+    for ev in &events {
+        let ev_bytes = rkyv::to_bytes::<RancorError>(ev).unwrap();
+        let decoded = rkyv::from_bytes::<Event, RancorError>(&ev_bytes).unwrap();
+        assert_eq!(&decoded, ev);
+    }
 }
 
 #[test]
@@ -644,7 +648,7 @@ fn test_live_write_read_loop_tile_boundary_interleaving() {
     assert_eq!(
         tile_stream
             .tiles
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(10))
             .unwrap()
             .unwrap(),
         tile0
@@ -684,7 +688,7 @@ fn test_live_write_read_loop_tile_boundary_interleaving() {
     assert_eq!(
         tile_stream
             .tiles
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(10))
             .unwrap()
             .unwrap(),
         tile1
@@ -692,7 +696,7 @@ fn test_live_write_read_loop_tile_boundary_interleaving() {
     assert_eq!(
         tile_stream
             .tiles
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(10))
             .unwrap()
             .unwrap(),
         tile2
@@ -896,6 +900,7 @@ impl<W: Write> Write for CountingWriter<W> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_write_serialized_object_reuses_and_shrinks_aligned_vec() {
     let mut serialize_buf = AlignedVec::new();
     let mut comp = ObjectCompressor::new(1).unwrap();

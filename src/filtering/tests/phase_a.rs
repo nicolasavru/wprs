@@ -31,7 +31,6 @@ use crate::filtering::apply_copy_rects_in_place;
 use crate::filtering::arch;
 use crate::filtering::compute_partial_row_bands;
 use crate::filtering::decompress_and_unfilter_streaming;
-#[cfg(not(miri))]
 use crate::filtering::encode::STACK_HOME_TILES_CAP;
 use crate::filtering::encode::filter_and_compress_full_streaming_with_tier;
 use crate::filtering::encode::filter_and_compress_incremental_streaming_impl;
@@ -40,7 +39,6 @@ use crate::filtering::filter_and_compress_incremental_streaming;
 use crate::filtering::phase_a::BaseScanEntry;
 use crate::filtering::phase_a::CROP_CACHE_LOOKUP_MIN_PIXELS;
 use crate::filtering::phase_a::CROP_MAX_AREA_PCT;
-#[cfg(not(miri))]
 use crate::filtering::phase_a::MAX_STACK_OWNERS;
 use crate::filtering::phase_a::PhaseASchedule;
 use crate::filtering::phase_a::QuadBbox;
@@ -77,7 +75,6 @@ use crate::serialization::ClientId;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::CopyRect;
-#[cfg(not(miri))]
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::RowBand;
 use crate::serialization::framing::SUBTILE_H;
@@ -89,6 +86,7 @@ use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::ShardingDecompressor;
+use crate::sharding_compression::WorkerPool;
 use crate::vec4u8::Vec4u8;
 
 fn plan_rects(
@@ -1882,6 +1880,7 @@ fn test_phase_ab_affinity_multithreaded_incremental_parity() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_half_dram_hash_screening_correctness_and_invalidation() {
     let mut comp = ShardingCompressor::new(
         NonZeroUsize::new(if cfg!(miri) { 1 } else { 4 }).unwrap(),
@@ -2224,6 +2223,7 @@ fn test_half_dram_hash_screening_correctness_and_invalidation() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_zero_shadow_read_full_band_overwrite() {
     let mut comp_1t = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
     let mut comp_mt = ShardingCompressor::new(
@@ -2539,9 +2539,9 @@ fn test_dormant_shadow_parallel_chunks_miri_sound() {
     // Pure-Rust codec exercising the exact parallel disjoint-slot compress
     // and uninitialized `Vec<u8>` decompress paths under both native and
     // `--cfg miri` builds.
-    let mut comp = ShardingCompressor::new(
+    let mut pool = WorkerPool::new(
         NonZeroUsize::new(if cfg!(miri) { 2 } else { 4 }).unwrap(),
-        1,
+        || Ok(()),
     )
     .unwrap();
 
@@ -2555,7 +2555,7 @@ fn test_dormant_shadow_parallel_chunks_miri_sound() {
             &input,
             chunk_size,
             (len / 4) * 3 + 1,
-            &mut comp.pool,
+            &mut pool,
             |_state, chunk, scratch| {
                 scratch.clear();
                 for &b in chunk {
@@ -2570,7 +2570,7 @@ fn test_dormant_shadow_parallel_chunks_miri_sound() {
             &input,
             chunk_size,
             len + 1,
-            &mut comp.pool,
+            &mut pool,
             |_state, chunk, scratch| {
                 scratch.clear();
                 scratch.extend(chunk.iter().map(|&b| b ^ 0xA5));
@@ -2579,40 +2579,33 @@ fn test_dormant_shadow_parallel_chunks_miri_sound() {
         )
         .expect("expected mock compression to succeed under generous threshold");
 
-        let restored = parallel_decompress_chunks_uninit_with(
-            &compressed,
-            &mut comp.pool,
-            |_state, src, dst| {
+        let restored =
+            parallel_decompress_chunks_uninit_with(&compressed, &mut pool, |_state, src, dst| {
                 assert_eq!(src.len(), dst.len());
                 for (&b, slot) in src.iter().zip(dst.iter_mut()) {
                     slot.write(b ^ 0xA5);
                 }
                 Ok(src.len())
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
         assert_eq!(restored, input);
 
         // Error & short-write paths must drop uninit `Vec<u8>` cleanly without
         // calling `set_len` (sound under Miri).
-        let short_err = parallel_decompress_chunks_uninit_with(
-            &compressed,
-            &mut comp.pool,
-            |_state, src, dst| {
+        let short_err =
+            parallel_decompress_chunks_uninit_with(&compressed, &mut pool, |_state, src, dst| {
                 let half = src.len() / 2;
                 for (&b, slot) in src[..half].iter().zip(dst[..half].iter_mut()) {
                     slot.write(b ^ 0xA5);
                 }
                 Ok(half)
-            },
-        );
+            });
         assert!(short_err.is_err());
 
-        let explicit_err = parallel_decompress_chunks_uninit_with(
-            &compressed,
-            &mut comp.pool,
-            |_state, _src, _dst| crate::prelude::bail!("synthetic decode error"),
-        );
+        let explicit_err =
+            parallel_decompress_chunks_uninit_with(&compressed, &mut pool, |_state, _src, _dst| {
+                crate::prelude::bail!("synthetic decode error")
+            });
         assert!(explicit_err.is_err());
     }
 }

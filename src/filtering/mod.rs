@@ -43,14 +43,14 @@
 //!   separate alpha on translucent `Argb8888` tiles.
 //!
 //! Architecture-specific backends under [`arch`]:
-//! - `x86_64` (non-Miri): `cfg`-pruned runtime dispatch across AVX-512
+//! - `x86_64`: `cfg`-pruned runtime dispatch across AVX-512
 //!   (512-bit, `avx512bw + avx512vl + avx512vbmi`), AVX2 (256-bit), SSSE3
 //!   (128-bit), and scalar (`ScalarKernel`), pruning tiers strictly below the
 //!   compile-time target baseline and folding away runtime dispatch when
 //!   compiled statically with AVX-512.
-//! - `aarch64` (non-Miri): NEON structure load/store (`vld4q`/`vst3q`,
+//! - `aarch64`: NEON structure load/store (`vld4q`/`vst3q`,
 //!   `vld3q`/`vst4q`).
-//! - Fallback / Miri: portable scalar reference backend (`ScalarKernel`).
+//! - Other architectures: portable scalar reference backend (`ScalarKernel`).
 
 pub(crate) mod arch;
 mod decode;

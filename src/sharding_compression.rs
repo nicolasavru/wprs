@@ -593,7 +593,7 @@ pub(crate) struct WorkerPool<S> {
 }
 
 impl<S: Send + 'static> WorkerPool<S> {
-    fn new(
+    pub(crate) fn new(
         total_parallelism: NonZeroUsize,
         mut make_state: impl FnMut() -> Result<S>,
     ) -> Result<Self> {

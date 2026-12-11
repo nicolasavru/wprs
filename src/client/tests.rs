@@ -18,6 +18,52 @@ fn tr(x: u32, y: u32, w: u32, h: u32) -> TileRect {
     TileRect { x, y, w, h }
 }
 
+fn make_patterned_bytes(byte_len: usize, seed: u8, mult: u8) -> Vec<u8> {
+    let base = seed.wrapping_mul(mult);
+    let mut pat = [0u8; 251];
+    for (i, b) in pat.iter_mut().enumerate() {
+        *b = base.wrapping_add(i as u8);
+    }
+    let mut out = vec![0u8; byte_len];
+    for chunk in out.chunks_mut(pat.len()) {
+        chunk.copy_from_slice(&pat[..chunk.len()]);
+    }
+    out
+}
+
+/// Builds a `height x width` BGRA buffer (stride `stride`) where every row and
+/// horizontal position has unique bytes using fast slice copies instead of
+/// nested per-pixel loops.
+fn make_unique_rows(width: usize, height: usize, stride: usize, seed: u8) -> Vec<u8> {
+    let mut base_row = vec![0u8; width * 4];
+    for x in 0..width {
+        let off = x * 4;
+        base_row[off] = ((x * 7 + seed as usize * 17) & 0xFF) as u8;
+        base_row[off + 1] = ((x * 3 + seed as usize * 29 + 55) & 0xFF) as u8;
+        base_row[off + 2] = ((x * 11 + seed as usize * 43 + 111) & 0xFF) as u8;
+        base_row[off + 3] = 0xFF;
+    }
+    let mut out = vec![0u8; height * stride];
+    for y in 0..height {
+        let row = &mut out[y * stride..y * stride + width * 4];
+        row.copy_from_slice(&base_row);
+        let stamp = [
+            (y & 0xFF) as u8,
+            ((y >> 8) & 0xFF) as u8,
+            seed.wrapping_add((y.wrapping_mul(37)) as u8),
+            0xFF,
+        ];
+        // Stamp every 16 pixels so every 64 B horizontal slice is unique per row.
+        for px in (0..width).step_by(16) {
+            let off = px * 4;
+            row[off] ^= stamp[0];
+            row[off + 1] ^= stamp[1];
+            row[off + 2] ^= stamp[2];
+        }
+    }
+    out
+}
+
 fn patch_rect(dst: &mut [u8], src: &[u8], stride: usize, rect: TileRect) {
     let x_bytes = rect.x as usize * 4;
     let row_bytes = rect.w as usize * 4;
@@ -136,16 +182,16 @@ fn apply_remote_frame(
 
 #[test]
 fn test_remote_buffer_swapchain_2d_rect_sync() {
-    let width = 512usize;
-    let height = 384usize;
+    let scale = if cfg!(miri) { 1usize } else { 4usize };
+    let sc = |v: u32| (v * scale as u32) / 4;
+    let width = 128 * scale;
+    let height = 96 * scale;
     let stride = width * 4 + 16; // padded stride
     let byte_len = height * stride;
+    let u = (32 * scale) as u32;
+    let quad_bytes = (u as usize) * (u as usize) * 4;
 
-    let make_frame = |seed: u8| -> Vec<u8> {
-        (0..byte_len)
-            .map(|i| seed.wrapping_mul(37).wrapping_add((i % 251) as u8))
-            .collect()
-    };
+    let make_frame = |seed: u8| -> Vec<u8> { make_patterned_bytes(byte_len, seed, 37) };
     let patch = |frame: &mut [u8], seed: u8, rects: &[TileRect]| {
         let src = make_frame(seed);
         for &rect in rects {
@@ -153,9 +199,9 @@ fn test_remote_buffer_swapchain_2d_rect_sync() {
         }
     };
 
-    let q_left = tr(0, 0, 128, 128);
-    let q_right_same_band = tr(256, 0, 128, 128);
-    let q_parent_left = tr(0, 0, 256, 256);
+    let q_left = tr(0, 0, u, u);
+    let q_right_same_band = tr(2 * u, 0, u, u);
+    let q_parent_left = tr(0, 0, 2 * u, 2 * u);
 
     let mut frame = make_frame(1);
     let mut slots = vec![frame.clone()];
@@ -220,7 +266,7 @@ fn test_remote_buffer_swapchain_2d_rect_sync() {
     );
     assert_eq!(
         (active, slots.len(), copied, alloc),
-        (0, 2, 128 * 128 * 4, None)
+        (0, 2, quad_bytes, None)
     );
     assert_eq!(back, Some((1, Some(vec![q_right_same_band]))));
     assert_visible_eq(&slots[active], &frame, width, height, stride);
@@ -277,7 +323,7 @@ fn test_remote_buffer_swapchain_2d_rect_sync() {
     );
     assert_eq!(
         (active, slots.len(), copied, alloc),
-        (0, 2, 128 * 128 * 4, None)
+        (0, 2, quad_bytes, None)
     );
     assert_eq!(back, Some((1, Some(vec![q_parent_left]))));
     assert_visible_eq(&slots[active], &frame, width, height, stride);
@@ -306,23 +352,23 @@ fn test_remote_buffer_swapchain_2d_rect_sync() {
     frame = full_frame;
     let cr_vert = CopyRect {
         src_x: 0,
-        src_y: 48,
+        src_y: sc(48),
         dst_x: 0,
         dst_y: 0,
-        w: 240,
-        h: 336,
+        w: sc(240),
+        h: sc(336),
     };
     let cr_horiz = CopyRect {
-        src_x: 300,
+        src_x: sc(300),
         src_y: 0,
-        dst_x: 260,
+        dst_x: sc(260),
         dst_y: 0,
-        w: 212,
-        h: 384,
+        w: sc(212),
+        h: sc(384),
     };
     filtering::apply_copy_rects_in_place(&mut frame, stride, &[cr_vert, cr_horiz]);
-    let exposed_bottom = tr(0, 336, 240, 48);
-    let exposed_right = tr(472, 0, 40, 384);
+    let exposed_bottom = tr(0, sc(336), sc(240), sc(48));
+    let exposed_right = tr(sc(472), 0, sc(40), sc(384));
     patch(&mut frame, 11, &[exposed_bottom, exposed_right]);
     let (copied, alloc) = apply_remote_frame(
         &mut active,
@@ -345,7 +391,7 @@ fn test_remote_buffer_swapchain_2d_rect_sync() {
 
     // Next frame swaps back to Slot B with a small tile edit: stale CopyRect
     // dsts recorded in history must sync back to Slot B cleanly.
-    let small_edit = tr(0, 0, 64, 64);
+    let small_edit = tr(0, 0, sc(64), sc(64));
     patch(&mut frame, 12, &[small_edit]);
     apply_remote_frame(
         &mut active,
@@ -467,8 +513,19 @@ fn test_reorder_children_list_deduplicates_and_never_moves_self() {
     }
     assert_eq!(perms.len(), 24);
 
-    for start in &perms {
-        for target in &perms {
+    let start_perms: Vec<&Vec<WlSurfaceId>> = if cfg!(miri) {
+        // Cover representative parent positions against target orderings.
+        perms.iter().step_by(12).collect()
+    } else {
+        perms.iter().collect()
+    };
+    let target_perms: Vec<&Vec<WlSurfaceId>> = if cfg!(miri) {
+        perms.iter().step_by(2).collect()
+    } else {
+        perms.iter().collect()
+    };
+    for start in start_perms {
+        for &target in &target_perms {
             let mut cur: Vec<_> = start.iter().map(|&id| pos(id, 0, 0)).collect();
             let desired: Vec<_> = target
                 .iter()
@@ -1182,16 +1239,15 @@ fn test_padded_shm_stride_swapchain_scroll_and_tile_decode() {
 
 #[test]
 fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
-    let width = 512usize;
-    let height = 384usize;
+    let scale = if cfg!(miri) { 1usize } else { 4usize };
+    let width = 128 * scale;
+    let height = 96 * scale;
     let stride = width * 4 + 16;
     let byte_len = height * stride;
+    let q = (32 * scale) as u32;
+    let p = (64 * scale) as u32;
 
-    let make_frame = |seed: u8| -> Vec<u8> {
-        (0..byte_len)
-            .map(|i| seed.wrapping_mul(41).wrapping_add((i % 251) as u8))
-            .collect()
-    };
+    let make_frame = |seed: u8| -> Vec<u8> { make_patterned_bytes(byte_len, seed, 41) };
     let patch = |frame: &mut [u8], seed: u8, rects: &[TileRect]| {
         let src = make_frame(seed);
         for &rect in rects {
@@ -1214,8 +1270,8 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
         out
     };
 
-    let full_256 = make_grid(256);
-    let full_128 = make_grid(128);
+    let full_256 = make_grid(p);
+    let full_128 = make_grid(q);
 
     // 1. `Allocated` 2nd slot + 100% disjoint `cur` coverage -> 0 bytes copied,
     // `back` promoted to `None`, bit-exact canvas (overwriting 0xEE poison).
@@ -1266,10 +1322,11 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
         let top_75: Vec<TileRect> = full_128
             .iter()
             .copied()
-            .filter(|r| r.y < 256 || r.x < 256)
+            .filter(|r| r.y < p || r.x < p)
             .collect();
         patch(&mut frame, 4, &top_75);
-        let expected_uncov_bytes = (width * height - 256 * 512 - 128 * 256) * 4;
+        let expected_uncov_bytes =
+            (width * height - (p as usize) * width - (q as usize) * (p as usize)) * 4;
         let (copied, alloc) = apply_remote_frame(
             &mut active,
             &mut back,
@@ -1291,7 +1348,7 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
         // 4. `prev_rects == Some(prev)` (from step 3, 10 tiles covering ~83% > 75%)
         // followed by small 1-tile edit (< 25%) upgrades to `SlotCopyRegion::Full`
         // while remaining bit-exact.
-        let tiny = [tr(0, 0, 64, 64)];
+        let tiny = [tr(0, 0, q / 2, q / 2)];
         patch(&mut frame, 5, &tiny);
         let (copied, alloc) = apply_remote_frame(
             &mut active,
@@ -1310,7 +1367,7 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
 
         // 5. `prev_rects == Some(prev)` + 100% `cur` coverage (with finer tiles
         // than `prev` so single-rect containment alone would miss) -> 0 bytes copied.
-        let coarse = [tr(0, 0, 256, 256)];
+        let coarse = [tr(0, 0, p, p)];
         patch(&mut frame, 6, &coarse);
         let _ = apply_remote_frame(
             &mut active,
@@ -1352,9 +1409,9 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
         let mut active = 0usize;
         let mut back: Option<(usize, Option<Vec<TileRect>>)> = None;
 
-        let mid_band: Vec<TileRect> = full_128.iter().copied().filter(|r| r.y < 256).collect();
+        let mid_band: Vec<TileRect> = full_128.iter().copied().filter(|r| r.y < p).collect();
         patch(&mut frame, 11, &mid_band);
-        let expected_uncov_bytes = width * (height - 256) * 4;
+        let expected_uncov_bytes = width * (height - p as usize) * 4;
         let (copied, alloc) = apply_remote_frame(
             &mut active,
             &mut back,
@@ -1375,7 +1432,7 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
 
         // 7. `prev_rects == Some([coarse 256x256])` partially overwritten by 3 of
         // its 4 `128x128` quadrants -> copies only the single uncovered quadrant.
-        let coarse = [tr(0, 0, 256, 256)];
+        let coarse = [tr(0, 0, p, p)];
         patch(&mut frame, 12, &coarse);
         let _ = apply_remote_frame(
             &mut active,
@@ -1389,11 +1446,7 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
             height as u32,
             stride,
         );
-        let three_quads = [
-            tr(0, 0, 128, 128),
-            tr(128, 0, 128, 128),
-            tr(0, 128, 128, 128),
-        ];
+        let three_quads = [tr(0, 0, q, q), tr(q, 0, q, q), tr(0, q, q, q)];
         patch(&mut frame, 13, &three_quads);
         let (copied, _) = apply_remote_frame(
             &mut active,
@@ -1407,7 +1460,7 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
             height as u32,
             stride,
         );
-        assert_eq!(copied, 128 * 128 * 4);
+        assert_eq!(copied, (q as usize) * (q as usize) * 4);
         assert_visible_eq(&slots[active], &frame, width, height, stride);
     }
 
@@ -1419,14 +1472,20 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
         let mut active = 0usize;
         let mut back: Option<(usize, Option<Vec<TileRect>>)> = None;
 
-        // 16x12 grid of 32x32 cells with staggered 20x20 holes covering ~37% of
-        // the canvas whose unaligned rows fragment past `MAX_COMPLEMENT_RECTS`.
+        // 16x12 grid of staggered holes covering ~37% of the canvas whose
+        // unaligned rows fragment past `MAX_COMPLEMENT_RECTS`.
         let mut fragmented = Vec::new();
         for ty in 0..12u32 {
             for tx in 0..16u32 {
-                let ox = 2 + ((ty * 3 + tx) % 5) * 2;
-                let oy = 2 + ((tx * 5 + ty) % 5) * 2;
-                fragmented.push(tr(tx * 32 + ox, ty * 32 + oy, 20, 20));
+                if cfg!(miri) {
+                    let ox = 1 + (ty * 3 + tx) % 2;
+                    let oy = 1 + (tx * 5 + ty) % 2;
+                    fragmented.push(tr(tx * 8 + ox, ty * 8 + oy, 5, 5));
+                } else {
+                    let ox = 2 + ((ty * 3 + tx) % 5) * 2;
+                    let oy = 2 + ((tx * 5 + ty) % 5) * 2;
+                    fragmented.push(tr(tx * 32 + ox, ty * 32 + oy, 20, 20));
+                }
             }
         }
         assert!(
@@ -1467,16 +1526,7 @@ fn test_remote_buffer_swapchain_variable_dy_scroll_no_double_copy() {
     let stride = width * 4 + 16;
     let byte_len = height * stride;
     let doc_h = height + 300;
-    let mut doc = vec![0u8; doc_h * stride];
-    for y in 0..doc_h {
-        for x in 0..width {
-            let off = y * stride + x * 4;
-            doc[off] = ((x * 3 + y * 7) & 0xFF) as u8;
-            doc[off + 1] = ((x * 5 + y * 11) & 0xFF) as u8;
-            doc[off + 2] = ((x ^ y) & 0xFF) as u8;
-            doc[off + 3] = 0xFF;
-        }
-    }
+    let doc = make_unique_rows(width, doc_h, stride, 3);
     let slice_frame = |scroll_y: usize| -> Vec<u8> {
         doc[scroll_y * stride..(scroll_y + height) * stride].to_vec()
     };

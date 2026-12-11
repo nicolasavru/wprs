@@ -602,7 +602,11 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
     //    `threshold`, and `threshold + 1`: concentrates `dom` into 8 stripes
     //    starting at `(col + k) % 16` after an overflow prefix so all 16
     //    AVX2 lanes are exercised as leading, interior, and trailing lanes.
-    let (sw, sh) = (32usize, 40usize);
+    let (sw, sh) = if cfg!(miri) {
+        (32usize, 32usize)
+    } else {
+        (32usize, 40usize)
+    };
     let sn = sw * sh;
     let sth = threshold_for(sn);
     let srect = TileRect {
@@ -611,8 +615,18 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
         w: sw as u32,
         h: sh as u32,
     };
-    for col in 0..16usize {
-        for (cnt, expected) in [(sth - 1, false), (sth, true), (sth + 1, true)] {
+    let stripe_cols: Vec<usize> = if cfg!(miri) {
+        vec![0]
+    } else {
+        (0..16).collect()
+    };
+    let stripe_counts: &[(usize, bool)] = if cfg!(miri) {
+        &[(sth - 1, false), (sth, true)]
+    } else {
+        &[(sth - 1, false), (sth, true), (sth + 1, true)]
+    };
+    for col in stripe_cols {
+        for &(cnt, expected) in stripe_counts {
             let mut buf: Vec<Vec4u8> = (0..sn).map(|i| unique_color(i + 1)).collect();
             let mut placed = 0usize;
             for y in 9..sh {
@@ -626,7 +640,9 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
             assert_eq!(placed, cnt);
             let scan =
                 assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &buf, sw, srect, false);
-            assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &buf, sw, srect, true);
+            if !cfg!(miri) {
+                assert_scan_matches_oracle(&mut scratch, &mut ref_scratch, &buf, sw, srect, true);
+            }
             assert_eq!(scan.is_text_safe(), expected, "stripe col={col} cnt={cnt}");
         }
     }
@@ -634,7 +650,12 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
     // 2. Single-lane suffix heavy hitter + prefix merge (`col in 0..16`):
     //    forces `MgState::merge_weighted` to combine prefix counts with a
     //    single surviving AVX2 lane `col` without self-cancellation.
-    for col in 0..16usize {
+    let single_lane_cols: Vec<usize> = if cfg!(miri) {
+        vec![0]
+    } else {
+        (0..16).collect()
+    };
+    for col in single_lane_cols {
         let (w, h) = (16usize, 48usize);
         let n = w * h;
         let th = threshold_for(n);
@@ -670,8 +691,16 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
 
     // 3. All boundary/odd tile widths `tw = 1..=33` with padded stride,
     //    non-zero `(x0, y0)`, and non-zero `ovf_x` across row boundaries.
-    for tw in 1..=33usize {
-        let th = (520usize).div_ceil(tw).max(12);
+    let odd_widths: Vec<usize> = if cfg!(miri) {
+        vec![1, 17]
+    } else {
+        (1..=33).collect()
+    };
+    for tw in odd_widths {
+        // Must satisfy `n - thresh >= 257` (`0.65 * n >= 257` -> `n >= 420`)
+        // so `thresh - 1` overflows the 256-color palette into `Photo`.
+        let min_px = if cfg!(miri) { 420usize } else { 520usize };
+        let th = min_px.div_ceil(tw).max(12);
         let n = tw * th;
         let thresh = threshold_for(n);
         let stride = tw + 13;
@@ -716,7 +745,11 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
     //    (c) Translucent `finish_translucent_rgb -> finish_misra_gries_from_counts`
     //        handoff with dominant RGB split across 16 alpha values.
     {
-        let (w, h) = (64usize, 24usize);
+        let (w, h) = if cfg!(miri) {
+            (32usize, 18usize)
+        } else {
+            (64usize, 24usize)
+        };
         let n = w * h;
         let th = threshold_for(n);
         let rect = TileRect {
@@ -813,21 +846,26 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
 
     // 6. Direct `mg_avx2::pass1` vs `mg_pass1_scalar` invariant and decision
     //    parity across widths `1..=33`, `64`, and `128` with non-zero `ovf_x`.
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         let mut rng = 0xCAFE_BABE_1616_2026u64;
-        for &(tw, th) in &[
-            (1usize, 40usize),
-            (7, 30),
-            (15, 24),
-            (16, 24),
-            (17, 24),
-            (31, 24),
-            (32, 24),
-            (33, 24),
-            (64, 24),
-            (128, 16),
-        ] {
+        let mg_shapes: &[(usize, usize)] = if cfg!(miri) {
+            &[(1, 10), (7, 10), (15, 8), (16, 8), (17, 8), (33, 8)]
+        } else {
+            &[
+                (1, 40),
+                (7, 30),
+                (15, 24),
+                (16, 24),
+                (17, 24),
+                (31, 24),
+                (32, 24),
+                (33, 24),
+                (64, 24),
+                (128, 16),
+            ]
+        };
+        for &(tw, th) in mg_shapes {
             let n = tw * th;
             let thresh = threshold_for(n);
             let mut buf = Vec::with_capacity(n);

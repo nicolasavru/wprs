@@ -34,7 +34,7 @@
 //! - `aarch64` ARMv8 AES (`is_aarch64_feature_detected!("aes")`,
 //!   `#[target_feature(enable = "aes")]`): mathematically identical 4-lane
 //!   `veorq_u8(vaesmcq_u8(vaeseq_u8(s_i, m_i)), round_key)`.
-//! - Portable 128-bit keyed fallback (non-AES CPUs and Miri): 4-lane 64-bit
+//! - Portable 128-bit keyed fallback (non-AES CPUs): 4-lane 64-bit
 //!   state (256-bit internal state) with widened `u128` multiply-xor-fold
 //!   absorption and 4-round cross-coupled 128-bit finalization.
 
@@ -290,7 +290,7 @@ fn parent_meta(w: u32, h: u32, n_quads: usize) -> (u64, u64) {
     )
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 mod x86_detect {
     #[cfg(not(all(
         target_feature = "avx512f",
@@ -375,7 +375,7 @@ mod x86_detect {
 }
 
 /// Returns whether the current CPU supports hardware AES tile hashing.
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn has_hw_aes() -> bool {
     #[cfg(target_feature = "aes")]
@@ -389,14 +389,14 @@ pub(crate) fn has_hw_aes() -> bool {
 }
 
 /// Returns whether the current `x86_64` CPU supports 512-bit VAES tile hashing.
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn has_hw_vaes() -> bool {
     x86_detect::detect_tier() == x86_detect::TIER_VAES512
 }
 
 /// Returns whether the current CPU supports hardware AES tile hashing.
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn has_hw_aes() -> bool {
     #[cfg(target_feature = "aes")]
@@ -410,7 +410,7 @@ pub(crate) fn has_hw_aes() -> bool {
 }
 
 /// Returns whether the current CPU supports hardware AES tile hashing.
-#[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri))))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline(always)]
 pub(crate) fn has_hw_aes() -> bool {
     false
@@ -424,7 +424,7 @@ const BAND_STACK_QX_CAP: usize = 32;
 const FULL_BAND_ACTIONS: [BandRowAction; BAND_STACK_QX_CAP] =
     [BandRowAction::CopyAndAbsorb; BAND_STACK_QX_CAP];
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) mod x86_aes {
     use std::arch::x86_64::__m128i;
     use std::arch::x86_64::_mm_aesenc_si128;
@@ -439,10 +439,7 @@ pub(crate) mod x86_aes {
     use std::arch::x86_64::_mm_set1_epi8;
     use std::arch::x86_64::_mm_set1_epi32;
     use std::arch::x86_64::_mm_setzero_si128;
-    use std::arch::x86_64::_mm_sfence;
     use std::arch::x86_64::_mm_storeu_si128;
-    #[cfg(not(target_feature = "avx"))]
-    use std::arch::x86_64::_mm_stream_si128;
     use std::arch::x86_64::_mm_xor_si128;
     use std::mem::MaybeUninit;
     use std::ptr;
@@ -457,6 +454,9 @@ pub(crate) mod x86_aes {
     use super::leaf_meta;
     use super::parent_meta;
     use super::probe_three_pixels;
+    use crate::filtering::arch::intrinsics::_mm_sfence;
+    #[cfg(not(all(target_feature = "avx", not(miri))))]
+    use crate::filtering::arch::intrinsics::_mm_stream_si128;
     use crate::filtering::tile_cache::SlotScans;
     use crate::serialization::framing::SUBTILE_W;
     use crate::serialization::framing::TileRect;
@@ -584,7 +584,7 @@ pub(crate) mod x86_aes {
                 let r3 = _mm_loadu_si128(src_row.add(off + 48).cast::<__m128i>());
                 if COPY {
                     if stream_aligned {
-                        #[cfg(target_feature = "avx")]
+                        #[cfg(all(target_feature = "avx", not(miri)))]
                         {
                             let d = dst_row.add(off);
                             // Emit VEX `vmovntdq` directly to avoid legacy SSE
@@ -602,7 +602,7 @@ pub(crate) mod x86_aes {
                                 options(nostack, preserves_flags),
                             );
                         }
-                        #[cfg(not(target_feature = "avx"))]
+                        #[cfg(not(all(target_feature = "avx", not(miri))))]
                         {
                             _mm_stream_si128(dst_row.add(off).cast::<__m128i>(), r0);
                             _mm_stream_si128(dst_row.add(off + 16).cast::<__m128i>(), r1);
@@ -1935,14 +1935,13 @@ pub(crate) mod x86_aes {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) mod x86_vaes {
     use std::arch::x86_64::__m128i;
     use std::arch::x86_64::__m512i;
     use std::arch::x86_64::_mm_aesenc_si128;
     use std::arch::x86_64::_mm_loadu_si128;
     use std::arch::x86_64::_mm_set_epi64x;
-    use std::arch::x86_64::_mm_sfence;
     use std::arch::x86_64::_mm_storeu_si128;
     use std::arch::x86_64::_mm_xor_si128;
     use std::arch::x86_64::_mm512_aesenc_epi128;
@@ -1962,7 +1961,6 @@ pub(crate) mod x86_vaes {
     use std::arch::x86_64::_mm512_set1_epi32;
     use std::arch::x86_64::_mm512_setzero_si512;
     use std::arch::x86_64::_mm512_storeu_si512;
-    use std::arch::x86_64::_mm512_stream_si512;
     use std::arch::x86_64::_mm512_test_epi32_mask;
     use std::arch::x86_64::_mm512_xor_si512;
     use std::mem::MaybeUninit;
@@ -1980,6 +1978,10 @@ pub(crate) mod x86_vaes {
     use super::leaf_meta;
     use super::parent_meta;
     use super::probe_three_pixels;
+    use crate::filtering::arch::intrinsics::_mm_sfence;
+    #[cfg(miri)]
+    use crate::filtering::arch::intrinsics::_mm_stream_si128;
+    use crate::filtering::arch::intrinsics::_mm512_stream_si512;
     use crate::serialization::framing::TileRect;
 
     #[repr(C, align(64))]
@@ -2117,21 +2119,31 @@ pub(crate) mod x86_vaes {
                         let v1 = _mm512_extracti32x4_epi32::<1>(v);
                         let v2 = _mm512_extracti32x4_epi32::<2>(v);
                         let v3 = _mm512_extracti32x4_epi32::<3>(v);
-                        // Emit VEX `vmovntdq` rather than `_mm_stream_si128`,
-                        // which lowers to legacy non-VEX `movntdq` and triggers
-                        // AVX-512 <-> SSE transition stalls with live ZMMs.
-                        std::arch::asm!(
-                            "vmovntdq xmmword ptr [{d}], {v0}",
-                            "vmovntdq xmmword ptr [{d} + 16], {v1}",
-                            "vmovntdq xmmword ptr [{d} + 32], {v2}",
-                            "vmovntdq xmmword ptr [{d} + 48], {v3}",
-                            d = in(reg) d,
-                            v0 = in(xmm_reg) v0,
-                            v1 = in(xmm_reg) v1,
-                            v2 = in(xmm_reg) v2,
-                            v3 = in(xmm_reg) v3,
-                            options(nostack, preserves_flags),
-                        );
+                        #[cfg(not(miri))]
+                        {
+                            // Emit VEX `vmovntdq` rather than `_mm_stream_si128`,
+                            // which lowers to legacy non-VEX `movntdq` and triggers
+                            // AVX-512 <-> SSE transition stalls with live ZMMs.
+                            std::arch::asm!(
+                                "vmovntdq xmmword ptr [{d}], {v0}",
+                                "vmovntdq xmmword ptr [{d} + 16], {v1}",
+                                "vmovntdq xmmword ptr [{d} + 32], {v2}",
+                                "vmovntdq xmmword ptr [{d} + 48], {v3}",
+                                d = in(reg) d,
+                                v0 = in(xmm_reg) v0,
+                                v1 = in(xmm_reg) v1,
+                                v2 = in(xmm_reg) v2,
+                                v3 = in(xmm_reg) v3,
+                                options(nostack, preserves_flags),
+                            );
+                        }
+                        #[cfg(miri)]
+                        {
+                            _mm_stream_si128(d.cast::<__m128i>(), v0);
+                            _mm_stream_si128(d.add(16).cast::<__m128i>(), v1);
+                            _mm_stream_si128(d.add(32).cast::<__m128i>(), v2);
+                            _mm_stream_si128(d.add(48).cast::<__m128i>(), v3);
+                        }
                     } else {
                         _mm512_storeu_si512(dst_row.add(off).cast(), v);
                     }
@@ -3268,11 +3280,9 @@ pub(crate) mod x86_vaes {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(target_arch = "aarch64")]
 mod aarch64_aes {
     use std::arch::aarch64::uint8x16_t;
-    use std::arch::aarch64::vaeseq_u8;
-    use std::arch::aarch64::vaesmcq_u8;
     use std::arch::aarch64::vandq_u8;
     use std::arch::aarch64::vdupq_n_u8;
     use std::arch::aarch64::vdupq_n_u32;
@@ -3297,6 +3307,8 @@ mod aarch64_aes {
     use super::leaf_meta;
     use super::parent_meta;
     use super::probe_three_pixels;
+    use crate::filtering::arch::intrinsics::vaeseq_u8;
+    use crate::filtering::arch::intrinsics::vaesmcq_u8;
     use crate::serialization::framing::TileRect;
 
     #[inline]
@@ -5630,7 +5642,7 @@ pub unsafe fn hash_rect_from_shadow<const HAS_ALPHA: bool>(
     stride: usize,
     rect: TileRect,
 ) -> TileHashResult {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(target_arch = "x86_64")]
     match x86_detect::detect_tier() {
         x86_detect::TIER_VAES512 => {
             // SAFETY: `TIER_VAES512` verified VAES; caller upholds bounds invariants.
@@ -5642,7 +5654,7 @@ pub unsafe fn hash_rect_from_shadow<const HAS_ALPHA: bool>(
         },
         _ => {},
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified ARMv8 AES; caller upholds bounds invariants.
         return unsafe { aarch64_aes::hash_rect_raw::<HAS_ALPHA>(key, shadow_base, stride, rect) };
@@ -5665,7 +5677,7 @@ pub(crate) unsafe fn hash_rect_only_from_shadow<const HAS_ALPHA: bool>(
     stride: usize,
     rect: TileRect,
 ) -> TileHash {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(target_arch = "x86_64")]
     match x86_detect::detect_tier() {
         x86_detect::TIER_VAES512 => {
             // SAFETY: `TIER_VAES512` verified `avx512f + avx512bw + avx512vl + vaes + aes`;
@@ -5682,7 +5694,7 @@ pub(crate) unsafe fn hash_rect_only_from_shadow<const HAS_ALPHA: bool>(
         },
         _ => {},
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified ARMv8 AES; caller upholds bounds invariants.
         return unsafe {
@@ -5710,7 +5722,7 @@ pub(crate) fn hash_rect_only_from_ptr<const HAS_ALPHA: bool>(
         assert!(last_end <= src.len());
     }
     let base = src.ptr();
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(target_arch = "x86_64")]
     match x86_detect::detect_tier() {
         x86_detect::TIER_VAES512 => {
             // SAFETY: `TIER_VAES512` verified VAES; `src` bounds checked above.
@@ -5722,7 +5734,7 @@ pub(crate) fn hash_rect_only_from_ptr<const HAS_ALPHA: bool>(
         },
         _ => {},
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified ARMv8 AES; `src` bounds checked above.
         return unsafe { aarch64_aes::hash_rect_only_raw::<HAS_ALPHA>(key, base, stride, rect) };
@@ -5769,7 +5781,7 @@ pub unsafe fn copy_and_hash_rect_to_shadow<const HAS_ALPHA: bool>(
         let last_end = (rect.y as usize + th - 1) * stride + rect.x as usize * 4 + row_bytes;
         assert!(last_end <= src.len());
     }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(target_arch = "x86_64")]
     match x86_detect::detect_tier() {
         x86_detect::TIER_VAES512 => {
             // SAFETY: `TIER_VAES512` verified VAES; `src` bounds checked above;
@@ -5801,7 +5813,7 @@ pub unsafe fn copy_and_hash_rect_to_shadow<const HAS_ALPHA: bool>(
         },
         _ => {},
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified ARMv8 AES; `src` bounds checked above;
         // caller upholds `shadow_base` bounds and exclusivity invariants.
@@ -5849,7 +5861,7 @@ pub fn hash_rect_from_ptr<const HAS_ALPHA: bool>(
     }
     let stride = stride_px * 4;
     let base = aos.ptr().cast::<u8>();
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(target_arch = "x86_64")]
     match x86_detect::detect_tier() {
         x86_detect::TIER_VAES512 => {
             // SAFETY: `TIER_VAES512` verified VAES; `aos` bounds validated above.
@@ -5861,7 +5873,7 @@ pub fn hash_rect_from_ptr<const HAS_ALPHA: bool>(
         },
         _ => {},
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified ARMv8 AES; `aos` bounds validated above.
         return unsafe { aarch64_aes::hash_rect_raw::<HAS_ALPHA>(key, base, stride, rect) };
@@ -5901,7 +5913,7 @@ pub(crate) unsafe fn process_band_row<const HAS_ALPHA: bool>(
         let row_end = y * stride + width * 4;
         assert!(row_end <= src.len());
     }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(target_arch = "x86_64")]
     match x86_detect::detect_tier() {
         x86_detect::TIER_VAES512 => {
             // SAFETY: `TIER_VAES512` verified VAES; `src` bounds checked above.
@@ -5941,7 +5953,7 @@ pub(crate) unsafe fn process_band_row<const HAS_ALPHA: bool>(
         },
         _ => {},
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified ARMv8 AES; `src` bounds checked above.
         unsafe {
@@ -6004,7 +6016,7 @@ pub(crate) unsafe fn copy_and_absorb_band_rows<const HAS_ALPHA: bool, const NT_S
     }
     let last_end = (y_end - 1) * stride + width * 4;
     assert!(last_end <= src.len());
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(target_arch = "x86_64")]
     match x86_detect::detect_tier() {
         x86_detect::TIER_VAES512 => {
             // SAFETY: `TIER_VAES512` verified VAES; `src` bounds checked above.
@@ -6040,7 +6052,7 @@ pub(crate) unsafe fn copy_and_absorb_band_rows<const HAS_ALPHA: bool, const NT_S
         },
         _ => {},
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified ARMv8 AES; `src` bounds checked above.
         unsafe {
@@ -6088,7 +6100,7 @@ pub(crate) unsafe fn finish_band_hashers(
     scans: &SlotScans,
 ) {
     assert_eq!(actions.len(), hashers.len());
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(target_arch = "x86_64")]
     match x86_detect::detect_tier() {
         x86_detect::TIER_VAES512 => {
             // SAFETY: `TIER_VAES512` verified VAES; caller upholds slot invariants.
@@ -6102,7 +6114,7 @@ pub(crate) unsafe fn finish_band_hashers(
         },
         _ => {},
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified ARMv8 AES; caller upholds slot invariants.
         unsafe { aarch64_aes::finish_band_hashers(key, actions, hashers, slot_base, scans) };
@@ -6261,7 +6273,7 @@ pub fn combine_quad_hashes(
     quad_hashes: &[TileHash],
 ) -> TileHash {
     assert!((2..=4).contains(&quad_hashes.len()));
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(target_arch = "x86_64")]
     match x86_detect::detect_tier() {
         x86_detect::TIER_VAES512 => {
             // SAFETY: `TIER_VAES512` verified VAES.
@@ -6273,7 +6285,7 @@ pub fn combine_quad_hashes(
         },
         _ => {},
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified ARMv8 AES.
         return unsafe { aarch64_aes::combine_quad_hashes(key, w, h, quad_hashes) };

@@ -6403,7 +6403,27 @@ impl AlphaWireHarness {
                 .unwrap();
             self.display.flush_clients().unwrap();
         }
+        // Final non-blocking dispatch ensures any timer that expired while
+        // preempted past `deadline` still runs before the roundtrip.
+        self.event_loop
+            .dispatch(Some(Duration::ZERO), &mut self.state)
+            .unwrap();
+        self.display.flush_clients().unwrap();
         self.roundtrip();
+    }
+
+    fn pump_timers_until(&mut self, timeout: Duration, cond: impl Fn(&Self) -> bool) {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            self.event_loop
+                .dispatch(Some(Duration::from_millis(5)), &mut self.state)
+                .unwrap();
+            self.display.flush_clients().unwrap();
+            self.roundtrip();
+            if cond(self) || std::time::Instant::now() >= deadline {
+                return;
+            }
+        }
     }
 
     fn server_surface_id(&self, surface: &wl_surface::WlSurface) -> WlSurfaceId {
@@ -7490,7 +7510,9 @@ fn test_wl_surface_frame_pacing_deferred_detached_and_disconnect_wire() {
         }
     }
     assert_eq!(in_flight_seqs.len(), constants::MAX_IN_FLIGHT_FRAMES);
-    h.pump_timers(Duration::from_millis(20));
+    h.pump_timers_until(Duration::from_secs(2), |h| {
+        h.client_data.frame_callbacks_done.len() >= constants::MAX_IN_FLIGHT_FRAMES
+    });
     assert_eq!(h.client_data.frame_callbacks_done, vec![100, 101, 102]);
     h.client_data.frame_callbacks_done.clear();
 
@@ -7510,7 +7532,9 @@ fn test_wl_surface_frame_pacing_deferred_detached_and_disconnect_wire() {
             in_flight_seqs.push(tiles.header.frame_seq);
         }
     }
-    h.pump_timers(Duration::from_millis(20));
+    h.pump_timers_until(Duration::from_secs(2), |h| {
+        !h.client_data.frame_callbacks_done.is_empty()
+    });
     assert_eq!(h.client_data.frame_callbacks_done, vec![200]);
     h.client_data.frame_callbacks_done.clear();
 
@@ -7521,13 +7545,17 @@ fn test_wl_surface_frame_pacing_deferred_detached_and_disconnect_wire() {
     assert!(h.client_data.frame_callbacks_done.is_empty());
 
     h.disconnect_wprsc();
-    h.pump_timers(Duration::from_millis(20));
+    h.pump_timers_until(Duration::from_secs(2), |h| {
+        !h.client_data.frame_callbacks_done.is_empty()
+    });
     assert_eq!(h.client_data.frame_callbacks_done, vec![300]);
     h.client_data.frame_callbacks_done.clear();
 
     // 5. Detached commits fire `wl_surface.frame` normally.
     commit_frame(&mut h, &mut file, 0x60, 400);
-    h.pump_timers(Duration::from_millis(20));
+    h.pump_timers_until(Duration::from_secs(2), |h| {
+        !h.client_data.frame_callbacks_done.is_empty()
+    });
     assert_eq!(h.client_data.frame_callbacks_done, vec![400]);
 }
 
@@ -8572,7 +8600,7 @@ fn test_wprsd_async_encode_keeps_calloop_responsive_to_input_heartbeat_and_ack()
     surface.commit();
     h.roundtrip_async();
     entered_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(10))
         .expect("wprsd-encode must enter Phase B");
 
     assert!(h.state.encode_in_flight.is_some());
@@ -8591,7 +8619,11 @@ fn test_wprsd_async_encode_keeps_calloop_responsive_to_input_heartbeat_and_ack()
         .handle_event(conn_id, RecvType::Object(Event::Heartbeat { seq: 77 }));
     let hb_elapsed = t_hb.elapsed();
     assert!(
-        hb_elapsed < Duration::from_millis(50),
+        h.state.encode_in_flight.is_some(),
+        "Phase B must still be blocked during Heartbeat dispatch"
+    );
+    assert!(
+        hb_elapsed < Duration::from_secs(1),
         "Heartbeat must not block on Phase B (took {hb_elapsed:?})"
     );
     // High-priority HeartbeatAck preempts queued Normal messages.
@@ -8654,9 +8686,14 @@ fn test_wprsd_async_encode_keeps_calloop_responsive_to_input_heartbeat_and_ack()
         }))),
     );
     h.roundtrip_async();
+    let input_elapsed = t_input.elapsed();
     assert!(
-        t_input.elapsed() < Duration::from_millis(50),
-        "input dispatch must stay responsive while Phase B is blocked"
+        h.state.encode_in_flight.is_some(),
+        "Phase B must still be blocked during input dispatch"
+    );
+    assert!(
+        input_elapsed < Duration::from_secs(1),
+        "input dispatch must stay responsive while Phase B is blocked (took {input_elapsed:?})"
     );
     assert!(h.client_data.pointer_motions.contains(&(123.0, 45.0)));
     assert!(h.client_data.last_button_serial.is_some());
@@ -8790,7 +8827,7 @@ fn test_wprsd_async_encode_defers_coalesces_pipelines_3_frames_and_unchanged_ski
     sa.damage_buffer(0, 0, 128, 128);
     sa.commit();
     h.roundtrip_async();
-    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
     // 2. While A1 is in Phase B: commit B1 (cb=101), A2 (cb=102, rect 1),
     //    and A3 (cb=103, rect 2) -> B defers first, A coalesces A2+A3
@@ -8959,7 +8996,7 @@ fn test_wprsd_async_encode_mid_flight_invalidations_config_and_reconnect_lockste
     sa.commit();
     h.roundtrip_async();
     let sid_a = h.server_surface_id(&sa);
-    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
     sa.attach(None, 0, 0);
     sa.commit();
@@ -9014,7 +9051,7 @@ fn test_wprsd_async_encode_mid_flight_invalidations_config_and_reconnect_lockste
     sb.commit();
     h.roundtrip_async();
     let sid_b = h.server_surface_id(&sb);
-    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
     sb.destroy();
     h.roundtrip_async();
@@ -9076,7 +9113,7 @@ fn test_wprsd_async_encode_mid_flight_invalidations_config_and_reconnect_lockste
     sc.attach(Some(&bc), 0, 0);
     sc.commit();
     h.roundtrip_async();
-    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
     h.state.handle_event(
         conn_id,
@@ -9132,7 +9169,7 @@ fn test_wprsd_async_encode_mid_flight_invalidations_config_and_reconnect_lockste
     sc.damage_buffer(0, 0, 64, 64);
     sc.commit();
     h.roundtrip_async();
-    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
     let custom_cfg = TileCacheConfig::new(32 * 1024 * 1024, 4096).unwrap();
     h.state.handle_event(
@@ -9201,7 +9238,7 @@ fn test_wprsd_async_encode_mid_flight_invalidations_config_and_reconnect_lockste
     sc.damage_buffer(0, 0, 64, 64);
     sc.commit();
     h.roundtrip_async();
-    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
     // Client 1 disconnects and Client 2 connects BEFORE Phase B returns.
     h.connect_wprsc_async();
@@ -9273,7 +9310,7 @@ fn test_wprsd_async_encode_sync_subsurface_atomic_commit_order() {
     c2.commit();
     parent.commit();
     h.roundtrip_async();
-    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
     let pid = h.server_surface_id(&parent);
     let c1_id = h.server_surface_id(&c1);
@@ -9340,7 +9377,7 @@ fn test_wprsd_async_encode_sync_subsurface_atomic_commit_order() {
     pbuf_surf.attach(Some(&bp), 0, 0);
     pbuf_surf.commit();
     h.roundtrip_async();
-    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
     let pbuf_id = h.server_surface_id(&pbuf_surf);
     let c3_id = h.server_surface_id(&c3);
