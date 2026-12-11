@@ -1108,6 +1108,10 @@ fn decode_direct_l2_hit<K: RowKernel, const HAS_ALPHA: bool>(
 /// Parallel Step-2 worker handling mixed L2->L1 promotions, direct L2 decodes,
 /// and warm-L1 blits in a single work-stealing pass with one trailing fence.
 ///
+/// Schedules heavier decode work (`l1_promote_jobs`, then `direct_l2_hits`)
+/// ahead of short `l1_ready_hits` blits so direct decodes overlap with L1 blits
+/// instead of sitting on the parallel tail.
+///
 /// # Safety
 /// Caller must guarantee `ctx.l1_ready_hits` and `ctx.l1_promote_jobs` target
 /// pairwise-disjoint `l1_idx` entries, all hits are validated against
