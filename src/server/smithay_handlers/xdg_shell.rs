@@ -319,6 +319,7 @@ impl XdgShellHandler for WprsServerState {
                     .lock()
                     .unwrap();
                 tracked.state.role = None;
+                tracked.set_committed_wl_buffer(None);
                 tracked.state.buffer = None;
                 tracked.has_committed = false;
                 tracked.dirty = true;
@@ -406,6 +407,7 @@ impl XdgShellHandler for WprsServerState {
                     .lock()
                     .unwrap();
                 tracked.state.role = None;
+                tracked.set_committed_wl_buffer(None);
                 tracked.state.buffer = None;
                 tracked.has_committed = false;
                 tracked.dirty = true;

@@ -17,13 +17,17 @@
 use std::mem;
 use std::time::Duration;
 
-use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::reexports::calloop::timer::TimeoutAction;
 use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::wayland_server::Client;
 use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::Buffer as BufferCoord;
+use smithay::utils::Rectangle;
+use smithay::utils::Size;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::BufferAssignment as SmithayBufferAssignment;
 use smithay::wayland::compositor::CompositorClientState;
@@ -32,6 +36,7 @@ use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::compositor::SubsurfaceCachedState;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::SurfaceData;
+use smithay::wayland::viewporter;
 use smithay::wayland::viewporter::ViewportCachedState;
 
 use super::ClientState;
@@ -180,8 +185,28 @@ pub(crate) fn sync_subsurface_role(
     }
 }
 
+pub(crate) fn is_client_disconnected(surface: &WlSurface) -> bool {
+    surface.client().is_none_or(|client| {
+        client
+            .get_data::<ClientState>()
+            .expect("Wayland client missing ClientState")
+            .is_disconnected()
+    })
+}
+
 #[instrument(skip_all, level = "debug")]
 pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
+    // A protocol error in an earlier pre-commit hook or sibling commit during
+    // the same `Transaction::apply` synchronously emits `ClientDisconnected`
+    // before `wayland-backend` cleans up resources, leaving
+    // `surface.is_alive()` and `surface.client()` truthy for remaining surfaces
+    // in the transaction. Skip disconnected clients so trailing
+    // `RawBuffer`/`Commit` messages cannot re-create a zombie `RemoteClient`
+    // on `wprsc`.
+    if is_client_disconnected(surface) {
+        return Ok(());
+    }
+
     let surface_order = get_surface_z_order(surface);
 
     // TODO: https://github.com/Smithay/smithay/issues/538 - move into commit.
@@ -220,15 +245,16 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
         )
     })
     .location(loc!())?;
-    if let Some(session) = state.session.as_mut() {
-        if children_dirty && sent {
+    if let Some(session) = state.session.as_mut()
+        && sent
+    {
+        if children_dirty {
             session.sync_tree.clear_dirty_descendants(surface);
         }
         session
             .sync_tree
-            .record_commit_outcome(surface_id, sync, sent);
+            .record_commit_outcome(surface_id, sync, true);
     }
-    on_commit_buffer_handler::<WprsServerState>(surface);
     Ok(())
 }
 
@@ -261,6 +287,74 @@ pub fn set_viewport_state(viewport_state: &ViewportCachedState, surface_state: &
 }
 
 #[allow(clippy::iter_with_drain)]
+fn schedule_frame_callbacks(
+    surface: &WlSurface,
+    state: &WprsServerState,
+    mut frame_callbacks: Vec<WlCallback>,
+) {
+    if frame_callbacks.is_empty() {
+        return;
+    }
+    let surface = surface.clone();
+    state
+        .lh
+        .insert_source(
+            Timer::from_duration(
+                state
+                    .frame_interval
+                    // "The server should give some time for the client to
+                    // draw and commit after sending the frame callback
+                    // events to let it hit the next output refresh."
+                    .saturating_sub(Duration::from_millis(2)),
+            ),
+            move |_, _, state| {
+                if !surface.is_alive() {
+                    return TimeoutAction::Drop;
+                }
+
+                if state.is_connected() {
+                    // We can't use into_iter() because we can't move
+                    // frame_callbacks because this is a FnMut. However, this
+                    // works because this branch will only ever be taken once.
+                    for callback in frame_callbacks.drain(..) {
+                        debug!(
+                            "Sending callback for surface {:?}: {:?}",
+                            surface.id(),
+                            callback.id()
+                        );
+                        callback.done(state.start_time.elapsed().as_millis() as u32);
+                    }
+                    TimeoutAction::Drop
+                } else {
+                    TimeoutAction::ToDuration(state.frame_interval)
+                }
+            },
+        )
+        .expect("timer registration should never fail");
+}
+
+fn reject_live_commit(
+    surface: &WlSurface,
+    state: &WprsServerState,
+    surface_attributes: &mut SurfaceAttributes,
+    rejected_buffer: Option<&WlBuffer>,
+    committed_wl_buffer: Option<&WlBuffer>,
+) {
+    surface_attributes.damage.clear();
+    if let Some(buffer) = rejected_buffer
+        && committed_wl_buffer != Some(buffer)
+    {
+        buffer.release();
+    }
+    // Live clients still need `wl_callback.done` on rejected or errored
+    // commits so they do not stall or leak callback object IDs.
+    schedule_frame_callbacks(
+        surface,
+        state,
+        mem::take(&mut surface_attributes.frame_callbacks),
+    );
+}
+
 #[instrument(skip(state), level = "debug")]
 pub fn commit_impl(
     surface: &WlSurface,
@@ -286,6 +380,147 @@ pub fn commit_impl(
     let was_dirty = tracked.dirty;
     let had_buffer_before = tracked.has_committed && tracked.state.buffer.is_some();
     let prev_without_buffer = connected.then(|| tracked.state.clone_without_buffer());
+
+    // Only read/validate viewport state once `ViewportCachedState` exists
+    // (created by `wp_viewport` requests after `get_viewport`): calling
+    // `ensure_viewport_valid` earlier inserts `ViewporterSurfaceState(None)`
+    // and causes Smithay's `get_viewport` to skip registering
+    // `viewport_pre_commit_hook`.
+    let viewport_state = surface_data
+        .cached_state
+        .has::<ViewportCachedState>()
+        .then(|| {
+            *surface_data
+                .cached_state
+                .get::<ViewportCachedState>()
+                .current()
+        });
+
+    let mut guard = surface_data.cached_state.get::<SurfaceAttributes>();
+    let surface_attributes = guard.current();
+
+    // A parent commit can latch uncommitted sync-child state via
+    // `commit_sync_surface_tree` without running `viewport_pre_commit_hook`.
+    // Defer `bad_size` commits before taking `surface_attributes.buffer` so
+    // Smithay's `merge_into` preserves the staged buffer, damage, and frame
+    // callbacks until the client finishes setting `dst` and commits; drop only
+    // a same-buffer alias of `tracked.committed_wl_buffer` so `merge_into` and
+    // surface cleanup cannot release the committed buffer prematurely or twice.
+    if let Some(vp) = &viewport_state
+        && vp.dst.is_none()
+        && vp
+            .src
+            .is_some_and(|src| src.size.w.fract() != 0.0 || src.size.h.fract() != 0.0)
+    {
+        if let Some(SmithayBufferAssignment::NewBuffer(buffer)) = &surface_attributes.buffer
+            && tracked.committed_wl_buffer.as_ref() == Some(buffer)
+        {
+            surface_attributes.buffer = None;
+        }
+        return Ok(false);
+    }
+
+    // TODO: make a function and dedupe with compositor.rs.
+    let incoming_buffer = surface_attributes.buffer.take();
+    debug!("buffer assignment: {:?}", &incoming_buffer);
+
+    // Because `wprsd` does not call Smithay's renderer
+    // `on_commit_buffer_handler` (Smithay's only `ensure_viewport_valid`
+    // caller), validate `out_of_buffer` directly against the current buffer
+    // scale and transform on both new-buffer and bufferless commits before
+    // mutating `tracked.state` or forwarding commits.
+    if let Some(vp) = &viewport_state {
+        let buffer_dims = match &incoming_buffer {
+            Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
+                compositor_utils::with_buffer_contents(buffer, |_, spec| (spec.width, spec.height))
+                    .ok()
+            },
+            Some(SmithayBufferAssignment::Removed) => None,
+            None => match &tracked.state.buffer {
+                Some(BufferAssignment::New(buf)) => Some((buf.metadata.width, buf.metadata.height)),
+                Some(BufferAssignment::Removed) | None => None,
+            },
+        };
+        if let Some((w, h)) = buffer_dims {
+            let logical_size = Size::<i32, BufferCoord>::from((w, h)).to_logical(
+                surface_attributes.buffer_scale,
+                surface_attributes.buffer_transform.into(),
+            );
+            if !viewporter::ensure_viewport_valid(surface_data, logical_size) {
+                return Ok(false);
+            }
+            // `wp_viewport.destroy()` eagerly clears `ViewporterSurfaceState`
+            // while only resetting `ViewportCachedState::pending()`, so a
+            // queued sync-subsurface transaction can still carry an
+            // out-of-bounds `src` while `ensure_viewport_valid` returns `true`
+            // without posting an error. Reject it cleanly for the live client.
+            if let Some(src) = vp.src
+                && !Rectangle::from_size(logical_size.to_f64()).contains_rect(src)
+            {
+                let rejected_buffer = match &incoming_buffer {
+                    Some(SmithayBufferAssignment::NewBuffer(buffer)) => Some(buffer),
+                    Some(SmithayBufferAssignment::Removed) | None => None,
+                };
+                reject_live_commit(
+                    surface,
+                    state,
+                    surface_attributes,
+                    rejected_buffer,
+                    tracked.committed_wl_buffer.as_ref(),
+                );
+                return Ok(false);
+            }
+        }
+    }
+
+    let mut has_new_buffer = false;
+    let mut buffer_removed = false;
+    match incoming_buffer {
+        Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
+            match compositor_utils::with_buffer_contents(&buffer, |data, spec| {
+                tracked
+                    .state
+                    .set_smithay_buffer(&spec, data, &mut state.compressor)
+            }) {
+                Ok(Ok(())) => {
+                    tracked.set_committed_wl_buffer(Some(buffer));
+                    has_new_buffer = true;
+                },
+                Ok(Err(err)) => {
+                    buffer.post_error(wl_shm::Error::InvalidStride, err.root_cause().to_string());
+                    surface_attributes.damage.clear();
+                    surface_attributes.frame_callbacks.clear();
+                    if tracked.committed_wl_buffer.as_ref() != Some(&buffer) {
+                        buffer.release();
+                    }
+                    return Err(err).location(loc!());
+                },
+                Err(err) => {
+                    reject_live_commit(
+                        surface,
+                        state,
+                        surface_attributes,
+                        Some(&buffer),
+                        tracked.committed_wl_buffer.as_ref(),
+                    );
+                    return Err(err).location(loc!());
+                },
+            }
+        },
+        Some(SmithayBufferAssignment::Removed) => {
+            tracked.set_committed_wl_buffer(None);
+            tracked.state.buffer = None;
+            buffer_removed = had_buffer_before;
+        },
+        None => {},
+    }
+    // Releasing the previous `wl_buffer` can flush a full client socket and
+    // synchronously emit `ClientDisconnected`; bail out before emitting
+    // `RawBuffer`/`Commit` for a dead client.
+    if is_client_disconnected(surface) {
+        return Ok(false);
+    }
+
     let surface_state = &mut tracked.state;
 
     sync_subsurface_role(
@@ -296,55 +531,13 @@ pub fn commit_impl(
 
     surface_state.z_ordered_children = surface_order;
 
-    let mut guard = surface_data.cached_state.get::<ViewportCachedState>();
-    let viewport_state = guard.current();
-
-    let mut guard = surface_data.cached_state.get::<SurfaceAttributes>();
-    let surface_attributes = guard.current();
-    let mut frame_callbacks = mem::take(&mut surface_attributes.frame_callbacks);
-
-    if !frame_callbacks.is_empty() {
-        let surface = surface.clone();
-        state
-            .lh
-            .insert_source(
-                Timer::from_duration(
-                    state
-                        .frame_interval
-                        // "The server should give some time for the client to
-                        // draw and commit after sending the frame callback
-                        // events to let it hit the next output refresh."
-                        .saturating_sub(Duration::from_millis(2)),
-                ),
-                move |_, _, state| {
-                    if !surface.is_alive() {
-                        return TimeoutAction::Drop;
-                    }
-
-                    if state.is_connected() {
-                        // We can't use into_iter() because we can't move
-                        // frame_callbacks because this is a FnMut. However, this
-                        // works because this branch will only ever be taken once.
-                        for callback in frame_callbacks.drain(..) {
-                            debug!(
-                                "Sending callback for surface {:?}: {:?}",
-                                surface.id(),
-                                callback.id()
-                            );
-                            callback.done(state.start_time.elapsed().as_millis() as u32);
-                        }
-                        TimeoutAction::Drop
-                    } else {
-                        TimeoutAction::ToDuration(state.frame_interval)
-                    }
-                },
-            )
-            .expect("timer registration should never fail");
-    }
-
     set_regions(surface_attributes, surface_state);
     set_transformation(surface_attributes, surface_state);
-    set_viewport_state(viewport_state, surface_state);
+    if let Some(viewport_state) = &viewport_state {
+        set_viewport_state(viewport_state, surface_state);
+    } else {
+        surface_state.viewport_state = None;
+    }
     set_xdg_surface_attributes(surface_data, surface_state);
 
     match &mut surface_state.role {
@@ -366,40 +559,16 @@ pub fn commit_impl(
         None => {},
     }
 
-    // TODO: make a function and dedupe with compositor.rs.
-    debug!("buffer assignment: {:?}", &surface_attributes.buffer);
-    let mut has_new_buffer = false;
-    let mut buffer_removed = false;
-    match &surface_attributes.buffer {
-        Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
-            match compositor_utils::with_buffer_contents(buffer, |data, spec| {
-                surface_state.set_smithay_buffer(&spec, data, &mut state.compressor)
-            }) {
-                Ok(Ok(())) => {},
-                Ok(Err(err)) => {
-                    buffer.post_error(wl_shm::Error::InvalidStride, err.root_cause().to_string());
-                    buffer.release();
-                    surface_attributes.buffer = None;
-                    return Err(err).location(loc!());
-                },
-                Err(err) => {
-                    surface_attributes.buffer = None;
-                    return Err(err).location(loc!());
-                },
-            }
-            has_new_buffer = true;
-        },
-        Some(SmithayBufferAssignment::Removed) => {
-            surface_state.buffer = None;
-            buffer_removed = had_buffer_before;
-        },
-        None => {},
-    }
+    schedule_frame_callbacks(
+        surface,
+        state,
+        mem::take(&mut surface_attributes.frame_callbacks),
+    );
 
     let raw_damage = mem::take(&mut surface_attributes.damage);
     let unmapped_xdg_surface = buffer_removed
         && matches!(
-            surface_state.role,
+            tracked.state.role,
             Some(Role::XdgToplevel(_) | Role::XdgPopup(_))
         );
     tracked.has_committed = true;

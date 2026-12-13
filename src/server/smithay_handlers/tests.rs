@@ -20,6 +20,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -31,6 +32,8 @@ use nix::sys::memfd;
 use nix::sys::memfd::MFdFlags;
 use nix::unistd;
 use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewport;
+use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewporter;
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_popup;
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_positioner;
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_surface;
@@ -727,6 +730,7 @@ struct FullClient {
     shm: Option<wl_shm::WlShm>,
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     seat: Option<wl_seat::WlSeat>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
     xdg_wm_base: Option<xdg_wm_base::XdgWmBase>,
     xdg_deco_mgr: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     kde_deco_mgr: Option<org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager>,
@@ -794,6 +798,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for FullClient {
                 },
                 "wl_seat" => {
                     state.seat = Some(registry.bind(name, version.min(7), qh, ()));
+                },
+                "wp_viewporter" => {
+                    state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "xdg_wm_base" => {
                     state.xdg_wm_base = Some(registry.bind(name, version.min(6), qh, ()));
@@ -936,13 +943,29 @@ impl Dispatch<xdg_popup::XdgPopup, ()> for FullClient {
     }
 }
 
-delegate_noop!(FullClient: ignore wl_buffer::WlBuffer);
+impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicUsize>> for FullClient {
+    fn event(
+        _: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        releases: &Arc<AtomicUsize>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_buffer::Event::Release) {
+            releases.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
 delegate_noop!(FullClient: ignore wl_compositor::WlCompositor);
 delegate_noop!(FullClient: ignore wl_seat::WlSeat);
 delegate_noop!(FullClient: ignore wl_shm::WlShm);
 delegate_noop!(FullClient: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(FullClient: ignore wl_subcompositor::WlSubcompositor);
 delegate_noop!(FullClient: ignore wl_subsurface::WlSubsurface);
+delegate_noop!(FullClient: ignore wp_viewporter::WpViewporter);
+delegate_noop!(FullClient: ignore wp_viewport::WpViewport);
 delegate_noop!(FullClient: ignore xdg_wm_base::XdgWmBase);
 delegate_noop!(FullClient: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(FullClient: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
@@ -971,6 +994,10 @@ impl ConnectedClient {
         self.data.seat.as_ref().unwrap()
     }
 
+    fn viewporter(&self) -> &wp_viewporter::WpViewporter {
+        self.data.viewporter.as_ref().unwrap()
+    }
+
     fn xdg_wm_base(&self) -> &xdg_wm_base::XdgWmBase {
         self.data.xdg_wm_base.as_ref().unwrap()
     }
@@ -992,24 +1019,43 @@ impl ConnectedClient {
         pos
     }
 
-    fn make_1x1_buffer(&self) -> wl_buffer::WlBuffer {
+    fn make_shm_buffer(
+        &self,
+        width: i32,
+        height: i32,
+        stride: i32,
+    ) -> (wl_buffer::WlBuffer, Arc<AtomicUsize>) {
+        let byte_len = stride * height;
         let fd = memfd::memfd_create(c"wprs-test-shm", MFdFlags::MFD_CLOEXEC).unwrap();
-        unistd::ftruncate(&fd, 4).unwrap();
+        unistd::ftruncate(&fd, i64::from(byte_len)).unwrap();
         let pool = self
             .data
             .shm
             .as_ref()
             .unwrap()
-            .create_pool(fd.as_fd(), 4, &self.qh, ());
-        let buf = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &self.qh, ());
+            .create_pool(fd.as_fd(), byte_len, &self.qh, ());
+        let releases = Arc::new(AtomicUsize::new(0));
+        let buf = pool.create_buffer(
+            0,
+            width,
+            height,
+            stride,
+            wl_shm::Format::Argb8888,
+            &self.qh,
+            Arc::clone(&releases),
+        );
         pool.destroy();
-        buf
+        (buf, releases)
+    }
+
+    fn make_1x1_buffer(&self) -> wl_buffer::WlBuffer {
+        self.make_shm_buffer(1, 1, 4).0
     }
 }
 
 struct ServerHarness {
     display: Display<WprsServerState>,
-    _event_loop: EventLoop<'static, WprsServerState>,
+    event_loop: EventLoop<'static, WprsServerState>,
     state: WprsServerState,
     rx: Receiver<SendType<Request>>,
 }
@@ -1032,7 +1078,7 @@ impl ServerHarness {
         let _ = rx.try_iter().count();
         Self {
             display,
-            _event_loop: event_loop,
+            event_loop,
             state,
             rx,
         }
@@ -2153,10 +2199,11 @@ fn test_xdg_destroy_clears_buffer_on_reused_wl_surface() {
     tl_surf.commit();
     harness.roundtrip(&mut cli);
     harness.ensure_initial_toplevel_configure(&mut cli, 0);
-    let tl_buf = cli.make_1x1_buffer();
+    let (tl_buf, tl_rel) = cli.make_shm_buffer(1, 1, 4);
     tl_surf.attach(Some(&tl_buf), 0, 0);
     tl_surf.commit();
     harness.roundtrip(&mut cli);
+    assert_eq!(tl_rel.load(Ordering::Acquire), 0);
 
     let pop_surf = cli.compositor().create_surface(&cli.qh, ());
     let pop_xdg = cli.xdg_wm_base().get_xdg_surface(&pop_surf, &cli.qh, ());
@@ -2166,10 +2213,11 @@ fn test_xdg_destroy_clears_buffer_on_reused_wl_surface() {
     pop_surf.commit();
     harness.roundtrip(&mut cli);
     harness.ensure_initial_popup_configure(&mut cli, 0);
-    let pop_buf = cli.make_1x1_buffer();
+    let (pop_buf, pop_rel) = cli.make_shm_buffer(1, 1, 4);
     pop_surf.attach(Some(&pop_buf), 0, 0);
     pop_surf.commit();
     harness.roundtrip(&mut cli);
+    assert_eq!(pop_rel.load(Ordering::Acquire), 0);
     let _ = harness.drain_send_types();
 
     let tl_id = WlSurfaceId::from_surface(
@@ -2179,12 +2227,16 @@ fn test_xdg_destroy_clears_buffer_on_reused_wl_surface() {
         WlSurfaceId::from_surface(harness.state.xdg_shell_state.popup_surfaces()[0].wl_surface());
 
     // Destroy both shell roles WITHOUT `attach(NULL)` (valid Hide() -> Show()
-    // pattern), then reuse both `wl_surface`s with bufferless initial commits.
+    // pattern): both committed `wl_buffer`s must be released immediately, and
+    // reusing both `wl_surface`s with bufferless initial commits must not
+    // replay stale pre-destroy buffers.
     pop.destroy();
     pop_xdg.destroy();
     tl.destroy();
     tl_xdg.destroy();
     harness.roundtrip(&mut cli);
+    assert_eq!(tl_rel.load(Ordering::Acquire), 1);
+    assert_eq!(pop_rel.load(Ordering::Acquire), 1);
     let _ = harness.drain_send_types();
 
     let tl_xdg2 = cli.xdg_wm_base().get_xdg_surface(&tl_surf, &cli.qh, ());
@@ -3649,4 +3701,1070 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
         )),
         "destroying uncommitted toplevel sent premature Destroyed: {destroy_uncommitted_reqs:?}"
     );
+}
+
+mod viewport_and_buffer_release_tests {
+    use smithay::utils::Logical;
+    use smithay::utils::Rectangle as SmithayRect;
+    use smithay::wayland::viewporter::ViewportCachedState;
+    use smithay_client_toolkit::reexports::client::DispatchError;
+    use smithay_client_toolkit::reexports::client::backend::protocol::ProtocolError;
+
+    use super::*;
+    use crate::serialization::wayland::ViewportState;
+    use crate::server::LockedSurfaceState;
+
+    fn expect_protocol_error(
+        harness: &mut ServerHarness,
+        cli: &mut ConnectedClient,
+    ) -> ProtocolError {
+        match cli.conn.flush() {
+            Ok(()) => {},
+            Err(WaylandError::Protocol(err)) => return err,
+            // The server may have already closed the socket after posting a
+            // protocol error; continue to read the queued `wl_display.error`.
+            Err(WaylandError::Io(_)) => {},
+        }
+        harness
+            .display
+            .dispatch_clients(&mut harness.state)
+            .unwrap();
+        harness.display.flush_clients().unwrap();
+        for _ in 0..64 {
+            if let Some(guard) = cli.conn.prepare_read() {
+                match guard.read() {
+                    Ok(_) => {},
+                    Err(WaylandError::Protocol(err)) => return err,
+                    Err(WaylandError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => {},
+                    Err(err) => {
+                        panic!("Unexpected Wayland error waiting for protocol error: {err}.")
+                    },
+                }
+            }
+            if let Err(DispatchError::Backend(WaylandError::Protocol(err))) =
+                cli.queue.dispatch_pending(&mut cli.data)
+            {
+                return err;
+            }
+            if let Some(err) = cli.conn.protocol_error() {
+                return err;
+            }
+            harness
+                .display
+                .dispatch_clients(&mut harness.state)
+                .unwrap();
+            harness.display.flush_clients().unwrap();
+        }
+        panic!("Timed out waiting for Wayland protocol error.");
+    }
+
+    fn server_surface_for(
+        state: &WprsServerState,
+        surface: &wl_surface::WlSurface,
+    ) -> (WlSurfaceId, ServerWlSurface) {
+        let protocol_id = surface.id().protocol_id();
+        let (surface_id, object_id) = state
+            .object_map
+            .iter()
+            .find_map(|(sid, oid)| {
+                (oid.protocol_id() == protocol_id).then_some((*sid, oid.clone()))
+            })
+            .expect("surface not registered in object_map");
+        let client = state.dh.get_client(object_id.clone()).unwrap();
+        let server_surface = client
+            .object_from_protocol_id(&state.dh, object_id.protocol_id())
+            .unwrap();
+        (surface_id, server_surface)
+    }
+
+    fn committed_surface_states(
+        harness: &ServerHarness,
+        surface_id: WlSurfaceId,
+    ) -> Vec<crate::serialization::wayland::SurfaceState> {
+        harness
+            .drain_requests()
+            .into_iter()
+            .filter_map(|req| match req {
+                Request::Surface(SurfaceRequest {
+                    surface,
+                    payload: SurfaceRequestPayload::Commit(st),
+                }) if surface.surface == surface_id => Some(st),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_wp_viewport_bad_size_and_out_of_buffer_wire() {
+        // 1. BadSize after an initial buffer commit (catches registering
+        // viewport_pre_commit_hook after a prior commit).
+        {
+            let mut harness = ServerHarness::new();
+            let mut cli = harness.connect_client();
+            let surface = cli.compositor().create_surface(&cli.qh, ());
+            let (buf, _) = cli.make_shm_buffer(8, 4, 32);
+            surface.attach(Some(&buf), 0, 0);
+            surface.commit();
+            harness.roundtrip(&mut cli);
+            let (surface_id, _) = server_surface_for(&harness.state, &surface);
+            let initial = committed_surface_states(&harness, surface_id);
+            assert_eq!(initial.len(), 1);
+            assert_eq!(initial[0].viewport_state, None);
+
+            let vp = cli.viewporter().get_viewport(&surface, &cli.qh, ());
+            vp.set_source(0.0, 0.0, 2.5, 2.0);
+            surface.commit();
+
+            let err = expect_protocol_error(&mut harness, &mut cli);
+            assert_eq!(err.object_interface, "wp_viewport");
+            assert_eq!(err.code, wp_viewport::Error::BadSize as u32);
+            assert!(
+                committed_surface_states(&harness, surface_id).is_empty(),
+                "BadSize commit must not be forwarded to wprsc"
+            );
+        }
+
+        // 2. OutOfBuffer on a smaller incoming NewBuffer.
+        {
+            let mut harness = ServerHarness::new();
+            let mut cli = harness.connect_client();
+            let surface = cli.compositor().create_surface(&cli.qh, ());
+            let vp = cli.viewporter().get_viewport(&surface, &cli.qh, ());
+            let (buf_large, _) = cli.make_shm_buffer(8, 4, 32);
+            vp.set_source(0.0, 0.0, 6.0, 4.0);
+            surface.attach(Some(&buf_large), 0, 0);
+            surface.commit();
+            harness.roundtrip(&mut cli);
+            let (surface_id, _) = server_surface_for(&harness.state, &surface);
+            assert_eq!(committed_surface_states(&harness, surface_id).len(), 1);
+
+            let (buf_small, _) = cli.make_shm_buffer(4, 4, 16);
+            surface.attach(Some(&buf_small), 0, 0);
+            surface.commit();
+
+            let err = expect_protocol_error(&mut harness, &mut cli);
+            assert_eq!(err.object_interface, "wp_viewport");
+            assert_eq!(err.code, wp_viewport::Error::OutOfBuffer as u32);
+            assert!(
+                committed_surface_states(&harness, surface_id).is_empty(),
+                "smaller-buffer OutOfBuffer commit must not be forwarded"
+            );
+        }
+
+        // 3. OutOfBuffer on a bufferless set_buffer_scale commit.
+        {
+            let mut harness = ServerHarness::new();
+            let mut cli = harness.connect_client();
+            let surface = cli.compositor().create_surface(&cli.qh, ());
+            let vp = cli.viewporter().get_viewport(&surface, &cli.qh, ());
+            let (buf, _) = cli.make_shm_buffer(8, 4, 32);
+            vp.set_source(0.0, 0.0, 6.0, 4.0);
+            surface.attach(Some(&buf), 0, 0);
+            surface.commit();
+            harness.roundtrip(&mut cli);
+            let (surface_id, _) = server_surface_for(&harness.state, &surface);
+            assert_eq!(committed_surface_states(&harness, surface_id).len(), 1);
+
+            surface.set_buffer_scale(2);
+            surface.commit();
+
+            let err = expect_protocol_error(&mut harness, &mut cli);
+            assert_eq!(err.object_interface, "wp_viewport");
+            assert_eq!(err.code, wp_viewport::Error::OutOfBuffer as u32);
+            assert!(
+                committed_surface_states(&harness, surface_id).is_empty(),
+                "bufferless set_buffer_scale OutOfBuffer commit must not be forwarded"
+            );
+        }
+
+        // 4. OutOfBuffer on a bufferless set_buffer_transform commit (8x4 -> 4x8).
+        {
+            let mut harness = ServerHarness::new();
+            let mut cli = harness.connect_client();
+            let surface = cli.compositor().create_surface(&cli.qh, ());
+            let vp = cli.viewporter().get_viewport(&surface, &cli.qh, ());
+            let (buf, _) = cli.make_shm_buffer(8, 4, 32);
+            vp.set_source(0.0, 0.0, 6.0, 4.0);
+            surface.attach(Some(&buf), 0, 0);
+            surface.commit();
+            harness.roundtrip(&mut cli);
+            let (surface_id, _) = server_surface_for(&harness.state, &surface);
+            assert_eq!(committed_surface_states(&harness, surface_id).len(), 1);
+
+            surface.set_buffer_transform(wl_output::Transform::_90);
+            surface.commit();
+
+            let err = expect_protocol_error(&mut harness, &mut cli);
+            assert_eq!(err.object_interface, "wp_viewport");
+            assert_eq!(err.code, wp_viewport::Error::OutOfBuffer as u32);
+            assert!(
+                committed_surface_states(&harness, surface_id).is_empty(),
+                "bufferless set_buffer_transform OutOfBuffer commit must not be forwarded"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_wp_viewport_destroy_clears_viewport_state_wire() {
+        let mut harness = ServerHarness::new();
+        let mut cli = harness.connect_client();
+        let surface = cli.compositor().create_surface(&cli.qh, ());
+        let (buf, _) = cli.make_shm_buffer(8, 8, 32);
+
+        // Without wp_viewport, ViewportCachedState is not eagerly initialized.
+        surface.attach(Some(&buf), 0, 0);
+        surface.commit();
+        harness.roundtrip(&mut cli);
+        let (surface_id, server_surface) = server_surface_for(&harness.state, &surface);
+        let commits = committed_surface_states(&harness, surface_id);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].viewport_state, None);
+        compositor::with_states(&server_surface, |data| {
+            assert!(!data.cached_state.has::<ViewportCachedState>());
+        });
+
+        // Setting source + destination forwards viewport_state.
+        let vp = cli.viewporter().get_viewport(&surface, &cli.qh, ());
+        vp.set_source(0.0, 0.0, 4.0, 4.0);
+        vp.set_destination(8, 8);
+        surface.commit();
+        harness.roundtrip(&mut cli);
+        let commits = committed_surface_states(&harness, surface_id);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(
+            commits[0].viewport_state,
+            Some(ViewportState {
+                src: Some(Rectangle {
+                    loc: Point { x: 0.0, y: 0.0 },
+                    size: Size { w: 4.0, h: 4.0 },
+                }),
+                dst: Some(Size { w: 8, h: 8 }),
+            })
+        );
+
+        // Destroying wp_viewport clears src and dst on the next commit.
+        vp.destroy();
+        surface.commit();
+        harness.roundtrip(&mut cli);
+        let commits = committed_surface_states(&harness, surface_id);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(
+            commits[0].viewport_state,
+            Some(ViewportState {
+                src: None,
+                dst: None,
+            })
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_committed_wl_buffer_release_lifecycle_wire() {
+        let mut harness = ServerHarness::new();
+        let mut cli = harness.connect_client();
+        let surface = cli.compositor().create_surface(&cli.qh, ());
+        let (buf1, rel1) = cli.make_shm_buffer(4, 4, 16);
+        let (buf2, rel2) = cli.make_shm_buffer(4, 4, 16);
+        let (buf3, rel3) = cli.make_shm_buffer(4, 4, 16);
+
+        // 1. Active buffer stays unreleased on initial commit and same-buffer
+        // re-attachment, then releases once when replaced.
+        surface.attach(Some(&buf1), 0, 0);
+        surface.commit();
+        harness.roundtrip(&mut cli);
+        assert_eq!(rel1.load(Ordering::Acquire), 0);
+
+        surface.attach(Some(&buf1), 0, 0);
+        surface.commit();
+        harness.roundtrip(&mut cli);
+        assert_eq!(rel1.load(Ordering::Acquire), 0);
+
+        surface.attach(Some(&buf2), 0, 0);
+        surface.commit();
+        harness.roundtrip(&mut cli);
+        assert_eq!(rel1.load(Ordering::Acquire), 1);
+        assert_eq!(rel2.load(Ordering::Acquire), 0);
+
+        // 2. Detach via attach(NULL) releases the committed buffer once.
+        surface.attach(None, 0, 0);
+        surface.commit();
+        harness.roundtrip(&mut cli);
+        assert_eq!(rel2.load(Ordering::Acquire), 1);
+
+        // 3. Surface destruction releases the committed buffer once.
+        surface.attach(Some(&buf3), 0, 0);
+        surface.commit();
+        harness.roundtrip(&mut cli);
+        assert_eq!(rel3.load(Ordering::Acquire), 0);
+
+        surface.destroy();
+        harness.roundtrip(&mut cli);
+        assert_eq!(rel3.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_rejected_and_errored_commits_do_not_poison_state_or_leak_buffers_wire() {
+        // 1. Invalid `wl_shm` metadata (`stride % 4 != 0`): posts
+        // `wl_shm::Error::InvalidStride` on `wl_buffer`, emits no `RawBuffer`
+        // or `Commit`, and does not poison `tracked.state` before disconnect.
+        {
+            let mut harness = ServerHarness::new();
+            let mut cli = harness.connect_client();
+            let surface = cli.compositor().create_surface(&cli.qh, ());
+            let xdg_surface = cli.xdg_wm_base().get_xdg_surface(&surface, &cli.qh, ());
+            let _toplevel = xdg_surface.get_toplevel(&cli.qh, ());
+            surface.commit();
+            harness.roundtrip(&mut cli);
+            let vp = cli.viewporter().get_viewport(&surface, &cli.qh, ());
+            let (good_buf, good_rel) = cli.make_shm_buffer(8, 8, 32);
+            vp.set_source(0.0, 0.0, 8.0, 8.0);
+            surface.attach(Some(&good_buf), 0, 0);
+            surface.commit();
+            harness.roundtrip(&mut cli);
+            let (_surface_id, server_surface) = server_surface_for(&harness.state, &surface);
+            let _ = harness.drain_send_types();
+
+            // 32x32 buffer at scale 2 has logical size 16x16 (so src=16x16
+            // passes ensure_viewport_valid), while stride = 129 satisfies
+            // Smithay's CreateBuffer (129 / 4 == 32 >= 32) but fails
+            // BufferMetadata::validate() (129 % 4 != 0) and posts
+            // `wl_shm::Error::InvalidStride`.
+            let (bad_buf, _bad_rel) = cli.make_shm_buffer(32, 32, 129);
+            let frame_done = Arc::new(AtomicBool::new(false));
+            let _cb = surface.frame(&cli.qh, Arc::clone(&frame_done));
+            vp.set_source(0.0, 0.0, 16.0, 16.0);
+            surface.set_buffer_scale(2);
+            surface.damage_buffer(0, 0, 32, 32);
+            surface.attach(Some(&bad_buf), 0, 0);
+            surface.commit();
+            cli.conn.flush().unwrap();
+            harness
+                .display
+                .dispatch_clients(&mut harness.state)
+                .unwrap();
+
+            // Before `flush_clients` runs disconnect cleanup, `tracked.state`
+            // must still hold the original 8x8 baseline and `damage` /
+            // `frame_callbacks` must be cleared.
+            compositor::with_states(&server_surface, |data| {
+                let mut guard = data.cached_state.get::<SurfaceAttributes>();
+                let attrs = guard.current();
+                assert!(attrs.buffer.is_none());
+                assert!(attrs.damage.is_empty());
+                assert!(attrs.frame_callbacks.is_empty());
+                let tracked = data
+                    .data_map
+                    .get::<LockedSurfaceState>()
+                    .unwrap()
+                    .0
+                    .lock()
+                    .unwrap();
+                assert_eq!(tracked.state.buffer_scale, 1);
+                assert_eq!(
+                    tracked.state.viewport_state,
+                    Some(ViewportState {
+                        src: Some(Rectangle {
+                            loc: Point { x: 0.0, y: 0.0 },
+                            size: Size { w: 8.0, h: 8.0 },
+                        }),
+                        dst: None,
+                    })
+                );
+            });
+            assert_eq!(good_rel.load(Ordering::Acquire), 0);
+
+            let err = expect_protocol_error(&mut harness, &mut cli);
+            assert_eq!(err.object_interface, "wl_buffer");
+            assert_eq!(err.code, wl_shm::Error::InvalidStride as u32);
+            assert_no_commit_after_disconnect(&harness);
+        }
+
+        // 2. Live-client sync-subsurface bad_size deferral (parent commit
+        // latches uncommitted child pending state via commit_sync_surface_tree
+        // without running viewport_pre_commit_hook): staged buffer, damage, and
+        // frame callbacks are preserved across the interleave and forwarded
+        // once dst is set, while re-attaching the committed buffer under
+        // bad_size does not release it prematurely or twice.
+        {
+            let mut harness = ServerHarness::new();
+            let mut cli = harness.connect_client();
+            let parent = cli.compositor().create_surface(&cli.qh, ());
+            let xdg_surface = cli.xdg_wm_base().get_xdg_surface(&parent, &cli.qh, ());
+            let _toplevel = xdg_surface.get_toplevel(&cli.qh, ());
+            parent.commit();
+            harness.roundtrip(&mut cli);
+            let child = cli.compositor().create_surface(&cli.qh, ());
+            let _sub = cli
+                .subcompositor()
+                .get_subsurface(&child, &parent, &cli.qh, ());
+
+            let child_vp = cli.viewporter().get_viewport(&child, &cli.qh, ());
+            let (parent_buf, _) = cli.make_shm_buffer(8, 8, 32);
+            let (child_buf1, child_rel1) = cli.make_shm_buffer(8, 8, 32);
+            child_vp.set_source(0.0, 0.0, 8.0, 8.0);
+            child.attach(Some(&child_buf1), 0, 0);
+            child.commit();
+            parent.attach(Some(&parent_buf), 0, 0);
+            parent.commit();
+            harness.roundtrip(&mut cli);
+            let (child_id, _) = server_surface_for(&harness.state, &child);
+            let _ = harness.drain_requests();
+
+            // Stage non-integer src without dst on sync child (no child.commit())
+            // so parent.commit() triggers commit_sync_surface_tree without
+            // viewport_pre_commit_hook.
+            let (child_buf2, child_rel2) = cli.make_shm_buffer(8, 8, 32);
+            let frame_done = Arc::new(AtomicBool::new(false));
+            let _cb = child.frame(&cli.qh, Arc::clone(&frame_done));
+            child_vp.set_source(0.0, 0.0, 4.5, 4.5);
+            child.damage_buffer(0, 0, 4, 4);
+            child.attach(Some(&child_buf2), 0, 0);
+            parent.commit();
+            harness.roundtrip(&mut cli);
+
+            assert_eq!(child_rel2.load(Ordering::Acquire), 0);
+            assert_eq!(child_rel1.load(Ordering::Acquire), 0);
+            assert!(committed_surface_states(&harness, child_id).is_empty());
+
+            // Frame callback must stay deferred while the commit is deferred.
+            harness
+                .event_loop
+                .dispatch(Some(Duration::from_millis(30)), &mut harness.state)
+                .unwrap();
+            harness.roundtrip(&mut cli);
+            assert!(!frame_done.load(Ordering::Acquire));
+
+            // Reconnect resync must still replay the original 8x8 state.
+            harness.state.handle_event(RecvType::Connected);
+            let synced = committed_surface_states(&harness, child_id);
+            assert_eq!(synced.len(), 1);
+            assert_eq!(
+                synced[0].viewport_state,
+                Some(ViewportState {
+                    src: Some(Rectangle {
+                        loc: Point { x: 0.0, y: 0.0 },
+                        size: Size { w: 8.0, h: 8.0 },
+                    }),
+                    dst: None,
+                })
+            );
+
+            // Completing the viewport with set_destination + commit forwards
+            // the preserved buffer, damage, and frame callback.
+            child_vp.set_destination(9, 9);
+            child.commit();
+            parent.commit();
+            harness.roundtrip(&mut cli);
+
+            assert_eq!(child_rel1.load(Ordering::Acquire), 1);
+            assert_eq!(child_rel2.load(Ordering::Acquire), 0);
+            let msgs: Vec<SendType<Request>> = harness.rx.try_iter().collect();
+            let raw_buffers = msgs
+                .iter()
+                .filter(|msg| matches!(msg, SendType::RawBuffer(_)))
+                .count();
+            assert_eq!(raw_buffers, 1);
+            let child_commits: Vec<crate::serialization::wayland::SurfaceState> = msgs
+                .into_iter()
+                .filter_map(|msg| match msg {
+                    SendType::Object(Request::Surface(SurfaceRequest {
+                        surface,
+                        payload: SurfaceRequestPayload::Commit(st),
+                    })) if surface.surface == child_id => Some(st),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(child_commits.len(), 1);
+            assert_eq!(
+                child_commits[0].viewport_state,
+                Some(ViewportState {
+                    src: Some(Rectangle {
+                        loc: Point { x: 0.0, y: 0.0 },
+                        size: Size { w: 4.5, h: 4.5 },
+                    }),
+                    dst: Some(Size { w: 9, h: 9 }),
+                })
+            );
+            assert_eq!(
+                child_commits[0].damage,
+                Some(vec![Rectangle {
+                    loc: Point { x: 0, y: 0 },
+                    size: Size { w: 4, h: 4 },
+                }])
+            );
+
+            harness
+                .event_loop
+                .dispatch(Some(Duration::from_millis(30)), &mut harness.state)
+                .unwrap();
+            harness.roundtrip(&mut cli);
+            assert!(frame_done.load(Ordering::Acquire));
+
+            // Re-attaching the committed buffer under bad_size must not release
+            // it prematurely when a subsequent buffer is staged via merge_into,
+            // nor double-release it once that replacement commits.
+            let (child_buf3, child_rel3) = cli.make_shm_buffer(8, 8, 32);
+            child_vp.set_destination(-1, -1);
+            child.attach(Some(&child_buf2), 0, 0);
+            parent.commit();
+            harness.roundtrip(&mut cli);
+            assert_eq!(child_rel2.load(Ordering::Acquire), 0);
+            assert!(committed_surface_states(&harness, child_id).is_empty());
+
+            child.attach(Some(&child_buf3), 0, 0);
+            parent.commit();
+            harness.roundtrip(&mut cli);
+            assert_eq!(child_rel2.load(Ordering::Acquire), 0);
+            assert_eq!(child_rel3.load(Ordering::Acquire), 0);
+
+            child_vp.set_destination(9, 9);
+            child.commit();
+            parent.commit();
+            harness.roundtrip(&mut cli);
+            assert_eq!(child_rel2.load(Ordering::Acquire), 1);
+            assert_eq!(child_rel3.load(Ordering::Acquire), 0);
+
+            // Re-attaching the committed buffer under bad_size followed by
+            // surface destruction must release it exactly once.
+            child_vp.set_destination(-1, -1);
+            child.attach(Some(&child_buf3), 0, 0);
+            parent.commit();
+            harness.roundtrip(&mut cli);
+            assert_eq!(child_rel3.load(Ordering::Acquire), 0);
+
+            child.destroy();
+            harness.roundtrip(&mut cli);
+            assert_eq!(child_rel3.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_wp_viewport_destroy_cached_sync_out_of_buffer_rejected_wire() {
+        let mut harness = ServerHarness::new();
+        let mut cli = harness.connect_client();
+        let root = cli.compositor().create_surface(&cli.qh, ());
+        let xdg_surface = cli.xdg_wm_base().get_xdg_surface(&root, &cli.qh, ());
+        let _toplevel = xdg_surface.get_toplevel(&cli.qh, ());
+        root.commit();
+        harness.roundtrip(&mut cli);
+
+        let parent = cli.compositor().create_surface(&cli.qh, ());
+        let _parent_sub = cli
+            .subcompositor()
+            .get_subsurface(&parent, &root, &cli.qh, ());
+        let child = cli.compositor().create_surface(&cli.qh, ());
+        let child_sub = cli
+            .subcompositor()
+            .get_subsurface(&child, &parent, &cli.qh, ());
+
+        let child_vp = cli.viewporter().get_viewport(&child, &cli.qh, ());
+        let (root_buf, _) = cli.make_shm_buffer(8, 8, 32);
+        let (parent_buf, _) = cli.make_shm_buffer(8, 8, 32);
+        let (child_buf1, child_rel1) = cli.make_shm_buffer(8, 8, 32);
+        child_vp.set_source(0.0, 0.0, 8.0, 8.0);
+        child.attach(Some(&child_buf1), 0, 0);
+        child.commit();
+        parent.attach(Some(&parent_buf), 0, 0);
+        parent.commit();
+        root.attach(Some(&root_buf), 0, 0);
+        root.commit();
+        harness.roundtrip(&mut cli);
+        let (child_id, server_child) = server_surface_for(&harness.state, &child);
+        assert_eq!(committed_surface_states(&harness, child_id).len(), 1);
+        assert_eq!(child_rel1.load(Ordering::Acquire), 0);
+
+        // Queue a cached sync-subsurface commit with an integer-sized
+        // out-of-bounds `src` (passes `viewport_pre_commit_hook`), merge it
+        // into `parent`'s pending transaction, then destroy `wp_viewport`
+        // (clearing `ViewporterSurfaceState` eagerly) and `wl_subsurface`
+        // (detaching `child` so `root.commit()` applies the queued transaction
+        // without committing `child`'s reset pending viewport).
+        let (child_buf2, child_rel2) = cli.make_shm_buffer(4, 4, 16);
+        let frame_done = Arc::new(AtomicBool::new(false));
+        let _cb = child.frame(&cli.qh, Arc::clone(&frame_done));
+        child_vp.set_source(0.0, 0.0, 6.0, 6.0);
+        child.set_buffer_scale(2);
+        child.damage_buffer(0, 0, 4, 4);
+        child.attach(Some(&child_buf2), 0, 0);
+        child.commit();
+        parent.commit();
+        child_vp.destroy();
+        child_sub.destroy();
+        root.commit();
+        harness.roundtrip(&mut cli);
+
+        let msgs: Vec<SendType<Request>> = harness.rx.try_iter().collect();
+        assert!(
+            !msgs.iter().any(|msg| matches!(msg, SendType::RawBuffer(_))),
+            "out-of-buffer cached commit after wp_viewport.destroy must not emit RawBuffer: {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|msg| matches!(
+                msg,
+                SendType::Object(Request::Surface(SurfaceRequest {
+                    surface,
+                    payload: SurfaceRequestPayload::Commit(_),
+                })) if surface.surface == child_id
+            )),
+            "out-of-buffer cached commit after wp_viewport.destroy must not be forwarded: {msgs:?}"
+        );
+        assert_eq!(child_rel2.load(Ordering::Acquire), 1);
+        assert_eq!(child_rel1.load(Ordering::Acquire), 0);
+
+        harness
+            .event_loop
+            .dispatch(Some(Duration::from_millis(30)), &mut harness.state)
+            .unwrap();
+        harness.roundtrip(&mut cli);
+        assert!(frame_done.load(Ordering::Acquire));
+        compositor::with_states(&server_child, |data| {
+            let mut guard = data.cached_state.get::<SurfaceAttributes>();
+            let attrs = guard.current();
+            assert!(attrs.damage.is_empty());
+            assert!(attrs.frame_callbacks.is_empty());
+        });
+
+        // Re-attach `child` without committing so reconnect resync walks it and
+        // verifies `tracked.state` still holds the original 8x8 baseline state.
+        let child_sub2 = cli
+            .subcompositor()
+            .get_subsurface(&child, &parent, &cli.qh, ());
+        harness.roundtrip(&mut cli);
+        let _ = harness.drain_requests();
+        harness.state.handle_event(RecvType::Connected);
+        let synced = committed_surface_states(&harness, child_id);
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].buffer_scale, 1);
+        assert_eq!(
+            synced[0].viewport_state,
+            Some(ViewportState {
+                src: Some(Rectangle {
+                    loc: Point { x: 0.0, y: 0.0 },
+                    size: Size { w: 8.0, h: 8.0 },
+                }),
+                dst: None,
+            })
+        );
+
+        // Re-attaching the already-committed buffer on the same destroyed-
+        // viewport OutOfBuffer path must reject without releasing it.
+        let child_vp2 = cli.viewporter().get_viewport(&child, &cli.qh, ());
+        child_vp2.set_source(0.0, 0.0, 10.0, 10.0);
+        child.attach(Some(&child_buf1), 0, 0);
+        child.commit();
+        parent.commit();
+        child_vp2.destroy();
+        child_sub2.destroy();
+        root.commit();
+        harness.roundtrip(&mut cli);
+        assert!(committed_surface_states(&harness, child_id).is_empty());
+        assert_eq!(child_rel1.load(Ordering::Acquire), 0);
+
+        // Exact boundary (`src == logical_size`) on the same destroyed-viewport
+        // path must still be accepted and forwarded.
+        let child_sub3 = cli
+            .subcompositor()
+            .get_subsurface(&child, &parent, &cli.qh, ());
+        let child_vp3 = cli.viewporter().get_viewport(&child, &cli.qh, ());
+        let (child_buf3, child_rel3) = cli.make_shm_buffer(4, 4, 16);
+        child_vp3.set_source(0.0, 0.0, 4.0, 4.0);
+        child.set_buffer_scale(1);
+        child.attach(Some(&child_buf3), 0, 0);
+        child.commit();
+        parent.commit();
+        child_vp3.destroy();
+        child_sub3.destroy();
+        root.commit();
+        harness.roundtrip(&mut cli);
+        let boundary_commits = committed_surface_states(&harness, child_id);
+        assert_eq!(boundary_commits.len(), 1);
+        assert_eq!(
+            boundary_commits[0].viewport_state,
+            Some(ViewportState {
+                src: Some(Rectangle {
+                    loc: Point { x: 0.0, y: 0.0 },
+                    size: Size { w: 4.0, h: 4.0 },
+                }),
+                dst: None,
+            })
+        );
+        assert_eq!(child_rel1.load(Ordering::Acquire), 1);
+        assert_eq!(child_rel3.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_rejected_parent_commit_restores_dirty_sync_subsurface_wire() {
+        let mut harness = ServerHarness::new();
+        let mut cli = harness.connect_client();
+        let parent = cli.compositor().create_surface(&cli.qh, ());
+        let child = cli.compositor().create_surface(&cli.qh, ());
+        let _sub = cli
+            .subcompositor()
+            .get_subsurface(&child, &parent, &cli.qh, ());
+        // Attach a `wp_viewport` before the baseline commit so
+        // `ViewportCachedState` already exists on `parent` and a later reset to
+        // `ViewportCachedState::default()` does not bypass deduplication via a
+        // `None -> Some(default)` viewport diff.
+        let _parent_vp = cli.viewporter().get_viewport(&parent, &cli.qh, ());
+
+        let (parent_buf, _) = cli.make_shm_buffer(8, 8, 32);
+        let (child_buf1, _) = cli.make_shm_buffer(4, 4, 16);
+        child.attach(Some(&child_buf1), 0, 0);
+        child.commit();
+        parent.attach(Some(&parent_buf), 0, 0);
+        parent.commit();
+        harness.roundtrip(&mut cli);
+        let (parent_id, server_parent) = server_surface_for(&harness.state, &parent);
+        let (child_id, _) = server_surface_for(&harness.state, &child);
+        let _ = harness.drain_requests();
+
+        // Mark both `child_id` and `parent_id` dirty in `sync_tree` (modeling a
+        // dirty synchronized subsurface with a dirty sync child that flipped to
+        // desync right before a rejected commit).
+        let sync_tree = &mut harness.state.session.as_mut().unwrap().sync_tree;
+        sync_tree.mark_dirty_sync(parent_id);
+        sync_tree.mark_dirty_sync(child_id);
+
+        // Stage a bad_size ViewportCachedState on parent and invoke commit()
+        // directly so commit_impl returns Ok(false) without killing the client.
+        compositor::with_states(&server_parent, |data| {
+            let mut vp = data.cached_state.get::<ViewportCachedState>();
+            *vp.current() = ViewportCachedState {
+                src: Some(SmithayRect::<f64, Logical>::new(
+                    (0.0, 0.0).into(),
+                    (4.5, 4.5).into(),
+                )),
+                dst: None,
+            };
+        });
+        commit(&server_parent, &mut harness.state).unwrap();
+
+        let sync_tree = &harness.state.session.as_ref().unwrap().sync_tree;
+        assert!(
+            sync_tree.is_dirty_sync(child_id),
+            "rejected parent commit must restore drained dirty sync-subsurface marks"
+        );
+        assert!(
+            sync_tree.is_dirty_sync(parent_id),
+            "rejected desync commit must not clear its own dirty_sync mark"
+        );
+
+        // Clearing the invalid viewport and issuing a bufferless parent commit
+        // must flush the restored dirty child (and clear both marks) instead of
+        // deduplicating away.
+        compositor::with_states(&server_parent, |data| {
+            let mut vp = data.cached_state.get::<ViewportCachedState>();
+            *vp.current() = ViewportCachedState::default();
+        });
+        let _ = harness.drain_requests();
+        parent.commit();
+        harness.roundtrip(&mut cli);
+        assert_eq!(
+            committed_surface_states(&harness, parent_id).len(),
+            1,
+            "subsequent bufferless parent commit must flush restored dirty sync child"
+        );
+        let sync_tree = &harness.state.session.as_ref().unwrap().sync_tree;
+        assert!(!sync_tree.is_dirty_sync(child_id));
+        assert!(!sync_tree.is_dirty_sync(parent_id));
+
+        // A second identical bufferless parent commit now deduplicates away,
+        // confirming the prior commit fired strictly because of `children_dirty`.
+        parent.commit();
+        harness.roundtrip(&mut cli);
+        assert!(
+            committed_surface_states(&harness, parent_id).is_empty(),
+            "bufferless parent commit with no dirty children must deduplicate away"
+        );
+    }
+
+    fn assert_no_commit_after_disconnect(harness: &ServerHarness) {
+        let msgs: Vec<SendType<Request>> = harness.rx.try_iter().collect();
+        let disconnect_indices: Vec<usize> = msgs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, msg)| {
+                matches!(msg, SendType::Object(Request::ClientDisconnected(_))).then_some(idx)
+            })
+            .collect();
+        assert_eq!(
+            disconnect_indices.len(),
+            1,
+            "expected exactly one ClientDisconnected, got {msgs:?}"
+        );
+        let trailing = &msgs[disconnect_indices[0] + 1..];
+        assert!(
+            !trailing.iter().any(|msg| matches!(
+                msg,
+                SendType::RawBuffer(_)
+                    | SendType::Object(Request::Surface(SurfaceRequest {
+                        payload: SurfaceRequestPayload::Commit(_),
+                        ..
+                    }))
+            )),
+            "unexpected RawBuffer or Commit emitted after ClientDisconnected: {trailing:?}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_multi_surface_viewport_error_emits_no_commit_after_disconnect_wire() {
+        // 1. Synchronized child OutOfBuffer during parent commit must not emit
+        // RawBuffer or Commit for the parent after ClientDisconnected.
+        {
+            let mut harness = ServerHarness::new();
+            let mut cli = harness.connect_client();
+            let parent = cli.compositor().create_surface(&cli.qh, ());
+            let child = cli.compositor().create_surface(&cli.qh, ());
+            let _sub = cli
+                .subcompositor()
+                .get_subsurface(&child, &parent, &cli.qh, ());
+
+            let child_vp = cli.viewporter().get_viewport(&child, &cli.qh, ());
+            let (parent_buf1, _) = cli.make_shm_buffer(8, 8, 32);
+            let (child_buf1, _) = cli.make_shm_buffer(8, 4, 32);
+            child_vp.set_source(0.0, 0.0, 6.0, 4.0);
+            child.attach(Some(&child_buf1), 0, 0);
+            child.commit();
+            parent.attach(Some(&parent_buf1), 0, 0);
+            parent.commit();
+            harness.roundtrip(&mut cli);
+            let _ = harness.rx.try_iter().count();
+
+            // Bufferless scale=2 on 8x4 yields logical 4x2 (< src 6x4), passing
+            // viewport_pre_commit_hook and firing OutOfBuffer in child's commit
+            // before Transaction::apply runs parent's commit.
+            child.set_buffer_scale(2);
+            child.commit();
+            let (parent_buf2, _) = cli.make_shm_buffer(8, 8, 32);
+            parent.attach(Some(&parent_buf2), 0, 0);
+            parent.commit();
+
+            let err = expect_protocol_error(&mut harness, &mut cli);
+            assert_eq!(err.object_interface, "wp_viewport");
+            assert_eq!(err.code, wp_viewport::Error::OutOfBuffer as u32);
+            assert_no_commit_after_disconnect(&harness);
+        }
+
+        // 2. Parent BadSize in viewport_pre_commit_hook with a pending valid
+        // sync child commit must not emit RawBuffer or Commit for the child
+        // after ClientDisconnected.
+        {
+            let mut harness = ServerHarness::new();
+            let mut cli = harness.connect_client();
+            let parent = cli.compositor().create_surface(&cli.qh, ());
+            let child = cli.compositor().create_surface(&cli.qh, ());
+            let _sub = cli
+                .subcompositor()
+                .get_subsurface(&child, &parent, &cli.qh, ());
+
+            let (parent_buf1, _) = cli.make_shm_buffer(8, 8, 32);
+            let (child_buf1, _) = cli.make_shm_buffer(8, 8, 32);
+            child.attach(Some(&child_buf1), 0, 0);
+            child.commit();
+            parent.attach(Some(&parent_buf1), 0, 0);
+            parent.commit();
+            harness.roundtrip(&mut cli);
+            let _ = harness.rx.try_iter().count();
+
+            let (child_buf2, _) = cli.make_shm_buffer(8, 8, 32);
+            child.attach(Some(&child_buf2), 0, 0);
+            child.commit();
+
+            let parent_vp = cli.viewporter().get_viewport(&parent, &cli.qh, ());
+            let (parent_buf2, _) = cli.make_shm_buffer(8, 8, 32);
+            parent_vp.set_source(0.0, 0.0, 4.5, 4.5);
+            parent.attach(Some(&parent_buf2), 0, 0);
+            parent.commit();
+
+            let err = expect_protocol_error(&mut harness, &mut cli);
+            assert_eq!(err.object_interface, "wp_viewport");
+            assert_eq!(err.code, wp_viewport::Error::BadSize as u32);
+            assert_no_commit_after_disconnect(&harness);
+        }
+    }
+
+    /// Queues 4092 outbound bytes on the server's 4 KiB `BufferedSocket`
+    /// without flushing so the next 8-byte `wl_buffer.release` flushes against
+    /// a closed client socket and synchronously emits `ClientDisconnected`
+    /// inside `commit_impl`.
+    fn queue_outbound_buffer_near_limit(cli: &ConnectedClient) {
+        // Each `wl_display.sync` queues `wl_callback.done` (12 B) +
+        // `wl_display.delete_id` (12 B) = 24 B; 170 syncs = 4080 B.
+        for _ in 0..170 {
+            let _ = cli
+                .conn
+                .display()
+                .sync(&cli.qh, Arc::new(AtomicBool::new(false)));
+        }
+        // Destroying a throwaway surface queues one `wl_display.delete_id`
+        // (12 B), bringing the server outbound buffer to 4092 / 4096 bytes.
+        let filler = cli.compositor().create_surface(&cli.qh, ());
+        filler.destroy();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_buffer_release_disconnect_emits_no_commit_after_disconnect_wire() {
+        for replace_with_new_buffer in [true, false] {
+            let mut harness = ServerHarness::new();
+            let mut cli = harness.connect_client();
+            let surface = cli.compositor().create_surface(&cli.qh, ());
+            let (buf1, _) = cli.make_shm_buffer(4, 4, 16);
+            let buf2 = replace_with_new_buffer.then(|| cli.make_shm_buffer(4, 4, 16).0);
+
+            surface.attach(Some(&buf1), 0, 0);
+            surface.commit();
+            harness.roundtrip(&mut cli);
+            let _ = harness.rx.try_iter().count();
+
+            queue_outbound_buffer_near_limit(&cli);
+            surface.attach(buf2.as_ref(), 0, 0);
+            surface.commit();
+            cli.conn.flush().unwrap();
+            drop(cli);
+
+            harness
+                .display
+                .dispatch_clients(&mut harness.state)
+                .unwrap();
+
+            let msgs: Vec<SendType<Request>> = harness.rx.try_iter().collect();
+            let disconnect_count = msgs
+                .iter()
+                .filter(|msg| matches!(msg, SendType::Object(Request::ClientDisconnected(_))))
+                .count();
+            assert_eq!(
+                disconnect_count, 1,
+                "expected exactly one ClientDisconnected (replace={replace_with_new_buffer}), got {msgs:?}"
+            );
+            assert!(
+                !msgs.iter().any(|msg| matches!(
+                    msg,
+                    SendType::RawBuffer(_)
+                        | SendType::Object(Request::Surface(SurfaceRequest {
+                            payload: SurfaceRequestPayload::Commit(_),
+                            ..
+                        }))
+                )),
+                "unexpected RawBuffer or Commit emitted when wl_buffer.release disconnected client (replace={replace_with_new_buffer}): {msgs:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_client_state_disconnected_deduplicates_event() {
+        let harness = ServerHarness::new();
+        let (srv, _cli) = UnixStream::pair().unwrap();
+        let client = harness
+            .display
+            .handle()
+            .insert_client(
+                srv,
+                Arc::new(ClientState::new(
+                    harness.state.serializer.writer().into_inner(),
+                )),
+            )
+            .unwrap();
+        let client_state = client.get_data::<ClientState>().unwrap();
+        assert!(!client_state.is_disconnected());
+
+        client_state.disconnected(client.id(), DisconnectReason::ConnectionClosed);
+        assert!(client_state.is_disconnected());
+        client_state.disconnected(client.id(), DisconnectReason::ConnectionClosed);
+
+        let disconnected: Vec<WireClientId> = harness
+            .drain_requests()
+            .into_iter()
+            .filter_map(|req| match req {
+                Request::ClientDisconnected(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(disconnected, vec![client_state.id()]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_sync_surface_tree_skips_disconnected_client() {
+        let mut harness = ServerHarness::new();
+        let mut live_cli = harness.connect_client();
+        let mut dead_cli = harness.connect_client();
+
+        let live_surf = live_cli.compositor().create_surface(&live_cli.qh, ());
+        let live_xdg = live_cli
+            .xdg_wm_base()
+            .get_xdg_surface(&live_surf, &live_cli.qh, ());
+        let _live_tl = live_xdg.get_toplevel(&live_cli.qh, ());
+        live_surf.commit();
+        harness.roundtrip(&mut live_cli);
+        harness.ensure_initial_toplevel_configure(&mut live_cli, 0);
+        let live_buf = live_cli.make_1x1_buffer();
+        live_surf.attach(Some(&live_buf), 0, 0);
+        live_surf.commit();
+        harness.roundtrip(&mut live_cli);
+
+        let dead_surf = dead_cli.compositor().create_surface(&dead_cli.qh, ());
+        let dead_xdg = dead_cli
+            .xdg_wm_base()
+            .get_xdg_surface(&dead_surf, &dead_cli.qh, ());
+        let _dead_tl = dead_xdg.get_toplevel(&dead_cli.qh, ());
+        dead_surf.commit();
+        harness.roundtrip(&mut dead_cli);
+        harness.ensure_initial_toplevel_configure(&mut dead_cli, 1);
+        let dead_buf = dead_cli.make_1x1_buffer();
+        dead_surf.attach(Some(&dead_buf), 0, 0);
+        dead_surf.commit();
+        harness.roundtrip(&mut dead_cli);
+
+        let live_server_surface = harness.state.xdg_shell_state.toplevel_surfaces()[0]
+            .wl_surface()
+            .clone();
+        let dead_server_surface = harness.state.xdg_shell_state.toplevel_surfaces()[1]
+            .wl_surface()
+            .clone();
+        let live_id = WlSurfaceId::from_surface(&live_server_surface);
+        let dead_id = WlSurfaceId::from_surface(&dead_server_surface);
+
+        // Simulate `ClientState::disconnected` firing during an out-of-dispatch
+        // `flush_clients()` before `wayland-backend` cleans up resources, so
+        // `dead_server_surface.is_alive()` is still true when reconnect runs.
+        let dead_client = dead_server_surface.client().unwrap();
+        dead_client
+            .get_data::<ClientState>()
+            .unwrap()
+            .disconnected(dead_client.id(), DisconnectReason::ConnectionClosed);
+        assert!(dead_server_surface.is_alive());
+        assert!(is_client_disconnected(&dead_server_surface));
+        let _ = harness.drain_send_types();
+
+        harness.state.handle_event(RecvType::Connected);
+        let synced = harness.drain_send_types();
+        let raw_buffers = synced
+            .iter()
+            .filter(|msg| matches!(msg, SendType::RawBuffer(_)))
+            .count();
+        assert_eq!(
+            raw_buffers, 1,
+            "reconnect sync must send RawBuffer only for live client: {synced:?}"
+        );
+        let committed_ids: Vec<WlSurfaceId> = synced
+            .into_iter()
+            .filter_map(|msg| match msg {
+                SendType::Object(Request::Surface(SurfaceRequest {
+                    surface,
+                    payload: SurfaceRequestPayload::Commit(_),
+                })) => Some(surface.surface),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(committed_ids, vec![live_id]);
+        assert_ne!(dead_id, live_id);
+    }
 }

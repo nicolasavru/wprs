@@ -95,6 +95,7 @@ use crate::server::proto_conv::WlSurfaceIdExt;
 use crate::server::smithay_handlers::DndGrab;
 use crate::server::smithay_handlers::RemoteDndSource;
 use crate::server::smithay_handlers::get_surface_z_order;
+use crate::server::smithay_handlers::is_client_disconnected;
 use crate::server::smithay_handlers::sync_subsurface_role;
 
 enum UnknownSurfaceErr {
@@ -702,7 +703,7 @@ impl WprsServerState {
             },
         );
         for surface in &surfaces {
-            if !surface.is_alive() {
+            if !surface.is_alive() || is_client_disconnected(surface) {
                 continue;
             }
             // Skip uncommitted surfaces before querying `get_parent` or

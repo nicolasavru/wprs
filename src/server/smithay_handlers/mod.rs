@@ -21,6 +21,9 @@ mod surface;
 mod tests;
 mod xdg_shell;
 
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+
 use crossbeam_channel::Sender;
 pub(crate) use data_device::DndGrab;
 pub(crate) use data_device::RemoteDndSource;
@@ -38,6 +41,7 @@ pub use surface::commit;
 pub use surface::commit_impl;
 pub use surface::get_child_positions;
 pub(crate) use surface::get_surface_z_order;
+pub(crate) use surface::is_client_disconnected;
 pub use surface::set_regions;
 pub use surface::set_transformation;
 pub use surface::set_viewport_state;
@@ -56,6 +60,7 @@ pub struct ClientState {
     id: serialization::ClientId,
     compositor_state: CompositorClientState,
     pub writer: DiscardingSender<Sender<SendType<Request>>>,
+    disconnected: AtomicBool,
 }
 
 impl ClientState {
@@ -64,11 +69,16 @@ impl ClientState {
             id: serialization::ClientId::next(),
             compositor_state: CompositorClientState::default(),
             writer,
+            disconnected: AtomicBool::new(false),
         }
     }
 
     pub fn id(&self) -> serialization::ClientId {
         self.id
+    }
+
+    pub(crate) fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
     }
 }
 
@@ -78,6 +88,9 @@ impl ClientData for ClientState {
 
     #[instrument(skip(self), fields(id = self.id.0), level = "debug")]
     fn disconnected(&self, client_id: BackendClientId, reason: DisconnectReason) {
+        if self.disconnected.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.writer
             .send(SendType::Object(Request::ClientDisconnected(self.id)))
             // This should be infallible, writer is an InfallibleWriter,

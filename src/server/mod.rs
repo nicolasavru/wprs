@@ -32,6 +32,7 @@ use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
@@ -80,6 +81,20 @@ pub(crate) struct TrackedSurfaceState {
     /// awaiting a bufferless remap commit) that must not be deduplicated away
     /// on the next bufferless commit.
     pub(crate) dirty: bool,
+    /// Latest committed `wl_shm` `WlBuffer`, released when replaced, detached,
+    /// its shell role is destroyed, or the surface is destroyed.
+    pub(crate) committed_wl_buffer: Option<WlBuffer>,
+}
+
+impl TrackedSurfaceState {
+    pub(crate) fn set_committed_wl_buffer(&mut self, next: Option<WlBuffer>) {
+        if self.committed_wl_buffer.as_ref() == next.as_ref() {
+            return;
+        }
+        if let Some(prev) = mem::replace(&mut self.committed_wl_buffer, next) {
+            prev.release();
+        }
+    }
 }
 
 struct LockedSurfaceState(Mutex<TrackedSurfaceState>);
@@ -162,14 +177,15 @@ impl ClientSession {
 
 fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface) {
     compositor::with_states(surface, |surface_data| {
-        let surface_state = &surface_data
+        let mut tracked = surface_data
             .data_map
             .get::<LockedSurfaceState>()
             .unwrap()
             .0
             .lock()
-            .unwrap()
-            .state;
+            .unwrap();
+        tracked.set_committed_wl_buffer(None);
+        let surface_state = &tracked.state;
 
         let writer = state.serializer.writer();
 
@@ -335,6 +351,7 @@ impl WprsServerState {
                     state: initial_state,
                     has_committed: false,
                     dirty: true,
+                    committed_wl_buffer: None,
                 }))
             })
         });
