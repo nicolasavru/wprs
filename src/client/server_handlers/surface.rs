@@ -26,6 +26,7 @@ use crate::client::WprsClientState;
 use crate::client::proto_conv::IntoSctk;
 use crate::client::subsurface;
 use crate::client::subsurface::RemoteSubSurface;
+use crate::client::xdg_shell;
 use crate::fallible_entry::FallibleEntryExt;
 use crate::prelude::*;
 use crate::serialization::ClientId;
@@ -217,12 +218,33 @@ impl WprsClientState {
         Ok(())
     }
 
-    #[instrument(skip(self), level = "debug")]
-    pub(super) fn handle_surface_destroy(&mut self, surface: ClientSurface) {
+    fn handle_surface_destroy_single(&mut self, surface: ClientSurface) {
         self.object_bimap.remove_by_left(&surface);
         if let Some(client) = self.remote_display.clients.get_mut(&surface.client) {
             subsurface::destroy_surface(surface.surface, &mut client.surfaces);
         }
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(super) fn handle_surface_destroy(&mut self, surface: ClientSurface) {
+        // Tear down any descendant `xdg_popup`s deepest-first before destroying
+        // their parent toplevel/popup so the host compositor never observes
+        // `xdg_wm_base::Error::NotTheTopmostPopup` or orphaned child popups.
+        let descendant_popups = self
+            .remote_display
+            .clients
+            .get(&surface.client)
+            .map(|client| {
+                xdg_shell::collect_descendant_popups_lifo(&client.surfaces, surface.surface)
+            })
+            .unwrap_or_default();
+        for popup_id in descendant_popups {
+            self.handle_surface_destroy_single(ClientSurface {
+                client: surface.client,
+                surface: popup_id,
+            });
+        }
+        self.handle_surface_destroy_single(surface);
     }
 
     #[instrument(skip(self), level = "debug")]

@@ -386,6 +386,7 @@ impl RemoteXdgToplevel {
 #[derive(Debug)]
 pub struct RemoteXdgPopup {
     pub local_popup: popup::Popup,
+    pub(crate) parent: WlSurfaceId,
     pub configured: bool,
     window_geometry: WindowGeometryTracker,
     pub positioner: XdgPositioner,
@@ -485,6 +486,7 @@ impl RemoteXdgPopup {
 
         let new_popup = Self {
             local_popup,
+            parent: popup_state.parent_surface_id,
             configured: false,
             window_geometry: WindowGeometryTracker::default(),
             positioner: popup_state.positioner,
@@ -547,4 +549,69 @@ impl RemoteXdgPopup {
         let surface = surfaces.get_mut(&surface_id).location(loc!())?;
         Self::update(surface_state, surface, xdg_shell_state)
     }
+}
+
+/// Returns the nesting depth of `id` in its `xdg_popup` parent chain (`0` if
+/// `id` is not an `xdg_popup`), bounded by `surfaces.len()` to guard against
+/// malformed cyclic graphs.
+pub(crate) fn popup_depth(
+    surfaces: &HashMap<WlSurfaceId, RemoteSurface>,
+    id: WlSurfaceId,
+) -> usize {
+    let max_depth = surfaces.len();
+    let mut depth = 0usize;
+    let mut cur = id;
+    while depth < max_depth {
+        let Some(Role::XdgPopup(popup)) = surfaces.get(&cur).and_then(|s| s.role.as_ref()) else {
+            break;
+        };
+        depth += 1;
+        cur = popup.parent;
+    }
+    depth
+}
+
+fn popup_reaches_ancestor(
+    surfaces: &HashMap<WlSurfaceId, RemoteSurface>,
+    popup_id: WlSurfaceId,
+    ancestor: WlSurfaceId,
+) -> bool {
+    let max_depth = surfaces.len();
+    let mut cur = popup_id;
+    for _ in 0..max_depth {
+        let Some(Role::XdgPopup(popup)) = surfaces.get(&cur).and_then(|s| s.role.as_ref()) else {
+            return false;
+        };
+        if popup.parent == ancestor {
+            return true;
+        }
+        cur = popup.parent;
+    }
+    false
+}
+
+/// Collects all live `xdg_popup` descendants of `root` in strict deepest-first
+/// LIFO teardown order so destroying `root` never violates
+/// `xdg_wm_base::Error::NotTheTopmostPopup` or leaves orphaned child popups.
+///
+/// Tie-breaks equal-depth sibling popups by descending `WlSurfaceId` (LIFO for
+/// monotonic IDs). Never includes `root` itself.
+pub(crate) fn collect_descendant_popups_lifo(
+    surfaces: &HashMap<WlSurfaceId, RemoteSurface>,
+    root: WlSurfaceId,
+) -> Vec<WlSurfaceId> {
+    let mut descendants: Vec<(usize, WlSurfaceId)> = surfaces
+        .iter()
+        .filter_map(|(&id, surface)| {
+            if id == root {
+                return None;
+            }
+            if !matches!(surface.role, Some(Role::XdgPopup(_))) {
+                return None;
+            }
+            popup_reaches_ancestor(surfaces, id, root).then(|| (popup_depth(surfaces, id), id))
+        })
+        .collect();
+    descendants.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.0.cmp(&a.1.0)));
+    descendants.into_iter().map(|(_, id)| id).collect()
 }

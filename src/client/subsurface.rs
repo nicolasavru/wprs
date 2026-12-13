@@ -131,12 +131,37 @@ fn detach_children_of_in<S: SubSurfaceNode>(
     }
 }
 
+fn subsurface_chain_depth_in<S: SubSurfaceNode>(
+    surfaces: &HashMap<WlSurfaceId, S>,
+    id: WlSurfaceId,
+) -> usize {
+    let max_depth = surfaces.len();
+    let mut depth = 0usize;
+    let mut cur = id;
+    while depth < max_depth {
+        let Some(parent) = surfaces
+            .get(&cur)
+            .and_then(SubSurfaceNode::subsurface_parent)
+        else {
+            break;
+        };
+        depth += 1;
+        cur = parent;
+    }
+    depth
+}
+
 fn detach_all_subsurfaces_in<S: SubSurfaceNode>(surfaces: &mut HashMap<WlSurfaceId, S>) {
-    let subsurface_ids: Vec<WlSurfaceId> = surfaces
+    let mut subsurface_ids: Vec<(usize, WlSurfaceId)> = surfaces
         .iter()
-        .filter_map(|(&id, surface)| surface.subsurface_parent().map(|_| id))
+        .filter_map(|(&id, surface)| {
+            surface
+                .subsurface_parent()
+                .map(|_| (subsurface_chain_depth_in(surfaces, id), id))
+        })
         .collect();
-    for surface_id in subsurface_ids {
+    subsurface_ids.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+    for (_, surface_id) in subsurface_ids {
         detach_subsurface_in(surface_id, surfaces);
     }
 }

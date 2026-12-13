@@ -19,6 +19,7 @@ mod data;
 mod surface;
 mod xdg_shell;
 
+use crate::client::Role;
 use crate::client::WprsClientState;
 use crate::client::subsurface;
 use crate::prelude::*;
@@ -27,12 +28,44 @@ use crate::serialization::ClientId;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::wayland::UncompressedBufferData;
+use crate::serialization::wayland::WlSurfaceId;
 
 impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
     fn handle_client_disconnected(&mut self, client: ClientId) -> Result<()> {
         if let Some(mut remote_client) = self.remote_display.clients.remove(&client) {
+            let mut surface_ids: Vec<WlSurfaceId> =
+                remote_client.surfaces.keys().copied().collect();
+            surface_ids.sort_unstable_by_key(|id| id.0);
+            for surface_id in surface_ids {
+                if let Some(surface) = remote_client.surfaces.get_mut(&surface_id)
+                    && let Some(Role::XdgToplevel(toplevel)) = &mut surface.role
+                    && toplevel.parent.take().is_some()
+                {
+                    toplevel.local_window.set_parent(None);
+                }
+            }
             subsurface::detach_all_subsurfaces(&mut remote_client.surfaces);
+            let mut popups: Vec<(usize, WlSurfaceId)> = remote_client
+                .surfaces
+                .iter()
+                .filter(|(_, surface)| matches!(surface.role, Some(Role::XdgPopup(_))))
+                .map(|(&id, _)| {
+                    (
+                        crate::client::xdg_shell::popup_depth(&remote_client.surfaces, id),
+                        id,
+                    )
+                })
+                .collect();
+            popups.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.0.cmp(&a.1.0)));
+            for (_, popup_id) in popups {
+                remote_client.surfaces.remove(&popup_id);
+            }
+            let mut remaining: Vec<WlSurfaceId> = remote_client.surfaces.keys().copied().collect();
+            remaining.sort_unstable_by_key(|id| id.0);
+            for surface_id in remaining {
+                remote_client.surfaces.remove(&surface_id);
+            }
         }
         self.object_bimap.retain(|cs, _| cs.client != client);
         Ok(())
