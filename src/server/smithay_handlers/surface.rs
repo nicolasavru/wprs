@@ -17,12 +17,14 @@
 use std::mem;
 use std::time::Duration;
 
-use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::reexports::calloop::timer::TimeoutAction;
 use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::wayland_server::Client;
 use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::Buffer as BufferCoord;
+use smithay::utils::Size;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::BufferAssignment as SmithayBufferAssignment;
 use smithay::wayland::compositor::CompositorClientState;
@@ -31,6 +33,7 @@ use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::compositor::SubsurfaceCachedState;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::SurfaceData;
+use smithay::wayland::viewporter;
 use smithay::wayland::viewporter::ViewportCachedState;
 
 use super::ClientState;
@@ -188,7 +191,6 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
             .sync_tree
             .record_commit_outcome(surface_id, sync, sent);
     }
-    on_commit_buffer_handler::<WprsServerState>(surface);
     Ok(())
 }
 
@@ -218,6 +220,17 @@ pub fn set_transformation(
 
 pub fn set_viewport_state(viewport_state: &ViewportCachedState, surface_state: &mut SurfaceState) {
     surface_state.viewport_state = Some(ViewportState::from_smithay(viewport_state));
+}
+
+fn release_rejected_buffer(
+    incoming_buffer: Option<SmithayBufferAssignment>,
+    committed_wl_buffer: Option<&WlBuffer>,
+) {
+    if let Some(SmithayBufferAssignment::NewBuffer(buffer)) = incoming_buffer
+        && committed_wl_buffer != Some(&buffer)
+    {
+        buffer.release();
+    }
 }
 
 #[allow(clippy::iter_with_drain)]
@@ -255,8 +268,13 @@ pub fn commit_impl(
 
     surface_state.z_ordered_children = surface_order;
 
-    let mut guard = surface_data.cached_state.get::<ViewportCachedState>();
-    let viewport_state = guard.current();
+    let has_viewport = surface_data.cached_state.has::<ViewportCachedState>();
+    let viewport_state = has_viewport.then(|| {
+        *surface_data
+            .cached_state
+            .get::<ViewportCachedState>()
+            .current()
+    });
 
     let mut guard = surface_data.cached_state.get::<SurfaceAttributes>();
     let surface_attributes = guard.current();
@@ -303,7 +321,11 @@ pub fn commit_impl(
 
     set_regions(surface_attributes, surface_state);
     set_transformation(surface_attributes, surface_state);
-    set_viewport_state(viewport_state, surface_state);
+    if let Some(viewport_state) = &viewport_state {
+        set_viewport_state(viewport_state, surface_state);
+    } else {
+        surface_state.viewport_state = None;
+    }
     set_xdg_surface_attributes(surface_data, surface_state);
 
     match &mut surface_state.role {
@@ -326,20 +348,83 @@ pub fn commit_impl(
     }
 
     // TODO: make a function and dedupe with compositor.rs.
-    debug!("buffer assignment: {:?}", &surface_attributes.buffer);
+    let incoming_buffer = surface_attributes.buffer.take();
+    debug!("buffer assignment: {:?}", &incoming_buffer);
     let mut has_new_buffer = false;
     let mut buffer_removed = false;
-    match &surface_attributes.buffer {
+
+    // Reject commits whose `wp_viewport` violates `bad_size` (`src_width` or
+    // `src_height` non-integer with no destination size, already reported by
+    // Smithay's `viewport_pre_commit_hook`) or `out_of_buffer` so `wprsd`
+    // never forwards invalid viewport state that would kill `wprsc`'s host
+    // Wayland connection.
+    // TODO(smithay): Drop the `ensure_viewport_valid` call once Smithay's
+    // `on_commit_buffer_handler` stops inserting `ViewporterSurfaceState(None)`
+    // before `get_viewport` (which skips registering `viewport_pre_commit_hook`
+    // / `BadSize`) and recomputes logical buffer size on bufferless
+    // `set_buffer_scale`/`set_buffer_transform` commits.
+    if has_viewport {
+        let bad_size = viewport_state.as_ref().is_some_and(|vp| {
+            vp.dst.is_none()
+                && vp
+                    .src
+                    .is_some_and(|src| src.size.w.fract() != 0.0 || src.size.h.fract() != 0.0)
+        });
+        if bad_size {
+            release_rejected_buffer(incoming_buffer, tracked.committed_wl_buffer.as_ref());
+            return Ok(false);
+        }
+        let buffer_dims = match &incoming_buffer {
+            Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
+                compositor_utils::with_buffer_contents(buffer, |_, spec| (spec.width, spec.height))
+                    .ok()
+            },
+            Some(SmithayBufferAssignment::Removed) => None,
+            None => match &tracked.state.buffer {
+                Some(BufferAssignment::New(buf)) => Some((buf.metadata.width, buf.metadata.height)),
+                Some(BufferAssignment::Removed) | None => None,
+            },
+        };
+        if let Some((w, h)) = buffer_dims {
+            let logical_size = Size::<i32, BufferCoord>::from((w, h)).to_logical(
+                surface_attributes.buffer_scale,
+                surface_attributes.buffer_transform.into(),
+            );
+            if !viewporter::ensure_viewport_valid(surface_data, logical_size) {
+                release_rejected_buffer(incoming_buffer, tracked.committed_wl_buffer.as_ref());
+                return Ok(false);
+            }
+        }
+    }
+
+    match incoming_buffer {
         Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
-            compositor_utils::with_buffer_contents(buffer, |data, spec| {
-                surface_state.set_smithay_buffer(&spec, data, &mut state.compressor)
-            })
-            .location(loc!())?
-            .location(loc!())?;
-            has_new_buffer = true;
+            match compositor_utils::with_buffer_contents(&buffer, |data, spec| {
+                tracked
+                    .state
+                    .set_smithay_buffer(&spec, data, &mut state.compressor)
+            }) {
+                Ok(Ok(())) => {
+                    tracked.set_committed_wl_buffer(Some(buffer));
+                    has_new_buffer = true;
+                },
+                Ok(Err(err)) => {
+                    if tracked.committed_wl_buffer.as_ref() != Some(&buffer) {
+                        buffer.release();
+                    }
+                    return Err(err).location(loc!());
+                },
+                Err(err) => {
+                    if tracked.committed_wl_buffer.as_ref() != Some(&buffer) {
+                        buffer.release();
+                    }
+                    return Err(err).location(loc!());
+                },
+            }
         },
         Some(SmithayBufferAssignment::Removed) => {
-            surface_state.buffer = None;
+            tracked.set_committed_wl_buffer(None);
+            tracked.state.buffer = None;
             buffer_removed = true;
         },
         None => {},
@@ -348,7 +433,7 @@ pub fn commit_impl(
     let raw_damage = mem::take(&mut surface_attributes.damage);
     let unmapped_xdg_surface = buffer_removed
         && matches!(
-            surface_state.role,
+            tracked.state.role,
             Some(Role::XdgToplevel(_) | Role::XdgPopup(_))
         );
     tracked.has_committed = true;
