@@ -14,12 +14,14 @@
 
 //! Compositor surface commit and subsurface handlers.
 
+use std::collections::HashMap;
 use std::mem;
 use std::time::Duration;
 
 use smithay::reexports::calloop::timer::TimeoutAction;
 use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::wayland_server::Client;
+use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -27,6 +29,7 @@ use smithay::utils::Buffer as BufferCoord;
 use smithay::utils::Size;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::BufferAssignment as SmithayBufferAssignment;
+use smithay::wayland::compositor::Cacheable;
 use smithay::wayland::compositor::CompositorClientState;
 use smithay::wayland::compositor::CompositorHandler;
 use smithay::wayland::compositor::CompositorState;
@@ -64,6 +67,76 @@ use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::SurfaceStateExt;
 use crate::server::proto_conv::WlSurfaceIdExt;
 
+// TODO(smithay): Drop `CommittedChildPositions` once Smithay double-buffers
+// `wl_subsurface.set_position` on the parent surface's explicit commit rather
+// than on the child surface's `SubsurfaceCachedState`.
+#[derive(Debug, Default, Clone)]
+struct CommittedChildPositions {
+    positions: HashMap<WlSurfaceId, Point<i32>>,
+}
+
+impl Cacheable for CommittedChildPositions {
+    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
+        self.clone()
+    }
+
+    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+        *into = self;
+    }
+}
+
+fn latch_subsurface_child_positions(
+    _state: &mut WprsServerState,
+    _dh: &DisplayHandle,
+    surface: &WlSurface,
+) {
+    let children = compositor::get_children(surface);
+    let mut positions = HashMap::with_capacity(children.len());
+    for child in children {
+        compositor::with_states(&child, |child_data| {
+            let location = child_data
+                .cached_state
+                .get::<SubsurfaceCachedState>()
+                .pending()
+                .location;
+            positions.insert(
+                WlSurfaceId::from_surface_data(child_data),
+                Point::from_smithay(location),
+            );
+        });
+    }
+    compositor::with_states(surface, |surface_data| {
+        surface_data
+            .cached_state
+            .get::<CommittedChildPositions>()
+            .pending()
+            .positions = positions;
+    });
+}
+
+pub(crate) fn committed_subsurface_location(
+    surface_id: WlSurfaceId,
+    parent: Option<&WlSurface>,
+) -> Point<i32> {
+    let Some(parent) = parent else {
+        return (0, 0).into();
+    };
+    compositor::with_states(parent, |parent_data| {
+        if parent_data.cached_state.has::<CommittedChildPositions>() {
+            parent_data
+                .cached_state
+                .get::<CommittedChildPositions>()
+                .current()
+                .positions
+                .get(&surface_id)
+                .copied()
+                .unwrap_or_else(|| (0, 0).into())
+        } else {
+            (0, 0).into()
+        }
+    })
+}
+
 impl CompositorHandler for WprsServerState {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor_state
@@ -71,6 +144,10 @@ impl CompositorHandler for WprsServerState {
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
         &client.get_data::<ClientState>().unwrap().compositor_state
+    }
+
+    fn new_surface(&mut self, surface: &WlSurface) {
+        compositor::add_pre_commit_hook::<Self, _>(surface, latch_subsurface_child_positions);
     }
 
     #[instrument(skip(self), level = "debug")]
@@ -97,6 +174,18 @@ impl CompositorHandler for WprsServerState {
 
 #[instrument(ret, level = "debug")]
 pub(crate) fn get_surface_z_order(surface: &WlSurface) -> Vec<SubsurfacePosition> {
+    let committed_positions = compositor::with_states(surface, |surface_data| {
+        if surface_data.cached_state.has::<CommittedChildPositions>() {
+            surface_data
+                .cached_state
+                .get::<CommittedChildPositions>()
+                .current()
+                .positions
+                .clone()
+        } else {
+            HashMap::new()
+        }
+    });
     let mut surface_order = Vec::new();
     // `with_surface_tree_upward` iterates `PrivateSurfaceData::children`
     // bottom-to-top (deepest to topmost), including `surface` itself in its
@@ -114,21 +203,16 @@ pub(crate) fn get_surface_z_order(surface: &WlSurface) -> Vec<SubsurfacePosition
             }
         },
         |_s, surface_data, &is_root| {
+            let id = WlSurfaceId::from_surface_data(surface_data);
             let position = if is_root {
                 (0, 0).into()
             } else {
-                Point::from_smithay(
-                    surface_data
-                        .cached_state
-                        .get::<SubsurfaceCachedState>()
-                        .pending()
-                        .location,
-                )
+                committed_positions
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_else(|| (0, 0).into())
             };
-            surface_order.push(SubsurfacePosition {
-                id: WlSurfaceId::from_surface_data(surface_data),
-                position,
-            });
+            surface_order.push(SubsurfacePosition { id, position });
         },
         |_, _, _| true,
     );
@@ -178,6 +262,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     let sync = parent.is_some() && compositor::is_sync_subsurface(surface);
     let parent_id = parent.as_ref().map(WlSurfaceId::from_surface);
     let surface_id = WlSurfaceId::from_surface(surface);
+    let subsurface_location = committed_subsurface_location(surface_id, parent.as_ref());
 
     // Smithay's `Transaction::apply` commits synchronized descendants before
     // their desynchronized parent: each sync descendant sends its buffer/Commit
@@ -203,6 +288,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
                     state,
                     sync,
                     parent_id,
+                    subsurface_location,
                     surface_order,
                     children_dirty,
                 )
@@ -292,6 +378,7 @@ pub fn commit_impl(
     state: &mut WprsServerState,
     sync: bool,
     parent_id: Option<WlSurfaceId>,
+    subsurface_location: Point<i32>,
     surface_order: Vec<SubsurfacePosition>,
     children_dirty: bool,
 ) -> Result<CommitOutcome> {
@@ -383,13 +470,7 @@ pub fn commit_impl(
         Some(Role::Cursor(_)) => {},
         Some(Role::SubSurface(subsurface_state)) => {
             subsurface_state.sync = sync;
-            subsurface_state.location = Point::from_smithay(
-                surface_data
-                    .cached_state
-                    .get::<SubsurfaceCachedState>()
-                    .pending()
-                    .location,
-            );
+            subsurface_state.location = subsurface_location;
         },
         Some(Role::XdgToplevel(toplevel_state)) => {
             set_xdg_toplevel_attributes(surface_data, toplevel_state).location(loc!())?;

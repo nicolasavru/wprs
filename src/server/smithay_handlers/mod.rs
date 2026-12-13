@@ -33,6 +33,7 @@ use smithay::wayland::shm::ShmHandler;
 use smithay::wayland::shm::ShmState;
 pub use surface::commit;
 pub use surface::commit_impl;
+pub(crate) use surface::committed_subsurface_location;
 pub(crate) use surface::get_surface_z_order;
 pub use surface::set_regions;
 pub use surface::set_transformation;

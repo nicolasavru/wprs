@@ -888,6 +888,9 @@ fn test_subsurface_reparent_and_detach_wire() {
     let child = compositor.create_surface(&qh, ());
 
     // Attach `child` to `p1` (desync, offset (10, 20)) and commit both.
+    // Because `wl_subsurface.set_position` is double-buffered on the parent's
+    // commit, `child.commit()` before `p1.commit()` still reports `(0, 0)`,
+    // while `p1.commit()` carries `(10, 20)` in `z_ordered_children`.
     let sub1 = subcompositor.get_subsurface(&child, &p1, &qh, ());
     sub1.set_desync();
     sub1.set_position(10, 20);
@@ -912,9 +915,20 @@ fn test_subsurface_reparent_and_detach_wire() {
         }) if surface.surface == child_id
             && st.role == Some(Role::SubSurface(SubSurfaceState {
                 parent: p1_id,
-                location: (10, 20).into(),
+                location: (0, 0).into(),
                 sync: false,
             }))
+    )));
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == p1_id
+            && st.z_ordered_children.contains(&SubsurfacePosition {
+                id: child_id,
+                position: (10, 20).into(),
+            })
     )));
 
     // Destroy `p1` BEFORE `sub1` (orphans `child`, leaving `child` desync
@@ -970,11 +984,14 @@ fn test_subsurface_reparent_and_detach_wire() {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
         }) if surface.surface == child_id
-            && st.role == Some(Role::SubSurface(SubSurfaceState {
-                parent: p2_id,
-                location: (30, 40).into(),
-                sync: true,
-            }))
+            && matches!(
+                st.role,
+                Some(Role::SubSurface(SubSurfaceState {
+                    parent,
+                    sync: true,
+                    ..
+                })) if parent == p2_id
+            )
     )));
     assert!(reqs.iter().any(|r| matches!(
         r,

@@ -38,7 +38,6 @@ use smithay::utils::Rectangle;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::Serial;
 use smithay::wayland::compositor;
-use smithay::wayland::compositor::SubsurfaceCachedState;
 use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::shell::xdg::PopupCachedState;
 use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
@@ -52,7 +51,6 @@ use crate::serialization::Event;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::SendType;
-use crate::serialization::geometry::Point;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::DataDestinationEvent;
 use crate::serialization::wayland::DataDestinationRequest;
@@ -86,9 +84,9 @@ use crate::serialization::xdg_shell::ToplevelEvent;
 use crate::server::ClientSession;
 use crate::server::LockedSurfaceState;
 use crate::server::WprsServerState;
-use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::WlSurfaceIdExt;
+use crate::server::smithay_handlers::committed_subsurface_location;
 use crate::server::smithay_handlers::get_surface_z_order;
 use crate::server::smithay_handlers::sync_subsurface_role;
 
@@ -821,10 +819,11 @@ impl WprsServerState {
             |_, _, _| true,
         );
         for surface in &surfaces {
-            let parent_id = compositor::get_parent(surface)
-                .as_ref()
-                .map(WlSurfaceId::from_surface);
+            let parent = compositor::get_parent(surface);
+            let parent_id = parent.as_ref().map(WlSurfaceId::from_surface);
             let sync = parent_id.is_some() && compositor::is_sync_subsurface(surface);
+            let subsurface_location =
+                committed_subsurface_location(WlSurfaceId::from_surface(surface), parent.as_ref());
             let z_ordered_children = get_surface_z_order(surface);
             compositor::with_states(surface, |surface_data| {
                 let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
@@ -842,13 +841,7 @@ impl WprsServerState {
                 );
                 if let Some(Role::SubSurface(subsurface_state)) = &mut surface_state.role {
                     subsurface_state.sync = sync;
-                    subsurface_state.location = Point::from_smithay(
-                        surface_data
-                            .cached_state
-                            .get::<SubsurfaceCachedState>()
-                            .pending()
-                            .location,
-                    );
+                    subsurface_state.location = subsurface_location;
                 }
                 if let Some(Role::XdgPopup(popup_state)) = &mut surface_state.role {
                     // Never replay an explicit grab serial from a prior connection on sync.

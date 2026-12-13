@@ -726,6 +726,20 @@ impl CompositorHandler for MockHostState {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        // TODO(smithay): Drop this once upstream Smithay commits direct desync
+        // children's `SubsurfaceCachedState` on parent `wl_surface.commit()`
+        // per the `wl_subsurface.set_position` specification.
+        for child in compositor::get_children(surface) {
+            if !compositor::is_sync_subsurface(&child) {
+                compositor::with_states(&child, |child_data| {
+                    if child_data.cached_state.has::<SubsurfaceCachedState>() {
+                        let mut guard = child_data.cached_state.get::<SubsurfaceCachedState>();
+                        let loc = guard.pending().location;
+                        guard.current().location = loc;
+                    }
+                });
+            }
+        }
         self.snapshot_committed_tree(surface);
         self.send_initial_configure_if_needed(surface);
     }
