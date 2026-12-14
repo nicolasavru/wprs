@@ -72,6 +72,10 @@ use wprs::serialization::wayland::TextInputContentType;
 use wprs::serialization::wayland::TextInputSurroundingText;
 use wprs::serialization::wayland::ToplevelIcon;
 use wprs::serialization::wayland::ToplevelIconBuffer;
+#[cfg(feature = "av1")]
+use wprs::video::tracker::ActiveVideoRegion;
+#[cfg(feature = "av1")]
+use wprs::video::tracker::VideoRect;
 
 use crate::harness::DEFAULT_TIMEOUT;
 use crate::harness::E2eHarness;
@@ -13775,6 +13779,339 @@ fn e2e_subsurface_scoped_av1_video_mode_and_idle_lossless_refresh() {
         h.server.state().video_frames_encoded(),
         encoded_av1_frames,
         "Post-idle small UI edit must not re-enter AV1 video mode."
+    );
+
+    drop(held_bufs);
+}
+
+#[cfg(feature = "av1")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_flattened_surface_subrect_av1_region_tracking_and_idle_refresh() {
+    let options = ClientOptions {
+        compression_mode: CompressionMode::hybrid_default(),
+        tile_cache_l2: TileCacheConfig::DEFAULT,
+        ..ClientOptions::default()
+    };
+    let mut h = E2eHarness::new("subrect-av1-region-tracking", options);
+    assert!(h.server.state().peer_supports_av1());
+
+    h.server
+        .state_mut()
+        .set_adaptive_hybrid_config(AdaptiveHybridConfig {
+            enabled: false,
+            ..AdaptiveHybridConfig::default()
+        })
+        .unwrap();
+    h.server
+        .state_mut()
+        .set_video_mode_config(VideoModeConfig {
+            enabled: true,
+            enter_frames: 4,
+            min_fps: 1,
+            exit_idle_ms: 1_000,
+            max_bandwidth_bps: 0,
+            max_encoder_threads: 2,
+            preset: 12,
+            ..VideoModeConfig::default()
+        })
+        .unwrap();
+
+    // Flattened 1024x768 desktop surface with crisp lossless UI around the
+    // borders/corners and an embedded 384x256 photographic video at (256, 256).
+    let (w, ht) = (1024usize, 768usize);
+    let (vx, vy, vw, vh) = (256usize, 256usize, 384usize, 256usize);
+    let blit_video = |desktop: &mut [u8], frame_idx: usize| {
+        let video = make_opaque_video_frame(vw, vh, frame_idx);
+        for y in 0..vh {
+            let src_off = y * vw * 4;
+            let dst_off = ((vy + y) * w + vx) * 4;
+            desktop[dst_off..dst_off + vw * 4].copy_from_slice(&video[src_off..src_off + vw * 4]);
+        }
+    };
+    let extract_subrect = |desktop: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(vw * vh * 4);
+        for y in 0..vh {
+            let off = ((vy + y) * w + vx) * 4;
+            out.extend_from_slice(&desktop[off..off + vw * 4]);
+        }
+        out
+    };
+    let assert_outside_bit_exact = |got: &[u8], expected: &[u8], label: &str| {
+        for y in 0..ht {
+            for x in 0..w {
+                if !(x >= vx && x < vx + vw && y >= vy && y < vy + vh) {
+                    let off = (y * w + x) * 4;
+                    assert_eq!(
+                        &got[off..off + 4],
+                        &expected[off..off + 4],
+                        "{label}: pixel ({x},{y}) outside video sub-rect was corrupted",
+                    );
+                }
+            }
+        }
+    };
+
+    let mut desktop = make_adaptive_mixed_frame(w, ht, w, 1);
+    blit_video(&mut desktop, 0);
+    let (toplevel, buf0) = map_initial_toplevel(
+        &mut h,
+        "Nested Desktop With Embedded Video",
+        "org.wprs.e2e.video.subrect",
+        None,
+        w as i32,
+        ht as i32,
+        &desktop,
+    );
+    let mut held_bufs: Vec<AppShmBuffer> = vec![buf0];
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "initial flattened desktop frame settled",
+        |h| {
+            h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+        },
+    );
+
+    let mut commits = h.host.toplevel_buffer(0).unwrap().commit_count;
+
+    // Stream 8 video frames inside (256, 256, 384, 256) (only 12.5% of the
+    // 1024x768 surface, well below full-surface `min_dirty_pct = 30%`).
+    // Alternate full-surface and tight Wayland damage to exercise both the
+    // damage-containment fast path and the outside-rect strip scan.
+    for idx in 1..=8usize {
+        blit_video(&mut desktop, idx);
+        let buf = h
+            .app
+            .create_shm_buffer(w as i32, ht as i32, wl_shm::Format::Argb8888, &desktop);
+        toplevel.surface.attach(Some(&buf.wl_buffer), 0, 0);
+        if idx % 2 == 0 {
+            toplevel.surface.damage_buffer(0, 0, w as i32, ht as i32);
+        } else {
+            toplevel
+                .surface
+                .damage_buffer(vx as i32, vy as i32, vw as i32, vh as i32);
+        }
+        toplevel.surface.commit();
+        h.app.flush();
+        held_bufs.push(buf);
+        commits += 1;
+
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            &format!("sub-rect video frame {idx} delivered and ACKed"),
+            |h| {
+                h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|b| b.commit_count >= commits)
+                    && h.server.state().in_flight_frame_count() == 0
+                    && !h.server.state().has_encode_in_flight()
+            },
+        );
+    }
+
+    // 1. Verify wprsd entered sub-rect AV1 mode for `(256, 256, 384, 256)` (NOT full surface).
+    let expected_rect = VideoRect {
+        x: vx as u32,
+        y: vy as u32,
+        width: vw as u32,
+        height: vh as u32,
+    };
+    let active_regions: Vec<_> = h
+        .server
+        .state()
+        .object_map
+        .keys()
+        .copied()
+        .filter_map(|sid| {
+            h.server
+                .state()
+                .surface_active_video_region(sid)
+                .map(|r| (sid, r))
+        })
+        .collect();
+    assert_eq!(
+        active_regions.len(),
+        1,
+        "Expected exactly one active video surface: {active_regions:?}",
+    );
+    let (server_sid, active_region) = active_regions[0];
+    assert_eq!(
+        active_region,
+        ActiveVideoRegion::SubRect(expected_rect),
+        "Flattened desktop must lock onto SubRect(256, 256, 384, 256), not FullSurface.",
+    );
+    let av1_frames_before_ui = h.server.state().video_frames_encoded();
+    assert!(
+        av1_frames_before_ui >= 4,
+        "Expected >= 4 sub-rect AV1 frames after enter_frames=4, got {av1_frames_before_ui}.",
+    );
+
+    // 2. Verify wprsc composited AV1 inside `(256, 256, 384, 256)` while keeping
+    //    surrounding lossless UI 100% bit-exact AND posting tight `damage_buffer`.
+    let snap_av1 = h.host.toplevel_buffer(0).expect("Missing AV1 host buffer.");
+    assert_eq!(
+        snap_av1.buffer_damage,
+        vec![Rectangle::new(
+            (vx as i32, vy as i32).into(),
+            (vw as i32, vh as i32).into(),
+        )],
+        "Sub-rect AV1 frame must emit tight wl_surface.damage_buffer covering only (256,256,384,256).",
+    );
+    assert_outside_bit_exact(&snap_av1.pixels, &desktop, "during sub-rect AV1");
+    let sub_psnr = rgb_psnr(
+        &extract_subrect(&desktop),
+        &extract_subrect(&snap_av1.pixels),
+    );
+    assert!(
+        sub_psnr > 28.0,
+        "Decoded sub-rect AV1 PSNR must be > 28 dB, got {sub_psnr:.2} dB.",
+    );
+
+    // 3. Single-frame UI update outside `(256, 256, 384, 256)` (corner clock/terminal
+    //    patch at `(16, 16, 64, 32)`) alongside video motion must fall back cleanly
+    //    to lossless incremental `speshka` without dropping or corrupting UI pixels,
+    //    and stay in sub-rect AV1 mode so the next video-only frame resumes AV1!
+    patch_ui_rect(
+        &mut desktop,
+        w,
+        16,
+        16,
+        64,
+        32,
+        [0x15, 0xE5, 0x35, 0xFF],
+        [0xF0, 0x20, 0xC0, 0xFF],
+    );
+    blit_video(&mut desktop, 9);
+    let ui_buf = h
+        .app
+        .create_shm_buffer(w as i32, ht as i32, wl_shm::Format::Argb8888, &desktop);
+    toplevel.surface.attach(Some(&ui_buf.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, w as i32, ht as i32);
+    toplevel.surface.commit();
+    h.app.flush();
+    held_bufs.push(ui_buf);
+    commits += 1;
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "mixed UI-outside-subrect incremental speshka frame delivered",
+        |h| {
+            h.host
+                .toplevel_buffer(0)
+                .is_some_and(|b| b.commit_count >= commits)
+                && h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+        },
+    );
+
+    assert_eq!(
+        h.server.state().video_frames_encoded(),
+        av1_frames_before_ui,
+        "Commit with UI changes outside video sub-rect must fall back to speshka.",
+    );
+    assert_eq!(
+        h.server.state().surface_active_video_region(server_sid),
+        Some(ActiveVideoRegion::SubRect(expected_rect)),
+        "Single-frame UI update outside sub-rect must keep SubRect AV1 armed.",
+    );
+    let snap_ui = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Missing host buffer after UI update.");
+    assert_outside_bit_exact(&snap_ui.pixels, &desktop, "after corner UI update");
+
+    // Next video-only commit resumes AV1 seamlessly (forced keyframe) while
+    // preserving the newly updated corner UI patch 100% bit-exact!
+    blit_video(&mut desktop, 10);
+    let resume_buf =
+        h.app
+            .create_shm_buffer(w as i32, ht as i32, wl_shm::Format::Argb8888, &desktop);
+    toplevel.surface.attach(Some(&resume_buf.wl_buffer), 0, 0);
+    toplevel
+        .surface
+        .damage_buffer(vx as i32, vy as i32, vw as i32, vh as i32);
+    toplevel.surface.commit();
+    h.app.flush();
+    held_bufs.push(resume_buf);
+    commits += 1;
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "sub-rect AV1 resumed after single-frame UI fallback",
+        |h| {
+            h.host
+                .toplevel_buffer(0)
+                .is_some_and(|b| b.commit_count >= commits)
+                && h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+        },
+    );
+    assert_eq!(
+        h.server.state().video_frames_encoded(),
+        av1_frames_before_ui + 1,
+        "Video-only commit after single-frame UI update must resume AV1.",
+    );
+    let snap_resumed = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Missing host buffer after AV1 resume.");
+    assert_eq!(
+        snap_resumed.buffer_damage,
+        vec![Rectangle::new(
+            (vx as i32, vy as i32).into(),
+            (vw as i32, vh as i32).into(),
+        )],
+    );
+    assert_outside_bit_exact(&snap_resumed.pixels, &desktop, "after AV1 resume");
+    let resume_psnr = rgb_psnr(
+        &extract_subrect(&desktop),
+        &extract_subrect(&snap_resumed.pixels),
+    );
+    assert!(
+        resume_psnr > 28.0,
+        "Resumed sub-rect AV1 PSNR must be > 28 dB, got {resume_psnr:.2} dB.",
+    );
+
+    // 4. Pause video updates -> idle lossless refresh must exit sub-rect AV1,
+    //    refresh ONLY the tiles covering `(256, 256, 384, 256)`, and restore
+    //    100% bit-exact pixels across the entire 1024x768 desktop surface.
+    let expected_idle_commits = commits + 1;
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "scoped idle lossless refresh after sub-rect AV1 pause",
+        |h| {
+            h.server.state().video_idle_lossless_refreshes() == 1
+                && h.server
+                    .state()
+                    .surface_active_video_region(server_sid)
+                    .is_none()
+                && h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|b| b.commit_count >= expected_idle_commits)
+        },
+    );
+
+    let snap_idle = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Missing host buffer after idle lossless refresh.");
+    assert!(
+        !snap_idle.buffer_damage.is_empty()
+            && snap_idle.buffer_damage.iter().all(|r| {
+                r.loc.x >= vx as i32
+                    && r.loc.y >= vy as i32
+                    && r.loc.x + r.size.w <= (vx + vw) as i32
+                    && r.loc.y + r.size.h <= (vy + vh) as i32
+            }),
+        "Scoped idle lossless refresh damage must stay strictly within (256,256,384,256), got {:?}",
+        snap_idle.buffer_damage,
+    );
+    assert_eq!(
+        snap_idle.pixels, desktop,
+        "Scoped idle lossless refresh must restore 100% bit-exact pixels across the entire desktop.",
     );
 
     drop(held_bufs);

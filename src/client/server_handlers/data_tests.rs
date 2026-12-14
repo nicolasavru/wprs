@@ -16325,6 +16325,10 @@ fn test_wprsc_without_av1_rejects_unexpected_video_frame_and_requests_resync() {
         },
         codec: VideoCodec::Av1,
         color_space: VideoColorSpace::Bt709Full,
+        dst_x: 0,
+        dst_y: 0,
+        dst_width: 128,
+        dst_height: 128,
         encoded_width: 128,
         encoded_height: 128,
         is_keyframe: true,
@@ -16345,4 +16349,277 @@ fn test_wprsc_without_av1_rejects_unexpected_video_frame_and_requests_resync() {
         ],
         "Unexpected AV1 VideoFrame without `av1` feature must trigger BufferResyncRequested before FrameAck.",
     );
+}
+
+#[cfg(feature = "av1")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_decode_worker_video_subrect_compositing_and_swapchain() {
+    use std::num::NonZeroUsize;
+
+    use crossbeam_channel::bounded;
+
+    use crate::client::RemoteBuffer;
+    use crate::client::decode_worker::DecodePipeline;
+    use crate::client::shm_pool::ShmSlotPool;
+    use crate::client_utils::DecodedDamage;
+    use crate::filtering;
+    use crate::serialization::VideoCodec;
+    use crate::serialization::VideoColorSpace;
+    use crate::serialization::VideoFrame;
+    use crate::serialization::framing::CompressedTile;
+    use crate::serialization::framing::CompressedTileStream;
+    use crate::serialization::framing::LeafPayload;
+    use crate::serialization::framing::RawBufferHeader;
+    use crate::serialization::framing::TileCacheConfig;
+    use crate::serialization::framing::TilePayload;
+    use crate::serialization::framing::TileRect;
+    use crate::serialization::wayland::BufferFormat;
+    use crate::serialization::wayland::BufferMetadata;
+    use crate::sharding_compression::ShardingDecompressor;
+    use crate::video::tests::TEST_AV1_64X64_SOLID_GREEN_BGRA;
+    use crate::video::tests::TEST_AV1_64X64_SOLID_GREEN_OBU;
+
+    let h = ClientDndHarness::new();
+    let pool = ShmSlotPool::new(2 * 1024 * 1024, &h.client.globals.shm_state).unwrap();
+    let cache_cfg = TileCacheConfig::from_l2_bytes(4 * 1024 * 1024);
+    let tile_cache = filtering::ClientTileCache::with_budgets(1024 * 1024, cache_cfg);
+    let mut pipeline = DecodePipeline::new(
+        pool,
+        ShardingDecompressor::new(NonZeroUsize::MIN).unwrap(),
+        tile_cache,
+    )
+    .unwrap();
+
+    let w = 256u32;
+    let h_px = 192u32;
+    let meta = BufferMetadata {
+        width: w as i32,
+        height: h_px as i32,
+        stride: (w * 4) as i32,
+        format: BufferFormat::Xrgb8888,
+    };
+    let c_left = [30, 60, 180, 0xFF];
+    let c_right = [190, 80, 40, 0xFF];
+    let left_tile = TileRect {
+        x: 0,
+        y: 0,
+        w: 128,
+        h: 192,
+    };
+    let right_tile = TileRect {
+        x: 128,
+        y: 0,
+        w: 128,
+        h: 192,
+    };
+
+    let read_active_bytes =
+        |pipeline: &DecodePipeline, buf: RemoteBuffer| -> (RemoteBuffer, Vec<u8>) {
+            pipeline.with_pool_for_test(move |pool| {
+                let bytes = pool.raw_data(&buf.active_buffer).unwrap().to_vec();
+                (buf, bytes)
+            })
+        };
+
+    // Frame 1: full lossless speshka frame establishing the crisp background.
+    let (tx1, rx1) = bounded(2);
+    tx1.send(Ok(CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::Leaf(LeafPayload::Solid(c_left)),
+    }))
+    .unwrap();
+    tx1.send(Ok(CompressedTile {
+        tile_idx: 1,
+        cache_put: None,
+        payload: TilePayload::Leaf(LeafPayload::Solid(c_right)),
+    }))
+    .unwrap();
+    drop(tx1);
+    pipeline
+        .decode_frame(
+            ClientId(1),
+            WlSurfaceId(1),
+            1,
+            CompressedTileStream {
+                header: RawBufferHeader {
+                    client: ClientId(1),
+                    surface: WlSurfaceId(1),
+                    frame_seq: 1,
+                    metadata: meta,
+                    incremental: false,
+                    reset_tile_cache: None,
+                    copy_rects: Vec::new(),
+                    tile_rects: vec![left_tile, right_tile],
+                },
+                tiles: rx1,
+            },
+            None,
+        )
+        .unwrap();
+    let res1 = pipeline.recv_result_for_test().unwrap();
+    pipeline.finish_in_flight();
+    let buf = res1.outcome.unwrap().buffer;
+    let stride = buf.active_buffer.stride() as usize;
+
+    let make_subrect_vf = |seq: u64, dst_x: u32, dst_y: u32, dst_w: u32, dst_h: u32| VideoFrame {
+        frame_seq: seq,
+        client: ClientId(1),
+        surface: WlSurfaceId(1),
+        metadata: meta,
+        codec: VideoCodec::Av1,
+        color_space: VideoColorSpace::Bt709Full,
+        dst_x,
+        dst_y,
+        dst_width: dst_w,
+        dst_height: dst_h,
+        encoded_width: 64,
+        encoded_height: 64,
+        is_keyframe: true,
+        payload: TEST_AV1_64X64_SOLID_GREEN_OBU.to_vec(),
+    };
+
+    // Sub-rect VideoFrame without a prior buffer must fail cleanly for resync.
+    pipeline
+        .decode_video_frame(
+            ClientId(1),
+            WlSurfaceId(1),
+            2,
+            make_subrect_vf(2, 64, 48, 64, 64),
+            None,
+        )
+        .unwrap();
+    let res_err = pipeline.recv_result_for_test().unwrap();
+    pipeline.finish_in_flight();
+    assert!(res_err.outcome.is_err());
+
+    // Frame 2: interior sub-rect while `active_buffer` is compositor-held ->
+    // forces swapchain back-buffer copy preserving untouched surrounding pixels.
+    buf.active_buffer.activate().unwrap();
+    let interior = TileRect {
+        x: 64,
+        y: 48,
+        w: 64,
+        h: 64,
+    };
+    pipeline
+        .decode_video_frame(
+            ClientId(1),
+            WlSurfaceId(1),
+            3,
+            make_subrect_vf(3, interior.x, interior.y, interior.w, interior.h),
+            Some(buf),
+        )
+        .unwrap();
+    let res2 = pipeline.recv_result_for_test().unwrap();
+    pipeline.finish_in_flight();
+    let frame2 = res2.outcome.unwrap();
+    assert_eq!(
+        frame2.damage,
+        DecodedDamage::from_incremental(&[], &[interior]),
+    );
+    assert!(
+        frame2.buffer.has_back_buffer(),
+        "compositor-held active_buffer must trigger swapchain back-buffer allocation",
+    );
+    let (buf2, bytes2) = read_active_bytes(&pipeline, frame2.buffer);
+    assert_eq!(&bytes2[0..4], &c_left);
+    assert_eq!(
+        &bytes2[4 * stride + 200 * 4..4 * stride + 200 * 4 + 4],
+        &c_right
+    );
+    let in_px = &bytes2[64 * stride + 80 * 4..64 * stride + 80 * 4 + 4];
+    assert!(
+        in_px[0].abs_diff(TEST_AV1_64X64_SOLID_GREEN_BGRA[0]) <= 2
+            && in_px[1].abs_diff(TEST_AV1_64X64_SOLID_GREEN_BGRA[1]) <= 2
+            && in_px[2].abs_diff(TEST_AV1_64X64_SOLID_GREEN_BGRA[2]) <= 2
+            && in_px[3] == 0xFF,
+        "unexpected interior AV1 pixel: {in_px:?}",
+    );
+
+    // Frame 3: top-left `(0, 0, 64, 64)` sub-rect (must not be confused with
+    // full-surface video and must emit tight `[top_left]` damage).
+    let top_left = TileRect {
+        x: 0,
+        y: 0,
+        w: 64,
+        h: 64,
+    };
+    pipeline
+        .decode_video_frame(
+            ClientId(1),
+            WlSurfaceId(1),
+            4,
+            make_subrect_vf(4, top_left.x, top_left.y, top_left.w, top_left.h),
+            Some(buf2),
+        )
+        .unwrap();
+    let res3 = pipeline.recv_result_for_test().unwrap();
+    pipeline.finish_in_flight();
+    let frame3 = res3.outcome.unwrap();
+    assert_eq!(
+        frame3.damage,
+        DecodedDamage::from_incremental(&[], &[top_left]),
+    );
+    let (buf3, bytes3) = read_active_bytes(&pipeline, frame3.buffer);
+    assert_eq!(
+        &bytes3[180 * stride + 4 * 4..180 * stride + 4 * 4 + 4],
+        &c_left
+    );
+    assert_eq!(
+        &bytes3[180 * stride + 200 * 4..180 * stride + 200 * 4 + 4],
+        &c_right
+    );
+    assert!(bytes3[1].abs_diff(TEST_AV1_64X64_SOLID_GREEN_BGRA[1]) <= 2 && bytes3[3] == 0xFF);
+
+    // Frame 4: bottom-right 2x-upscaled sub-rect `(128, 64, 128, 128)` from
+    // `64x64` encoded OBU -> tight trailing slice + 2x upscale + tight damage.
+    let bottom_right = TileRect {
+        x: 128,
+        y: 64,
+        w: 128,
+        h: 128,
+    };
+    pipeline
+        .decode_video_frame(
+            ClientId(1),
+            WlSurfaceId(1),
+            5,
+            make_subrect_vf(
+                5,
+                bottom_right.x,
+                bottom_right.y,
+                bottom_right.w,
+                bottom_right.h,
+            ),
+            Some(buf3),
+        )
+        .unwrap();
+    let res4 = pipeline.recv_result_for_test().unwrap();
+    pipeline.finish_in_flight();
+    let frame4 = res4.outcome.unwrap();
+    assert_eq!(
+        frame4.damage,
+        DecodedDamage::from_incremental(&[], &[bottom_right]),
+    );
+    let (_buf4, bytes4) = read_active_bytes(&pipeline, frame4.buffer);
+    assert_eq!(
+        &bytes4[180 * stride + 4 * 4..180 * stride + 4 * 4 + 4],
+        &c_left
+    );
+    assert_eq!(
+        &bytes4[4 * stride + 200 * 4..4 * stride + 200 * 4 + 4],
+        &c_right
+    );
+    let last_px = &bytes4[191 * stride + 255 * 4..191 * stride + 255 * 4 + 4];
+    assert!(
+        last_px[0].abs_diff(TEST_AV1_64X64_SOLID_GREEN_BGRA[0]) <= 2
+            && last_px[1].abs_diff(TEST_AV1_64X64_SOLID_GREEN_BGRA[1]) <= 2
+            && last_px[2].abs_diff(TEST_AV1_64X64_SOLID_GREEN_BGRA[2]) <= 2
+            && last_px[3] == 0xFF,
+        "unexpected bottom-right corner pixel: {last_px:?}",
+    );
+
+    drop(pipeline);
 }

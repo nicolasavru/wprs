@@ -3763,6 +3763,11 @@ impl RemoteBuffer {
         }
         Ok((canvas, stride))
     }
+
+    #[cfg(all(test, feature = "av1"))]
+    pub(crate) fn has_back_buffer(&self) -> bool {
+        self.back_buffer.is_some()
+    }
 }
 
 #[derive(Debug, EnumAsInner)]
