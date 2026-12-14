@@ -191,13 +191,22 @@ pub enum OutboundPriority {
 }
 
 pub trait Serializable:
-    Debug
+    Sized
+    + Debug
     + Send
     + Archive
     + for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RancorError>>
     + 'static
 {
     fn priority(&self) -> OutboundPriority;
+
+    /// Attempts to coalesce `newer` into `self` in place when both sit
+    /// back-to-back in the same outbound priority lane. Returns `Ok(())` if
+    /// `newer` was absorbed or `Err(newer)` if `newer` must be queued
+    /// separately.
+    fn try_coalesce(&mut self, newer: Self) -> std::result::Result<(), Self> {
+        Err(newer)
+    }
 }
 
 impl Serializable for Request {
@@ -239,6 +248,18 @@ impl Serializable for Request {
     }
 }
 
+fn single_surface_motion_only(events: &[wayland::PointerEvent]) -> Option<wayland::WlSurfaceId> {
+    let first = events.first()?;
+    if events.iter().all(|event| {
+        matches!(event.kind, wayland::PointerEventKind::Motion)
+            && event.surface_id == first.surface_id
+    }) {
+        Some(first.surface_id)
+    } else {
+        None
+    }
+}
+
 impl Serializable for Event {
     fn priority(&self) -> OutboundPriority {
         match self {
@@ -277,6 +298,74 @@ impl Serializable for Event {
             | Self::SessionLocked(_)
             | Self::SetCompressionMode(_)
             | Self::SetTileCacheConfig(_) => OutboundPriority::Normal,
+        }
+    }
+
+    fn try_coalesce(&mut self, newer: Self) -> std::result::Result<(), Self> {
+        match (self, newer) {
+            (Self::PointerFrame(older_evs), Self::PointerFrame(newer_evs)) => {
+                if let (Some(older_sid), Some(newer_sid)) = (
+                    single_surface_motion_only(older_evs),
+                    single_surface_motion_only(&newer_evs),
+                ) && older_sid == newer_sid
+                {
+                    *older_evs = newer_evs;
+                    return Ok(());
+                }
+                if let (
+                    [
+                        wayland::PointerEvent {
+                            surface_id: o_sid,
+                            position: o_pos,
+                            kind:
+                                wayland::PointerEventKind::Axis {
+                                    horizontal: o_h,
+                                    vertical: o_v,
+                                    source: o_src,
+                                },
+                        },
+                    ],
+                    [
+                        wayland::PointerEvent {
+                            surface_id: n_sid,
+                            position: n_pos,
+                            kind:
+                                wayland::PointerEventKind::Axis {
+                                    horizontal: n_h,
+                                    vertical: n_v,
+                                    source: n_src,
+                                },
+                        },
+                    ],
+                ) = (older_evs.as_mut_slice(), newer_evs.as_slice())
+                    && *o_sid == *n_sid
+                    && *o_src == *n_src
+                    && let (Some(h), Some(v)) = (o_h.try_merge(*n_h), o_v.try_merge(*n_v))
+                {
+                    *o_pos = *n_pos;
+                    *o_h = h;
+                    *o_v = v;
+                    return Ok(());
+                }
+                Err(Self::PointerFrame(newer_evs))
+            },
+            (Self::PointerRelativeMotion(older), Self::PointerRelativeMotion(newer)) => {
+                if let Some(merged) = older.try_merge(newer) {
+                    *older = merged;
+                    Ok(())
+                } else {
+                    Err(Self::PointerRelativeMotion(newer))
+                }
+            },
+            (Self::PointerGesture(older), Self::PointerGesture(newer)) => {
+                if let Some(merged) = older.try_merge(newer) {
+                    *older = merged;
+                    Ok(())
+                } else {
+                    Err(Self::PointerGesture(newer))
+                }
+            },
+            (_, newer) => Err(newer),
         }
     }
 }
@@ -439,6 +528,34 @@ impl Framed for MessageType {
     }
 }
 
+trait Coalesce: Sized {
+    fn try_coalesce(&mut self, newer: Self) -> std::result::Result<(), Self> {
+        Err(newer)
+    }
+}
+
+impl<ST> Coalesce for SendType<ST>
+where
+    ST: Serializable,
+    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    fn try_coalesce(&mut self, newer: Self) -> std::result::Result<(), Self> {
+        match (self, newer) {
+            (Self::Object(older), Self::Object(newer_obj)) => {
+                older.try_coalesce(newer_obj).map_err(Self::Object)
+            },
+            (_, newer) => Err(newer),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Coalesce for &'static str {}
+
+#[cfg(test)]
+impl Coalesce for u32 {}
+
 struct PriorityQueueState<T> {
     high: VecDeque<T>,
     normal: VecDeque<T>,
@@ -453,17 +570,38 @@ struct PriorityQueueInner<T> {
     /// Exact count of queued `High` items, updated under `state` lock and
     /// checked lock-free in `try_recv_high()` at every tile boundary.
     high_len: AtomicUsize,
+    /// Exact count of queued items across all lanes, updated under `state` lock
+    /// and checked lock-free in `try_recv_if()` before flushing an `Object`
+    /// batch.
+    queued_len: AtomicUsize,
 }
 
-fn pop_next_locked<T>(state: &mut PriorityQueueState<T>, high_len: &AtomicUsize) -> Option<T> {
-    if let Some(item) = state.high.pop_front() {
+fn peek_next_locked<T>(state: &PriorityQueueState<T>) -> Option<&T> {
+    state
+        .high
+        .front()
+        .or_else(|| state.normal.front())
+        .or_else(|| state.bulk.front())
+}
+
+fn pop_next_locked<T>(
+    state: &mut PriorityQueueState<T>,
+    high_len: &AtomicUsize,
+    queued_len: &AtomicUsize,
+) -> Option<T> {
+    let item = if let Some(item) = state.high.pop_front() {
         high_len.store(state.high.len(), Ordering::SeqCst);
-        return Some(item);
-    }
-    if let Some(item) = state.normal.pop_front() {
-        return Some(item);
-    }
-    state.bulk.pop_front()
+        item
+    } else if let Some(item) = state.normal.pop_front() {
+        item
+    } else {
+        state.bulk.pop_front()?
+    };
+    queued_len.store(
+        state.high.len() + state.normal.len() + state.bulk.len(),
+        Ordering::Release,
+    );
+    Some(item)
 }
 
 struct PrioritySender<T> {
@@ -471,29 +609,37 @@ struct PrioritySender<T> {
     high_notify_tx: Sender<()>,
 }
 
-impl<T> PrioritySender<T> {
-    fn send(&self, priority: OutboundPriority, item: T) -> bool {
+impl<T: Coalesce> PrioritySender<T> {
+    fn send(&self, priority: OutboundPriority, mut item: T) -> bool {
         let mut state = self.inner.state.lock().unwrap();
         if state.receiver_closed {
             return false;
         }
-        let notify_high = match priority {
-            OutboundPriority::High => {
-                state.high.push_back(item);
-                self.inner
-                    .high_len
-                    .store(state.high.len(), Ordering::SeqCst);
-                true
-            },
-            OutboundPriority::Normal => {
-                state.normal.push_back(item);
-                false
-            },
-            OutboundPriority::Bulk => {
-                state.bulk.push_back(item);
-                false
-            },
+        let lane = match priority {
+            OutboundPriority::High => &mut state.high,
+            OutboundPriority::Normal => &mut state.normal,
+            OutboundPriority::Bulk => &mut state.bulk,
         };
+        if let Some(back) = lane.back_mut() {
+            match back.try_coalesce(item) {
+                Ok(()) => {
+                    drop(state);
+                    return true;
+                },
+                Err(returned) => item = returned,
+            }
+        }
+        lane.push_back(item);
+        let notify_high = priority == OutboundPriority::High;
+        if notify_high {
+            self.inner
+                .high_len
+                .store(state.high.len(), Ordering::SeqCst);
+        }
+        self.inner.queued_len.store(
+            state.high.len() + state.normal.len() + state.bulk.len(),
+            Ordering::Release,
+        );
         drop(state);
         self.inner.not_empty.notify_one();
         if notify_high {
@@ -520,7 +666,9 @@ impl<T> PriorityReceiver<T> {
     fn recv(&self) -> Option<T> {
         let mut state = self.inner.state.lock().unwrap();
         loop {
-            if let Some(item) = pop_next_locked(&mut state, &self.inner.high_len) {
+            if let Some(item) =
+                pop_next_locked(&mut state, &self.inner.high_len, &self.inner.queued_len)
+            {
                 return Some(item);
             }
             if state.sender_closed {
@@ -528,6 +676,21 @@ impl<T> PriorityReceiver<T> {
             }
             state = self.inner.not_empty.wait(state).unwrap();
         }
+    }
+
+    fn try_recv_if<F>(&self, predicate: F) -> Option<T>
+    where
+        F: FnOnce(&T) -> bool,
+    {
+        if self.inner.queued_len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut state = self.inner.state.lock().unwrap();
+        let next = peek_next_locked(&state)?;
+        if !predicate(next) {
+            return None;
+        }
+        pop_next_locked(&mut state, &self.inner.high_len, &self.inner.queued_len)
     }
 
     fn try_recv_high(&self) -> Option<T> {
@@ -539,6 +702,10 @@ impl<T> PriorityReceiver<T> {
         self.inner
             .high_len
             .store(state.high.len(), Ordering::SeqCst);
+        self.inner.queued_len.store(
+            state.high.len() + state.normal.len() + state.bulk.len(),
+            Ordering::Release,
+        );
         Some(item)
     }
 
@@ -559,7 +726,9 @@ impl<T> PriorityReceiver<T> {
     #[cfg(test)]
     pub(crate) fn try_recv(&self) -> std::result::Result<T, TryRecvError> {
         let mut state = self.inner.state.lock().unwrap();
-        if let Some(item) = pop_next_locked(&mut state, &self.inner.high_len) {
+        if let Some(item) =
+            pop_next_locked(&mut state, &self.inner.high_len, &self.inner.queued_len)
+        {
             return Ok(item);
         }
         if state.sender_closed {
@@ -577,7 +746,9 @@ impl<T> PriorityReceiver<T> {
         let deadline = Instant::now() + timeout;
         let mut state = self.inner.state.lock().unwrap();
         loop {
-            if let Some(item) = pop_next_locked(&mut state, &self.inner.high_len) {
+            if let Some(item) =
+                pop_next_locked(&mut state, &self.inner.high_len, &self.inner.queued_len)
+            {
                 return Ok(item);
             }
             if state.sender_closed {
@@ -589,7 +760,9 @@ impl<T> PriorityReceiver<T> {
             let (guard, wait_res) = self.inner.not_empty.wait_timeout(state, remaining).unwrap();
             state = guard;
             if wait_res.timed_out() {
-                if let Some(item) = pop_next_locked(&mut state, &self.inner.high_len) {
+                if let Some(item) =
+                    pop_next_locked(&mut state, &self.inner.high_len, &self.inner.queued_len)
+                {
                     return Ok(item);
                 }
                 if state.sender_closed {
@@ -619,6 +792,7 @@ fn priority_channel<T>() -> (PrioritySender<T>, PriorityReceiver<T>) {
         }),
         not_empty: Condvar::new(),
         high_len: AtomicUsize::new(0),
+        queued_len: AtomicUsize::new(0),
     });
     let (high_notify_tx, high_notify_rx) = crossbeam_channel::bounded(1);
     (
@@ -938,6 +1112,45 @@ where
     }
 }
 
+/// High-water capacity cap for `write_loop`'s reusable rkyv serialization
+/// buffer (`256 KiB` retains `<= 64 KiB` clipboard chunks at `128 KiB`
+/// power-of-two capacity without reallocating, while dropping oversized buffers
+/// so idle RSS does not stay inflated).
+const MAX_RETAINED_SERIALIZE_BUF_BYTES: usize = 256 * 1024;
+
+fn write_serialized_object<W, ST, T>(
+    tag: T,
+    obj: &ST,
+    serialize_buf: &mut AlignedVec,
+    compressor: &mut ObjectCompressor,
+    stream: &mut W,
+) -> Result<(usize, usize)>
+where
+    W: Write,
+    ST: Serializable,
+    T: Framed,
+{
+    serialize_buf.clear();
+    let buf = debug_span!("serialize")
+        .in_scope(|| rkyv::api::high::to_bytes_in::<_, RancorError>(obj, mem::take(serialize_buf)))
+        .location(loc!())?;
+    let uncompressed_size = buf.len();
+    tag.framed_write(stream).location(loc!())?;
+    let compressed_size = compressor.write_framed(&buf, stream).location(loc!())?;
+    if buf.capacity() <= MAX_RETAINED_SERIALIZE_BUF_BYTES {
+        *serialize_buf = buf;
+    }
+    Ok((uncompressed_size, compressed_size))
+}
+
+/// Maximum buffered wire bytes of already-queued same-lane `Object`s batched
+/// into a single `BufWriter::flush()` call in `write_loop`.
+const MAX_BATCHED_OBJECT_BYTES: usize = 64 * 1024;
+
+/// Minimum framing header overhead per serialized `MessageType::Object`
+/// (`1 B` `MessageType` + `4 B` uncompressed length + `1 B` compression tag).
+const OBJECT_FRAME_OVERHEAD_BYTES: usize = 6;
+
 fn write_loop<W, ST>(stream: W, input_channel: PriorityReceiver<SendType<ST>>) -> Result<()>
 where
     W: Write,
@@ -952,6 +1165,7 @@ where
     );
 
     let mut object_compressor = ObjectCompressor::new(1).location(loc!())?;
+    let mut serialize_buf = AlignedVec::new();
 
     Version::new().framed_write(&mut stream).location(loc!())?;
     stream.flush().location(loc!())?;
@@ -969,16 +1183,40 @@ where
         .entered();
         let (uncompressed_size, compressed_size) = match obj {
             SendType::Object(obj) => {
-                let serialized_data = debug_span!("serialize")
-                    .in_scope(|| rkyv::to_bytes::<RancorError>(&obj))
-                    .location(loc!())?;
-                MessageType::Object
-                    .framed_write(&mut stream)
-                    .location(loc!())?;
-                let compressed_size = object_compressor
-                    .write_framed(&serialized_data, &mut stream)
-                    .location(loc!())?;
-                (serialized_data.len(), compressed_size)
+                let batch_prio = obj.priority();
+                let (mut uncompressed_size, mut compressed_size) = write_serialized_object(
+                    MessageType::Object,
+                    &obj,
+                    &mut serialize_buf,
+                    &mut object_compressor,
+                    &mut stream,
+                )
+                .location(loc!())?;
+                if batch_prio != OutboundPriority::Bulk {
+                    let mut batch_wire_bytes = compressed_size + OBJECT_FRAME_OVERHEAD_BYTES;
+                    while batch_wire_bytes < MAX_BATCHED_OBJECT_BYTES
+                        && let Some(next_msg) = input_channel.try_recv_if(|msg| {
+                            matches!(msg, SendType::Object(next) if next.priority() == batch_prio)
+                        })
+                    {
+                        let SendType::Object(next_obj) = next_msg else {
+                            unreachable!("try_recv_if matched SendType::Object");
+                        };
+                        debug!("sending obj: {:?}", next_obj);
+                        let (next_uncomp, next_comp) = write_serialized_object(
+                            MessageType::Object,
+                            &next_obj,
+                            &mut serialize_buf,
+                            &mut object_compressor,
+                            &mut stream,
+                        )
+                        .location(loc!())?;
+                        uncompressed_size += next_uncomp;
+                        compressed_size += next_comp;
+                        batch_wire_bytes += next_comp + OBJECT_FRAME_OVERHEAD_BYTES;
+                    }
+                }
+                (uncompressed_size, compressed_size)
             },
             SendType::RawBuffer(streaming_tiles) => {
                 let uncompressed_size = streaming_tiles.uncompressed_size();
@@ -997,15 +1235,14 @@ where
                             {
                                 match high_msg {
                                     SendType::Object(high_obj) => {
-                                        let serialized_data =
-                                            rkyv::to_bytes::<RancorError>(&high_obj)
-                                                .location(loc!())?;
-                                        TileStreamMarker::InterleavedObject
-                                            .framed_write(stream)
-                                            .location(loc!())?;
-                                        object_compressor
-                                            .write_framed(&serialized_data, stream)
-                                            .location(loc!())?;
+                                        write_serialized_object(
+                                            TileStreamMarker::InterleavedObject,
+                                            &high_obj,
+                                            &mut serialize_buf,
+                                            &mut object_compressor,
+                                            stream,
+                                        )
+                                        .location(loc!())?;
                                         interleaved_count += 1;
                                         wrote_any = true;
                                     },

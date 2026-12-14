@@ -438,6 +438,16 @@ pub enum KeyboardEvent {
     },
 }
 
+/// Minimum exact `wl_fixed` 24.8 value (`i32::MIN / 256`).
+const WL_FIXED_MIN: f64 = -8_388_608.0;
+/// Maximum exact `wl_fixed` 24.8 value (`i32::MAX / 256`).
+const WL_FIXED_MAX: f64 = 8_388_607.996_093_75;
+
+#[inline]
+const fn is_wl_fixed_representable(v: f64) -> bool {
+    v.is_finite() && v >= WL_FIXED_MIN && v <= WL_FIXED_MAX
+}
+
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum AxisRelativeDirection {
     #[default]
@@ -454,6 +464,34 @@ pub struct AxisScroll {
     pub v120: i32,
     pub relative_direction: AxisRelativeDirection,
     pub stop: bool,
+}
+
+impl AxisScroll {
+    /// Merges `newer` into `self` by summing continuous (`absolute`) and
+    /// discrete (`v120`) scroll deltas when neither event stops the axis,
+    /// both share `relative_direction`, and neither sum overflows.
+    #[inline]
+    pub fn try_merge(self, newer: Self) -> Option<Self> {
+        if self.stop
+            || newer.stop
+            || self.relative_direction != newer.relative_direction
+            || !self.absolute.is_finite()
+            || !newer.absolute.is_finite()
+        {
+            return None;
+        }
+        let absolute = self.absolute + newer.absolute;
+        let v120 = self.v120.checked_add(newer.v120)?;
+        if !is_wl_fixed_representable(absolute) {
+            return None;
+        }
+        Some(Self {
+            absolute,
+            v120,
+            relative_direction: self.relative_direction,
+            stop: false,
+        })
+    }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
@@ -688,16 +726,67 @@ impl PointerGestureEvent {
     pub const fn has_finite_floats(&self) -> bool {
         self.kind.has_finite_floats()
     }
-}
 
-/// Minimum exact `wl_fixed` 24.8 value (`i32::MIN / 256`).
-const WL_FIXED_MIN: f64 = -8_388_608.0;
-/// Maximum exact `wl_fixed` 24.8 value (`i32::MAX / 256`).
-const WL_FIXED_MAX: f64 = 8_388_607.996_093_75;
-
-#[inline]
-const fn is_wl_fixed_representable(v: f64) -> bool {
-    v.is_finite() && v >= WL_FIXED_MIN && v <= WL_FIXED_MAX
+    /// Merges consecutive same-surface `SwipeUpdate` or `PinchUpdate` events by
+    /// summing per-event deltas (`dx`, `dy`, and `rotation` for pinch) and
+    /// adopting `newer`'s timestamp (and absolute `scale` for pinch). Returns
+    /// `None` for non-update or cross-surface gestures, non-finite floats, or
+    /// sums that exceed the `wl_fixed` 24.8 range.
+    #[inline]
+    pub fn try_merge(self, newer: Self) -> Option<Self> {
+        if self.surface_id != newer.surface_id
+            || !self.has_finite_floats()
+            || !newer.has_finite_floats()
+        {
+            return None;
+        }
+        let kind = match (self.kind, newer.kind) {
+            (
+                PointerGestureEventKind::SwipeUpdate { dx, dy },
+                PointerGestureEventKind::SwipeUpdate { dx: n_dx, dy: n_dy },
+            ) => {
+                let dx = dx + n_dx;
+                let dy = dy + n_dy;
+                if !is_wl_fixed_representable(dx) || !is_wl_fixed_representable(dy) {
+                    return None;
+                }
+                PointerGestureEventKind::SwipeUpdate { dx, dy }
+            },
+            (
+                PointerGestureEventKind::PinchUpdate {
+                    dx, dy, rotation, ..
+                },
+                PointerGestureEventKind::PinchUpdate {
+                    dx: n_dx,
+                    dy: n_dy,
+                    scale,
+                    rotation: n_rot,
+                },
+            ) => {
+                let dx = dx + n_dx;
+                let dy = dy + n_dy;
+                let rotation = rotation + n_rot;
+                if !is_wl_fixed_representable(dx)
+                    || !is_wl_fixed_representable(dy)
+                    || !is_wl_fixed_representable(rotation)
+                {
+                    return None;
+                }
+                PointerGestureEventKind::PinchUpdate {
+                    dx,
+                    dy,
+                    scale,
+                    rotation,
+                }
+            },
+            _ => return None,
+        };
+        Some(Self {
+            surface_id: self.surface_id,
+            time: newer.time,
+            kind,
+        })
+    }
 }
 
 /// Host `zwp_relative_pointer_v1.relative_motion` event forwarded from `wprsc`

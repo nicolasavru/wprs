@@ -881,3 +881,973 @@ fn test_live_write_read_loop_event_normal_preempts_bulk_chunks() {
     write_handle.join().unwrap().unwrap();
     assert!(read_handle.join().unwrap().is_err());
 }
+
+struct CountingWriter<W> {
+    inner: W,
+    write_calls: Arc<AtomicUsize>,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.write_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_write_serialized_object_reuses_and_shrinks_aligned_vec() {
+    let mut serialize_buf = AlignedVec::new();
+    let mut comp = ObjectCompressor::new(1).unwrap();
+    let mut wire = Vec::new();
+    let mut expected = Vec::new();
+
+    // 1. Small objects allocate once and reuse the exact same buffer.
+    let first = Event::Heartbeat { seq: 1 };
+    write_serialized_object(
+        MessageType::Object,
+        &first,
+        &mut serialize_buf,
+        &mut comp,
+        &mut wire,
+    )
+    .unwrap();
+    expected.push(first);
+    let small_ptr = serialize_buf.as_ptr();
+    let small_cap = serialize_buf.capacity();
+    assert!(small_cap > 0 && small_cap <= MAX_RETAINED_SERIALIZE_BUF_BYTES);
+
+    for seq in 2..=20u64 {
+        let ev = Event::Heartbeat { seq };
+        write_serialized_object(
+            MessageType::Object,
+            &ev,
+            &mut serialize_buf,
+            &mut comp,
+            &mut wire,
+        )
+        .unwrap();
+        expected.push(ev);
+        assert_eq!(serialize_buf.as_ptr(), small_ptr);
+        assert_eq!(serialize_buf.capacity(), small_cap);
+    }
+
+    // 2. Normal <= 64 KiB clipboard chunks grow to <= 256 KiB and reuse
+    //    across consecutive chunks without reallocating.
+    let chunk_a = Event::Data(wayland::DataEvent::TransferData(
+        wayland::TransferId(1),
+        wayland::DataToTransfer::chunk(vec![0x5A; wayland::DATA_TRANSFER_CHUNK_BYTES], false),
+    ));
+    write_serialized_object(
+        MessageType::Object,
+        &chunk_a,
+        &mut serialize_buf,
+        &mut comp,
+        &mut wire,
+    )
+    .unwrap();
+    expected.push(chunk_a);
+    let chunk_ptr = serialize_buf.as_ptr();
+    let chunk_cap = serialize_buf.capacity();
+    assert!(chunk_cap >= wayland::DATA_TRANSFER_CHUNK_BYTES);
+    assert!(chunk_cap <= MAX_RETAINED_SERIALIZE_BUF_BYTES);
+
+    let chunk_b = Event::Data(wayland::DataEvent::TransferData(
+        wayland::TransferId(1),
+        wayland::DataToTransfer::final_chunk(vec![0x3C; wayland::DATA_TRANSFER_CHUNK_BYTES]),
+    ));
+    write_serialized_object(
+        MessageType::Object,
+        &chunk_b,
+        &mut serialize_buf,
+        &mut comp,
+        &mut wire,
+    )
+    .unwrap();
+    expected.push(chunk_b);
+    assert_eq!(serialize_buf.as_ptr(), chunk_ptr);
+    assert_eq!(serialize_buf.capacity(), chunk_cap);
+
+    // 3. Oversized object (> MAX_RETAINED_SERIALIZE_BUF_BYTES) drops the
+    //    oversized allocation so idle capacity returns to <= 64 KiB.
+    let oversized = Event::Data(wayland::DataEvent::TransferData(
+        wayland::TransferId(2),
+        wayland::DataToTransfer::final_chunk(vec![0xA5; MAX_RETAINED_SERIALIZE_BUF_BYTES + 4096]),
+    ));
+    write_serialized_object(
+        MessageType::Object,
+        &oversized,
+        &mut serialize_buf,
+        &mut comp,
+        &mut wire,
+    )
+    .unwrap();
+    expected.push(oversized);
+    assert!(serialize_buf.capacity() <= 64 * 1024);
+
+    // 4. Subsequent small object stays small and all objects decode bit-exact.
+    let tail = Event::Heartbeat { seq: 99 };
+    write_serialized_object(
+        MessageType::Object,
+        &tail,
+        &mut serialize_buf,
+        &mut comp,
+        &mut wire,
+    )
+    .unwrap();
+    expected.push(tail);
+    assert!(serialize_buf.capacity() > 0 && serialize_buf.capacity() <= 64 * 1024);
+
+    let mut cursor = std::io::Cursor::new(&wire);
+    let mut decomp = ObjectDecompressor::new().unwrap();
+    let mut decoded = Vec::with_capacity(expected.len());
+    for _ in 0..expected.len() {
+        assert_eq!(
+            MessageType::framed_read(&mut cursor).unwrap(),
+            MessageType::Object
+        );
+        let ev = decomp
+            .read_framed_with(&mut cursor, |buf| {
+                rkyv::from_bytes::<Event, RancorError>(buf).location(loc!())
+            })
+            .unwrap();
+        decoded.push(ev);
+    }
+    assert_eq!(decoded, expected);
+    assert_eq!(cursor.position() as usize, wire.len());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
+    // 1. 10 queued Normal objects flush in a single `write()` syscall, and
+    //    subsequent uncontended single objects flush immediately with zero delay.
+    {
+        let (write_sock, read_sock) = UnixStream::pair().unwrap();
+        read_sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let counting = CountingWriter {
+            inner: write_sock,
+            write_calls: write_calls.clone(),
+        };
+        let (tx, rx) = priority_channel::<SendType<Request>>();
+        let (read_tx, read_rx): (
+            channel::SyncSender<(u64, RecvType<Request>)>,
+            Channel<(u64, RecvType<Request>)>,
+        ) = channel::sync_channel(CHANNEL_SIZE);
+
+        let burst: Vec<Request> = (1..=10u64)
+            .map(|i| {
+                Request::Toplevel(xdg_shell::ToplevelRequest {
+                    surface: wayland::ClientSurface {
+                        client: ClientId(1),
+                        surface: wayland::WlSurfaceId(i),
+                    },
+                    payload: xdg_shell::ToplevelRequestPayload::Move(xdg_shell::Move {
+                        serial: i as u32,
+                    }),
+                })
+            })
+            .collect();
+        for req in &burst {
+            assert!(tx.send(req.priority(), SendType::Object(req.clone())));
+        }
+
+        let write_handle = thread::spawn(move || write_loop(counting, rx));
+        let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+
+        for expected in &burst {
+            assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == *expected));
+        }
+        // 1 write for Version handshake + 1 batched write for all 10 objects.
+        assert_eq!(write_calls.load(Ordering::Relaxed), 2);
+
+        // Uncontended single objects flush immediately without waiting for
+        // a follow-up message.
+        let single1 = Request::HeartbeatAck { seq: 101 };
+        assert!(tx.send(single1.priority(), SendType::Object(single1.clone())));
+        assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == single1));
+        assert_eq!(write_calls.load(Ordering::Relaxed), 3);
+
+        let single2 = Request::HeartbeatAck { seq: 102 };
+        assert!(tx.send(single2.priority(), SendType::Object(single2.clone())));
+        assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == single2));
+        assert_eq!(write_calls.load(Ordering::Relaxed), 4);
+
+        drop(tx);
+        write_handle.join().unwrap().unwrap();
+        assert!(read_handle.join().unwrap().is_err());
+    }
+
+    // 2. Object -> RawBuffer -> Object stops batching before RawBuffer
+    //    without reordering, and respects MAX_BATCHED_OBJECT_BYTES.
+    {
+        let (write_sock, read_sock) = UnixStream::pair().unwrap();
+        read_sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let counting = CountingWriter {
+            inner: write_sock,
+            write_calls: write_calls.clone(),
+        };
+        let (tx, rx) = priority_channel::<SendType<Request>>();
+        let (read_tx, read_rx): (
+            channel::SyncSender<(u64, RecvType<Request>)>,
+            Channel<(u64, RecvType<Request>)>,
+        ) = channel::sync_channel(CHANNEL_SIZE);
+
+        let req = |id: u64| {
+            Request::Surface(wayland::SurfaceRequest {
+                surface: wayland::ClientSurface {
+                    client: ClientId(1),
+                    surface: wayland::WlSurfaceId(id),
+                },
+                payload: wayland::SurfaceRequestPayload::Destroyed,
+            })
+        };
+        let tile = framing::CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: framing::TilePayload::Leaf(framing::LeafPayload::Solid([9, 8, 7, 0xFF])),
+        };
+        let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+        tiles_tx.send(tile.clone()).unwrap();
+        drop(tiles_tx);
+        let raw_buf = SendType::RawBuffer(StreamingCompressedTiles {
+            header: framing::RawBufferHeader {
+                frame_seq: 1,
+                client: ClientId(1),
+                surface: wayland::WlSurfaceId(99),
+                metadata: wayland::BufferMetadata {
+                    width: 16,
+                    height: 16,
+                    stride: 64,
+                    format: wayland::BufferFormat::Xrgb8888,
+                },
+                incremental: false,
+                copy_rects: Vec::new(),
+                reset_tile_cache: None,
+                tile_rects: vec![framing::TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 16,
+                    h: 16,
+                }],
+            },
+            tiles: tiles_rx,
+        });
+
+        assert!(tx.send(OutboundPriority::Normal, SendType::Object(req(1))));
+        assert!(tx.send(OutboundPriority::Normal, SendType::Object(req(2))));
+        assert!(tx.send(raw_buf.priority(), raw_buf));
+        assert!(tx.send(OutboundPriority::Normal, SendType::Object(req(3))));
+        assert!(tx.send(OutboundPriority::Normal, SendType::Object(req(4))));
+        drop(tx);
+
+        let write_handle = thread::spawn(move || write_loop(counting, rx));
+        let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+
+        assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == req(1)));
+        assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == req(2)));
+        match read_rx.recv().unwrap().1 {
+            RecvType::RawBuffer(ts) => {
+                let got: Vec<_> = ts.tiles.into_iter().collect::<Result<Vec<_>>>().unwrap();
+                assert_eq!(got, vec![tile]);
+            },
+            other => panic!("expected RawBuffer, got {other:?}"),
+        }
+        assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == req(3)));
+        assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == req(4)));
+
+        write_handle.join().unwrap().unwrap();
+        assert!(read_handle.join().unwrap().is_err());
+        // Version (1) + [req(1), req(2)] (1) + RawBuffer header (1) + tile (1)
+        // + [req(3), req(4)] (1) = 5 writes total.
+        assert_eq!(write_calls.load(Ordering::Relaxed), 5);
+    }
+
+    // 3. Non-Bulk object does not batch behind Bulk clipboard chunks, and
+    //    Bulk chunks each flush independently; large Normal bursts split
+    //    at MAX_BATCHED_OBJECT_BYTES.
+    {
+        let (write_sock, read_sock) = UnixStream::pair().unwrap();
+        read_sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let counting = CountingWriter {
+            inner: write_sock,
+            write_calls: write_calls.clone(),
+        };
+        let (tx, rx) = priority_channel::<SendType<Event>>();
+        let (read_tx, read_rx): (
+            channel::SyncSender<(u64, RecvType<Event>)>,
+            Channel<(u64, RecvType<Event>)>,
+        ) = channel::sync_channel(CHANNEL_SIZE);
+
+        let hb = Event::Heartbeat { seq: 7 };
+        let bulk0 = Event::Data(wayland::DataEvent::TransferData(
+            wayland::TransferId(1),
+            wayland::DataToTransfer::chunk(vec![0x11; 1024], false),
+        ));
+        let bulk1 = Event::Data(wayland::DataEvent::TransferData(
+            wayland::TransferId(1),
+            wayland::DataToTransfer::final_chunk(vec![0x22; 1024]),
+        ));
+        assert!(tx.send(bulk0.priority(), SendType::Object(bulk0.clone())));
+        assert!(tx.send(bulk1.priority(), SendType::Object(bulk1.clone())));
+        assert!(tx.send(hb.priority(), SendType::Object(hb.clone())));
+        drop(tx);
+
+        let write_handle = thread::spawn(move || write_loop(counting, rx));
+        let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+
+        assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == hb));
+        assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == bulk0));
+        assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(e) if e == bulk1));
+
+        write_handle.join().unwrap().unwrap();
+        assert!(read_handle.join().unwrap().is_err());
+        // Version (1) + Heartbeat (1) + bulk0 (1) + bulk1 (1) = 4 writes.
+        assert_eq!(write_calls.load(Ordering::Relaxed), 4);
+    }
+
+    // 4. Normal burst exceeding MAX_BATCHED_OBJECT_BYTES flushes in chunks
+    //    rather than buffering unboundedly.
+    {
+        let (write_sock, read_sock) = UnixStream::pair().unwrap();
+        read_sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let counting = CountingWriter {
+            inner: write_sock,
+            write_calls: write_calls.clone(),
+        };
+        let (tx, rx) = priority_channel::<SendType<Request>>();
+        let (read_tx, read_rx): (
+            channel::SyncSender<(u64, RecvType<Request>)>,
+            Channel<(u64, RecvType<Request>)>,
+        ) = channel::sync_channel(CHANNEL_SIZE);
+
+        // 30 x ~3 KiB uncompressed (raw <= 4096 B) objects = ~90 KiB > 64 KiB cap.
+        let mime = "x".repeat(3000);
+        let burst: Vec<Request> = (0..30u64)
+            .map(|i| {
+                Request::Selection(wayland::SelectionMessage::Offer {
+                    kind: wayland::SelectionKind::Clipboard,
+                    selection_id: wayland::SelectionId(i),
+                    serial: None,
+                    mime_types: vec![mime.clone()],
+                })
+            })
+            .collect();
+        for req in &burst {
+            assert!(tx.send(req.priority(), SendType::Object(req.clone())));
+        }
+        drop(tx);
+
+        let write_handle = thread::spawn(move || write_loop(counting, rx));
+        let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+
+        for expected in &burst {
+            assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == *expected));
+        }
+        write_handle.join().unwrap().unwrap();
+        assert!(read_handle.join().unwrap().is_err());
+        let writes = write_calls.load(Ordering::Relaxed);
+        // Version (1) + 2 batched flushes = 3 writes (well below 31, and > 2).
+        assert_eq!(writes, 3);
+    }
+}
+
+#[test]
+fn test_pointer_motion_coalescing_rules() {
+    let s1 = wayland::WlSurfaceId(10);
+    let s2 = wayland::WlSurfaceId(20);
+    let motion = |surface_id, x: f64, y: f64| wayland::PointerEvent {
+        surface_id,
+        position: (x, y).into(),
+        kind: wayland::PointerEventKind::Motion,
+    };
+    let motion_frame = |surface_id, x, y| Event::PointerFrame(vec![motion(surface_id, x, y)]);
+    let press_frame = |surface_id, x, y, serial| {
+        Event::PointerFrame(vec![wayland::PointerEvent {
+            surface_id,
+            position: (x, y).into(),
+            kind: wayland::PointerEventKind::Press {
+                button: 0x110,
+                serial,
+            },
+        }])
+    };
+    let release_frame = |surface_id, x, y, serial| {
+        Event::PointerFrame(vec![wayland::PointerEvent {
+            surface_id,
+            position: (x, y).into(),
+            kind: wayland::PointerEventKind::Release {
+                button: 0x110,
+                serial,
+            },
+        }])
+    };
+    let enter_frame = |surface_id, x, y| {
+        Event::PointerFrame(vec![wayland::PointerEvent {
+            surface_id,
+            position: (x, y).into(),
+            kind: wayland::PointerEventKind::Enter { serial: 1 },
+        }])
+    };
+    let leave_frame = |surface_id, x, y| {
+        Event::PointerFrame(vec![wayland::PointerEvent {
+            surface_id,
+            position: (x, y).into(),
+            kind: wayland::PointerEventKind::Leave { serial: 2 },
+        }])
+    };
+    let axis_frame = |surface_id, x, y| {
+        Event::PointerFrame(vec![wayland::PointerEvent {
+            surface_id,
+            position: (x, y).into(),
+            kind: wayland::PointerEventKind::Axis {
+                horizontal: wayland::AxisScroll {
+                    absolute: 0.0,
+                    v120: 0,
+                    relative_direction: Default::default(),
+                    stop: false,
+                },
+                vertical: wayland::AxisScroll {
+                    absolute: 15.0,
+                    v120: 120,
+                    relative_direction: Default::default(),
+                    stop: false,
+                },
+                source: None,
+            },
+        }])
+    };
+
+    let drain_all = |rx: &PriorityReceiver<SendType<Event>>| -> Vec<Event> {
+        let mut out = Vec::new();
+        while let Ok(SendType::Object(ev)) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    };
+
+    // 1. Consecutive same-surface motion-only frames coalesce to the latest
+    //    position while keeping queue depth O(1).
+    let (tx, rx) = priority_channel::<SendType<Event>>();
+    for i in 1..=50 {
+        let ev = motion_frame(s1, f64::from(i), f64::from(i) * 2.0);
+        assert!(tx.send(ev.priority(), SendType::Object(ev)));
+    }
+    assert_eq!(rx.inner.queued_len.load(Ordering::Acquire), 1);
+    assert_eq!(drain_all(&rx), vec![motion_frame(s1, 50.0, 100.0)]);
+
+    // Multi-motion older frame coalesces cleanly into a newer single-motion frame.
+    let multi_older = Event::PointerFrame(vec![motion(s1, 1.0, 1.0), motion(s1, 2.0, 2.0)]);
+    let single_newer = motion_frame(s1, 3.0, 4.0);
+    assert!(tx.send(multi_older.priority(), SendType::Object(multi_older)));
+    assert!(tx.send(
+        single_newer.priority(),
+        SendType::Object(single_newer.clone())
+    ));
+    assert_eq!(drain_all(&rx), vec![single_newer]);
+
+    // 2. Different-surface motion frames (and multi-surface frames) do NOT coalesce.
+    let m_s1 = motion_frame(s1, 1.0, 1.0);
+    let m_s2 = motion_frame(s2, 2.0, 2.0);
+    let multi_surf = Event::PointerFrame(vec![motion(s1, 3.0, 3.0), motion(s2, 4.0, 4.0)]);
+    let m_s1_after = motion_frame(s1, 5.0, 5.0);
+    for ev in [&m_s1, &m_s2, &multi_surf, &m_s1_after] {
+        assert!(tx.send(ev.priority(), SendType::Object(ev.clone())));
+    }
+    assert_eq!(drain_all(&rx), vec![m_s1, m_s2, multi_surf, m_s1_after]);
+
+    // 3. Motion -> Press -> Motion -> Release preserves exact pre-click and
+    //    pre-release coordinates and never drops or merges across buttons.
+    for i in 1..=20 {
+        let ev = motion_frame(s1, f64::from(i), f64::from(i));
+        assert!(tx.send(ev.priority(), SendType::Object(ev)));
+    }
+    let press = press_frame(s1, 20.0, 20.0, 10);
+    assert!(tx.send(press.priority(), SendType::Object(press.clone())));
+    for i in 21..=40 {
+        let ev = motion_frame(s1, f64::from(i), f64::from(i));
+        assert!(tx.send(ev.priority(), SendType::Object(ev)));
+    }
+    let release = release_frame(s1, 40.0, 40.0, 11);
+    assert!(tx.send(release.priority(), SendType::Object(release.clone())));
+    assert_eq!(
+        drain_all(&rx),
+        vec![
+            motion_frame(s1, 20.0, 20.0),
+            press,
+            motion_frame(s1, 40.0, 40.0),
+            release,
+        ]
+    );
+
+    // 4. Enter, Leave, stop-Axis, mixed Enter+Motion, empty PointerFrame, and
+    //    intervening KeyboardEvent NEVER coalesce.
+    let enter = enter_frame(s1, 1.0, 1.0);
+    let m1 = motion_frame(s1, 2.0, 2.0);
+    let axis1 = axis_frame(s1, 2.0, 2.0);
+    let axis_stop = Event::PointerFrame(vec![wayland::PointerEvent {
+        surface_id: s1,
+        position: (2.0, 2.0).into(),
+        kind: wayland::PointerEventKind::Axis {
+            horizontal: wayland::AxisScroll::default(),
+            vertical: wayland::AxisScroll {
+                absolute: 0.0,
+                v120: 0,
+                relative_direction: Default::default(),
+                stop: true,
+            },
+            source: None,
+        },
+    }]);
+    let mixed_enter_motion = Event::PointerFrame(vec![
+        wayland::PointerEvent {
+            surface_id: s1,
+            position: (3.0, 3.0).into(),
+            kind: wayland::PointerEventKind::Enter { serial: 3 },
+        },
+        motion(s1, 3.0, 3.0),
+    ]);
+    let m2 = motion_frame(s1, 4.0, 4.0);
+    let kbd = Event::KeyboardEvent(wayland::KeyboardEvent::Leave { serial: 4 });
+    let m3 = motion_frame(s1, 5.0, 5.0);
+    let empty = Event::PointerFrame(Vec::new());
+    let m4 = motion_frame(s1, 6.0, 6.0);
+    let leave = leave_frame(s1, 6.0, 6.0);
+    let non_coalescing = vec![
+        enter,
+        m1,
+        axis1,
+        axis_stop,
+        mixed_enter_motion,
+        m2,
+        kbd,
+        m3,
+        empty,
+        m4,
+        leave,
+    ];
+    for ev in &non_coalescing {
+        assert!(tx.send(ev.priority(), SendType::Object(ev.clone())));
+    }
+    assert_eq!(drain_all(&rx), non_coalescing);
+
+    // 5. Request never coalesces.
+    let (rtx, rrx) = priority_channel::<SendType<Request>>();
+    let hb1 = Request::HeartbeatAck { seq: 1 };
+    let hb2 = Request::HeartbeatAck { seq: 1 };
+    assert!(rtx.send(hb1.priority(), SendType::Object(hb1.clone())));
+    assert!(rtx.send(hb2.priority(), SendType::Object(hb2.clone())));
+    assert!(matches!(rrx.try_recv(), Ok(SendType::Object(r)) if r == hb1));
+    assert!(matches!(rrx.try_recv(), Ok(SendType::Object(r)) if r == hb2));
+    assert!(matches!(rrx.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[test]
+fn test_additive_input_coalescing_relative_axis_and_gestures() {
+    let s1 = wayland::WlSurfaceId(10);
+    let s2 = wayland::WlSurfaceId(20);
+    let drain_all = |rx: &PriorityReceiver<SendType<Event>>| -> Vec<Event> {
+        let mut out = Vec::new();
+        while let Ok(SendType::Object(ev)) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    };
+
+    let (tx, rx) = priority_channel::<SendType<Event>>();
+
+    // 1. PointerRelativeMotion sums deltas and adopts newer utime while
+    //    refusing non-finite or wl_fixed-overflowing merges.
+    let rel1 = Event::PointerRelativeMotion(wayland::PointerRelativeMotionEvent {
+        utime: 1_000,
+        dx: 1.5,
+        dy: -2.25,
+        dx_unaccel: 2.0,
+        dy_unaccel: -3.0,
+    });
+    let rel2 = Event::PointerRelativeMotion(wayland::PointerRelativeMotionEvent {
+        utime: 2_500,
+        dx: 3.25,
+        dy: 0.75,
+        dx_unaccel: 4.5,
+        dy_unaccel: 1.0,
+    });
+    assert!(tx.send(rel1.priority(), SendType::Object(rel1)));
+    assert!(tx.send(rel2.priority(), SendType::Object(rel2)));
+    assert_eq!(rx.inner.queued_len.load(Ordering::Acquire), 1);
+    assert_eq!(
+        drain_all(&rx),
+        vec![Event::PointerRelativeMotion(
+            wayland::PointerRelativeMotionEvent {
+                utime: 2_500,
+                dx: 4.75,
+                dy: -1.5,
+                dx_unaccel: 6.5,
+                dy_unaccel: -2.0,
+            }
+        )]
+    );
+
+    let rel_big = Event::PointerRelativeMotion(wayland::PointerRelativeMotionEvent {
+        utime: 3_000,
+        dx: 5_000_000.0,
+        dy: 0.0,
+        dx_unaccel: 0.0,
+        dy_unaccel: 0.0,
+    });
+    let rel_overflow = Event::PointerRelativeMotion(wayland::PointerRelativeMotionEvent {
+        utime: 4_000,
+        dx: 5_000_000.0,
+        dy: 0.0,
+        dx_unaccel: 0.0,
+        dy_unaccel: 0.0,
+    });
+    assert!(tx.send(rel_big.priority(), SendType::Object(rel_big.clone())));
+    assert!(tx.send(
+        rel_overflow.priority(),
+        SendType::Object(rel_overflow.clone())
+    ));
+    assert_eq!(drain_all(&rx), vec![rel_big, rel_overflow]);
+
+    // 2. Axis frames with stop == false on the same surface, source, and
+    //    relative_direction sum horizontal/vertical deltas and adopt the
+    //    latest position; stop/source/direction/surface/overflow act as barriers.
+    let make_axis = |surface_id,
+                     pos: (f64, f64),
+                     h: (f64, i32, wayland::AxisRelativeDirection, bool),
+                     v: (f64, i32, wayland::AxisRelativeDirection, bool),
+                     source| {
+        Event::PointerFrame(vec![wayland::PointerEvent {
+            surface_id,
+            position: pos.into(),
+            kind: wayland::PointerEventKind::Axis {
+                horizontal: wayland::AxisScroll {
+                    absolute: h.0,
+                    v120: h.1,
+                    relative_direction: h.2,
+                    stop: h.3,
+                },
+                vertical: wayland::AxisScroll {
+                    absolute: v.0,
+                    v120: v.1,
+                    relative_direction: v.2,
+                    stop: v.3,
+                },
+                source,
+            },
+        }])
+    };
+    let ident = wayland::AxisRelativeDirection::Identical;
+    let inv = wayland::AxisRelativeDirection::Inverted;
+    let ax1 = make_axis(
+        s1,
+        (10.0, 20.0),
+        (1.5, 0, ident, false),
+        (15.0, 120, ident, false),
+        Some(wayland::AxisSource::Wheel),
+    );
+    let ax2 = make_axis(
+        s1,
+        (12.0, 25.0),
+        (-0.5, 0, ident, false),
+        (7.5, 60, ident, false),
+        Some(wayland::AxisSource::Wheel),
+    );
+    assert!(tx.send(ax1.priority(), SendType::Object(ax1)));
+    assert!(tx.send(ax2.priority(), SendType::Object(ax2)));
+    assert_eq!(rx.inner.queued_len.load(Ordering::Acquire), 1);
+    assert_eq!(
+        drain_all(&rx),
+        vec![make_axis(
+            s1,
+            (12.0, 25.0),
+            (1.0, 0, ident, false),
+            (22.5, 180, ident, false),
+            Some(wayland::AxisSource::Wheel),
+        )]
+    );
+
+    let ax_base = make_axis(
+        s1,
+        (1.0, 1.0),
+        (0.0, 0, ident, false),
+        (5.0, i32::MAX - 10, ident, false),
+        Some(wayland::AxisSource::Finger),
+    );
+    let ax_v120_ovf = make_axis(
+        s1,
+        (1.0, 1.0),
+        (0.0, 0, ident, false),
+        (5.0, 20, ident, false),
+        Some(wayland::AxisSource::Finger),
+    );
+    let ax_stop = make_axis(
+        s1,
+        (1.0, 1.0),
+        (0.0, 0, ident, false),
+        (0.0, 0, ident, true),
+        Some(wayland::AxisSource::Finger),
+    );
+    let ax_diff_src = make_axis(
+        s1,
+        (1.0, 1.0),
+        (0.0, 0, ident, false),
+        (5.0, 0, ident, false),
+        Some(wayland::AxisSource::Wheel),
+    );
+    let ax_diff_dir = make_axis(
+        s1,
+        (1.0, 1.0),
+        (0.0, 0, ident, false),
+        (5.0, 0, inv, false),
+        Some(wayland::AxisSource::Wheel),
+    );
+    let ax_diff_surf = make_axis(
+        s2,
+        (1.0, 1.0),
+        (0.0, 0, ident, false),
+        (5.0, 0, inv, false),
+        Some(wayland::AxisSource::Wheel),
+    );
+    let ax_barriers = vec![
+        ax_base,
+        ax_v120_ovf,
+        ax_stop,
+        ax_diff_src,
+        ax_diff_dir,
+        ax_diff_surf,
+    ];
+    for ev in &ax_barriers {
+        assert!(tx.send(ev.priority(), SendType::Object(ev.clone())));
+    }
+    assert_eq!(drain_all(&rx), ax_barriers);
+
+    // 3. SwipeUpdate sums (dx, dy) and adopts newer time; Begin/End and
+    //    cross-surface events act as barriers.
+    let swipe_begin = Event::PointerGesture(wayland::PointerGestureEvent::begin(
+        wayland::PointerGestureKind::Swipe,
+        s1,
+        1,
+        100,
+        3,
+    ));
+    let swipe_u1 = Event::PointerGesture(wayland::PointerGestureEvent {
+        surface_id: s1,
+        time: 110,
+        kind: wayland::PointerGestureEventKind::SwipeUpdate { dx: 4.5, dy: -1.5 },
+    });
+    let swipe_u2 = Event::PointerGesture(wayland::PointerGestureEvent {
+        surface_id: s1,
+        time: 120,
+        kind: wayland::PointerGestureEventKind::SwipeUpdate { dx: -2.0, dy: 3.5 },
+    });
+    let swipe_other_surf = Event::PointerGesture(wayland::PointerGestureEvent {
+        surface_id: s2,
+        time: 125,
+        kind: wayland::PointerGestureEventKind::SwipeUpdate { dx: 1.0, dy: 1.0 },
+    });
+    let swipe_end = Event::PointerGesture(wayland::PointerGestureEvent::end(
+        wayland::PointerGestureKind::Swipe,
+        s1,
+        Some(2),
+        130,
+        false,
+    ));
+    for ev in [
+        swipe_begin.clone(),
+        swipe_u1,
+        swipe_u2,
+        swipe_other_surf.clone(),
+        swipe_end.clone(),
+    ] {
+        assert!(tx.send(ev.priority(), SendType::Object(ev)));
+    }
+    assert_eq!(
+        drain_all(&rx),
+        vec![
+            swipe_begin,
+            Event::PointerGesture(wayland::PointerGestureEvent {
+                surface_id: s1,
+                time: 120,
+                kind: wayland::PointerGestureEventKind::SwipeUpdate { dx: 2.5, dy: 2.0 },
+            }),
+            swipe_other_surf,
+            swipe_end,
+        ]
+    );
+
+    // 4. PinchUpdate sums (dx, dy, rotation) and adopts latest absolute scale
+    //    and timestamp; Begin/End, Hold, and wl_fixed overflow act as barriers.
+    let pinch_begin = Event::PointerGesture(wayland::PointerGestureEvent::begin(
+        wayland::PointerGestureKind::Pinch,
+        s1,
+        3,
+        200,
+        2,
+    ));
+    let pinch_u1 = Event::PointerGesture(wayland::PointerGestureEvent {
+        surface_id: s1,
+        time: 210,
+        kind: wayland::PointerGestureEventKind::PinchUpdate {
+            dx: 1.25,
+            dy: -0.5,
+            scale: 1.1,
+            rotation: 5.0,
+        },
+    });
+    let pinch_u2 = Event::PointerGesture(wayland::PointerGestureEvent {
+        surface_id: s1,
+        time: 220,
+        kind: wayland::PointerGestureEventKind::PinchUpdate {
+            dx: -0.25,
+            dy: 2.0,
+            scale: 1.35,
+            rotation: -1.5,
+        },
+    });
+    let pinch_end = Event::PointerGesture(wayland::PointerGestureEvent::end(
+        wayland::PointerGestureKind::Pinch,
+        s1,
+        Some(4),
+        230,
+        false,
+    ));
+    for ev in [pinch_begin.clone(), pinch_u1, pinch_u2, pinch_end.clone()] {
+        assert!(tx.send(ev.priority(), SendType::Object(ev)));
+    }
+    assert_eq!(
+        drain_all(&rx),
+        vec![
+            pinch_begin,
+            Event::PointerGesture(wayland::PointerGestureEvent {
+                surface_id: s1,
+                time: 220,
+                kind: wayland::PointerGestureEventKind::PinchUpdate {
+                    dx: 1.0,
+                    dy: 1.5,
+                    scale: 1.35,
+                    rotation: 3.5,
+                },
+            }),
+            pinch_end,
+        ]
+    );
+
+    // Overflowing PinchUpdate rotation refuses to coalesce without mutating older.
+    let pinch_big_rot = Event::PointerGesture(wayland::PointerGestureEvent {
+        surface_id: s1,
+        time: 300,
+        kind: wayland::PointerGestureEventKind::PinchUpdate {
+            dx: 0.0,
+            dy: 0.0,
+            scale: 1.0,
+            rotation: 6_000_000.0,
+        },
+    });
+    let pinch_ovf_rot = Event::PointerGesture(wayland::PointerGestureEvent {
+        surface_id: s1,
+        time: 310,
+        kind: wayland::PointerGestureEventKind::PinchUpdate {
+            dx: 0.0,
+            dy: 0.0,
+            scale: 1.2,
+            rotation: 6_000_000.0,
+        },
+    });
+    assert!(tx.send(
+        pinch_big_rot.priority(),
+        SendType::Object(pinch_big_rot.clone())
+    ));
+    assert!(tx.send(
+        pinch_ovf_rot.priority(),
+        SendType::Object(pinch_ovf_rot.clone())
+    ));
+    assert_eq!(drain_all(&rx), vec![pinch_big_rot, pinch_ovf_rot]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_live_write_read_loop_pointer_motion_coalescing_and_batching() {
+    let (write_sock, read_sock) = UnixStream::pair().unwrap();
+    read_sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let write_calls = Arc::new(AtomicUsize::new(0));
+    let counting = CountingWriter {
+        inner: write_sock,
+        write_calls: write_calls.clone(),
+    };
+    let (tx, rx) = priority_channel::<SendType<Event>>();
+    let (read_tx, read_rx): (
+        channel::SyncSender<(u64, RecvType<Event>)>,
+        Channel<(u64, RecvType<Event>)>,
+    ) = channel::sync_channel(CHANNEL_SIZE);
+
+    let s1 = wayland::WlSurfaceId(42);
+    let motion = |x: f64| {
+        Event::PointerFrame(vec![wayland::PointerEvent {
+            surface_id: s1,
+            position: (x, x * 2.0).into(),
+            kind: wayland::PointerEventKind::Motion,
+        }])
+    };
+    let press = Event::PointerFrame(vec![wayland::PointerEvent {
+        surface_id: s1,
+        position: (20.0, 40.0).into(),
+        kind: wayland::PointerEventKind::Press {
+            button: 0x110,
+            serial: 1,
+        },
+    }]);
+    let release = Event::PointerFrame(vec![wayland::PointerEvent {
+        surface_id: s1,
+        position: (40.0, 80.0).into(),
+        kind: wayland::PointerEventKind::Release {
+            button: 0x110,
+            serial: 2,
+        },
+    }]);
+
+    // Pre-populate Motion x 20 + Press + Motion x 20 + Release before
+    // spawning write_loop.
+    for i in 1..=20 {
+        let ev = motion(f64::from(i));
+        assert!(tx.send(ev.priority(), SendType::Object(ev)));
+    }
+    assert!(tx.send(press.priority(), SendType::Object(press.clone())));
+    for i in 21..=40 {
+        let ev = motion(f64::from(i));
+        assert!(tx.send(ev.priority(), SendType::Object(ev)));
+    }
+    assert!(tx.send(release.priority(), SendType::Object(release.clone())));
+    drop(tx);
+
+    let write_handle = thread::spawn(move || write_loop(counting, rx));
+    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+
+    let expected = [motion(20.0), press, motion(40.0), release];
+    for exp in &expected {
+        assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(ev) if ev == *exp));
+    }
+
+    write_handle.join().unwrap().unwrap();
+    assert!(read_handle.join().unwrap().is_err());
+    // 1 Version handshake write + 1 batched write for all 4 surviving events!
+    assert_eq!(write_calls.load(Ordering::Relaxed), 2);
+}
