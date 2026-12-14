@@ -107,6 +107,7 @@ use super::simd_bytes::Avx512Bytes;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::AosKernel;
 use crate::filtering::PaletteKernel;
+use crate::filtering::ROW_COST_CAP;
 use crate::filtering::RowDiffKernel;
 use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
 use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
@@ -529,26 +530,41 @@ fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool>(
     }
 }
 
+/// Max 64-byte vectors accumulated into `u8` capped-SAD lanes before folding to
+/// `u64` (`31 * ROW_COST_CAP = 248 <= 255`).
+const COST_CHUNK_VECS: usize = (u8::MAX / ROW_COST_CAP) as usize;
+
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-fn row_sub3_forward_and_sads_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
+fn row_sub3_forward_and_costs_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
     let len = cur.len().min(dst.len());
     debug_assert_eq!(cur.len(), dst.len());
     let (cur_chunks, cur_rem) = cur[..len].as_chunks::<64>();
     let (dst_chunks, dst_rem) = dst[..len].as_chunks_mut::<64>();
     let zero = _mm512_setzero_si512();
     let shift_idx = load_table(&SHIFT_LEFT3_IDX);
+    let v_cap = _mm512_set1_epi8(ROW_COST_CAP as i8);
     let mut acc_none = zero;
     let mut acc_sub = zero;
     let mut prev = zero;
-    for (src_chunk, dst_chunk) in cur_chunks.iter().zip(dst_chunks) {
-        let c: __m512i = bytemuck::cast(*src_chunk);
-        let shifted = _mm512_permutex2var_epi8(prev, shift_idx, c);
-        let sub = _mm512_sub_epi8(c, shifted);
-        prev = c;
-        *dst_chunk = bytemuck::cast(sub);
-        acc_none = _mm512_add_epi64(acc_none, _mm512_sad_epu8(_mm512_abs_epi8(c), zero));
-        acc_sub = _mm512_add_epi64(acc_sub, _mm512_sad_epu8(_mm512_abs_epi8(sub), zero));
+    let n_vecs = cur_chunks.len();
+    let mut vi = 0usize;
+    while vi < n_vecs {
+        let end = (vi + COST_CHUNK_VECS).min(n_vecs);
+        let mut u8_none = zero;
+        let mut u8_sub = zero;
+        for (src_chunk, dst_chunk) in cur_chunks[vi..end].iter().zip(&mut dst_chunks[vi..end]) {
+            let c: __m512i = bytemuck::cast(*src_chunk);
+            let shifted = _mm512_permutex2var_epi8(prev, shift_idx, c);
+            let sub = _mm512_sub_epi8(c, shifted);
+            prev = c;
+            *dst_chunk = bytemuck::cast(sub);
+            u8_none = _mm512_add_epi8(u8_none, _mm512_min_epu8(_mm512_abs_epi8(c), v_cap));
+            u8_sub = _mm512_add_epi8(u8_sub, _mm512_min_epu8(_mm512_abs_epi8(sub), v_cap));
+        }
+        acc_none = _mm512_add_epi64(acc_none, _mm512_sad_epu8(u8_none, zero));
+        acc_sub = _mm512_add_epi64(acc_sub, _mm512_sad_epu8(u8_sub, zero));
+        vi = end;
     }
     if !cur_rem.is_empty() {
         let mask = (1u64 << cur_rem.len()) - 1;
@@ -556,8 +572,14 @@ fn row_sub3_forward_and_sads_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
         let shifted = _mm512_permutex2var_epi8(prev, shift_idx, c);
         let sub = _mm512_maskz_sub_epi8(mask, c, shifted);
         mask_storeu_512(dst_rem, sub);
-        acc_none = _mm512_add_epi64(acc_none, _mm512_sad_epu8(_mm512_abs_epi8(c), zero));
-        acc_sub = _mm512_add_epi64(acc_sub, _mm512_sad_epu8(_mm512_abs_epi8(sub), zero));
+        acc_none = _mm512_add_epi64(
+            acc_none,
+            _mm512_sad_epu8(_mm512_min_epu8(_mm512_abs_epi8(c), v_cap), zero),
+        );
+        acc_sub = _mm512_add_epi64(
+            acc_sub,
+            _mm512_sad_epu8(_mm512_min_epu8(_mm512_abs_epi8(sub), v_cap), zero),
+        );
     }
     (
         _mm512_reduce_add_epi64(acc_none) as u64,
@@ -567,7 +589,7 @@ fn row_sub3_forward_and_sads_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
 
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-fn row_up_forward_and_sads_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
+fn row_up_forward_and_costs_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
     let len = cur.len().min(prev.len()).min(dst_up.len());
     debug_assert_eq!(prev.len(), cur.len());
     debug_assert_eq!(dst_up.len(), cur.len());
@@ -576,25 +598,44 @@ fn row_up_forward_and_sads_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8])
     let (dst_chunks, dst_rem) = dst_up[..len].as_chunks_mut::<64>();
     let zero = _mm512_setzero_si512();
     let shift_idx = load_table(&SHIFT_LEFT3_IDX);
+    let v_cap = _mm512_set1_epi8(ROW_COST_CAP as i8);
     let mut acc0 = zero;
     let mut acc1 = zero;
     let mut acc2 = zero;
     let mut acc3 = zero;
     let mut prev_c = zero;
     let mut prev_up = zero;
-    for ((cur_chunk, prev_chunk), dst_chunk) in cur_chunks.iter().zip(prev_chunks).zip(dst_chunks) {
-        let c: __m512i = bytemuck::cast(*cur_chunk);
-        let u: __m512i = bytemuck::cast(*prev_chunk);
-        let up = _mm512_sub_epi8(c, u);
-        *dst_chunk = bytemuck::cast(up);
-        let sub = _mm512_sub_epi8(c, _mm512_permutex2var_epi8(prev_c, shift_idx, c));
-        let su = _mm512_sub_epi8(up, _mm512_permutex2var_epi8(prev_up, shift_idx, up));
-        prev_c = c;
-        prev_up = up;
-        acc0 = _mm512_add_epi64(acc0, _mm512_sad_epu8(_mm512_abs_epi8(c), zero));
-        acc1 = _mm512_add_epi64(acc1, _mm512_sad_epu8(_mm512_abs_epi8(sub), zero));
-        acc2 = _mm512_add_epi64(acc2, _mm512_sad_epu8(_mm512_abs_epi8(up), zero));
-        acc3 = _mm512_add_epi64(acc3, _mm512_sad_epu8(_mm512_abs_epi8(su), zero));
+    let n_vecs = cur_chunks.len();
+    let mut vi = 0usize;
+    while vi < n_vecs {
+        let end = (vi + COST_CHUNK_VECS).min(n_vecs);
+        let mut u8_0 = zero;
+        let mut u8_1 = zero;
+        let mut u8_2 = zero;
+        let mut u8_3 = zero;
+        for ((cur_chunk, prev_chunk), dst_chunk) in cur_chunks[vi..end]
+            .iter()
+            .zip(&prev_chunks[vi..end])
+            .zip(&mut dst_chunks[vi..end])
+        {
+            let c: __m512i = bytemuck::cast(*cur_chunk);
+            let u: __m512i = bytemuck::cast(*prev_chunk);
+            let up = _mm512_sub_epi8(c, u);
+            *dst_chunk = bytemuck::cast(up);
+            let sub = _mm512_sub_epi8(c, _mm512_permutex2var_epi8(prev_c, shift_idx, c));
+            let su = _mm512_sub_epi8(up, _mm512_permutex2var_epi8(prev_up, shift_idx, up));
+            prev_c = c;
+            prev_up = up;
+            u8_0 = _mm512_add_epi8(u8_0, _mm512_min_epu8(_mm512_abs_epi8(c), v_cap));
+            u8_1 = _mm512_add_epi8(u8_1, _mm512_min_epu8(_mm512_abs_epi8(sub), v_cap));
+            u8_2 = _mm512_add_epi8(u8_2, _mm512_min_epu8(_mm512_abs_epi8(up), v_cap));
+            u8_3 = _mm512_add_epi8(u8_3, _mm512_min_epu8(_mm512_abs_epi8(su), v_cap));
+        }
+        acc0 = _mm512_add_epi64(acc0, _mm512_sad_epu8(u8_0, zero));
+        acc1 = _mm512_add_epi64(acc1, _mm512_sad_epu8(u8_1, zero));
+        acc2 = _mm512_add_epi64(acc2, _mm512_sad_epu8(u8_2, zero));
+        acc3 = _mm512_add_epi64(acc3, _mm512_sad_epu8(u8_3, zero));
+        vi = end;
     }
     if !cur_rem.is_empty() {
         let mask = (1u64 << cur_rem.len()) - 1;
@@ -604,10 +645,22 @@ fn row_up_forward_and_sads_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8])
         mask_storeu_512(dst_rem, up);
         let sub = _mm512_maskz_sub_epi8(mask, c, _mm512_permutex2var_epi8(prev_c, shift_idx, c));
         let su = _mm512_maskz_sub_epi8(mask, up, _mm512_permutex2var_epi8(prev_up, shift_idx, up));
-        acc0 = _mm512_add_epi64(acc0, _mm512_sad_epu8(_mm512_abs_epi8(c), zero));
-        acc1 = _mm512_add_epi64(acc1, _mm512_sad_epu8(_mm512_abs_epi8(sub), zero));
-        acc2 = _mm512_add_epi64(acc2, _mm512_sad_epu8(_mm512_abs_epi8(up), zero));
-        acc3 = _mm512_add_epi64(acc3, _mm512_sad_epu8(_mm512_abs_epi8(su), zero));
+        acc0 = _mm512_add_epi64(
+            acc0,
+            _mm512_sad_epu8(_mm512_min_epu8(_mm512_abs_epi8(c), v_cap), zero),
+        );
+        acc1 = _mm512_add_epi64(
+            acc1,
+            _mm512_sad_epu8(_mm512_min_epu8(_mm512_abs_epi8(sub), v_cap), zero),
+        );
+        acc2 = _mm512_add_epi64(
+            acc2,
+            _mm512_sad_epu8(_mm512_min_epu8(_mm512_abs_epi8(up), v_cap), zero),
+        );
+        acc3 = _mm512_add_epi64(
+            acc3,
+            _mm512_sad_epu8(_mm512_min_epu8(_mm512_abs_epi8(su), v_cap), zero),
+        );
     }
     [
         _mm512_reduce_add_epi64(acc0) as u64,
@@ -1597,15 +1650,15 @@ impl AosKernel for Kernel {
     }
 
     #[inline(always)]
-    fn row_sub3_forward_and_sads(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
+    fn row_sub3_forward_and_costs(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
         // SAFETY: `Kernel` witnesses AVX-512 support.
-        unsafe { row_sub3_forward_and_sads_impl(cur, dst) }
+        unsafe { row_sub3_forward_and_costs_impl(cur, dst) }
     }
 
     #[inline(always)]
-    fn row_up_forward_and_sads_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
+    fn row_up_forward_and_costs_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
         // SAFETY: `Kernel` witnesses AVX-512 support.
-        unsafe { row_up_forward_and_sads_all4_impl(cur, prev, dst_up) }
+        unsafe { row_up_forward_and_costs_all4_impl(cur, prev, dst_up) }
     }
 
     #[inline(always)]

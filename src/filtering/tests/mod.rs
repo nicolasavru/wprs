@@ -437,24 +437,24 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
         kernel.bgra_to_subgreen_bgr3::<true>(bp1, &mut bgr1_a, &mut alp1_a);
         assert_eq!(bgr1_a, bgr1_s, "[{tier_name}] bgra1 tw={tw}");
 
-        // Fused row-0 (`None`/`Sub`) and 4-predictor SADs + forward/inverse.
+        // Fused row-0 (`None`/`Sub`) and 4-predictor capped-SAD costs + forward/inverse.
         let (mut f_s, mut f_a) = (vec![0u8; row_b], vec![0u8; row_b]);
         assert_eq!(
-            kernel.row_sub3_forward_and_sads(&bgr0_a, &mut f_a),
-            ScalarKernel.row_sub3_forward_and_sads(&bgr0_s, &mut f_s),
-            "[{tier_name}] row_sub3_forward_and_sads tw={tw}"
+            kernel.row_sub3_forward_and_costs(&bgr0_a, &mut f_a),
+            ScalarKernel.row_sub3_forward_and_costs(&bgr0_s, &mut f_s),
+            "[{tier_name}] row_sub3_forward_and_costs tw={tw}"
         );
-        assert_eq!(f_a, f_s, "[{tier_name}] sub3 fwd_and_sads out tw={tw}");
+        assert_eq!(f_a, f_s, "[{tier_name}] sub3 fwd_and_costs out tw={tw}");
 
         let (mut up_s, mut up_a) = (vec![0xBBu8; row_b], vec![0xBBu8; row_b]);
         assert_eq!(
-            kernel.row_up_forward_and_sads_all4(&bgr1_a, &bgr0_a, &mut up_a),
-            ScalarKernel.row_up_forward_and_sads_all4(&bgr1_s, &bgr0_s, &mut up_s),
-            "[{tier_name}] row_up_forward_and_sads_all4 tw={tw}"
+            kernel.row_up_forward_and_costs_all4(&bgr1_a, &bgr0_a, &mut up_a),
+            ScalarKernel.row_up_forward_and_costs_all4(&bgr1_s, &bgr0_s, &mut up_s),
+            "[{tier_name}] row_up_forward_and_costs_all4 tw={tw}"
         );
         assert_eq!(
             up_a, up_s,
-            "[{tier_name}] row_up_forward_and_sads_all4 out tw={tw}"
+            "[{tier_name}] row_up_forward_and_costs_all4 out tw={tw}"
         );
 
         // Sub3 forward + inverse
@@ -756,9 +756,9 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
 
         let (mut up_s, mut up_a) = (vec![0xBBu8; row_b], vec![0xBBu8; row_b]);
         assert_eq!(
-            kernel.row_up_forward_and_sads_all4(&bgr1_a, &bgr0_a, &mut up_a),
-            ScalarKernel.row_up_forward_and_sads_all4(&bgr1_s, &bgr0_s, &mut up_s),
-            "[{tier_name}] sweep row_up_forward_and_sads_all4 tw={tw}"
+            kernel.row_up_forward_and_costs_all4(&bgr1_a, &bgr0_a, &mut up_a),
+            ScalarKernel.row_up_forward_and_costs_all4(&bgr1_s, &bgr0_s, &mut up_s),
+            "[{tier_name}] sweep row_up_forward_and_costs_all4 tw={tw}"
         );
         assert_eq!(up_a, up_s, "[{tier_name}] sweep up_out tw={tw}");
 
@@ -1007,20 +1007,40 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
         assert_eq!(z_a, z_s, "[{tier_name}] SubUp winner out tw={tw}");
     }
 
-    // `i8::MIN` (`0x80` = `-128`) unsigned abs must equal `128` across all backends
-    // (covers 16B, 32B, and 64B SIMD loops plus scalar tails).
+    // `i8::MIN` (`0x80` = `-128`) capped-SAD cost must equal `8` across all backends
+    // (covers 16B, 32B, and 64B SIMD loops, >31-vector u8 accumulator flushes, and scalar tails).
     let min_bytes = [0x80u8; 73];
     let zero_bytes = [0u8; 73];
     let mut min_dst = [0u8; 73];
-    let (min_none, min_sub) = kernel.row_sub3_forward_and_sads(&min_bytes, &mut min_dst);
-    assert_eq!(min_none, 73 * 128, "[{tier_name}] i8::MIN row0 none sad");
-    assert_eq!(min_sub, 3 * 128, "[{tier_name}] i8::MIN row0 sub sad");
+    let (min_none, min_sub) = kernel.row_sub3_forward_and_costs(&min_bytes, &mut min_dst);
     assert_eq!(
-        kernel.row_up_forward_and_sads_all4(&min_bytes, &zero_bytes, &mut min_dst),
-        [73 * 128, 3 * 128, 73 * 128, 3 * 128],
-        "[{tier_name}] i8::MIN all4 sads"
+        min_none,
+        73 * 8,
+        "[{tier_name}] i8::MIN row0 none capped cost"
+    );
+    assert_eq!(min_sub, 3 * 8, "[{tier_name}] i8::MIN row0 sub capped cost");
+    assert_eq!(
+        kernel.row_up_forward_and_costs_all4(&min_bytes, &zero_bytes, &mut min_dst),
+        [73 * 8, 3 * 8, 73 * 8, 3 * 8],
+        "[{tier_name}] i8::MIN all4 capped cost"
     );
     assert_eq!(min_dst, min_bytes, "[{tier_name}] i8::MIN up out");
+    // Exhaustive `0..=255` byte values spanning multiple 31-vector chunks (`1,024 B`).
+    let all_bytes: Vec<u8> = (0..1024usize).map(|i| (i & 0xFF) as u8).collect();
+    let prev_bytes: Vec<u8> = (0..1024usize).map(|i| ((i * 37) & 0xFF) as u8).collect();
+    let (mut dst_a, mut dst_s) = (vec![0u8; 1024], vec![0u8; 1024]);
+    assert_eq!(
+        kernel.row_sub3_forward_and_costs(&all_bytes, &mut dst_a),
+        ScalarKernel.row_sub3_forward_and_costs(&all_bytes, &mut dst_s),
+        "[{tier_name}] all-256 multi-chunk row0 capped cost"
+    );
+    assert_eq!(dst_a, dst_s, "[{tier_name}] all-256 multi-chunk row0 out");
+    assert_eq!(
+        kernel.row_up_forward_and_costs_all4(&all_bytes, &prev_bytes, &mut dst_a),
+        ScalarKernel.row_up_forward_and_costs_all4(&all_bytes, &prev_bytes, &mut dst_s),
+        "[{tier_name}] all-256 multi-chunk all4 capped cost"
+    );
+    assert_eq!(dst_a, dst_s, "[{tier_name}] all-256 multi-chunk all4 out");
     assert_eq!(
         kernel.is_constant_plane(&[]),
         None,

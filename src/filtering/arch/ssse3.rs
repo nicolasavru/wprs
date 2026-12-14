@@ -76,7 +76,9 @@ use super::simd_bytes::Ssse3Bytes;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::AosKernel;
 use crate::filtering::PaletteKernel;
+use crate::filtering::ROW_COST_CAP;
 use crate::filtering::RowDiffKernel;
+use crate::filtering::capped_sad_byte;
 use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
 use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
@@ -187,45 +189,61 @@ fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool>(
     }
 }
 
+/// Max 16-byte vectors accumulated into `u8` capped-SAD lanes before folding to
+/// `u64` (`31 * ROW_COST_CAP = 248 <= 255`).
+const COST_CHUNK_VECS: usize = (u8::MAX / ROW_COST_CAP) as usize;
+
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn row_sub3_forward_and_sads_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
+fn row_sub3_forward_and_costs_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
     let len = cur.len().min(dst.len());
     debug_assert_eq!(cur.len(), dst.len());
     let cur = &cur[..len];
     let dst = &mut dst[..len];
     let zero = _mm_setzero_si128();
-    let mut acc_none = zero;
-    let mut acc_sub = zero;
+    let v_cap = _mm_set1_epi8(ROW_COST_CAP as i8);
+    let mut s_none = 0u64;
+    let mut s_sub = 0u64;
     let mut prev = zero;
     let lim = {
         let cur_chunks = cur.as_chunks::<16>().0;
         let dst_chunks = dst.as_chunks_mut::<16>().0;
-        for (src_chunk, dst_chunk) in cur_chunks.iter().zip(dst_chunks) {
-            let c: __m128i = bytemuck::cast(*src_chunk);
-            let sub = _mm_sub_epi8(c, _mm_alignr_epi8::<13>(c, prev));
-            prev = c;
-            *dst_chunk = bytemuck::cast(sub);
-            acc_none = _mm_add_epi64(acc_none, _mm_sad_epu8(_mm_abs_epi8(c), zero));
-            acc_sub = _mm_add_epi64(acc_sub, _mm_sad_epu8(_mm_abs_epi8(sub), zero));
+        let n_vecs = cur_chunks.len();
+        let mut vi = 0usize;
+        while vi < n_vecs {
+            let end = (vi + COST_CHUNK_VECS).min(n_vecs);
+            let mut acc_none = zero;
+            let mut acc_sub = zero;
+            for (src_chunk, dst_chunk) in cur_chunks[vi..end].iter().zip(&mut dst_chunks[vi..end]) {
+                let c: __m128i = bytemuck::cast(*src_chunk);
+                let sub = _mm_sub_epi8(c, _mm_alignr_epi8::<13>(c, prev));
+                prev = c;
+                *dst_chunk = bytemuck::cast(sub);
+                acc_none = _mm_add_epi8(acc_none, _mm_min_epu8(_mm_abs_epi8(c), v_cap));
+                acc_sub = _mm_add_epi8(acc_sub, _mm_min_epu8(_mm_abs_epi8(sub), v_cap));
+            }
+            let (cn, cs) =
+                hsum2_epi64_128(_mm_sad_epu8(acc_none, zero), _mm_sad_epu8(acc_sub, zero));
+            s_none += cn;
+            s_sub += cs;
+            vi = end;
         }
-        cur_chunks.len() * 16
+        n_vecs * 16
     };
-    let (mut s_none, mut s_sub) = hsum2_epi64_128(acc_none, acc_sub);
     for j in lim..len {
         let c = cur[j];
         let p = if j >= 3 { cur[j - 3] } else { 0 };
         let sub = c.wrapping_sub(p);
         dst[j] = sub;
-        s_none += u64::from((c as i8).unsigned_abs());
-        s_sub += u64::from((sub as i8).unsigned_abs());
+        s_none += capped_sad_byte(c);
+        s_sub += capped_sad_byte(sub);
     }
     (s_none, s_sub)
 }
 
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn row_up_forward_and_sads_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
+fn row_up_forward_and_costs_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
     let len = cur.len().min(prev.len()).min(dst_up.len());
     debug_assert_eq!(prev.len(), cur.len());
     debug_assert_eq!(dst_up.len(), cur.len());
@@ -233,35 +251,54 @@ fn row_up_forward_and_sads_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8])
     let prev = &prev[..len];
     let dst_up = &mut dst_up[..len];
     let zero = _mm_setzero_si128();
-    let mut acc0 = zero;
-    let mut acc1 = zero;
-    let mut acc2 = zero;
-    let mut acc3 = zero;
+    let v_cap = _mm_set1_epi8(ROW_COST_CAP as i8);
+    let mut sums = [0u64; 4];
     let mut prev_c = zero;
     let mut prev_up = zero;
     let lim = {
         let cur_chunks = cur.as_chunks::<16>().0;
         let prev_chunks = prev.as_chunks::<16>().0;
         let dst_chunks = dst_up.as_chunks_mut::<16>().0;
-        for ((cur_chunk, prev_chunk), dst_chunk) in
-            cur_chunks.iter().zip(prev_chunks).zip(dst_chunks)
-        {
-            let c: __m128i = bytemuck::cast(*cur_chunk);
-            let u: __m128i = bytemuck::cast(*prev_chunk);
-            let up = _mm_sub_epi8(c, u);
-            *dst_chunk = bytemuck::cast(up);
-            let sub = _mm_sub_epi8(c, _mm_alignr_epi8::<13>(c, prev_c));
-            let su = _mm_sub_epi8(up, _mm_alignr_epi8::<13>(up, prev_up));
-            prev_c = c;
-            prev_up = up;
-            acc0 = _mm_add_epi64(acc0, _mm_sad_epu8(_mm_abs_epi8(c), zero));
-            acc1 = _mm_add_epi64(acc1, _mm_sad_epu8(_mm_abs_epi8(sub), zero));
-            acc2 = _mm_add_epi64(acc2, _mm_sad_epu8(_mm_abs_epi8(up), zero));
-            acc3 = _mm_add_epi64(acc3, _mm_sad_epu8(_mm_abs_epi8(su), zero));
+        let n_vecs = cur_chunks.len();
+        let mut vi = 0usize;
+        while vi < n_vecs {
+            let end = (vi + COST_CHUNK_VECS).min(n_vecs);
+            let mut acc0 = zero;
+            let mut acc1 = zero;
+            let mut acc2 = zero;
+            let mut acc3 = zero;
+            for ((cur_chunk, prev_chunk), dst_chunk) in cur_chunks[vi..end]
+                .iter()
+                .zip(&prev_chunks[vi..end])
+                .zip(&mut dst_chunks[vi..end])
+            {
+                let c: __m128i = bytemuck::cast(*cur_chunk);
+                let u: __m128i = bytemuck::cast(*prev_chunk);
+                let up = _mm_sub_epi8(c, u);
+                *dst_chunk = bytemuck::cast(up);
+                let sub = _mm_sub_epi8(c, _mm_alignr_epi8::<13>(c, prev_c));
+                let su = _mm_sub_epi8(up, _mm_alignr_epi8::<13>(up, prev_up));
+                prev_c = c;
+                prev_up = up;
+                acc0 = _mm_add_epi8(acc0, _mm_min_epu8(_mm_abs_epi8(c), v_cap));
+                acc1 = _mm_add_epi8(acc1, _mm_min_epu8(_mm_abs_epi8(sub), v_cap));
+                acc2 = _mm_add_epi8(acc2, _mm_min_epu8(_mm_abs_epi8(up), v_cap));
+                acc3 = _mm_add_epi8(acc3, _mm_min_epu8(_mm_abs_epi8(su), v_cap));
+            }
+            let grp = hsum4_epi64_128(
+                _mm_sad_epu8(acc0, zero),
+                _mm_sad_epu8(acc1, zero),
+                _mm_sad_epu8(acc2, zero),
+                _mm_sad_epu8(acc3, zero),
+            );
+            sums[0] += grp[0];
+            sums[1] += grp[1];
+            sums[2] += grp[2];
+            sums[3] += grp[3];
+            vi = end;
         }
-        cur_chunks.len() * 16
+        n_vecs * 16
     };
-    let mut sums = hsum4_epi64_128(acc0, acc1, acc2, acc3);
     for j in lim..len {
         let c = cur[j];
         let up = c.wrapping_sub(prev[j]);
@@ -274,10 +311,10 @@ fn row_up_forward_and_sads_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8])
         };
         let sub = c.wrapping_sub(pc);
         let su = up.wrapping_sub(pu);
-        sums[0] += u64::from((c as i8).unsigned_abs());
-        sums[1] += u64::from((sub as i8).unsigned_abs());
-        sums[2] += u64::from((up as i8).unsigned_abs());
-        sums[3] += u64::from((su as i8).unsigned_abs());
+        sums[0] += capped_sad_byte(c);
+        sums[1] += capped_sad_byte(sub);
+        sums[2] += capped_sad_byte(up);
+        sums[3] += capped_sad_byte(su);
     }
     sums
 }
@@ -1186,15 +1223,15 @@ impl AosKernel for Kernel {
     }
 
     #[inline(always)]
-    fn row_sub3_forward_and_sads(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
+    fn row_sub3_forward_and_costs(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
         // SAFETY: `Kernel` witnesses SSSE3 support.
-        unsafe { row_sub3_forward_and_sads_impl(cur, dst) }
+        unsafe { row_sub3_forward_and_costs_impl(cur, dst) }
     }
 
     #[inline(always)]
-    fn row_up_forward_and_sads_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
+    fn row_up_forward_and_costs_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
         // SAFETY: `Kernel` witnesses SSSE3 support.
-        unsafe { row_up_forward_and_sads_all4_impl(cur, prev, dst_up) }
+        unsafe { row_up_forward_and_costs_all4_impl(cur, prev, dst_up) }
     }
 
     #[inline(always)]

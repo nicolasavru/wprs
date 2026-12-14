@@ -110,11 +110,11 @@ use crate::vec4u8::Vec4u8;
 /// headers would bloat the payload.
 pub(crate) const MIN_JPEG_DIM: usize = 16;
 
-/// Selects the minimum-SAD row predictor (`0=None, 1=Sub, 2=Up, 3=SubUp`) for
-/// `cur_raw` (using `prev_raw` when `ry > 0`), writes the winning filtered
-/// bytes into `filt_row`, and returns `(predictor_tag, winning_sad)`.
+/// Selects the minimum capped-SAD row predictor (`0=None, 1=Sub, 2=Up, 3=SubUp`)
+/// for `cur_raw` (using `prev_raw` when `ry > 0`), writes the winning filtered
+/// bytes into `filt_row`, and returns `(predictor_tag, winning_cost)`.
 #[inline(always)]
-fn select_and_filter_row_with_sad<K: AosKernel>(
+fn select_and_filter_row_with_cost<K: AosKernel>(
     kernel: K,
     ry: usize,
     cur_raw: &[u8],
@@ -122,7 +122,7 @@ fn select_and_filter_row_with_sad<K: AosKernel>(
     filt_row: &mut [u8],
 ) -> (u8, u64) {
     if ry == 0 {
-        let (cost_none, cost_sub) = kernel.row_sub3_forward_and_sads(cur_raw, filt_row);
+        let (cost_none, cost_sub) = kernel.row_sub3_forward_and_costs(cur_raw, filt_row);
         if cost_sub < cost_none {
             return (1, cost_sub);
         }
@@ -131,7 +131,7 @@ fn select_and_filter_row_with_sad<K: AosKernel>(
     }
 
     let [cost_none, cost_sub, cost_up, cost_su] =
-        kernel.row_up_forward_and_sads_all4(cur_raw, prev_raw, filt_row);
+        kernel.row_up_forward_and_costs_all4(cur_raw, prev_raw, filt_row);
     let mut best_p = 0u8;
     let mut best_cost = cost_none;
     if cost_sub < best_cost {
@@ -164,7 +164,7 @@ pub(crate) fn select_and_filter_row<K: AosKernel>(
     prev_raw: &[u8],
     filt_row: &mut [u8],
 ) -> u8 {
-    select_and_filter_row_with_sad(kernel, ry, cur_raw, prev_raw, filt_row).0
+    select_and_filter_row_with_cost(kernel, ry, cur_raw, prev_raw, filt_row).0
 }
 
 #[inline(always)]
@@ -597,10 +597,10 @@ fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
 
     let mut predictors = vec![0u8; th.div_ceil(4)];
     let mut use_a = true;
-    let mut low_sad_rows = 0usize;
+    let mut low_cost_rows = 0usize;
     let mut has_near_zero_row = false;
-    let low_sad_thresh = (row_b as u64).div_ceil(4);
-    let near_zero_sad_thresh = (row_b as u64).div_ceil(20);
+    let low_cost_thresh = (row_b as u64).div_ceil(4);
+    let near_zero_cost_thresh = (row_b as u64).div_ceil(20);
     let stride_px = img.stride();
     let pf_rows = stride_px > tw
         && stride_px * 4 >= prefetch::MIN_PAGE_STRIDE_BYTES
@@ -635,11 +635,11 @@ fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
             kernel.bgra_to_subgreen_bgr3::<false>(row_ptr, cur_raw, &mut []);
         }
 
-        let (best_p, row_sad) =
-            select_and_filter_row_with_sad(kernel, ry, cur_raw, prev_raw, filt_row);
+        let (best_p, row_cost) =
+            select_and_filter_row_with_cost(kernel, ry, cur_raw, prev_raw, filt_row);
         predictors[ry >> 2] |= best_p << ((ry & 3) * 2);
-        low_sad_rows += usize::from(row_sad < low_sad_thresh);
-        has_near_zero_row |= row_sad < near_zero_sad_thresh;
+        low_cost_rows += usize::from(row_cost < low_cost_thresh);
+        has_near_zero_row |= row_cost < near_zero_cost_thresh;
         // Run alpha filtering after BGR filtering so `bgra_to_subgreen_bgr3`'s
         // 8/16-byte alpha stores drain from the store buffer into L1d before
         // wider SIMD loads in `is_constant_plane` / `row_up_forward`.
@@ -656,7 +656,7 @@ fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
         && th >= 2
         && row_b >= 16
         && !has_near_zero_row
-        && low_sad_rows * 5 <= th
+        && low_cost_rows * 5 <= th
         && probe_literal_only_huffman(&state.filt_bgr[..total_b], row_b, th);
     let color = state.compress_aos_bgr(total_b, use_literal_only);
     let alpha = if HAS_ALPHA {

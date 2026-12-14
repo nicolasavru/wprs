@@ -27,6 +27,7 @@ use crate::filtering::PaletteKernel;
 use crate::filtering::RowDiffKernel;
 #[cfg(doc)]
 use crate::filtering::RowKernel;
+use crate::filtering::capped_sad_byte;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
 use crate::filtering::palette::PaletteLut4;
 use crate::filtering::palette::decode_palette_1bpp_scalar;
@@ -325,7 +326,7 @@ impl AosKernel for ScalarKernel {
     }
 
     #[inline(always)]
-    fn row_sub3_forward_and_sads(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
+    fn row_sub3_forward_and_costs(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
         let len = cur.len();
         assert_eq!(dst.len(), len);
         let mut s_none = 0u64;
@@ -335,14 +336,14 @@ impl AosKernel for ScalarKernel {
             let p = if j >= 3 { cur[j - 3] } else { 0 };
             let sub = c.wrapping_sub(p);
             dst[j] = sub;
-            s_none += u64::from((c as i8).unsigned_abs());
-            s_sub += u64::from((sub as i8).unsigned_abs());
+            s_none += capped_sad_byte(c);
+            s_sub += capped_sad_byte(sub);
         }
         (s_none, s_sub)
     }
 
     #[inline(always)]
-    fn row_up_forward_and_sads_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
+    fn row_up_forward_and_costs_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
         let len = cur.len();
         assert_eq!(prev.len(), len);
         assert_eq!(dst_up.len(), len);
@@ -361,10 +362,10 @@ impl AosKernel for ScalarKernel {
             };
             let sub = c.wrapping_sub(pc);
             let su = up.wrapping_sub(pu);
-            s_none += u64::from((c as i8).unsigned_abs());
-            s_sub += u64::from((sub as i8).unsigned_abs());
-            s_up += u64::from((up as i8).unsigned_abs());
-            s_su += u64::from((su as i8).unsigned_abs());
+            s_none += capped_sad_byte(c);
+            s_sub += capped_sad_byte(sub);
+            s_up += capped_sad_byte(up);
+            s_su += capped_sad_byte(su);
         }
         [s_none, s_sub, s_up, s_su]
     }

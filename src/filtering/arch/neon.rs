@@ -40,6 +40,7 @@ use std::arch::aarch64::vaddq_u32;
 use std::arch::aarch64::vaddq_u64;
 use std::arch::aarch64::vaddv_u8;
 use std::arch::aarch64::vaddvq_s32;
+use std::arch::aarch64::vaddvq_u16;
 use std::arch::aarch64::vaddvq_u32;
 use std::arch::aarch64::vand_u8;
 use std::arch::aarch64::vandq_u8;
@@ -68,11 +69,11 @@ use std::arch::aarch64::vld3q_u8;
 use std::arch::aarch64::vld4_u8;
 use std::arch::aarch64::vld4q_u8;
 use std::arch::aarch64::vmaxvq_u32;
+use std::arch::aarch64::vminq_u8;
 use std::arch::aarch64::vmull_high_u32;
 use std::arch::aarch64::vmull_u32;
 use std::arch::aarch64::vorrq_u8;
 use std::arch::aarch64::vorrq_u32;
-use std::arch::aarch64::vpadalq_u16;
 use std::arch::aarch64::vpaddlq_u8;
 use std::arch::aarch64::vqsubq_u8;
 use std::arch::aarch64::vqtbl1q_u8;
@@ -113,7 +114,9 @@ use super::simd_bytes::NeonBytes;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::AosKernel;
 use crate::filtering::PaletteKernel;
+use crate::filtering::ROW_COST_CAP;
 use crate::filtering::RowDiffKernel;
+use crate::filtering::capped_sad_byte;
 use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
 use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
@@ -131,9 +134,9 @@ use crate::vec4u8::Vec4u8;
 /// pixel slots inside a 16-byte NEON vector.
 const LAST3_TBL: [u8; 16] = [9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, 9];
 
-/// Max bytes accumulated into a `uint32x4_t` SAD accumulator before folding
-/// into `u64` (`65,536 * 128 = 8,388,608 << u32::MAX`).
-const SAD_CHUNK_BYTES: usize = 65_536;
+/// Max bytes accumulated in a `uint8x16_t` capped-SAD accumulator before
+/// folding via `vpaddlq_u8` + `vaddvq_u16` (`31 * ROW_COST_CAP = 248 <= 255`).
+const COST_CHUNK_BYTES: usize = ((u8::MAX / ROW_COST_CAP) as usize) * 16;
 
 #[inline]
 #[target_feature(enable = "neon")]
@@ -462,7 +465,7 @@ impl AosKernel for Kernel {
     }
 
     #[inline(always)]
-    fn row_sub3_forward_and_sads(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
+    fn row_sub3_forward_and_costs(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
         let len = cur.len().min(dst.len());
         debug_assert_eq!(cur.len(), dst.len());
         let lim = (len / 16) * 16;
@@ -470,24 +473,25 @@ impl AosKernel for Kernel {
         let mut s_sub = 0u64;
         // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= len`.
         unsafe {
+            let v_cap = vdupq_n_u8(ROW_COST_CAP);
             let mut prev = vdupq_n_u8(0);
             let mut i = 0usize;
             while i < lim {
-                let chunk_end = (i + SAD_CHUNK_BYTES).min(lim);
-                let mut acc_none = vdupq_n_u32(0);
-                let mut acc_sub = vdupq_n_u32(0);
+                let chunk_end = (i + COST_CHUNK_BYTES).min(lim);
+                let mut acc_none = vdupq_n_u8(0);
+                let mut acc_sub = vdupq_n_u8(0);
                 while i < chunk_end {
                     let c = vld1q_u8(cur.as_ptr().add(i));
                     let shifted = vextq_u8::<13>(prev, c);
                     let sub = vsubq_u8(c, shifted);
                     prev = c;
                     vst1q_u8(dst.as_mut_ptr().add(i), sub);
-                    acc_none = vpadalq_u16(acc_none, vpaddlq_u8(abs_signed_u8(c)));
-                    acc_sub = vpadalq_u16(acc_sub, vpaddlq_u8(abs_signed_u8(sub)));
+                    acc_none = vaddq_u8(acc_none, vminq_u8(abs_signed_u8(c), v_cap));
+                    acc_sub = vaddq_u8(acc_sub, vminq_u8(abs_signed_u8(sub), v_cap));
                     i += 16;
                 }
-                s_none += u64::from(vaddvq_u32(acc_none));
-                s_sub += u64::from(vaddvq_u32(acc_sub));
+                s_none += u64::from(vaddvq_u16(vpaddlq_u8(acc_none)));
+                s_sub += u64::from(vaddvq_u16(vpaddlq_u8(acc_sub)));
             }
         }
         for j in lim..len {
@@ -495,14 +499,14 @@ impl AosKernel for Kernel {
             let p = if j >= 3 { cur[j - 3] } else { 0 };
             let sub = c.wrapping_sub(p);
             dst[j] = sub;
-            s_none += u64::from((c as i8).unsigned_abs());
-            s_sub += u64::from((sub as i8).unsigned_abs());
+            s_none += capped_sad_byte(c);
+            s_sub += capped_sad_byte(sub);
         }
         (s_none, s_sub)
     }
 
     #[inline(always)]
-    fn row_up_forward_and_sads_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
+    fn row_up_forward_and_costs_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
         let len = cur.len().min(prev.len()).min(dst_up.len());
         debug_assert_eq!(prev.len(), cur.len());
         debug_assert_eq!(dst_up.len(), cur.len());
@@ -513,15 +517,16 @@ impl AosKernel for Kernel {
         let mut s_su = 0u64;
         // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= len`.
         unsafe {
+            let v_cap = vdupq_n_u8(ROW_COST_CAP);
             let mut prev_c = vdupq_n_u8(0);
             let mut prev_up = vdupq_n_u8(0);
             let mut i = 0usize;
             while i < lim {
-                let chunk_end = (i + SAD_CHUNK_BYTES).min(lim);
-                let mut acc0 = vdupq_n_u32(0);
-                let mut acc1 = vdupq_n_u32(0);
-                let mut acc2 = vdupq_n_u32(0);
-                let mut acc3 = vdupq_n_u32(0);
+                let chunk_end = (i + COST_CHUNK_BYTES).min(lim);
+                let mut acc0 = vdupq_n_u8(0);
+                let mut acc1 = vdupq_n_u8(0);
+                let mut acc2 = vdupq_n_u8(0);
+                let mut acc3 = vdupq_n_u8(0);
                 while i < chunk_end {
                     let c = vld1q_u8(cur.as_ptr().add(i));
                     let u = vld1q_u8(prev.as_ptr().add(i));
@@ -531,16 +536,16 @@ impl AosKernel for Kernel {
                     let su = vsubq_u8(up, vextq_u8::<13>(prev_up, up));
                     prev_c = c;
                     prev_up = up;
-                    acc0 = vpadalq_u16(acc0, vpaddlq_u8(abs_signed_u8(c)));
-                    acc1 = vpadalq_u16(acc1, vpaddlq_u8(abs_signed_u8(sub)));
-                    acc2 = vpadalq_u16(acc2, vpaddlq_u8(abs_signed_u8(up)));
-                    acc3 = vpadalq_u16(acc3, vpaddlq_u8(abs_signed_u8(su)));
+                    acc0 = vaddq_u8(acc0, vminq_u8(abs_signed_u8(c), v_cap));
+                    acc1 = vaddq_u8(acc1, vminq_u8(abs_signed_u8(sub), v_cap));
+                    acc2 = vaddq_u8(acc2, vminq_u8(abs_signed_u8(up), v_cap));
+                    acc3 = vaddq_u8(acc3, vminq_u8(abs_signed_u8(su), v_cap));
                     i += 16;
                 }
-                s_none += u64::from(vaddvq_u32(acc0));
-                s_sub += u64::from(vaddvq_u32(acc1));
-                s_up += u64::from(vaddvq_u32(acc2));
-                s_su += u64::from(vaddvq_u32(acc3));
+                s_none += u64::from(vaddvq_u16(vpaddlq_u8(acc0)));
+                s_sub += u64::from(vaddvq_u16(vpaddlq_u8(acc1)));
+                s_up += u64::from(vaddvq_u16(vpaddlq_u8(acc2)));
+                s_su += u64::from(vaddvq_u16(vpaddlq_u8(acc3)));
             }
         }
         for j in lim..len {
@@ -554,10 +559,10 @@ impl AosKernel for Kernel {
             };
             let sub = c.wrapping_sub(pc);
             let su = up.wrapping_sub(pu);
-            s_none += u64::from((c as i8).unsigned_abs());
-            s_sub += u64::from((sub as i8).unsigned_abs());
-            s_up += u64::from((up as i8).unsigned_abs());
-            s_su += u64::from((su as i8).unsigned_abs());
+            s_none += capped_sad_byte(c);
+            s_sub += capped_sad_byte(sub);
+            s_up += capped_sad_byte(up);
+            s_su += capped_sad_byte(su);
         }
         [s_none, s_sub, s_up, s_su]
     }

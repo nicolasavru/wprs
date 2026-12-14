@@ -461,19 +461,22 @@ pub(crate) trait AosKernel: Copy {
         dst_alpha: &mut [u8],
     );
 
-    /// Computes `(sad(cur), sad(Sub3(cur)))` in one read pass while writing
-    /// `Sub3(cur)` into `dst` (for row 0, where only `None` and `Sub` are valid).
-    fn row_sub3_forward_and_sads(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64);
+    /// Computes `(cost(cur), cost(Sub3(cur)))` using capped signed-byte SAD
+    /// (`sum min(|r|, ROW_COST_CAP)`) in one read pass while writing
+    /// `Sub3(cur)` into `dst` (for row 0, where only `None` and `Sub` are
+    /// valid).
+    fn row_sub3_forward_and_costs(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64);
 
-    /// Computes `[sad(None), sad(Sub), sad(Up), sad(SubUp)]` in a single read
-    /// pass over `(cur, prev)` while speculatively writing `Up(cur, prev)` into
-    /// `dst_up` (skipping a second pass whenever `Up` wins).
-    fn row_up_forward_and_sads_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4];
+    /// Computes capped signed-byte SAD costs `[None, Sub, Up, SubUp]` in a
+    /// single read pass over `(cur, prev)` while speculatively writing
+    /// `Up(cur, prev)` into `dst_up` (skipping a second pass whenever `Up`
+    /// wins).
+    fn row_up_forward_and_costs_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4];
 
     fn row_sub3_forward(self, src: &[u8], dst: &mut [u8]);
 
     /// Applies `Sub3` (`buf[j] -= buf[j - 3]`) in place; applied to `dst_up`
-    /// from [`Self::row_up_forward_and_sads_all4`] to materialize `SubUp`
+    /// from [`Self::row_up_forward_and_costs_all4`] to materialize `SubUp`
     /// without re-reading `cur` or `prev`.
     fn row_sub3_forward_in_place(self, buf: &mut [u8]);
 
@@ -650,6 +653,36 @@ pub(crate) trait PaletteKernel: Copy {
 pub(crate) trait RowKernel: RowDiffKernel + AosKernel + PaletteKernel {}
 
 impl<T: RowDiffKernel + AosKernel + PaletteKernel> RowKernel for T {}
+
+/// Per-byte residual cap for adaptive row-filter selection (`min(|r|, 8)`).
+///
+/// Bounding high-contrast outliers prevents sparse text or UI edges from
+/// overwhelming predominantly zero residual rows while preserving exact L1
+/// ranking on small residuals (`|r| <= 8`) and allowing up to `31` SIMD
+/// vectors (`31 * 8 = 248 <= 255`) to accumulate in `u8` lanes before folding.
+pub(crate) const ROW_COST_CAP: u8 = 8;
+
+/// Capped signed-byte residual cost (`min(|r as i8|, ROW_COST_CAP)` in `0..=8`,
+/// with `-128` mapping to `ROW_COST_CAP`).
+#[cfg_attr(
+    all(
+        not(test),
+        target_arch = "x86_64",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512vbmi",
+    ),
+    allow(dead_code)
+)]
+#[inline(always)]
+pub(crate) const fn capped_sad_byte(b: u8) -> u64 {
+    let abs = (b as i8).unsigned_abs();
+    (if abs < ROW_COST_CAP {
+        abs
+    } else {
+        ROW_COST_CAP
+    }) as u64
+}
 
 #[inline]
 pub(crate) fn predictor_at(predictors: &[u8], ry: usize) -> u8 {
