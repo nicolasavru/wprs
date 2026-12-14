@@ -562,7 +562,7 @@ pub(crate) fn has_hw_vaes() -> bool {
 }
 
 /// Returns whether the current CPU supports hardware AES tile hashing.
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn has_hw_aes() -> bool {
     #[cfg(target_feature = "aes")]
@@ -576,7 +576,7 @@ pub(crate) fn has_hw_aes() -> bool {
 }
 
 /// Returns whether the current CPU supports hardware AES tile hashing.
-#[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri)))))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline(always)]
 pub(crate) fn has_hw_aes() -> bool {
     false
@@ -600,15 +600,10 @@ pub(crate) mod x86_aes {
     use std::arch::x86_64::_mm_set1_epi8;
     use std::arch::x86_64::_mm_set1_epi32;
     use std::arch::x86_64::_mm_setzero_si128;
-    use std::arch::x86_64::_mm_sfence;
     use std::arch::x86_64::_mm_storeu_si128;
-    #[cfg(not(target_feature = "avx"))]
-    use std::arch::x86_64::_mm_stream_si128;
     use std::arch::x86_64::_mm_xor_si128;
     #[cfg(target_feature = "avx")]
     use std::arch::x86_64::_mm256_set_m128i;
-    #[cfg(target_feature = "avx")]
-    use std::arch::x86_64::_mm256_stream_si256;
     use std::mem::MaybeUninit;
     use std::ptr;
 
@@ -622,6 +617,11 @@ pub(crate) mod x86_aes {
     use super::leaf_meta;
     use super::parent_meta;
     use super::probe_three_pixels;
+    use crate::filtering::arch::intrinsics::_mm_sfence;
+    #[cfg(not(target_feature = "avx"))]
+    use crate::filtering::arch::intrinsics::_mm_stream_si128;
+    #[cfg(target_feature = "avx")]
+    use crate::filtering::arch::intrinsics::_mm256_stream_si256;
     use crate::filtering::tile_cache::SlotScans;
     use crate::serialization::framing::SUBTILE_W;
     use crate::serialization::framing::TileRect;
@@ -2061,7 +2061,6 @@ pub(crate) mod x86_aes {
 pub(crate) mod x86_vaes256 {
     use std::arch::x86_64::__m256i;
     use std::arch::x86_64::_mm_set_epi64x;
-    use std::arch::x86_64::_mm_sfence;
     use std::arch::x86_64::_mm_xor_si128;
     use std::arch::x86_64::_mm256_aesenc_epi128;
     use std::arch::x86_64::_mm256_and_si256;
@@ -2076,7 +2075,6 @@ pub(crate) mod x86_vaes256 {
     use std::arch::x86_64::_mm256_set1_epi32;
     use std::arch::x86_64::_mm256_setzero_si256;
     use std::arch::x86_64::_mm256_storeu_si256;
-    use std::arch::x86_64::_mm256_stream_si256;
     use std::arch::x86_64::_mm256_testz_si256;
     use std::arch::x86_64::_mm256_xor_si256;
     use std::mem::MaybeUninit;
@@ -2092,6 +2090,8 @@ pub(crate) mod x86_vaes256 {
     use super::leaf_meta;
     use super::probe_three_pixels;
     use super::x86_aes;
+    use crate::filtering::arch::intrinsics::_mm_sfence;
+    use crate::filtering::arch::intrinsics::_mm256_stream_si256;
     use crate::filtering::tile_cache::SlotScans;
     use crate::serialization::framing::SUBTILE_W;
     use crate::serialization::framing::TileRect;
@@ -3408,11 +3408,9 @@ pub(crate) mod x86_vaes256 {
 /// `aarch64` ARMv8 AES (`FEAT_AES` + NEON) backend implementing 2-lane RFC
 /// 10032 `AEGIS-128X2` MAC (bit-identical to `x86_vaes256`) and `AEGIS-128L`
 /// `combine_quad_hashes` (bit-identical to `x86_aes`).
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(target_arch = "aarch64")]
 pub(crate) mod aarch64_aes {
     use std::arch::aarch64::uint8x16_t;
-    use std::arch::aarch64::vaeseq_u8;
-    use std::arch::aarch64::vaesmcq_u8;
     use std::arch::aarch64::vandq_u8;
     use std::arch::aarch64::vdupq_n_u8;
     use std::arch::aarch64::vdupq_n_u32;
@@ -3435,6 +3433,8 @@ pub(crate) mod aarch64_aes {
     use super::leaf_meta;
     use super::parent_meta;
     use super::probe_three_pixels;
+    use crate::filtering::arch::intrinsics::vaeseq_u8;
+    use crate::filtering::arch::intrinsics::vaesmcq_u8;
     use crate::filtering::tile_cache::SlotScans;
     use crate::serialization::framing::SUBTILE_W;
     use crate::serialization::framing::TileRect;
@@ -5835,7 +5835,7 @@ pub unsafe fn hash_rect_from_shadow<const HAS_ALPHA: bool>(
         },
         _ => {},
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified ARMv8 AES; caller upholds bounds invariants.
         return unsafe { aarch64_aes::hash_rect_raw::<HAS_ALPHA>(key, shadow_base, stride, rect) };
@@ -5876,7 +5876,7 @@ pub(crate) unsafe fn hash_rect_only_from_shadow<const HAS_ALPHA: bool>(
         },
         _ => {},
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified ARMv8 AES; caller upholds bounds invariants.
         return unsafe {
@@ -6002,7 +6002,7 @@ pub unsafe fn copy_and_hash_rect_to_shadow<const HAS_ALPHA: bool>(
         },
         _ => {},
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified ARMv8 AES; `src` bounds checked above;
         // caller upholds `shadow_base` bounds and exclusivity invariants.
@@ -6145,7 +6145,7 @@ pub(crate) unsafe fn process_band_row<const HAS_ALPHA: bool>(
         },
         _ => {},
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified ARMv8 AES; `src` bounds checked above.
         unsafe {
@@ -6248,7 +6248,7 @@ pub(crate) unsafe fn copy_and_absorb_band_rows<const HAS_ALPHA: bool, const NT_S
         },
         _ => {},
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified ARMv8 AES; `src` bounds checked above.
         unsafe {
@@ -6307,7 +6307,7 @@ pub(crate) unsafe fn finish_band_hashers(
         },
         _ => {},
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified ARMv8 AES; caller upholds slot invariants.
         unsafe { aarch64_aes::finish_band_hashers(actions, hashers, slot_base, scans) };
@@ -6415,7 +6415,7 @@ fn active_band_init_states(
         },
         _ => {},
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified ARMv8 AES.
         let full = unsafe { aarch64_aes::init_band_state(key, full_cw, ch) };
@@ -6538,7 +6538,7 @@ pub fn combine_quad_hashes(
         // SAFETY: `has_hw_aes()` verified CPU AES-NI support.
         return unsafe { x86_aes::combine_quad_hashes(key, w, h, quad_hashes) };
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     if has_hw_aes() {
         // SAFETY: `has_hw_aes()` verified CPU ARMv8 AES support.
         return unsafe { aarch64_aes::combine_quad_hashes(key, w, h, quad_hashes) };

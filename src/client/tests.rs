@@ -513,8 +513,19 @@ fn test_reorder_children_list_deduplicates_and_never_moves_self() {
     }
     assert_eq!(perms.len(), 24);
 
-    for start in &perms {
-        for target in &perms {
+    let start_perms: Vec<&Vec<WlSurfaceId>> = if cfg!(miri) {
+        // Cover representative parent positions against target orderings.
+        perms.iter().step_by(12).collect()
+    } else {
+        perms.iter().collect()
+    };
+    let target_perms: Vec<&Vec<WlSurfaceId>> = if cfg!(miri) {
+        perms.iter().step_by(2).collect()
+    } else {
+        perms.iter().collect()
+    };
+    for start in start_perms {
+        for &target in &target_perms {
             let mut cur: Vec<_> = start.iter().map(|&id| pos(id, 0, 0)).collect();
             let desired: Vec<_> = target
                 .iter()
@@ -1228,10 +1239,13 @@ fn test_padded_shm_stride_swapchain_scroll_and_tile_decode() {
 
 #[test]
 fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
-    let width = 512usize;
-    let height = 384usize;
+    let scale = if cfg!(miri) { 1usize } else { 4usize };
+    let width = 128 * scale;
+    let height = 96 * scale;
     let stride = width * 4 + 16;
     let byte_len = height * stride;
+    let q = (32 * scale) as u32;
+    let p = (64 * scale) as u32;
 
     let make_frame = |seed: u8| -> Vec<u8> { make_patterned_bytes(byte_len, seed, 41) };
     let patch = |frame: &mut [u8], seed: u8, rects: &[TileRect]| {
@@ -1256,8 +1270,8 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
         out
     };
 
-    let full_256 = make_grid(256);
-    let full_128 = make_grid(128);
+    let full_256 = make_grid(p);
+    let full_128 = make_grid(q);
 
     // 1. `Allocated` 2nd slot + 100% disjoint `cur` coverage -> 0 bytes copied,
     // `back` promoted to `None`, bit-exact canvas (overwriting 0xEE poison).
@@ -1308,10 +1322,11 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
         let top_75: Vec<TileRect> = full_128
             .iter()
             .copied()
-            .filter(|r| r.y < 256 || r.x < 256)
+            .filter(|r| r.y < p || r.x < p)
             .collect();
         patch(&mut frame, 4, &top_75);
-        let expected_uncov_bytes = (width * height - 256 * 512 - 128 * 256) * 4;
+        let expected_uncov_bytes =
+            (width * height - (p as usize) * width - (q as usize) * (p as usize)) * 4;
         let (copied, alloc) = apply_remote_frame(
             &mut active,
             &mut back,
@@ -1333,7 +1348,7 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
         // 4. `prev_rects == Some(prev)` (from step 3, 10 tiles covering ~83% > 75%)
         // followed by small 1-tile edit (< 25%) upgrades to `SlotCopyRegion::Full`
         // while remaining bit-exact.
-        let tiny = [tr(0, 0, 64, 64)];
+        let tiny = [tr(0, 0, q / 2, q / 2)];
         patch(&mut frame, 5, &tiny);
         let (copied, alloc) = apply_remote_frame(
             &mut active,
@@ -1352,7 +1367,7 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
 
         // 5. `prev_rects == Some(prev)` + 100% `cur` coverage (with finer tiles
         // than `prev` so single-rect containment alone would miss) -> 0 bytes copied.
-        let coarse = [tr(0, 0, 256, 256)];
+        let coarse = [tr(0, 0, p, p)];
         patch(&mut frame, 6, &coarse);
         let _ = apply_remote_frame(
             &mut active,
@@ -1394,9 +1409,9 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
         let mut active = 0usize;
         let mut back: Option<(usize, Option<Vec<TileRect>>)> = None;
 
-        let mid_band: Vec<TileRect> = full_128.iter().copied().filter(|r| r.y < 256).collect();
+        let mid_band: Vec<TileRect> = full_128.iter().copied().filter(|r| r.y < p).collect();
         patch(&mut frame, 11, &mid_band);
-        let expected_uncov_bytes = width * (height - 256) * 4;
+        let expected_uncov_bytes = width * (height - p as usize) * 4;
         let (copied, alloc) = apply_remote_frame(
             &mut active,
             &mut back,
@@ -1417,7 +1432,7 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
 
         // 7. `prev_rects == Some([coarse 256x256])` partially overwritten by 3 of
         // its 4 `128x128` quadrants -> copies only the single uncovered quadrant.
-        let coarse = [tr(0, 0, 256, 256)];
+        let coarse = [tr(0, 0, p, p)];
         patch(&mut frame, 12, &coarse);
         let _ = apply_remote_frame(
             &mut active,
@@ -1431,11 +1446,7 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
             height as u32,
             stride,
         );
-        let three_quads = [
-            tr(0, 0, 128, 128),
-            tr(128, 0, 128, 128),
-            tr(0, 128, 128, 128),
-        ];
+        let three_quads = [tr(0, 0, q, q), tr(q, 0, q, q), tr(0, q, q, q)];
         patch(&mut frame, 13, &three_quads);
         let (copied, _) = apply_remote_frame(
             &mut active,
@@ -1449,7 +1460,7 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
             height as u32,
             stride,
         );
-        assert_eq!(copied, 128 * 128 * 4);
+        assert_eq!(copied, (q as usize) * (q as usize) * 4);
         assert_visible_eq(&slots[active], &frame, width, height, stride);
     }
 
@@ -1461,14 +1472,20 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
         let mut active = 0usize;
         let mut back: Option<(usize, Option<Vec<TileRect>>)> = None;
 
-        // 16x12 grid of 32x32 cells with staggered 20x20 holes covering ~37% of
-        // the canvas whose unaligned rows fragment past `MAX_COMPLEMENT_RECTS`.
+        // 16x12 grid of staggered holes covering ~37% of the canvas whose
+        // unaligned rows fragment past `MAX_COMPLEMENT_RECTS`.
         let mut fragmented = Vec::new();
         for ty in 0..12u32 {
             for tx in 0..16u32 {
-                let ox = 2 + ((ty * 3 + tx) % 5) * 2;
-                let oy = 2 + ((tx * 5 + ty) % 5) * 2;
-                fragmented.push(tr(tx * 32 + ox, ty * 32 + oy, 20, 20));
+                if cfg!(miri) {
+                    let ox = 1 + (ty * 3 + tx) % 2;
+                    let oy = 1 + (tx * 5 + ty) % 2;
+                    fragmented.push(tr(tx * 8 + ox, ty * 8 + oy, 5, 5));
+                } else {
+                    let ox = 2 + ((ty * 3 + tx) % 5) * 2;
+                    let oy = 2 + ((tx * 5 + ty) % 5) * 2;
+                    fragmented.push(tr(tx * 32 + ox, ty * 32 + oy, 20, 20));
+                }
             }
         }
         assert!(

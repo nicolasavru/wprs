@@ -971,25 +971,35 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
     assert!(!tiers.is_empty());
 
     let fill_frame = |w: usize, h: usize, stride: usize, seed: u32, garbage_x: bool| -> Vec<u8> {
-        let mut buf = vec![0u8; h * stride];
-        for y in 0..h {
-            for x in 0..w {
-                let off = y * stride + x * 4;
+        assert_eq!(stride % 4, 0);
+        let stride_px = stride / 4;
+        // Collect via `TrustedLen` iterator (`ptr::write`) instead of indexing
+        // `buf[off] = ...` in a nested loop, which creates O(w * h) `&mut`
+        // nodes in Miri Tree Borrows and turns frame setup quadratic.
+        let pixels: Vec<[u8; 4]> = (0..h * stride_px)
+            .map(|idx| {
+                let y = idx / stride_px;
+                let x = idx % stride_px;
+                if x >= w {
+                    return [0u8; 4];
+                }
                 let v = (x as u32)
                     .wrapping_mul(31)
                     .wrapping_add((y as u32).wrapping_mul(17))
                     .wrapping_add(seed);
-                buf[off] = (v & 0xFF) as u8;
-                buf[off + 1] = ((v >> 3) & 0xFF) as u8;
-                buf[off + 2] = ((v >> 7) & 0xFF) as u8;
-                buf[off + 3] = if garbage_x {
-                    ((v >> 11) ^ 0xA5) as u8
-                } else {
-                    0xFF
-                };
-            }
-        }
-        buf
+                [
+                    (v & 0xFF) as u8,
+                    ((v >> 3) & 0xFF) as u8,
+                    ((v >> 7) & 0xFF) as u8,
+                    if garbage_x {
+                        ((v >> 11) ^ 0xA5) as u8
+                    } else {
+                        0xFF
+                    },
+                ]
+            })
+            .collect();
+        bytemuck::cast_slice(&pixels).to_vec()
     };
 
     let verify_band = |width: usize,

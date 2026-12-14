@@ -98,6 +98,9 @@ fn test_subsurface_id_bijective_and_wire_roundtrip() {
     assert_eq!(decoded, sub_max);
 }
 
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`/`ArchivedVec`
+// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag; run under Tree
+// Borrows via `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
 #[test]
 #[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
 fn test_dnd_and_selection_wire_roundtrip() {
@@ -298,6 +301,9 @@ fn test_axis_scroll_wire_roundtrip() {
     assert_eq!(decoded, event);
 }
 
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`/`ArchivedVec`
+// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag; run under Tree
+// Borrows via `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
 #[test]
 #[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
 fn test_output_info_wire_roundtrip() {
@@ -817,8 +823,8 @@ fn test_toplevel_icon_validation_and_size_sanitization() {
 }
 
 // Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`/`ArchivedVec`
-// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag (passes under
-// `-Zmiri-tree-borrows`).
+// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag; run under Tree
+// Borrows via `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
 #[test]
 #[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
 fn test_toplevel_icon_wire_roundtrip() {
@@ -1015,8 +1021,8 @@ fn test_pointer_relative_motion_event_utime_validation_merge_and_miri_wire_round
 }
 
 // Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`/`ArchivedVec`
-// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag (passes under
-// `-Zmiri-tree-borrows`).
+// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag; run under Tree
+// Borrows via `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
 #[test]
 #[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
 fn test_activation_wire_roundtrip() {
@@ -1136,8 +1142,8 @@ fn test_pointer_constraint_wire_validation_and_events() {
 }
 
 // Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedVec` (inside
-// `Region`) dereferences `RelPtr` outside `&self`'s Stacked Borrows tag
-// (passes under `-Zmiri-tree-borrows`).
+// `Region`) dereferences `RelPtr` outside `&self`'s Stacked Borrows tag; run
+// under Tree Borrows via `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
 #[test]
 #[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
 fn test_pointer_constraint_request_rkyv_roundtrip() {
@@ -1334,8 +1340,8 @@ fn test_text_input_wire_sanitization_redaction_and_non_string_rkyv() {
 }
 
 // Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString` dereferences
-// `RelPtr` outside `&self`'s Stacked Borrows tag (passes under
-// `-Zmiri-tree-borrows`).
+// `RelPtr` outside `&self`'s Stacked Borrows tag; run under Tree Borrows via
+// `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
 #[test]
 #[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
 fn test_text_input_string_payload_rkyv_roundtrip() {
@@ -1689,8 +1695,8 @@ fn test_blur_region_normalization_and_clone_without_buffer() {
 }
 
 // Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedVec` (inside
-// `Region`) dereferences `RelPtr` outside `&self`'s Stacked Borrows tag
-// (passes under `-Zmiri-tree-borrows`).
+// `Region`) dereferences `RelPtr` outside `&self`'s Stacked Borrows tag; run
+// under Tree Borrows via `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
 #[test]
 #[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
 fn test_blur_region_surface_state_rkyv_roundtrip() {
@@ -1886,7 +1892,8 @@ fn test_xdg_toplevel_drag_wire_miri_roundtrip() {
 }
 
 // `rkyv` 0.8 `String`/`Vec` deserialization uses raw-pointer reborrows that
-// violate Miri's default Stacked Borrows model (passes under Tree Borrows).
+// violate Miri's default Stacked Borrows model; run under Tree Borrows via
+// `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
 #[test]
 #[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
 fn test_xdg_toplevel_drag_start_drag_rkyv_roundtrip() {

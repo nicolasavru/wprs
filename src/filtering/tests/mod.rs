@@ -698,9 +698,7 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
     let mut sweep_dst_bytes = vec![0xAAu8; (300 + 17) * 4];
     let sweep_aligned_off = (64 - (sweep_dst_bytes.as_ptr() as usize & 63)) & 63;
     let sweep_widths: Vec<usize> = if cfg!(miri) {
-        vec![
-            0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 24, 31, 32, 33, 64, 65,
-        ]
+        vec![0, 1, 2, 7, 15, 16, 17, 33]
     } else {
         (0..=256usize).chain([300]).collect()
     };
@@ -1031,7 +1029,12 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
 
     // `diff_and_update_row` parity across edge widths (including alpha-only and
     // per-position RGB perturbations across SIMD vector boundaries).
-    for tw in [1usize, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 128] {
+    let diff_edge_widths: &[usize] = if cfg!(miri) {
+        &[1, 4, 16, 17, 33]
+    } else {
+        &[1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 128]
+    };
+    for &tw in diff_edge_widths {
         let base: Vec<Vec4u8> = (0..tw)
             .map(|i| Vec4u8(i as u8, (i * 3) as u8, (i * 7) as u8, (i * 11) as u8))
             .collect();
@@ -1095,9 +1098,7 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
     // single-pixel RGB and alpha-only diffs across all 1/4/8/16/32/64 vector
     // boundaries, and multi-chunk dirty spans.
     let diff_widths: Vec<usize> = if cfg!(miri) {
-        vec![
-            0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 300,
-        ]
+        vec![0, 1, 7, 16, 17, 33, 65]
     } else {
         (0..=256usize).chain([300]).collect()
     };
@@ -1253,7 +1254,12 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
         }
     }
 
-    for tw in [1usize, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 128] {
+    let scan_widths: &[usize] = if cfg!(miri) {
+        &[1, 2, 7, 16, 17, 33]
+    } else {
+        &[1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 128]
+    };
+    for &tw in scan_widths {
         // `copy_and_scan_row` parity with `ScalarKernel` across solid,
         // garbage-X, translucent, and single-pixel diff inputs.
         let first_opq = u32::from_ne_bytes([0x12, 0x34, 0x56, 0xFF]);
@@ -1386,7 +1392,7 @@ fn verify_bimodal_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str
     //    all-smooth, all-sharp, and pseudo-random multi-band rows.
     let mut rng = 0xB10D_A17E_575A_FE01u64;
     let bimodal_widths: Vec<usize> = if cfg!(miri) {
-        vec![2, 3, 4, 5, 8, 9, 16, 17, 33, 64, 65]
+        vec![2, 3, 4, 5, 8, 9, 16, 17, 33]
     } else {
         (2..=129usize).collect()
     };
@@ -1757,18 +1763,23 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
 #[inline(always)]
 fn verify_palette_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str) {
     let widths: Vec<usize> = if cfg!(miri) {
-        vec![1, 3, 7, 15, 16, 17, 32, 33, 64]
+        vec![1, 7, 16, 17, 33]
     } else {
         (1..=65).chain([127, 128, 129, 255, 256, 300]).collect()
     };
 
     // 1. `validate_palette_indices` across boundary counts and OOB positions.
+    let val_colors: &[usize] = if cfg!(miri) {
+        &[2, 3, 5, 17, 256]
+    } else {
+        &[2, 3, 4, 5, 15, 16, 17, 128, 255, 256]
+    };
     let val_lens: &[usize] = if cfg!(miri) {
-        &[0, 1, 7, 16, 33, 65]
+        &[0, 1, 16, 33]
     } else {
         &[0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 131]
     };
-    for n_colors in [2usize, 3, 4, 5, 15, 16, 17, 128, 255, 256] {
+    for &n_colors in val_colors {
         for &len in val_lens {
             let valid_byte: u8 = if n_colors <= 2 {
                 0xAA
@@ -1858,10 +1869,15 @@ fn verify_palette_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str
     });
     let lut4 = palette::PaletteLut4::from_bytes(true, &pal256_bytes[..16 * 4], 16);
 
+    let pack_colors: &[usize] = if cfg!(miri) {
+        &[2, 3, 5, 17, 256]
+    } else {
+        &[2, 3, 4, 5, 15, 16, 17, 128, 255, 256]
+    };
     for &tw in &widths {
         let max_off = 15usize;
         let total_px = tw + max_off;
-        for n_colors in [2usize, 3, 4, 5, 15, 16, 17, 128, 255, 256] {
+        for &n_colors in pack_colors {
             let indices: Vec<u8> = (0..total_px)
                 .map(|i| ((i.wrapping_mul(19).wrapping_add(tw * 7 + n_colors)) % n_colors) as u8)
                 .collect();
@@ -2027,12 +2043,12 @@ fn verify_palette_tile_decode<K: RowKernel>(kernel: K, tier_name: &str) {
     use view::TileViewMut;
 
     let color_counts: &[usize] = if cfg!(miri) {
-        &[2, 3, 4, 5, 16, 17, 255, 256]
+        &[2, 3, 5, 17]
     } else {
         &[2, 3, 4, 5, 15, 16, 17, 128, 255, 256]
     };
     let widths: &[usize] = if cfg!(miri) {
-        &[1, 3, 16, 17]
+        &[1, 3, 16]
     } else {
         &[
             1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 256,
@@ -2247,9 +2263,50 @@ fn test_arch_kernel_matches_scalar_reference() {
     let tested = arch::verify_all_supported_kernels();
     assert_eq!(tested, arch::Tier::supported_tiers());
     assert!(!tested.is_empty());
+
+    // Confirm that compiling with SIMD target features genuinely exercises the
+    // matching SIMD tier (including under Miri) instead of falling through to
+    // scalar.
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(all(
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512vbmi",
+        ))]
+        assert_eq!(
+            tested.iter().map(|t| t.label()).collect::<Vec<_>>(),
+            ["avx512"]
+        );
+        #[cfg(all(
+            target_feature = "avx2",
+            not(all(
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+                target_feature = "avx512vbmi",
+            )),
+        ))]
+        assert!(tested.iter().any(|t| t.label() == "avx2"));
+        #[cfg(all(
+            target_feature = "ssse3",
+            not(target_feature = "avx2"),
+            not(all(
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+                target_feature = "avx512vbmi",
+            )),
+        ))]
+        assert!(tested.iter().any(|t| t.label() == "ssse3"));
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little",
+    ))]
+    assert_eq!(tested[0].label(), "neon");
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn test_x86_tier_detection_and_pruning() {
     let supported = arch::X86Tier::supported_tiers();

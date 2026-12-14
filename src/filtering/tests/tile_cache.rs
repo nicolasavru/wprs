@@ -4582,17 +4582,22 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
     // 4. Under tight L1 (1 x 256 KiB slot), warm `AosZstd` stays resident in L1
     //    while repeated `Palette` hits decode directly without evicting it.
     let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+    // Under Miri, use minimal 4-quadrant splittable dimensions (`132x132` ->
+    // `128x128`, `4x128`, `128x4`, `4x4`) to exercise the exact same Step-2
+    // `L1 = 0` and deferred same-slot promotion paths ~4x faster.
+    let dim = if cfg!(miri) { 132usize } else { 256usize };
+    let rem_dim = dim - 128;
     let meta = BufferMetadata {
-        width: 256,
-        height: 256,
-        stride: 256 * 4,
+        width: dim as i32,
+        height: dim as i32,
+        stride: (dim * 4) as i32,
         format: BufferFormat::Xrgb8888,
     };
     let full_rect = TileRect {
         x: 0,
         y: 0,
-        w: 256,
-        h: 256,
+        w: dim as u32,
+        h: dim as u32,
     };
     let q0 = TileRect {
         x: 0,
@@ -4603,20 +4608,20 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
     let q1 = TileRect {
         x: 128,
         y: 0,
-        w: 128,
+        w: rem_dim as u32,
         h: 128,
     };
     let q2 = TileRect {
         x: 0,
         y: 128,
         w: 128,
-        h: 128,
+        h: rem_dim as u32,
     };
     let q3 = TileRect {
         x: 128,
         y: 128,
-        w: 128,
-        h: 128,
+        w: rem_dim as u32,
+        h: rem_dim as u32,
     };
 
     let decode_frame = |decomp: &mut ShardingDecompressor,
@@ -4657,23 +4662,25 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
             data: EncodedBytes::Uncompressed(vec![byte_pat; (w * h).div_ceil(8)]),
         }
     };
-    let make_raw_aos = |c: [u8; 3], w: usize, h: usize| LeafPayload::AosZstd {
-        predictors: vec![0u8; h.div_ceil(4)],
-        color: EncodedBytes::Uncompressed(
-            [c[0].wrapping_sub(c[1]), c[1], c[2].wrapping_sub(c[1])]
-                .into_iter()
-                .cycle()
-                .take(w * h * 3)
-                .collect(),
-        ),
-        alpha: AlphaChannel::Omitted,
+    let make_raw_aos = |c: [u8; 3], w: usize, h: usize| {
+        let px = [c[0].wrapping_sub(c[1]), c[1], c[2].wrapping_sub(c[1])];
+        let row = px.repeat(w);
+        let mut color = vec![0u8; w * h * 3];
+        for dst_row in color.chunks_exact_mut(w * 3) {
+            dst_row.copy_from_slice(&row);
+        }
+        LeafPayload::AosZstd {
+            predictors: vec![0u8; h.div_ceil(4)],
+            color: EncodedBytes::Uncompressed(color),
+            alpha: AlphaChannel::Omitted,
+        }
     };
 
-    // Tight 256 KiB L1 budget: holds at most ONE 256x256 tile.
-    let l1_one_tile = 256 * 256 * 4;
+    // Tight 1-tile L1 budget: holds at most ONE `dim x dim` tile.
+    let l1_one_tile = dim * dim * 4;
     let cfg = TileCacheConfig::new(8 * 1024 * 1024, 64).unwrap();
     let mut cli = ClientTileCache::with_budgets(l1_one_tile, cfg);
-    let mut out = vec![0u8; 256 * 256 * 4];
+    let mut out = vec![0u8; dim * dim * 4];
 
     let pal_c0 = [0x10, 0x20, 0x30];
     let pal_c1 = [0xE0, 0xD0, 0xC0];
@@ -4686,15 +4693,19 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
     let put_slots: [(u32, TilePayload); 5] = [
         (
             0,
-            TilePayload::Leaf(make_pal1_leaf(pal_c0, pal_c1, 256, 256, 0xAA)),
+            TilePayload::Leaf(make_pal1_leaf(pal_c0, pal_c1, dim, dim, 0xAA)),
         ),
-        (1, TilePayload::Leaf(make_raw_aos(aos_c, 256, 256))),
+        (1, TilePayload::Leaf(make_raw_aos(aos_c, dim, dim))),
         (
             2,
             TilePayload::Split(vec![
                 SubTile {
                     rect: q0,
-                    payload: make_pal1_leaf(pal_c0, pal_c1, 128, 128, 0x00),
+                    payload: if cfg!(miri) {
+                        LeafPayload::Solid([pal_c0[0], pal_c0[1], pal_c0[2], 0xFF])
+                    } else {
+                        make_pal1_leaf(pal_c0, pal_c1, 128, 128, 0x00)
+                    },
                 },
                 SubTile {
                     rect: q1,
@@ -4702,7 +4713,7 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
                 },
                 SubTile {
                     rect: q2,
-                    payload: make_pal1_leaf(pal_c0, pal_c1, 128, 128, 0xFF),
+                    payload: make_pal1_leaf(pal_c0, pal_c1, 128, rem_dim, 0xFF),
                 },
                 SubTile {
                     rect: q3,
@@ -4715,11 +4726,15 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
             TilePayload::Split(vec![
                 SubTile {
                     rect: q0,
-                    payload: make_pal1_leaf(pal_c0, pal_c1, 128, 128, 0x00),
+                    payload: if cfg!(miri) {
+                        LeafPayload::Solid([pal_c0[0], pal_c0[1], pal_c0[2], 0xFF])
+                    } else {
+                        make_pal1_leaf(pal_c0, pal_c1, 128, 128, 0x00)
+                    },
                 },
                 SubTile {
                     rect: q1,
-                    payload: make_raw_aos(aos_c, 128, 128),
+                    payload: make_raw_aos(aos_c, rem_dim, 128),
                 },
                 SubTile {
                     rect: q2,
@@ -4727,7 +4742,7 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
                 },
                 SubTile {
                     rect: q3,
-                    payload: make_pal1_leaf(pal_c0, pal_c1, 128, 128, 0xFF),
+                    payload: make_pal1_leaf(pal_c0, pal_c1, rem_dim, rem_dim, 0xFF),
                 },
             ]),
         ),
@@ -4826,7 +4841,7 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
     assert_eq!(&out[0..4], &[0x10, 0x20, 0x30, 0xFF]);
     assert_eq!(&out[128 * 4..128 * 4 + 4], &solid_px);
     assert_eq!(
-        &out[(128 * 256) * 4..(128 * 256) * 4 + 4],
+        &out[(128 * dim) * 4..(128 * dim) * 4 + 4],
         &[0xE0, 0xD0, 0xC0, 0xFF]
     );
 
@@ -4851,7 +4866,7 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
     );
     assert!(cli.l2_slot_state(1).unwrap().2);
     assert_eq!(
-        &out[(128 * 256) * 4..(128 * 256) * 4 + 4],
+        &out[(128 * dim) * 4..(128 * dim) * 4 + 4],
         &[0xE0, 0xD0, 0xC0, 0xFF]
     );
 
@@ -4899,7 +4914,7 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
         "quadrant hit on Leaf(Palette) promotes to L1"
     );
     assert!(!cli.l2_slot_state(1).unwrap().2);
-    let q3_off = (128 * 256 + 128) * 4;
+    let q3_off = (128 * dim + 128) * 4;
     assert_eq!(&out[q3_off..q3_off + 4], &[0x10, 0x20, 0x30, 0xFF]);
     assert_eq!(&out[q3_off + 4..q3_off + 8], &[0xE0, 0xD0, 0xC0, 0xFF]);
 

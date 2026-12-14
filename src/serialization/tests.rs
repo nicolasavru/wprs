@@ -203,21 +203,20 @@ fn test_connection_slot_session_gating() {
     assert!(!client_slot.disconnect_active());
 }
 
-// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedVec` dereferences
-// `RelPtr` outside `&self`'s Stacked Borrows tag (passes under Tree Borrows).
 #[test]
-#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
 fn test_frame_ack_and_heartbeat_wire_roundtrip() {
-    let requests = vec![
+    let requests = [
         Request::HeartbeatAck { seq: 0 },
         Request::HeartbeatAck { seq: 42 },
         Request::HeartbeatAck { seq: u64::MAX },
     ];
-    let req_bytes = rkyv::to_bytes::<RancorError>(&requests).unwrap();
-    let decoded_reqs = rkyv::from_bytes::<Vec<Request>, RancorError>(&req_bytes).unwrap();
-    assert_eq!(decoded_reqs, requests);
+    for req in &requests {
+        let req_bytes = rkyv::to_bytes::<RancorError>(req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, RancorError>(&req_bytes).unwrap();
+        assert_eq!(&decoded, req);
+    }
 
-    let events = vec![
+    let events = [
         Event::SetTileCacheConfig(TileCacheConfig::DEFAULT),
         Event::SetTileCacheConfig(TileCacheConfig::DISABLED),
         Event::SetTileCacheConfig(TileCacheConfig::new(64 * 1024 * 1024, 32_768).unwrap()),
@@ -226,9 +225,11 @@ fn test_frame_ack_and_heartbeat_wire_roundtrip() {
         Event::Heartbeat { seq: 1 },
         Event::Heartbeat { seq: u64::MAX },
     ];
-    let ev_bytes = rkyv::to_bytes::<RancorError>(&events).unwrap();
-    let decoded_evs = rkyv::from_bytes::<Vec<Event>, RancorError>(&ev_bytes).unwrap();
-    assert_eq!(decoded_evs, events);
+    for ev in &events {
+        let ev_bytes = rkyv::to_bytes::<RancorError>(ev).unwrap();
+        let decoded = rkyv::from_bytes::<Event, RancorError>(&ev_bytes).unwrap();
+        assert_eq!(&decoded, ev);
+    }
 }
 
 #[test]

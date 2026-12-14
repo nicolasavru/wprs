@@ -31,7 +31,8 @@ fn test_toplevel_tag_normalization() {
 }
 
 // `rkyv` 0.8 `String` deserialization uses raw-pointer reborrows that violate
-// Miri's default Stacked Borrows model (passes under `-Zmiri-tree-borrows`).
+// Miri's default Stacked Borrows model; run under Tree Borrows via
+// `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
 #[test]
 #[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
 fn test_toplevel_tag_wire_roundtrip() {

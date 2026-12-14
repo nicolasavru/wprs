@@ -14,8 +14,8 @@
 
 //! Portable scalar reference [`RowKernel`] implementation and fallback `Tier`.
 //!
-//! [`ScalarKernel`] is used as the baseline SSE2-only `x86_64` tier, the Miri
-//! and non-`x86_64`/non-`aarch64` fallback backend, and the bit-exact test
+//! [`ScalarKernel`] is used as the baseline SSE2-only `x86_64` tier, the
+//! non-`x86_64`/non-`aarch64` fallback backend, and the bit-exact test
 //! reference for all SIMD kernels.
 
 use std::mem::MaybeUninit;
@@ -43,7 +43,6 @@ use crate::vec4u8::Vec4u8;
 #[cfg_attr(
     not(any(
         test,
-        miri,
         all(
             target_arch = "x86_64",
             not(target_feature = "ssse3"),
@@ -82,7 +81,6 @@ fn hash_strip_words_scalar(p: &[u32; scroll::STRIP_W]) -> u64 {
 #[cfg_attr(
     not(any(
         test,
-        miri,
         all(
             target_arch = "x86_64",
             not(target_feature = "ssse3"),
@@ -631,17 +629,14 @@ impl PaletteKernel for ScalarKernel {
     }
 }
 
-#[cfg(any(
-    miri,
-    not(any(
-        target_arch = "x86_64",
-        all(
-            target_arch = "aarch64",
-            target_feature = "neon",
-            target_endian = "little"
-        ),
-    )),
-))]
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ),
+)))]
 mod tier {
     use super::ScalarKernel;
     use crate::filtering::RowDiffKernel;
@@ -709,15 +704,12 @@ mod tier {
     }
 }
 
-#[cfg(any(
-    miri,
-    not(any(
-        target_arch = "x86_64",
-        all(
-            target_arch = "aarch64",
-            target_feature = "neon",
-            target_endian = "little"
-        ),
-    )),
-))]
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ),
+)))]
 pub(in crate::filtering) use tier::Tier;
