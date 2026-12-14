@@ -54,6 +54,7 @@ mod phase_a;
 pub(crate) mod scroll;
 #[cfg(test)]
 mod tests;
+pub mod tile_hash;
 pub(crate) mod view;
 
 #[cfg(test)]

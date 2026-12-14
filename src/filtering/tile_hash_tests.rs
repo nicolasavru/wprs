@@ -1,0 +1,1440 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashSet;
+use std::ptr;
+
+use super::*;
+
+#[derive(Copy, Clone)]
+enum Backend {
+    Portable,
+    #[cfg(target_arch = "x86_64")]
+    X86Aes,
+    #[cfg(target_arch = "x86_64")]
+    X86Vaes256,
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    Aarch64Aes,
+}
+
+impl Backend {
+    fn all_supported() -> Vec<Self> {
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
+        {
+            let mut v = vec![Self::Portable];
+            #[cfg(target_arch = "x86_64")]
+            {
+                if has_hw_aes() {
+                    v.push(Self::X86Aes);
+                }
+                if has_hw_vaes() {
+                    v.push(Self::X86Vaes256);
+                }
+            }
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            if has_hw_aes() {
+                v.push(Self::Aarch64Aes);
+            }
+            v
+        }
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri)))))]
+        {
+            vec![Self::Portable]
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Portable => "portable",
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Aes => "x86_aes",
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Vaes256 => "x86_vaes256",
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            Self::Aarch64Aes => "aarch64_aes",
+        }
+    }
+
+    unsafe fn hash_shadow<const HAS_ALPHA: bool>(
+        self,
+        key: &TileHashKey,
+        base: *const u8,
+        stride: usize,
+        rect: TileRect,
+    ) -> TileHash {
+        match self {
+            Self::Portable => unsafe {
+                portable::hash_rect_raw::<HAS_ALPHA>(key, base, stride, rect)
+            },
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Aes => unsafe { x86_aes::hash_rect_raw::<HAS_ALPHA>(key, base, stride, rect) },
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Vaes256 => unsafe {
+                x86_vaes256::hash_rect_raw::<HAS_ALPHA>(key, base, stride, rect)
+            },
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            Self::Aarch64Aes => unsafe {
+                aarch64_aes::hash_rect_raw::<HAS_ALPHA>(key, base, stride, rect)
+            },
+        }
+    }
+
+    unsafe fn copy_and_hash<const HAS_ALPHA: bool>(
+        self,
+        key: &TileHashKey,
+        src: BufferPointer<u8>,
+        shadow_base: *mut u8,
+        stride: usize,
+        rect: TileRect,
+        copy_from_ry: usize,
+    ) -> TileHash {
+        match self {
+            Self::Portable => unsafe {
+                portable::copy_and_hash_rect_to_shadow::<HAS_ALPHA>(
+                    key,
+                    src.ptr(),
+                    shadow_base,
+                    stride,
+                    rect,
+                    copy_from_ry,
+                )
+            },
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Aes => unsafe {
+                x86_aes::copy_and_hash_rect_to_shadow::<HAS_ALPHA>(
+                    key,
+                    src.ptr(),
+                    shadow_base,
+                    stride,
+                    rect,
+                    copy_from_ry,
+                )
+            },
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Vaes256 => unsafe {
+                x86_vaes256::copy_and_hash_rect_to_shadow::<HAS_ALPHA>(
+                    key,
+                    src.ptr(),
+                    shadow_base,
+                    stride,
+                    rect,
+                    copy_from_ry,
+                )
+            },
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            Self::Aarch64Aes => unsafe {
+                aarch64_aes::copy_and_hash_rect_to_shadow::<HAS_ALPHA>(
+                    key,
+                    src.ptr(),
+                    shadow_base,
+                    stride,
+                    rect,
+                    copy_from_ry,
+                )
+            },
+        }
+    }
+
+    fn combine(self, key: &TileHashKey, w: u32, h: u32, quads: &[TileHash]) -> TileHash {
+        match self {
+            Self::Portable => portable::combine_quad_hashes(key, w, h, quads),
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Aes | Self::X86Vaes256 => unsafe {
+                x86_aes::combine_quad_hashes(key, w, h, quads)
+            },
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            Self::Aarch64Aes => unsafe { aarch64_aes::combine_quad_hashes(key, w, h, quads) },
+        }
+    }
+}
+
+fn fill_pseudo_random(buf: &mut [u8], mut seed: u64) {
+    for chunk in buf.chunks_mut(8) {
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let b = z.to_le_bytes();
+        chunk.copy_from_slice(&b[..chunk.len()]);
+    }
+}
+
+fn hamming_distance(a: TileHash, b: TileHash) -> u32 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (x ^ y).count_ones())
+        .sum()
+}
+
+fn hex16(hex: &str) -> [u8; 16] {
+    assert_eq!(hex.len(), 32);
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    out
+}
+
+fn aegis128l_finalize_soft(mut s: [[u8; 16]; 8], data_len_bits: u64) -> TileHash {
+    let mut u = [0u8; 16];
+    u[..8].copy_from_slice(&data_len_bits.to_le_bytes());
+    u[8..].copy_from_slice(&128u64.to_le_bytes());
+    let t = xor16(s[2], u);
+    for _ in 0..7 {
+        aegis128l_update_soft(&mut s, t, t);
+    }
+    let mut tag = [0u8; 16];
+    for blk in &s[..7] {
+        tag = xor16(tag, *blk);
+    }
+    tag
+}
+
+fn aegis128x2_finalize_soft(
+    mut s0: [[u8; 16]; 8],
+    mut s1: [[u8; 16]; 8],
+    data_len_bits: u64,
+) -> TileHash {
+    let mut u = [0u8; 16];
+    u[..8].copy_from_slice(&data_len_bits.to_le_bytes());
+    u[8..].copy_from_slice(&128u64.to_le_bytes());
+    let t0 = xor16(s0[2], u);
+    let t1 = xor16(s1[2], u);
+    for _ in 0..7 {
+        aegis128l_update_soft(&mut s0, t0, t0);
+        aegis128l_update_soft(&mut s1, t1, t1);
+    }
+    let mut tag0 = [0u8; 16];
+    let mut tag1 = [0u8; 16];
+    for i in 0..7 {
+        tag0 = xor16(tag0, s0[i]);
+        tag1 = xor16(tag1, s1[i]);
+    }
+    aegis128l_update_soft(&mut s0, tag0, tag1);
+    let mut u2 = [0u8; 16];
+    u2[..8].copy_from_slice(&2u64.to_le_bytes());
+    u2[8..].copy_from_slice(&128u64.to_le_bytes());
+    let tf = xor16(s0[2], u2);
+    for _ in 0..7 {
+        aegis128l_update_soft(&mut s0, tf, tf);
+    }
+    let mut tag = [0u8; 16];
+    for blk in &s0[..7] {
+        tag = xor16(tag, *blk);
+    }
+    tag
+}
+
+fn aegis128l_mac_bytes_soft(key: &TileHashKey, data: &[u8]) -> TileHash {
+    let mut s = key.init_128l;
+    let (chunks, rem) = data.as_chunks::<32>();
+    for chunk in chunks {
+        aegis128l_update_soft(
+            &mut s,
+            *chunk.first_chunk::<16>().unwrap(),
+            *chunk.last_chunk::<16>().unwrap(),
+        );
+    }
+    if !rem.is_empty() {
+        let mut pad = [0u8; 32];
+        pad[..rem.len()].copy_from_slice(rem);
+        aegis128l_update_soft(
+            &mut s,
+            *pad.first_chunk::<16>().unwrap(),
+            *pad.last_chunk::<16>().unwrap(),
+        );
+    }
+    aegis128l_finalize_soft(s, (data.len() as u64) * 8)
+}
+
+fn aegis128x2_mac_bytes_soft(key: &TileHashKey, data: &[u8]) -> TileHash {
+    let mut s0 = [[0u8; 16]; 8];
+    let mut s1 = [[0u8; 16]; 8];
+    for i in 0..8 {
+        s0[i] = *key.init_128x2[i].first_chunk::<16>().unwrap();
+        s1[i] = *key.init_128x2[i].last_chunk::<16>().unwrap();
+    }
+    let (chunks, rem) = data.as_chunks::<64>();
+    for chunk in chunks {
+        let a0: [u8; 16] = chunk[0..16].try_into().unwrap();
+        let a1: [u8; 16] = chunk[16..32].try_into().unwrap();
+        let b0: [u8; 16] = chunk[32..48].try_into().unwrap();
+        let b1: [u8; 16] = chunk[48..64].try_into().unwrap();
+        aegis128l_update_soft(&mut s0, a0, b0);
+        aegis128l_update_soft(&mut s1, a1, b1);
+    }
+    if !rem.is_empty() {
+        let mut pad = [0u8; 64];
+        pad[..rem.len()].copy_from_slice(rem);
+        let a0: [u8; 16] = pad[0..16].try_into().unwrap();
+        let a1: [u8; 16] = pad[16..32].try_into().unwrap();
+        let b0: [u8; 16] = pad[32..48].try_into().unwrap();
+        let b1: [u8; 16] = pad[48..64].try_into().unwrap();
+        aegis128l_update_soft(&mut s0, a0, b0);
+        aegis128l_update_soft(&mut s1, a1, b1);
+    }
+    aegis128x2_finalize_soft(s0, s1, (data.len() as u64) * 8)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn aegis128l_rect_soft<const HAS_ALPHA: bool>(
+    key: &TileHashKey,
+    src: &[u8],
+    stride: usize,
+    rect: TileRect,
+) -> TileHash {
+    let mut s = key.init_128l;
+    let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
+    let mut hdr = [0u8; 16];
+    hdr[..8].copy_from_slice(&meta_lo.to_le_bytes());
+    hdr[8..].copy_from_slice(&meta_hi.to_le_bytes());
+    aegis128l_update_soft(&mut s, hdr, [0u8; 16]);
+
+    let row_bytes = rect.w as usize * 4;
+    let th = rect.h as usize;
+    let x_bytes = rect.x as usize * 4;
+    let y0 = rect.y as usize;
+    for ry in 0..th {
+        let row = &src[(y0 + ry) * stride + x_bytes..(y0 + ry) * stride + x_bytes + row_bytes];
+        let mut off = 0usize;
+        while off + 32 <= row_bytes {
+            let mut b0: [u8; 16] = row[off..off + 16].try_into().unwrap();
+            let mut b1: [u8; 16] = row[off + 16..off + 32].try_into().unwrap();
+            if !HAS_ALPHA {
+                for i in (3..16).step_by(4) {
+                    b0[i] = 0xFF;
+                    b1[i] = 0xFF;
+                }
+            }
+            aegis128l_update_soft(&mut s, b0, b1);
+            off += 32;
+        }
+        if off < row_bytes {
+            let mut pad = [0u8; 32];
+            let left = row_bytes - off;
+            pad[..left].copy_from_slice(&row[off..row_bytes]);
+            if !HAS_ALPHA {
+                for i in (3..left).step_by(4) {
+                    pad[i] = 0xFF;
+                }
+            }
+            aegis128l_update_soft(
+                &mut s,
+                *pad.first_chunk::<16>().unwrap(),
+                *pad.last_chunk::<16>().unwrap(),
+            );
+        }
+    }
+    let data_bytes = 32u64 + (row_bytes as u64) * (th as u64);
+    aegis128l_finalize_soft(s, data_bytes * 8)
+}
+
+fn aegis128x2_rect_soft<const HAS_ALPHA: bool>(
+    key: &TileHashKey,
+    src: &[u8],
+    stride: usize,
+    rect: TileRect,
+) -> TileHash {
+    let mut s0 = [[0u8; 16]; 8];
+    let mut s1 = [[0u8; 16]; 8];
+    for i in 0..8 {
+        s0[i] = *key.init_128x2[i].first_chunk::<16>().unwrap();
+        s1[i] = *key.init_128x2[i].last_chunk::<16>().unwrap();
+    }
+    let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
+    let mut hdr = [0u8; 16];
+    hdr[..8].copy_from_slice(&meta_lo.to_le_bytes());
+    hdr[8..].copy_from_slice(&meta_hi.to_le_bytes());
+    aegis128l_update_soft(&mut s0, hdr, [0u8; 16]);
+    aegis128l_update_soft(&mut s1, hdr, [0u8; 16]);
+
+    let row_bytes = rect.w as usize * 4;
+    let th = rect.h as usize;
+    let x_bytes = rect.x as usize * 4;
+    let y0 = rect.y as usize;
+    for ry in 0..th {
+        let row = &src[(y0 + ry) * stride + x_bytes..(y0 + ry) * stride + x_bytes + row_bytes];
+        let mut off = 0usize;
+        while off + 64 <= row_bytes {
+            let mut a0: [u8; 16] = row[off..off + 16].try_into().unwrap();
+            let mut a1: [u8; 16] = row[off + 16..off + 32].try_into().unwrap();
+            let mut b0: [u8; 16] = row[off + 32..off + 48].try_into().unwrap();
+            let mut b1: [u8; 16] = row[off + 48..off + 64].try_into().unwrap();
+            if !HAS_ALPHA {
+                for i in (3..16).step_by(4) {
+                    a0[i] = 0xFF;
+                    a1[i] = 0xFF;
+                    b0[i] = 0xFF;
+                    b1[i] = 0xFF;
+                }
+            }
+            aegis128l_update_soft(&mut s0, a0, b0);
+            aegis128l_update_soft(&mut s1, a1, b1);
+            off += 64;
+        }
+        if off < row_bytes {
+            let mut pad = [0u8; 64];
+            let left = row_bytes - off;
+            pad[..left].copy_from_slice(&row[off..row_bytes]);
+            if !HAS_ALPHA {
+                for i in (3..left).step_by(4) {
+                    pad[i] = 0xFF;
+                }
+            }
+            let a0: [u8; 16] = pad[0..16].try_into().unwrap();
+            let a1: [u8; 16] = pad[16..32].try_into().unwrap();
+            let b0: [u8; 16] = pad[32..48].try_into().unwrap();
+            let b1: [u8; 16] = pad[48..64].try_into().unwrap();
+            aegis128l_update_soft(&mut s0, a0, b0);
+            aegis128l_update_soft(&mut s1, a1, b1);
+        }
+    }
+    let data_bytes = 64u64 + (row_bytes as u64) * (th as u64);
+    aegis128x2_finalize_soft(s0, s1, data_bytes * 8)
+}
+
+fn aegis128l_combine_soft(key: &TileHashKey, w: u32, h: u32, quad_hashes: &[TileHash]) -> TileHash {
+    let mut s = key.init_128l;
+    let n = quad_hashes.len();
+    let (meta_lo, meta_hi) = parent_meta(w, h, n);
+    let mut hdr = [0u8; 16];
+    hdr[..8].copy_from_slice(&meta_lo.to_le_bytes());
+    hdr[8..].copy_from_slice(&meta_hi.to_le_bytes());
+    aegis128l_update_soft(&mut s, hdr, [0u8; 16]);
+    aegis128l_update_soft(&mut s, quad_hashes[0], quad_hashes[1]);
+    if n == 3 {
+        aegis128l_update_soft(&mut s, quad_hashes[2], [0u8; 16]);
+    } else if n >= 4 {
+        aegis128l_update_soft(&mut s, quad_hashes[2], quad_hashes[3]);
+    }
+    let data_bytes = 32u64 + (n as u64) * 16;
+    aegis128l_finalize_soft(s, data_bytes * 8)
+}
+
+/// Verifies official RFC 10032 test vectors (`AESRound` A.1, `AEGIS-128L Update`
+/// A.2.1, `AEGIS-128X2 Init` A.4.1, `AEGISMAC-128L` A.8.1, `AEGISMAC-128X2`
+/// A.8.2) and official `SipHash-2-4-128` reference vectors.
+#[test]
+fn test_tile_hash_rfc10032_and_siphash_vectors() {
+    // RFC 10032 Appendix A.1: AESRound.
+    assert_eq!(
+        aesenc_soft(
+            hex16("000102030405060708090a0b0c0d0e0f"),
+            hex16("101112131415161718191a1b1c1d1e1f"),
+        ),
+        hex16("7a7b4e5638782546a8c0477a3b813f43"),
+    );
+
+    // RFC 10032 Appendix A.2.1: AEGIS-128L Update.
+    let mut s = [
+        hex16("9b7e60b24cc873ea894ecc07911049a3"),
+        hex16("330be08f35300faa2ebf9a7b0d274658"),
+        hex16("7bbd5bd2b049f7b9b515cf26fbe7756c"),
+        hex16("c35a00f55ea86c3886ec5e928f87db18"),
+        hex16("9ebccafce87cab446396c4334592c91f"),
+        hex16("58d83e31f256371e60fc6bb257114601"),
+        hex16("1639b56ea322c88568a176585bc915de"),
+        hex16("640818ffb57dc0fbc2e72ae93457e39a"),
+    ];
+    aegis128l_update_soft(
+        &mut s,
+        hex16("033e6975b94816879e42917650955aa0"),
+        hex16("fcc1968a46b7e97861bd6e89af6aa55f"),
+    );
+    assert_eq!(
+        s,
+        [
+            hex16("596ab773e4433ca0127c73f60536769d"),
+            hex16("790394041a3d26ab697bde865014652d"),
+            hex16("38cf49e4b65248acd533041b64dd0611"),
+            hex16("16d8e58748f437bfff1797f780337cee"),
+            hex16("9689ecdf08228c74d7e3360cca53d0a5"),
+            hex16("a21746bb193a569e331e1aa985d0d729"),
+            hex16("09d714e6fcf9177a8ed1cde7e3d259a6"),
+            hex16("61279ba73167f0ab76f0a11bf203bdff"),
+        ],
+    );
+
+    // RFC 10032 Appendix A.4.1: AEGIS-128X2 Initial State.
+    let key_a4 = TileHashKey::from_key_nonce(
+        hex16("000102030405060708090a0b0c0d0e0f"),
+        hex16("101112131415161718191a1b1c1d1e1f"),
+    );
+    let expected_a4: [([u8; 16], [u8; 16]); 8] = [
+        (
+            hex16("a4fc1ad9a72942fb88bd2cabbba6509a"),
+            hex16("80a40e392fc71084209b6c3319bdc6cc"),
+        ),
+        (
+            hex16("380f435cf801763b1f0c2a2f7212052d"),
+            hex16("73796607b59b1b650ee91c152af1f18a"),
+        ),
+        (
+            hex16("6ee1de433ea877fa33bc0782abff2dcb"),
+            hex16("b9fab2ab496e16d1facaffd5453cbf14"),
+        ),
+        (
+            hex16("85f94b0d4263bfa86fdf45a603d8b6ac"),
+            hex16("90356c8cadbaa2c969001da02e3feca0"),
+        ),
+        (
+            hex16("09bd69ad3730174bcd2ce9a27cd1357e"),
+            hex16("e610b45125796a4fcf1708cef5c4f718"),
+        ),
+        (
+            hex16("fcdeb0cf0a87bf442fc82383ddb0f6d6"),
+            hex16("61ad32a4694d6f3cca313a2d3f4687aa"),
+        ),
+        (
+            hex16("571c207988659e2cdfbdaae77f4f37e3"),
+            hex16("32e6094e217573bf91fb28c145a3efa8"),
+        ),
+        (
+            hex16("ca549badf8faa58222412478598651cf"),
+            hex16("3407279a54ce76d2e2e8a90ec5d108eb"),
+        ),
+    ];
+    for (i, (v0, v1)) in expected_a4.iter().enumerate() {
+        assert_eq!(&key_a4.init_128x2[i][..16], v0);
+        assert_eq!(&key_a4.init_128x2[i][16..], v1);
+    }
+
+    // RFC 10032 Appendix A.8.1 (AEGISMAC-128L) & A.8.2 (AEGISMAC-128X2).
+    let key_a8 = TileHashKey::from_key_nonce(
+        hex16("10010000000000000000000000000000"),
+        hex16("10000200000000000000000000000000"),
+    );
+    let data_a8: Vec<u8> = (0u8..35u8).collect();
+    let expected_128l = hex16("d3f09b2842ad301687d6902c921d7818");
+    let expected_128x2 = hex16("6873ee34e6b5c59143b6d35c5e4f2c6e");
+    assert_eq!(aegis128l_mac_bytes_soft(&key_a8, &data_a8), expected_128l);
+    assert_eq!(aegis128x2_mac_bytes_soft(&key_a8, &data_a8), expected_128x2);
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_hw_aes() {
+            assert_eq!(
+                unsafe { x86_aes::mac_bytes(&key_a8, &data_a8) },
+                expected_128l
+            );
+        }
+        if has_hw_vaes() {
+            assert_eq!(
+                unsafe { x86_vaes256::mac_bytes(&key_a8, &data_a8) },
+                expected_128x2,
+            );
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if has_hw_aes() {
+        assert_eq!(
+            unsafe { aarch64_aes::mac_bytes_128x2(&key_a8, &data_a8) },
+            expected_128x2,
+        );
+    }
+
+    // Official SipHash-2-4-128 test vectors (key 0x00..0x0f, message 0x00..len).
+    let sip_key = TileHashKey::from_key_nonce(hex16("000102030405060708090a0b0c0d0e0f"), [0u8; 16]);
+    let sip_vectors: &[(usize, [u8; 16])] = &[
+        (0, hex16("a3817f04ba25a8e66df67214c7550293")),
+        (4, hex16("f88164c12d9c8faf7d0f6e7c7bcd5579")),
+        (8, hex16("3b62a9ba6258f5610f83e264f31497b4")),
+        (12, hex16("d626b266905ef35882634df68532c125")),
+        (16, hex16("6ee2a4ca67b054bbfd3315bf85230577")),
+        (32, hex16("7c3956ca5eeafc3e363e9d556546eb68")),
+        (63, hex16("5150d1772f50834a503e069a973fbd7c")),
+    ];
+    for &(len, expected) in sip_vectors {
+        let msg: Vec<u8> = (0..len as u8).collect();
+        assert_eq!(
+            portable::mac_bytes(&sip_key, &msg),
+            expected,
+            "SipHash-2-4-128 vector mismatch at len={len}",
+        );
+    }
+}
+
+fn check_rect_parity_case(
+    backend: Backend,
+    key: &TileHashKey,
+    tw: usize,
+    th: usize,
+    x0: usize,
+    y0: usize,
+    pad_px: usize,
+) {
+    let full_w = x0 + tw + pad_px;
+    let full_h = y0 + th + 2;
+    let stride_px = full_w;
+    let stride = stride_px * 4;
+    let byte_len = full_h * stride;
+
+    let mut src = vec![0u8; byte_len];
+    fill_pseudo_random(
+        &mut src,
+        (tw as u64) << 16 | (th as u64) << 4 | pad_px as u64,
+    );
+
+    let mut src_garbage_x = src.clone();
+    for px in src_garbage_x.as_chunks_mut::<4>().0 {
+        px[3] = px[3].wrapping_mul(37).wrapping_add(0xA5);
+    }
+
+    let rect = TileRect {
+        x: x0 as u32,
+        y: y0 as u32,
+        w: tw as u32,
+        h: th as u32,
+    };
+    let src_ptr = src.as_ptr();
+    let src_bp = unsafe { BufferPointer::new(&src_ptr, byte_len) };
+    let aos_bp = src_bp.cast::<Vec4u8>();
+
+    let x_ptr = src_garbage_x.as_ptr();
+    let x_bp = unsafe { BufferPointer::new(&x_ptr, byte_len) };
+    let x_aos_bp = x_bp.cast::<Vec4u8>();
+
+    // Xrgb8888 (`HAS_ALPHA = false`).
+    let h_shadow_xrgb = unsafe { backend.hash_shadow::<false>(key, src.as_ptr(), stride, rect) };
+    let h_ptr_xrgb =
+        unsafe { backend.hash_shadow::<false>(key, aos_bp.ptr().cast::<u8>(), stride, rect) };
+    let h_garbage_xrgb =
+        unsafe { backend.hash_shadow::<false>(key, x_aos_bp.ptr().cast::<u8>(), stride, rect) };
+    assert_eq!(
+        h_shadow_xrgb,
+        h_ptr_xrgb,
+        "{}: Xrgb shadow vs ptr mismatch on {tw}x{th}",
+        backend.name()
+    );
+    assert_eq!(
+        h_shadow_xrgb,
+        h_garbage_xrgb,
+        "{}: Xrgb garbage byte 3 changed hash on {tw}x{th}",
+        backend.name()
+    );
+
+    // Argb8888 (`HAS_ALPHA = true`).
+    let h_shadow_argb = unsafe { backend.hash_shadow::<true>(key, src.as_ptr(), stride, rect) };
+    let h_ptr_argb =
+        unsafe { backend.hash_shadow::<true>(key, aos_bp.ptr().cast::<u8>(), stride, rect) };
+    assert_eq!(
+        h_shadow_argb,
+        h_ptr_argb,
+        "{}: Argb shadow vs ptr mismatch on {tw}x{th}",
+        backend.name()
+    );
+
+    // Flip 1 alpha bit inside `rect`: Argb must change, Xrgb must not.
+    let mut src_alpha_flip = src.clone();
+    let mid_off = (y0 + th / 2) * stride + (x0 + tw / 2) * 4 + 3;
+    src_alpha_flip[mid_off] ^= 0x01;
+    let h_flip_xrgb =
+        unsafe { backend.hash_shadow::<false>(key, src_alpha_flip.as_ptr(), stride, rect) };
+    let h_flip_argb =
+        unsafe { backend.hash_shadow::<true>(key, src_alpha_flip.as_ptr(), stride, rect) };
+    assert_eq!(h_flip_xrgb, h_shadow_xrgb);
+    assert_ne!(
+        h_flip_argb,
+        h_shadow_argb,
+        "{}: Argb missed 1-bit alpha flip on {tw}x{th}",
+        backend.name()
+    );
+
+    // `copy_and_hash_rect_to_shadow` across `copy_from_ry = 0, th / 2, th`,
+    // writing into genuinely uninitialized spare capacity for rows
+    // `copy_from_ry..th` and verifying raw pixels are preserved verbatim.
+    for copy_from_ry in [0usize, th / 2, th] {
+        for (has_alpha, expected) in [(false, h_shadow_xrgb), (true, h_shadow_argb)] {
+            let mut shadow: Vec<u8> = Vec::with_capacity(byte_len);
+            let sh_ptr = shadow.as_mut_ptr();
+            for ry in 0..copy_from_ry {
+                let row_off = (y0 + ry) * stride + x0 * 4;
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        src.as_ptr().add(row_off),
+                        sh_ptr.add(row_off),
+                        tw * 4,
+                    );
+                }
+            }
+            let got = if has_alpha {
+                unsafe {
+                    backend.copy_and_hash::<true>(key, src_bp, sh_ptr, stride, rect, copy_from_ry)
+                }
+            } else {
+                unsafe {
+                    backend.copy_and_hash::<false>(key, x_bp, sh_ptr, stride, rect, copy_from_ry)
+                }
+            };
+            assert_eq!(
+                got,
+                expected,
+                "{}: copy_and_hash mismatch (has_alpha={has_alpha}, copy_from_ry={copy_from_ry}) on {tw}x{th}",
+                backend.name()
+            );
+
+            // Verify every copied row in `shadow` received exact raw bytes
+            // (including raw X bytes on `Xrgb8888`, never overwritten with `0xFF`).
+            let expected_raw_src = if has_alpha { &src } else { &src_garbage_x };
+            for ry in copy_from_ry..th {
+                let row_off = (y0 + ry) * stride + x0 * 4;
+                let mut actual_row = vec![0u8; tw * 4];
+                unsafe {
+                    ptr::copy_nonoverlapping(sh_ptr.add(row_off), actual_row.as_mut_ptr(), tw * 4);
+                }
+                assert_eq!(
+                    actual_row.as_slice(),
+                    &expected_raw_src[row_off..row_off + tw * 4],
+                    "{}: raw shadow bytes corrupted at ry={ry} on {tw}x{th}",
+                    backend.name()
+                );
+            }
+        }
+    }
+}
+
+/// Miri-safe parity and uninitialized-shadow soundness test (runs under both
+/// standard test execution and Miri).
+#[test]
+fn test_tile_hash_miri_uninit_and_edge_widths() {
+    let key = TileHashKey::from_seed(0xC0FF_EE42);
+    for backend in Backend::all_supported() {
+        for &tw in &[1usize, 2, 3, 4, 5, 15, 16, 17, 33] {
+            for &th in &[1usize, 3] {
+                check_rect_parity_case(backend, &key, tw, th, 0, 0, 0);
+                check_rect_parity_case(backend, &key, tw, th, 3, 1, 7);
+            }
+        }
+    }
+
+    // Verify public dispatch wrappers end-to-end against uninitialized shadow
+    // and at the exact bottom edge of an allocation (with `x > 0`, testing
+    // `wrapping_add(stride)` on trailing row pointer increments under Miri).
+    let tw = 19usize;
+    let th = 5usize;
+    let stride = (tw + 3) * 4;
+    let byte_len = th * stride;
+    let mut src = vec![0u8; byte_len];
+    fill_pseudo_random(&mut src, 0x1234_5678);
+    let rect = TileRect {
+        x: 3,
+        y: 0,
+        w: tw as u32,
+        h: th as u32,
+    };
+    let ptr = src.as_ptr();
+    let bp = unsafe { BufferPointer::new(&ptr, byte_len) };
+    let aos = bp.cast::<Vec4u8>();
+
+    let h_ptr = hash_rect_from_ptr::<false>(&key, aos, tw + 3, rect);
+    let h_sh = unsafe { hash_rect_from_shadow::<false>(&key, src.as_ptr(), stride, rect) };
+    let mut shadow: Vec<u8> = Vec::with_capacity(byte_len);
+    let h_copy = unsafe {
+        copy_and_hash_rect_to_shadow::<false>(&key, bp, shadow.as_mut_ptr(), stride, rect, 0)
+    };
+    assert_eq!(h_ptr, h_sh);
+    assert_eq!(h_ptr, h_copy);
+}
+
+/// Full parity sweep across widths/heights, packed & padded strides, both
+/// `Xrgb8888` and `Argb8888`, on hardware AES/VAES and portable backends.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_tile_hash_full_width_height_parity() {
+    let key = TileHashKey::new_random();
+    let widths = [
+        1usize, 2, 3, 4, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 256,
+    ];
+    let heights = [1usize, 3, 16, 128];
+
+    for backend in Backend::all_supported() {
+        for &tw in &widths {
+            for &th in &heights {
+                check_rect_parity_case(backend, &key, tw, th, 0, 0, 0);
+                check_rect_parity_case(backend, &key, tw, th, 5, 2, 11);
+            }
+        }
+    }
+
+    // Exact end-of-allocation boundary check (no over-read past the last byte).
+    for &tw in &widths {
+        let th = 3usize;
+        let stride = tw * 4;
+        let mut src = vec![0u8; th * stride];
+        fill_pseudo_random(&mut src, tw as u64);
+        let rect = TileRect {
+            x: 0,
+            y: 0,
+            w: tw as u32,
+            h: th as u32,
+        };
+        let ptr = src.as_ptr();
+        let bp = unsafe { BufferPointer::new(&ptr, src.len()) };
+        let aos = bp.cast::<Vec4u8>();
+        let mut shadow = Vec::with_capacity(src.len());
+        let h1 = hash_rect_from_ptr::<true>(&key, aos, tw, rect);
+        let h2 = unsafe { hash_rect_from_shadow::<true>(&key, src.as_ptr(), stride, rect) };
+        let h3 = unsafe {
+            copy_and_hash_rect_to_shadow::<true>(&key, bp, shadow.as_mut_ptr(), stride, rect, 0)
+        };
+        assert_eq!(h1, h2);
+        assert_eq!(h1, h3);
+    }
+}
+
+/// Strict Avalanche Criterion (SAC), zero stuck bits, and zero collisions
+/// across pixels, dimensions, and `combine_quad_hashes` on every backend.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_tile_hash_avalanche_and_collision_resistance() {
+    let key = TileHashKey::from_seed(0xDEAD_BEEF_CAFE_BABE);
+
+    for backend in Backend::all_supported() {
+        // 1. Pixel single-bit flips across a 37x19 tile (exercises full
+        //    64 B chunks, 32 B and 16 B remainders, and 4 B tails).
+        let tw = 37usize;
+        let th = 19usize;
+        let stride = tw * 4;
+        let mut base = vec![0u8; th * stride];
+        fill_pseudo_random(&mut base, 0x55AA_1122);
+        let rect = TileRect {
+            x: 0,
+            y: 0,
+            w: tw as u32,
+            h: th as u32,
+        };
+        let base_hash = unsafe { backend.hash_shadow::<true>(&key, base.as_ptr(), stride, rect) };
+
+        let mut total_flips = 0u64;
+        let mut n_trials = 0u64;
+        let mut or_diff = [0u8; 16];
+        let byte_positions = [
+            0,
+            1,
+            2,
+            3,
+            15,
+            16,
+            31,
+            47,
+            63,
+            64,
+            127,
+            128,
+            144,
+            147,
+            stride * (th / 2) + 5,
+            stride * (th - 1),
+            stride * (th - 1) + 64,
+            stride * (th - 1) + 128,
+            stride * (th - 1) + 144,
+            stride * th - 1,
+        ];
+        for &pos in &byte_positions {
+            for bit in 0..8u8 {
+                base[pos] ^= 1u8 << bit;
+                let h = unsafe { backend.hash_shadow::<true>(&key, base.as_ptr(), stride, rect) };
+                base[pos] ^= 1u8 << bit;
+                let dist = hamming_distance(base_hash, h);
+                assert!(
+                    dist >= 34,
+                    "{}: weak avalanche ({dist}/128 bits) flipping byte {pos} bit {bit}",
+                    backend.name()
+                );
+                for i in 0..16 {
+                    or_diff[i] |= base_hash[i] ^ h[i];
+                }
+                total_flips += u64::from(dist);
+                n_trials += 1;
+            }
+        }
+        let mean_flips = total_flips as f64 / n_trials as f64;
+        assert!(
+            (58.0..=70.0).contains(&mean_flips),
+            "{}: pixel SAC mean {mean_flips:.2} outside [58, 70]",
+            backend.name()
+        );
+        assert_eq!(
+            or_diff,
+            [0xFF; 16],
+            "{}: stuck output bit(s) in pixel SAC",
+            backend.name()
+        );
+
+        // 2. `combine_quad_hashes` single-bit flips across all 4 quadrants.
+        let mut quads = [[0u8; 16]; 4];
+        for (q, slot) in quads.iter_mut().enumerate() {
+            fill_pseudo_random(slot, 0x9000 + q as u64);
+        }
+        let base_parent = backend.combine(&key, 256, 256, &quads);
+        let mut parent_flips = 0u64;
+        let mut parent_trials = 0u64;
+        let mut parent_or = [0u8; 16];
+        for q in 0..4 {
+            for byte in 0..16 {
+                for bit in [0u8, 3, 7] {
+                    quads[q][byte] ^= 1u8 << bit;
+                    let h = backend.combine(&key, 256, 256, &quads);
+                    quads[q][byte] ^= 1u8 << bit;
+                    let dist = hamming_distance(base_parent, h);
+                    assert!(
+                        dist >= 32,
+                        "{}: weak parent avalanche ({dist}/128) at quad {q} byte {byte} bit {bit}",
+                        backend.name()
+                    );
+                    for i in 0..16 {
+                        parent_or[i] |= base_parent[i] ^ h[i];
+                    }
+                    parent_flips += u64::from(dist);
+                    parent_trials += 1;
+                }
+            }
+        }
+        let parent_mean = parent_flips as f64 / parent_trials as f64;
+        assert!(
+            (58.0..=70.0).contains(&parent_mean),
+            "{}: parent SAC mean {parent_mean:.2} outside [58, 70]",
+            backend.name()
+        );
+        assert_eq!(
+            parent_or,
+            [0xFF; 16],
+            "{}: stuck output bit(s) in parent SAC",
+            backend.name()
+        );
+
+        // 2b. Dimension `(w, h)` single-bit flips.
+        let mut dim_flips = 0u64;
+        let mut dim_trials = 0u64;
+        let mut dim_or = [0u8; 16];
+        for bit in 0..32u32 {
+            let hw = backend.combine(&key, 256 ^ (1u32 << bit), 256, &quads);
+            let hh = backend.combine(&key, 256, 256 ^ (1u32 << bit), &quads);
+            for h in [hw, hh] {
+                let dist = hamming_distance(base_parent, h);
+                assert!(
+                    dist >= 32,
+                    "{}: weak dim avalanche ({dist}/128) at bit {bit}",
+                    backend.name()
+                );
+                for i in 0..16 {
+                    dim_or[i] |= base_parent[i] ^ h[i];
+                }
+                dim_flips += u64::from(dist);
+                dim_trials += 1;
+            }
+        }
+        let dim_mean = dim_flips as f64 / dim_trials as f64;
+        assert!(
+            (56.0..=72.0).contains(&dim_mean),
+            "{}: dimension SAC mean {dim_mean:.2} outside [56, 72]",
+            backend.name()
+        );
+        assert_eq!(
+            dim_or,
+            [0xFF; 16],
+            "{}: stuck output bit(s) in dimension SAC",
+            backend.name()
+        );
+
+        // 3. Zero collisions across 4,096 distinct tiles (near-identical
+        //    1-bit-diff neighbors, solid tiles, and all-zero varying dims).
+        let mut seen: HashSet<TileHash> = HashSet::with_capacity(5000);
+        let mut tile = vec![0u8; 16 * 16 * 4];
+        let r16 = TileRect {
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 16,
+        };
+        assert!(seen.insert(unsafe { backend.hash_shadow::<true>(&key, tile.as_ptr(), 64, r16) }));
+        for bit_idx in 0..2048usize {
+            tile[bit_idx / 8] ^= 1u8 << (bit_idx % 8);
+            let h = unsafe { backend.hash_shadow::<true>(&key, tile.as_ptr(), 64, r16) };
+            assert!(
+                seen.insert(h),
+                "{}: collision on 1-bit neighbor {bit_idx}",
+                backend.name()
+            );
+            tile[bit_idx / 8] ^= 1u8 << (bit_idx % 8);
+        }
+        for c in 1..=1024u32 {
+            let px = [
+                (c & 0xFF) as u8,
+                ((c >> 8) & 0xFF) as u8,
+                (c.wrapping_mul(37) & 0xFF) as u8,
+                0xFF,
+            ];
+            for dst in tile.as_chunks_mut::<4>().0 {
+                dst.copy_from_slice(&px);
+            }
+            let h = unsafe { backend.hash_shadow::<true>(&key, tile.as_ptr(), 64, r16) };
+            assert!(
+                seen.insert(h),
+                "{}: collision on solid tile {c}",
+                backend.name()
+            );
+        }
+        let zeros = vec![0u8; 32 * 32 * 4];
+        for w in 1..=32u32 {
+            for h in 1..=32u32 {
+                if w == 16 && h == 16 {
+                    continue;
+                }
+                let r = TileRect { x: 0, y: 0, w, h };
+                let digest =
+                    unsafe { backend.hash_shadow::<true>(&key, zeros.as_ptr(), w as usize * 4, r) };
+                assert!(
+                    seen.insert(digest),
+                    "{}: collision on zero tile {w}x{h}",
+                    backend.name()
+                );
+            }
+        }
+    }
+}
+
+/// Regression test verifying all supported backends resist the key-independent
+/// 1-round `AESENC` differential trails (`2^-6` on `Argb8888`, `2^-12` on
+/// `Xrgb8888`) across both leaf hashing and `combine_quad_hashes`.
+#[test]
+fn test_tile_hash_resists_1round_aes_differentials() {
+    let argb_trials: u64 = if cfg!(miri) { 16 } else { 20_000 };
+    let xrgb_trials: u64 = if cfg!(miri) { 16 } else { 100_000 };
+    let combine_trials: u64 = if cfg!(miri) { 16 } else { 20_000 };
+
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 32,
+        h: 1,
+    };
+    let stride = 32 * 4;
+    let mut tile_a = [0u8; 128];
+    let mut tile_b = [0u8; 128];
+
+    for backend in Backend::all_supported() {
+        let mut key = TileHashKey::from_seed(0x1000);
+        for trial in 0..argb_trials {
+            if trial % 4096 == 0 {
+                key = TileHashKey::from_seed(0x1000 + trial);
+            }
+            fill_pseudo_random(&mut tile_a, 0xAAAA_0000 + trial);
+            tile_b.copy_from_slice(&tile_a);
+            tile_b[0] ^= 0x01;
+            tile_b[64] ^= 0x3e;
+            tile_b[65] ^= 0x1f;
+            tile_b[66] ^= 0x1f;
+            tile_b[67] ^= 0x21;
+            let ha = unsafe { backend.hash_shadow::<true>(&key, tile_a.as_ptr(), stride, rect) };
+            let hb = unsafe { backend.hash_shadow::<true>(&key, tile_b.as_ptr(), stride, rect) };
+            assert_ne!(
+                ha,
+                hb,
+                "{}: Argb8888 1-round AES differential collided at trial {trial}",
+                backend.name(),
+            );
+        }
+
+        let xrgb_key = TileHashKey::from_seed(0x9999_8888);
+        for trial in 0..xrgb_trials {
+            fill_pseudo_random(&mut tile_a, 0xBBBB_0000 + trial);
+            tile_b.copy_from_slice(&tile_a);
+            tile_b[0] ^= 0x01;
+            tile_b[5] ^= 0xf6;
+            tile_b[64] ^= 0x5d;
+            tile_b[65] ^= 0x5d;
+            tile_b[66] ^= 0x3e;
+            let ha =
+                unsafe { backend.hash_shadow::<false>(&xrgb_key, tile_a.as_ptr(), stride, rect) };
+            let hb =
+                unsafe { backend.hash_shadow::<false>(&xrgb_key, tile_b.as_ptr(), stride, rect) };
+            assert_ne!(
+                ha,
+                hb,
+                "{}: Xrgb8888 1-round AES differential collided at trial {trial}",
+                backend.name(),
+            );
+        }
+
+        let combine_key = TileHashKey::from_seed(0x7777_6666);
+        let mut quads_a = [[0u8; 16]; 2];
+        for trial in 0..combine_trials {
+            fill_pseudo_random(&mut quads_a[0], 0xCCCC_0000 + trial * 2);
+            fill_pseudo_random(&mut quads_a[1], 0xCCCC_0001 + trial * 2);
+            let mut quads_b = quads_a;
+            quads_b[0][0] ^= 0x01;
+            quads_b[1][0] ^= 0x3e;
+            quads_b[1][1] ^= 0x1f;
+            quads_b[1][2] ^= 0x1f;
+            quads_b[1][3] ^= 0x21;
+            let pa = backend.combine(&combine_key, 256, 128, &quads_a);
+            let pb = backend.combine(&combine_key, 256, 128, &quads_b);
+            assert_ne!(
+                pa,
+                pb,
+                "{}: combine_quad_hashes 1-round AES differential collided at trial {trial}",
+                backend.name(),
+            );
+        }
+    }
+}
+
+/// Domain separation (dimensions, leaf vs parent, quadrant order/count) and
+/// independent random keying across all supported backends.
+#[test]
+fn test_tile_hash_domain_separation_and_keying() {
+    let key_a = TileHashKey::new_random();
+    let key_b = TileHashKey::new_random();
+
+    let mut buf = vec![0u8; 128 * 64 * 4];
+    fill_pseudo_random(&mut buf, 0xFACE_B00C);
+
+    for backend in Backend::all_supported() {
+        let h_128x64 = unsafe {
+            backend.hash_shadow::<true>(
+                &key_a,
+                buf.as_ptr(),
+                128 * 4,
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 128,
+                    h: 64,
+                },
+            )
+        };
+        let h_64x128 = unsafe {
+            backend.hash_shadow::<true>(
+                &key_a,
+                buf.as_ptr(),
+                64 * 4,
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 64,
+                    h: 128,
+                },
+            )
+        };
+        assert_ne!(
+            h_128x64,
+            h_64x128,
+            "{}: 128x64 collided with 64x128",
+            backend.name()
+        );
+
+        let h_key_b = unsafe {
+            backend.hash_shadow::<true>(
+                &key_b,
+                buf.as_ptr(),
+                128 * 4,
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 128,
+                    h: 64,
+                },
+            )
+        };
+        assert_ne!(
+            h_128x64,
+            h_key_b,
+            "{}: distinct random keys produced identical digest",
+            backend.name()
+        );
+
+        let q0 = [0x11u8; 16];
+        let q1 = [0x22u8; 16];
+        let q2 = [0x33u8; 16];
+        let q3 = [0x44u8; 16];
+        let mut quad_as_pixels = [0u8; 64];
+        quad_as_pixels[0..16].copy_from_slice(&q0);
+        quad_as_pixels[16..32].copy_from_slice(&q1);
+        quad_as_pixels[32..48].copy_from_slice(&q2);
+        quad_as_pixels[48..64].copy_from_slice(&q3);
+
+        let leaf_16x1 = unsafe {
+            backend.hash_shadow::<true>(
+                &key_a,
+                quad_as_pixels.as_ptr(),
+                64,
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 16,
+                    h: 1,
+                },
+            )
+        };
+        let parent_16x1 = backend.combine(&key_a, 16, 1, &[q0, q1, q2, q3]);
+        assert_ne!(
+            leaf_16x1,
+            parent_16x1,
+            "{}: leaf collided with combine_quad_hashes",
+            backend.name()
+        );
+
+        let p_ab = backend.combine(&key_a, 256, 128, &[q0, q1]);
+        let p_ba = backend.combine(&key_a, 256, 128, &[q1, q0]);
+        let p_abc = backend.combine(&key_a, 256, 128, &[q0, q1, q2]);
+        let p_dim = backend.combine(&key_a, 128, 256, &[q0, q1]);
+        let p_key_b = backend.combine(&key_b, 256, 128, &[q0, q1]);
+        assert_ne!(p_ab, p_ba);
+        assert_ne!(p_ab, p_abc);
+        assert_ne!(p_ab, p_dim);
+        assert_ne!(p_ab, p_key_b);
+    }
+}
+
+/// Verifies cached x86 feature detection consistency and exhaustive bit-exact
+/// parity of `x86_aes` (`AEGIS-128L`), `x86_vaes256` (`AEGIS-128X2`), and
+/// `aarch64_aes` (`AEGIS-128X2`) against the pure-Rust RFC 10032 reference
+/// implementations across widths `1..=256`.
+#[test]
+fn test_tile_hash_hw_matches_rfc10032_reference() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let expected_vaes = std::arch::is_x86_feature_detected!("vaes")
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("aes");
+        assert_eq!(has_hw_vaes(), expected_vaes);
+        assert_eq!(has_hw_aes(), std::arch::is_x86_feature_detected!("aes"));
+    }
+
+    let key = TileHashKey::from_seed(0x5120_AE50_1234_5678);
+    let widths: Vec<usize> = if cfg!(miri) {
+        vec![1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33]
+    } else {
+        (1..=256).collect()
+    };
+    let heights: &[usize] = if cfg!(miri) { &[1, 3] } else { &[1, 3, 16] };
+
+    for backend in Backend::all_supported() {
+        if matches!(backend, Backend::Portable) {
+            continue;
+        }
+        for &tw in &widths {
+            for &th in heights {
+                let stride = (tw + 3) * 4;
+                let byte_len = (th + 2) * stride;
+                let mut src = vec![0u8; byte_len];
+                fill_pseudo_random(&mut src, ((tw as u64) << 12) ^ th as u64);
+                let rect = TileRect {
+                    x: 1,
+                    y: 1,
+                    w: tw as u32,
+                    h: th as u32,
+                };
+
+                let (ref_x, ref_a) = match backend {
+                    #[cfg(target_arch = "x86_64")]
+                    Backend::X86Aes => (
+                        aegis128l_rect_soft::<false>(&key, &src, stride, rect),
+                        aegis128l_rect_soft::<true>(&key, &src, stride, rect),
+                    ),
+                    #[cfg(target_arch = "x86_64")]
+                    Backend::X86Vaes256 => (
+                        aegis128x2_rect_soft::<false>(&key, &src, stride, rect),
+                        aegis128x2_rect_soft::<true>(&key, &src, stride, rect),
+                    ),
+                    #[cfg(all(target_arch = "aarch64", not(miri)))]
+                    Backend::Aarch64Aes => (
+                        aegis128x2_rect_soft::<false>(&key, &src, stride, rect),
+                        aegis128x2_rect_soft::<true>(&key, &src, stride, rect),
+                    ),
+                    Backend::Portable => unreachable!(),
+                };
+
+                let got_x =
+                    unsafe { backend.hash_shadow::<false>(&key, src.as_ptr(), stride, rect) };
+                let got_a =
+                    unsafe { backend.hash_shadow::<true>(&key, src.as_ptr(), stride, rect) };
+                assert_eq!(
+                    got_x,
+                    ref_x,
+                    "{}: Xrgb ref mismatch on {tw}x{th}",
+                    backend.name()
+                );
+                assert_eq!(
+                    got_a,
+                    ref_a,
+                    "{}: Argb ref mismatch on {tw}x{th}",
+                    backend.name()
+                );
+
+                let src_ptr = src.as_ptr();
+                let src_bp = unsafe { BufferPointer::new(&src_ptr, byte_len) };
+                for copy_from_ry in [0usize, th / 2] {
+                    let mut sh = vec![0xA5u8; byte_len];
+                    for ry in 0..copy_from_ry {
+                        let off = (1 + ry) * stride + 4;
+                        sh[off..off + tw * 4].copy_from_slice(&src[off..off + tw * 4]);
+                    }
+                    let cp = unsafe {
+                        backend.copy_and_hash::<false>(
+                            &key,
+                            src_bp,
+                            sh.as_mut_ptr(),
+                            stride,
+                            rect,
+                            copy_from_ry,
+                        )
+                    };
+                    assert_eq!(
+                        cp,
+                        ref_x,
+                        "{}: copy_and_hash ref mismatch on {tw}x{th}",
+                        backend.name()
+                    );
+                    for ry in 0..th {
+                        let off = (1 + ry) * stride + 4;
+                        assert_eq!(
+                            &sh[off..off + tw * 4],
+                            &src[off..off + tw * 4],
+                            "{}: shadow bytes mismatch on {tw}x{th} ry={ry}",
+                            backend.name(),
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut quads = [[0u8; 16]; 4];
+        for (i, q) in quads.iter_mut().enumerate() {
+            fill_pseudo_random(q, 0x7000 + i as u64);
+        }
+        for n in 2..=4usize {
+            let ref_p = aegis128l_combine_soft(&key, 256, 256, &quads[..n]);
+            let got_p = backend.combine(&key, 256, 256, &quads[..n]);
+            assert_eq!(
+                got_p,
+                ref_p,
+                "{}: combine_quad_hashes ref mismatch for n={n}",
+                backend.name(),
+            );
+        }
+    }
+}
+
+/// Verifies cross-arch bit-exact agreement between `x86_vaes256` and
+/// `aarch64_aes` (both RFC 10032 `AEGIS-128X2`), between `x86_aes` and
+/// `aegis128l_rect_soft`, and across all hardware AES tiers on
+/// `combine_quad_hashes` (`AEGIS-128L`).
+#[test]
+fn test_tile_hash_cross_arch_aegis_parity() {
+    let key = TileHashKey::from_seed(0xA350_1234_5678_9ABC);
+    // 37x5 rect exercises full 64 B chunks, 32 B and 16 B remainders, and a 4 B tail.
+    let tw = 37usize;
+    let th = 5usize;
+    let stride = (tw + 3) * 4;
+    let mut src = vec![0u8; (th + 2) * stride];
+    fill_pseudo_random(&mut src, 0x1122_3344_5566_7788);
+    let rect = TileRect {
+        x: 2,
+        y: 1,
+        w: tw as u32,
+        h: th as u32,
+    };
+    let mut quads = [[0u8; 16]; 4];
+    for (i, q) in quads.iter_mut().enumerate() {
+        fill_pseudo_random(q, 0x9988_7766 + i as u64);
+    }
+
+    let ref_128x2_xrgb = aegis128x2_rect_soft::<false>(&key, &src, stride, rect);
+    let ref_128x2_argb = aegis128x2_rect_soft::<true>(&key, &src, stride, rect);
+    let ref_combine = aegis128l_combine_soft(&key, 256, 256, &quads);
+
+    for backend in Backend::all_supported() {
+        if matches!(backend, Backend::Portable) {
+            continue;
+        }
+        let got_xrgb = unsafe { backend.hash_shadow::<false>(&key, src.as_ptr(), stride, rect) };
+        let got_argb = unsafe { backend.hash_shadow::<true>(&key, src.as_ptr(), stride, rect) };
+        let got_combine = backend.combine(&key, 256, 256, &quads);
+        let (exp_xrgb, exp_argb) = match backend {
+            #[cfg(target_arch = "x86_64")]
+            Backend::X86Aes => (
+                aegis128l_rect_soft::<false>(&key, &src, stride, rect),
+                aegis128l_rect_soft::<true>(&key, &src, stride, rect),
+            ),
+            #[cfg(target_arch = "x86_64")]
+            Backend::X86Vaes256 => (ref_128x2_xrgb, ref_128x2_argb),
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            Backend::Aarch64Aes => (ref_128x2_xrgb, ref_128x2_argb),
+            Backend::Portable => unreachable!(),
+        };
+        assert_eq!(
+            got_xrgb,
+            exp_xrgb,
+            "{}: Xrgb parity mismatch",
+            backend.name()
+        );
+        assert_eq!(
+            got_argb,
+            exp_argb,
+            "{}: Argb parity mismatch",
+            backend.name()
+        );
+        assert_eq!(
+            got_combine,
+            ref_combine,
+            "{}: combine parity mismatch",
+            backend.name()
+        );
+    }
+}
+
+#[test]
+#[should_panic]
+fn test_hash_rect_from_ptr_panics_on_stride_overflow() {
+    let key = TileHashKey::from_seed(1);
+    let buf = [0u8; 16];
+    let p = buf.as_ptr();
+    let bp = unsafe { BufferPointer::new(&p, buf.len()) };
+    let aos = bp.cast::<Vec4u8>();
+    let _ = hash_rect_from_ptr::<false>(
+        &key,
+        aos,
+        1usize << (usize::BITS - 1),
+        TileRect {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 2,
+        },
+    );
+}
+
+#[test]
+#[should_panic]
+fn test_hash_rect_from_ptr_panics_on_x_exceeding_stride() {
+    let key = TileHashKey::from_seed(2);
+    let buf = [0u8; 64];
+    let p = buf.as_ptr();
+    let bp = unsafe { BufferPointer::new(&p, buf.len()) };
+    let aos = bp.cast::<Vec4u8>();
+    let _ = hash_rect_from_ptr::<false>(
+        &key,
+        aos,
+        2,
+        TileRect {
+            x: 1,
+            y: 0,
+            w: 2,
+            h: 2,
+        },
+    );
+}

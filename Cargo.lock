@@ -2417,6 +2417,7 @@ dependencies = [
  "crossbeam-channel",
  "enum-as-inner 0.7.0",
  "futures-core",
+ "getrandom",
  "home",
  "nix 0.32.0",
  "num_enum",
