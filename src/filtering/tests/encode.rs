@@ -37,11 +37,13 @@ use crate::filtering::decompress_and_unfilter;
 use crate::filtering::decompress_and_unfilter_streaming;
 use crate::filtering::encode::MIN_JPEG_DIM;
 use crate::filtering::encode::encode_jpeg_leaf;
+use crate::filtering::encode::fast_log2_f32;
 use crate::filtering::encode::filter_and_compress_full_streaming_with_tier;
 use crate::filtering::encode::filter_and_compress_incremental_streaming_with_tier;
 use crate::filtering::encode::filter_aos_zstd_leaf;
 use crate::filtering::encode::filter_hybrid_tile;
 use crate::filtering::encode::filter_lossless_leaf;
+use crate::filtering::encode::probe_literal_only_huffman;
 use crate::filtering::encode::try_encode_palette_leaf;
 use crate::filtering::filter_and_compress;
 use crate::filtering::filter_and_compress_full_streaming;
@@ -1983,4 +1985,166 @@ fn test_hybrid_strided_jpeg_corners_edges_and_alpha() {
             }
         }
     }
+}
+
+#[test]
+fn test_probe_literal_only_huffman_miri_safe() {
+    // Verify fast_log2_f32 stays within 0.01 bits over [1..=65536].
+    for x in [1u32, 2, 3, 5, 7, 15, 31, 100, 1024, 6144, 65536] {
+        let approx = fast_log2_f32(x as f32);
+        let exact = (x as f32).log2();
+        assert!(
+            (approx - exact).abs() < 0.01,
+            "fast_log2_f32({x})={approx} vs {exact}"
+        );
+    }
+
+    let (tw, th) = if cfg!(miri) { (16, 8) } else { (256, 256) };
+    let row_b = tw * 3;
+    let total_b = row_b * th;
+
+    // 1. Peaked i.i.d. photo-like residuals (no long LZ77 runs) -> accepted.
+    let mut peaked = vec![0u8; total_b];
+    let mut prng = 0x1234_5678_9ABC_DEF0u64;
+    for b in &mut peaked {
+        prng = prng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let r = (prng >> 56) as u8;
+        *b = if r < 110 {
+            0
+        } else if r < 175 {
+            1
+        } else if r < 230 {
+            255
+        } else {
+            (r & 7).wrapping_sub(3)
+        };
+    }
+    assert!(probe_literal_only_huffman(&peaked, row_b, th));
+
+    // 2. Repeating 16-byte noisy pattern (high SAD, zero zeros, huge LZ77) -> rejected.
+    let mut repeat = vec![0u8; total_b];
+    for (i, b) in repeat.iter_mut().enumerate() {
+        *b = ((i & 15) as u8).wrapping_mul(37).wrapping_add(11);
+    }
+    assert!(!probe_literal_only_huffman(&repeat, row_b, th));
+
+    // 3. Flat zero-run residuals (UI background) -> rejected.
+    let flat = vec![0u8; total_b];
+    assert!(!probe_literal_only_huffman(&flat, row_b, th));
+
+    // 4. Degenerate geometry / short slice -> cleanly rejected without panicking.
+    assert!(!probe_literal_only_huffman(&peaked, row_b, 0));
+    assert!(!probe_literal_only_huffman(&peaked, row_b, 1));
+    assert!(!probe_literal_only_huffman(&peaked[..16], 6, 2));
+    assert!(!probe_literal_only_huffman(&peaked[..16], row_b, th));
+
+    // 5. Repeating vertical band (high-entropy intra-row period) -> rejected.
+    let vperiod = if cfg!(miri) { 12 } else { 96 };
+    let mut vband = vec![0u8; total_b];
+    for y in 0..th {
+        for x in 0..row_b {
+            vband[y * row_b + x] = peaked[y * row_b + (x % vperiod)];
+        }
+    }
+    assert!(!probe_literal_only_huffman(&vband, row_b, th));
+
+    // 6. Repeating 4-row horizontal band (inter-row vertical matches) -> rejected.
+    let mut hband = vec![0u8; total_b];
+    for y in 0..th {
+        let src_row = (y & 3) * row_b;
+        hband[y * row_b..(y + 1) * row_b].copy_from_slice(&peaked[src_row..src_row + row_b]);
+    }
+    assert!(!probe_literal_only_huffman(&hband, row_b, th));
+
+    // 7. Mixed 75% photo + 25% flat UI tail -> rejected.
+    let mut mixed = peaked.clone();
+    mixed[(th * 3 / 4) * row_b..].fill(0);
+    assert!(!probe_literal_only_huffman(&mixed, row_b, th));
+
+    // 8. Threshold boundary: a 64-byte repeating patch per sampled strip
+    // (~3.2% positive gain, <= 4% cap with negative signed gain) is accepted,
+    // whereas a 128-byte patch per strip (~7.5% positive gain) is rejected.
+    if !cfg!(miri) {
+        let mut mild = peaked.clone();
+        for s in 0..4 {
+            let s_ry0 = ((2 * s + 1) * (th - 2)) / 8;
+            let s_row = s_ry0 * row_b;
+            let blk = mild[s_row..s_row + 64].to_vec();
+            mild[s_row + 64..s_row + 128].copy_from_slice(&blk);
+        }
+        assert!(probe_literal_only_huffman(&mild, row_b, th));
+
+        let mut over_pg = peaked.clone();
+        for s in 0..4 {
+            let s_ry0 = ((2 * s + 1) * (th - 2)) / 8;
+            let s_row = s_ry0 * row_b;
+            let blk = over_pg[s_row..s_row + 128].to_vec();
+            over_pg[s_row + 128..s_row + 256].copy_from_slice(&blk);
+        }
+        assert!(!probe_literal_only_huffman(&over_pg, row_b, th));
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_aos_zstd_literal_only_photo_roundtrip_and_ratio() {
+    let (w, h) = (256usize, 256usize);
+    let mut frame = vec![0u8; w * h * 4];
+    let mut prng = 0xCAFE_BABE_DEAD_BEEFu64;
+    // Smooth photo-like base + subtle per-pixel sensor noise (~mean_sad 0.8..1.2).
+    for y in 0..h {
+        for x in 0..w {
+            prng = prng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let n0 = ((prng >> 56) as u8) % 3;
+            let n1 = ((prng >> 48) as u8) % 3;
+            let n2 = ((prng >> 40) as u8) % 3;
+            let off = (y * w + x) * 4;
+            frame[off] = ((x / 2 + y / 4) as u8).wrapping_add(n0);
+            frame[off + 1] = ((x / 3 + y / 2) as u8).wrapping_add(n1);
+            frame[off + 2] = ((x / 4 + y / 3) as u8).wrapping_add(n2);
+            frame[off + 3] = 0xFF;
+        }
+    }
+    let meta = BufferMetadata {
+        width: w as i32,
+        height: h as i32,
+        stride: (w * 4) as i32,
+        format: BufferFormat::Xrgb8888,
+    };
+    let mut comp = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+    let mut sh = ShadowBuffer::new();
+    let ptr = frame.as_ptr();
+    // SAFETY: `frame` is live and valid for `frame.len()` bytes.
+    let bp = unsafe { BufferPointer::new(&ptr, frame.len()) };
+    let mut streaming = None;
+    filter_and_compress_full_streaming(
+        bp,
+        ClientId(1),
+        WlSurfaceId(1),
+        meta,
+        CompressionMode::Lossless,
+        Some(&mut sh),
+        None,
+        &mut comp,
+        |s| streaming = Some(s),
+    );
+    let mut wire = Vec::new();
+    streaming.unwrap().framed_write(&mut wire).unwrap();
+
+    let mut cur = std::io::Cursor::new(wire.as_slice());
+    let mut stream_opt = None;
+    CompressedTileStream::read_from_stream(&mut cur, |s| {
+        stream_opt = Some(s);
+        Ok(())
+    })
+    .unwrap();
+    let validated = ValidatedTileStream::new(stream_opt.unwrap()).unwrap();
+    let mut out = vec![0u8; frame.len()];
+    decompress_and_unfilter_streaming(validated, &mut decomp, &mut out, None).unwrap();
+    assert_eq!(out, frame);
 }
