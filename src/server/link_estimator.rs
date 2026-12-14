@@ -31,6 +31,7 @@ use crate::serialization::framing::SUBTILE_W;
 use crate::serialization::framing::TILE_H;
 use crate::serialization::framing::TILE_W;
 use crate::serialization::framing::TileRect;
+use crate::video::tracker::LinkSnapshot;
 
 /// Two-window baseline `min_rtt` refresh interval so upward route shifts
 /// recover within `1..=2` windows instead of pinning queuing delay forever.
@@ -691,6 +692,19 @@ impl LinkEstimator {
         self.last_pressure_at = Some(now);
         self.headroom_streak = 0;
         self.step_framerate_down(now);
+    }
+
+    /// Returns a read-only link telemetry snapshot for video-mode gating and
+    /// ABR target bitrate calculation.
+    #[inline]
+    pub fn video_link_snapshot(&self, in_flight_frames: usize) -> LinkSnapshot {
+        LinkSnapshot {
+            estimated_bps: self.estimated_bps,
+            queue_delay: self.last_queue_delay,
+            in_flight_frames,
+            tier_idx: self.tier_idx,
+            target_framerate_hz: self.target_framerate_hz(),
+        }
     }
 
     /// Returns a read-only diagnostic snapshot of the controller state.

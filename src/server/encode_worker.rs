@@ -15,12 +15,15 @@
 //! Dedicated off-main-thread Phase-B frame encode coordinator for `wprsd`.
 //!
 //! Temporarily takes exclusive ownership of `(ShardingCompressor,
-//! ServerTileCache, SyncedSurfaceBuffer)` from `WprsServerState` after Phase-A
-//! `wl_shm` snapshotting completes on the main thread, so heavy tile encoding
+//! ServerTileCache, SyncedSurfaceBuffer)` (plus any per-surface [`Av1Encoder`]
+//! on video-mode frames) from `WprsServerState` after Phase-A `wl_shm`
+//! snapshotting completes on the main thread, so heavy tile or AV1 encoding
 //! never stalls `wprsd`'s Wayland `calloop` thread while preserving exact wire
 //! commit ordering and connection-wide `ServerTileCache` lockstep.
 
 use std::thread;
+#[cfg(feature = "av1")]
+use std::time::Duration;
 use std::time::Instant;
 
 use crossbeam_channel::Receiver;
@@ -32,13 +35,60 @@ use crate::filtering;
 use crate::filtering::PreparedFrame;
 use crate::filtering::ServerTileCache;
 use crate::prelude::*;
+#[cfg(feature = "av1")]
+use crate::serialization::ClientId;
+#[cfg(feature = "av1")]
+use crate::serialization::VideoCodec;
+#[cfg(feature = "av1")]
+use crate::serialization::VideoColorSpace;
+#[cfg(feature = "av1")]
+use crate::serialization::VideoFrame;
 use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::TileRect;
+#[cfg(feature = "av1")]
+use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::server::SyncedSurfaceBuffer;
 use crate::sharding_compression::ShardingCompressor;
+#[cfg(feature = "av1")]
+use crate::video::box_downscale_2x_bgra;
+#[cfg(feature = "av1")]
+use crate::video::svt_av1::Av1Encoder;
+#[cfg(feature = "av1")]
+use crate::video::svt_av1::Av1EncoderConfig;
+
+/// Codec-specific Phase-B payload for an [`EncodeJob`].
+pub(crate) enum EncodeJobKind {
+    Tiles {
+        header_wire_bytes: u64,
+        tier0_mode: Option<CompressionMode>,
+        track_lossy: bool,
+        #[cfg(feature = "av1")]
+        had_copy_rects: bool,
+        #[cfg(feature = "av1")]
+        content_type: ContentType,
+        copy_rects: Vec<CopyRect>,
+        clear_rects: Vec<TileRect>,
+        prepared: PreparedFrame,
+        tiles_tx: Sender<CompressedTile>,
+    },
+    #[cfg(feature = "av1")]
+    Video {
+        client: ClientId,
+        color_space: VideoColorSpace,
+        encoded_width: u32,
+        encoded_height: u32,
+        fps_num: u32,
+        target_bitrate_kbps: u32,
+        force_keyframe: bool,
+        preset: i8,
+        max_encoder_threads: usize,
+        encoder: Option<Av1Encoder>,
+        video_tx: Sender<Option<VideoFrame>>,
+    },
+}
 
 /// One Phase-B encode job sent from `wprsd`'s main `calloop` thread to
 /// `"wprsd-encode"`.
@@ -46,18 +96,29 @@ pub(crate) struct EncodeJob {
     pub(crate) surface_id: WlSurfaceId,
     pub(crate) generation: u64,
     pub(crate) frame_seq: u64,
-    pub(crate) header_wire_bytes: u64,
-    pub(crate) tier0_mode: Option<CompressionMode>,
-    pub(crate) track_lossy: bool,
-    pub(crate) copy_rects: Vec<CopyRect>,
-    pub(crate) clear_rects: Vec<TileRect>,
     pub(crate) compressor: ShardingCompressor,
     pub(crate) tile_cache: ServerTileCache,
     pub(crate) synced: SyncedSurfaceBuffer,
-    pub(crate) prepared: PreparedFrame,
-    pub(crate) tiles_tx: Sender<CompressedTile>,
+    pub(crate) kind: EncodeJobKind,
     #[cfg(test)]
     pub(crate) test_hook: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// Codec-specific completion payload returned in [`EncodeJobDone`].
+#[cfg(feature = "av1")]
+pub(crate) enum EncodeJobOutcome {
+    Tiles {
+        dirty_pixels: u64,
+        photo_pixels: u64,
+        had_copy_rects: bool,
+        has_translucent_alpha: bool,
+        content_type: ContentType,
+    },
+    Video {
+        encoder: Option<Av1Encoder>,
+        encode_duration: Duration,
+        failed: bool,
+    },
 }
 
 /// Completed Phase-B encode state returned from `"wprsd-encode"` to `wprsd`'s
@@ -71,6 +132,8 @@ pub(crate) struct EncodeJobDone {
     pub(crate) compressor: ShardingCompressor,
     pub(crate) tile_cache: ServerTileCache,
     pub(crate) synced: SyncedSurfaceBuffer,
+    #[cfg(feature = "av1")]
+    pub(crate) outcome: EncodeJobOutcome,
 }
 
 #[instrument(
@@ -79,69 +142,211 @@ pub(crate) struct EncodeJobDone {
         surface = job.surface_id.0,
         generation = job.generation,
         frame_seq = job.frame_seq,
-        tiles = job.prepared.tile_count(),
-        incremental = job.prepared.is_incremental(),
     ),
     level = "debug"
 )]
-fn run_encode_job(mut job: EncodeJob) -> EncodeJobDone {
+fn run_encode_job(
+    mut job: EncodeJob,
+    #[cfg(feature = "av1")] downscale_scratch: &mut Vec<u8>,
+) -> EncodeJobDone {
     #[cfg(test)]
     if let Some(hook) = job.test_hook.take() {
         hook();
     }
 
-    let is_incremental = job.prepared.is_incremental();
     let width = job.synced.metadata.width as u32;
     let height = job.synced.metadata.height as u32;
-    let stats = filtering::encode_prepared_frame_with_stats(
-        job.prepared,
-        &mut job.synced.shadow,
-        Some(&mut job.tile_cache),
-        &mut job.compressor,
-        job.tiles_tx,
-        job.tier0_mode,
-        job.track_lossy,
-    );
-    let encode_done_at = Instant::now();
 
-    if !is_incremental {
-        job.synced.degraded_quads.clear();
-    } else if !job.copy_rects.is_empty() {
-        job.synced
-            .degraded_quads
-            .apply_copy_rects(width, height, &job.copy_rects);
-    }
-    if job.track_lossy {
-        for (rect, mask) in stats.tile_lossy_masks {
-            job.synced
-                .degraded_quads
-                .apply_tile_mask(width, height, rect, mask);
-        }
-    } else if !job.clear_rects.is_empty() {
-        for rect in job.clear_rects {
-            job.synced
-                .degraded_quads
-                .apply_tile_mask(width, height, rect, 0);
-        }
-    }
+    match job.kind {
+        EncodeJobKind::Tiles {
+            header_wire_bytes,
+            tier0_mode,
+            track_lossy,
+            #[cfg(feature = "av1")]
+            had_copy_rects,
+            #[cfg(feature = "av1")]
+            content_type,
+            copy_rects,
+            clear_rects,
+            prepared,
+            tiles_tx,
+        } => {
+            let is_incremental = prepared.is_incremental();
+            let stats = filtering::encode_prepared_frame_with_stats(
+                prepared,
+                &mut job.synced.shadow,
+                Some(&mut job.tile_cache),
+                &mut job.compressor,
+                tiles_tx,
+                tier0_mode,
+                track_lossy,
+            );
+            let encode_done_at = Instant::now();
 
-    let wire_bytes = job.header_wire_bytes.saturating_add(stats.tiles_wire_bytes);
+            if !is_incremental {
+                job.synced.degraded_quads.clear();
+            } else if !copy_rects.is_empty() {
+                job.synced
+                    .degraded_quads
+                    .apply_copy_rects(width, height, &copy_rects);
+            }
+            if track_lossy {
+                for (rect, mask) in stats.tile_lossy_masks {
+                    job.synced
+                        .degraded_quads
+                        .apply_tile_mask(width, height, rect, mask);
+                }
+            } else if !clear_rects.is_empty() {
+                for rect in clear_rects {
+                    job.synced
+                        .degraded_quads
+                        .apply_tile_mask(width, height, rect, 0);
+                }
+            }
 
-    EncodeJobDone {
-        surface_id: job.surface_id,
-        generation: job.generation,
-        frame_seq: job.frame_seq,
-        wire_bytes,
-        encode_done_at,
-        compressor: job.compressor,
-        tile_cache: job.tile_cache,
-        synced: job.synced,
+            let wire_bytes = header_wire_bytes.saturating_add(stats.tiles_wire_bytes);
+
+            EncodeJobDone {
+                surface_id: job.surface_id,
+                generation: job.generation,
+                frame_seq: job.frame_seq,
+                wire_bytes,
+                encode_done_at,
+                compressor: job.compressor,
+                tile_cache: job.tile_cache,
+                synced: job.synced,
+                #[cfg(feature = "av1")]
+                outcome: EncodeJobOutcome::Tiles {
+                    dirty_pixels: stats.dirty_pixels,
+                    photo_pixels: stats.photo_pixels,
+                    had_copy_rects,
+                    has_translucent_alpha: stats.has_translucent_alpha,
+                    content_type,
+                },
+            }
+        },
+        #[cfg(feature = "av1")]
+        EncodeJobKind::Video {
+            client,
+            color_space,
+            encoded_width,
+            encoded_height,
+            fps_num,
+            target_bitrate_kbps,
+            mut force_keyframe,
+            preset,
+            max_encoder_threads,
+            mut encoder,
+            video_tx,
+        } => {
+            let encode_started_at = Instant::now();
+            let cfg = Av1EncoderConfig {
+                width: encoded_width,
+                height: encoded_height,
+                fps_num: fps_num.max(1),
+                fps_den: 1,
+                target_bitrate_kbps,
+                preset,
+                max_threads: max_encoder_threads,
+                color_space,
+            };
+
+            let enc_res = match encoder.take() {
+                Some(existing) if existing.matches_config(&cfg) => Ok(existing),
+                _ => {
+                    force_keyframe = true;
+                    Av1Encoder::new(cfg)
+                },
+            };
+
+            let (wire_bytes, returned_encoder, failed) = match enc_res {
+                Ok(mut enc) => {
+                    let metadata = job.synced.metadata;
+                    let raw = job.synced.shadow.pixels();
+                    let stride = metadata.stride as usize;
+                    let pkt_res = if encoded_width == width && encoded_height == height {
+                        enc.encode_bgra(raw, stride, force_keyframe, target_bitrate_kbps)
+                    } else {
+                        let (dw, dh) =
+                            box_downscale_2x_bgra(raw, stride, width, height, downscale_scratch);
+                        assert_eq!((dw, dh), (encoded_width, encoded_height));
+                        enc.encode_bgra(
+                            downscale_scratch,
+                            (encoded_width as usize) * 4,
+                            force_keyframe,
+                            target_bitrate_kbps,
+                        )
+                    };
+                    match pkt_res {
+                        Ok(pkt) => {
+                            let frame = VideoFrame {
+                                frame_seq: job.frame_seq,
+                                client,
+                                surface: job.surface_id,
+                                metadata,
+                                codec: VideoCodec::Av1,
+                                color_space,
+                                encoded_width,
+                                encoded_height,
+                                is_keyframe: pkt.is_keyframe,
+                                payload: pkt.data,
+                            };
+                            let wire_bytes = frame.wire_bytes();
+                            let _ = video_tx.send(Some(frame));
+                            (wire_bytes, Some(enc), false)
+                        },
+                        Err(err) => {
+                            warn!(
+                                "AV1 video encode failed for surface {:?}: {err:#}",
+                                job.surface_id
+                            );
+                            let _ = video_tx.send(None);
+                            (0, None, true)
+                        },
+                    }
+                },
+                Err(err) => {
+                    warn!(
+                        "AV1 encoder init failed for surface {:?}: {err:#}",
+                        job.surface_id
+                    );
+                    let _ = video_tx.send(None);
+                    (0, None, true)
+                },
+            };
+
+            let encode_done_at = Instant::now();
+            let encode_duration = encode_done_at.saturating_duration_since(encode_started_at);
+            job.synced.degraded_quads.clear();
+
+            EncodeJobDone {
+                surface_id: job.surface_id,
+                generation: job.generation,
+                frame_seq: job.frame_seq,
+                wire_bytes,
+                encode_done_at,
+                compressor: job.compressor,
+                tile_cache: job.tile_cache,
+                synced: job.synced,
+                outcome: EncodeJobOutcome::Video {
+                    encoder: returned_encoder,
+                    encode_duration,
+                    failed,
+                },
+            }
+        },
     }
 }
 
 fn encode_worker_loop(cmd_rx: Receiver<EncodeJob>, result_tx: channel::Sender<EncodeJobDone>) {
+    #[cfg(feature = "av1")]
+    let mut downscale_scratch = Vec::new();
     while let Ok(job) = cmd_rx.recv() {
-        let done = run_encode_job(job);
+        let done = run_encode_job(
+            job,
+            #[cfg(feature = "av1")]
+            &mut downscale_scratch,
+        );
         if result_tx.send(done).is_err() {
             break;
         }

@@ -30,6 +30,7 @@ use wprs::args;
 use wprs::args::AdaptiveHybridConfig;
 use wprs::args::Config;
 use wprs::args::FramerateSetting;
+use wprs::args::VideoModeConfig;
 use wprs::args::XwaylandBackend;
 use wprs::prelude::*;
 use wprs::serialization::Serializer;
@@ -83,6 +84,7 @@ wprs::define_bin_config! {
         socket: PathBuf = args::default_socket_path() => args::socket(),
         framerate: FramerateSetting = FramerateSetting::default() => args::framerate(),
         adaptive_hybrid: AdaptiveHybridConfig = AdaptiveHybridConfig::default() => bpaf::pure(None),
+        video_mode: VideoModeConfig = VideoModeConfig::default() => args::video_mode(),
         xwayland: XwaylandBackend = XwaylandBackend::default() => args::xwayland(),
         xwayland_display: u32 = 100 => xwayland_display(),
         xwayland_path: Option<String> = None => xwayland_path(),
@@ -173,6 +175,7 @@ fn start_xwayland(config: &WprsdConfig) {
 pub fn main() -> Result<()> {
     let config = args::init_config::<WprsdConfig, OptionalWprsdConfig>().location(loc!())?;
     config.adaptive_hybrid.validate().location(loc!())?;
+    config.video_mode.validate().location(loc!())?;
     config.init_logging().location(loc!())?;
     utils::exit_on_thread_panic();
 
@@ -198,6 +201,9 @@ pub fn main() -> Result<()> {
     state.set_framerate_setting(config.framerate);
     state
         .set_adaptive_hybrid_config(config.adaptive_hybrid.clone())
+        .location(loc!())?;
+    state
+        .set_video_mode_config(config.video_mode.clone())
         .location(loc!())?;
 
     init_wayland_listener(&config.wayland_display, display, &mut state, &event_loop)

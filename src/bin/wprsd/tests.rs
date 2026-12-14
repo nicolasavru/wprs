@@ -337,4 +337,25 @@ fn test_wprsd_config_framerate_and_adaptive_hybrid_ron_and_cli() {
             .run_inner(&["--framerate", "0"][..])
             .is_err()
     );
+
+    // VideoModeConfig RON override, invalid rejection, and CLI `--video-mode`.
+    let parsed_vid: OptionalWprsdConfig = opts
+        .from_str("(video_mode: (enabled: true, enter_frames: 5, preset: 12, max_bandwidth_bps: 50000000))")
+        .unwrap();
+    let mut vid_cfg = WprsdConfig::default();
+    parsed_vid.apply_to(&mut vid_cfg);
+    assert!(vid_cfg.video_mode.enabled);
+    assert_eq!(vid_cfg.video_mode.enter_frames, 5);
+    assert_eq!(vid_cfg.video_mode.preset, 12);
+    assert_eq!(vid_cfg.video_mode.max_bandwidth_bps, 50_000_000);
+    assert!(
+        opts.from_str::<OptionalWprsdConfig>("(video_mode: (preset: 5))")
+            .is_err()
+    );
+    let cli_vid_off = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(&["--video-mode", "false"][..])
+        .unwrap();
+    cli_vid_off.apply_to(&mut vid_cfg);
+    assert!(!vid_cfg.video_mode.enabled);
 }
