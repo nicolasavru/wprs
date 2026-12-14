@@ -959,9 +959,21 @@ pub(crate) mod x86_aes {
             let n_rows: usize = $n_rows;
             let mut dummy_dacc = _mm_setzero_si128();
             let zero_px = _mm_setzero_si128();
+            let row_bytes = $row_bytes;
+            let pf_rows = $copy
+                && $stride > row_bytes
+                && $stride >= crate::filtering::prefetch::MIN_PAGE_STRIDE_BYTES;
             if $has_alpha && $still_opaque {
                 let mut aand = _mm_set1_epi8(-1);
-                for _ in 0..n_rows {
+                for ry in 0..n_rows {
+                    if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
+                    {
+                        crate::filtering::prefetch::row_nta(
+                            src_ptr
+                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            row_bytes,
+                        );
+                    }
                     absorb_row::<true, $copy, false, true>(
                         src_ptr,
                         dst_ptr,
@@ -981,7 +993,15 @@ pub(crate) mod x86_aes {
                 xmm_all_opaque(aand)
             } else {
                 let mut dummy_aand = _mm_setzero_si128();
-                for _ in 0..n_rows {
+                for ry in 0..n_rows {
+                    if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
+                    {
+                        crate::filtering::prefetch::row_nta(
+                            src_ptr
+                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            row_bytes,
+                        );
+                    }
                     absorb_row::<$has_alpha, $copy, false, false>(
                         src_ptr,
                         dst_ptr,
@@ -2181,9 +2201,21 @@ pub(crate) mod x86_vaes256 {
             let n_rows: usize = $n_rows;
             let mut dummy_dacc = _mm256_setzero_si256();
             let zero_px = _mm256_setzero_si256();
+            let row_bytes = $full64 + $rem;
+            let pf_rows = $copy
+                && $stride > row_bytes
+                && $stride >= crate::filtering::prefetch::MIN_PAGE_STRIDE_BYTES;
             if $has_alpha && $still_opaque {
                 let mut aand = _mm256_set1_epi8(-1);
-                for _ in 0..n_rows {
+                for ry in 0..n_rows {
+                    if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
+                    {
+                        crate::filtering::prefetch::row_nta(
+                            src_ptr
+                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            row_bytes,
+                        );
+                    }
                     absorb_row::<true, $copy, false, true>(
                         src_ptr,
                         dst_ptr,
@@ -2204,7 +2236,15 @@ pub(crate) mod x86_vaes256 {
                 ymm_all_opaque(aand)
             } else {
                 let mut dummy_aand = _mm256_setzero_si256();
-                for _ in 0..n_rows {
+                for ry in 0..n_rows {
+                    if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
+                    {
+                        crate::filtering::prefetch::row_nta(
+                            src_ptr
+                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            row_bytes,
+                        );
+                    }
                     absorb_row::<$has_alpha, $copy, false, false>(
                         src_ptr,
                         dst_ptr,
@@ -3560,9 +3600,21 @@ pub(crate) mod aarch64_aes {
             let n_rows: usize = $n_rows;
             let mut dummy_dacc = vdupq_n_u8(0);
             let zero_px = vdupq_n_u8(0);
+            let row_bytes = $full64 + $rem;
+            let pf_rows = $copy
+                && $stride > row_bytes
+                && $stride >= crate::filtering::prefetch::MIN_PAGE_STRIDE_BYTES;
             if $has_alpha && $still_opaque {
                 let mut aand = vdupq_n_u8(0xFF);
-                for _ in 0..n_rows {
+                for ry in 0..n_rows {
+                    if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
+                    {
+                        crate::filtering::prefetch::row_nta(
+                            src_ptr
+                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            row_bytes,
+                        );
+                    }
                     absorb_row::<true, $copy, false, true>(
                         src_ptr,
                         dst_ptr,
@@ -3584,7 +3636,15 @@ pub(crate) mod aarch64_aes {
                 neon_all_opaque(aand, $alpha_mask)
             } else {
                 let mut dummy_aand = vdupq_n_u8(0);
-                for _ in 0..n_rows {
+                for ry in 0..n_rows {
+                    if pf_rows && ry + crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD < n_rows
+                    {
+                        crate::filtering::prefetch::row_nta(
+                            src_ptr
+                                .add(crate::filtering::prefetch::COLD_FILL_ROW_LOOKAHEAD * $stride),
+                            row_bytes,
+                        );
+                    }
                     absorb_row::<$has_alpha, $copy, false, false>(
                         src_ptr,
                         dst_ptr,
