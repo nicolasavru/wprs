@@ -239,6 +239,28 @@ fn store_48(dst: &mut [u8; 48], v: __m512i) {
     *dst.last_chunk_mut::<16>().unwrap() = bytemuck::cast(_mm512_extracti32x4_epi32::<2>(v));
 }
 
+/// Zero-extended masked load of `< 64` tail bytes.
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn maskz_loadu_512(src: &[u8]) -> __m512i {
+    assert!(src.len() < 64);
+    let mask = (1u64 << src.len()) - 1;
+    // SAFETY: `mask` enables strictly bits `0..src.len()` (`< 64`), so the
+    // masked load reads only in-bounds bytes of `src`.
+    unsafe { _mm512_maskz_loadu_epi8(mask, src.as_ptr().cast()) }
+}
+
+/// Masked store of `< 64` tail bytes.
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn mask_storeu_512(dst: &mut [u8], v: __m512i) {
+    assert!(dst.len() < 64);
+    let mask = (1u64 << dst.len()) - 1;
+    // SAFETY: `mask` enables strictly bits `0..dst.len()` (`< 64`), so the
+    // masked store writes only in-bounds bytes of `dst`.
+    unsafe { _mm512_mask_storeu_epi8(dst.as_mut_ptr().cast(), mask, v) };
+}
+
 /// Splits `3 x 64 B` (`192 B`) contiguous vectors into `4 x 48 B` chunks in
 /// lanes `0..48` via three 1-cycle `valignd` register shifts (lanes `48..64`
 /// hold arbitrary non-zero bytes).
@@ -459,152 +481,130 @@ fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool>(
 
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-unsafe fn sad_signed_bytes_impl(data: &[u8]) -> u64 {
-    let len = data.len();
-    let lim = (len / 64) * 64;
-    // SAFETY: Caller guarantees AVX-512BW; full iterations access
-    // `i..i + 64 <= len`, and the masked tail accesses strictly `lim..len`
-    // (`rem < 64`).
-    unsafe {
-        let zero = _mm512_setzero_si512();
-        let mut acc = zero;
-        let data_p = data.as_ptr();
-        let mut i = 0usize;
-        while i < lim {
-            let v = _mm512_loadu_si512(data_p.add(i).cast());
-            let ab = _mm512_abs_epi8(v);
-            acc = _mm512_add_epi64(acc, _mm512_sad_epu8(ab, zero));
-            i += 64;
-        }
-        let rem = len - lim;
-        if rem != 0 {
-            let mask = (1u64 << rem) - 1;
-            let v = _mm512_maskz_loadu_epi8(mask, data_p.add(lim).cast());
-            acc = _mm512_add_epi64(acc, _mm512_sad_epu8(_mm512_abs_epi8(v), zero));
-        }
-        _mm512_reduce_add_epi64(acc) as u64
+fn row_sub3_forward_and_sads_impl(cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
+    let len = cur.len().min(dst.len());
+    debug_assert_eq!(cur.len(), dst.len());
+    let (cur_chunks, cur_rem) = cur[..len].as_chunks::<64>();
+    let (dst_chunks, dst_rem) = dst[..len].as_chunks_mut::<64>();
+    let zero = _mm512_setzero_si512();
+    let shift_idx = load_table(&SHIFT_LEFT3_IDX);
+    let mut acc_none = zero;
+    let mut acc_sub = zero;
+    let mut prev = zero;
+    for (src_chunk, dst_chunk) in cur_chunks.iter().zip(dst_chunks) {
+        let c: __m512i = bytemuck::cast(*src_chunk);
+        let shifted = _mm512_permutex2var_epi8(prev, shift_idx, c);
+        let sub = _mm512_sub_epi8(c, shifted);
+        prev = c;
+        *dst_chunk = bytemuck::cast(sub);
+        acc_none = _mm512_add_epi64(acc_none, _mm512_sad_epu8(_mm512_abs_epi8(c), zero));
+        acc_sub = _mm512_add_epi64(acc_sub, _mm512_sad_epu8(_mm512_abs_epi8(sub), zero));
+    }
+    if !cur_rem.is_empty() {
+        let mask = (1u64 << cur_rem.len()) - 1;
+        let c = maskz_loadu_512(cur_rem);
+        let shifted = _mm512_permutex2var_epi8(prev, shift_idx, c);
+        let sub = _mm512_maskz_sub_epi8(mask, c, shifted);
+        mask_storeu_512(dst_rem, sub);
+        acc_none = _mm512_add_epi64(acc_none, _mm512_sad_epu8(_mm512_abs_epi8(c), zero));
+        acc_sub = _mm512_add_epi64(acc_sub, _mm512_sad_epu8(_mm512_abs_epi8(sub), zero));
+    }
+    (
+        _mm512_reduce_add_epi64(acc_none) as u64,
+        _mm512_reduce_add_epi64(acc_sub) as u64,
+    )
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn row_up_forward_and_sads_all4_impl(cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
+    let len = cur.len().min(prev.len()).min(dst_up.len());
+    debug_assert_eq!(prev.len(), cur.len());
+    debug_assert_eq!(dst_up.len(), cur.len());
+    let (cur_chunks, cur_rem) = cur[..len].as_chunks::<64>();
+    let (prev_chunks, prev_rem) = prev[..len].as_chunks::<64>();
+    let (dst_chunks, dst_rem) = dst_up[..len].as_chunks_mut::<64>();
+    let zero = _mm512_setzero_si512();
+    let shift_idx = load_table(&SHIFT_LEFT3_IDX);
+    let mut acc0 = zero;
+    let mut acc1 = zero;
+    let mut acc2 = zero;
+    let mut acc3 = zero;
+    let mut prev_c = zero;
+    let mut prev_up = zero;
+    for ((cur_chunk, prev_chunk), dst_chunk) in cur_chunks.iter().zip(prev_chunks).zip(dst_chunks) {
+        let c: __m512i = bytemuck::cast(*cur_chunk);
+        let u: __m512i = bytemuck::cast(*prev_chunk);
+        let up = _mm512_sub_epi8(c, u);
+        *dst_chunk = bytemuck::cast(up);
+        let sub = _mm512_sub_epi8(c, _mm512_permutex2var_epi8(prev_c, shift_idx, c));
+        let su = _mm512_sub_epi8(up, _mm512_permutex2var_epi8(prev_up, shift_idx, up));
+        prev_c = c;
+        prev_up = up;
+        acc0 = _mm512_add_epi64(acc0, _mm512_sad_epu8(_mm512_abs_epi8(c), zero));
+        acc1 = _mm512_add_epi64(acc1, _mm512_sad_epu8(_mm512_abs_epi8(sub), zero));
+        acc2 = _mm512_add_epi64(acc2, _mm512_sad_epu8(_mm512_abs_epi8(up), zero));
+        acc3 = _mm512_add_epi64(acc3, _mm512_sad_epu8(_mm512_abs_epi8(su), zero));
+    }
+    if !cur_rem.is_empty() {
+        let mask = (1u64 << cur_rem.len()) - 1;
+        let c = maskz_loadu_512(cur_rem);
+        let u = maskz_loadu_512(prev_rem);
+        let up = _mm512_sub_epi8(c, u);
+        mask_storeu_512(dst_rem, up);
+        let sub = _mm512_maskz_sub_epi8(mask, c, _mm512_permutex2var_epi8(prev_c, shift_idx, c));
+        let su = _mm512_maskz_sub_epi8(mask, up, _mm512_permutex2var_epi8(prev_up, shift_idx, up));
+        acc0 = _mm512_add_epi64(acc0, _mm512_sad_epu8(_mm512_abs_epi8(c), zero));
+        acc1 = _mm512_add_epi64(acc1, _mm512_sad_epu8(_mm512_abs_epi8(sub), zero));
+        acc2 = _mm512_add_epi64(acc2, _mm512_sad_epu8(_mm512_abs_epi8(up), zero));
+        acc3 = _mm512_add_epi64(acc3, _mm512_sad_epu8(_mm512_abs_epi8(su), zero));
+    }
+    [
+        _mm512_reduce_add_epi64(acc0) as u64,
+        _mm512_reduce_add_epi64(acc1) as u64,
+        _mm512_reduce_add_epi64(acc2) as u64,
+        _mm512_reduce_add_epi64(acc3) as u64,
+    ]
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn row_sub3_forward_impl(src: &[u8], dst: &mut [u8]) {
+    let len = src.len().min(dst.len());
+    debug_assert_eq!(src.len(), dst.len());
+    let (src_chunks, src_rem) = src[..len].as_chunks::<64>();
+    let (dst_chunks, dst_rem) = dst[..len].as_chunks_mut::<64>();
+    let shift_idx = load_table(&SHIFT_LEFT3_IDX);
+    let mut prev = _mm512_setzero_si512();
+    for (src_chunk, dst_chunk) in src_chunks.iter().zip(dst_chunks) {
+        let v: __m512i = bytemuck::cast(*src_chunk);
+        let shifted = _mm512_permutex2var_epi8(prev, shift_idx, v);
+        *dst_chunk = bytemuck::cast(_mm512_sub_epi8(v, shifted));
+        prev = v;
+    }
+    if !src_rem.is_empty() {
+        let v = maskz_loadu_512(src_rem);
+        let shifted = _mm512_permutex2var_epi8(prev, shift_idx, v);
+        mask_storeu_512(dst_rem, _mm512_sub_epi8(v, shifted));
     }
 }
 
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-unsafe fn row_sub3_forward_sad_impl(src: &[u8], dst: &mut [u8]) -> u64 {
-    let len = src.len();
-    assert_eq!(dst.len(), len);
-    let lim = (len / 64) * 64;
-    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI; full iterations access
-    // `i..i + 64 <= len`, and the masked tail accesses strictly `lim..len`
-    // (`rem < 64`).
-    unsafe {
-        let zero = _mm512_setzero_si512();
-        let shift_idx = load_table(&SHIFT_LEFT3_IDX);
-        let mut acc = zero;
-        let mut prev = zero;
-        let src_p = src.as_ptr();
-        let dst_p = dst.as_mut_ptr();
-        let mut i = 0usize;
-        while i < lim {
-            let v = _mm512_loadu_si512(src_p.add(i).cast());
-            let shifted = _mm512_permutex2var_epi8(prev, shift_idx, v);
-            let diff = _mm512_sub_epi8(v, shifted);
-            prev = v;
-            _mm512_storeu_si512(dst_p.add(i).cast(), diff);
-            acc = _mm512_add_epi64(acc, _mm512_sad_epu8(_mm512_abs_epi8(diff), zero));
-            i += 64;
-        }
-        let rem = len - lim;
-        if rem != 0 {
-            let mask = (1u64 << rem) - 1;
-            let v = _mm512_maskz_loadu_epi8(mask, src_p.add(lim).cast());
-            let shifted = _mm512_permutex2var_epi8(prev, shift_idx, v);
-            let diff = _mm512_maskz_sub_epi8(mask, v, shifted);
-            _mm512_mask_storeu_epi8(dst_p.add(lim).cast(), mask, diff);
-            acc = _mm512_add_epi64(acc, _mm512_sad_epu8(_mm512_abs_epi8(diff), zero));
-        }
-        _mm512_reduce_add_epi64(acc) as u64
+fn row_sub3_forward_in_place_impl(buf: &mut [u8]) {
+    let (chunks, rem) = buf.as_chunks_mut::<64>();
+    let shift_idx = load_table(&SHIFT_LEFT3_IDX);
+    let mut prev = _mm512_setzero_si512();
+    for chunk in chunks {
+        let v: __m512i = bytemuck::cast(*chunk);
+        let shifted = _mm512_permutex2var_epi8(prev, shift_idx, v);
+        *chunk = bytemuck::cast(_mm512_sub_epi8(v, shifted));
+        prev = v;
     }
-}
-
-#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-unsafe fn row_up_forward_sad_impl(cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
-    let len = cur.len();
-    assert_eq!(prev.len(), len);
-    assert_eq!(dst.len(), len);
-    let lim = (len / 64) * 64;
-    // SAFETY: Caller guarantees AVX-512BW; full iterations access
-    // `i..i + 64 <= len`, and the masked tail accesses strictly `lim..len`
-    // (`rem < 64`).
-    unsafe {
-        let zero = _mm512_setzero_si512();
-        let mut acc = zero;
-        let cur_p = cur.as_ptr();
-        let prev_p = prev.as_ptr();
-        let dst_p = dst.as_mut_ptr();
-        let mut i = 0usize;
-        while i < lim {
-            let c = _mm512_loadu_si512(cur_p.add(i).cast());
-            let u = _mm512_loadu_si512(prev_p.add(i).cast());
-            let diff = _mm512_sub_epi8(c, u);
-            _mm512_storeu_si512(dst_p.add(i).cast(), diff);
-            acc = _mm512_add_epi64(acc, _mm512_sad_epu8(_mm512_abs_epi8(diff), zero));
-            i += 64;
-        }
-        let rem = len - lim;
-        if rem != 0 {
-            let mask = (1u64 << rem) - 1;
-            let c = _mm512_maskz_loadu_epi8(mask, cur_p.add(lim).cast());
-            let u = _mm512_maskz_loadu_epi8(mask, prev_p.add(lim).cast());
-            let diff = _mm512_sub_epi8(c, u);
-            _mm512_mask_storeu_epi8(dst_p.add(lim).cast(), mask, diff);
-            acc = _mm512_add_epi64(acc, _mm512_sad_epu8(_mm512_abs_epi8(diff), zero));
-        }
-        _mm512_reduce_add_epi64(acc) as u64
-    }
-}
-
-#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-unsafe fn row_subup3_forward_sad_impl(cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
-    let len = cur.len();
-    assert_eq!(prev.len(), len);
-    assert_eq!(dst.len(), len);
-    let lim = (len / 64) * 64;
-    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI; full iterations access
-    // `i..i + 64 <= len`, and the masked tail accesses strictly `lim..len`
-    // (`rem < 64`).
-    unsafe {
-        let zero = _mm512_setzero_si512();
-        let shift_idx = load_table(&SHIFT_LEFT3_IDX);
-        let mut acc = zero;
-        let mut prev_up = zero;
-        let cur_p = cur.as_ptr();
-        let prev_p = prev.as_ptr();
-        let dst_p = dst.as_mut_ptr();
-        let mut i = 0usize;
-        while i < lim {
-            let c = _mm512_loadu_si512(cur_p.add(i).cast());
-            let u = _mm512_loadu_si512(prev_p.add(i).cast());
-            let up = _mm512_sub_epi8(c, u);
-            let shifted = _mm512_permutex2var_epi8(prev_up, shift_idx, up);
-            let diff = _mm512_sub_epi8(up, shifted);
-            prev_up = up;
-            _mm512_storeu_si512(dst_p.add(i).cast(), diff);
-            acc = _mm512_add_epi64(acc, _mm512_sad_epu8(_mm512_abs_epi8(diff), zero));
-            i += 64;
-        }
-        let rem = len - lim;
-        if rem != 0 {
-            let mask = (1u64 << rem) - 1;
-            let c = _mm512_maskz_loadu_epi8(mask, cur_p.add(lim).cast());
-            let u = _mm512_maskz_loadu_epi8(mask, prev_p.add(lim).cast());
-            let up = _mm512_sub_epi8(c, u);
-            let shifted = _mm512_permutex2var_epi8(prev_up, shift_idx, up);
-            let diff = _mm512_maskz_sub_epi8(mask, up, shifted);
-            _mm512_mask_storeu_epi8(dst_p.add(lim).cast(), mask, diff);
-            acc = _mm512_add_epi64(acc, _mm512_sad_epu8(_mm512_abs_epi8(diff), zero));
-        }
-        _mm512_reduce_add_epi64(acc) as u64
+    if !rem.is_empty() {
+        let v = maskz_loadu_512(rem);
+        let shifted = _mm512_permutex2var_epi8(prev, shift_idx, v);
+        mask_storeu_512(rem, _mm512_sub_epi8(v, shifted));
     }
 }
 
@@ -1065,27 +1065,27 @@ impl AosKernel for Kernel {
     }
 
     #[inline(always)]
-    fn sad_signed_bytes(self, data: &[u8]) -> u64 {
+    fn row_sub3_forward_and_sads(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
         // SAFETY: `Kernel` witnesses AVX-512 support.
-        unsafe { sad_signed_bytes_impl(data) }
+        unsafe { row_sub3_forward_and_sads_impl(cur, dst) }
     }
 
     #[inline(always)]
-    fn row_sub3_forward_sad(self, src: &[u8], dst: &mut [u8]) -> u64 {
+    fn row_up_forward_and_sads_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
         // SAFETY: `Kernel` witnesses AVX-512 support.
-        unsafe { row_sub3_forward_sad_impl(src, dst) }
+        unsafe { row_up_forward_and_sads_all4_impl(cur, prev, dst_up) }
     }
 
     #[inline(always)]
-    fn row_up_forward_sad(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
+    fn row_sub3_forward(self, src: &[u8], dst: &mut [u8]) {
         // SAFETY: `Kernel` witnesses AVX-512 support.
-        unsafe { row_up_forward_sad_impl(cur, prev, dst) }
+        unsafe { row_sub3_forward_impl(src, dst) };
     }
 
     #[inline(always)]
-    fn row_subup3_forward_sad(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) -> u64 {
+    fn row_sub3_forward_in_place(self, buf: &mut [u8]) {
         // SAFETY: `Kernel` witnesses AVX-512 support.
-        unsafe { row_subup3_forward_sad_impl(cur, prev, dst) }
+        unsafe { row_sub3_forward_in_place_impl(buf) };
     }
 
     #[inline(always)]
