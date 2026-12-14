@@ -420,6 +420,21 @@ impl LinkEstimator {
         self.optimize_jpeg_coding
     }
 
+    /// Returns the estimator-driven in-flight wire-byte budget (`~32 ms` of
+    /// estimated wire bandwidth), or `None` before a throughput sample has been
+    /// observed so callers fall back to `MAX_IN_FLIGHT_FRAMES` alone.
+    ///
+    /// Applies in both `Hybrid` and `Lossless` modes because `estimated_bps` is
+    /// updated on every eligible delivery sample regardless of compression mode.
+    #[inline]
+    pub fn in_flight_wire_byte_budget(&self) -> Option<u64> {
+        const TARGET_IN_FLIGHT_QUEUE_MS: u64 = 32;
+        const MIN_IN_FLIGHT_WIRE_BYTES: u64 = 4_096;
+        let bps = self.estimated_bps?;
+        let bytes = (u128::from(bps) * u128::from(TARGET_IN_FLIGHT_QUEUE_MS)) / 8_000;
+        Some((bytes as u64).max(MIN_IN_FLIGHT_WIRE_BYTES))
+    }
+
     /// Returns the active effective target framerate in Hz.
     #[inline]
     pub fn target_framerate_hz(&self) -> u32 {
@@ -662,9 +677,9 @@ impl LinkEstimator {
         }
     }
 
-    /// Notifies the controller that a frame commit was deferred because all
-    /// in-flight credits (`max_in_flight`) were exhausted and the oldest
-    /// unacknowledged frame has waited `oldest_in_flight_age`.
+    /// Notifies the controller that a frame commit was deferred because
+    /// in-flight credits (frame count or wire-byte budget) were exhausted and
+    /// the oldest unacknowledged frame has waited `oldest_in_flight_age`.
     pub fn on_backpressure_saturation(&mut self, now: Instant, oldest_in_flight_age: Duration) {
         if !self.is_active() {
             return;
