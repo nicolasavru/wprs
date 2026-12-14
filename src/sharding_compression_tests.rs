@@ -22,7 +22,7 @@ use super::*;
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_compress_bytes_selects_codec() {
-    let mut state = CompressorWorkerState::new(1).unwrap();
+    let mut state = CompressorWorkerState::new(0, 1).unwrap();
     let mut noise = vec![0u8; TILE_PIXELS];
     let mut prng = 0x9E37_79B9_7F4A_7C15u64;
     for chunk in noise.as_chunks_mut::<8>().0 {
