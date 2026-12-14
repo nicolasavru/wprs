@@ -610,6 +610,9 @@ impl WprsServerState {
                                 writer.send(SendType::RawBuffer(raw_buffer_to_send));
                             },
                         );
+                        if !synced.shadow.is_compressed() {
+                            synced.last_active = Instant::now();
+                        }
                         if diff.is_unchanged() {
                             return Ok(InnerOutcome::Unchanged { synced });
                         }
@@ -652,6 +655,7 @@ impl WprsServerState {
                                 metadata,
                                 shadow,
                                 last_copy_rects: filtering::LastCopyRects::EMPTY,
+                                last_active: Instant::now(),
                             },
                             metadata,
                             damage: None,
