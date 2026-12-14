@@ -33,8 +33,8 @@ use crate::filtering::arch;
 use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::filtering::arch::WithRowKernel;
 use crate::filtering::ensure_len;
-use crate::filtering::palette::decode_palette_row;
-use crate::filtering::palette::prepare_palette_lut;
+use crate::filtering::palette::decode_palette_tile;
+use crate::filtering::palette::parse_palette_header;
 use crate::filtering::predictor_at;
 use crate::filtering::tile_cache::ClientTileCache;
 use crate::filtering::tile_cache::DirectL2Hit;
@@ -61,7 +61,6 @@ use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TileCacheConfig;
 use crate::serialization::framing::TilePayload;
 use crate::serialization::framing::TileRect;
-use crate::serialization::framing::packed_palette_indices_len;
 use crate::serialization::framing::validate_copy_rects;
 use crate::serialization::framing::validate_split_rects;
 use crate::serialization::wayland::BufferFormat;
@@ -313,18 +312,8 @@ fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
             if *pal_alpha && !HAS_ALPHA {
                 bail!("translucent Palette tile on Xrgb8888 buffer");
             }
-            let entry_bytes = if *pal_alpha { 4 } else { 3 };
-            if !palette.len().is_multiple_of(entry_bytes) {
-                bail!(
-                    "palette byte len {} is not a multiple of {entry_bytes}",
-                    palette.len()
-                );
-            }
-            let n_colors = palette.len() / entry_bytes;
-            if !(2..=256).contains(&n_colors) {
-                bail!("invalid palette color count {n_colors}");
-            }
-            let expected_len = packed_palette_indices_len(n_px, n_colors);
+            let (n_colors, expected_len) =
+                parse_palette_header(*pal_alpha, palette, n_px).location(loc!())?;
             let packed = decode_encoded_bytes(
                 data,
                 expected_len,
@@ -332,14 +321,16 @@ fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
                 &mut state.decompressor,
             )
             .location(loc!())?;
-            let (lut, dec_n) =
-                prepare_palette_lut(*pal_alpha, palette, packed, n_px).location(loc!())?;
-            let mut idx_pos = 0usize;
-            for ry in 0..th {
-                let dst_row = dst.row_mut(ry);
-                decode_palette_row(&lut, dec_n, packed, &mut idx_pos, dst_row).location(loc!())?;
-            }
-            Ok(false)
+            decode_palette_tile(
+                kernel,
+                *pal_alpha,
+                palette,
+                n_colors,
+                packed,
+                dst,
+                allow_stream,
+            )
+            .location(loc!())
         },
         LeafPayload::AosZstd {
             predictors,
