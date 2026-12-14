@@ -330,3 +330,71 @@ fn test_compression_cli_and_ron_parsing() {
     );
     assert!(sub_opts.run_inner(&["--jpeg-subsamp", "411"][..]).is_err());
 }
+
+#[test]
+fn test_tile_cache_cli_and_ron_parsing() {
+    assert_eq!(TileCacheL1MiB::default().get(), DEFAULT_TILE_CACHE_L1_MIB);
+    assert_eq!(
+        TileCacheL1MiB::default().bytes(),
+        DEFAULT_TILE_CACHE_L1_MIB as usize * 1024 * 1024
+    );
+    assert_eq!(TileCacheL2MiB::default().get(), DEFAULT_TILE_CACHE_L2_MIB);
+    assert_eq!(
+        TileCacheL2MiB::default().bytes(),
+        DEFAULT_TILE_CACHE_L2_MIB as usize * 1024 * 1024
+    );
+
+    assert_eq!(TileCacheL1MiB::from_str("0").unwrap().bytes(), 0);
+    assert_eq!(
+        TileCacheL1MiB::from_str("4096").unwrap().to_string(),
+        "4096"
+    );
+    assert!(TileCacheL1MiB::from_str("4097").is_err());
+    assert!(TileCacheL1MiB::from_str("-1").is_err());
+
+    assert_eq!(TileCacheL2MiB::from_str("0").unwrap().bytes(), 0);
+    assert_eq!(
+        TileCacheL2MiB::from_str("1024").unwrap().to_string(),
+        "1024"
+    );
+    assert!(TileCacheL2MiB::from_str("1025").is_err());
+    assert!(TileCacheL2MiB::from_str("abc").is_err());
+
+    let ron_l1 = ron::to_string(&TileCacheL1MiB::new(128).unwrap()).unwrap();
+    assert_eq!(ron_l1, "128");
+    assert_eq!(
+        ron::from_str::<TileCacheL1MiB>(&ron_l1).unwrap(),
+        TileCacheL1MiB::new(128).unwrap()
+    );
+    assert!(ron::from_str::<TileCacheL1MiB>("4097").is_err());
+    assert!(ron::from_str::<TileCacheL2MiB>("1025").is_err());
+
+    let empty: &[&str] = &[];
+    let l1_opts = tile_cache_l1_mib().to_options();
+    assert_eq!(l1_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        l1_opts
+            .run_inner(&["--tile-cache-l1-mib", "0"][..])
+            .unwrap(),
+        Some(TileCacheL1MiB::new(0).unwrap())
+    );
+    assert!(
+        l1_opts
+            .run_inner(&["--tile-cache-l1-mib", "4097"][..])
+            .is_err()
+    );
+
+    let l2_opts = tile_cache_l2_mib().to_options();
+    assert_eq!(l2_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        l2_opts
+            .run_inner(&["--tile-cache-l2-mib", "512"][..])
+            .unwrap(),
+        Some(TileCacheL2MiB::new(512).unwrap())
+    );
+    assert!(
+        l2_opts
+            .run_inner(&["--tile-cache-l2-mib", "1025"][..])
+            .is_err()
+    );
+}

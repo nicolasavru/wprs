@@ -33,6 +33,7 @@ use crate::serialization::framing::EncodedBytes;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TILE_W;
+use crate::vec4u8::Vec4u8;
 
 struct PoolJob<S> {
     n_active_target: usize,
@@ -362,7 +363,8 @@ pub(crate) fn compress_bytes(
 const MAX_JPEG_PROGRESSIVE_SCANS: u32 = 100;
 
 pub(crate) struct DecompressorWorkerState {
-    pub(crate) decompressor: Decompressor<'static>,
+    pub(crate) worker_idx: usize,
+    pub(crate) decompressor: Option<Decompressor<'static>>,
     pub(crate) filt_bgr: Vec<u8>,
     pub(crate) dec_row_a: Vec<u8>,
     pub(crate) dec_row_b: Vec<u8>,
@@ -371,12 +373,16 @@ pub(crate) struct DecompressorWorkerState {
     pub(crate) alpha_row_b: Vec<u8>,
     jpeg_decompressor: Option<turbojpeg::Decompressor>,
     pub(crate) jpeg_pixels: Vec<u8>,
+    /// Lazily allocated scratch tile buffer used when decoding a `128x128`
+    /// quadrant hit directly from an L2-cached `256x256` tile without L1.
+    pub(crate) quad_scratch_pixels: Vec<Vec4u8>,
 }
 
 impl DecompressorWorkerState {
-    fn new() -> Result<Self> {
+    fn new(worker_idx: usize) -> Result<Self> {
         Ok(Self {
-            decompressor: Decompressor::new().location(loc!())?,
+            worker_idx,
+            decompressor: None,
             filt_bgr: vec![0u8; TILE_PIXELS * 3],
             dec_row_a: vec![0u8; TILE_W * 3],
             dec_row_b: vec![0u8; TILE_W * 3],
@@ -385,6 +391,7 @@ impl DecompressorWorkerState {
             alpha_row_b: Vec::new(),
             jpeg_decompressor: None,
             jpeg_pixels: Vec::new(),
+            quad_scratch_pixels: Vec::new(),
         })
     }
 
@@ -450,8 +457,13 @@ pub struct ShardingDecompressor {
 
 impl ShardingDecompressor {
     pub fn new(n_decompressors: NonZeroUsize) -> Result<Self> {
-        let pool =
-            WorkerPool::new(n_decompressors, DecompressorWorkerState::new).location(loc!())?;
+        let mut next_worker_idx = 0usize;
+        let pool = WorkerPool::new(n_decompressors, || {
+            let idx = next_worker_idx;
+            next_worker_idx += 1;
+            DecompressorWorkerState::new(idx)
+        })
+        .location(loc!())?;
         Ok(Self { pool })
     }
 }

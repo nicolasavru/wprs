@@ -331,7 +331,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                     .unwrap();
                     assert!(rdr.is_empty());
                     let validated = ValidatedTileStream::new(rx_stream.unwrap()).unwrap();
-                    decompress_and_unfilter_streaming(validated, decomp, canvas).unwrap();
+                    decompress_and_unfilter_streaming(validated, decomp, canvas, None).unwrap();
                 };
 
                 let check_canvas = |canvas: &[u8], expected: &[u8]| {
@@ -379,6 +379,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         metadata,
                         CompressionMode::Lossless,
                         Some(&mut shadow),
+                        None,
                         compressor,
                         |s| streaming = Some(s),
                     );
@@ -400,6 +401,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         CompressionMode::Lossless,
                         None,
                         &mut shadow,
+                        None,
                         compressor,
                         |_| called = true,
                     );
@@ -423,6 +425,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         CompressionMode::Lossless,
                         None,
                         &mut shadow,
+                        None,
                         compressor,
                         |s| streaming = Some(s),
                     );
@@ -455,6 +458,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         CompressionMode::Lossless,
                         None,
                         &mut shadow,
+                        None,
                         compressor,
                         |s| streaming = Some(s),
                     );
@@ -493,6 +497,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         CompressionMode::Lossless,
                         None,
                         &mut shadow,
+                        None,
                         compressor,
                         |s| streaming = Some(s),
                     );
@@ -519,6 +524,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         CompressionMode::Lossless,
                         Some(&thin_band),
                         &mut shadow,
+                        None,
                         compressor,
                         |_| panic!("unchanged 1D strip must not emit stream"),
                     );
@@ -538,6 +544,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         CompressionMode::Lossless,
                         Some(&thin_band),
                         &mut shadow,
+                        None,
                         compressor,
                         |s| streaming = Some(s),
                     );
@@ -560,6 +567,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         CompressionMode::Lossless,
                         None,
                         &mut shadow,
+                        None,
                         compressor,
                         |_| panic!("shadow desynchronized after multi-frame edits"),
                     );
@@ -579,6 +587,7 @@ fn test_incremental_quadrant_skip_and_shadow_sync() {
                         CompressionMode::Lossless,
                         Some(&[]),
                         &mut shadow,
+                        None,
                         compressor,
                         |_| panic!("empty bands must not emit stream"),
                     );
@@ -687,6 +696,7 @@ fn test_hybrid_quadtree_merge_split_and_quality() {
             WlSurfaceId(2),
             meta_256,
             hybrid_444,
+            None,
             None,
             compressor,
             |s| streaming_opt = Some(s),
@@ -892,6 +902,7 @@ fn test_hybrid_incremental_skip_zero_generation_loss() {
                 meta,
                 mode,
                 Some(&mut shadow),
+                None,
                 compressor,
                 |s| streaming = Some(s),
             );
@@ -904,7 +915,7 @@ fn test_hybrid_incremental_skip_zero_generation_loss() {
             })
             .unwrap();
             let validated = ValidatedTileStream::new(rx.unwrap()).unwrap();
-            decompress_and_unfilter_streaming(validated, decompressor, &mut canvas).unwrap();
+            decompress_and_unfilter_streaming(validated, decompressor, &mut canvas, None).unwrap();
         }
         let canvas_after_f1 = canvas.clone();
 
@@ -921,6 +932,7 @@ fn test_hybrid_incremental_skip_zero_generation_loss() {
                 mode,
                 None,
                 &mut shadow,
+                None,
                 compressor,
                 |_| panic!("unchanged hybrid frame must emit 0 tiles"),
             );
@@ -943,6 +955,7 @@ fn test_hybrid_incremental_skip_zero_generation_loss() {
                 mode,
                 None,
                 &mut shadow,
+                None,
                 compressor,
                 |s| streaming = Some(s),
             );
@@ -956,7 +969,7 @@ fn test_hybrid_incremental_skip_zero_generation_loss() {
             })
             .unwrap();
             let validated = ValidatedTileStream::new(rx.unwrap()).unwrap();
-            decompress_and_unfilter_streaming(validated, decompressor, &mut canvas).unwrap();
+            decompress_and_unfilter_streaming(validated, decompressor, &mut canvas, None).unwrap();
         }
         // TL text quadrant is bit-exact; untouched quadrants are byte-identical to Frame 1.
         assert!(rect_psnr_rgb(&frame, &canvas, 256, tr(0, 0, 128, 128)).is_infinite());

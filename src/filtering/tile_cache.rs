@@ -40,6 +40,7 @@
 //!   sessions and cold 4K frames allocate only a few MiB rather than the full
 //!   configured budget.
 
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
@@ -148,7 +149,7 @@ pub fn region_promote_bit(region: CacheHitRegion) -> u8 {
 #[inline]
 pub fn payload_lossless_promotion_mask(rect: TileRect, payload: &TilePayload) -> u8 {
     match payload {
-        TilePayload::Leaf(LeafPayload::Jpeg { .. }) => 0,
+        TilePayload::Leaf(LeafPayload::Jpeg { .. }) | TilePayload::CacheHit(_) => 0,
         TilePayload::Leaf(
             LeafPayload::Solid(_) | LeafPayload::Palette { .. } | LeafPayload::AosZstd { .. },
         ) => PROMOTE_ALL,
@@ -884,6 +885,56 @@ fn planned_put_entry_key(pp: &PlannedPut, q_slot: usize) -> (TileHash, u32, u32)
     }
 }
 
+/// Disjoint per-slot 128-bit digest table populated lock-free by parallel
+/// Phase-A workers and read sequentially during [`ServerTileCache::plan_frame`].
+pub(crate) struct SlotHashes {
+    key: TileHashKey,
+    slots: Vec<UnsafeCell<TileHash>>,
+}
+
+// SAFETY: Phase A assigns strictly disjoint slot indices to each parallel
+// worker, and callers read `as_slice(&mut self)` only after workers join.
+unsafe impl Sync for SlotHashes {}
+
+impl SlotHashes {
+    pub(crate) fn new(len: usize, key: TileHashKey) -> Self {
+        Self {
+            key,
+            slots: (0..len).map(|_| UnsafeCell::new([0u8; 16])).collect(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn key(&self) -> &TileHashKey {
+        &self.key
+    }
+
+    /// # Safety
+    /// Caller must hold exclusive ownership of `slot_idx`.
+    ///
+    /// # Panics
+    /// Panics if `slot_idx >= self.slots.len()`.
+    #[inline]
+    pub(crate) unsafe fn write(&self, slot_idx: usize, hash: TileHash) {
+        assert!(
+            slot_idx < self.slots.len(),
+            "SlotHashes index {slot_idx} out of bounds for len {}.",
+            self.slots.len()
+        );
+        // SAFETY: Bounds checked above; caller guarantees exclusive ownership of `slot_idx`.
+        unsafe { self.slots[slot_idx].get().write(hash) };
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&mut self) -> &[TileHash] {
+        // SAFETY: `&mut self` guarantees exclusive access after workers join,
+        // and `UnsafeCell<TileHash>` has identical layout to `TileHash`.
+        unsafe {
+            std::slice::from_raw_parts(self.slots.as_ptr().cast::<TileHash>(), self.slots.len())
+        }
+    }
+}
+
 /// Per-tile result recorded during parallel cold-fill and committed
 /// deterministically in `0..n_tiles` order once workers join.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -897,6 +948,46 @@ pub enum ColdTileOutcome {
         l2_bytes: usize,
         promo_mask: u8,
     },
+}
+
+/// Disjoint per-tile [`ColdTileOutcome`] table populated lock-free during
+/// direct parallel cold-fill and consumed once workers join.
+pub(crate) struct SyncColdOutcomes {
+    slots: Vec<UnsafeCell<ColdTileOutcome>>,
+}
+
+// SAFETY: Each `tile_idx` in `0..slots.len()` is claimed at most once via
+// `next_tile.fetch_add(1)` before any worker writes `slots[tile_idx]`.
+unsafe impl Sync for SyncColdOutcomes {}
+
+impl SyncColdOutcomes {
+    pub(crate) fn new(len: usize) -> Self {
+        Self {
+            slots: (0..len)
+                .map(|_| UnsafeCell::new(ColdTileOutcome::None))
+                .collect(),
+        }
+    }
+
+    /// # Safety
+    /// Caller must hold exclusive ownership of `tile_idx`.
+    ///
+    /// # Panics
+    /// Panics if `tile_idx >= self.slots.len()`.
+    #[inline]
+    pub(crate) unsafe fn write(&self, tile_idx: usize, outcome: ColdTileOutcome) {
+        assert!(
+            tile_idx < self.slots.len(),
+            "SyncColdOutcomes index {tile_idx} out of bounds for len {}.",
+            self.slots.len()
+        );
+        // SAFETY: Bounds checked above; caller guarantees exclusive ownership of `tile_idx`.
+        unsafe { self.slots[tile_idx].get().write(outcome) };
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<ColdTileOutcome> {
+        self.slots.into_iter().map(UnsafeCell::into_inner).collect()
+    }
 }
 
 /// Lightweight frame-local dedup state used behind a `Mutex` during direct
@@ -2143,22 +2234,22 @@ const RECYCLE_SHARDS: usize = 32;
 struct RecycleShard(Mutex<Vec<Vec<Vec4u8>>>);
 
 #[derive(Debug)]
-pub struct L2Entry {
-    pub w: u32,
-    pub h: u32,
-    pub has_alpha: bool,
-    pub freq: u8,
-    pub l2_bytes: usize,
+pub(crate) struct L2Entry {
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    pub(crate) has_alpha: bool,
+    pub(crate) freq: u8,
+    pub(crate) l2_bytes: usize,
     /// Index into `ClientTileCache::l1_entries`, or `NONE_SLOT` when this
     /// tile is not currently decoded in L1.
-    pub l1_idx: u32,
+    pub(crate) l1_idx: u32,
     /// Wire-compressed tile payload (`Split` sub-tile rects normalized to
     /// `(0, 0)` so the slot can decode at any destination `(x, y)`).
-    pub payload: TilePayload,
+    pub(crate) payload: TilePayload,
 }
 
 #[derive(Debug)]
-pub enum L2Slot {
+pub(crate) enum L2Slot {
     Empty,
     /// Temporary marker installed during Step 2 for a Frame-N `CachePut` stored
     /// in `frame_puts[put_tile_idx]` so intra-frame `CacheHit`s resolve in O(1).
@@ -2167,16 +2258,16 @@ pub enum L2Slot {
 }
 
 #[derive(Debug)]
-pub struct L1Entry {
-    pub occupied: bool,
-    pub l2_slot: u32,
-    pub w: u32,
-    pub h: u32,
+pub(crate) struct L1Entry {
+    pub(crate) occupied: bool,
+    pub(crate) l2_slot: u32,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
     owner_shard: u8,
     lru_prev: u32,
     lru_next: u32,
     pinned_gen: u64,
-    pub pixels: Vec<Vec4u8>,
+    pub(crate) pixels: Vec<Vec4u8>,
 }
 
 impl L1Entry {
@@ -2234,59 +2325,59 @@ impl L1Entry {
 
 /// Pre-validated Step-2 warm L1 blit source descriptor.
 #[derive(Debug, Copy, Clone)]
-pub struct ValidatedCacheHit {
-    pub tile_idx: usize,
-    pub l1_idx: u32,
-    pub src_x: usize,
-    pub src_y: usize,
+pub(crate) struct ValidatedCacheHit {
+    pub(crate) tile_idx: usize,
+    pub(crate) l1_idx: u32,
+    pub(crate) src_x: usize,
+    pub(crate) src_y: usize,
 }
 
 /// Pre-validated Step-2 L2->L1 promotion + blit job.
 #[derive(Debug, Copy, Clone)]
-pub struct L1PromoteJob {
-    pub tile_idx: usize,
-    pub l2_slot: u32,
-    pub l1_idx: u32,
-    pub slot_w: u32,
-    pub slot_h: u32,
-    pub src_x: usize,
-    pub src_y: usize,
+pub(crate) struct L1PromoteJob {
+    pub(crate) tile_idx: usize,
+    pub(crate) l2_slot: u32,
+    pub(crate) l1_idx: u32,
+    pub(crate) slot_w: u32,
+    pub(crate) slot_h: u32,
+    pub(crate) src_x: usize,
+    pub(crate) src_y: usize,
 }
 
 /// Source payload location for a Step-2 direct L2 decode (when `L1 == 0`, L1
 /// is full of pinned hits, or an intra-frame hit targets a Frame-N `CachePut`).
 #[derive(Debug, Copy, Clone)]
-pub enum L2HitSource {
+pub(crate) enum L2HitSource {
     Occupied(u32),
     PendingPut(usize),
 }
 
 /// Pre-validated Step-2 direct L2 decode job (no L1 insertion).
 #[derive(Debug, Copy, Clone)]
-pub struct DirectL2Hit {
-    pub tile_idx: usize,
-    pub source: L2HitSource,
-    pub slot_w: u32,
-    pub slot_h: u32,
-    pub region: CacheHitRegion,
-    pub src_x: usize,
-    pub src_y: usize,
+pub(crate) struct DirectL2Hit {
+    pub(crate) tile_idx: usize,
+    pub(crate) source: L2HitSource,
+    pub(crate) slot_w: u32,
+    pub(crate) slot_h: u32,
+    pub(crate) region: CacheHitRegion,
+    pub(crate) src_x: usize,
+    pub(crate) src_y: usize,
 }
 
 /// Partitioned Step-2 `CacheHit` execution plan produced before parallel work.
-pub struct Step2HitPlan {
-    pub l1_ready_hits: Vec<ValidatedCacheHit>,
-    pub l1_promote_jobs: Vec<L1PromoteJob>,
-    pub direct_l2_hits: Vec<DirectL2Hit>,
-    pub deferred_same_slot_hits: Vec<ValidatedCacheHit>,
+pub(crate) struct Step2HitPlan {
+    pub(crate) l1_ready_hits: Vec<ValidatedCacheHit>,
+    pub(crate) l1_promote_jobs: Vec<L1PromoteJob>,
+    pub(crate) direct_l2_hits: Vec<DirectL2Hit>,
+    pub(crate) deferred_same_slot_hits: Vec<ValidatedCacheHit>,
 }
 
 /// Owned `CachePut` tile captured during Step 1 for Step-2 intra-frame hits
 /// and Step-3 S3-FIFO admission.
-pub struct FramePut {
-    pub put: CachePut,
-    pub rect: TileRect,
-    pub payload: TilePayload,
+pub(crate) struct FramePut {
+    pub(crate) put: CachePut,
+    pub(crate) rect: TileRect,
+    pub(crate) payload: TilePayload,
 }
 
 /// RAII guard for an exclusively-claimed Step-2 L1 slot undergoing L2->L1
@@ -2301,7 +2392,7 @@ pub struct FramePut {
 /// If dropped without calling [`Self::commit`] (for example on an early `?`
 /// decode error or panic unwind), [`Drop`] releases the entry's pixel storage
 /// so uninitialized pixels or stale metadata are never exposed.
-pub struct ClaimedL1Slot<'a> {
+pub(crate) struct ClaimedL1Slot<'a> {
     // Safety invariant: when `Some(entry)`, `entry.pixels.capacity() >= w * h`,
     // `entry.pixels.is_empty()`, and `entry` is exclusively owned by this
     // guard for `'a`.
@@ -2314,7 +2405,7 @@ impl<'a> ClaimedL1Slot<'a> {
     /// Returns an exclusively-owned contiguous (`stride == w`) uninitialized
     /// tile view over the slot's backing storage (`w * h` pixels).
     #[inline(always)]
-    pub fn pixels_spare_view_mut(&mut self) -> TileViewMut<'_, MaybeUninit<Vec4u8>> {
+    pub(crate) fn pixels_spare_view_mut(&mut self) -> TileViewMut<'_, MaybeUninit<Vec4u8>> {
         let entry = self
             .entry
             .as_mut()
@@ -2335,7 +2426,7 @@ impl<'a> ClaimedL1Slot<'a> {
     /// Caller must have initialized all `w * h` pixels via
     /// [`Self::pixels_spare_view_mut`].
     #[inline]
-    pub unsafe fn commit(mut self) -> &'a [Vec4u8] {
+    pub(crate) unsafe fn commit(mut self) -> &'a [Vec4u8] {
         let entry = self
             .entry
             .take()
@@ -2366,7 +2457,7 @@ impl Drop for ClaimedL1Slot<'_> {
 /// `256 KiB` recycle shards enabling parallel Step-2 L1 reads (on warm hits)
 /// and L1 writes (on disjoint newly-promoted slots) without creating a
 /// spanning `&[L1Entry]` slice.
-pub struct SyncL1Slots<'a> {
+pub(crate) struct SyncL1Slots<'a> {
     // Safety invariant: `base` points to `len` initialized `L1Entry` elements
     // owned by the borrowed `ClientTileCache` for `'a`, and `l1_entries` is
     // not resized or reallocated while `'a` is active.
@@ -2433,7 +2524,7 @@ impl SyncL1Slots<'_> {
     /// and not concurrently mutated, and that `(hit.src_x, hit.src_y)` is in
     /// bounds.
     #[inline]
-    pub unsafe fn hit_src(&self, hit: ValidatedCacheHit) -> (&[Vec4u8], usize) {
+    pub(crate) unsafe fn hit_src(&self, hit: ValidatedCacheHit) -> (&[Vec4u8], usize) {
         // SAFETY: Caller guarantees `hit.l1_idx` is occupied and read-only during Step 2.
         let entry = unsafe { &*self.entry_ptr(hit.l1_idx) };
         let w = entry.w as usize;
@@ -2451,7 +2542,11 @@ impl SyncL1Slots<'_> {
     /// Caller must hold exclusive ownership of `job.l1_idx < self.len` across
     /// all concurrent Step-2 workers for the lifetime of the returned guard.
     #[inline]
-    pub unsafe fn claim_l1_slot(&self, worker_idx: usize, job: L1PromoteJob) -> ClaimedL1Slot<'_> {
+    pub(crate) unsafe fn claim_l1_slot(
+        &self,
+        worker_idx: usize,
+        job: L1PromoteJob,
+    ) -> ClaimedL1Slot<'_> {
         let tw = job.slot_w as usize;
         let th = job.slot_h as usize;
         let n_px = tw
@@ -3058,7 +3153,10 @@ impl ClientTileCache {
     /// Installs temporary [`L2Slot::PendingPut`] markers for every `FramePut`.
     /// Returns the list of installed `slot_id`s (to be cleared via
     /// [`Self::clear_pending_puts`] on both normal completion and error paths).
-    pub fn install_pending_puts(&mut self, frame_puts: &[Option<FramePut>]) -> Result<Vec<u32>> {
+    pub(crate) fn install_pending_puts(
+        &mut self,
+        frame_puts: &[Option<FramePut>],
+    ) -> Result<Vec<u32>> {
         let limit = self.active_l2.slot_id_limit();
         let mut installed = Vec::new();
         for (tile_idx, slot_opt) in frame_puts.iter().enumerate() {
@@ -3093,7 +3191,7 @@ impl ClientTileCache {
 
     /// Removes all temporary [`L2Slot::PendingPut`] markers installed by
     /// [`Self::install_pending_puts`].
-    pub fn clear_pending_puts(&mut self, pending_slots: &[u32]) {
+    pub(crate) fn clear_pending_puts(&mut self, pending_slots: &[u32]) {
         for &slot_id in pending_slots {
             if let Some(slot) = self.l2_slots.get_mut(slot_id as usize)
                 && matches!(slot, L2Slot::PendingPut(_))
@@ -3105,7 +3203,7 @@ impl ClientTileCache {
 
     /// Validates that every recorded `CacheHit` in `puts_only` mode references
     /// either a live L2 slot or an installed Frame-N [`L2Slot::PendingPut`].
-    pub fn validate_puts_only_hits(&self, hit_refs: &[AtomicU32]) -> Result<()> {
+    pub(crate) fn validate_puts_only_hits(&self, hit_refs: &[AtomicU32]) -> Result<()> {
         for cell in hit_refs {
             let raw = cell.load(Ordering::Relaxed);
             if raw == 0 {
@@ -3128,7 +3226,7 @@ impl ClientTileCache {
     /// Validates all Step-2 `CacheHit`s, pins warm L1 hits upfront so L2->L1
     /// promotions cannot evict them, allocates disjoint L1 target slots for
     /// unique L2 misses, and partitions jobs for parallel Step-2 execution.
-    pub fn prepare_step2_hits(
+    pub(crate) fn prepare_step2_hits(
         &mut self,
         hit_refs: &[AtomicU32],
         tile_rects: &[TileRect],
@@ -3290,7 +3388,7 @@ impl ClientTileCache {
     /// Returns disjoint references to `(SyncL1Slots, &[L2Slot])` for parallel
     /// Step-2 workers without aliasing `l1_entries` and `l2_slots`.
     #[inline]
-    pub fn step2_views(&mut self) -> (SyncL1Slots<'_>, &[L2Slot]) {
+    pub(crate) fn step2_views(&mut self) -> (SyncL1Slots<'_>, &[L2Slot]) {
         let sync_l1 = SyncL1Slots {
             base: self.l1_entries.as_mut_ptr(),
             len: self.l1_entries.len(),
@@ -3304,7 +3402,7 @@ impl ClientTileCache {
     /// Links every succeeded Step-2 L2->L1 promotion into its [`L2Entry`],
     /// rolls back any failed/unreached promotion cleanly, and trims L1 capacity
     /// to `configured_l1_bytes`.
-    pub fn finalize_step2_promotions(&mut self, promote_jobs: &[L1PromoteJob]) {
+    pub(crate) fn finalize_step2_promotions(&mut self, promote_jobs: &[L1PromoteJob]) {
         if promote_jobs.is_empty() {
             return;
         }
@@ -3407,7 +3505,7 @@ impl ClientTileCache {
     ///
     /// Caller must have removed temporary [`L2Slot::PendingPut`] markers via
     /// [`Self::clear_pending_puts`] first.
-    pub fn commit_frame_s3fifo(
+    pub(crate) fn commit_frame_s3fifo(
         &mut self,
         hit_refs: &[AtomicU32],
         frame_puts: Vec<Option<FramePut>>,

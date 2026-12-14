@@ -49,6 +49,7 @@ use std::arch::aarch64::vst1q_u8;
 use std::arch::aarch64::vst3q_u8;
 use std::arch::aarch64::vst4q_u8;
 use std::arch::aarch64::vsubq_u8;
+use std::mem::MaybeUninit;
 
 use super::UnsafeWithRowKernel;
 use super::WithRowKernel;
@@ -82,11 +83,16 @@ impl RowDiffKernel for Kernel {
     const STREAM_ALIGN: usize = 1;
 
     #[inline(always)]
-    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [Vec4u8], pixel: Vec4u8) {
+    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8) {
         // SAFETY: `mod neon` is gated on `target_feature = "neon"`; passing
         // `false` avoids requiring 16-byte alignment when `STREAM_ALIGN == 1`
         // (`NeonBytes::storeu` and `store_stream` both emit `vst1q_u8`).
         unsafe { simd_bytes::splat_row::<NeonBytes, false>(dst, pixel) };
+    }
+
+    #[inline(always)]
+    unsafe fn copy_row_stream(self, src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
+        dst.write_copy_of_slice(src);
     }
 
     #[inline(always)]
@@ -359,7 +365,7 @@ impl AosKernel for Kernel {
         src_bgr: &[u8],
         alpha_row: &[u8],
         const_alpha: u8,
-        dst: &mut [Vec4u8],
+        dst: &mut [MaybeUninit<Vec4u8>],
     ) {
         let tw = dst.len();
         assert_eq!(src_bgr.len(), tw * 3);
@@ -395,12 +401,12 @@ impl AosKernel for Kernel {
             } else {
                 alpha_row[i]
             };
-            *out = Vec4u8(
+            out.write(Vec4u8(
                 src_bgr[s].wrapping_add(g),
                 g,
                 src_bgr[s + 2].wrapping_add(g),
                 a,
-            );
+            ));
         }
     }
 

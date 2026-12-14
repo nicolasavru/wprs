@@ -582,13 +582,14 @@ fn test_copy_rects_full_pipeline_last_memory_smooth_hints_and_parallel_blits() {
                 meta,
                 CompressionMode::Lossless,
                 Some(&mut shadow),
+                None,
                 comp,
                 |s| st = Some(s),
             );
             let (val, len) = roundtrip_tile_stream(st.unwrap());
             full_wire = len;
             assert!(val.copy_rects().is_empty());
-            decompress_and_unfilter_streaming(val, decomp, &mut canvas).unwrap();
+            decompress_and_unfilter_streaming(val, decomp, &mut canvas, None).unwrap();
         }
         assert_eq!(canvas, f0);
 
@@ -641,6 +642,7 @@ fn test_copy_rects_full_pipeline_last_memory_smooth_hints_and_parallel_blits() {
                 &mut shadow,
                 Some(&mut last_crs),
                 hint,
+                None,
                 comp,
                 |s| st = Some(s),
             );
@@ -656,7 +658,7 @@ fn test_copy_rects_full_pipeline_last_memory_smooth_hints_and_parallel_blits() {
                 "delta=({dx},{dy}): expected wire reduction ({wire_len} vs {full_wire})"
             );
             apply_copy_rects_in_place_parallel(&mut canvas, stride, val.copy_rects(), decomp);
-            decompress_and_unfilter_streaming(val, decomp, &mut canvas).unwrap();
+            decompress_and_unfilter_streaming(val, decomp, &mut canvas, None).unwrap();
             for y in 0..height {
                 let off = y * stride;
                 assert_eq!(

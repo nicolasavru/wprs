@@ -29,6 +29,8 @@ use wprs::args;
 use wprs::args::CompressionKind;
 use wprs::args::Config;
 use wprs::args::JpegQuality;
+use wprs::args::TileCacheL1MiB;
+use wprs::args::TileCacheL2MiB;
 use wprs::client::ClientOptions;
 use wprs::client::HeartbeatTickAction;
 use wprs::client::SessionLockMonitor;
@@ -39,6 +41,7 @@ use wprs::prelude::*;
 use wprs::serialization::CompressionMode;
 use wprs::serialization::JpegSubsamp;
 use wprs::serialization::Serializer;
+use wprs::serialization::TileCacheConfig;
 use wprs::utils;
 
 wprs::define_bin_config! {
@@ -53,6 +56,8 @@ wprs::define_bin_config! {
         pub compression_mode: CompressionKind = CompressionKind::default() => args::compression_mode(),
         pub jpeg_quality: JpegQuality = JpegQuality::default() => args::jpeg_quality(),
         pub jpeg_subsamp: JpegSubsamp = JpegSubsamp::default() => args::jpeg_subsamp(),
+        pub tile_cache_l1_mib: TileCacheL1MiB = TileCacheL1MiB::default() => args::tile_cache_l1_mib(),
+        pub tile_cache_l2_mib: TileCacheL2MiB = TileCacheL2MiB::default() => args::tile_cache_l2_mib(),
     }
 }
 
@@ -66,11 +71,17 @@ impl WprscConfig {
             },
         }
     }
+
+    pub fn resolved_tile_cache_l2(&self) -> TileCacheConfig {
+        TileCacheConfig::from_l2_bytes(self.tile_cache_l2_mib.bytes())
+    }
 }
 
 fn main() -> Result<()> {
     let config = args::init_config::<WprscConfig, OptionalWprscConfig>().location(loc!())?;
     let compression_mode = config.resolved_compression_mode();
+    let tile_cache_l1_bytes = config.tile_cache_l1_mib.bytes();
+    let tile_cache_l2 = config.resolved_tile_cache_l2();
     config.init_logging().location(loc!())?;
     utils::exit_on_thread_panic();
 
@@ -98,6 +109,8 @@ fn main() -> Result<()> {
     let options = ClientOptions {
         title_prefix: config.title_prefix,
         compression_mode,
+        tile_cache_l1_bytes,
+        tile_cache_l2,
     };
     let mut state = WprsClientState::new(
         event_queue.handle(),

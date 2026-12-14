@@ -35,8 +35,12 @@ use tracing::metadata::ParseLevelError;
 
 use crate::prelude::*;
 use crate::serialization::framing::DEFAULT_JPEG_QUALITY;
+use crate::serialization::framing::DEFAULT_TILE_CACHE_L1_MIB;
+use crate::serialization::framing::DEFAULT_TILE_CACHE_L2_MIB;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::MAX_JPEG_QUALITY;
+use crate::serialization::framing::MAX_TILE_CACHE_L1_MIB;
+use crate::serialization::framing::MAX_TILE_CACHE_L2_MIB;
 use crate::serialization::framing::MIN_JPEG_QUALITY;
 use crate::utils;
 
@@ -600,6 +604,90 @@ pub fn jpeg_subsamp() -> impl Parser<Option<JpegSubsamp>> {
         .argument::<String>("SUBSAMP")
         .help("JPEG chroma subsampling (444, 422, or 420; default 444) used in hybrid compression mode.")
         .parse(|s| JpegSubsamp::from_str(&s))
+        .optional()
+}
+
+/// Validated tile cache size in MiB (`0..=MAX_MIB`, where `0` disables the
+/// tier), serialized as a plain `u32` in RON config files.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TileCacheMiB<const DEFAULT_MIB: u32, const MAX_MIB: u32>(u32);
+
+impl<const DEFAULT_MIB: u32, const MAX_MIB: u32> TileCacheMiB<DEFAULT_MIB, MAX_MIB> {
+    pub fn new(value: u32) -> Result<Self> {
+        if value > MAX_MIB {
+            bail!("Invalid tile cache size {value} MiB: expected 0..={MAX_MIB}.");
+        }
+        Ok(Self(value))
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    pub const fn bytes(self) -> usize {
+        self.0 as usize * 1024 * 1024
+    }
+}
+
+impl<const DEFAULT_MIB: u32, const MAX_MIB: u32> Default for TileCacheMiB<DEFAULT_MIB, MAX_MIB> {
+    fn default() -> Self {
+        Self(DEFAULT_MIB)
+    }
+}
+
+impl<const DEFAULT_MIB: u32, const MAX_MIB: u32> fmt::Display
+    for TileCacheMiB<DEFAULT_MIB, MAX_MIB>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl<const DEFAULT_MIB: u32, const MAX_MIB: u32> FromStr for TileCacheMiB<DEFAULT_MIB, MAX_MIB> {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let value = u32::from_str(s).with_context(loc!(), || {
+            format!("Invalid tile cache size {s:?}: expected integer 0..={MAX_MIB} (MiB).")
+        })?;
+        Self::new(value)
+    }
+}
+
+impl<const DEFAULT_MIB: u32, const MAX_MIB: u32> Serialize for TileCacheMiB<DEFAULT_MIB, MAX_MIB> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(self.0)
+    }
+}
+
+impl<'de, const DEFAULT_MIB: u32, const MAX_MIB: u32> Deserialize<'de>
+    for TileCacheMiB<DEFAULT_MIB, MAX_MIB>
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = u32::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Client-local raw decoded L1 tile cache size in MiB (`0..=4096`, default `256`).
+pub type TileCacheL1MiB = TileCacheMiB<DEFAULT_TILE_CACHE_L1_MIB, MAX_TILE_CACHE_L1_MIB>;
+
+/// Negotiated compressed S3-FIFO L2 tile cache size in MiB (`0..=1024`, default `256`).
+pub type TileCacheL2MiB = TileCacheMiB<DEFAULT_TILE_CACHE_L2_MIB, MAX_TILE_CACHE_L2_MIB>;
+
+pub fn tile_cache_l1_mib() -> impl Parser<Option<TileCacheL1MiB>> {
+    bpaf::long("tile-cache-l1-mib")
+        .argument::<String>("MIB")
+        .help("Client-local decoded raw L1 tile cache budget in MiB (0..=4096, default 256; 0 disables L1).")
+        .parse(|s| TileCacheL1MiB::from_str(&s))
+        .optional()
+}
+
+pub fn tile_cache_l2_mib() -> impl Parser<Option<TileCacheL2MiB>> {
+    bpaf::long("tile-cache-l2-mib")
+        .argument::<String>("MIB")
+        .help("Compressed S3-FIFO L2 tile cache budget in MiB (0..=1024, default 256; 0 disables the tile cache).")
+        .parse(|s| TileCacheL2MiB::from_str(&s))
         .optional()
 }
 

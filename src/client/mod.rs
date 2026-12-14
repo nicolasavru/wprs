@@ -120,7 +120,9 @@ use crate::serialization::Event;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
+use crate::serialization::TileCacheConfig;
 use crate::serialization::framing::CopyRect;
+use crate::serialization::framing::DEFAULT_TILE_CACHE_L1_BYTES;
 use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
@@ -305,10 +307,22 @@ impl SurfacePauseTracker {
     }
 }
 
-#[derive(Default)]
 pub struct ClientOptions {
     pub title_prefix: String,
     pub compression_mode: CompressionMode,
+    pub tile_cache_l1_bytes: usize,
+    pub tile_cache_l2: TileCacheConfig,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            title_prefix: String::new(),
+            compression_mode: CompressionMode::default(),
+            tile_cache_l1_bytes: DEFAULT_TILE_CACHE_L1_BYTES,
+            tile_cache_l2: TileCacheConfig::DEFAULT,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1338,6 +1352,7 @@ pub struct WprsClientState {
 
     title_prefix: String,
     decompressor: ShardingDecompressor,
+    pub(crate) tile_cache: filtering::ClientTileCache,
     pub(crate) heartbeat: ClientHeartbeatState,
     timed_out: bool,
     session_locked: bool,
@@ -1364,6 +1379,7 @@ impl WprsClientState {
         options: ClientOptions,
     ) -> Result<Self> {
         options.compression_mode.validate().location(loc!())?;
+        options.tile_cache_l2.validate().location(loc!())?;
         let host_registry_teardown = HostRegistryTeardown::new(globals, conn.clone());
         let globals =
             WaylandGlobals::bind(host_registry_teardown.globals(), &qh).location(loc!())?;
@@ -1392,6 +1408,10 @@ impl WprsClientState {
             title_prefix: options.title_prefix,
             decompressor: ShardingDecompressor::new(NonZeroUsize::new(8).unwrap())
                 .location(loc!())?,
+            tile_cache: filtering::ClientTileCache::with_budgets(
+                options.tile_cache_l1_bytes,
+                options.tile_cache_l2,
+            ),
             heartbeat: ClientHeartbeatState::new(
                 constants::STALE_INPUT_THRESHOLD,
                 constants::STALL_TIMEOUT,
@@ -1409,6 +1429,12 @@ impl WprsClientState {
             .writer()
             .send(SendType::Object(Event::SetCompressionMode(
                 options.compression_mode,
+            )));
+        state
+            .serializer
+            .writer()
+            .send(SendType::Object(Event::SetTileCacheConfig(
+                options.tile_cache_l2,
             )));
         Ok(state)
     }

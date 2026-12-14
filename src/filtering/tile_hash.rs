@@ -377,7 +377,7 @@ mod x86_detect {
 /// Returns whether the current CPU supports hardware AES tile hashing.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-pub fn has_hw_aes() -> bool {
+pub(crate) fn has_hw_aes() -> bool {
     #[cfg(target_feature = "aes")]
     {
         true
@@ -389,16 +389,16 @@ pub fn has_hw_aes() -> bool {
 }
 
 /// Returns whether the current `x86_64` CPU supports 256-bit VAES tile hashing.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[inline(always)]
-pub fn has_hw_vaes() -> bool {
+pub(crate) fn has_hw_vaes() -> bool {
     x86_detect::detect_tier() == x86_detect::TIER_VAES256
 }
 
 /// Returns whether the current CPU supports hardware AES tile hashing.
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[inline(always)]
-pub fn has_hw_aes() -> bool {
+pub(crate) fn has_hw_aes() -> bool {
     #[cfg(target_feature = "aes")]
     {
         true
@@ -410,9 +410,12 @@ pub fn has_hw_aes() -> bool {
 }
 
 /// Returns whether the current CPU supports hardware AES tile hashing.
-#[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri)))))]
+#[cfg(all(
+    test,
+    not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))
+))]
 #[inline(always)]
-pub fn has_hw_aes() -> bool {
+pub(crate) fn has_hw_aes() -> bool {
     false
 }
 

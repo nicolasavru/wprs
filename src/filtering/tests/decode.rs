@@ -69,10 +69,12 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
             tiles: vec![
                 CompressedTile {
                     tile_idx: 0,
+                    cache_put: None,
                     payload: TilePayload::Leaf(LeafPayload::Solid([1, 2, 3, 0xFF])),
                 },
                 CompressedTile {
                     tile_idx: 1,
+                    cache_put: None,
                     payload: TilePayload::Leaf(LeafPayload::Solid([4, 5, 6, 0xFF])),
                 },
             ],
@@ -99,10 +101,12 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 tiles: vec![
                     CompressedTile {
                         tile_idx: bad_indices[0],
+                        cache_put: None,
                         payload: TilePayload::Leaf(LeafPayload::Solid([1, 2, 3, 0xFF])),
                     },
                     CompressedTile {
                         tile_idx: bad_indices[1],
+                        cache_put: None,
                         payload: TilePayload::Leaf(LeafPayload::Solid([4, 5, 6, 0xFF])),
                     },
                 ],
@@ -136,6 +140,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 tile_rects: vec![bad_rect],
                 tiles: vec![CompressedTile {
                     tile_idx: 0,
+                    cache_put: None,
                     payload: TilePayload::Leaf(LeafPayload::Solid([1, 2, 3, 0xFF])),
                 }],
             };
@@ -197,6 +202,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 tile_rects: vec![r4x3],
                 tiles: vec![CompressedTile {
                     tile_idx: 0,
+                    cache_put: None,
                     payload: TilePayload::Leaf(bad_payload),
                 }],
             };
@@ -230,6 +236,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 tile_rects: vec![r4x3],
                 tiles: vec![CompressedTile {
                     tile_idx: 0,
+                    cache_put: None,
                     payload: TilePayload::Leaf(bad_xrgb),
                 }],
             };
@@ -257,6 +264,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
             meta_2,
             CompressionMode::Lossless,
             None,
+            None,
             compressor,
             drop,
         );
@@ -268,6 +276,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
             meta_2,
             CompressionMode::Lossless,
             Some(&mut shadow_dropped),
+            None,
             compressor,
             drop,
         );
@@ -296,14 +305,20 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 metadata: meta_2,
                 incremental: false,
                 copy_rects: Vec::new(),
+                reset_tile_cache: None,
                 tile_rects: two_tiles.tile_rects.clone(),
             },
             tiles: rx_short,
         })
         .unwrap();
         assert!(
-            decompress_and_unfilter_streaming(validated_short, decompressor, &mut reversed_out)
-                .is_err()
+            decompress_and_unfilter_streaming(
+                validated_short,
+                decompressor,
+                &mut reversed_out,
+                None
+            )
+            .is_err()
         );
 
         // Upfront `ValidatedTileStream::new` rejections:
@@ -316,6 +331,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 metadata: meta,
                 incremental: false,
                 copy_rects: Vec::new(),
+                reset_tile_cache: None,
                 tile_rects: vec![],
             },
             // Non-incremental covering only half the frame.
@@ -326,6 +342,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 metadata: meta,
                 incremental: false,
                 copy_rects: Vec::new(),
+                reset_tile_cache: None,
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -341,6 +358,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 metadata: meta,
                 incremental: true,
                 copy_rects: Vec::new(),
+                reset_tile_cache: None,
                 tile_rects: vec![
                     TileRect {
                         x: 0,
@@ -364,6 +382,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 metadata: meta,
                 incremental: true,
                 copy_rects: Vec::new(),
+                reset_tile_cache: None,
                 tile_rects: vec![TileRect {
                     x: 32,
                     y: 0,
@@ -386,6 +405,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                     w: 64,
                     h: 56,
                 }],
+                reset_tile_cache: None,
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -451,6 +471,7 @@ fn test_jpeg_and_split_decoder_errors() {
                 tile_rects: vec![tr(0, 0, dim as u32, dim as u32)],
                 tiles: vec![CompressedTile {
                     tile_idx: 0,
+                    cache_put: None,
                     payload: TilePayload::Leaf(LeafPayload::Jpeg {
                         data: valid_32x32_jpeg.clone(),
                         alpha: AlphaChannel::Omitted,
@@ -474,6 +495,7 @@ fn test_jpeg_and_split_decoder_errors() {
                 tile_rects: vec![tr(0, 0, 32, 32)],
                 tiles: vec![CompressedTile {
                     tile_idx: 0,
+                    cache_put: None,
                     payload: TilePayload::Leaf(LeafPayload::Jpeg {
                         data: bad_bytes,
                         alpha: AlphaChannel::Omitted,
@@ -575,6 +597,7 @@ fn test_jpeg_and_split_decoder_errors() {
                 tile_rects: vec![parent_rect],
                 tiles: vec![CompressedTile {
                     tile_idx: 0,
+                    cache_put: None,
                     payload: TilePayload::Split(bad_subs),
                 }],
             };

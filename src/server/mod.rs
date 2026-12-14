@@ -64,6 +64,7 @@ use smithay::wayland::xdg_toplevel_tag::XdgToplevelTagManager;
 
 use crate::compositor_utils;
 use crate::constants;
+use crate::filtering::ServerTileCache;
 use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
@@ -72,6 +73,7 @@ use crate::serialization::Event;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
+use crate::serialization::TileCacheConfig;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferMetadata;
@@ -477,10 +479,16 @@ pub(crate) struct ClientSession {
     /// [`Event::SetCompressionMode`]; resets to [`CompressionMode::Lossless`]
     /// on every new client session.
     pub(crate) compression_mode: CompressionMode,
+    /// Connection-wide inter-frame tile cache directory negotiated via
+    /// [`Event::SetTileCacheConfig`]; starts disabled and resets cleanly on
+    /// every new client session.
+    pub(crate) tile_cache: ServerTileCache,
 }
 
 impl ClientSession {
     pub(crate) fn new(conn_id: u64) -> Self {
+        let mut tile_cache = ServerTileCache::with_config(TileCacheConfig::DISABLED);
+        tile_cache.mark_reset_pending();
         Self {
             conn_id,
             surfaces: HashMap::new(),
@@ -496,6 +504,7 @@ impl ClientSession {
             pressed_buttons: HashSet::new(),
             session_locked: false,
             compression_mode: CompressionMode::Lossless,
+            tile_cache,
         }
     }
 

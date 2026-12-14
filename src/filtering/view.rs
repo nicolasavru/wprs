@@ -137,6 +137,17 @@ const_assert_eq!(
 );
 
 impl<'a, T> DisjointImageMut<'a, T> {
+    /// Creates an empty dangling handle (`stride = 0`) for no-output passes
+    /// such as puts-only cache validation. Caller must never dereference it.
+    #[inline(always)]
+    pub(crate) fn dangling() -> Self {
+        Self {
+            base: NonNull::dangling().as_ptr(),
+            stride: 0,
+            _marker: PhantomData,
+        }
+    }
+
     /// Creates a disjoint 2D mutable handle backed by `buf` with row stride
     /// `stride` elements of `T`.
     #[inline(always)]
@@ -144,6 +155,22 @@ impl<'a, T> DisjointImageMut<'a, T> {
         Self {
             base: buf.as_mut_ptr(),
             stride,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Reinterprets an initialized mutable handle as writing into
+    /// `MaybeUninit<T>` storage.
+    ///
+    /// # Safety
+    /// Every write performed through the returned handle must write an
+    /// initialized `T` value; writing uninitialized bytes into storage backed
+    /// by `&'a mut [T]` is undefined behavior once `'a` ends.
+    #[inline(always)]
+    pub(crate) unsafe fn as_uninit(self) -> DisjointImageMut<'a, MaybeUninit<T>> {
+        DisjointImageMut {
+            base: self.base.cast::<MaybeUninit<T>>(),
+            stride: self.stride,
             _marker: PhantomData,
         }
     }

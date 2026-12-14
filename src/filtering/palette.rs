@@ -18,6 +18,8 @@
 //! counter to avoid per-tile clearing, bailing out immediately on the 257th
 //! unique color so photo tiles exit within a few hundred pixels.
 
+use std::mem::MaybeUninit;
+
 use crate::filtering::view::ImagePointer;
 use crate::prelude::*;
 use crate::serialization::framing::TILE_PIXELS;
@@ -430,13 +432,13 @@ pub(crate) fn decode_palette_row(
     n_colors: usize,
     packed: &[u8],
     idx_pos: &mut usize,
-    dst_row: &mut [Vec4u8],
+    dst_row: &mut [MaybeUninit<Vec4u8>],
 ) -> Result<()> {
     let mut pos = *idx_pos;
     if n_colors <= 2 {
         for dst in dst_row.iter_mut() {
             let b = packed[pos >> 3];
-            *dst = lut[usize::from((b >> (pos & 7)) & 1)];
+            dst.write(lut[usize::from((b >> (pos & 7)) & 1)]);
             pos += 1;
         }
     } else if n_colors <= 4 {
@@ -446,7 +448,7 @@ pub(crate) fn decode_palette_row(
             if v >= n_colors {
                 bail!("2-bpp palette index {v} >= {n_colors}");
             }
-            *dst = lut[v];
+            dst.write(lut[v]);
             pos += 1;
         }
     } else if n_colors <= 16 {
@@ -456,13 +458,13 @@ pub(crate) fn decode_palette_row(
             if v >= n_colors {
                 bail!("4-bpp palette index {v} >= {n_colors}");
             }
-            *dst = lut[v];
+            dst.write(lut[v]);
             pos += 1;
         }
     } else {
         let prow = &packed[pos..pos + dst_row.len()];
         for (dst, &v) in dst_row.iter_mut().zip(prow) {
-            *dst = lut[usize::from(v)];
+            dst.write(lut[usize::from(v)]);
         }
         pos += dst_row.len();
     }

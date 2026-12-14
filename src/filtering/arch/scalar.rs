@@ -18,6 +18,8 @@
 //! and non-`x86_64`/non-`aarch64` fallback backend, and the bit-exact test
 //! reference for all SIMD kernels.
 
+use std::mem::MaybeUninit;
+
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::AosKernel;
 use crate::filtering::RowDiffKernel;
@@ -57,8 +59,13 @@ impl RowDiffKernel for ScalarKernel {
     const STREAM_ALIGN: usize = 1;
 
     #[inline(always)]
-    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [Vec4u8], pixel: Vec4u8) {
-        dst.fill(pixel);
+    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8) {
+        dst.fill(MaybeUninit::new(pixel));
+    }
+
+    #[inline(always)]
+    unsafe fn copy_row_stream(self, src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
+        dst.write_copy_of_slice(src);
     }
 
     #[inline(always)]
@@ -217,7 +224,7 @@ impl AosKernel for ScalarKernel {
         src_bgr: &[u8],
         alpha_row: &[u8],
         const_alpha: u8,
-        dst: &mut [Vec4u8],
+        dst: &mut [MaybeUninit<Vec4u8>],
     ) {
         let tw = dst.len();
         assert_eq!(src_bgr.len(), tw * 3);
@@ -230,12 +237,12 @@ impl AosKernel for ScalarKernel {
             } else {
                 alpha_row[i]
             };
-            *out = Vec4u8(
+            out.write(Vec4u8(
                 src_bgr[s].wrapping_add(g),
                 g,
                 src_bgr[s + 2].wrapping_add(g),
                 a,
-            );
+            ));
         }
     }
 

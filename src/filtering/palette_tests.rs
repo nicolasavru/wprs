@@ -69,15 +69,16 @@ fn encode_decode_palette_case(
     assert_eq!(dec_n, n_colors);
 
     let mut idx_pos = 0;
-    let mut out_row = vec![Vec4u8(0, 0, 0, 0); tw];
+    let mut out_row = vec![std::mem::MaybeUninit::uninit(); tw];
     for ry in 0..th {
         decode_palette_row(&lut, dec_n, packed, &mut idx_pos, &mut out_row).unwrap();
-        for rx in 0..tw {
+        for (rx, slot) in out_row.iter().enumerate() {
             let mut exp = frame[(y0 + ry) * stride_px + x0 + rx];
             if !has_alpha {
                 exp.3 = 0xFF;
             }
-            assert_eq!(out_row[rx], exp);
+            // SAFETY: `decode_palette_row` initialized all `tw` pixels in `out_row`.
+            assert_eq!(unsafe { slot.assume_init() }, exp);
         }
     }
 }
@@ -131,7 +132,7 @@ fn test_palette_decode_rejects_malformed_inputs() {
     // Out-of-range 2-bpp index (3 for a 3-color palette).
     let pal3 = vec![1, 2, 3, 4, 5, 6, 7, 8, 9];
     let (lut3, n3) = prepare_palette_lut(false, &pal3, &[0b11], 1).unwrap();
-    let mut row = [Vec4u8(0, 0, 0, 0); 1];
+    let mut row = [std::mem::MaybeUninit::uninit(); 1];
     assert!(decode_palette_row(&lut3, n3, &[0b11], &mut 0, &mut row).is_err());
 
     // Out-of-range 4-bpp index (10 for a 5-color palette).
