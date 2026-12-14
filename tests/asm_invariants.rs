@@ -791,6 +791,14 @@ mod tests {
     fn tile_hash_aes_and_vaes_invariants() {
         let bin = wprsd_asm();
 
+        // Leaf kernels that must have zero calls into `wprs::filtering::`.
+        let zero_call_kernels = [
+            "hash_rect_solid_candidate",
+            "copy_and_hash_solid_candidate",
+            "copy_and_hash_with_overlap_solid_candidate",
+            "combine_quad_hashes",
+        ];
+
         // --- AES-NI (`tile_hash::x86_aes`, AEGIS-128L) ---
         #[cfg(not(all(
             target_feature = "vaes",
@@ -811,10 +819,13 @@ mod tests {
                         "finalize",
                         "aegis128l_step",
                         "load_init_state",
+                        "xmm_all_opaque",
                         "bytemuck::",
-                        "wprs::filtering::",
                     ],
                 );
+                if zero_call_kernels.iter().any(|k| func.name.contains(k)) {
+                    assert_no_forbidden_calls(func, &["wprs::filtering::"]);
+                }
                 #[cfg(target_feature = "avx")]
                 {
                     assert!(
@@ -850,10 +861,13 @@ mod tests {
                     "aegis128x2_step",
                     "aegis128l_step",
                     "load_init_state",
+                    "ymm_all_opaque",
                     "bytemuck::",
-                    "wprs::filtering::",
                 ],
             );
+            if zero_call_kernels.iter().any(|k| func.name.contains(k)) {
+                assert_no_forbidden_calls(func, &["wprs::filtering::"]);
+            }
             assert!(
                 func.has_mnemonic("vaesenc") && func.has_register("%ymm"),
                 "Expected `vaesenc` and `%ymm` in `{}`.",

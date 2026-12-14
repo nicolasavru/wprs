@@ -30,6 +30,13 @@ fn make_hash(id: u64) -> TileHash {
     h
 }
 
+fn make_scan(id: u64) -> TileHashResult {
+    TileHashResult {
+        hash: make_hash(id),
+        meta: RectScanMeta::UNKNOWN,
+    }
+}
+
 fn make_synthetic_payload(id: u64, raw_len: usize) -> TilePayload {
     let mut data = vec![0u8; raw_len];
     for (i, b) in data.iter_mut().enumerate() {
@@ -60,15 +67,9 @@ fn drive_synthetic_frame(
     let entries: Vec<BaseScanEntry> = (0..tile_ids.len())
         .map(|i| BaseScanEntry::Strip1D { rect, slot_idx: i })
         .collect();
-    let hashes: Vec<TileHash> = tile_ids.iter().map(|&id| make_hash(id)).collect();
+    let scans: Vec<TileHashResult> = tile_ids.iter().map(|&id| make_scan(id)).collect();
 
-    let plan = srv.plan_frame(
-        &entries,
-        None,
-        &hashes,
-        has_alpha,
-        CompressionMode::Lossless,
-    );
+    let plan = srv.plan_frame(&entries, None, &scans, has_alpha, CompressionMode::Lossless);
     if let Some(reset) = plan.reset_tile_cache {
         cli.apply_header_ops(Some(reset)).unwrap();
     }
@@ -96,7 +97,7 @@ fn drive_synthetic_frame(
                 });
                 puts.push(put);
             },
-            TileCacheAction::Uncached => {},
+            TileCacheAction::Solid(_) | TileCacheAction::Uncached => {},
         }
     }
     let put_count = puts.len();
@@ -122,13 +123,13 @@ fn drive_tile2d_frame(
     mode: CompressionMode,
 ) -> (Vec<TileCacheAction>, Vec<TileRect>) {
     let mut entries = Vec::with_capacity(tiles.len());
-    let mut hashes = Vec::new();
+    let mut scans = Vec::new();
     for &(rect, qids, _) in tiles {
         let (_, n_quads) = tile_quadrants(rect);
         let mut quad_slots = [0usize; 4];
         for q in 0..n_quads {
-            quad_slots[q] = hashes.len();
-            hashes.push(make_hash(qids[q]));
+            quad_slots[q] = scans.len();
+            scans.push(make_scan(qids[q]));
         }
         entries.push(BaseScanEntry::Tile2D {
             rect,
@@ -137,7 +138,7 @@ fn drive_tile2d_frame(
         });
     }
 
-    let plan = srv.plan_frame(&entries, None, &hashes, has_alpha, mode);
+    let plan = srv.plan_frame(&entries, None, &scans, has_alpha, mode);
     if let Some(reset) = plan.reset_tile_cache {
         cli.apply_header_ops(Some(reset)).unwrap();
     }
@@ -167,7 +168,7 @@ fn drive_tile2d_frame(
                     payload,
                 });
             },
-            TileCacheAction::Uncached => {},
+            TileCacheAction::Solid(_) | TileCacheAction::Uncached => {},
         }
     }
     srv.commit_frame(&plan, &put_results, has_alpha, mode);
@@ -725,8 +726,8 @@ fn test_flat_server_slot_compactness_and_metadata_hygiene() {
             .enumerate()
             .map(|(i, &(rect, _))| BaseScanEntry::Strip1D { rect, slot_idx: i })
             .collect();
-        let hashes: Vec<TileHash> = items.iter().map(|&(_, id)| make_hash(id)).collect();
-        let plan = srv.plan_frame(&entries, None, &hashes, false, CompressionMode::Lossless);
+        let scans: Vec<TileHashResult> = items.iter().map(|&(_, id)| make_scan(id)).collect();
+        let plan = srv.plan_frame(&entries, None, &scans, false, CompressionMode::Lossless);
         let n = plan.tile_rects.len();
         let put_results: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
         let hit_refs: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
@@ -748,7 +749,7 @@ fn test_flat_server_slot_compactness_and_metadata_hygiene() {
                         payload,
                     });
                 },
-                TileCacheAction::Uncached => {},
+                TileCacheAction::Solid(_) | TileCacheAction::Uncached => {},
             }
         }
         srv.commit_frame(&plan, &put_results, false, CompressionMode::Lossless);
@@ -1093,6 +1094,7 @@ fn test_flat_server_client_lockstep_subquads_hybrid_cold_fill_and_scale() {
                 make_hash(502),
                 make_hash(503),
             ],
+            metas: [RectScanMeta::UNKNOWN; 4],
             n_quads: 4,
         };
         let p_hash = make_hash(599);

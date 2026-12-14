@@ -18,7 +18,9 @@
 //! absorption primitive so `copy_and_hash_rect_to_shadow` reads each `wl_shm`
 //! pixel once, stores raw bytes directly into (potentially uninitialized)
 //! shadow memory, optionally masks `Xrgb8888` byte 3 to `0xFF` in-register,
-//! and folds pixels directly into the MAC state without any scratch buffer.
+//! tracks per-rect uniformity (`solid_px`) and opacity (`all_opaque`) in
+//! registers, and folds pixels directly into the MAC state without any scratch
+//! buffer.
 //!
 //! Backends (digests are strictly server-local to one [`TileHashKey`] and never
 //! cross the wire):
@@ -46,11 +48,113 @@ use crate::vec4u8::Vec4u8;
 /// 128-bit keyed digest of canonical tile pixels or combined quadrant digests.
 pub type TileHash = [u8; 16];
 
+/// Per-rect pixel properties computed in-register during Phase-A hashing or
+/// shadow copy (zero extra memory passes).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct RectScanMeta {
+    /// Canonical BGRA pixel `[b, g, r, a]` when every pixel in the non-empty
+    /// rect is identical (with `a == 0xFF` for `Xrgb8888`), or `None` when
+    /// pixels differ or the rect is empty / unscanned.
+    pub solid_px: Option<[u8; 4]>,
+    /// `true` iff every pixel in the rect is proven to have alpha `0xFF`
+    /// (always `true` for `Xrgb8888` when scanned). `false` conservatively
+    /// means either some pixel has `alpha != 0xFF` or opacity was not scanned.
+    pub all_opaque: bool,
+}
+
+impl RectScanMeta {
+    /// Conservative fallback when a rect was not scanned in Phase A.
+    pub const UNKNOWN: Self = Self {
+        solid_px: None,
+        all_opaque: false,
+    };
+
+    /// Result for an empty (`w == 0 || h == 0`) rectangle.
+    pub const EMPTY: Self = Self {
+        solid_px: None,
+        all_opaque: true,
+    };
+
+    /// Combines `1..=4` quadrant scan summaries covering a parent tile in O(1).
+    #[inline]
+    pub fn combine(quads: &[Self]) -> Self {
+        assert!(!quads.is_empty());
+        let first_solid = quads[0].solid_px;
+        let solid_px = first_solid.filter(|&px| quads[1..].iter().all(|q| q.solid_px == Some(px)));
+        let all_opaque = quads.iter().all(|q| q.all_opaque);
+        Self {
+            solid_px,
+            all_opaque,
+        }
+    }
+}
+
+/// Combined output of a single-pass Phase-A tile hash and pixel-property scan.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct TileHashResult {
+    pub hash: TileHash,
+    pub meta: RectScanMeta,
+}
+
+impl TileHashResult {
+    pub const EMPTY: Self = Self {
+        hash: [0u8; 16],
+        meta: RectScanMeta::UNKNOWN,
+    };
+}
+
 const DOMAIN_LEAF: u64 = b'L' as u64;
 const DOMAIN_PARENT: u64 = b'P' as u64;
 
-const XRGB_ALPHA_MASK_U32: u32 = u32::from_le_bytes([0, 0, 0, 0xFF]);
-const XRGB_ALPHA_MASK_U64: u64 = u64::from_le_bytes([0, 0, 0, 0xFF, 0, 0, 0, 0xFF]);
+pub(crate) const XRGB_ALPHA_MASK_U32: u32 = u32::from_ne_bytes([0, 0, 0, 0xFF]);
+
+const XRGB_ALPHA_MASK_LE_U32: u32 = u32::from_le_bytes([0, 0, 0, 0xFF]);
+const XRGB_ALPHA_MASK_LE_U64: u64 = u64::from_le_bytes([0, 0, 0, 0xFF, 0, 0, 0, 0xFF]);
+
+/// Conservative O(1) 3-point pre-probe (`(0, 0)`, `(w / 2, h / 2)`,
+/// `(w - 1, h - 1)`) returning `(canonical_first_word, maybe_solid, maybe_opaque)`.
+///
+/// Short-circuits `read_last` whenever the first two pixels already rule out
+/// both uniformity and (when `HAS_ALPHA`) full opacity, avoiding the third
+/// far-stride cache line read on non-solid `Xrgb8888` and translucent `Argb8888`
+/// tiles.
+///
+/// Always TOCTOU-sound under concurrent `wl_shm` mutation: a false negative
+/// conservatively disables the fast skip (falling back to normal Phase-B
+/// encoding), while a positive probe still verifies every single pixel actually
+/// copied into `shadow` in-register.
+#[inline(always)]
+pub(crate) fn probe_three_pixels<const HAS_ALPHA: bool>(
+    first_raw: u32,
+    mid_raw: u32,
+    read_last: impl FnOnce() -> u32,
+) -> (u32, bool, bool) {
+    let first_word = if HAS_ALPHA {
+        first_raw
+    } else {
+        first_raw | XRGB_ALPHA_MASK_U32
+    };
+    let mid_word = if HAS_ALPHA {
+        mid_raw
+    } else {
+        mid_raw | XRGB_ALPHA_MASK_U32
+    };
+    let eq01 = first_word == mid_word;
+    let op01 = !HAS_ALPHA || ((first_word & mid_word & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32);
+    if !eq01 && (!HAS_ALPHA || !op01) {
+        return (first_word, false, !HAS_ALPHA);
+    }
+    let last_raw = read_last();
+    let last_word = if HAS_ALPHA {
+        last_raw
+    } else {
+        last_raw | XRGB_ALPHA_MASK_U32
+    };
+    let maybe_solid = eq01 && first_word == last_word;
+    let maybe_opaque =
+        op01 && (!HAS_ALPHA || (last_word & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32);
+    (first_word, maybe_solid, maybe_opaque)
+}
 
 /// RFC 10032 Section 2 constant `C0`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
@@ -245,26 +349,18 @@ impl TileHashKey {
 
     /// Generates a fresh per-connection random key from the OS CSPRNG.
     pub fn new_random() -> Self {
+        let mut raw_key = [0u8; 16];
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut seed = [0u8; 32];
-            getrandom::fill(&mut seed).expect("OS CSPRNG failed while generating TileHashKey");
-            let key: [u8; 16] = *seed.first_chunk::<16>().unwrap();
-            let nonce: [u8; 16] = *seed.last_chunk::<16>().unwrap();
-            Self::from_key_nonce(key, nonce)
+            getrandom::fill(&mut raw_key).expect("OS CSPRNG failed while generating TileHashKey.");
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let s0 = RandomState::new();
-            let s1 = RandomState::new();
-            let mut key = [0u8; 16];
-            let mut nonce = [0u8; 16];
-            key[..8].copy_from_slice(&s0.hash_one(0x243F_6A88_85A3_08D3u64).to_le_bytes());
-            key[8..].copy_from_slice(&s0.hash_one(0x1319_8A2E_0370_7344u64).to_le_bytes());
-            nonce[..8].copy_from_slice(&s1.hash_one(0xA409_3822_299F_31D0u64).to_le_bytes());
-            nonce[8..].copy_from_slice(&s1.hash_one(0x082E_FA98_EC4E_6C89u64).to_le_bytes());
-            Self::from_key_nonce(key, nonce)
+            let state = RandomState::new();
+            raw_key[..8].copy_from_slice(&state.hash_one(0x243F_6A88_85A3_08D3u64).to_le_bytes());
+            raw_key[8..].copy_from_slice(&state.hash_one(0x1319_8A2E_0370_7344u64).to_le_bytes());
         }
+        Self::from_key_nonce(raw_key, [0u8; 16])
     }
 
     #[cfg(test)]
@@ -277,25 +373,22 @@ impl TileHashKey {
             z ^ (z >> 31)
         };
         let mut key = [0u8; 16];
-        let mut nonce = [0u8; 16];
         key[..8].copy_from_slice(&next_u64().to_le_bytes());
         key[8..].copy_from_slice(&next_u64().to_le_bytes());
-        nonce[..8].copy_from_slice(&next_u64().to_le_bytes());
-        nonce[8..].copy_from_slice(&next_u64().to_le_bytes());
-        Self::from_key_nonce(key, nonce)
+        Self::from_key_nonce(key, [0u8; 16])
     }
 }
 
 #[inline(always)]
 fn leaf_meta(w: u32, h: u32) -> (u64, u64) {
-    ((u64::from(w) << 32) | u64::from(h), DOMAIN_LEAF)
+    (DOMAIN_LEAF, (u64::from(w) << 32) | u64::from(h))
 }
 
 #[inline(always)]
 fn parent_meta(w: u32, h: u32, n_quads: usize) -> (u64, u64) {
     (
-        (u64::from(w) << 32) | u64::from(h),
         DOMAIN_PARENT | ((n_quads as u64) << 8),
+        (u64::from(w) << 32) | u64::from(h),
     )
 }
 
@@ -319,7 +412,9 @@ mod x86_detect {
         target_feature = "avx2",
         target_feature = "aes",
     )))]
-    const TIER_PORTABLE: u8 = 1;
+    const UNINIT: u8 = 0;
+    #[cfg(not(target_feature = "aes"))]
+    pub(super) const TIER_PORTABLE: u8 = 1;
     pub(super) const TIER_AES: u8 = 2;
     pub(super) const TIER_VAES256: u8 = 3;
 
@@ -328,7 +423,7 @@ mod x86_detect {
         target_feature = "avx2",
         target_feature = "aes",
     )))]
-    static CACHED_TIER: AtomicU8 = AtomicU8::new(0);
+    static CACHED: AtomicU8 = AtomicU8::new(UNINIT);
 
     #[cfg(not(all(
         target_feature = "vaes",
@@ -343,12 +438,19 @@ mod x86_detect {
             && std::arch::is_x86_feature_detected!("aes")
         {
             TIER_VAES256
-        } else if std::arch::is_x86_feature_detected!("aes") {
-            TIER_AES
         } else {
-            TIER_PORTABLE
+            #[cfg(target_feature = "aes")]
+            {
+                TIER_AES
+            }
+            #[cfg(not(target_feature = "aes"))]
+            if std::arch::is_x86_feature_detected!("aes") {
+                TIER_AES
+            } else {
+                TIER_PORTABLE
+            }
         };
-        CACHED_TIER.store(tier, Ordering::Relaxed);
+        CACHED.store(tier, Ordering::Relaxed);
         tier
     }
 
@@ -368,8 +470,8 @@ mod x86_detect {
             target_feature = "aes",
         )))]
         {
-            let t = CACHED_TIER.load(Ordering::Relaxed);
-            if t != 0 { t } else { detect_uncached() }
+            let v = CACHED.load(Ordering::Relaxed);
+            if v != UNINIT { v } else { detect_uncached() }
         }
     }
 }
@@ -425,21 +527,28 @@ pub(crate) fn has_hw_aes() -> bool {
 pub(crate) mod x86_aes {
     use std::arch::x86_64::__m128i;
     use std::arch::x86_64::_mm_aesenc_si128;
+    use std::arch::x86_64::_mm_and_si128;
+    use std::arch::x86_64::_mm_cmpeq_epi8;
     use std::arch::x86_64::_mm_loadu_si128;
+    use std::arch::x86_64::_mm_movemask_epi8;
     use std::arch::x86_64::_mm_or_si128;
     use std::arch::x86_64::_mm_set_epi32;
     use std::arch::x86_64::_mm_set_epi64x;
+    use std::arch::x86_64::_mm_set1_epi8;
     use std::arch::x86_64::_mm_set1_epi32;
     use std::arch::x86_64::_mm_setzero_si128;
     use std::arch::x86_64::_mm_storeu_si128;
     use std::arch::x86_64::_mm_xor_si128;
     use std::ptr;
 
+    use super::RectScanMeta;
     use super::TileHash;
     use super::TileHashKey;
+    use super::TileHashResult;
     use super::XRGB_ALPHA_MASK_U32;
     use super::leaf_meta;
     use super::parent_meta;
+    use super::probe_three_pixels;
     use crate::serialization::framing::TileRect;
 
     #[inline]
@@ -495,19 +604,41 @@ pub(crate) mod x86_aes {
         bytemuck::cast(tag)
     }
 
+    #[inline]
+    #[target_feature(enable = "aes")]
+    fn xmm_all_opaque(aand: __m128i) -> bool {
+        (_mm_movemask_epi8(_mm_cmpeq_epi8(aand, _mm_set1_epi8(-1))) & 0x8888) == 0x8888
+    }
+
+    #[inline]
+    #[target_feature(enable = "aes")]
+    fn xmm_is_zero(v: __m128i) -> bool {
+        _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())) == 0xFFFF
+    }
+
     /// Loads `len` bytes (`len` in `{0, 4, 8, 12}`), optionally copies exact raw
-    /// bytes to `dst`, masks `Xrgb8888` alpha bytes ONLY for loaded pixels, and
-    /// zero-pads bytes `len..16`.
+    /// bytes to `dst`, masks `Xrgb8888` alpha bytes ONLY for loaded pixels,
+    /// updates optional solid/opaque scalar accumulators ONLY for loaded
+    /// pixels, and zero-pads bytes `len..16`.
     ///
     /// # Safety
     /// `src` must be readable for `len` bytes. When `COPY` is `true`, `dst`
     /// must be writable for `len` bytes and disjoint from `src`.
     #[inline]
     #[target_feature(enable = "aes")]
-    pub(super) unsafe fn load_copy_tail_16<const HAS_ALPHA: bool, const COPY: bool>(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn load_copy_tail_16<
+        const HAS_ALPHA: bool,
+        const COPY: bool,
+        const TRACK_SOLID: bool,
+        const TRACK_OPAQUE: bool,
+    >(
         src: *const u8,
         dst: *mut u8,
         len: usize,
+        first_word: u32,
+        dacc_u32: &mut u32,
+        aand_u32: &mut u32,
     ) -> __m128i {
         let mut w0 = 0u32;
         let mut w1 = 0u32;
@@ -526,6 +657,12 @@ pub(crate) mod x86_aes {
             } else {
                 p0 | XRGB_ALPHA_MASK_U32
             };
+            if TRACK_SOLID {
+                *dacc_u32 |= w0 ^ first_word;
+            }
+            if TRACK_OPAQUE {
+                *aand_u32 &= w0;
+            }
             if len >= 8 {
                 // SAFETY: `len >= 8`, so `src + 4` is readable for 4 bytes and `dst + 4` is writable.
                 let p1 = unsafe {
@@ -540,6 +677,12 @@ pub(crate) mod x86_aes {
                 } else {
                     p1 | XRGB_ALPHA_MASK_U32
                 };
+                if TRACK_SOLID {
+                    *dacc_u32 |= w1 ^ first_word;
+                }
+                if TRACK_OPAQUE {
+                    *aand_u32 &= w1;
+                }
                 if len >= 12 {
                     // SAFETY: `len >= 12`, so `src + 8` is readable for 4 bytes and `dst + 8` is writable.
                     let p2 = unsafe {
@@ -554,29 +697,47 @@ pub(crate) mod x86_aes {
                     } else {
                         p2 | XRGB_ALPHA_MASK_U32
                     };
+                    if TRACK_SOLID {
+                        *dacc_u32 |= w2 ^ first_word;
+                    }
+                    if TRACK_OPAQUE {
+                        *aand_u32 &= w2;
+                    }
                 }
             }
         }
         _mm_set_epi32(0, w2 as i32, w1 as i32, w0 as i32)
     }
 
-    /// Loads `len` bytes (`len` in `{4, 8, ..., 28}`), optionally copies raw
-    /// bytes to `dst`, masks `Xrgb8888` alpha bytes ONLY for loaded pixels, and
-    /// zero-pads bytes `len..32` into `(m0, m1)`.
+    /// Loads `len` bytes (`0 < len < 32`, multiple of 4) into `(m0, m1)`,
+    /// optionally copies raw bytes to `dst`, masks `Xrgb8888` byte 3 only on
+    /// loaded pixels, tracks optional solid/opaque accumulators only on loaded
+    /// pixels, and zero-pads bytes `len..32`.
     ///
     /// # Safety
-    /// `src` must be readable for `len` bytes (`len < 32`, multiple of 4). When
-    /// `COPY` is `true`, `dst` must be writable for `len` bytes and disjoint
-    /// from `src`.
+    /// `src` must be readable for `len` bytes. When `COPY` is `true`, `dst`
+    /// must be writable for `len` bytes and disjoint from `src`.
     #[inline]
     #[target_feature(enable = "aes")]
-    unsafe fn load_copy_tail_32<const HAS_ALPHA: bool, const COPY: bool>(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn load_copy_tail_32<
+        const HAS_ALPHA: bool,
+        const COPY: bool,
+        const TRACK_SOLID: bool,
+        const TRACK_OPAQUE: bool,
+    >(
         src: *const u8,
         dst: *mut u8,
         len: usize,
         alpha_mask: __m128i,
+        first_word: u32,
+        first_px: __m128i,
+        cur_dacc: &mut __m128i,
+        cur_aand: &mut __m128i,
     ) -> (__m128i, __m128i) {
-        if len >= 16 {
+        let mut dacc_u32 = 0u32;
+        let mut aand_u32 = u32::MAX;
+        let out = if len >= 16 {
             // SAFETY: `len >= 16`, so `src` is readable for 16 bytes and (when `COPY`) `dst` is writable.
             let r0 = unsafe {
                 let v = _mm_loadu_si128(src.cast::<__m128i>());
@@ -590,21 +751,51 @@ pub(crate) mod x86_aes {
             } else {
                 _mm_or_si128(r0, alpha_mask)
             };
+            if TRACK_SOLID {
+                *cur_dacc = _mm_or_si128(*cur_dacc, _mm_xor_si128(m0, first_px));
+            }
+            if TRACK_OPAQUE {
+                *cur_aand = _mm_and_si128(*cur_aand, m0);
+            }
             // SAFETY: Remaining `len - 16` bytes at `src + 16` / `dst + 16` are in bounds.
             let m1 = unsafe {
-                load_copy_tail_16::<HAS_ALPHA, COPY>(src.add(16), dst.wrapping_add(16), len - 16)
+                load_copy_tail_16::<HAS_ALPHA, COPY, TRACK_SOLID, TRACK_OPAQUE>(
+                    src.add(16),
+                    dst.wrapping_add(16),
+                    len - 16,
+                    first_word,
+                    &mut dacc_u32,
+                    &mut aand_u32,
+                )
             };
             (m0, m1)
         } else {
             // SAFETY: `len < 16` bytes at `src` / `dst` are in bounds.
-            let m0 = unsafe { load_copy_tail_16::<HAS_ALPHA, COPY>(src, dst, len) };
+            let m0 = unsafe {
+                load_copy_tail_16::<HAS_ALPHA, COPY, TRACK_SOLID, TRACK_OPAQUE>(
+                    src,
+                    dst,
+                    len,
+                    first_word,
+                    &mut dacc_u32,
+                    &mut aand_u32,
+                )
+            };
             (m0, _mm_setzero_si128())
+        };
+        if TRACK_SOLID {
+            *cur_dacc = _mm_or_si128(*cur_dacc, _mm_set1_epi32(dacc_u32 as i32));
         }
+        if TRACK_OPAQUE {
+            *cur_aand = _mm_and_si128(*cur_aand, _mm_set1_epi32(aand_u32 as i32));
+        }
+        out
     }
 
     /// Absorbs one row (`row_bytes` bytes, multiple of 4) into `s`, optionally
-    /// storing exact raw bytes into `dst_row` in the same single load pass when
-    /// `COPY` is `true`.
+    /// storing exact raw bytes into `dst_row` (`COPY`), tracking solid-color
+    /// differences (`TRACK_SOLID`), and/or tracking alpha opacity
+    /// (`TRACK_OPAQUE`).
     ///
     /// # Safety
     /// `src_row` must be readable for `row_bytes` bytes. When `COPY` is `true`,
@@ -612,46 +803,29 @@ pub(crate) mod x86_aes {
     /// `src_row`.
     #[inline]
     #[target_feature(enable = "aes")]
-    unsafe fn absorb_row<const HAS_ALPHA: bool, const COPY: bool>(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn absorb_row<
+        const HAS_ALPHA: bool,
+        const COPY: bool,
+        const TRACK_SOLID: bool,
+        const TRACK_OPAQUE: bool,
+    >(
         src_row: *const u8,
         dst_row: *mut u8,
         row_bytes: usize,
         alpha_mask: __m128i,
+        first_word: u32,
+        first_px: __m128i,
         s: &mut [__m128i; 8],
+        dacc: &mut __m128i,
+        aand: &mut __m128i,
     ) {
-        let full64 = row_bytes & !63;
+        let mut cur_dacc = *dacc;
+        let mut cur_aand = *aand;
+        let full32 = row_bytes & !31;
         let mut off = 0usize;
-        while off < full64 {
-            // SAFETY: `off + 64 <= full64 <= row_bytes`, within caller-validated row bounds.
-            let (r0, r1, r2, r3) = unsafe {
-                let r0 = _mm_loadu_si128(src_row.add(off).cast::<__m128i>());
-                let r1 = _mm_loadu_si128(src_row.add(off + 16).cast::<__m128i>());
-                let r2 = _mm_loadu_si128(src_row.add(off + 32).cast::<__m128i>());
-                let r3 = _mm_loadu_si128(src_row.add(off + 48).cast::<__m128i>());
-                if COPY {
-                    _mm_storeu_si128(dst_row.add(off).cast::<__m128i>(), r0);
-                    _mm_storeu_si128(dst_row.add(off + 16).cast::<__m128i>(), r1);
-                    _mm_storeu_si128(dst_row.add(off + 32).cast::<__m128i>(), r2);
-                    _mm_storeu_si128(dst_row.add(off + 48).cast::<__m128i>(), r3);
-                }
-                (r0, r1, r2, r3)
-            };
-            let (m0, m1, m2, m3) = if HAS_ALPHA {
-                (r0, r1, r2, r3)
-            } else {
-                (
-                    _mm_or_si128(r0, alpha_mask),
-                    _mm_or_si128(r1, alpha_mask),
-                    _mm_or_si128(r2, alpha_mask),
-                    _mm_or_si128(r3, alpha_mask),
-                )
-            };
-            aegis128l_step(s, m0, m1);
-            aegis128l_step(s, m2, m3);
-            off += 64;
-        }
-        if off + 32 <= row_bytes {
-            // SAFETY: `off + 32 <= row_bytes`, within caller-validated row bounds.
+        while off < full32 {
+            // SAFETY: `off + 32 <= full32 <= row_bytes`, within caller-validated row bounds.
             let (r0, r1) = unsafe {
                 let r0 = _mm_loadu_si128(src_row.add(off).cast::<__m128i>());
                 let r1 = _mm_loadu_si128(src_row.add(off + 16).cast::<__m128i>());
@@ -666,20 +840,449 @@ pub(crate) mod x86_aes {
             } else {
                 (_mm_or_si128(r0, alpha_mask), _mm_or_si128(r1, alpha_mask))
             };
+            if TRACK_SOLID {
+                cur_dacc = _mm_or_si128(cur_dacc, _mm_xor_si128(m0, first_px));
+                cur_dacc = _mm_or_si128(cur_dacc, _mm_xor_si128(m1, first_px));
+            }
+            if TRACK_OPAQUE {
+                cur_aand = _mm_and_si128(cur_aand, m0);
+                cur_aand = _mm_and_si128(cur_aand, m1);
+            }
             aegis128l_step(s, m0, m1);
             off += 32;
         }
         if off < row_bytes {
             // SAFETY: Remaining `row_bytes - off < 32` bytes are in bounds.
             let (m0, m1) = unsafe {
-                load_copy_tail_32::<HAS_ALPHA, COPY>(
+                load_copy_tail_32::<HAS_ALPHA, COPY, TRACK_SOLID, TRACK_OPAQUE>(
                     src_row.add(off),
                     dst_row.wrapping_add(off),
                     row_bytes - off,
                     alpha_mask,
+                    first_word,
+                    first_px,
+                    &mut cur_dacc,
+                    &mut cur_aand,
                 )
             };
             aegis128l_step(s, m0, m1);
+        }
+        if TRACK_SOLID {
+            *dacc = cur_dacc;
+        }
+        if TRACK_OPAQUE {
+            *aand = cur_aand;
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    fn empty_rect_result(key: &TileHashKey, rect: TileRect) -> TileHashResult {
+        let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
+        let s = init_state(key, meta_lo, meta_hi);
+        TileHashResult {
+            hash: finalize(s, 32u64 * 8),
+            meta: RectScanMeta::EMPTY,
+        }
+    }
+
+    macro_rules! x86_aes_absorb_rows_fast {
+        (
+            $src_start:expr, $dst_start:expr, $n_rows:expr, $stride:expr,
+            $row_bytes:expr, $has_alpha:expr, $copy:expr,
+            $alpha_mask:expr, $state:expr, $still_opaque:expr
+        ) => {{
+            let mut src_ptr: *const u8 = $src_start;
+            let mut dst_ptr: *mut u8 = $dst_start;
+            let n_rows: usize = $n_rows;
+            let mut dummy_dacc = _mm_setzero_si128();
+            let zero_px = _mm_setzero_si128();
+            if $has_alpha && $still_opaque {
+                let mut aand = _mm_set1_epi8(-1);
+                for _ in 0..n_rows {
+                    absorb_row::<true, $copy, false, true>(
+                        src_ptr,
+                        dst_ptr,
+                        $row_bytes,
+                        $alpha_mask,
+                        0,
+                        zero_px,
+                        $state,
+                        &mut dummy_dacc,
+                        &mut aand,
+                    );
+                    src_ptr = src_ptr.wrapping_add($stride);
+                    if $copy {
+                        dst_ptr = dst_ptr.wrapping_add($stride);
+                    }
+                }
+                xmm_all_opaque(aand)
+            } else {
+                let mut dummy_aand = _mm_setzero_si128();
+                for _ in 0..n_rows {
+                    absorb_row::<$has_alpha, $copy, false, false>(
+                        src_ptr,
+                        dst_ptr,
+                        $row_bytes,
+                        $alpha_mask,
+                        0,
+                        zero_px,
+                        $state,
+                        &mut dummy_dacc,
+                        &mut dummy_aand,
+                    );
+                    src_ptr = src_ptr.wrapping_add($stride);
+                    if $copy {
+                        dst_ptr = dst_ptr.wrapping_add($stride);
+                    }
+                }
+                !$has_alpha
+            }
+        }};
+    }
+
+    macro_rules! x86_aes_absorb_rows_solid_then_fast {
+        (
+            $src_start:expr, $dst_start:expr, $n_rows:expr, $stride:expr,
+            $row_bytes:expr, $has_alpha:expr, $copy:expr,
+            $alpha_mask:expr, $first_word:expr, $state:expr, $still_opaque_in:expr
+        ) => {{
+            let mut src_ptr: *const u8 = $src_start;
+            let mut dst_ptr: *mut u8 = $dst_start;
+            let n_rows: usize = $n_rows;
+            let first_word: u32 = $first_word;
+            let first_px = _mm_set1_epi32(first_word as i32);
+            let mut dacc = _mm_setzero_si128();
+            let mut aand = _mm_set1_epi8(-1);
+            let mut ry = 0usize;
+            let mut still_solid = true;
+            let mut still_opaque: bool = $still_opaque_in;
+            while ry < n_rows {
+                absorb_row::<$has_alpha, $copy, true, $has_alpha>(
+                    src_ptr,
+                    dst_ptr,
+                    $row_bytes,
+                    $alpha_mask,
+                    first_word,
+                    first_px,
+                    $state,
+                    &mut dacc,
+                    &mut aand,
+                );
+                src_ptr = src_ptr.wrapping_add($stride);
+                if $copy {
+                    dst_ptr = dst_ptr.wrapping_add($stride);
+                }
+                ry += 1;
+                if !xmm_is_zero(dacc) {
+                    still_solid = false;
+                    if $has_alpha && still_opaque {
+                        still_opaque = xmm_all_opaque(aand);
+                    }
+                    break;
+                }
+            }
+            if ry < n_rows {
+                still_opaque = x86_aes_absorb_rows_fast!(
+                    src_ptr,
+                    dst_ptr,
+                    n_rows - ry,
+                    $stride,
+                    $row_bytes,
+                    $has_alpha,
+                    $copy,
+                    $alpha_mask,
+                    $state,
+                    still_opaque
+                );
+            }
+            (still_solid, !$has_alpha || still_opaque)
+        }};
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    unsafe fn hash_rect_solid_candidate<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        row_ptr: *const u8,
+        stride: usize,
+        w_h: u64,
+        first_word: u32,
+    ) -> TileHashResult {
+        let w = (w_h >> 32) as u32;
+        let h = w_h as u32;
+        let (meta_lo, meta_hi) = leaf_meta(w, h);
+        let mut s = init_state(key, meta_lo, meta_hi);
+        let row_bytes = w as usize * 4;
+        let th = h as usize;
+        let alpha_mask = _mm_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        let still_opaque = !HAS_ALPHA || (first_word & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32;
+        // SAFETY: Caller guarantees `row_ptr` is readable for `th` rows of `row_bytes`.
+        let (still_solid, all_opaque) = unsafe {
+            x86_aes_absorb_rows_solid_then_fast!(
+                row_ptr,
+                ptr::null_mut(),
+                th,
+                stride,
+                row_bytes,
+                HAS_ALPHA,
+                false,
+                alpha_mask,
+                first_word,
+                &mut s,
+                still_opaque
+            )
+        };
+        let data_bytes = 32u64 + (row_bytes as u64) * (th as u64);
+        TileHashResult {
+            hash: finalize(s, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: still_solid.then(|| first_word.to_ne_bytes()),
+                all_opaque,
+            },
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    unsafe fn copy_and_hash_solid_candidate<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_ptr: *const u8,
+        sh_ptr: *mut u8,
+        stride: usize,
+        w_h: u64,
+    ) -> TileHashResult {
+        let w = (w_h >> 32) as u32;
+        let h = w_h as u32;
+        let (meta_lo, meta_hi) = leaf_meta(w, h);
+        let mut s = init_state(key, meta_lo, meta_hi);
+        let row_bytes = w as usize * 4;
+        let th = h as usize;
+        let alpha_mask = _mm_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        // SAFETY: Caller guarantees `src_ptr` is readable for `th > 0` rows of `w > 0` pixels.
+        let first_raw = unsafe { src_ptr.cast::<u32>().read_unaligned() };
+        let first_word = if HAS_ALPHA {
+            first_raw
+        } else {
+            first_raw | XRGB_ALPHA_MASK_U32
+        };
+        let still_opaque = !HAS_ALPHA || (first_word & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32;
+        // SAFETY: Caller guarantees `src_ptr` readable and `sh_ptr` writable for `th` rows.
+        let (still_solid, all_opaque) = unsafe {
+            x86_aes_absorb_rows_solid_then_fast!(
+                src_ptr,
+                sh_ptr,
+                th,
+                stride,
+                row_bytes,
+                HAS_ALPHA,
+                true,
+                alpha_mask,
+                first_word,
+                &mut s,
+                still_opaque
+            )
+        };
+        let data_bytes = 32u64 + (row_bytes as u64) * (th as u64);
+        TileHashResult {
+            hash: finalize(s, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: still_solid.then(|| first_word.to_ne_bytes()),
+                all_opaque,
+            },
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    unsafe fn copy_and_hash_with_overlap_solid_candidate<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_base: *const u8,
+        shadow_base: *mut u8,
+        stride: usize,
+        rect: TileRect,
+        copy_from_ry: usize,
+    ) -> TileHashResult {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let row_bytes = tw * 4;
+        let x_bytes = rect.x as usize * 4;
+        let y0 = rect.y as usize;
+        let base_off = y0 * stride + x_bytes;
+        // SAFETY: Caller guarantees `copy_from_ry > 0`, `th > 0 && tw > 0`,
+        // `shadow_base` initialized for rows `0..copy_from_ry`, and `src_base`
+        // readable / `shadow_base` writable for rows `copy_from_ry..th`.
+        let (src_ptr_base, sh_ptr, first_raw) = unsafe {
+            let src_ptr_base = src_base.add(base_off);
+            let sh_ptr = shadow_base.add(base_off);
+            let first_raw = sh_ptr.cast_const().cast::<u32>().read_unaligned();
+            (src_ptr_base, sh_ptr, first_raw)
+        };
+        let first_word = if HAS_ALPHA {
+            first_raw
+        } else {
+            first_raw | XRGB_ALPHA_MASK_U32
+        };
+        let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
+        let mut s = init_state(key, meta_lo, meta_hi);
+        let alpha_mask = _mm_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        let still_opaque = !HAS_ALPHA || (first_word & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32;
+
+        // SAFETY: Caller guarantees `sh_ptr` is initialized and readable for `0..copy_from_ry`.
+        let (mut still_solid, mut all_opaque) = unsafe {
+            x86_aes_absorb_rows_solid_then_fast!(
+                sh_ptr.cast_const(),
+                ptr::null_mut(),
+                copy_from_ry,
+                stride,
+                row_bytes,
+                HAS_ALPHA,
+                false,
+                alpha_mask,
+                first_word,
+                &mut s,
+                still_opaque
+            )
+        };
+
+        if copy_from_ry < th {
+            // SAFETY: Caller guarantees `src_ptr_base` readable and `sh_ptr` writable
+            // for rows `copy_from_ry..th`.
+            let (src_ptr, dst_ptr) = unsafe {
+                (
+                    src_ptr_base.add(copy_from_ry * stride),
+                    sh_ptr.add(copy_from_ry * stride),
+                )
+            };
+            let rem_rows = th - copy_from_ry;
+            if still_solid {
+                // SAFETY: `src_ptr` readable and `dst_ptr` writable for `rem_rows`, disjoint.
+                (still_solid, all_opaque) = unsafe {
+                    x86_aes_absorb_rows_solid_then_fast!(
+                        src_ptr, dst_ptr, rem_rows, stride, row_bytes, HAS_ALPHA, true, alpha_mask,
+                        first_word, &mut s, all_opaque
+                    )
+                };
+            } else {
+                // SAFETY: `src_ptr` readable and `dst_ptr` writable for `rem_rows`, disjoint.
+                all_opaque = unsafe {
+                    x86_aes_absorb_rows_fast!(
+                        src_ptr, dst_ptr, rem_rows, stride, row_bytes, HAS_ALPHA, true, alpha_mask,
+                        &mut s, all_opaque
+                    )
+                };
+            }
+        }
+
+        let data_bytes = 32u64 + (row_bytes as u64) * (th as u64);
+        TileHashResult {
+            hash: finalize(s, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: still_solid.then(|| first_word.to_ne_bytes()),
+                all_opaque,
+            },
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    unsafe fn copy_and_hash_with_overlap<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_base: *const u8,
+        shadow_base: *mut u8,
+        stride: usize,
+        rect: TileRect,
+        copy_from_ry: usize,
+    ) -> TileHashResult {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let row_bytes = tw * 4;
+        let x_bytes = rect.x as usize * 4;
+        let y0 = rect.y as usize;
+        let base_off = y0 * stride + x_bytes;
+        // SAFETY: Caller guarantees `copy_from_ry > 0`, `shadow_base` rows
+        // `0..copy_from_ry` are initialized and readable, and `src_base` rows
+        // `copy_from_ry..th` are readable, with `th > 0 && tw > 0`.
+        let (src_ptr_base, sh_ptr, first_raw) = unsafe {
+            let src_ptr_base = src_base.add(base_off);
+            let sh_ptr = shadow_base.add(base_off);
+            let first_raw = sh_ptr.cast_const().cast::<u32>().read_unaligned();
+            (src_ptr_base, sh_ptr, first_raw)
+        };
+        let read_probe = |ry: usize, rx: usize| -> u32 {
+            let off = ry * stride + rx * 4;
+            // SAFETY: `(rx, ry)` is within `(0..tw, 0..th)`, readable from `sh_ptr`
+            // for `ry < copy_from_ry` and from `src_ptr_base` otherwise.
+            unsafe {
+                let p = if ry < copy_from_ry {
+                    sh_ptr.cast_const().add(off)
+                } else {
+                    src_ptr_base.add(off)
+                };
+                p.cast::<u32>().read_unaligned()
+            }
+        };
+        let mid_raw = read_probe(th >> 1, tw >> 1);
+        let (_, still_solid, still_opaque) =
+            probe_three_pixels::<HAS_ALPHA>(first_raw, mid_raw, || read_probe(th - 1, tw - 1));
+        if still_solid {
+            // SAFETY: Bounds and exclusivity invariants forwarded from caller.
+            return unsafe {
+                copy_and_hash_with_overlap_solid_candidate::<HAS_ALPHA>(
+                    key,
+                    src_base,
+                    shadow_base,
+                    stride,
+                    rect,
+                    copy_from_ry,
+                )
+            };
+        }
+
+        let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
+        let mut s = init_state(key, meta_lo, meta_hi);
+        let alpha_mask = _mm_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+
+        // SAFETY: `sh_ptr` is initialized and readable for `copy_from_ry` rows.
+        let mut all_opaque = unsafe {
+            x86_aes_absorb_rows_fast!(
+                sh_ptr.cast_const(),
+                ptr::null_mut(),
+                copy_from_ry,
+                stride,
+                row_bytes,
+                HAS_ALPHA,
+                false,
+                alpha_mask,
+                &mut s,
+                still_opaque
+            )
+        };
+        if copy_from_ry < th {
+            // SAFETY: Caller validated `src_base` bounds and exclusive
+            // `shadow_base` write access for rows `copy_from_ry..th`.
+            all_opaque = unsafe {
+                x86_aes_absorb_rows_fast!(
+                    src_ptr_base.add(copy_from_ry * stride),
+                    sh_ptr.add(copy_from_ry * stride),
+                    th - copy_from_ry,
+                    stride,
+                    row_bytes,
+                    HAS_ALPHA,
+                    true,
+                    alpha_mask,
+                    &mut s,
+                    all_opaque
+                )
+            };
+        }
+        let data_bytes = 32u64 + (row_bytes as u64) * (th as u64);
+        TileHashResult {
+            hash: finalize(s, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: None,
+                all_opaque,
+            },
         }
     }
 
@@ -693,33 +1296,70 @@ pub(crate) mod x86_aes {
         base: *const u8,
         stride: usize,
         rect: TileRect,
-    ) -> TileHash {
+    ) -> TileHashResult {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let row_bytes = tw * 4;
+        if th == 0 || row_bytes == 0 {
+            return empty_rect_result(key, rect);
+        }
+        let x_bytes = rect.x as usize * 4;
+        let y0 = rect.y as usize;
+        // SAFETY: Caller guarantees `(y0 + ry, x_bytes..x_bytes + row_bytes)` is
+        // readable and `th > 0 && tw > 0`.
+        let (row_ptr, first_raw, mid_raw) = unsafe {
+            let row_ptr = base.add(y0 * stride + x_bytes);
+            let first_raw = row_ptr.cast::<u32>().read_unaligned();
+            let mid_raw = row_ptr
+                .add((th >> 1) * stride + (tw >> 1) * 4)
+                .cast::<u32>()
+                .read_unaligned();
+            (row_ptr, first_raw, mid_raw)
+        };
+        let (first_word, still_solid, still_opaque) =
+            probe_three_pixels::<HAS_ALPHA>(first_raw, mid_raw, || {
+                // SAFETY: `(tw - 1, th - 1)` lies within the caller-validated rect.
+                unsafe {
+                    row_ptr
+                        .add((th - 1) * stride + (tw - 1) * 4)
+                        .cast::<u32>()
+                        .read_unaligned()
+                }
+            });
+        let w_h = (u64::from(rect.w) << 32) | u64::from(rect.h);
+        if still_solid {
+            // SAFETY: `row_ptr` is readable for `th` rows of `row_bytes`.
+            return unsafe {
+                hash_rect_solid_candidate::<HAS_ALPHA>(key, row_ptr, stride, w_h, first_word)
+            };
+        }
+
         let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
         let mut s = init_state(key, meta_lo, meta_hi);
-        let row_bytes = rect.w as usize * 4;
-        let th = rect.h as usize;
-        if th > 0 && row_bytes > 0 {
-            let alpha_mask = _mm_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
-            let x_bytes = rect.x as usize * 4;
-            let y0 = rect.y as usize;
-            // SAFETY: Caller guarantees `(y0 + ry, x_bytes..x_bytes + row_bytes)` is readable.
-            let mut row_ptr = unsafe { base.add(y0 * stride + x_bytes) };
-            for _ in 0..th {
-                // SAFETY: `row_ptr` is readable for `row_bytes`.
-                unsafe {
-                    absorb_row::<HAS_ALPHA, false>(
-                        row_ptr,
-                        ptr::null_mut(),
-                        row_bytes,
-                        alpha_mask,
-                        &mut s,
-                    );
-                }
-                row_ptr = row_ptr.wrapping_add(stride);
-            }
-        }
+        let alpha_mask = _mm_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        // SAFETY: `row_ptr` is readable for `th` rows of `row_bytes`.
+        let all_opaque = unsafe {
+            x86_aes_absorb_rows_fast!(
+                row_ptr,
+                ptr::null_mut(),
+                th,
+                stride,
+                row_bytes,
+                HAS_ALPHA,
+                false,
+                alpha_mask,
+                &mut s,
+                still_opaque
+            )
+        };
         let data_bytes = 32u64 + (row_bytes as u64) * (th as u64);
-        finalize(s, data_bytes * 8)
+        TileHashResult {
+            hash: finalize(s, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: None,
+                all_opaque,
+            },
+        }
     }
 
     /// # Safety
@@ -735,52 +1375,88 @@ pub(crate) mod x86_aes {
         stride: usize,
         rect: TileRect,
         copy_from_ry: usize,
-    ) -> TileHash {
+    ) -> TileHashResult {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let row_bytes = tw * 4;
+        if th == 0 || row_bytes == 0 {
+            return empty_rect_result(key, rect);
+        }
+        if copy_from_ry > 0 {
+            // SAFETY: Bounds and exclusivity invariants forwarded from caller.
+            return unsafe {
+                copy_and_hash_with_overlap::<HAS_ALPHA>(
+                    key,
+                    src_base,
+                    shadow_base,
+                    stride,
+                    rect,
+                    copy_from_ry,
+                )
+            };
+        }
+        let x_bytes = rect.x as usize * 4;
+        let y0 = rect.y as usize;
+        let base_off = y0 * stride + x_bytes;
+
+        // SAFETY: `copy_from_ry == 0` and `th > 0 && tw > 0`, so `src_base` is
+        // readable and `shadow_base` is exclusively writable for all `th` rows.
+        let (src_ptr, sh_ptr, first_raw, mid_raw) = unsafe {
+            let src_ptr = src_base.add(base_off);
+            let sh_ptr = shadow_base.add(base_off);
+            let first_raw = src_ptr.cast::<u32>().read_unaligned();
+            let mid_raw = src_ptr
+                .add((th >> 1) * stride + (tw >> 1) * 4)
+                .cast::<u32>()
+                .read_unaligned();
+            (src_ptr, sh_ptr, first_raw, mid_raw)
+        };
+        let (_, still_solid, still_opaque) =
+            probe_three_pixels::<HAS_ALPHA>(first_raw, mid_raw, || {
+                // SAFETY: `(tw - 1, th - 1)` lies within the caller-validated rect.
+                unsafe {
+                    src_ptr
+                        .add((th - 1) * stride + (tw - 1) * 4)
+                        .cast::<u32>()
+                        .read_unaligned()
+                }
+            });
+        let w_h = (u64::from(rect.w) << 32) | u64::from(rect.h);
+        if still_solid {
+            // SAFETY: `src_ptr` readable and `sh_ptr` writable for `th` rows.
+            return unsafe {
+                copy_and_hash_solid_candidate::<HAS_ALPHA>(key, src_ptr, sh_ptr, stride, w_h)
+            };
+        }
+
         let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
         let mut s = init_state(key, meta_lo, meta_hi);
-        let row_bytes = rect.w as usize * 4;
-        let th = rect.h as usize;
-        if th > 0 && row_bytes > 0 {
-            let alpha_mask = _mm_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
-            let x_bytes = rect.x as usize * 4;
-            let y0 = rect.y as usize;
-            let base_off = y0 * stride + x_bytes;
+        let alpha_mask = _mm_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
 
-            // SAFETY: Caller guarantees `shadow_base` rows `0..copy_from_ry`
-            // are initialized and readable for `row_bytes`.
-            let mut sh_ptr = unsafe { shadow_base.add(base_off) };
-            for _ in 0..copy_from_ry {
-                // SAFETY: `sh_ptr` is readable for `row_bytes`.
-                unsafe {
-                    absorb_row::<HAS_ALPHA, false>(
-                        sh_ptr.cast_const(),
-                        ptr::null_mut(),
-                        row_bytes,
-                        alpha_mask,
-                        &mut s,
-                    );
-                }
-                sh_ptr = sh_ptr.wrapping_add(stride);
-            }
-
-            if copy_from_ry < th {
-                // SAFETY: Caller validated `src_base` bounds and exclusive
-                // `shadow_base` write access for rows `copy_from_ry..th`.
-                let mut src_ptr = unsafe { src_base.add(base_off + copy_from_ry * stride) };
-                for _ in copy_from_ry..th {
-                    // SAFETY: `src_ptr` readable and `sh_ptr` writable for `row_bytes`, disjoint.
-                    unsafe {
-                        absorb_row::<HAS_ALPHA, true>(
-                            src_ptr, sh_ptr, row_bytes, alpha_mask, &mut s,
-                        );
-                    }
-                    src_ptr = src_ptr.wrapping_add(stride);
-                    sh_ptr = sh_ptr.wrapping_add(stride);
-                }
-            }
-        }
+        // SAFETY: Caller validated `src_base` bounds and exclusive `shadow_base`
+        // write access for all `th` rows.
+        let all_opaque = unsafe {
+            x86_aes_absorb_rows_fast!(
+                src_ptr,
+                sh_ptr,
+                th,
+                stride,
+                row_bytes,
+                HAS_ALPHA,
+                true,
+                alpha_mask,
+                &mut s,
+                still_opaque
+            )
+        };
         let data_bytes = 32u64 + (row_bytes as u64) * (th as u64);
-        finalize(s, data_bytes * 8)
+        TileHashResult {
+            hash: finalize(s, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: None,
+                all_opaque,
+            },
+        }
     }
 
     #[inline(never)]
@@ -791,8 +1467,7 @@ pub(crate) mod x86_aes {
         h: u32,
         quad_hashes: &[TileHash],
     ) -> TileHash {
-        let n = quad_hashes.len();
-        let (meta_lo, meta_hi) = parent_meta(w, h, n);
+        let (meta_lo, meta_hi) = parent_meta(w, h, quad_hashes.len());
         let mut s = init_state(key, meta_lo, meta_hi);
         match *quad_hashes {
             [q0, q1] => {
@@ -806,15 +1481,15 @@ pub(crate) mod x86_aes {
                 aegis128l_step(&mut s, bytemuck::cast(q0), bytemuck::cast(q1));
                 aegis128l_step(&mut s, bytemuck::cast(q2), bytemuck::cast(q3));
             },
-            _ => unreachable!("combine_quad_hashes requires 2..=4 quadrant hashes"),
+            _ => unreachable!("Caller validated quad_hashes.len() in 2..=4."),
         }
-        let data_bytes = 32u64 + (n as u64) * 16;
+        let data_bytes = 32u64 + (quad_hashes.len() as u64) * 16;
         finalize(s, data_bytes * 8)
     }
 
     /// Computes raw RFC 10032 Section 8.1 `AEGISMAC-128L` over an arbitrary
     /// byte slice (used to verify published RFC 10032 Appendix A.8.1 test
-    /// vectors directly against the hardware `AES-NI` code).
+    /// vectors directly against the hardware AES-NI code).
     #[cfg(test)]
     #[target_feature(enable = "aes")]
     pub(super) fn mac_bytes(key: &TileHashKey, data: &[u8]) -> TileHash {
@@ -837,33 +1512,37 @@ pub(crate) mod x86_aes {
 }
 
 /// `x86_64` 256-bit VAES (`vaes + avx2 + aes`) backend implementing RFC 10032
-/// `AEGIS-128X2` MAC.
+/// `AEGIS-128X2` MAC (8 YMM state registers, 64 B/step, zero round-key
+/// registers, zero stack spills even with `COPY + TRACK_SOLID + TRACK_OPAQUE`).
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod x86_vaes256 {
-    use std::arch::x86_64::__m128i;
     use std::arch::x86_64::__m256i;
-    use std::arch::x86_64::_mm_loadu_si128;
-    use std::arch::x86_64::_mm_or_si128;
     use std::arch::x86_64::_mm_set_epi64x;
-    use std::arch::x86_64::_mm_setzero_si128;
-    use std::arch::x86_64::_mm_storeu_si128;
     use std::arch::x86_64::_mm_xor_si128;
     use std::arch::x86_64::_mm256_aesenc_epi128;
+    use std::arch::x86_64::_mm256_and_si256;
     use std::arch::x86_64::_mm256_castsi256_si128;
+    use std::arch::x86_64::_mm256_cmpeq_epi8;
     use std::arch::x86_64::_mm256_extracti128_si256;
     use std::arch::x86_64::_mm256_loadu_si256;
+    use std::arch::x86_64::_mm256_movemask_epi8;
     use std::arch::x86_64::_mm256_or_si256;
     use std::arch::x86_64::_mm256_set_m128i;
+    use std::arch::x86_64::_mm256_set1_epi8;
     use std::arch::x86_64::_mm256_set1_epi32;
     use std::arch::x86_64::_mm256_setzero_si256;
     use std::arch::x86_64::_mm256_storeu_si256;
+    use std::arch::x86_64::_mm256_testz_si256;
     use std::arch::x86_64::_mm256_xor_si256;
     use std::ptr;
 
+    use super::RectScanMeta;
     use super::TileHash;
     use super::TileHashKey;
+    use super::TileHashResult;
     use super::XRGB_ALPHA_MASK_U32;
     use super::leaf_meta;
+    use super::probe_three_pixels;
     use super::x86_aes;
     use crate::serialization::framing::TileRect;
 
@@ -900,13 +1579,12 @@ pub(crate) mod x86_vaes256 {
     #[target_feature(enable = "vaes,avx2,aes")]
     fn init_state(key: &TileHashKey, meta_lo: u64, meta_hi: u64) -> [__m256i; 8] {
         let mut s = load_init_state(key);
-        let hdr = _mm_set_epi64x(meta_hi as i64, meta_lo as i64);
-        let m0 = _mm256_set_m128i(hdr, hdr);
+        let hdr128 = _mm_set_epi64x(meta_hi as i64, meta_lo as i64);
+        let m0 = _mm256_set_m128i(hdr128, hdr128);
         aegis128x2_step(&mut s, m0, _mm256_setzero_si256());
         s
     }
 
-    /// RFC 10032 Section 8.3.2 `FinalizeMac` for `D = 2` (`AEGISMAC-128X2`).
     #[inline]
     #[target_feature(enable = "vaes,avx2,aes")]
     fn finalize(mut s: [__m256i; 8], data_len_bits: u64) -> TileHash {
@@ -916,14 +1594,14 @@ pub(crate) mod x86_vaes256 {
         for _ in 0..7 {
             aegis128x2_step(&mut s, t, t);
         }
-        let tags = _mm256_xor_si256(
+        let tag_both = _mm256_xor_si256(
             _mm256_xor_si256(_mm256_xor_si256(s[0], s[1]), _mm256_xor_si256(s[2], s[3])),
             _mm256_xor_si256(_mm256_xor_si256(s[4], s[5]), s[6]),
         );
-        let tag0 = _mm256_castsi256_si128(tags);
-        let tag1 = _mm256_extracti128_si256::<1>(tags);
+        let tag0 = _mm256_castsi256_si128(tag_both);
+        let tag1 = _mm256_extracti128_si256::<1>(tag_both);
 
-        let mut st0 = [
+        let mut lane0 = [
             _mm256_castsi256_si128(s[0]),
             _mm256_castsi256_si128(s[1]),
             _mm256_castsi256_si128(s[2]),
@@ -933,68 +1611,40 @@ pub(crate) mod x86_vaes256 {
             _mm256_castsi256_si128(s[6]),
             _mm256_castsi256_si128(s[7]),
         ];
-        x86_aes::aegis128l_step(&mut st0, tag0, tag1);
+        x86_aes::aegis128l_step(&mut lane0, tag0, tag1);
         let u2 = _mm_set_epi64x(128i64, 2i64);
-        let tf = _mm_xor_si128(st0[2], u2);
+        let tf = _mm_xor_si128(lane0[2], u2);
         for _ in 0..7 {
-            x86_aes::aegis128l_step(&mut st0, tf, tf);
+            x86_aes::aegis128l_step(&mut lane0, tf, tf);
         }
-        let out = _mm_xor_si128(
-            _mm_xor_si128(_mm_xor_si128(st0[0], st0[1]), _mm_xor_si128(st0[2], st0[3])),
-            _mm_xor_si128(_mm_xor_si128(st0[4], st0[5]), st0[6]),
+        let final_tag = _mm_xor_si128(
+            _mm_xor_si128(
+                _mm_xor_si128(lane0[0], lane0[1]),
+                _mm_xor_si128(lane0[2], lane0[3]),
+            ),
+            _mm_xor_si128(_mm_xor_si128(lane0[4], lane0[5]), lane0[6]),
         );
-        bytemuck::cast(out)
+        bytemuck::cast(final_tag)
     }
 
-    /// Loads `len` bytes (`len` in `{0, 4, ..., 28}`), optionally copies raw
-    /// bytes to `dst`, masks `Xrgb8888` alpha bytes ONLY for loaded pixels, and
-    /// zero-pads bytes `len..32` into one `__m256i`.
-    ///
-    /// # Safety
-    /// `src` must be readable for `len` bytes (`len < 32`, multiple of 4). When
-    /// `COPY` is `true`, `dst` must be writable for `len` bytes and disjoint
-    /// from `src`.
     #[inline]
     #[target_feature(enable = "vaes,avx2,aes")]
-    unsafe fn load_copy_tail_32_ymm<const HAS_ALPHA: bool, const COPY: bool>(
-        src: *const u8,
-        dst: *mut u8,
-        len: usize,
-        alpha_mask_128: __m128i,
-    ) -> __m256i {
-        if len >= 16 {
-            // SAFETY: `len >= 16`, so `src` is readable for 16 bytes and (when `COPY`) `dst` is writable.
-            let r0 = unsafe {
-                let v = _mm_loadu_si128(src.cast::<__m128i>());
-                if COPY {
-                    _mm_storeu_si128(dst.cast::<__m128i>(), v);
-                }
-                v
-            };
-            let lo = if HAS_ALPHA {
-                r0
-            } else {
-                _mm_or_si128(r0, alpha_mask_128)
-            };
-            // SAFETY: Remaining `len - 16` bytes at `src + 16` / `dst + 16` are in bounds.
-            let hi = unsafe {
-                x86_aes::load_copy_tail_16::<HAS_ALPHA, COPY>(
-                    src.add(16),
-                    dst.wrapping_add(16),
-                    len - 16,
-                )
-            };
-            _mm256_set_m128i(hi, lo)
-        } else {
-            // SAFETY: `len < 16` bytes at `src` / `dst` are in bounds.
-            let lo = unsafe { x86_aes::load_copy_tail_16::<HAS_ALPHA, COPY>(src, dst, len) };
-            _mm256_set_m128i(_mm_setzero_si128(), lo)
-        }
+    fn ymm_all_opaque(aand: __m256i) -> bool {
+        (_mm256_movemask_epi8(_mm256_cmpeq_epi8(aand, _mm256_set1_epi8(-1))).cast_unsigned()
+            & 0x8888_8888)
+            == 0x8888_8888
+    }
+
+    #[inline]
+    #[target_feature(enable = "vaes,avx2,aes")]
+    fn ymm_is_zero(v: __m256i) -> bool {
+        _mm256_testz_si256(v, v) != 0
     }
 
     /// Absorbs one row (`full64 + rem` bytes, `rem < 64` and a multiple of 4)
-    /// into `s`, optionally storing exact raw bytes into `dst_row` in the same
-    /// single load pass when `COPY` is `true`.
+    /// into `s`, optionally storing exact raw bytes into `dst_row` (`COPY`),
+    /// tracking solid-color differences (`TRACK_SOLID`), and/or tracking alpha
+    /// opacity (`TRACK_OPAQUE`).
     ///
     /// # Safety
     /// `src_row` must be readable for `full64 + rem` bytes. When `COPY` is
@@ -1002,14 +1652,26 @@ pub(crate) mod x86_vaes256 {
     /// from `src_row`.
     #[inline]
     #[target_feature(enable = "vaes,avx2,aes")]
-    unsafe fn absorb_row<const HAS_ALPHA: bool, const COPY: bool>(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn absorb_row<
+        const HAS_ALPHA: bool,
+        const COPY: bool,
+        const TRACK_SOLID: bool,
+        const TRACK_OPAQUE: bool,
+    >(
         src_row: *const u8,
         dst_row: *mut u8,
         full64: usize,
         rem: usize,
         alpha_mask: __m256i,
+        first_word: u32,
+        first_px: __m256i,
         s: &mut [__m256i; 8],
+        dacc: &mut __m256i,
+        aand: &mut __m256i,
     ) {
+        let mut cur_dacc = *dacc;
+        let mut cur_aand = *aand;
         let mut off = 0usize;
         while off < full64 {
             // SAFETY: `off + 64 <= full64`, within caller-validated row bounds.
@@ -1030,48 +1692,487 @@ pub(crate) mod x86_vaes256 {
                     _mm256_or_si256(r1, alpha_mask),
                 )
             };
+            if TRACK_SOLID {
+                cur_dacc = _mm256_or_si256(cur_dacc, _mm256_xor_si256(m0, first_px));
+                cur_dacc = _mm256_or_si256(cur_dacc, _mm256_xor_si256(m1, first_px));
+            }
+            if TRACK_OPAQUE {
+                cur_aand = _mm256_and_si256(cur_aand, m0);
+                cur_aand = _mm256_and_si256(cur_aand, m1);
+            }
             aegis128x2_step(s, m0, m1);
             off += 64;
         }
         if rem != 0 {
-            let alpha_mask_128 = _mm256_castsi256_si128(alpha_mask);
-            let (m0, m1) = if rem >= 32 {
-                // SAFETY: `off + 32 <= full64 + rem`.
-                let r0 = unsafe {
-                    let v = _mm256_loadu_si256(src_row.add(off).cast::<__m256i>());
+            let mut pad = [0u32; 16];
+            let n_px = rem >> 2;
+            let mut dacc_u32 = 0u32;
+            let mut aand_u32 = u32::MAX;
+            for (i, slot) in pad.iter_mut().take(n_px).enumerate() {
+                // SAFETY: `off + i * 4 + 4 <= full64 + rem`, within caller-validated row bounds.
+                let raw = unsafe {
+                    let p = src_row.add(off + i * 4).cast::<u32>().read_unaligned();
                     if COPY {
-                        _mm256_storeu_si256(dst_row.add(off).cast::<__m256i>(), v);
+                        dst_row.add(off + i * 4).cast::<u32>().write_unaligned(p);
                     }
-                    v
+                    p
                 };
-                let m0 = if HAS_ALPHA {
-                    r0
+                let w = if HAS_ALPHA {
+                    raw
                 } else {
-                    _mm256_or_si256(r0, alpha_mask)
+                    raw | XRGB_ALPHA_MASK_U32
                 };
-                // SAFETY: Remaining `rem - 32` bytes at `off + 32` are in bounds.
-                let m1 = unsafe {
-                    load_copy_tail_32_ymm::<HAS_ALPHA, COPY>(
-                        src_row.add(off + 32),
-                        dst_row.wrapping_add(off + 32),
-                        rem - 32,
-                        alpha_mask_128,
-                    )
-                };
-                (m0, m1)
-            } else {
-                // SAFETY: Remaining `rem < 32` bytes at `off` are in bounds.
-                let m0 = unsafe {
-                    load_copy_tail_32_ymm::<HAS_ALPHA, COPY>(
-                        src_row.add(off),
-                        dst_row.wrapping_add(off),
-                        rem,
-                        alpha_mask_128,
-                    )
-                };
-                (m0, _mm256_setzero_si256())
-            };
+                *slot = w;
+                if TRACK_SOLID {
+                    dacc_u32 |= w ^ first_word;
+                }
+                if TRACK_OPAQUE {
+                    aand_u32 &= w;
+                }
+            }
+            if TRACK_SOLID {
+                cur_dacc = _mm256_or_si256(cur_dacc, _mm256_set1_epi32(dacc_u32 as i32));
+            }
+            if TRACK_OPAQUE {
+                cur_aand = _mm256_and_si256(cur_aand, _mm256_set1_epi32(aand_u32 as i32));
+            }
+            let m0: __m256i = bytemuck::cast(*pad.first_chunk::<8>().unwrap());
+            let m1: __m256i = bytemuck::cast(*pad.last_chunk::<8>().unwrap());
             aegis128x2_step(s, m0, m1);
+        }
+        if TRACK_SOLID {
+            *dacc = cur_dacc;
+        }
+        if TRACK_OPAQUE {
+            *aand = cur_aand;
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "vaes,avx2,aes")]
+    fn empty_rect_result(key: &TileHashKey, rect: TileRect) -> TileHashResult {
+        let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
+        let s = init_state(key, meta_lo, meta_hi);
+        TileHashResult {
+            hash: finalize(s, 64u64 * 8),
+            meta: RectScanMeta::EMPTY,
+        }
+    }
+
+    macro_rules! x86_vaes256_absorb_rows_fast {
+        (
+            $src_start:expr, $dst_start:expr, $n_rows:expr, $stride:expr,
+            $full64:expr, $rem:expr, $has_alpha:expr, $copy:expr,
+            $alpha_mask:expr, $state:expr, $still_opaque:expr
+        ) => {{
+            let mut src_ptr: *const u8 = $src_start;
+            let mut dst_ptr: *mut u8 = $dst_start;
+            let n_rows: usize = $n_rows;
+            let mut dummy_dacc = _mm256_setzero_si256();
+            let zero_px = _mm256_setzero_si256();
+            if $has_alpha && $still_opaque {
+                let mut aand = _mm256_set1_epi8(-1);
+                for _ in 0..n_rows {
+                    absorb_row::<true, $copy, false, true>(
+                        src_ptr,
+                        dst_ptr,
+                        $full64,
+                        $rem,
+                        $alpha_mask,
+                        0,
+                        zero_px,
+                        $state,
+                        &mut dummy_dacc,
+                        &mut aand,
+                    );
+                    src_ptr = src_ptr.wrapping_add($stride);
+                    if $copy {
+                        dst_ptr = dst_ptr.wrapping_add($stride);
+                    }
+                }
+                ymm_all_opaque(aand)
+            } else {
+                let mut dummy_aand = _mm256_setzero_si256();
+                for _ in 0..n_rows {
+                    absorb_row::<$has_alpha, $copy, false, false>(
+                        src_ptr,
+                        dst_ptr,
+                        $full64,
+                        $rem,
+                        $alpha_mask,
+                        0,
+                        zero_px,
+                        $state,
+                        &mut dummy_dacc,
+                        &mut dummy_aand,
+                    );
+                    src_ptr = src_ptr.wrapping_add($stride);
+                    if $copy {
+                        dst_ptr = dst_ptr.wrapping_add($stride);
+                    }
+                }
+                !$has_alpha
+            }
+        }};
+    }
+
+    macro_rules! x86_vaes256_absorb_rows_solid_then_fast {
+        (
+            $src_start:expr, $dst_start:expr, $n_rows:expr, $stride:expr,
+            $full64:expr, $rem:expr, $has_alpha:expr, $copy:expr,
+            $alpha_mask:expr, $first_word:expr, $state:expr, $still_opaque_in:expr
+        ) => {{
+            let mut src_ptr: *const u8 = $src_start;
+            let mut dst_ptr: *mut u8 = $dst_start;
+            let n_rows: usize = $n_rows;
+            let first_word: u32 = $first_word;
+            let first_px = _mm256_set1_epi32(first_word as i32);
+            let mut dacc = _mm256_setzero_si256();
+            let mut aand = _mm256_set1_epi8(-1);
+            let mut ry = 0usize;
+            let mut still_solid = true;
+            let mut still_opaque: bool = $still_opaque_in;
+            while ry < n_rows {
+                absorb_row::<$has_alpha, $copy, true, $has_alpha>(
+                    src_ptr,
+                    dst_ptr,
+                    $full64,
+                    $rem,
+                    $alpha_mask,
+                    first_word,
+                    first_px,
+                    $state,
+                    &mut dacc,
+                    &mut aand,
+                );
+                src_ptr = src_ptr.wrapping_add($stride);
+                if $copy {
+                    dst_ptr = dst_ptr.wrapping_add($stride);
+                }
+                ry += 1;
+                if !ymm_is_zero(dacc) {
+                    still_solid = false;
+                    if $has_alpha && still_opaque {
+                        still_opaque = ymm_all_opaque(aand);
+                    }
+                    break;
+                }
+            }
+            if ry < n_rows {
+                still_opaque = x86_vaes256_absorb_rows_fast!(
+                    src_ptr,
+                    dst_ptr,
+                    n_rows - ry,
+                    $stride,
+                    $full64,
+                    $rem,
+                    $has_alpha,
+                    $copy,
+                    $alpha_mask,
+                    $state,
+                    still_opaque
+                );
+            }
+            (still_solid, !$has_alpha || still_opaque)
+        }};
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "vaes,avx2,aes")]
+    unsafe fn hash_rect_solid_candidate<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        row_ptr: *const u8,
+        stride: usize,
+        w_h: u64,
+        first_word: u32,
+    ) -> TileHashResult {
+        let w = (w_h >> 32) as u32;
+        let h = w_h as u32;
+        let (meta_lo, meta_hi) = leaf_meta(w, h);
+        let mut s = init_state(key, meta_lo, meta_hi);
+        let row_bytes = w as usize * 4;
+        let th = h as usize;
+        let alpha_mask = _mm256_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+        let still_opaque = !HAS_ALPHA || (first_word & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32;
+        // SAFETY: Caller guarantees `row_ptr` is readable for `th` rows of `row_bytes`.
+        let (still_solid, all_opaque) = unsafe {
+            x86_vaes256_absorb_rows_solid_then_fast!(
+                row_ptr,
+                ptr::null_mut(),
+                th,
+                stride,
+                full64,
+                rem,
+                HAS_ALPHA,
+                false,
+                alpha_mask,
+                first_word,
+                &mut s,
+                still_opaque
+            )
+        };
+        let data_bytes = 64u64 + (row_bytes as u64) * (th as u64);
+        TileHashResult {
+            hash: finalize(s, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: still_solid.then(|| first_word.to_ne_bytes()),
+                all_opaque,
+            },
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "vaes,avx2,aes")]
+    unsafe fn copy_and_hash_solid_candidate<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_ptr: *const u8,
+        sh_ptr: *mut u8,
+        stride: usize,
+        w_h: u64,
+    ) -> TileHashResult {
+        let w = (w_h >> 32) as u32;
+        let h = w_h as u32;
+        let (meta_lo, meta_hi) = leaf_meta(w, h);
+        let mut s = init_state(key, meta_lo, meta_hi);
+        let row_bytes = w as usize * 4;
+        let th = h as usize;
+        let alpha_mask = _mm256_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+        // SAFETY: Caller guarantees `src_ptr` is readable for `th > 0` rows of `w > 0` pixels.
+        let first_raw = unsafe { src_ptr.cast::<u32>().read_unaligned() };
+        let first_word = if HAS_ALPHA {
+            first_raw
+        } else {
+            first_raw | XRGB_ALPHA_MASK_U32
+        };
+        let still_opaque = !HAS_ALPHA || (first_word & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32;
+        // SAFETY: Caller guarantees `src_ptr` readable and `sh_ptr` writable for `th` rows.
+        let (still_solid, all_opaque) = unsafe {
+            x86_vaes256_absorb_rows_solid_then_fast!(
+                src_ptr,
+                sh_ptr,
+                th,
+                stride,
+                full64,
+                rem,
+                HAS_ALPHA,
+                true,
+                alpha_mask,
+                first_word,
+                &mut s,
+                still_opaque
+            )
+        };
+        let data_bytes = 64u64 + (row_bytes as u64) * (th as u64);
+        TileHashResult {
+            hash: finalize(s, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: still_solid.then(|| first_word.to_ne_bytes()),
+                all_opaque,
+            },
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "vaes,avx2,aes")]
+    unsafe fn copy_and_hash_with_overlap_solid_candidate<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_base: *const u8,
+        shadow_base: *mut u8,
+        stride: usize,
+        rect: TileRect,
+        copy_from_ry: usize,
+    ) -> TileHashResult {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let row_bytes = tw * 4;
+        let x_bytes = rect.x as usize * 4;
+        let y0 = rect.y as usize;
+        let base_off = y0 * stride + x_bytes;
+        // SAFETY: Caller guarantees `copy_from_ry > 0`, `th > 0 && tw > 0`,
+        // `shadow_base` initialized for rows `0..copy_from_ry`, and `src_base`
+        // readable / `shadow_base` writable for rows `copy_from_ry..th`.
+        let (src_ptr_base, sh_ptr, first_raw) = unsafe {
+            let src_ptr_base = src_base.add(base_off);
+            let sh_ptr = shadow_base.add(base_off);
+            let first_raw = sh_ptr.cast_const().cast::<u32>().read_unaligned();
+            (src_ptr_base, sh_ptr, first_raw)
+        };
+        let first_word = if HAS_ALPHA {
+            first_raw
+        } else {
+            first_raw | XRGB_ALPHA_MASK_U32
+        };
+        let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
+        let mut s = init_state(key, meta_lo, meta_hi);
+        let alpha_mask = _mm256_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+        let still_opaque = !HAS_ALPHA || (first_word & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32;
+
+        // SAFETY: Caller guarantees `sh_ptr` is initialized and readable for `0..copy_from_ry`.
+        let (mut still_solid, mut all_opaque) = unsafe {
+            x86_vaes256_absorb_rows_solid_then_fast!(
+                sh_ptr.cast_const(),
+                ptr::null_mut(),
+                copy_from_ry,
+                stride,
+                full64,
+                rem,
+                HAS_ALPHA,
+                false,
+                alpha_mask,
+                first_word,
+                &mut s,
+                still_opaque
+            )
+        };
+
+        if copy_from_ry < th {
+            // SAFETY: Caller guarantees `src_ptr_base` readable and `sh_ptr` writable
+            // for rows `copy_from_ry..th`.
+            let (src_ptr, dst_ptr) = unsafe {
+                (
+                    src_ptr_base.add(copy_from_ry * stride),
+                    sh_ptr.add(copy_from_ry * stride),
+                )
+            };
+            let rem_rows = th - copy_from_ry;
+            if still_solid {
+                // SAFETY: `src_ptr` readable and `dst_ptr` writable for `rem_rows`, disjoint.
+                (still_solid, all_opaque) = unsafe {
+                    x86_vaes256_absorb_rows_solid_then_fast!(
+                        src_ptr, dst_ptr, rem_rows, stride, full64, rem, HAS_ALPHA, true,
+                        alpha_mask, first_word, &mut s, all_opaque
+                    )
+                };
+            } else {
+                // SAFETY: `src_ptr` readable and `dst_ptr` writable for `rem_rows`, disjoint.
+                all_opaque = unsafe {
+                    x86_vaes256_absorb_rows_fast!(
+                        src_ptr, dst_ptr, rem_rows, stride, full64, rem, HAS_ALPHA, true,
+                        alpha_mask, &mut s, all_opaque
+                    )
+                };
+            }
+        }
+
+        let data_bytes = 64u64 + (row_bytes as u64) * (th as u64);
+        TileHashResult {
+            hash: finalize(s, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: still_solid.then(|| first_word.to_ne_bytes()),
+                all_opaque,
+            },
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "vaes,avx2,aes")]
+    unsafe fn copy_and_hash_with_overlap<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_base: *const u8,
+        shadow_base: *mut u8,
+        stride: usize,
+        rect: TileRect,
+        copy_from_ry: usize,
+    ) -> TileHashResult {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let row_bytes = tw * 4;
+        let x_bytes = rect.x as usize * 4;
+        let y0 = rect.y as usize;
+        let base_off = y0 * stride + x_bytes;
+        // SAFETY: Caller guarantees `copy_from_ry > 0`, `shadow_base` rows
+        // `0..copy_from_ry` are initialized and readable, and `src_base` rows
+        // `copy_from_ry..th` are readable, with `th > 0 && tw > 0`.
+        let (src_ptr_base, sh_ptr, first_raw) = unsafe {
+            let src_ptr_base = src_base.add(base_off);
+            let sh_ptr = shadow_base.add(base_off);
+            let first_raw = sh_ptr.cast_const().cast::<u32>().read_unaligned();
+            (src_ptr_base, sh_ptr, first_raw)
+        };
+        let read_probe = |ry: usize, rx: usize| -> u32 {
+            let off = ry * stride + rx * 4;
+            // SAFETY: `(rx, ry)` is within `(0..tw, 0..th)`, readable from `sh_ptr`
+            // for `ry < copy_from_ry` and from `src_ptr_base` otherwise.
+            unsafe {
+                let p = if ry < copy_from_ry {
+                    sh_ptr.cast_const().add(off)
+                } else {
+                    src_ptr_base.add(off)
+                };
+                p.cast::<u32>().read_unaligned()
+            }
+        };
+        let mid_raw = read_probe(th >> 1, tw >> 1);
+        let (_, still_solid, still_opaque) =
+            probe_three_pixels::<HAS_ALPHA>(first_raw, mid_raw, || read_probe(th - 1, tw - 1));
+        if still_solid {
+            // SAFETY: Bounds and exclusivity invariants forwarded from caller.
+            return unsafe {
+                copy_and_hash_with_overlap_solid_candidate::<HAS_ALPHA>(
+                    key,
+                    src_base,
+                    shadow_base,
+                    stride,
+                    rect,
+                    copy_from_ry,
+                )
+            };
+        }
+
+        let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
+        let mut s = init_state(key, meta_lo, meta_hi);
+        let alpha_mask = _mm256_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+
+        // SAFETY: `sh_ptr` is initialized and readable for `copy_from_ry` rows.
+        let mut all_opaque = unsafe {
+            x86_vaes256_absorb_rows_fast!(
+                sh_ptr.cast_const(),
+                ptr::null_mut(),
+                copy_from_ry,
+                stride,
+                full64,
+                rem,
+                HAS_ALPHA,
+                false,
+                alpha_mask,
+                &mut s,
+                still_opaque
+            )
+        };
+        if copy_from_ry < th {
+            // SAFETY: Caller validated `src_base` bounds and exclusive
+            // `shadow_base` write access for rows `copy_from_ry..th`.
+            all_opaque = unsafe {
+                x86_vaes256_absorb_rows_fast!(
+                    src_ptr_base.add(copy_from_ry * stride),
+                    sh_ptr.add(copy_from_ry * stride),
+                    th - copy_from_ry,
+                    stride,
+                    full64,
+                    rem,
+                    HAS_ALPHA,
+                    true,
+                    alpha_mask,
+                    &mut s,
+                    all_opaque
+                )
+            };
+        }
+        let data_bytes = 64u64 + (row_bytes as u64) * (th as u64);
+        TileHashResult {
+            hash: finalize(s, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: None,
+                all_opaque,
+            },
         }
     }
 
@@ -1085,36 +2186,73 @@ pub(crate) mod x86_vaes256 {
         base: *const u8,
         stride: usize,
         rect: TileRect,
-    ) -> TileHash {
+    ) -> TileHashResult {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let row_bytes = tw * 4;
+        if th == 0 || row_bytes == 0 {
+            return empty_rect_result(key, rect);
+        }
+        let x_bytes = rect.x as usize * 4;
+        let y0 = rect.y as usize;
+        // SAFETY: Caller guarantees `(y0 + ry, x_bytes..x_bytes + row_bytes)` is
+        // readable and `th > 0 && tw > 0`.
+        let (row_ptr, first_raw, mid_raw) = unsafe {
+            let row_ptr = base.add(y0 * stride + x_bytes);
+            let first_raw = row_ptr.cast::<u32>().read_unaligned();
+            let mid_raw = row_ptr
+                .add((th >> 1) * stride + (tw >> 1) * 4)
+                .cast::<u32>()
+                .read_unaligned();
+            (row_ptr, first_raw, mid_raw)
+        };
+        let (first_word, still_solid, still_opaque) =
+            probe_three_pixels::<HAS_ALPHA>(first_raw, mid_raw, || {
+                // SAFETY: `(tw - 1, th - 1)` lies within the caller-validated rect.
+                unsafe {
+                    row_ptr
+                        .add((th - 1) * stride + (tw - 1) * 4)
+                        .cast::<u32>()
+                        .read_unaligned()
+                }
+            });
+        let w_h = (u64::from(rect.w) << 32) | u64::from(rect.h);
+        if still_solid {
+            // SAFETY: `row_ptr` is readable for `th` rows of `row_bytes`.
+            return unsafe {
+                hash_rect_solid_candidate::<HAS_ALPHA>(key, row_ptr, stride, w_h, first_word)
+            };
+        }
+
         let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
         let mut s = init_state(key, meta_lo, meta_hi);
-        let row_bytes = rect.w as usize * 4;
-        let th = rect.h as usize;
-        if th > 0 && row_bytes > 0 {
-            let alpha_mask = _mm256_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
-            let full64 = row_bytes & !63;
-            let rem = row_bytes & 63;
-            let x_bytes = rect.x as usize * 4;
-            let y0 = rect.y as usize;
-            // SAFETY: Caller guarantees `(y0 + ry, x_bytes..x_bytes + row_bytes)` is readable.
-            let mut row_ptr = unsafe { base.add(y0 * stride + x_bytes) };
-            for _ in 0..th {
-                // SAFETY: `row_ptr` is readable for `full64 + rem`.
-                unsafe {
-                    absorb_row::<HAS_ALPHA, false>(
-                        row_ptr,
-                        ptr::null_mut(),
-                        full64,
-                        rem,
-                        alpha_mask,
-                        &mut s,
-                    );
-                }
-                row_ptr = row_ptr.wrapping_add(stride);
-            }
-        }
+        let alpha_mask = _mm256_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+        // SAFETY: `row_ptr` is readable for `th` rows of `full64 + rem` bytes.
+        let all_opaque = unsafe {
+            x86_vaes256_absorb_rows_fast!(
+                row_ptr,
+                ptr::null_mut(),
+                th,
+                stride,
+                full64,
+                rem,
+                HAS_ALPHA,
+                false,
+                alpha_mask,
+                &mut s,
+                still_opaque
+            )
+        };
         let data_bytes = 64u64 + (row_bytes as u64) * (th as u64);
-        finalize(s, data_bytes * 8)
+        TileHashResult {
+            hash: finalize(s, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: None,
+                all_opaque,
+            },
+        }
     }
 
     /// # Safety
@@ -1130,55 +2268,91 @@ pub(crate) mod x86_vaes256 {
         stride: usize,
         rect: TileRect,
         copy_from_ry: usize,
-    ) -> TileHash {
+    ) -> TileHashResult {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let row_bytes = tw * 4;
+        if th == 0 || row_bytes == 0 {
+            return empty_rect_result(key, rect);
+        }
+        if copy_from_ry > 0 {
+            // SAFETY: Bounds and exclusivity invariants forwarded from caller.
+            return unsafe {
+                copy_and_hash_with_overlap::<HAS_ALPHA>(
+                    key,
+                    src_base,
+                    shadow_base,
+                    stride,
+                    rect,
+                    copy_from_ry,
+                )
+            };
+        }
+        let x_bytes = rect.x as usize * 4;
+        let y0 = rect.y as usize;
+        let base_off = y0 * stride + x_bytes;
+
+        // SAFETY: `copy_from_ry == 0` and `th > 0 && tw > 0`, so `src_base` is
+        // readable and `shadow_base` is exclusively writable for all `th` rows.
+        let (src_ptr, sh_ptr, first_raw, mid_raw) = unsafe {
+            let src_ptr = src_base.add(base_off);
+            let sh_ptr = shadow_base.add(base_off);
+            let first_raw = src_ptr.cast::<u32>().read_unaligned();
+            let mid_raw = src_ptr
+                .add((th >> 1) * stride + (tw >> 1) * 4)
+                .cast::<u32>()
+                .read_unaligned();
+            (src_ptr, sh_ptr, first_raw, mid_raw)
+        };
+        let (_, still_solid, still_opaque) =
+            probe_three_pixels::<HAS_ALPHA>(first_raw, mid_raw, || {
+                // SAFETY: `(tw - 1, th - 1)` lies within the caller-validated rect.
+                unsafe {
+                    src_ptr
+                        .add((th - 1) * stride + (tw - 1) * 4)
+                        .cast::<u32>()
+                        .read_unaligned()
+                }
+            });
+        let w_h = (u64::from(rect.w) << 32) | u64::from(rect.h);
+        if still_solid {
+            // SAFETY: `src_ptr` readable and `sh_ptr` writable for `th` rows.
+            return unsafe {
+                copy_and_hash_solid_candidate::<HAS_ALPHA>(key, src_ptr, sh_ptr, stride, w_h)
+            };
+        }
+
         let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
         let mut s = init_state(key, meta_lo, meta_hi);
-        let row_bytes = rect.w as usize * 4;
-        let th = rect.h as usize;
-        if th > 0 && row_bytes > 0 {
-            let alpha_mask = _mm256_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
-            let full64 = row_bytes & !63;
-            let rem = row_bytes & 63;
-            let x_bytes = rect.x as usize * 4;
-            let y0 = rect.y as usize;
-            let base_off = y0 * stride + x_bytes;
+        let alpha_mask = _mm256_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
 
-            // SAFETY: Caller guarantees `shadow_base` rows `0..copy_from_ry`
-            // are initialized and readable for `row_bytes`.
-            let mut sh_ptr = unsafe { shadow_base.add(base_off) };
-            for _ in 0..copy_from_ry {
-                // SAFETY: `sh_ptr` is readable for `row_bytes`.
-                unsafe {
-                    absorb_row::<HAS_ALPHA, false>(
-                        sh_ptr.cast_const(),
-                        ptr::null_mut(),
-                        full64,
-                        rem,
-                        alpha_mask,
-                        &mut s,
-                    );
-                }
-                sh_ptr = sh_ptr.wrapping_add(stride);
-            }
-
-            if copy_from_ry < th {
-                // SAFETY: Caller validated `src_base` bounds and exclusive
-                // `shadow_base` write access for rows `copy_from_ry..th`.
-                let mut src_ptr = unsafe { src_base.add(base_off + copy_from_ry * stride) };
-                for _ in copy_from_ry..th {
-                    // SAFETY: `src_ptr` readable and `sh_ptr` writable for `row_bytes`, disjoint.
-                    unsafe {
-                        absorb_row::<HAS_ALPHA, true>(
-                            src_ptr, sh_ptr, full64, rem, alpha_mask, &mut s,
-                        );
-                    }
-                    src_ptr = src_ptr.wrapping_add(stride);
-                    sh_ptr = sh_ptr.wrapping_add(stride);
-                }
-            }
-        }
+        // SAFETY: Caller validated `src_base` bounds and exclusive `shadow_base`
+        // write access for all `th` rows.
+        let all_opaque = unsafe {
+            x86_vaes256_absorb_rows_fast!(
+                src_ptr,
+                sh_ptr,
+                th,
+                stride,
+                full64,
+                rem,
+                HAS_ALPHA,
+                true,
+                alpha_mask,
+                &mut s,
+                still_opaque
+            )
+        };
         let data_bytes = 64u64 + (row_bytes as u64) * (th as u64);
-        finalize(s, data_bytes * 8)
+        TileHashResult {
+            hash: finalize(s, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: None,
+                all_opaque,
+            },
+        }
     }
 
     /// Computes raw RFC 10032 Section 8.3 `AEGISMAC-128X2` over an arbitrary
@@ -1213,20 +2387,25 @@ pub(crate) mod aarch64_aes {
     use std::arch::aarch64::uint8x16_t;
     use std::arch::aarch64::vaeseq_u8;
     use std::arch::aarch64::vaesmcq_u8;
+    use std::arch::aarch64::vandq_u8;
     use std::arch::aarch64::vdupq_n_u8;
     use std::arch::aarch64::vdupq_n_u32;
     use std::arch::aarch64::veorq_u8;
     use std::arch::aarch64::vld1q_u8;
+    use std::arch::aarch64::vmaxvq_u8;
     use std::arch::aarch64::vorrq_u8;
     use std::arch::aarch64::vreinterpretq_u8_u32;
     use std::arch::aarch64::vst1q_u8;
     use std::ptr;
 
+    use super::RectScanMeta;
     use super::TileHash;
     use super::TileHashKey;
+    use super::TileHashResult;
     use super::XRGB_ALPHA_MASK_U32;
     use super::leaf_meta;
     use super::parent_meta;
+    use super::probe_three_pixels;
     use crate::serialization::framing::TileRect;
 
     #[inline]
@@ -1346,8 +2525,21 @@ pub(crate) mod aarch64_aes {
         bytemuck::cast(xor_tag_128l(&s))
     }
 
-    /// Loads `len` bytes (`len` in `{0, 4, 8, 12}`), optionally copies exact raw
-    /// bytes to `dst`, masks `Xrgb8888` alpha bytes ONLY for loaded pixels, and
+    #[inline]
+    #[target_feature(enable = "aes")]
+    fn neon_all_opaque(aand: uint8x16_t, alpha_mask: uint8x16_t) -> bool {
+        vmaxvq_u8(veorq_u8(vandq_u8(aand, alpha_mask), alpha_mask)) == 0
+    }
+
+    #[inline]
+    #[target_feature(enable = "aes")]
+    fn neon_is_zero(v: uint8x16_t) -> bool {
+        vmaxvq_u8(v) == 0
+    }
+
+    /// Loads `len` bytes (`len` in `{0, 4, 8, 12}`), optionally copies raw
+    /// bytes to `dst`, masks `Xrgb8888` byte 3 only on loaded pixels, updates
+    /// optional solid/opaque scalar accumulators only on loaded pixels, and
     /// zero-pads bytes `len..16`.
     ///
     /// # Safety
@@ -1355,10 +2547,19 @@ pub(crate) mod aarch64_aes {
     /// must be writable for `len` bytes and disjoint from `src`.
     #[inline]
     #[target_feature(enable = "aes")]
-    unsafe fn load_copy_tail_16<const HAS_ALPHA: bool, const COPY: bool>(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn load_copy_tail_16<
+        const HAS_ALPHA: bool,
+        const COPY: bool,
+        const TRACK_SOLID: bool,
+        const TRACK_OPAQUE: bool,
+    >(
         src: *const u8,
         dst: *mut u8,
         len: usize,
+        first_word: u32,
+        dacc_u32: &mut u32,
+        aand_u32: &mut u32,
     ) -> uint8x16_t {
         let mut words = [0u32; 4];
         if len >= 4 {
@@ -1375,6 +2576,12 @@ pub(crate) mod aarch64_aes {
             } else {
                 p0 | XRGB_ALPHA_MASK_U32
             };
+            if TRACK_SOLID {
+                *dacc_u32 |= words[0] ^ first_word;
+            }
+            if TRACK_OPAQUE {
+                *aand_u32 &= words[0];
+            }
             if len >= 8 {
                 // SAFETY: `len >= 8`, so `src + 4` is readable for 4 bytes and `dst + 4` is writable.
                 let p1 = unsafe {
@@ -1389,6 +2596,12 @@ pub(crate) mod aarch64_aes {
                 } else {
                     p1 | XRGB_ALPHA_MASK_U32
                 };
+                if TRACK_SOLID {
+                    *dacc_u32 |= words[1] ^ first_word;
+                }
+                if TRACK_OPAQUE {
+                    *aand_u32 &= words[1];
+                }
                 if len >= 12 {
                     // SAFETY: `len >= 12`, so `src + 8` is readable for 4 bytes and `dst + 8` is writable.
                     let p2 = unsafe {
@@ -1403,23 +2616,48 @@ pub(crate) mod aarch64_aes {
                     } else {
                         p2 | XRGB_ALPHA_MASK_U32
                     };
+                    if TRACK_SOLID {
+                        *dacc_u32 |= words[2] ^ first_word;
+                    }
+                    if TRACK_OPAQUE {
+                        *aand_u32 &= words[2];
+                    }
                 }
             }
         }
         bytemuck::cast(words)
     }
 
+    /// Absorbs one row (`full64 + rem` bytes, `rem < 64` and a multiple of 4)
+    /// into 2-lane `AEGIS-128X2` state `(s0, s1)`.
+    ///
+    /// # Safety
+    /// `src_row` must be readable for `full64 + rem` bytes. When `COPY` is
+    /// `true`, `dst_row` must be writable for `full64 + rem` bytes and disjoint
+    /// from `src_row`.
     #[inline]
     #[target_feature(enable = "aes")]
-    unsafe fn absorb_row<const HAS_ALPHA: bool, const COPY: bool>(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn absorb_row<
+        const HAS_ALPHA: bool,
+        const COPY: bool,
+        const TRACK_SOLID: bool,
+        const TRACK_OPAQUE: bool,
+    >(
         src_row: *const u8,
         dst_row: *mut u8,
         full64: usize,
         rem: usize,
         alpha_mask: uint8x16_t,
+        first_word: u32,
+        first_px: uint8x16_t,
         s0: &mut [uint8x16_t; 8],
         s1: &mut [uint8x16_t; 8],
+        dacc: &mut uint8x16_t,
+        aand: &mut uint8x16_t,
     ) {
+        let mut cur_dacc = *dacc;
+        let mut cur_aand = *aand;
         let mut off = 0usize;
         while off < full64 {
             // SAFETY: `off + 64 <= full64`, within caller-validated row bounds.
@@ -1446,6 +2684,14 @@ pub(crate) mod aarch64_aes {
                     vorrq_u8(r3, alpha_mask),
                 )
             };
+            if TRACK_SOLID {
+                let d01 = vorrq_u8(veorq_u8(a0, first_px), veorq_u8(a1, first_px));
+                let d23 = vorrq_u8(veorq_u8(b0, first_px), veorq_u8(b1, first_px));
+                cur_dacc = vorrq_u8(cur_dacc, vorrq_u8(d01, d23));
+            }
+            if TRACK_OPAQUE {
+                cur_aand = vandq_u8(cur_aand, vandq_u8(vandq_u8(a0, a1), vandq_u8(b0, b1)));
+            }
             // RFC 10032 Section 5.4.1: `M0 = a0 || a1`, `M1 = b0 || b1`.
             aegis128l_step(s0, a0, b0);
             aegis128l_step(s1, a1, b1);
@@ -1465,27 +2711,488 @@ pub(crate) mod aarch64_aes {
                     }
                     v
                 };
-                blocks[bi] = if HAS_ALPHA {
+                let m = if HAS_ALPHA {
                     r
                 } else {
                     vorrq_u8(r, alpha_mask)
                 };
+                if TRACK_SOLID {
+                    cur_dacc = vorrq_u8(cur_dacc, veorq_u8(m, first_px));
+                }
+                if TRACK_OPAQUE {
+                    cur_aand = vandq_u8(cur_aand, m);
+                }
+                blocks[bi] = m;
                 off += 16;
                 left -= 16;
                 bi += 1;
             }
             if left > 0 {
+                let mut dacc_u32 = 0u32;
+                let mut aand_u32 = u32::MAX;
                 // SAFETY: `off + left == full64 + rem`, `left` in `{4, 8, 12}`.
                 blocks[bi] = unsafe {
-                    load_copy_tail_16::<HAS_ALPHA, COPY>(
+                    load_copy_tail_16::<HAS_ALPHA, COPY, TRACK_SOLID, TRACK_OPAQUE>(
                         src_row.add(off),
                         dst_row.wrapping_add(off),
                         left,
+                        first_word,
+                        &mut dacc_u32,
+                        &mut aand_u32,
                     )
                 };
+                if TRACK_SOLID {
+                    cur_dacc = vorrq_u8(cur_dacc, vreinterpretq_u8_u32(vdupq_n_u32(dacc_u32)));
+                }
+                if TRACK_OPAQUE {
+                    cur_aand = vandq_u8(cur_aand, vreinterpretq_u8_u32(vdupq_n_u32(aand_u32)));
+                }
             }
             aegis128l_step(s0, blocks[0], blocks[2]);
             aegis128l_step(s1, blocks[1], blocks[3]);
+        }
+        if TRACK_SOLID {
+            *dacc = cur_dacc;
+        }
+        if TRACK_OPAQUE {
+            *aand = cur_aand;
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    fn empty_rect_result(key: &TileHashKey, rect: TileRect) -> TileHashResult {
+        let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
+        let (s0, s1) = init_state_128x2(key, meta_lo, meta_hi);
+        TileHashResult {
+            hash: finalize_128x2(s0, s1, 64u64 * 8),
+            meta: RectScanMeta::EMPTY,
+        }
+    }
+
+    macro_rules! a64_absorb_rows_fast {
+        (
+            $src_start:expr, $dst_start:expr, $n_rows:expr, $stride:expr,
+            $full64:expr, $rem:expr, $has_alpha:expr, $copy:expr,
+            $alpha_mask:expr, $s0:expr, $s1:expr, $still_opaque:expr
+        ) => {{
+            let mut src_ptr: *const u8 = $src_start;
+            let mut dst_ptr: *mut u8 = $dst_start;
+            let n_rows: usize = $n_rows;
+            let mut dummy_dacc = vdupq_n_u8(0);
+            let zero_px = vdupq_n_u8(0);
+            if $has_alpha && $still_opaque {
+                let mut aand = vdupq_n_u8(0xFF);
+                for _ in 0..n_rows {
+                    absorb_row::<true, $copy, false, true>(
+                        src_ptr,
+                        dst_ptr,
+                        $full64,
+                        $rem,
+                        $alpha_mask,
+                        0,
+                        zero_px,
+                        $s0,
+                        $s1,
+                        &mut dummy_dacc,
+                        &mut aand,
+                    );
+                    src_ptr = src_ptr.wrapping_add($stride);
+                    if $copy {
+                        dst_ptr = dst_ptr.wrapping_add($stride);
+                    }
+                }
+                neon_all_opaque(aand, $alpha_mask)
+            } else {
+                let mut dummy_aand = vdupq_n_u8(0);
+                for _ in 0..n_rows {
+                    absorb_row::<$has_alpha, $copy, false, false>(
+                        src_ptr,
+                        dst_ptr,
+                        $full64,
+                        $rem,
+                        $alpha_mask,
+                        0,
+                        zero_px,
+                        $s0,
+                        $s1,
+                        &mut dummy_dacc,
+                        &mut dummy_aand,
+                    );
+                    src_ptr = src_ptr.wrapping_add($stride);
+                    if $copy {
+                        dst_ptr = dst_ptr.wrapping_add($stride);
+                    }
+                }
+                !$has_alpha
+            }
+        }};
+    }
+
+    macro_rules! a64_absorb_rows_solid_then_fast {
+        (
+            $src_start:expr, $dst_start:expr, $n_rows:expr, $stride:expr,
+            $full64:expr, $rem:expr, $has_alpha:expr, $copy:expr,
+            $alpha_mask:expr, $first_word:expr, $s0:expr, $s1:expr, $still_opaque_in:expr
+        ) => {{
+            let mut src_ptr: *const u8 = $src_start;
+            let mut dst_ptr: *mut u8 = $dst_start;
+            let n_rows: usize = $n_rows;
+            let first_word: u32 = $first_word;
+            let first_px = vreinterpretq_u8_u32(vdupq_n_u32(first_word));
+            let mut dacc = vdupq_n_u8(0);
+            let mut aand = vdupq_n_u8(0xFF);
+            let mut ry = 0usize;
+            let mut still_solid = true;
+            let mut still_opaque: bool = $still_opaque_in;
+            while ry < n_rows {
+                absorb_row::<$has_alpha, $copy, true, $has_alpha>(
+                    src_ptr,
+                    dst_ptr,
+                    $full64,
+                    $rem,
+                    $alpha_mask,
+                    first_word,
+                    first_px,
+                    $s0,
+                    $s1,
+                    &mut dacc,
+                    &mut aand,
+                );
+                src_ptr = src_ptr.wrapping_add($stride);
+                if $copy {
+                    dst_ptr = dst_ptr.wrapping_add($stride);
+                }
+                ry += 1;
+                if !neon_is_zero(dacc) {
+                    still_solid = false;
+                    if $has_alpha && still_opaque {
+                        still_opaque = neon_all_opaque(aand, $alpha_mask);
+                    }
+                    break;
+                }
+            }
+            if ry < n_rows {
+                still_opaque = a64_absorb_rows_fast!(
+                    src_ptr,
+                    dst_ptr,
+                    n_rows - ry,
+                    $stride,
+                    $full64,
+                    $rem,
+                    $has_alpha,
+                    $copy,
+                    $alpha_mask,
+                    $s0,
+                    $s1,
+                    still_opaque
+                );
+            }
+            (still_solid, !$has_alpha || still_opaque)
+        }};
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    unsafe fn hash_rect_solid_candidate<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        row_ptr: *const u8,
+        stride: usize,
+        w_h: u64,
+        first_word: u32,
+    ) -> TileHashResult {
+        let w = (w_h >> 32) as u32;
+        let h = w_h as u32;
+        let (meta_lo, meta_hi) = leaf_meta(w, h);
+        let (mut s0, mut s1) = init_state_128x2(key, meta_lo, meta_hi);
+        let row_bytes = w as usize * 4;
+        let th = h as usize;
+        let alpha_mask = vreinterpretq_u8_u32(vdupq_n_u32(XRGB_ALPHA_MASK_U32));
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+        let still_opaque = !HAS_ALPHA || (first_word & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32;
+        // SAFETY: Caller guarantees `row_ptr` is readable for `th` rows of `row_bytes`.
+        let (still_solid, all_opaque) = unsafe {
+            a64_absorb_rows_solid_then_fast!(
+                row_ptr,
+                ptr::null_mut(),
+                th,
+                stride,
+                full64,
+                rem,
+                HAS_ALPHA,
+                false,
+                alpha_mask,
+                first_word,
+                &mut s0,
+                &mut s1,
+                still_opaque
+            )
+        };
+        let data_bytes = 64u64 + (row_bytes as u64) * (th as u64);
+        TileHashResult {
+            hash: finalize_128x2(s0, s1, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: still_solid.then(|| first_word.to_ne_bytes()),
+                all_opaque,
+            },
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    unsafe fn copy_and_hash_solid_candidate<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_ptr: *const u8,
+        sh_ptr: *mut u8,
+        stride: usize,
+        w_h: u64,
+    ) -> TileHashResult {
+        let w = (w_h >> 32) as u32;
+        let h = w_h as u32;
+        let (meta_lo, meta_hi) = leaf_meta(w, h);
+        let (mut s0, mut s1) = init_state_128x2(key, meta_lo, meta_hi);
+        let row_bytes = w as usize * 4;
+        let th = h as usize;
+        let alpha_mask = vreinterpretq_u8_u32(vdupq_n_u32(XRGB_ALPHA_MASK_U32));
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+        // SAFETY: Caller guarantees `src_ptr` is readable for `th > 0` rows of `w > 0` pixels.
+        let first_raw = unsafe { src_ptr.cast::<u32>().read_unaligned() };
+        let first_word = if HAS_ALPHA {
+            first_raw
+        } else {
+            first_raw | XRGB_ALPHA_MASK_U32
+        };
+        let still_opaque = !HAS_ALPHA || (first_word & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32;
+        // SAFETY: Caller guarantees `src_ptr` readable and `sh_ptr` writable for `th` rows.
+        let (still_solid, all_opaque) = unsafe {
+            a64_absorb_rows_solid_then_fast!(
+                src_ptr,
+                sh_ptr,
+                th,
+                stride,
+                full64,
+                rem,
+                HAS_ALPHA,
+                true,
+                alpha_mask,
+                first_word,
+                &mut s0,
+                &mut s1,
+                still_opaque
+            )
+        };
+        let data_bytes = 64u64 + (row_bytes as u64) * (th as u64);
+        TileHashResult {
+            hash: finalize_128x2(s0, s1, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: still_solid.then(|| first_word.to_ne_bytes()),
+                all_opaque,
+            },
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    unsafe fn copy_and_hash_with_overlap_solid_candidate<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_base: *const u8,
+        shadow_base: *mut u8,
+        stride: usize,
+        rect: TileRect,
+        copy_from_ry: usize,
+    ) -> TileHashResult {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let row_bytes = tw * 4;
+        let x_bytes = rect.x as usize * 4;
+        let y0 = rect.y as usize;
+        let base_off = y0 * stride + x_bytes;
+        // SAFETY: Caller guarantees `copy_from_ry > 0`, `th > 0 && tw > 0`,
+        // `shadow_base` initialized for rows `0..copy_from_ry`, and `src_base`
+        // readable / `shadow_base` writable for rows `copy_from_ry..th`.
+        let (src_ptr_base, sh_ptr, first_raw) = unsafe {
+            let src_ptr_base = src_base.add(base_off);
+            let sh_ptr = shadow_base.add(base_off);
+            let first_raw = sh_ptr.cast_const().cast::<u32>().read_unaligned();
+            (src_ptr_base, sh_ptr, first_raw)
+        };
+        let first_word = if HAS_ALPHA {
+            first_raw
+        } else {
+            first_raw | XRGB_ALPHA_MASK_U32
+        };
+        let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
+        let (mut s0, mut s1) = init_state_128x2(key, meta_lo, meta_hi);
+        let alpha_mask = vreinterpretq_u8_u32(vdupq_n_u32(XRGB_ALPHA_MASK_U32));
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+        let still_opaque = !HAS_ALPHA || (first_word & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32;
+
+        // SAFETY: Caller guarantees `sh_ptr` is initialized and readable for `0..copy_from_ry`.
+        let (mut still_solid, mut all_opaque) = unsafe {
+            a64_absorb_rows_solid_then_fast!(
+                sh_ptr.cast_const(),
+                ptr::null_mut(),
+                copy_from_ry,
+                stride,
+                full64,
+                rem,
+                HAS_ALPHA,
+                false,
+                alpha_mask,
+                first_word,
+                &mut s0,
+                &mut s1,
+                still_opaque
+            )
+        };
+
+        if copy_from_ry < th {
+            // SAFETY: Caller guarantees `src_ptr_base` readable and `sh_ptr` writable
+            // for rows `copy_from_ry..th`.
+            let (src_ptr, dst_ptr) = unsafe {
+                (
+                    src_ptr_base.add(copy_from_ry * stride),
+                    sh_ptr.add(copy_from_ry * stride),
+                )
+            };
+            let rem_rows = th - copy_from_ry;
+            if still_solid {
+                // SAFETY: `src_ptr` readable and `dst_ptr` writable for `rem_rows`, disjoint.
+                (still_solid, all_opaque) = unsafe {
+                    a64_absorb_rows_solid_then_fast!(
+                        src_ptr, dst_ptr, rem_rows, stride, full64, rem, HAS_ALPHA, true,
+                        alpha_mask, first_word, &mut s0, &mut s1, all_opaque
+                    )
+                };
+            } else {
+                // SAFETY: `src_ptr` readable and `dst_ptr` writable for `rem_rows`, disjoint.
+                all_opaque = unsafe {
+                    a64_absorb_rows_fast!(
+                        src_ptr, dst_ptr, rem_rows, stride, full64, rem, HAS_ALPHA, true,
+                        alpha_mask, &mut s0, &mut s1, all_opaque
+                    )
+                };
+            }
+        }
+
+        let data_bytes = 64u64 + (row_bytes as u64) * (th as u64);
+        TileHashResult {
+            hash: finalize_128x2(s0, s1, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: still_solid.then(|| first_word.to_ne_bytes()),
+                all_opaque,
+            },
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    unsafe fn copy_and_hash_with_overlap<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        src_base: *const u8,
+        shadow_base: *mut u8,
+        stride: usize,
+        rect: TileRect,
+        copy_from_ry: usize,
+    ) -> TileHashResult {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let row_bytes = tw * 4;
+        let x_bytes = rect.x as usize * 4;
+        let y0 = rect.y as usize;
+        let base_off = y0 * stride + x_bytes;
+        // SAFETY: Caller guarantees `copy_from_ry > 0`, `shadow_base` rows
+        // `0..copy_from_ry` are initialized and readable, and `src_base` rows
+        // `copy_from_ry..th` are readable, with `th > 0 && tw > 0`.
+        let (src_ptr_base, sh_ptr, first_raw) = unsafe {
+            let src_ptr_base = src_base.add(base_off);
+            let sh_ptr = shadow_base.add(base_off);
+            let first_raw = sh_ptr.cast_const().cast::<u32>().read_unaligned();
+            (src_ptr_base, sh_ptr, first_raw)
+        };
+        let read_probe = |ry: usize, rx: usize| -> u32 {
+            let off = ry * stride + rx * 4;
+            // SAFETY: `(rx, ry)` is within `(0..tw, 0..th)`, readable from `sh_ptr`
+            // for `ry < copy_from_ry` and from `src_ptr_base` otherwise.
+            unsafe {
+                let p = if ry < copy_from_ry {
+                    sh_ptr.cast_const().add(off)
+                } else {
+                    src_ptr_base.add(off)
+                };
+                p.cast::<u32>().read_unaligned()
+            }
+        };
+        let mid_raw = read_probe(th >> 1, tw >> 1);
+        let (_, still_solid, still_opaque) =
+            probe_three_pixels::<HAS_ALPHA>(first_raw, mid_raw, || read_probe(th - 1, tw - 1));
+        if still_solid {
+            // SAFETY: Bounds and exclusivity invariants forwarded from caller.
+            return unsafe {
+                copy_and_hash_with_overlap_solid_candidate::<HAS_ALPHA>(
+                    key,
+                    src_base,
+                    shadow_base,
+                    stride,
+                    rect,
+                    copy_from_ry,
+                )
+            };
+        }
+
+        let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
+        let (mut s0, mut s1) = init_state_128x2(key, meta_lo, meta_hi);
+        let alpha_mask = vreinterpretq_u8_u32(vdupq_n_u32(XRGB_ALPHA_MASK_U32));
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+
+        // SAFETY: `sh_ptr` is initialized and readable for `copy_from_ry` rows.
+        let mut all_opaque = unsafe {
+            a64_absorb_rows_fast!(
+                sh_ptr.cast_const(),
+                ptr::null_mut(),
+                copy_from_ry,
+                stride,
+                full64,
+                rem,
+                HAS_ALPHA,
+                false,
+                alpha_mask,
+                &mut s0,
+                &mut s1,
+                still_opaque
+            )
+        };
+        if copy_from_ry < th {
+            // SAFETY: Caller validated `src_base` bounds and exclusive
+            // `shadow_base` write access for rows `copy_from_ry..th`.
+            all_opaque = unsafe {
+                a64_absorb_rows_fast!(
+                    src_ptr_base.add(copy_from_ry * stride),
+                    sh_ptr.add(copy_from_ry * stride),
+                    th - copy_from_ry,
+                    stride,
+                    full64,
+                    rem,
+                    HAS_ALPHA,
+                    true,
+                    alpha_mask,
+                    &mut s0,
+                    &mut s1,
+                    all_opaque
+                )
+            };
+        }
+        let data_bytes = 64u64 + (row_bytes as u64) * (th as u64);
+        TileHashResult {
+            hash: finalize_128x2(s0, s1, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: None,
+                all_opaque,
+            },
         }
     }
 
@@ -1498,37 +3205,74 @@ pub(crate) mod aarch64_aes {
         base: *const u8,
         stride: usize,
         rect: TileRect,
-    ) -> TileHash {
+    ) -> TileHashResult {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let row_bytes = tw * 4;
+        if th == 0 || row_bytes == 0 {
+            return empty_rect_result(key, rect);
+        }
+        let x_bytes = rect.x as usize * 4;
+        let y0 = rect.y as usize;
+        // SAFETY: Caller guarantees `(y0 + ry, x_bytes..x_bytes + row_bytes)` is
+        // readable and `th > 0 && tw > 0`.
+        let (row_ptr, first_raw, mid_raw) = unsafe {
+            let row_ptr = base.add(y0 * stride + x_bytes);
+            let first_raw = row_ptr.cast::<u32>().read_unaligned();
+            let mid_raw = row_ptr
+                .add((th >> 1) * stride + (tw >> 1) * 4)
+                .cast::<u32>()
+                .read_unaligned();
+            (row_ptr, first_raw, mid_raw)
+        };
+        let (first_word, still_solid, still_opaque) =
+            probe_three_pixels::<HAS_ALPHA>(first_raw, mid_raw, || {
+                // SAFETY: `(tw - 1, th - 1)` lies within the caller-validated rect.
+                unsafe {
+                    row_ptr
+                        .add((th - 1) * stride + (tw - 1) * 4)
+                        .cast::<u32>()
+                        .read_unaligned()
+                }
+            });
+        let w_h = (u64::from(rect.w) << 32) | u64::from(rect.h);
+        if still_solid {
+            // SAFETY: `row_ptr` is readable for `th` rows of `row_bytes`.
+            return unsafe {
+                hash_rect_solid_candidate::<HAS_ALPHA>(key, row_ptr, stride, w_h, first_word)
+            };
+        }
+
         let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
         let (mut s0, mut s1) = init_state_128x2(key, meta_lo, meta_hi);
-        let row_bytes = rect.w as usize * 4;
-        let th = rect.h as usize;
-        if th > 0 && row_bytes > 0 {
-            let alpha_mask = vreinterpretq_u8_u32(vdupq_n_u32(XRGB_ALPHA_MASK_U32));
-            let full64 = row_bytes & !63;
-            let rem = row_bytes & 63;
-            let x_bytes = rect.x as usize * 4;
-            let y0 = rect.y as usize;
-            // SAFETY: Caller guarantees `(y0 + ry, x_bytes..x_bytes + row_bytes)` is readable.
-            let mut row_ptr = unsafe { base.add(y0 * stride + x_bytes) };
-            for _ in 0..th {
-                // SAFETY: `row_ptr` is readable for `full64 + rem`.
-                unsafe {
-                    absorb_row::<HAS_ALPHA, false>(
-                        row_ptr,
-                        ptr::null_mut(),
-                        full64,
-                        rem,
-                        alpha_mask,
-                        &mut s0,
-                        &mut s1,
-                    );
-                }
-                row_ptr = row_ptr.wrapping_add(stride);
-            }
-        }
+        let alpha_mask = vreinterpretq_u8_u32(vdupq_n_u32(XRGB_ALPHA_MASK_U32));
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+        // SAFETY: `row_ptr` is readable for `th` rows of `full64 + rem` bytes.
+        let all_opaque = unsafe {
+            a64_absorb_rows_fast!(
+                row_ptr,
+                ptr::null_mut(),
+                th,
+                stride,
+                full64,
+                rem,
+                HAS_ALPHA,
+                false,
+                alpha_mask,
+                &mut s0,
+                &mut s1,
+                still_opaque
+            )
+        };
         let data_bytes = 64u64 + (row_bytes as u64) * (th as u64);
-        finalize_128x2(s0, s1, data_bytes * 8)
+        TileHashResult {
+            hash: finalize_128x2(s0, s1, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: None,
+                all_opaque,
+            },
+        }
     }
 
     /// # Safety
@@ -1543,56 +3287,92 @@ pub(crate) mod aarch64_aes {
         stride: usize,
         rect: TileRect,
         copy_from_ry: usize,
-    ) -> TileHash {
+    ) -> TileHashResult {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let row_bytes = tw * 4;
+        if th == 0 || row_bytes == 0 {
+            return empty_rect_result(key, rect);
+        }
+        if copy_from_ry > 0 {
+            // SAFETY: Bounds and exclusivity invariants forwarded from caller.
+            return unsafe {
+                copy_and_hash_with_overlap::<HAS_ALPHA>(
+                    key,
+                    src_base,
+                    shadow_base,
+                    stride,
+                    rect,
+                    copy_from_ry,
+                )
+            };
+        }
+        let x_bytes = rect.x as usize * 4;
+        let y0 = rect.y as usize;
+        let base_off = y0 * stride + x_bytes;
+
+        // SAFETY: `copy_from_ry == 0` and `th > 0 && tw > 0`, so `src_base` is
+        // readable and `shadow_base` is exclusively writable for all `th` rows.
+        let (src_ptr, sh_ptr, first_raw, mid_raw) = unsafe {
+            let src_ptr = src_base.add(base_off);
+            let sh_ptr = shadow_base.add(base_off);
+            let first_raw = src_ptr.cast::<u32>().read_unaligned();
+            let mid_raw = src_ptr
+                .add((th >> 1) * stride + (tw >> 1) * 4)
+                .cast::<u32>()
+                .read_unaligned();
+            (src_ptr, sh_ptr, first_raw, mid_raw)
+        };
+        let (_, still_solid, still_opaque) =
+            probe_three_pixels::<HAS_ALPHA>(first_raw, mid_raw, || {
+                // SAFETY: `(tw - 1, th - 1)` lies within the caller-validated rect.
+                unsafe {
+                    src_ptr
+                        .add((th - 1) * stride + (tw - 1) * 4)
+                        .cast::<u32>()
+                        .read_unaligned()
+                }
+            });
+        let w_h = (u64::from(rect.w) << 32) | u64::from(rect.h);
+        if still_solid {
+            // SAFETY: `src_ptr` readable and `sh_ptr` writable for `th` rows.
+            return unsafe {
+                copy_and_hash_solid_candidate::<HAS_ALPHA>(key, src_ptr, sh_ptr, stride, w_h)
+            };
+        }
+
         let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
         let (mut s0, mut s1) = init_state_128x2(key, meta_lo, meta_hi);
-        let row_bytes = rect.w as usize * 4;
-        let th = rect.h as usize;
-        if th > 0 && row_bytes > 0 {
-            let alpha_mask = vreinterpretq_u8_u32(vdupq_n_u32(XRGB_ALPHA_MASK_U32));
-            let full64 = row_bytes & !63;
-            let rem = row_bytes & 63;
-            let x_bytes = rect.x as usize * 4;
-            let y0 = rect.y as usize;
-            let base_off = y0 * stride + x_bytes;
+        let alpha_mask = vreinterpretq_u8_u32(vdupq_n_u32(XRGB_ALPHA_MASK_U32));
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
 
-            // SAFETY: Caller guarantees `shadow_base` rows `0..copy_from_ry`
-            // are initialized and readable for `row_bytes`.
-            let mut sh_ptr = unsafe { shadow_base.add(base_off) };
-            for _ in 0..copy_from_ry {
-                // SAFETY: `sh_ptr` is readable for `row_bytes`.
-                unsafe {
-                    absorb_row::<HAS_ALPHA, false>(
-                        sh_ptr.cast_const(),
-                        ptr::null_mut(),
-                        full64,
-                        rem,
-                        alpha_mask,
-                        &mut s0,
-                        &mut s1,
-                    );
-                }
-                sh_ptr = sh_ptr.wrapping_add(stride);
-            }
-
-            if copy_from_ry < th {
-                // SAFETY: Caller validated `src_base` bounds and exclusive
-                // `shadow_base` write access for rows `copy_from_ry..th`.
-                let mut src_ptr = unsafe { src_base.add(base_off + copy_from_ry * stride) };
-                for _ in copy_from_ry..th {
-                    // SAFETY: `src_ptr` readable and `sh_ptr` writable for `row_bytes`, disjoint.
-                    unsafe {
-                        absorb_row::<HAS_ALPHA, true>(
-                            src_ptr, sh_ptr, full64, rem, alpha_mask, &mut s0, &mut s1,
-                        );
-                    }
-                    src_ptr = src_ptr.wrapping_add(stride);
-                    sh_ptr = sh_ptr.wrapping_add(stride);
-                }
-            }
-        }
+        // SAFETY: Caller validated `src_base` bounds and exclusive `shadow_base`
+        // write access for all `th` rows.
+        let all_opaque = unsafe {
+            a64_absorb_rows_fast!(
+                src_ptr,
+                sh_ptr,
+                th,
+                stride,
+                full64,
+                rem,
+                HAS_ALPHA,
+                true,
+                alpha_mask,
+                &mut s0,
+                &mut s1,
+                still_opaque
+            )
+        };
         let data_bytes = 64u64 + (row_bytes as u64) * (th as u64);
-        finalize_128x2(s0, s1, data_bytes * 8)
+        TileHashResult {
+            hash: finalize_128x2(s0, s1, data_bytes * 8),
+            meta: RectScanMeta {
+                solid_px: None,
+                all_opaque,
+            },
+        }
     }
 
     #[target_feature(enable = "aes")]
@@ -1602,8 +3382,6 @@ pub(crate) mod aarch64_aes {
         h: u32,
         quad_hashes: &[TileHash],
     ) -> TileHash {
-        let n = quad_hashes.len();
-        let (meta_lo, meta_hi) = parent_meta(w, h, n);
         let mut s = [
             bytemuck::cast(key.init_128l[0]),
             bytemuck::cast(key.init_128l[1]),
@@ -1614,9 +3392,9 @@ pub(crate) mod aarch64_aes {
             bytemuck::cast(key.init_128l[6]),
             bytemuck::cast(key.init_128l[7]),
         ];
-        let hdr = u64_pair_to_u8x16(meta_lo, meta_hi);
+        let (meta_lo, meta_hi) = parent_meta(w, h, quad_hashes.len());
         let zero = vdupq_n_u8(0);
-        aegis128l_step(&mut s, hdr, zero);
+        aegis128l_step(&mut s, u64_pair_to_u8x16(meta_lo, meta_hi), zero);
         match *quad_hashes {
             [q0, q1] => {
                 aegis128l_step(&mut s, bytemuck::cast(q0), bytemuck::cast(q1));
@@ -1629,9 +3407,9 @@ pub(crate) mod aarch64_aes {
                 aegis128l_step(&mut s, bytemuck::cast(q0), bytemuck::cast(q1));
                 aegis128l_step(&mut s, bytemuck::cast(q2), bytemuck::cast(q3));
             },
-            _ => unreachable!("combine_quad_hashes requires 2..=4 quadrant hashes"),
+            _ => unreachable!("Caller validated quad_hashes.len() in 2..=4."),
         }
-        let data_bytes = 32u64 + (n as u64) * 16;
+        let data_bytes = 32u64 + (quad_hashes.len() as u64) * 16;
         finalize_128l(s, data_bytes * 8)
     }
 
@@ -1641,20 +3419,20 @@ pub(crate) mod aarch64_aes {
         let (mut s0, mut s1) = load_init_128x2(key);
         let (chunks, rem) = data.as_chunks::<64>();
         for chunk in chunks {
-            let a0: uint8x16_t = bytemuck::cast(<[u8; 16]>::try_from(&chunk[0..16]).unwrap());
-            let a1: uint8x16_t = bytemuck::cast(<[u8; 16]>::try_from(&chunk[16..32]).unwrap());
-            let b0: uint8x16_t = bytemuck::cast(<[u8; 16]>::try_from(&chunk[32..48]).unwrap());
-            let b1: uint8x16_t = bytemuck::cast(<[u8; 16]>::try_from(&chunk[48..64]).unwrap());
+            let a0: uint8x16_t = bytemuck::cast(*chunk[0..16].as_array::<16>().unwrap());
+            let a1: uint8x16_t = bytemuck::cast(*chunk[16..32].as_array::<16>().unwrap());
+            let b0: uint8x16_t = bytemuck::cast(*chunk[32..48].as_array::<16>().unwrap());
+            let b1: uint8x16_t = bytemuck::cast(*chunk[48..64].as_array::<16>().unwrap());
             aegis128l_step(&mut s0, a0, b0);
             aegis128l_step(&mut s1, a1, b1);
         }
         if !rem.is_empty() {
             let mut pad = [0u8; 64];
             pad[..rem.len()].copy_from_slice(rem);
-            let a0: uint8x16_t = bytemuck::cast(<[u8; 16]>::try_from(&pad[0..16]).unwrap());
-            let a1: uint8x16_t = bytemuck::cast(<[u8; 16]>::try_from(&pad[16..32]).unwrap());
-            let b0: uint8x16_t = bytemuck::cast(<[u8; 16]>::try_from(&pad[32..48]).unwrap());
-            let b1: uint8x16_t = bytemuck::cast(<[u8; 16]>::try_from(&pad[48..64]).unwrap());
+            let a0: uint8x16_t = bytemuck::cast(*pad[0..16].as_array::<16>().unwrap());
+            let a1: uint8x16_t = bytemuck::cast(*pad[16..32].as_array::<16>().unwrap());
+            let b0: uint8x16_t = bytemuck::cast(*pad[32..48].as_array::<16>().unwrap());
+            let b1: uint8x16_t = bytemuck::cast(*pad[48..64].as_array::<16>().unwrap());
             aegis128l_step(&mut s0, a0, b0);
             aegis128l_step(&mut s1, a1, b1);
         }
@@ -1662,24 +3440,34 @@ pub(crate) mod aarch64_aes {
     }
 }
 
-/// Always-compiled portable `SipHash-2-4-128` fallback (used on CPUs without
-/// hardware AES, on `wasm32`, and exercised directly in unit tests).
+/// Portable `SipHash-2-4-128` fallback (non-AES CPUs and `wasm32`).
 mod portable {
     use std::ptr;
 
+    use super::RectScanMeta;
     use super::TileHash;
     use super::TileHashKey;
-    use super::XRGB_ALPHA_MASK_U32;
-    use super::XRGB_ALPHA_MASK_U64;
+    use super::TileHashResult;
+    use super::XRGB_ALPHA_MASK_LE_U32;
+    use super::XRGB_ALPHA_MASK_LE_U64;
     use super::leaf_meta;
     use super::parent_meta;
+    use super::probe_three_pixels;
     use crate::serialization::framing::TileRect;
 
+    const K0_INIT: u64 = 0x736f_6d65_7073_6575;
+    const K1_INIT: u64 = 0x646f_7261_6e64_6f6d;
+    const K2_INIT: u64 = 0x6c79_6765_6e65_7261;
+    const K3_INIT: u64 = 0x7465_6462_7974_6573;
+
+    #[derive(Copy, Clone)]
     struct Sip128State {
         v0: u64,
         v1: u64,
         v2: u64,
         v3: u64,
+        /// Pending 4-byte pixel carried across odd-width rows so streaming
+        /// absorption processes exact 8-byte little-endian SipHash blocks.
         carry_word: u32,
         has_carry: bool,
     }
@@ -1690,10 +3478,11 @@ mod portable {
             let k0 = u64::from_le_bytes(*key.raw_key.first_chunk::<8>().unwrap());
             let k1 = u64::from_le_bytes(*key.raw_key.last_chunk::<8>().unwrap());
             Self {
-                v0: k0 ^ 0x736f_6d65_7073_6575,
-                v1: k1 ^ 0x646f_7261_6e64_6f6d ^ 0xee,
-                v2: k0 ^ 0x6c79_6765_6e65_7261,
-                v3: k1 ^ 0x7465_6462_7974_6573,
+                v0: k0 ^ K0_INIT,
+                // SipHash-2-4-128 distinguishes 128-bit output by XORing 0xee into v1.
+                v1: k1 ^ K1_INIT ^ 0xee,
+                v2: k0 ^ K2_INIT,
+                v3: k1 ^ K3_INIT,
                 carry_word: 0,
                 has_carry: false,
             }
@@ -1702,14 +3491,18 @@ mod portable {
         #[inline(always)]
         fn sipround(&mut self) {
             self.v0 = self.v0.wrapping_add(self.v1);
-            self.v1 = self.v1.rotate_left(13) ^ self.v0;
+            self.v1 = self.v1.rotate_left(13);
+            self.v1 ^= self.v0;
             self.v0 = self.v0.rotate_left(32);
             self.v2 = self.v2.wrapping_add(self.v3);
-            self.v3 = self.v3.rotate_left(16) ^ self.v2;
+            self.v3 = self.v3.rotate_left(16);
+            self.v3 ^= self.v2;
             self.v0 = self.v0.wrapping_add(self.v3);
-            self.v3 = self.v3.rotate_left(21) ^ self.v0;
+            self.v3 = self.v3.rotate_left(21);
+            self.v3 ^= self.v0;
             self.v2 = self.v2.wrapping_add(self.v1);
-            self.v1 = self.v1.rotate_left(17) ^ self.v2;
+            self.v1 = self.v1.rotate_left(17);
+            self.v1 ^= self.v2;
             self.v2 = self.v2.rotate_left(32);
         }
 
@@ -1721,14 +3514,14 @@ mod portable {
             self.v0 ^= m;
         }
 
-        #[inline(always)]
+        #[inline]
         fn finalize(mut self, total_bytes: u64) -> TileHash {
-            let b = (total_bytes << 56)
-                | if self.has_carry {
-                    u64::from(self.carry_word)
-                } else {
-                    0
-                };
+            let last_lo = if self.has_carry {
+                u64::from(self.carry_word)
+            } else {
+                0
+            };
+            let b = (total_bytes << 56) | last_lo;
             self.absorb_u64(b);
             self.v2 ^= 0xee;
             for _ in 0..4 {
@@ -1747,20 +3540,39 @@ mod portable {
         }
     }
 
+    #[inline(always)]
+    fn dup_u32_to_u64(word: u32) -> u64 {
+        u64::from(word) | (u64::from(word) << 32)
+    }
+
     /// Absorbs one row (`row_bytes` bytes, multiple of 4) into `state`,
-    /// optionally copying exact raw bytes into `dst_row` when `COPY` is `true`.
+    /// optionally copying exact raw bytes into `dst_row` (`COPY`), tracking
+    /// solid-color differences (`TRACK_SOLID`), and/or tracking alpha opacity
+    /// (`TRACK_OPAQUE`).
     ///
     /// # Safety
     /// `src_row` must be readable for `row_bytes` bytes. When `COPY` is `true`,
     /// `dst_row` must be writable for `row_bytes` bytes and disjoint from
     /// `src_row`.
     #[inline]
-    unsafe fn absorb_row<const HAS_ALPHA: bool, const COPY: bool>(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn absorb_row<
+        const HAS_ALPHA: bool,
+        const COPY: bool,
+        const TRACK_SOLID: bool,
+        const TRACK_OPAQUE: bool,
+    >(
         src_row: *const u8,
         dst_row: *mut u8,
         row_bytes: usize,
+        first_word_le: u32,
+        first_pair_le: u64,
         state: &mut Sip128State,
+        diff_acc: &mut u64,
+        alpha_and: &mut u64,
     ) {
+        let mut dacc = *diff_acc;
+        let mut aand = *alpha_and;
         let mut off = 0usize;
         if state.has_carry && row_bytes >= 4 {
             // SAFETY: `row_bytes >= 4`, so `src_row` is readable for 4 bytes and `dst_row` is writable.
@@ -1773,7 +3585,13 @@ mod portable {
             };
             let mut p = u32::from_le_bytes(raw);
             if !HAS_ALPHA {
-                p |= XRGB_ALPHA_MASK_U32;
+                p |= XRGB_ALPHA_MASK_LE_U32;
+            }
+            if TRACK_SOLID {
+                dacc |= u64::from(p ^ first_word_le);
+            }
+            if TRACK_OPAQUE {
+                aand &= dup_u32_to_u64(p);
             }
             let word = u64::from(state.carry_word) | (u64::from(p) << 32);
             state.absorb_u64(word);
@@ -1791,7 +3609,13 @@ mod portable {
             };
             let mut m = u64::from_le_bytes(raw);
             if !HAS_ALPHA {
-                m |= XRGB_ALPHA_MASK_U64;
+                m |= XRGB_ALPHA_MASK_LE_U64;
+            }
+            if TRACK_SOLID {
+                dacc |= m ^ first_pair_le;
+            }
+            if TRACK_OPAQUE {
+                aand &= m;
             }
             state.absorb_u64(m);
             off += 8;
@@ -1807,11 +3631,123 @@ mod portable {
             };
             let mut p = u32::from_le_bytes(raw);
             if !HAS_ALPHA {
-                p |= XRGB_ALPHA_MASK_U32;
+                p |= XRGB_ALPHA_MASK_LE_U32;
+            }
+            if TRACK_SOLID {
+                dacc |= u64::from(p ^ first_word_le);
+            }
+            if TRACK_OPAQUE {
+                aand &= dup_u32_to_u64(p);
             }
             state.carry_word = p;
             state.has_carry = true;
         }
+        if TRACK_SOLID {
+            *diff_acc = dacc;
+        }
+        if TRACK_OPAQUE {
+            *alpha_and = aand;
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn absorb_rows_phased<const HAS_ALPHA: bool, const COPY: bool>(
+        mut src_ptr: *const u8,
+        mut dst_ptr: *mut u8,
+        n_rows: usize,
+        stride: usize,
+        row_bytes: usize,
+        first_word_le: u32,
+        first_pair_le: u64,
+        state: &mut Sip128State,
+        mut still_solid: bool,
+        mut still_opaque: bool,
+    ) -> (bool, bool) {
+        let mut ry = 0usize;
+        if still_solid {
+            let mut diff_acc = 0u64;
+            let mut alpha_and = u64::MAX;
+            while ry < n_rows {
+                // SAFETY: Caller guarantees `src_ptr` readable and (when `COPY`)
+                // `dst_ptr` writable for `row_bytes` across `n_rows`.
+                unsafe {
+                    absorb_row::<HAS_ALPHA, COPY, true, HAS_ALPHA>(
+                        src_ptr,
+                        dst_ptr,
+                        row_bytes,
+                        first_word_le,
+                        first_pair_le,
+                        state,
+                        &mut diff_acc,
+                        &mut alpha_and,
+                    );
+                }
+                src_ptr = src_ptr.wrapping_add(stride);
+                if COPY {
+                    dst_ptr = dst_ptr.wrapping_add(stride);
+                }
+                ry += 1;
+                if diff_acc != 0 {
+                    still_solid = false;
+                    if HAS_ALPHA && still_opaque {
+                        still_opaque =
+                            (alpha_and & XRGB_ALPHA_MASK_LE_U64) == XRGB_ALPHA_MASK_LE_U64;
+                    }
+                    break;
+                }
+            }
+        }
+        if ry < n_rows {
+            let mut dummy_diff = 0u64;
+            if HAS_ALPHA && still_opaque {
+                let mut alpha_and = u64::MAX;
+                while ry < n_rows {
+                    // SAFETY: Remaining rows lie within caller-validated bounds.
+                    unsafe {
+                        absorb_row::<true, COPY, false, true>(
+                            src_ptr,
+                            dst_ptr,
+                            row_bytes,
+                            0,
+                            0,
+                            state,
+                            &mut dummy_diff,
+                            &mut alpha_and,
+                        );
+                    }
+                    src_ptr = src_ptr.wrapping_add(stride);
+                    if COPY {
+                        dst_ptr = dst_ptr.wrapping_add(stride);
+                    }
+                    ry += 1;
+                }
+                still_opaque = (alpha_and & XRGB_ALPHA_MASK_LE_U64) == XRGB_ALPHA_MASK_LE_U64;
+            } else {
+                let mut dummy_alpha = u64::MAX;
+                while ry < n_rows {
+                    // SAFETY: Remaining rows lie within caller-validated bounds.
+                    unsafe {
+                        absorb_row::<HAS_ALPHA, COPY, false, false>(
+                            src_ptr,
+                            dst_ptr,
+                            row_bytes,
+                            0,
+                            0,
+                            state,
+                            &mut dummy_diff,
+                            &mut dummy_alpha,
+                        );
+                    }
+                    src_ptr = src_ptr.wrapping_add(stride);
+                    if COPY {
+                        dst_ptr = dst_ptr.wrapping_add(stride);
+                    }
+                    ry += 1;
+                }
+            }
+        }
+        (still_solid, !HAS_ALPHA || still_opaque)
     }
 
     /// # Safety
@@ -1822,27 +3758,71 @@ mod portable {
         base: *const u8,
         stride: usize,
         rect: TileRect,
-    ) -> TileHash {
+    ) -> TileHashResult {
         let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
         let mut state = Sip128State::new(key);
         state.absorb_u64(meta_lo);
         state.absorb_u64(meta_hi);
-        let row_bytes = rect.w as usize * 4;
+        let tw = rect.w as usize;
         let th = rect.h as usize;
-        if th > 0 && row_bytes > 0 {
-            let x_bytes = rect.x as usize * 4;
-            let y0 = rect.y as usize;
-            // SAFETY: Caller guarantees `(y0 + ry, x_bytes..x_bytes + row_bytes)` is readable.
-            let mut row_ptr = unsafe { base.add(y0 * stride + x_bytes) };
-            for _ in 0..th {
-                // SAFETY: `row_ptr` is readable for `row_bytes`.
-                unsafe {
-                    absorb_row::<HAS_ALPHA, false>(row_ptr, ptr::null_mut(), row_bytes, &mut state);
-                }
-                row_ptr = row_ptr.wrapping_add(stride);
-            }
+        let row_bytes = tw * 4;
+        if th == 0 || row_bytes == 0 {
+            return TileHashResult {
+                hash: state.finalize(16),
+                meta: RectScanMeta::EMPTY,
+            };
         }
-        state.finalize(16u64 + (row_bytes as u64) * (th as u64))
+        let x_bytes = rect.x as usize * 4;
+        let y0 = rect.y as usize;
+        // SAFETY: Caller guarantees `(y0 + ry, x_bytes..x_bytes + row_bytes)` is
+        // readable and `th > 0 && tw > 0`.
+        let (row_ptr, first_raw, mid_raw) = unsafe {
+            let row_ptr = base.add(y0 * stride + x_bytes);
+            let first_raw = u32::from_ne_bytes(row_ptr.cast::<[u8; 4]>().read());
+            let mid_raw = u32::from_ne_bytes(
+                row_ptr
+                    .add((th >> 1) * stride + (tw >> 1) * 4)
+                    .cast::<[u8; 4]>()
+                    .read(),
+            );
+            (row_ptr, first_raw, mid_raw)
+        };
+        let (first_word, still_solid, still_opaque) =
+            probe_three_pixels::<HAS_ALPHA>(first_raw, mid_raw, || {
+                // SAFETY: `(tw - 1, th - 1)` lies within the caller-validated rect.
+                unsafe {
+                    u32::from_ne_bytes(
+                        row_ptr
+                            .add((th - 1) * stride + (tw - 1) * 4)
+                            .cast::<[u8; 4]>()
+                            .read(),
+                    )
+                }
+            });
+        let first_word_le = u32::from_le_bytes(first_word.to_ne_bytes());
+        let first_pair_le = dup_u32_to_u64(first_word_le);
+        // SAFETY: `row_ptr` is readable for `th` rows of `row_bytes`.
+        let (solid, all_opaque) = unsafe {
+            absorb_rows_phased::<HAS_ALPHA, false>(
+                row_ptr,
+                ptr::null_mut(),
+                th,
+                stride,
+                row_bytes,
+                first_word_le,
+                first_pair_le,
+                &mut state,
+                still_solid,
+                still_opaque,
+            )
+        };
+        TileHashResult {
+            hash: state.finalize(16u64 + (row_bytes as u64) * (th as u64)),
+            meta: RectScanMeta {
+                solid_px: solid.then(|| first_word.to_ne_bytes()),
+                all_opaque,
+            },
+        }
     }
 
     /// # Safety
@@ -1856,49 +3836,90 @@ mod portable {
         stride: usize,
         rect: TileRect,
         copy_from_ry: usize,
-    ) -> TileHash {
+    ) -> TileHashResult {
         let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
         let mut state = Sip128State::new(key);
         state.absorb_u64(meta_lo);
         state.absorb_u64(meta_hi);
-        let row_bytes = rect.w as usize * 4;
+        let tw = rect.w as usize;
         let th = rect.h as usize;
-        if th > 0 && row_bytes > 0 {
-            let x_bytes = rect.x as usize * 4;
-            let y0 = rect.y as usize;
-            let base_off = y0 * stride + x_bytes;
-
-            // SAFETY: Caller guarantees `shadow_base` rows `0..copy_from_ry`
-            // are initialized and readable for `row_bytes`.
-            let mut sh_ptr = unsafe { shadow_base.add(base_off) };
-            for _ in 0..copy_from_ry {
-                // SAFETY: `sh_ptr` is readable for `row_bytes`.
-                unsafe {
-                    absorb_row::<HAS_ALPHA, false>(
-                        sh_ptr.cast_const(),
-                        ptr::null_mut(),
-                        row_bytes,
-                        &mut state,
-                    );
-                }
-                sh_ptr = sh_ptr.wrapping_add(stride);
-            }
-
-            if copy_from_ry < th {
-                // SAFETY: Caller validated `src_base` bounds and exclusive
-                // `shadow_base` write access for rows `copy_from_ry..th`.
-                let mut src_ptr = unsafe { src_base.add(base_off + copy_from_ry * stride) };
-                for _ in copy_from_ry..th {
-                    // SAFETY: `src_ptr` readable and `sh_ptr` writable for `row_bytes`, disjoint.
-                    unsafe {
-                        absorb_row::<HAS_ALPHA, true>(src_ptr, sh_ptr, row_bytes, &mut state);
-                    }
-                    src_ptr = src_ptr.wrapping_add(stride);
-                    sh_ptr = sh_ptr.wrapping_add(stride);
-                }
-            }
+        let row_bytes = tw * 4;
+        if th == 0 || row_bytes == 0 {
+            return TileHashResult {
+                hash: state.finalize(16),
+                meta: RectScanMeta::EMPTY,
+            };
         }
-        state.finalize(16u64 + (row_bytes as u64) * (th as u64))
+        let x_bytes = rect.x as usize * 4;
+        let y0 = rect.y as usize;
+        let base_off = y0 * stride + x_bytes;
+
+        // SAFETY: Caller guarantees `shadow_base` rows `0..copy_from_ry` are
+        // initialized and readable, and `src_base` rows `copy_from_ry..th` are
+        // readable and `shadow_base` exclusively writable, with `th > 0 && tw > 0`.
+        let (src_ptr_base, sh_ptr) = unsafe { (src_base.add(base_off), shadow_base.add(base_off)) };
+        let read_probe = |ry: usize, rx: usize| -> u32 {
+            let off = ry * stride + rx * 4;
+            // SAFETY: `(rx, ry)` is within `(0..tw, 0..th)`, readable from `sh_ptr`
+            // for `ry < copy_from_ry` and from `src_ptr_base` otherwise.
+            unsafe {
+                let p = if ry < copy_from_ry {
+                    sh_ptr.cast_const().add(off)
+                } else {
+                    src_ptr_base.add(off)
+                };
+                u32::from_ne_bytes(p.cast::<[u8; 4]>().read())
+            }
+        };
+        let first_raw = read_probe(0, 0);
+        let mid_raw = read_probe(th >> 1, tw >> 1);
+        let (first_word, mut still_solid, mut still_opaque) =
+            probe_three_pixels::<HAS_ALPHA>(first_raw, mid_raw, || read_probe(th - 1, tw - 1));
+        let first_word_le = u32::from_le_bytes(first_word.to_ne_bytes());
+        let first_pair_le = dup_u32_to_u64(first_word_le);
+
+        if copy_from_ry > 0 {
+            // SAFETY: `sh_ptr` is initialized and readable for `copy_from_ry` rows.
+            (still_solid, still_opaque) = unsafe {
+                absorb_rows_phased::<HAS_ALPHA, false>(
+                    sh_ptr.cast_const(),
+                    ptr::null_mut(),
+                    copy_from_ry,
+                    stride,
+                    row_bytes,
+                    first_word_le,
+                    first_pair_le,
+                    &mut state,
+                    still_solid,
+                    still_opaque,
+                )
+            };
+        }
+        if copy_from_ry < th {
+            // SAFETY: Caller validated `src_base` bounds and exclusive
+            // `shadow_base` write access for rows `copy_from_ry..th`.
+            (still_solid, still_opaque) = unsafe {
+                absorb_rows_phased::<HAS_ALPHA, true>(
+                    src_ptr_base.add(copy_from_ry * stride),
+                    sh_ptr.add(copy_from_ry * stride),
+                    th - copy_from_ry,
+                    stride,
+                    row_bytes,
+                    first_word_le,
+                    first_pair_le,
+                    &mut state,
+                    still_solid,
+                    still_opaque,
+                )
+            };
+        }
+        TileHashResult {
+            hash: state.finalize(16u64 + (row_bytes as u64) * (th as u64)),
+            meta: RectScanMeta {
+                solid_px: still_solid.then(|| first_word.to_ne_bytes()),
+                all_opaque: still_opaque,
+            },
+        }
     }
 
     pub(super) fn combine_quad_hashes(
@@ -1952,9 +3973,10 @@ mod portable {
     }
 }
 
-/// Computes the keyed 128-bit digest of `rect` inside `shadow_base` (row stride
-/// `stride` bytes), normalizing byte 3 (`X`) to `0xFF` in-register when
-/// `!HAS_ALPHA` so arbitrary `Xrgb8888` padding never causes false misses.
+/// Computes the keyed 128-bit digest and in-register pixel scan metadata of
+/// `rect` inside `shadow_base` (row stride `stride` bytes), normalizing byte 3
+/// (`X`) to `0xFF` in-register when `!HAS_ALPHA` so arbitrary `Xrgb8888`
+/// padding never causes false misses.
 ///
 /// # Safety
 /// If `rect.w > 0 && rect.h > 0`, `shadow_base` must be readable via raw loads
@@ -1969,7 +3991,7 @@ pub unsafe fn hash_rect_from_shadow<const HAS_ALPHA: bool>(
     shadow_base: *const u8,
     stride: usize,
     rect: TileRect,
-) -> TileHash {
+) -> TileHashResult {
     #[cfg(target_arch = "x86_64")]
     match x86_detect::detect_tier() {
         x86_detect::TIER_VAES256 => {
@@ -1996,10 +4018,12 @@ pub unsafe fn hash_rect_from_shadow<const HAS_ALPHA: bool>(
 /// Copies `rect` from `src` (`wl_shm` via [`BufferPointer`]) into `shadow_base`
 /// for rows `[copy_from_ry..rect.h)` in a single load pass (reading initialized
 /// `shadow_base` rows for `[0..copy_from_ry)`) and returns its keyed 128-bit
-/// digest directly from registers without any intermediate buffer.
+/// digest plus in-register [`RectScanMeta`] directly from registers without any
+/// intermediate buffer.
 ///
 /// Stores exact raw bytes from `src` into `shadow_base`, while masking byte 3
-/// (`X`) to `0xFF` in-register for the digest when `!HAS_ALPHA`.
+/// (`X`) to `0xFF` in-register for the digest and scan metadata when
+/// `!HAS_ALPHA`.
 ///
 /// # Safety
 /// `shadow_base` must be exclusively writable for `rect` across
@@ -2016,12 +4040,12 @@ pub unsafe fn copy_and_hash_rect_to_shadow<const HAS_ALPHA: bool>(
     stride: usize,
     rect: TileRect,
     copy_from_ry: usize,
-) -> TileHash {
+) -> TileHashResult {
     let x0 = rect.x as usize;
     let y0 = rect.y as usize;
     let tw = rect.w as usize;
     let th = rect.h as usize;
-    let row_bytes = tw.checked_mul(4).expect("tile rect row_bytes overflow");
+    let row_bytes = tw.checked_mul(4).expect("tile rect row_bytes overflow.");
     assert!(copy_from_ry <= th);
     if copy_from_ry == th {
         // SAFETY: All `th` rows are already finalized in `shadow_base`.
@@ -2033,13 +4057,13 @@ pub unsafe fn copy_and_hash_rect_to_shadow<const HAS_ALPHA: bool>(
         let x_end = x0
             .checked_add(tw)
             .and_then(|v| v.checked_mul(4))
-            .expect("tile rect x_end overflow");
-        assert!(x_end <= stride, "tile rect exceeds stride");
+            .expect("tile rect x_end overflow.");
+        assert!(x_end <= stride, "tile rect exceeds stride.");
         let last_end = y0
             .checked_add(th - 1)
             .and_then(|r| r.checked_mul(stride))
             .and_then(|base| base.checked_add(x_end))
-            .expect("tile rect src offset overflow");
+            .expect("tile rect src offset overflow.");
         assert!(last_end <= src.len());
     }
     #[cfg(target_arch = "x86_64")]
@@ -2102,28 +4126,29 @@ pub unsafe fn copy_and_hash_rect_to_shadow<const HAS_ALPHA: bool>(
     }
 }
 
-/// Computes the keyed 128-bit digest of `rect` read through [`BufferPointer`]
-/// via raw loads (never creating `&[u8]` over shared memory).
+/// Computes the keyed 128-bit digest and in-register pixel scan metadata of
+/// `rect` read through [`BufferPointer`] via raw loads (never creating `&[u8]`
+/// over shared memory).
 #[inline]
 pub fn hash_rect_from_ptr<const HAS_ALPHA: bool>(
     key: &TileHashKey,
     aos: BufferPointer<Vec4u8>,
     stride_px: usize,
     rect: TileRect,
-) -> TileHash {
+) -> TileHashResult {
     let x0 = rect.x as usize;
     let y0 = rect.y as usize;
     let tw = rect.w as usize;
     let th = rect.h as usize;
-    let stride = stride_px.checked_mul(4).expect("stride byte overflow");
+    let stride = stride_px.checked_mul(4).expect("stride byte overflow.");
     if th > 0 && tw > 0 {
-        let x_end_px = x0.checked_add(tw).expect("tile rect x_end overflow");
-        assert!(x_end_px <= stride_px, "tile rect exceeds stride");
+        let x_end_px = x0.checked_add(tw).expect("tile rect x_end overflow.");
+        assert!(x_end_px <= stride_px, "tile rect exceeds stride.");
         let last_end = y0
             .checked_add(th - 1)
             .and_then(|r| r.checked_mul(stride_px))
             .and_then(|base| base.checked_add(x_end_px))
-            .expect("tile rect pixel offset overflow");
+            .expect("tile rect pixel offset overflow.");
         assert!(last_end <= aos.len());
     }
     // SAFETY: `aos` bounds validated above for `rect` at byte stride `stride`

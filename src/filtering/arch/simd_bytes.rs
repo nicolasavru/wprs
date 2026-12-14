@@ -21,6 +21,7 @@
 use std::mem::MaybeUninit;
 
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
 use crate::vec4u8::Vec4u8;
 
 /// Lane-agnostic fixed-width byte vector implemented by `Avx512Bytes` (64 B),
@@ -83,6 +84,20 @@ pub(super) unsafe trait SimdBytes: Copy {
     /// Caller must run under the implementor's required target features.
     unsafe fn xor(self, rhs: Self) -> Self;
 
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn or(self, rhs: Self) -> Self;
+
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn and(self, rhs: Self) -> Self;
+
+    /// Computes `(!self) & rhs`.
+    ///
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn andnot(self, rhs: Self) -> Self;
+
     /// Prepends `prev[Self::BYTES - 1]` into lane 0 and shifts `self` up by 1
     /// byte (`out[0] = prev[BYTES - 1]`, `out[k] = self[k - 1]`).
     ///
@@ -96,6 +111,12 @@ pub(super) unsafe trait SimdBytes: Copy {
     /// # Safety
     /// Caller must run under the implementor's required target features.
     unsafe fn all_eq(self, other: Self) -> bool;
+
+    /// Returns `true` iff any bit in `self` is non-zero.
+    ///
+    /// # Safety
+    /// Caller must run under the implementor's required target features.
+    unsafe fn any_nonzero(self) -> bool;
 
     /// Returns `true` iff any 4-byte pixel lane in `self` is non-zero
     /// (ignoring byte 3 when `!HAS_ALPHA`).
@@ -373,12 +394,74 @@ pub(super) unsafe fn diff_and_update_row<V: SimdBytes, const HAS_ALPHA: bool>(
     (first != usize::MAX).then_some((first, last_end))
 }
 
+/// Copies `n_px` 4-byte pixels from `src` into `dst` while checking in-register
+/// whether every canonical pixel equals `first_word` and (when `HAS_ALPHA`)
+/// whether every alpha byte equals `0xFF`.
+///
+/// # Safety
+/// Caller must run under `V`'s required target features and guarantee
+/// non-overlapping `src` (readable) and `dst` (writable) for `n_px * 4` bytes.
+#[inline(always)]
+pub(super) unsafe fn copy_and_scan_row<V: SimdBytes, const HAS_ALPHA: bool>(
+    src: *const u8,
+    dst: *mut u8,
+    n_px: usize,
+    first_word: u32,
+) -> (bool, bool) {
+    let lim = n_px & !(V::PIXELS - 1);
+    // SAFETY: Caller runs under `V`'s required target features and guarantees
+    // non-overlapping `src` (readable) and `dst` (writable) for `n_px * 4` bytes.
+    unsafe {
+        let alpha_mask = V::splat_u32(XRGB_ALPHA_MASK_U32);
+        let first_vec = V::splat_u32(first_word);
+        let mut dacc = V::zero();
+        let mut aand = V::splat_u8(0xFF);
+        let mut i = 0usize;
+        while i < lim {
+            let off = i * 4;
+            let r = V::loadu(src.add(off));
+            r.storeu(dst.add(off));
+            let m = if HAS_ALPHA { r } else { r.or(alpha_mask) };
+            dacc = dacc.or(m.xor(first_vec));
+            if HAS_ALPHA {
+                aand = aand.and(m);
+            }
+            i += V::PIXELS;
+        }
+        let mut tail_diff = 0u32;
+        let mut tail_alpha = u32::MAX;
+        for j in lim..n_px {
+            let off = j * 4;
+            let raw = src.add(off).cast::<u32>().read_unaligned();
+            dst.add(off).cast::<u32>().write_unaligned(raw);
+            let canon = if HAS_ALPHA {
+                raw
+            } else {
+                raw | XRGB_ALPHA_MASK_U32
+            };
+            tail_diff |= canon ^ first_word;
+            if HAS_ALPHA {
+                tail_alpha &= canon;
+            }
+        }
+        let solid = tail_diff == 0 && !dacc.any_nonzero();
+        let opaque = !HAS_ALPHA
+            || ((tail_alpha & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32
+                && !aand.andnot(alpha_mask).any_nonzero());
+        (solid, opaque)
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86_avx512 {
     use std::arch::x86_64::__m512i;
     use std::arch::x86_64::_mm512_add_epi8;
+    use std::arch::x86_64::_mm512_and_si512;
+    use std::arch::x86_64::_mm512_andnot_si512;
     use std::arch::x86_64::_mm512_cmpeq_epi8_mask;
+    use std::arch::x86_64::_mm512_cmpneq_epi8_mask;
     use std::arch::x86_64::_mm512_loadu_si512;
+    use std::arch::x86_64::_mm512_or_si512;
     use std::arch::x86_64::_mm512_permutex2var_epi8;
     use std::arch::x86_64::_mm512_set1_epi8;
     use std::arch::x86_64::_mm512_set1_epi32;
@@ -471,6 +554,24 @@ mod x86_avx512 {
 
         #[inline]
         #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn or(self, rhs: Self) -> Self {
+            Self(_mm512_or_si512(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn and(self, rhs: Self) -> Self {
+            Self(_mm512_and_si512(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn andnot(self, rhs: Self) -> Self {
+            Self(_mm512_andnot_si512(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
         unsafe fn shift_in_last_byte(self, prev: Self) -> Self {
             let idx: __m512i = bytemuck::cast(SHIFT_LEFT1_IDX);
             Self(_mm512_permutex2var_epi8(prev.0, idx, self.0))
@@ -480,6 +581,12 @@ mod x86_avx512 {
         #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
         unsafe fn all_eq(self, other: Self) -> bool {
             _mm512_cmpeq_epi8_mask(self.0, other.0) == u64::MAX
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+        unsafe fn any_nonzero(self) -> bool {
+            _mm512_cmpneq_epi8_mask(self.0, _mm512_setzero_si512()) != 0
         }
 
         #[inline]
@@ -522,10 +629,12 @@ mod x86_avx2 {
     use std::arch::x86_64::_mm256_add_epi8;
     use std::arch::x86_64::_mm256_alignr_epi8;
     use std::arch::x86_64::_mm256_and_si256;
+    use std::arch::x86_64::_mm256_andnot_si256;
     use std::arch::x86_64::_mm256_castsi256_ps;
     use std::arch::x86_64::_mm256_cmpeq_epi32;
     use std::arch::x86_64::_mm256_loadu_si256;
     use std::arch::x86_64::_mm256_movemask_ps;
+    use std::arch::x86_64::_mm256_or_si256;
     use std::arch::x86_64::_mm256_permute2x128_si256;
     use std::arch::x86_64::_mm256_set1_epi8;
     use std::arch::x86_64::_mm256_set1_epi32;
@@ -607,6 +716,24 @@ mod x86_avx2 {
 
         #[inline]
         #[target_feature(enable = "avx2")]
+        unsafe fn or(self, rhs: Self) -> Self {
+            Self(_mm256_or_si256(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn and(self, rhs: Self) -> Self {
+            Self(_mm256_and_si256(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn andnot(self, rhs: Self) -> Self {
+            Self(_mm256_andnot_si256(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
         unsafe fn shift_in_last_byte(self, prev: Self) -> Self {
             let prev_lane = _mm256_permute2x128_si256::<0x21>(prev.0, self.0);
             Self(_mm256_alignr_epi8::<15>(self.0, prev_lane))
@@ -617,6 +744,12 @@ mod x86_avx2 {
         unsafe fn all_eq(self, other: Self) -> bool {
             let diff = _mm256_xor_si256(self.0, other.0);
             _mm256_testz_si256(diff, diff) != 0
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn any_nonzero(self) -> bool {
+            _mm256_testz_si256(self.0, self.0) == 0
         }
 
         #[inline]
@@ -671,12 +804,14 @@ mod x86_ssse3 {
     use std::arch::x86_64::_mm_add_epi8;
     use std::arch::x86_64::_mm_alignr_epi8;
     use std::arch::x86_64::_mm_and_si128;
+    use std::arch::x86_64::_mm_andnot_si128;
     use std::arch::x86_64::_mm_castsi128_ps;
     use std::arch::x86_64::_mm_cmpeq_epi8;
     use std::arch::x86_64::_mm_cmpeq_epi32;
     use std::arch::x86_64::_mm_loadu_si128;
     use std::arch::x86_64::_mm_movemask_epi8;
     use std::arch::x86_64::_mm_movemask_ps;
+    use std::arch::x86_64::_mm_or_si128;
     use std::arch::x86_64::_mm_set1_epi8;
     use std::arch::x86_64::_mm_set1_epi32;
     use std::arch::x86_64::_mm_setzero_si128;
@@ -756,6 +891,24 @@ mod x86_ssse3 {
 
         #[inline]
         #[target_feature(enable = "ssse3")]
+        unsafe fn or(self, rhs: Self) -> Self {
+            Self(_mm_or_si128(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn and(self, rhs: Self) -> Self {
+            Self(_mm_and_si128(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn andnot(self, rhs: Self) -> Self {
+            Self(_mm_andnot_si128(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
         unsafe fn shift_in_last_byte(self, prev: Self) -> Self {
             Self(_mm_alignr_epi8::<15>(self.0, prev.0))
         }
@@ -764,6 +917,12 @@ mod x86_ssse3 {
         #[target_feature(enable = "ssse3")]
         unsafe fn all_eq(self, other: Self) -> bool {
             _mm_movemask_epi8(_mm_cmpeq_epi8(self.0, other.0)) == 0xFFFF
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn any_nonzero(self) -> bool {
+            _mm_movemask_epi8(_mm_cmpeq_epi8(self.0, _mm_setzero_si128())) != 0xFFFF
         }
 
         #[inline]
@@ -818,6 +977,7 @@ mod aarch64_neon {
     use std::arch::aarch64::vaddvq_u32;
     use std::arch::aarch64::vandq_u8;
     use std::arch::aarch64::vandq_u32;
+    use std::arch::aarch64::vbicq_u8;
     use std::arch::aarch64::vdupq_n_u8;
     use std::arch::aarch64::vdupq_n_u32;
     use std::arch::aarch64::veorq_u8;
@@ -825,6 +985,7 @@ mod aarch64_neon {
     use std::arch::aarch64::vld1q_u8;
     use std::arch::aarch64::vmaxvq_u8;
     use std::arch::aarch64::vmaxvq_u32;
+    use std::arch::aarch64::vorrq_u8;
     use std::arch::aarch64::vreinterpretq_u8_u32;
     use std::arch::aarch64::vreinterpretq_u32_u8;
     use std::arch::aarch64::vst1q_u8;
@@ -902,6 +1063,25 @@ mod aarch64_neon {
 
         #[inline]
         #[target_feature(enable = "neon")]
+        unsafe fn or(self, rhs: Self) -> Self {
+            Self(vorrq_u8(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "neon")]
+        unsafe fn and(self, rhs: Self) -> Self {
+            Self(vandq_u8(self.0, rhs.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "neon")]
+        unsafe fn andnot(self, rhs: Self) -> Self {
+            // `vbicq_u8(a, b)` computes `a & !b`.
+            Self(vbicq_u8(rhs.0, self.0))
+        }
+
+        #[inline]
+        #[target_feature(enable = "neon")]
         unsafe fn shift_in_last_byte(self, prev: Self) -> Self {
             Self(vextq_u8::<15>(prev.0, self.0))
         }
@@ -910,6 +1090,12 @@ mod aarch64_neon {
         #[target_feature(enable = "neon")]
         unsafe fn all_eq(self, other: Self) -> bool {
             vmaxvq_u8(veorq_u8(self.0, other.0)) == 0
+        }
+
+        #[inline]
+        #[target_feature(enable = "neon")]
+        unsafe fn any_nonzero(self) -> bool {
+            vmaxvq_u8(self.0) != 0
         }
 
         #[inline]
