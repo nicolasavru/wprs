@@ -35,9 +35,11 @@
 //!   for `<= 256` unique colors,
 //! - [`crate::serialization::framing::LeafPayload::AosZstd`] using fused 3-byte
 //!   `SubGreen(B-G, G, R-G)` AoS, per-row adaptive `{None, Sub, Up, SubUp}`
-//!   prediction (2 bits/row), a single Zstd level-1 (`MinMatch(7)`) stream, and
-//!   an optional separate alpha plane omitted completely on `Xrgb8888` and
-//!   opaque `Argb8888` tiles,
+//!   prediction (2 bits/row), a single Zstd stream (specialized to level `-2`
+//!   with Huffman literals and `MinMatch(7)` at the default compression level
+//!   `1`, or literal-only 4-way Huffman Zstd framing for smooth photographic
+//!   tiles), and an optional separate alpha plane omitted completely on
+//!   `Xrgb8888` and opaque `Argb8888` tiles,
 //! - [`crate::serialization::framing::LeafPayload::Jpeg`] (opt-in hybrid mode
 //!   only, for non-`TextSafe` photographic regions `>= 16x16`), with lossless
 //!   separate alpha on translucent `Argb8888` tiles.
