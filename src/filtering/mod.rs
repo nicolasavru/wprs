@@ -83,7 +83,9 @@ pub use scroll::apply_copy_rects_in_place_parallel;
 pub use scroll::copy_frame_region_parallel;
 pub use scroll::detect_copy_rects;
 pub use scroll::detect_copy_rects_with_hints;
+pub use tile_cache::ClientTileCache;
 pub use tile_cache::ServerTileCache;
+pub use view::TileViewMut;
 
 use crate::buffer_pointer::BufferPointer;
 use crate::vec4u8::Vec4u8;
