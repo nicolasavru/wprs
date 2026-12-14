@@ -30,6 +30,7 @@ use static_assertions::const_assert_eq;
 
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::scroll::STRIP_W;
+use crate::serialization::framing::TileRect;
 use crate::vec4u8::Vec4u8;
 
 /// Lifetime-tied read-only pointer handle shareable across worker threads.
@@ -561,6 +562,28 @@ impl<'a, T: 'a + Copy> ImagePointer<'a, T> {
         // SAFETY: `y < self.height` and `x + STRIP_W <= self.width` with the
         // constructor invariant guarantee `y * self.stride + x + STRIP_W <= self.buf.len()`.
         unsafe { self.buf.ptr().add(y * self.stride + x) }
+    }
+
+    /// Verifies that `rect` lies inside `self` without `usize` overflow and
+    /// returns its pixel count (`rect.w as usize * rect.h as usize`).
+    ///
+    /// # Panics
+    /// Panics if `rect.x + rect.w > self.width`, `rect.y + rect.h > self.height`,
+    /// or `rect.w * rect.h` overflows `usize`.
+    #[inline]
+    pub(crate) fn assert_rect_in_bounds(self, rect: TileRect) -> usize {
+        let x0 = rect.x as usize;
+        let y0 = rect.y as usize;
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let x_end = x0.checked_add(tw).expect("ImagePointer rect x overflow.");
+        let y_end = y0.checked_add(th).expect("ImagePointer rect y overflow.");
+        assert!(
+            x_end <= self.width && y_end <= self.height,
+            "ImagePointer rect out of bounds."
+        );
+        tw.checked_mul(th)
+            .expect("ImagePointer rect area overflow.")
     }
 
     /// Reads element `(x, y)` by value without creating a Rust reference into

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::num::NonZeroUsize;
+use std::sync::Mutex;
+
 use proptest::prelude::*;
 use rkyv::util::AlignedVec;
 
@@ -29,11 +32,21 @@ use crate::filtering::ValidatedTileStream;
 use crate::filtering::arch;
 use crate::filtering::decompress_and_unfilter;
 use crate::filtering::decompress_and_unfilter_streaming;
+use crate::filtering::encode::MIN_JPEG_DIM;
+use crate::filtering::encode::encode_jpeg_leaf;
 use crate::filtering::encode::filter_and_compress_full_streaming_with_tier;
 use crate::filtering::encode::filter_and_compress_incremental_streaming_with_tier;
+use crate::filtering::encode::filter_aos_zstd_leaf;
+use crate::filtering::encode::filter_hybrid_tile;
+use crate::filtering::encode::filter_lossless_leaf;
+use crate::filtering::encode::try_encode_palette_leaf;
 use crate::filtering::filter_and_compress;
 use crate::filtering::filter_and_compress_full_streaming;
 use crate::filtering::filter_and_compress_incremental_streaming;
+use crate::filtering::phase_a::tile_quadrants;
+use crate::filtering::tile_cache::TileEncodeMeta;
+use crate::filtering::tile_hash::RectScanMeta;
+use crate::filtering::view::ImagePointer;
 use crate::serialization::ClientId;
 use crate::serialization::framing::AlphaChannel;
 use crate::serialization::framing::CompressedTile;
@@ -43,13 +56,19 @@ use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::RowBand;
+use crate::serialization::framing::SUBTILE_H;
+use crate::serialization::framing::SUBTILE_W;
 use crate::serialization::framing::StreamingCompressedTiles;
+use crate::serialization::framing::SubTile;
 use crate::serialization::framing::TilePayload;
 use crate::serialization::framing::TileRect;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::sharding_compression::CompressorWorkerState;
+use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::ShardingDecompressor;
+use crate::vec4u8::Vec4u8;
 
 #[test]
 #[cfg_attr(miri, ignore)]
@@ -1211,4 +1230,411 @@ fn test_tight_bbox_crop_odd_shapes_alpha_hybrid_and_cross_tier_parity() {
             }
         }
     });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
+    // Exact oracle for RGB `is_text_safe` matching the reference two-pass
+    // hybrid classifier (`<= 256` unique RGB colors OR `>= 35%` dominant RGB).
+    fn ref_is_text_safe(frame: &[u8], stride_px: usize, rect: TileRect) -> bool {
+        let mut counts = std::collections::HashMap::<u32, usize>::new();
+        let n_px = rect.w as usize * rect.h as usize;
+        for ry in 0..rect.h as usize {
+            for rx in 0..rect.w as usize {
+                let off = ((rect.y as usize + ry) * stride_px + rect.x as usize + rx) * 4;
+                let rgb = u32::from_le_bytes([frame[off], frame[off + 1], frame[off + 2], 0xFF]);
+                *counts.entry(rgb).or_insert(0) += 1;
+            }
+        }
+        if counts.len() <= 256 {
+            return true;
+        }
+        counts.values().copied().max().unwrap_or(0) * 100 >= n_px * 35
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ref_filter_hybrid_tile<const HAS_ALPHA: bool>(
+        tier: arch::Tier,
+        frame: &[u8],
+        img: ImagePointer<'_, Vec4u8>,
+        stride_px: usize,
+        rect: TileRect,
+        quality: u8,
+        subsamp: JpegSubsamp,
+        meta: &TileEncodeMeta,
+        state: &mut CompressorWorkerState,
+    ) -> TilePayload {
+        if let Some(px) = meta.tile.solid_px {
+            return TilePayload::Leaf(LeafPayload::Solid(px));
+        }
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        if tw < MIN_JPEG_DIM || th < MIN_JPEG_DIM {
+            return TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
+                tier, img, rect, meta.tile, state,
+            ));
+        }
+        if let Some(leaf) =
+            try_encode_palette_leaf::<HAS_ALPHA>(img, rect, meta.tile.all_opaque, state)
+        {
+            return TilePayload::Leaf(leaf);
+        }
+        if tw <= SUBTILE_W && th <= SUBTILE_H {
+            return TilePayload::Leaf(if ref_is_text_safe(frame, stride_px, rect) {
+                if HAS_ALPHA && !meta.tile.all_opaque {
+                    filter_aos_zstd_leaf::<true>(tier, img, rect, state)
+                } else {
+                    filter_aos_zstd_leaf::<false>(tier, img, rect, state)
+                }
+            } else if HAS_ALPHA && !meta.tile.all_opaque {
+                encode_jpeg_leaf::<true>(tier, img, rect, quality, subsamp, state)
+            } else {
+                encode_jpeg_leaf::<false>(tier, img, rect, quality, subsamp, state)
+            });
+        }
+        let (quads, n_quads) = tile_quadrants(rect);
+        let mut safe = [false; 4];
+        let mut text_safe_count = 0usize;
+        for q in 0..n_quads {
+            safe[q] =
+                meta.quads[q].solid_px.is_some() || ref_is_text_safe(frame, stride_px, quads[q]);
+            text_safe_count += usize::from(safe[q]);
+        }
+        if text_safe_count == n_quads {
+            TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
+                filter_aos_zstd_leaf::<true>(tier, img, rect, state)
+            } else {
+                filter_aos_zstd_leaf::<false>(tier, img, rect, state)
+            })
+        } else if text_safe_count == 0 {
+            TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
+                encode_jpeg_leaf::<true>(tier, img, rect, quality, subsamp, state)
+            } else {
+                encode_jpeg_leaf::<false>(tier, img, rect, quality, subsamp, state)
+            })
+        } else {
+            let mut sub_tiles = Vec::with_capacity(n_quads);
+            for q in 0..n_quads {
+                let qrect = quads[q];
+                let qmeta = meta.quads[q];
+                let payload = if let Some(px) = qmeta.solid_px {
+                    LeafPayload::Solid(px)
+                } else if safe[q] {
+                    filter_lossless_leaf::<HAS_ALPHA>(tier, img, qrect, qmeta, state)
+                } else if (qrect.w as usize) < MIN_JPEG_DIM || (qrect.h as usize) < MIN_JPEG_DIM {
+                    if HAS_ALPHA && !qmeta.all_opaque {
+                        filter_aos_zstd_leaf::<true>(tier, img, qrect, state)
+                    } else {
+                        filter_aos_zstd_leaf::<false>(tier, img, qrect, state)
+                    }
+                } else if HAS_ALPHA && !qmeta.all_opaque {
+                    encode_jpeg_leaf::<true>(tier, img, qrect, quality, subsamp, state)
+                } else {
+                    encode_jpeg_leaf::<false>(tier, img, qrect, quality, subsamp, state)
+                };
+                sub_tiles.push(SubTile {
+                    rect: qrect,
+                    payload,
+                });
+            }
+            TilePayload::Split(sub_tiles)
+        }
+    }
+
+    fn scan_meta<const HAS_ALPHA: bool>(
+        frame: &[u8],
+        stride_px: usize,
+        rect: TileRect,
+    ) -> RectScanMeta {
+        let mut first = None;
+        let mut solid = true;
+        let mut all_opaque = true;
+        for ry in 0..rect.h as usize {
+            for rx in 0..rect.w as usize {
+                let off = ((rect.y as usize + ry) * stride_px + rect.x as usize + rx) * 4;
+                let mut px = [frame[off], frame[off + 1], frame[off + 2], frame[off + 3]];
+                if !HAS_ALPHA {
+                    px[3] = 0xFF;
+                } else if px[3] != 0xFF {
+                    all_opaque = false;
+                }
+                match first {
+                    None => first = Some(px),
+                    Some(f) if f != px => solid = false,
+                    _ => {},
+                }
+            }
+        }
+        RectScanMeta {
+            solid_px: if solid { first } else { None },
+            all_opaque,
+        }
+    }
+
+    fn build_tile_meta<const HAS_ALPHA: bool>(
+        frame: &[u8],
+        stride_px: usize,
+        rect: TileRect,
+    ) -> TileEncodeMeta {
+        let tile = scan_meta::<HAS_ALPHA>(frame, stride_px, rect);
+        let mut quads = [RectScanMeta::UNKNOWN; 4];
+        if rect.w as usize > SUBTILE_W || rect.h as usize > SUBTILE_H {
+            let (qs, nq) = tile_quadrants(rect);
+            for q in 0..nq {
+                quads[q] = scan_meta::<HAS_ALPHA>(frame, stride_px, qs[q]);
+            }
+        }
+        TileEncodeMeta { tile, quads }
+    }
+
+    fn fill_solid(buf: &mut [u8], stride: usize, r: TileRect, px: [u8; 4]) {
+        for ry in 0..r.h as usize {
+            for rx in 0..r.w as usize {
+                let off = ((r.y as usize + ry) * stride + r.x as usize + rx) * 4;
+                buf[off..off + 4].copy_from_slice(&px);
+            }
+        }
+    }
+
+    fn fill_n_colors(
+        buf: &mut [u8],
+        stride: usize,
+        r: TileRect,
+        n_colors: usize,
+        salt: usize,
+        alpha_fn: impl Fn(usize) -> u8,
+    ) {
+        for ry in 0..r.h as usize {
+            for rx in 0..r.w as usize {
+                let i = ry * r.w as usize + rx;
+                let c = (i % n_colors) + salt;
+                let off = ((r.y as usize + ry) * stride + r.x as usize + rx) * 4;
+                buf[off] = (c & 0xFF) as u8;
+                buf[off + 1] = ((c >> 8) & 0xFF) as u8;
+                buf[off + 2] = ((c * 37) & 0xFF) as u8;
+                buf[off + 3] = alpha_fn(i);
+            }
+        }
+    }
+
+    fn fill_dominant_bg(
+        buf: &mut [u8],
+        stride: usize,
+        r: TileRect,
+        dom_count: usize,
+        late: bool,
+        alpha_fn: impl Fn(usize) -> u8,
+    ) {
+        let n = r.w as usize * r.h as usize;
+        for ry in 0..r.h as usize {
+            for rx in 0..r.w as usize {
+                let i = ry * r.w as usize + rx;
+                let is_dom = if late {
+                    i >= n - dom_count
+                } else {
+                    i < dom_count
+                };
+                let off = ((r.y as usize + ry) * stride + r.x as usize + rx) * 4;
+                if is_dom {
+                    buf[off] = 240;
+                    buf[off + 1] = 242;
+                    buf[off + 2] = 245;
+                } else {
+                    let u = i + 500;
+                    buf[off] = (u & 0xFF) as u8;
+                    buf[off + 1] = ((u >> 8) & 0xFF) as u8;
+                    buf[off + 2] = ((u.wrapping_mul(13)) & 0xFF) as u8;
+                }
+                buf[off + 3] = alpha_fn(i);
+            }
+        }
+    }
+
+    let tr = |x, y, w, h| TileRect { x, y, w, h };
+    let tier = arch::Tier::detect();
+    let stride = 300usize;
+    let canvas_h = 280usize;
+    let mut comp_got = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+    let mut comp_ref = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+
+    let mut check_case = |label: &str, buf: &[u8], rect: TileRect| {
+        let ptr = buf.as_ptr().cast::<Vec4u8>();
+        let aos = unsafe { BufferPointer::new(&ptr, buf.len() / 4) };
+        let img = ImagePointer::new(aos, stride, canvas_h, stride);
+        let meta_xrgb = build_tile_meta::<false>(buf, stride, rect);
+        let meta_argb = build_tile_meta::<true>(buf, stride, rect);
+
+        for (m_tag, m_x, m_a) in [
+            ("known", meta_xrgb, meta_argb),
+            ("unknown", TileEncodeMeta::UNKNOWN, TileEncodeMeta::UNKNOWN),
+        ] {
+            let got_pair = Mutex::new(None);
+            comp_got.pool.execute(1, |st_got| {
+                let gx = filter_hybrid_tile::<false>(
+                    tier,
+                    img,
+                    rect,
+                    85,
+                    JpegSubsamp::Sub420,
+                    &m_x,
+                    st_got,
+                );
+                let ga = filter_hybrid_tile::<true>(
+                    tier,
+                    img,
+                    rect,
+                    85,
+                    JpegSubsamp::Sub420,
+                    &m_a,
+                    st_got,
+                );
+                *got_pair.lock().unwrap() = Some((gx, ga));
+            });
+            let ref_pair = Mutex::new(None);
+            comp_ref.pool.execute(1, |st_ref| {
+                let rx = ref_filter_hybrid_tile::<false>(
+                    tier,
+                    buf,
+                    img,
+                    stride,
+                    rect,
+                    85,
+                    JpegSubsamp::Sub420,
+                    &m_x,
+                    st_ref,
+                );
+                let ra = ref_filter_hybrid_tile::<true>(
+                    tier,
+                    buf,
+                    img,
+                    stride,
+                    rect,
+                    85,
+                    JpegSubsamp::Sub420,
+                    &m_a,
+                    st_ref,
+                );
+                *ref_pair.lock().unwrap() = Some((rx, ra));
+            });
+            let (got_x, got_a) = got_pair.into_inner().unwrap().unwrap();
+            let (ref_x, ref_a) = ref_pair.into_inner().unwrap().unwrap();
+            assert_eq!(got_x, ref_x, "Xrgb8888 mismatch on {label} ({m_tag})");
+            assert_eq!(got_a, ref_a, "Argb8888 mismatch on {label} ({m_tag})");
+        }
+    };
+
+    // 1. Non-splittable leaves (`<= 128x128`): Solid, 2/16/256 palette, 257 boundary,
+    //    DominantBg (below & above 35%, early & late, translucent RGB dominant), Photo, thin strip.
+    for rect in [
+        tr(8, 6, 128, 128),
+        tr(4, 4, 73, 51),
+        tr(0, 0, 16, 16),
+        tr(0, 0, 128, 8),
+    ] {
+        let n = rect.w as usize * rect.h as usize;
+        let thresh = (n * 35).div_ceil(100);
+        let mut buf = vec![0xAAu8; stride * canvas_h * 4];
+
+        fill_solid(&mut buf, stride, rect, [10, 20, 30, 0xFF]);
+        check_case("leaf_solid", &buf, rect);
+
+        for n_col in [2usize, 16, 256] {
+            fill_n_colors(&mut buf, stride, rect, n_col, 0, |i| {
+                0x80 + ((i * 7) & 0x7F) as u8
+            });
+            check_case("leaf_palette_var_alpha", &buf, rect);
+            fill_n_colors(&mut buf, stride, rect, n_col, 0, |_| 0xFF);
+            check_case("leaf_palette_opaque", &buf, rect);
+        }
+
+        if n >= 257 {
+            fill_n_colors(&mut buf, stride, rect, 257, 0, |_| 0xFF);
+            check_case("leaf_257_photo", &buf, rect);
+
+            fill_dominant_bg(&mut buf, stride, rect, thresh - 1, false, |_| 0xFF);
+            check_case("leaf_dom_below_early", &buf, rect);
+
+            fill_dominant_bg(&mut buf, stride, rect, thresh, false, |_| 0xFF);
+            check_case("leaf_dom_at_early", &buf, rect);
+
+            fill_dominant_bg(&mut buf, stride, rect, thresh, true, |_| 0xFF);
+            check_case("leaf_dom_at_late", &buf, rect);
+
+            fill_dominant_bg(&mut buf, stride, rect, thresh, true, |i| {
+                0x80 + (i & 0x3F) as u8
+            });
+            check_case("leaf_dom_at_late_translucent", &buf, rect);
+        }
+    }
+
+    // 2. Splittable `256x256` tiles:
+    let r256 = tr(12, 8, 256, 256);
+    let q0 = tr(12, 8, 128, 128);
+    let q1 = tr(140, 8, 128, 128);
+    let q2 = tr(12, 136, 128, 128);
+    let q3 = tr(140, 136, 128, 128);
+    let mut buf = vec![0x55u8; stride * canvas_h * 4];
+
+    // (a) Whole-tile <= 256 palette
+    fill_n_colors(&mut buf, stride, r256, 200, 0, |_| 0xFF);
+    check_case("split_whole_palette", &buf, r256);
+
+    // (b) All-Photo
+    fill_n_colors(&mut buf, stride, r256, 10_000, 0, |_| 0xFF);
+    check_case("split_all_photo", &buf, r256);
+
+    // (c1) All-TextSafe with `ovf_ry >= 128`
+    fill_n_colors(&mut buf, stride, q0, 100, 0, |_| 0xFF);
+    fill_n_colors(&mut buf, stride, q1, 100, 100, |_| 0xFF);
+    fill_n_colors(&mut buf, stride, q2, 100, 200, |_| 0xFF);
+    fill_n_colors(&mut buf, stride, q3, 100, 300, |_| 0xFF);
+    check_case("split_all_textsafe_ovf_ge_128", &buf, r256);
+
+    // (c2) All-TextSafe with `ovf_ry < 128`
+    let q_thresh = (128 * 128 * 35usize).div_ceil(100);
+    fill_dominant_bg(&mut buf, stride, q0, q_thresh + 200, false, |_| 0xFF);
+    fill_dominant_bg(&mut buf, stride, q1, q_thresh + 200, true, |_| 0xFF);
+    fill_dominant_bg(&mut buf, stride, q2, q_thresh + 200, false, |i| {
+        0x90 + (i & 0x1F) as u8
+    });
+    fill_n_colors(&mut buf, stride, q3, 12, 0, |_| 0xFF);
+    check_case("split_all_textsafe_ovf_lt_128_mixed_alpha", &buf, r256);
+
+    // (d1) Mixed Split with `ovf_ry < 128`
+    fill_solid(&mut buf, stride, q0, [11, 22, 33, 0xFF]);
+    fill_n_colors(&mut buf, stride, q1, 8000, 0, |_| 0xFF);
+    fill_n_colors(&mut buf, stride, q2, 64, 0, |i| 0xC0 + (i & 3) as u8);
+    fill_dominant_bg(&mut buf, stride, q3, q_thresh, true, |_| 0xFF);
+    check_case("split_mixed_ovf_lt_128", &buf, r256);
+
+    // (d2) Mixed Split with `ovf_ry >= 128`
+    fill_n_colors(&mut buf, stride, q0, 80, 0, |_| 0xFF);
+    fill_n_colors(&mut buf, stride, q1, 80, 80, |_| 0xFF);
+    fill_n_colors(&mut buf, stride, q2, 120, 400, |_| 0xFF);
+    fill_n_colors(&mut buf, stride, q3, 8000, 1000, |_| 0xFF);
+    check_case("split_mixed_ovf_ge_128", &buf, r256);
+
+    // (d3) Translucent mixed split where Q0 has <= 256 RGB colors but > 256 BGRA colors
+    fill_n_colors(&mut buf, stride, q0, 32, 0, |i| 0x80 + (i & 0x3F) as u8);
+    fill_n_colors(&mut buf, stride, q1, 16, 0, |_| 0xFF);
+    fill_n_colors(&mut buf, stride, q2, 8000, 0, |i| 0xA0 + (i & 0x1F) as u8);
+    fill_solid(&mut buf, stride, q3, [44, 55, 66, 0x80]);
+    check_case("split_mixed_translucent_rgb_vs_bgra", &buf, r256);
+
+    // 3. Splittable 2-quadrant edge tiles:
+    let rv = tr(10, 10, 100, 200);
+    fill_n_colors(&mut buf, stride, tr(10, 10, 100, 128), 32, 0, |_| 0xFF);
+    fill_n_colors(&mut buf, stride, tr(10, 138, 100, 72), 4000, 0, |_| 0xFF);
+    check_case("edge_vertical_2quad_ovf_ge_128", &buf, rv);
+
+    let rh = tr(10, 10, 200, 100);
+    fill_n_colors(&mut buf, stride, tr(10, 10, 128, 100), 16, 0, |_| 0xFF);
+    fill_n_colors(&mut buf, stride, tr(138, 10, 72, 100), 4000, 0, |_| 0xFF);
+    check_case("edge_horizontal_2quad", &buf, rh);
+
+    let re = tr(0, 0, 256, 136);
+    fill_n_colors(&mut buf, stride, tr(0, 0, 256, 128), 20, 0, |_| 0xFF);
+    fill_n_colors(&mut buf, stride, tr(0, 128, 256, 8), 2000, 0, |_| 0xFF);
+    check_case("edge_256x136_thin_bottom_photo", &buf, re);
 }
