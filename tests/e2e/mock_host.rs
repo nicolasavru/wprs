@@ -973,7 +973,7 @@ impl MockHostState {
                     Some(BufferAssignment::NewBuffer(new_buf)) => {
                         record.commit_count += 1;
                         self.buffer_commit_order.push(surface.id());
-                        let buffer_damage = attrs
+                        let buffer_damage: Vec<Rectangle<i32, BufferCoords>> = attrs
                             .damage
                             .drain(..)
                             .filter_map(|dmg| match dmg {
