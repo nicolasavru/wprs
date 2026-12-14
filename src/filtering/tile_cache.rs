@@ -978,6 +978,43 @@ impl SlotScans {
         unsafe { self.slots[slot_idx].get().write(scan) };
     }
 
+    /// Returns an immutable slice over a disjoint band of slots already
+    /// populated by the calling worker.
+    ///
+    /// # Safety
+    /// No other thread may concurrently write to `slot_base..slot_base + len`.
+    ///
+    /// # Panics
+    /// Panics if `slot_base + len > self.slots.len()`.
+    #[inline]
+    pub(crate) unsafe fn band(&self, slot_base: usize, len: usize) -> &[TileHashResult] {
+        let end = slot_base.checked_add(len).expect("SlotScans band overflow");
+        assert!(end <= self.slots.len(), "SlotScans band out of bounds");
+        // SAFETY: Bounds validated above, caller guarantees no concurrent
+        // writes to `slot_base..end`, and `UnsafeCell<TileHashResult>` is
+        // `#[repr(transparent)]` over `TileHashResult`.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.slots[slot_base..end].as_ptr().cast::<TileHashResult>(),
+                len,
+            )
+        }
+    }
+
+    /// Reads the scan stored at `slot_idx`.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive ownership of `slot_idx` (no concurrent writer).
+    ///
+    /// # Panics
+    /// Panics if `slot_idx >= self.slots.len()`.
+    #[inline]
+    pub(crate) unsafe fn read(&self, slot_idx: usize) -> TileHashResult {
+        assert!(slot_idx < self.slots.len(), "SlotScans index out of bounds");
+        // SAFETY: Bounds checked above; caller upholds exclusive ownership of `slot_idx`.
+        unsafe { self.slots[slot_idx].get().read() }
+    }
+
     #[inline]
     pub(crate) fn as_slice(&mut self) -> &[TileHashResult] {
         // SAFETY: `&mut self` guarantees exclusive access after workers join,

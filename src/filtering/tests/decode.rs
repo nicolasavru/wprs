@@ -285,7 +285,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
             compressor,
             drop,
         );
-        let mut shadow_dropped = Vec::new();
+        let mut shadow_dropped = crate::filtering::ShadowBuffer::new();
         filter_and_compress_full_streaming(
             bp_2,
             ClientId(1),
@@ -297,7 +297,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
             compressor,
             drop,
         );
-        assert_eq!(shadow_dropped, data_2);
+        assert_eq!(shadow_dropped.pixels(), data_2.as_slice());
 
         let mut two_tiles =
             filter_and_compress(bp_2, meta_2, CompressionMode::Lossless, compressor);

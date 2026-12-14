@@ -634,6 +634,50 @@ mod tests {
                 );
             }
 
+            #[cfg(not(all(
+                target_feature = "vaes",
+                target_feature = "avx2",
+                target_feature = "aes",
+            )))]
+            {
+                let avx2_screen_aes =
+                    bin.require_matching("arch::avx2::screen_and_diff_row_band_aes", 2, |f| {
+                        f.name.contains("arch::avx2::screen_and_diff_row_band_aes")
+                    });
+                for func in avx2_screen_aes {
+                    assert_no_stack_probes(func);
+                    assert_no_forbidden_calls(
+                        func,
+                        &["diff_and_update_row", "absorb_row", "bytemuck::"],
+                    );
+                    assert_no_legacy_movntdq(func);
+                    assert!(
+                        func.has_mnemonic("vaesenc"),
+                        "Expected VEX `vaesenc` in `{}`.",
+                        func.name,
+                    );
+                }
+            }
+
+            let avx2_screen_vaes =
+                bin.require_matching("arch::avx2::screen_and_diff_row_band_vaes256", 2, |f| {
+                    f.name
+                        .contains("arch::avx2::screen_and_diff_row_band_vaes256")
+                });
+            for func in avx2_screen_vaes {
+                assert_no_stack_probes(func);
+                assert_no_forbidden_calls(
+                    func,
+                    &["diff_and_update_row", "absorb_row", "bytemuck::"],
+                );
+                assert_no_legacy_movntdq(func);
+                assert!(
+                    func.has_register("%ymm") && func.has_mnemonic("vaesenc"),
+                    "Expected `%ymm` and `vaesenc` in `{}`.",
+                    func.name,
+                );
+            }
+
             // Under baseline AVX2 (`x86-64-v3`), `dispatch_unsafe_avx2::<DiffAndUpdateWorker>`
             // inlines into `phase_a::diff_and_update_worker`; under portable `x86-64`
             // it stays out-of-line. Verify whichever symbol holds the worker loop.
@@ -780,6 +824,48 @@ mod tests {
                     && func.has_register("%ymm")
                     && func.has_mnemonic("vaesenc"),
                 "Expected `%zmm`, `%ymm`, and `vaesenc` in `{}`.",
+                func.name,
+            );
+        }
+
+        #[cfg(not(all(
+            target_feature = "vaes",
+            target_feature = "avx2",
+            target_feature = "aes",
+        )))]
+        {
+            let avx512_screen_aes =
+                bin.require_matching("arch::avx512::screen_and_diff_row_band_aes", 2, |f| {
+                    f.name
+                        .contains("arch::avx512::screen_and_diff_row_band_aes")
+                });
+            for func in avx512_screen_aes {
+                assert_no_stack_probes(func);
+                assert_no_forbidden_calls(
+                    func,
+                    &["diff_and_update_row", "absorb_row", "bytemuck::"],
+                );
+                assert_no_legacy_movntdq(func);
+                assert!(
+                    func.has_mnemonic("vaesenc"),
+                    "Expected VEX `vaesenc` in `{}`.",
+                    func.name,
+                );
+            }
+        }
+
+        let avx512_screen_vaes =
+            bin.require_matching("arch::avx512::screen_and_diff_row_band_vaes256", 2, |f| {
+                f.name
+                    .contains("arch::avx512::screen_and_diff_row_band_vaes256")
+            });
+        for func in avx512_screen_vaes {
+            assert_no_stack_probes(func);
+            assert_no_forbidden_calls(func, &["diff_and_update_row", "absorb_row", "bytemuck::"]);
+            assert_no_legacy_movntdq(func);
+            assert!(
+                func.has_register("%ymm") && func.has_mnemonic("vaesenc"),
+                "Expected `%ymm` and `vaesenc` in `{}`.",
                 func.name,
             );
         }
@@ -1185,6 +1271,7 @@ mod tests {
         // Leaf/band kernels that must have zero calls into `wprs::filtering::`.
         let zero_call_kernels = [
             "copy_and_absorb_band_rows",
+            "hash_rect_only_raw",
             "hash_rect_solid_candidate",
             "copy_and_hash_solid_candidate",
             "copy_and_hash_with_overlap_solid_candidate",

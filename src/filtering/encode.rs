@@ -38,8 +38,11 @@ use crate::filtering::palette::SUBTILE_PIXELS;
 use crate::filtering::phase_a::BaseScanEntry;
 use crate::filtering::phase_a::MAX_AFFINITY_WORKERS;
 use crate::filtering::phase_a::MAX_STACK_OWNERS;
+use crate::filtering::phase_a::PhaseAQuadHashes;
 use crate::filtering::phase_a::PhaseASchedule;
+use crate::filtering::phase_a::SCREEN_1T_MIN_BYTES;
 use crate::filtering::phase_a::ScanSubBand;
+use crate::filtering::phase_a::ShadowBuffer;
 use crate::filtering::phase_a::SlotDirty;
 use crate::filtering::phase_a::WorkBucket;
 use crate::filtering::phase_a::WorkStealIter;
@@ -840,7 +843,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
     surface: WlSurfaceId,
     metadata: BufferMetadata,
     mode: CompressionMode,
-    mut shadow_out: Option<&mut Vec<u8>>,
+    mut shadow_out: Option<&mut ShadowBuffer>,
     tile_cache: Option<&mut ServerTileCache>,
     compressor: &mut ShardingCompressor,
     on_stream_ready: impl FnOnce(StreamingCompressedTiles),
@@ -860,15 +863,17 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
     let stride = metadata.stride as usize;
     let stride_px = stride / 4;
     let has_alpha = metadata.format == BufferFormat::Argb8888;
+    let seed_quad_hashes = height >= MIN_2D_BAND_HEIGHT as usize;
     let (_, base_entries, total_slots) =
         plan_incremental_scan(&metadata, None).expect("full-frame tile plan cannot fail");
 
     if let Some(shadow) = shadow_out.as_deref_mut() {
         shadow.clear();
-        if shadow.capacity() < byte_len {
-            shadow.reserve_exact(byte_len);
-        } else if shadow.capacity() > byte_len.saturating_mul(2) {
-            shadow.shrink_to(byte_len);
+        let raw = shadow.raw_pixels_mut();
+        if raw.capacity() < byte_len {
+            raw.reserve_exact(byte_len);
+        } else if raw.capacity() > byte_len.saturating_mul(2) {
+            raw.shrink_to(byte_len);
         }
     }
 
@@ -916,12 +921,22 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                 tiles: tiles_rx,
             });
 
-            let shadow_rows = shadow_out.as_deref_mut().map(|shadow| {
-                DisjointImageMut::from_uninit_slice(
-                    &mut shadow.spare_capacity_mut()[..byte_len],
+            let (shadow_rows, sync_qh) = if let Some(shadow) = shadow_out.as_deref_mut() {
+                let (raw_pixels, quad_hashes) = shadow.raw_pixels_and_quad_hashes_mut();
+                let rows = DisjointImageMut::from_uninit_slice(
+                    &mut raw_pixels.spare_capacity_mut()[..byte_len],
                     stride,
-                )
-            });
+                );
+                let qh = if seed_quad_hashes {
+                    quad_hashes.prepare_for(width, height, stride, has_alpha, &hash_key);
+                    Some(quad_hashes.sync_view())
+                } else {
+                    None
+                };
+                (Some(rows), qh)
+            } else {
+                (None, None)
+            };
             let initial_quality = TileQuality::initial_for_mode(mode);
             let is_hybrid = matches!(mode, CompressionMode::Hybrid { .. });
             let dedup_lock = Mutex::new(cache.take_cold_fill_dedup(n_tiles));
@@ -1026,6 +1041,16 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                 };
                                 quad_hashes[q] = scan.hash;
                                 quad_metas[q] = scan.meta;
+                                if let Some(qh) = &sync_qh {
+                                    // SAFETY: `Tile2D` entries own strictly disjoint `(qy, qx)` quadrants.
+                                    unsafe {
+                                        qh.write_hash(
+                                            quads[q].y as usize / SUBTILE_H,
+                                            quads[q].x as usize / SUBTILE_W,
+                                            scan.hash,
+                                        );
+                                    }
+                                }
                             }
                             if let Some(shadow) = shadow_rows {
                                 // SAFETY: `rect` is exclusively owned by this worker and
@@ -1190,16 +1215,22 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                 }
             });
 
+            let dedup = dedup_lock.into_inner().unwrap();
+            let was_disconnected = disconnected.load(Ordering::Relaxed);
             if let Some(shadow) = shadow_out {
                 // SAFETY: `base_entries` partitions `[0, width) x [0, height)`,
                 // every tile was written (even on early stream disconnect), and
                 // right-edge tiles zeroed trailing row-stride padding, so all
                 // `byte_len` bytes are initialized.
-                unsafe { shadow.set_len(byte_len) };
+                unsafe { shadow.raw_pixels_mut().set_len(byte_len) };
+                if seed_quad_hashes && !was_disconnected {
+                    shadow.quad_hashes.mark_all_valid();
+                } else {
+                    shadow.quad_hashes.invalidate_all();
+                }
             }
 
-            let dedup = dedup_lock.into_inner().unwrap();
-            if disconnected.load(Ordering::Relaxed) {
+            if was_disconnected {
                 cache.abort_cold_fill(dedup);
             } else {
                 let outcomes = cold_outcomes.into_vec();
@@ -1214,12 +1245,22 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
         let mut slot_scans = SlotScans::new(total_slots, *cache.hash_key());
         {
             let _hash_span = debug_span!("tile_cache_hash_full").entered();
-            let shadow_rows = shadow_out.as_deref_mut().map(|shadow| {
-                DisjointImageMut::from_uninit_slice(
-                    &mut shadow.spare_capacity_mut()[..byte_len],
+            let (shadow_rows, sync_qh) = if let Some(shadow) = shadow_out.as_deref_mut() {
+                let (raw_pixels, quad_hashes) = shadow.raw_pixels_and_quad_hashes_mut();
+                let rows = DisjointImageMut::from_uninit_slice(
+                    &mut raw_pixels.spare_capacity_mut()[..byte_len],
                     stride,
-                )
-            });
+                );
+                let qh = if seed_quad_hashes {
+                    quad_hashes.prepare_for(width, height, stride, has_alpha, slot_scans.key());
+                    Some(quad_hashes.sync_view())
+                } else {
+                    None
+                };
+                (Some(rows), qh)
+            } else {
+                (None, None)
+            };
             let n_entries = base_entries.len();
             let next_entry = AtomicUsize::new(0);
             compressor.pool.execute(n_entries, |_state| {
@@ -1290,6 +1331,16 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                     };
                                     // SAFETY: `quad_slots[q]` is exclusively owned by this entry.
                                     unsafe { slot_scans.write(quad_slots[q], scan) };
+                                    if let Some(qh) = &sync_qh {
+                                        // SAFETY: `Tile2D` entries own strictly disjoint `(qy, qx)` quadrants.
+                                        unsafe {
+                                            qh.write_hash(
+                                                quads[q].y as usize / SUBTILE_H,
+                                                quads[q].x as usize / SUBTILE_W,
+                                                scan.hash,
+                                            );
+                                        }
+                                    }
                                 }
                                 // SAFETY: `rect` is exclusively owned by this worker and
                                 // disjoint from all other `base_entries`.
@@ -1352,7 +1403,10 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
             // SAFETY: Phase A workers have joined after writing every base tile
             // and zeroing trailing row-stride padding, initializing all
             // `byte_len` bytes.
-            unsafe { shadow.set_len(byte_len) };
+            unsafe { shadow.raw_pixels_mut().set_len(byte_len) };
+            if seed_quad_hashes {
+                shadow.quad_hashes.mark_all_valid();
+            }
         }
 
         let plan = cache.plan_frame(&base_entries, None, slot_scans.as_slice(), has_alpha, mode);
@@ -1374,7 +1428,8 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
         });
 
         let encode_img = if let Some(shadow) = shadow_out.as_deref() {
-            let shadow_aos = BufferPointer::from_slice(&shadow[..byte_len]).cast::<Vec4u8>();
+            let shadow_aos =
+                BufferPointer::from_slice(&shadow.pixels()[..byte_len]).cast::<Vec4u8>();
             ImagePointer::new(shadow_aos, width, height, stride_px)
         } else {
             src_img
@@ -1428,7 +1483,10 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
     let n_tiles = tile_rects.len();
     let rects_for_workers = tile_rects.clone();
     let shadow_rows = shadow_out.as_deref_mut().map(|shadow| {
-        DisjointImageMut::from_uninit_slice(&mut shadow.spare_capacity_mut()[..byte_len], stride)
+        DisjointImageMut::from_uninit_slice(
+            &mut shadow.raw_pixels_mut().spare_capacity_mut()[..byte_len],
+            stride,
+        )
     });
 
     let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
@@ -1533,7 +1591,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
         // SAFETY: Every tile in `rects_for_workers` was copied into `shadow`
         // (even on early stream disconnect) and right-edge tiles zeroed
         // trailing row-stride padding, initializing all `byte_len` bytes.
-        unsafe { shadow.set_len(byte_len) };
+        unsafe { shadow.raw_pixels_mut().set_len(byte_len) };
     }
 }
 
@@ -1549,7 +1607,7 @@ pub fn filter_and_compress_full_streaming(
     surface: WlSurfaceId,
     metadata: BufferMetadata,
     mode: CompressionMode,
-    shadow_out: Option<&mut Vec<u8>>,
+    shadow_out: Option<&mut ShadowBuffer>,
     tile_cache: Option<&mut ServerTileCache>,
     compressor: &mut ShardingCompressor,
     on_stream_ready: impl FnOnce(StreamingCompressedTiles),
@@ -1688,7 +1746,7 @@ fn run_phase_b_exact_affinity(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
+pub(crate) fn filter_and_compress_incremental_streaming_impl(
     tier: arch::Tier,
     data: BufferPointer<u8>,
     client: ClientId,
@@ -1696,11 +1754,12 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
     metadata: BufferMetadata,
     mode: CompressionMode,
     bands: Option<&[RowBand]>,
-    shadow: &mut [u8],
+    shadow: &mut ShadowBuffer,
     last_copy_rects: Option<&mut LastCopyRects>,
     hints: FrameHints,
     tile_cache: Option<&mut ServerTileCache>,
     compressor: &mut ShardingCompressor,
+    enable_screening: bool,
     on_stream_ready: impl FnOnce(StreamingCompressedTiles),
 ) -> IncrementalFrameResult {
     assert!(data.len().is_multiple_of(4));
@@ -1722,14 +1781,15 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
         };
     }
 
-    let copy_rects = scroll::detect_copy_rects_with_last_and_hints(
+    let copy_outcome = scroll::detect_copy_rects_outcome_with_last_and_hints(
         data,
-        &shadow[..byte_len],
+        &shadow.pixels()[..byte_len],
         metadata,
         bands,
         last_copy_rects.as_deref(),
         hints,
     );
+    let copy_rects = copy_outcome.copy_rects;
 
     let width = metadata.width as usize;
     let height = metadata.height as usize;
@@ -1787,7 +1847,8 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
         None
     };
     if let Some(sr) = fused_vert {
-        let shadow_rows = DisjointImageMut::from_slice(&mut shadow[..byte_len], stride);
+        let shadow_rows =
+            DisjointImageMut::from_slice(&mut shadow.raw_pixels_mut()[..byte_len], stride);
         let (sb_start, sb_end) = scroll_sub_band_range_if_2d(&sub_bands, sr).unwrap();
         let total_tasks = n_qx + sb_start + (n_sub - sb_end);
         let next_task = AtomicUsize::new(0);
@@ -1811,10 +1872,53 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
                 );
             }
         });
+        if active_tile_cache.as_deref().is_some_and(|c| {
+            shadow
+                .quad_hashes
+                .matches(width, height, stride, has_alpha, c.hash_key())
+        }) {
+            for sb in &sub_bands[sb_start..sb_end] {
+                match *sb {
+                    ScanSubBand::RowBand2D { y0, y1, .. } => {
+                        shadow
+                            .quad_hashes
+                            .invalidate_y_range(y0 as usize, y1 as usize);
+                    },
+                    ScanSubBand::Strip1D { rect, .. } => {
+                        shadow
+                            .quad_hashes
+                            .invalidate_y_range(rect.y as usize, (rect.y + rect.h) as usize);
+                    },
+                }
+            }
+            for sb in sub_bands[..sb_start].iter().chain(&sub_bands[sb_end..]) {
+                match *sb {
+                    ScanSubBand::Strip1D { rect, slot_idx } => {
+                        if dirty_slots[slot_idx].load(Ordering::Relaxed) != SlotDirty::CLEAN_RAW {
+                            shadow
+                                .quad_hashes
+                                .invalidate_y_range(rect.y as usize, (rect.y + rect.h) as usize);
+                        }
+                    },
+                    ScanSubBand::RowBand2D { y0, y1, slot_base } => {
+                        if dirty_slots[slot_base..slot_base + n_qx]
+                            .iter()
+                            .any(|s| s.load(Ordering::Relaxed) != SlotDirty::CLEAN_RAW)
+                        {
+                            shadow
+                                .quad_hashes
+                                .invalidate_y_range(y0 as usize, y1 as usize);
+                        }
+                    },
+                }
+            }
+        } else {
+            shadow.quad_hashes.invalidate_all();
+        }
     } else {
         if !copy_rects.is_empty() {
             scroll::apply_copy_rects_in_place_pool(
-                &mut shadow[..byte_len],
+                &mut shadow.raw_pixels_mut()[..byte_len],
                 stride,
                 &copy_rects,
                 &mut compressor.pool,
@@ -1822,7 +1926,42 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
                 false,
             );
         }
-        let shadow_rows = DisjointImageMut::from_slice(&mut shadow[..byte_len], stride);
+        let (raw_pixels, quad_hashes) = shadow.raw_pixels_and_quad_hashes_mut();
+        let phase_a_qh = if enable_screening
+            && let Some(cache) = active_tile_cache.as_deref()
+            && quad_hashes.matches(width, height, stride, has_alpha, cache.hash_key())
+        {
+            // Invalidate any grid band touched by an in-place 2D CopyRect or
+            // overlapping a non-grid-aligned sub-band before launching workers
+            // so untouched bands stay valid while touched bands fall back to
+            // full pixel diffing.
+            for cr in &copy_rects {
+                quad_hashes.invalidate_y_range(cr.dst_y as usize, (cr.dst_y + cr.h) as usize);
+            }
+            for sb in &sub_bands {
+                match *sb {
+                    ScanSubBand::Strip1D { rect, .. } => {
+                        quad_hashes.invalidate_y_range(rect.y as usize, (rect.y + rect.h) as usize);
+                    },
+                    ScanSubBand::RowBand2D { y0, y1, .. } => {
+                        let y0 = y0 as usize;
+                        let y1 = y1 as usize;
+                        if !y0.is_multiple_of(SUBTILE_H) || y1 != (y0 + SUBTILE_H).min(height) {
+                            quad_hashes.invalidate_y_range(y0, y1);
+                        }
+                    },
+                }
+            }
+            Some(PhaseAQuadHashes {
+                sync: quad_hashes.sync_view(),
+                height,
+                dense_dirty_bands: copy_outcome.dense_dirty_bands,
+            })
+        } else {
+            quad_hashes.invalidate_all();
+            None
+        };
+        let shadow_rows = DisjointImageMut::from_slice(&mut raw_pixels[..byte_len], stride);
         let mut run_non_scroll = |schedule: &PhaseASchedule<'_>| {
             compressor.pool.execute(n_sub, |state| {
                 // SAFETY: `sub_bands` cover disjoint regions in `shadow`.
@@ -1838,6 +1977,7 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
                         &dirty_slots,
                         slot_scans.as_ref(),
                         cache_non_empty,
+                        phase_a_qh.as_ref(),
                         schedule,
                         state.worker_idx,
                     );
@@ -1905,7 +2045,8 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
         };
         let disconnected = AtomicBool::new(false);
         if n_tiles > 0 {
-            let shadow_aos = BufferPointer::from_slice(&shadow[..byte_len]).cast::<Vec4u8>();
+            let shadow_aos =
+                BufferPointer::from_slice(&shadow.pixels()[..byte_len]).cast::<Vec4u8>();
             let shadow_img = ImagePointer::new(shadow_aos, width, height, stride_px);
             let is_hybrid = matches!(mode, CompressionMode::Hybrid { .. });
             let use_phase_b_affinity = phase_a_owners.filter(|_| {
@@ -2069,7 +2210,7 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
     });
 
     if n_tiles > 0 {
-        let shadow_aos = BufferPointer::from_slice(&shadow[..byte_len]).cast::<Vec4u8>();
+        let shadow_aos = BufferPointer::from_slice(&shadow.pixels()[..byte_len]).cast::<Vec4u8>();
         let shadow_img = ImagePointer::new(shadow_aos, width, height, stride_px);
         let is_hybrid = matches!(mode, CompressionMode::Hybrid { .. });
         let disconnected = AtomicBool::new(false);
@@ -2129,6 +2270,43 @@ pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
+    tier: arch::Tier,
+    data: BufferPointer<u8>,
+    client: ClientId,
+    surface: WlSurfaceId,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    bands: Option<&[RowBand]>,
+    shadow: &mut ShadowBuffer,
+    last_copy_rects: Option<&mut LastCopyRects>,
+    hints: FrameHints,
+    tile_cache: Option<&mut ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+    on_stream_ready: impl FnOnce(StreamingCompressedTiles),
+) -> IncrementalFrameResult {
+    let frame_bytes = (metadata.height as usize).saturating_mul(metadata.stride as usize);
+    let enable_screening = tile_hash::has_hw_aes()
+        && (compressor.pool.parallelism() > 1 || frame_bytes >= SCREEN_1T_MIN_BYTES);
+    filter_and_compress_incremental_streaming_impl(
+        tier,
+        data,
+        client,
+        surface,
+        metadata,
+        mode,
+        bands,
+        shadow,
+        last_copy_rects,
+        hints,
+        tile_cache,
+        compressor,
+        enable_screening,
+        on_stream_ready,
+    )
+}
+
 /// Diffs `data` against `shadow` across `bands` (or the full frame when `bands`
 /// is `None`), optionally detects and applies 2D [`CopyRect`] blits using
 /// optional per-surface `last_copy_rects` memory and advisory pixel-space
@@ -2148,7 +2326,7 @@ pub fn filter_and_compress_incremental_streaming_with_hints(
     metadata: BufferMetadata,
     mode: CompressionMode,
     bands: Option<&[RowBand]>,
-    shadow: &mut [u8],
+    shadow: &mut ShadowBuffer,
     last_copy_rects: Option<&mut LastCopyRects>,
     hints: FrameHints,
     tile_cache: Option<&mut ServerTileCache>,
@@ -2185,7 +2363,7 @@ pub fn filter_and_compress_incremental_streaming(
     metadata: BufferMetadata,
     mode: CompressionMode,
     bands: Option<&[RowBand]>,
-    shadow: &mut [u8],
+    shadow: &mut ShadowBuffer,
     tile_cache: Option<&mut ServerTileCache>,
     compressor: &mut ShardingCompressor,
     on_stream_ready: impl FnOnce(StreamingCompressedTiles),

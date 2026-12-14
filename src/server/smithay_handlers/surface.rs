@@ -598,7 +598,7 @@ impl WprsServerState {
                             metadata,
                             compression_mode,
                             scan_bands.as_deref(),
-                            &mut synced.pixels,
+                            &mut synced.shadow,
                             Some(&mut synced.last_copy_rects),
                             frame_hints,
                             Some(tile_cache),
@@ -629,14 +629,15 @@ impl WprsServerState {
                         })
                     },
                     other => {
-                        let mut pixels = other.map_or_else(Vec::new, |old| old.pixels);
+                        let mut shadow =
+                            other.map_or_else(filtering::ShadowBuffer::new, |old| old.shadow);
                         filtering::filter_and_compress_full_streaming(
                             data,
                             surface_state.client,
                             surface_id,
                             metadata,
                             compression_mode,
-                            Some(&mut pixels),
+                            Some(&mut shadow),
                             Some(tile_cache),
                             compressor,
                             |mut raw_buffer_to_send| {
@@ -649,7 +650,7 @@ impl WprsServerState {
                         Ok(InnerOutcome::Sent {
                             synced: SyncedSurfaceBuffer {
                                 metadata,
-                                pixels,
+                                shadow,
                                 last_copy_rects: filtering::LastCopyRects::EMPTY,
                             },
                             metadata,

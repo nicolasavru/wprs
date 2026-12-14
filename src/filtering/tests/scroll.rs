@@ -564,7 +564,7 @@ fn test_copy_rects_full_pipeline_last_memory_smooth_hints_and_parallel_blits() {
             out
         };
 
-        let mut shadow = Vec::new();
+        let mut shadow = crate::filtering::ShadowBuffer::new();
         let mut last_crs = LastCopyRects::EMPTY;
         let mut canvas = vec![0u8; byte_len];
         let (mut ox, mut oy) = (200usize, 200usize);

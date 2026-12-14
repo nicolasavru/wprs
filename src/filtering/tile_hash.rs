@@ -422,6 +422,11 @@ impl TileHashKey {
         Self::from_key_nonce(raw_key, [0u8; 16])
     }
 
+    #[inline]
+    pub(crate) fn fingerprint(&self) -> [u8; 16] {
+        self.raw_key
+    }
+
     #[cfg(test)]
     pub(crate) fn from_seed(mut state: u64) -> Self {
         let mut next_u64 = || {
@@ -439,7 +444,7 @@ impl TileHashKey {
 }
 
 #[inline(always)]
-fn leaf_meta(w: u32, h: u32) -> (u64, u64) {
+pub(crate) fn leaf_meta(w: u32, h: u32) -> (u64, u64) {
     (DOMAIN_LEAF, (u64::from(w) << 32) | u64::from(h))
 }
 
@@ -572,7 +577,6 @@ pub(crate) fn has_hw_aes() -> bool {
 
 /// Returns whether the current CPU supports hardware AES tile hashing.
 #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri)))))]
-#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn has_hw_aes() -> bool {
     false
@@ -615,7 +619,7 @@ pub(crate) mod x86_aes {
 
     #[inline]
     #[target_feature(enable = "aes")]
-    pub(super) fn aegis128l_step(s: &mut [__m128i; 8], m0: __m128i, m1: __m128i) {
+    pub(crate) fn aegis128l_step(s: &mut [__m128i; 8], m0: __m128i, m1: __m128i) {
         let t = s[7];
         s[7] = _mm_aesenc_si128(s[6], s[7]);
         s[6] = _mm_aesenc_si128(s[5], s[6]);
@@ -644,7 +648,7 @@ pub(crate) mod x86_aes {
 
     #[inline]
     #[target_feature(enable = "aes")]
-    fn init_state(key: &TileHashKey, meta_lo: u64, meta_hi: u64) -> [__m128i; 8] {
+    pub(crate) fn init_state(key: &TileHashKey, meta_lo: u64, meta_hi: u64) -> [__m128i; 8] {
         let mut s = load_init_state(key);
         let m0 = _mm_set_epi64x(meta_hi as i64, meta_lo as i64);
         aegis128l_step(&mut s, m0, _mm_setzero_si128());
@@ -653,7 +657,7 @@ pub(crate) mod x86_aes {
 
     #[inline]
     #[target_feature(enable = "aes")]
-    fn finalize(mut s: [__m128i; 8], data_len_bits: u64) -> TileHash {
+    pub(crate) fn finalize(mut s: [__m128i; 8], data_len_bits: u64) -> TileHash {
         let u = _mm_set_epi64x(128i64, data_len_bits as i64);
         let t = _mm_xor_si128(s[2], u);
         for _ in 0..7 {
@@ -1541,6 +1545,55 @@ pub(crate) mod x86_aes {
         }
     }
 
+    /// Computes only the keyed 128-bit digest of `rect` without solid/opaque
+    /// tracking or 3-point probing.
+    ///
+    /// # Safety
+    /// Caller must verify CPU AES-NI support and uphold
+    /// [`super::hash_rect_only_from_shadow`] bounds invariants.
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    pub(crate) unsafe fn hash_rect_only_raw<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        base: *const u8,
+        stride: usize,
+        rect: TileRect,
+    ) -> TileHash {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
+        let mut s = init_state(key, meta_lo, meta_hi);
+        let row_bytes = tw * 4;
+        if th == 0 || row_bytes == 0 {
+            return finalize(s, 32u64 * 8);
+        }
+        let alpha_mask = _mm_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        let mut dummy_dacc = _mm_setzero_si128();
+        let mut dummy_aand = _mm_setzero_si128();
+        let zero_px = _mm_setzero_si128();
+        // SAFETY: Caller guarantees `(rect.y + ry, rect.x * 4 .. rect.x * 4 + row_bytes)` is readable.
+        let mut row_ptr = unsafe { base.add(rect.y as usize * stride + rect.x as usize * 4) };
+        for _ in 0..th {
+            // SAFETY: `row_ptr` is readable for `row_bytes` bytes.
+            unsafe {
+                absorb_row::<HAS_ALPHA, false, false, false>(
+                    row_ptr,
+                    ptr::null_mut(),
+                    row_bytes,
+                    alpha_mask,
+                    0,
+                    zero_px,
+                    &mut s,
+                    &mut dummy_dacc,
+                    &mut dummy_aand,
+                );
+                row_ptr = row_ptr.wrapping_add(stride);
+            }
+        }
+        let data_bytes = 32u64 + (row_bytes as u64) * (th as u64);
+        finalize(s, data_bytes * 8)
+    }
+
     #[inline(never)]
     #[target_feature(enable = "aes")]
     pub(super) fn combine_quad_hashes(
@@ -1979,7 +2032,7 @@ pub(crate) mod x86_vaes256 {
 
     #[inline]
     #[target_feature(enable = "vaes,avx2,aes")]
-    fn aegis128x2_step(s: &mut [__m256i; 8], m0: __m256i, m1: __m256i) {
+    pub(crate) fn aegis128x2_step(s: &mut [__m256i; 8], m0: __m256i, m1: __m256i) {
         let t = s[7];
         s[7] = _mm256_aesenc_epi128(s[6], s[7]);
         s[6] = _mm256_aesenc_epi128(s[5], s[6]);
@@ -2008,7 +2061,7 @@ pub(crate) mod x86_vaes256 {
 
     #[inline]
     #[target_feature(enable = "vaes,avx2,aes")]
-    fn init_state(key: &TileHashKey, meta_lo: u64, meta_hi: u64) -> [__m256i; 8] {
+    pub(crate) fn init_state(key: &TileHashKey, meta_lo: u64, meta_hi: u64) -> [__m256i; 8] {
         let mut s = load_init_state(key);
         let hdr128 = _mm_set_epi64x(meta_hi as i64, meta_lo as i64);
         let m0 = _mm256_set_m128i(hdr128, hdr128);
@@ -2018,7 +2071,7 @@ pub(crate) mod x86_vaes256 {
 
     #[inline]
     #[target_feature(enable = "vaes,avx2,aes")]
-    fn finalize(mut s: [__m256i; 8], data_len_bits: u64) -> TileHash {
+    pub(crate) fn finalize(mut s: [__m256i; 8], data_len_bits: u64) -> TileHash {
         let u128 = _mm_set_epi64x(128i64, data_len_bits as i64);
         let u = _mm256_set_m128i(u128, u128);
         let t = _mm256_xor_si256(s[2], u);
@@ -2804,6 +2857,58 @@ pub(crate) mod x86_vaes256 {
                 all_opaque,
             },
         }
+    }
+
+    /// Computes only the keyed 128-bit digest of `rect` without solid/opaque
+    /// tracking or 3-point probing.
+    ///
+    /// # Safety
+    /// Caller must verify CPU `vaes + avx2 + aes` support and uphold
+    /// [`super::hash_rect_only_from_shadow`] bounds invariants.
+    #[inline(never)]
+    #[target_feature(enable = "vaes,avx2,aes")]
+    pub(crate) unsafe fn hash_rect_only_raw<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        base: *const u8,
+        stride: usize,
+        rect: TileRect,
+    ) -> TileHash {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
+        let mut s = init_state(key, meta_lo, meta_hi);
+        let row_bytes = tw * 4;
+        if th == 0 || row_bytes == 0 {
+            return finalize(s, 64u64 * 8);
+        }
+        let alpha_mask = _mm256_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+        let mut dummy_dacc = _mm256_setzero_si256();
+        let mut dummy_aand = _mm256_setzero_si256();
+        let zero_px = _mm256_setzero_si256();
+        // SAFETY: Caller guarantees `(rect.y + ry, rect.x * 4 .. rect.x * 4 + row_bytes)` is readable.
+        let mut row_ptr = unsafe { base.add(rect.y as usize * stride + rect.x as usize * 4) };
+        for _ in 0..th {
+            // SAFETY: `row_ptr` is readable for `full64 + rem` bytes.
+            unsafe {
+                absorb_row::<HAS_ALPHA, false, false, false>(
+                    row_ptr,
+                    ptr::null_mut(),
+                    full64,
+                    rem,
+                    alpha_mask,
+                    0,
+                    zero_px,
+                    &mut s,
+                    &mut dummy_dacc,
+                    &mut dummy_aand,
+                );
+                row_ptr = row_ptr.wrapping_add(stride);
+            }
+        }
+        let data_bytes = 64u64 + (row_bytes as u64) * (th as u64);
+        finalize(s, data_bytes * 8)
     }
 
     /// Computes raw RFC 10032 Section 8.3 `AEGISMAC-128X2` over an arbitrary
@@ -4214,6 +4319,58 @@ pub(crate) mod aarch64_aes {
         }
     }
 
+    /// Computes only the keyed 128-bit digest of `rect` without solid/opaque
+    /// tracking or 3-point probing.
+    ///
+    /// # Safety
+    /// Caller must verify CPU ARMv8 AES support and uphold
+    /// [`super::hash_rect_only_from_shadow`] bounds invariants.
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn hash_rect_only_raw<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        base: *const u8,
+        stride: usize,
+        rect: TileRect,
+    ) -> TileHash {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
+        let (mut s0, mut s1) = init_state_128x2(key, meta_lo, meta_hi);
+        let row_bytes = tw * 4;
+        if th == 0 || row_bytes == 0 {
+            return finalize_128x2(s0, s1, 64u64 * 8);
+        }
+        let alpha_mask = vreinterpretq_u8_u32(vdupq_n_u32(XRGB_ALPHA_MASK_U32));
+        let full64 = row_bytes & !63;
+        let rem = row_bytes & 63;
+        let mut dummy_dacc = vdupq_n_u8(0);
+        let mut dummy_aand = vdupq_n_u8(0);
+        let zero_px = vdupq_n_u8(0);
+        // SAFETY: Caller guarantees `(rect.y + ry, rect.x * 4 .. rect.x * 4 + row_bytes)` is readable.
+        let mut row_ptr = unsafe { base.add(rect.y as usize * stride + rect.x as usize * 4) };
+        for _ in 0..th {
+            // SAFETY: `row_ptr` is readable for `full64 + rem` bytes.
+            unsafe {
+                absorb_row::<HAS_ALPHA, false, false, false>(
+                    row_ptr,
+                    ptr::null_mut(),
+                    full64,
+                    rem,
+                    alpha_mask,
+                    0,
+                    zero_px,
+                    &mut s0,
+                    &mut s1,
+                    &mut dummy_dacc,
+                    &mut dummy_aand,
+                );
+                row_ptr = row_ptr.wrapping_add(stride);
+            }
+        }
+        let data_bytes = 64u64 + (row_bytes as u64) * (th as u64);
+        finalize_128x2(s0, s1, data_bytes * 8)
+    }
     #[target_feature(enable = "aes")]
     pub(super) fn combine_quad_hashes(
         key: &TileHashKey,
@@ -5472,6 +5629,47 @@ mod portable {
             unsafe { scans.write(slot_base + qx, res) };
         }
     }
+    /// # Safety
+    /// Caller must uphold [`super::hash_rect_only_from_shadow`] bounds invariants.
+    #[inline(never)]
+    pub(super) unsafe fn hash_rect_only_raw<const HAS_ALPHA: bool>(
+        key: &TileHashKey,
+        base: *const u8,
+        stride: usize,
+        rect: TileRect,
+    ) -> TileHash {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        let (meta_lo, meta_hi) = leaf_meta(rect.w, rect.h);
+        let mut state = Sip128State::new(key);
+        state.absorb_u64(meta_lo);
+        state.absorb_u64(meta_hi);
+        let row_bytes = tw * 4;
+        if th == 0 || row_bytes == 0 {
+            return state.finalize(16);
+        }
+        let mut dummy_diff = 0u64;
+        let mut dummy_alpha = u64::MAX;
+        // SAFETY: Caller guarantees `(rect.y + ry, rect.x * 4 .. rect.x * 4 + row_bytes)` is readable.
+        let mut row_ptr = unsafe { base.add(rect.y as usize * stride + rect.x as usize * 4) };
+        for _ in 0..th {
+            // SAFETY: `row_ptr` is readable for `row_bytes` bytes.
+            unsafe {
+                absorb_row::<HAS_ALPHA, false, false, false>(
+                    row_ptr,
+                    ptr::null_mut(),
+                    row_bytes,
+                    0,
+                    0,
+                    &mut state,
+                    &mut dummy_diff,
+                    &mut dummy_alpha,
+                );
+                row_ptr = row_ptr.wrapping_add(stride);
+            }
+        }
+        state.finalize(16u64 + (row_bytes as u64) * (th as u64))
+    }
 }
 
 /// Computes the keyed 128-bit digest and in-register pixel scan metadata of
@@ -5514,6 +5712,81 @@ pub unsafe fn hash_rect_from_shadow<const HAS_ALPHA: bool>(
     }
     // SAFETY: Caller upholds bounds invariants.
     unsafe { portable::hash_rect_raw::<HAS_ALPHA>(key, shadow_base, stride, rect) }
+}
+
+/// Computes only the keyed 128-bit digest of `rect` inside `shadow_base` (no
+/// solid/opaque tracking or 3-point probing).
+///
+/// # Safety
+/// If `rect.w > 0 && rect.h > 0`, `shadow_base` must be readable via raw loads
+/// across rows `rect.y..rect.y + rect.h` up to byte offset
+/// `(rect.y + rect.h - 1) * stride + (rect.x + rect.w) * 4` without `usize`
+/// overflow, with `(rect.x + rect.w) * 4 <= stride` and no concurrent mutable
+/// writes to `rect`'s pixels.
+#[inline]
+pub(crate) unsafe fn hash_rect_only_from_shadow<const HAS_ALPHA: bool>(
+    key: &TileHashKey,
+    shadow_base: *const u8,
+    stride: usize,
+    rect: TileRect,
+) -> TileHash {
+    #[cfg(target_arch = "x86_64")]
+    match x86_detect::detect_tier() {
+        x86_detect::TIER_VAES256 => {
+            // SAFETY: `TIER_VAES256` verified `vaes + avx2 + aes`; caller upholds bounds invariants.
+            return unsafe {
+                x86_vaes256::hash_rect_only_raw::<HAS_ALPHA>(key, shadow_base, stride, rect)
+            };
+        },
+        x86_detect::TIER_AES => {
+            // SAFETY: `TIER_AES` verified `aes`; caller upholds bounds invariants.
+            return unsafe {
+                x86_aes::hash_rect_only_raw::<HAS_ALPHA>(key, shadow_base, stride, rect)
+            };
+        },
+        _ => {},
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if has_hw_aes() {
+        // SAFETY: `has_hw_aes()` verified ARMv8 AES; caller upholds bounds invariants.
+        return unsafe {
+            aarch64_aes::hash_rect_only_raw::<HAS_ALPHA>(key, shadow_base, stride, rect)
+        };
+    }
+    // SAFETY: Caller upholds bounds invariants.
+    unsafe { portable::hash_rect_only_raw::<HAS_ALPHA>(key, shadow_base, stride, rect) }
+}
+
+/// Computes only the keyed 128-bit digest of `rect` read through
+/// [`BufferPointer`] via raw loads (no solid/opaque tracking or 3-point probe).
+#[inline]
+pub(crate) fn hash_rect_only_from_ptr<const HAS_ALPHA: bool>(
+    key: &TileHashKey,
+    src: BufferPointer<u8>,
+    stride: usize,
+    rect: TileRect,
+) -> TileHash {
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+    let row_bytes = tw.checked_mul(4).expect("tile rect row_bytes overflow.");
+    if th > 0 && row_bytes > 0 {
+        let x_bytes = x0.checked_mul(4).expect("tile rect x_bytes overflow.");
+        let x_end_bytes = x_bytes
+            .checked_add(row_bytes)
+            .expect("tile rect x_end overflow.");
+        assert!(x_end_bytes <= stride, "tile rect exceeds stride.");
+        let last_end = y0
+            .checked_add(th - 1)
+            .and_then(|r| r.checked_mul(stride))
+            .and_then(|base| base.checked_add(x_end_bytes))
+            .expect("tile rect byte offset overflow.");
+        assert!(last_end <= src.len());
+    }
+    // SAFETY: `src` bounds validated above for `rect` at byte stride `stride`
+    // without `usize` overflow; raw loads never form `&[u8]` over shared memory.
+    unsafe { hash_rect_only_from_shadow::<HAS_ALPHA>(key, src.ptr(), stride, rect) }
 }
 
 /// Copies `rect` from `src` (`wl_shm` via [`BufferPointer`]) into `shadow_base`

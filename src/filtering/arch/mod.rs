@@ -555,6 +555,218 @@ macro_rules! impl_finish_active_row_band_aes {
             )
         );
 
+        #[cold]
+        #[inline(never)]
+        #[target_feature(enable = $base_feat)]
+        unsafe fn diff_and_update_single_quad_impl<const HAS_ALPHA: bool>(
+            kernel: Kernel,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            scans: &crate::filtering::tile_cache::SlotScans,
+            qx: usize,
+            prev_hash: &mut crate::filtering::tile_hash::TileHash,
+        ) -> bool {
+            // SAFETY: Caller upholds disjoint-quadrant shadow bounds invariants.
+            unsafe {
+                crate::filtering::phase_a::diff_and_update_single_quad_with::<Kernel, HAS_ALPHA>(
+                    kernel, ctx, scans, qx, prev_hash,
+                )
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        #[target_feature(enable = $base_feat)]
+        unsafe fn screen_and_diff_row_band_fallback<const HAS_ALPHA: bool>(
+            kernel: Kernel,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            scans: &crate::filtering::tile_cache::SlotScans,
+            prev_hashes: &mut [crate::filtering::tile_hash::TileHash],
+        ) -> bool {
+            // SAFETY: Caller upholds disjoint-row shadow bounds and hash-slice invariants.
+            unsafe {
+                crate::filtering::phase_a::screen_and_diff_row_band_2d_with::<Kernel, HAS_ALPHA>(
+                    kernel,
+                    ctx,
+                    scans,
+                    prev_hashes,
+                )
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        #[target_feature(enable = $base_feat)]
+        unsafe fn finish_screen_bailout_impl<const HAS_ALPHA: bool>(
+            kernel: Kernel,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            scans: &crate::filtering::tile_cache::SlotScans,
+            start_qx: usize,
+            prev_hashes: &mut [crate::filtering::tile_hash::TileHash],
+        ) -> bool {
+            use crate::filtering::phase_a::ActiveRowBandCtx;
+            use crate::serialization::framing::SUBTILE_W;
+
+            let x_start = start_qx * SUBTILE_W;
+            let (_, shifted_data) = ctx.data.split_at(x_start * 4);
+            let shifted_src = ctx.src.crop_x(x_start);
+            // SAFETY: Caller guarantees `start_qx < n_qx`, so `x_start < ctx.src.width()`.
+            let shifted_shadow = unsafe { ctx.shadow.offset_origin(x_start * 4) };
+            let rem_ctx = ActiveRowBandCtx {
+                data: shifted_data,
+                src: shifted_src,
+                shadow: shifted_shadow,
+                stride: ctx.stride,
+                y0: ctx.y0,
+                y1: ctx.y1,
+                slot_base: ctx.slot_base + start_qx,
+                dirty_slots: &ctx.dirty_slots[start_qx..],
+                slot_scans: ctx.slot_scans,
+                cache_non_empty: ctx.cache_non_empty,
+            };
+            // SAFETY: Shifted `rem_ctx` covers `[x_start, ctx.src.width()) x [ctx.y0, ctx.y1)`
+            // exclusively owned by this worker.
+            unsafe {
+                diff_and_update_row_band_2d_impl::<HAS_ALPHA>(kernel, &rem_ctx);
+                crate::filtering::phase_a::sync_band_quad_hashes::<HAS_ALPHA>(
+                    ctx,
+                    scans,
+                    start_qx,
+                    prev_hashes,
+                    true,
+                    true,
+                )
+            }
+        }
+
+        #[inline(never)]
+        #[target_feature(enable = $aes_feat)]
+        unsafe fn screen_and_diff_row_band_aes<const HAS_ALPHA: bool>(
+            kernel: Kernel,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            scans: &crate::filtering::tile_cache::SlotScans,
+            prev_hashes: &mut [crate::filtering::tile_hash::TileHash],
+        ) -> bool {
+            use std::arch::x86_64::_mm_loadu_si128;
+            use std::arch::x86_64::_mm_or_si128;
+            use std::arch::x86_64::_mm_set1_epi32;
+
+            use crate::filtering::phase_a::SCREEN_MAX_MISMATCHES;
+            use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
+            use crate::filtering::tile_hash::leaf_meta;
+            use crate::filtering::tile_hash::x86_aes;
+            use crate::serialization::framing::SUBTILE_W;
+            use crate::serialization::framing::TileRect;
+
+            let width = ctx.src.width();
+            let stride = ctx.stride;
+            let y0 = ctx.y0;
+            let y1 = ctx.y1;
+            assert!(y0 <= y1);
+            let ch = y1 - y0;
+            let n_qx = ctx.dirty_slots.len();
+            assert_eq!(n_qx, width.div_ceil(SUBTILE_W));
+            assert_eq!(prev_hashes.len(), n_qx);
+            assert_eq!(stride, ctx.shadow.stride());
+            if width == 0 || ch == 0 {
+                return true;
+            }
+            let row_bytes = width.checked_mul(4).expect("band row_bytes overflow.");
+            assert!(row_bytes <= stride);
+            let last_row_off = (y1 - 1)
+                .checked_mul(stride)
+                .expect("band data offset overflow.");
+            let last_end = last_row_off
+                .checked_add(row_bytes)
+                .expect("band data offset overflow.");
+            assert!(last_end <= ctx.data.len());
+
+            let key = scans.key();
+            let alpha_mask = _mm_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+            let src_base = ctx.data.ptr();
+            let (full_meta_lo, full_meta_hi) = leaf_meta(SUBTILE_W as u32, ch as u32);
+            let full_data_bits = (32u64 + (SUBTILE_W as u64 * 4) * (ch as u64)) * 8;
+            let mut mismatches = 0usize;
+
+            // Screen one `<= 128x128` quadrant at a time (`64 KiB` L2-hot working
+            // set, 8 `AEGIS-128L` state XMMs + `alpha_mask` with zero XMM spills
+            // and no software prefetch so hardware L2 stride/stream prefetchers
+            // run uncontended across 1T..16C and avoid PC-alignment cliffs).
+            const { assert!(SUBTILE_W == 128) };
+            for qx in 0..n_qx {
+                let x0 = qx * SUBTILE_W;
+                let cw = (width - x0).min(SUBTILE_W);
+                let q_hash = if cw == SUBTILE_W {
+                    let mut s = x86_aes::init_state(key, full_meta_lo, full_meta_hi);
+                    // SAFETY: Validated `last_end <= ctx.data.len()` above.
+                    let mut row_ptr = unsafe { src_base.add(y0 * stride + x0 * 4) };
+                    for _ in 0..ch {
+                        // SAFETY: `cw == SUBTILE_W == 128` (`512` bytes) is strictly in bounds.
+                        unsafe {
+                            for off in [0usize, 64, 128, 192, 256, 320, 384, 448] {
+                                let mut m0 = _mm_loadu_si128(row_ptr.add(off).cast());
+                                let mut m1 = _mm_loadu_si128(row_ptr.add(off + 16).cast());
+                                if !HAS_ALPHA {
+                                    m0 = _mm_or_si128(m0, alpha_mask);
+                                    m1 = _mm_or_si128(m1, alpha_mask);
+                                }
+                                x86_aes::aegis128l_step(&mut s, m0, m1);
+
+                                let mut m2 = _mm_loadu_si128(row_ptr.add(off + 32).cast());
+                                let mut m3 = _mm_loadu_si128(row_ptr.add(off + 48).cast());
+                                if !HAS_ALPHA {
+                                    m2 = _mm_or_si128(m2, alpha_mask);
+                                    m3 = _mm_or_si128(m3, alpha_mask);
+                                }
+                                x86_aes::aegis128l_step(&mut s, m2, m3);
+                            }
+                            row_ptr = row_ptr.wrapping_add(stride);
+                        }
+                    }
+                    x86_aes::finalize(s, full_data_bits)
+                } else {
+                    let qrect = TileRect {
+                        x: x0 as u32,
+                        y: y0 as u32,
+                        w: cw as u32,
+                        h: ch as u32,
+                    };
+                    // SAFETY: Validated `last_end <= ctx.data.len()` above.
+                    unsafe {
+                        x86_aes::hash_rect_only_raw::<HAS_ALPHA>(key, src_base, stride, qrect)
+                    }
+                };
+
+                if q_hash != prev_hashes[qx] {
+                    // SAFETY: Quadrant `qx` over `[y0, y1)` is exclusively owned.
+                    let dirty = unsafe {
+                        diff_and_update_single_quad_impl::<HAS_ALPHA>(
+                            kernel,
+                            ctx,
+                            scans,
+                            qx,
+                            &mut prev_hashes[qx],
+                        )
+                    };
+                    if dirty {
+                        mismatches += 1;
+                        if mismatches > SCREEN_MAX_MISMATCHES && qx + 1 < n_qx {
+                            // SAFETY: `qx + 1 < n_qx` and band is exclusively owned.
+                            return unsafe {
+                                finish_screen_bailout_impl::<HAS_ALPHA>(
+                                    kernel,
+                                    ctx,
+                                    scans,
+                                    qx + 1,
+                                    prev_hashes,
+                                )
+                            };
+                        }
+                    }
+                }
+            }
+            true
+        }
+
         #[inline(never)]
         #[target_feature(enable = $base_feat)]
         fn detect_copy_rects_after_tier0_impl<const HAS_ALPHA: bool>(
@@ -574,8 +786,9 @@ macro_rules! impl_finish_active_row_band_aes {
     };
 }
 
-/// Defines `diff_and_update_active_band_vaes` (`AEGIS-128X2`, 256-bit VAES)
-/// inside an AVX2+ x86 SIMD tier module (`avx2` or `avx512`).
+/// Defines `diff_and_update_active_band_vaes` and
+/// `screen_and_diff_row_band_vaes256` (`AEGIS-128X2`, 256-bit VAES) inside an
+/// AVX2+ x86 SIMD tier module (`avx2` or `avx512`).
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 macro_rules! impl_finish_active_row_band_vaes {
     ($vaes_feat:literal) => {
@@ -588,6 +801,126 @@ macro_rules! impl_finish_active_row_band_vaes {
                 crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32 as i32
             )
         );
+
+        #[inline(never)]
+        #[target_feature(enable = "vaes,aes,avx2")]
+        unsafe fn screen_and_diff_row_band_vaes256<const HAS_ALPHA: bool>(
+            kernel: Kernel,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            scans: &crate::filtering::tile_cache::SlotScans,
+            prev_hashes: &mut [crate::filtering::tile_hash::TileHash],
+        ) -> bool {
+            use std::arch::x86_64::_mm256_loadu_si256;
+            use std::arch::x86_64::_mm256_or_si256;
+            use std::arch::x86_64::_mm256_set1_epi32;
+
+            use crate::filtering::phase_a::SCREEN_MAX_MISMATCHES;
+            use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
+            use crate::filtering::tile_hash::leaf_meta;
+            use crate::filtering::tile_hash::x86_vaes256;
+            use crate::serialization::framing::SUBTILE_W;
+            use crate::serialization::framing::TileRect;
+
+            let width = ctx.src.width();
+            let stride = ctx.stride;
+            let y0 = ctx.y0;
+            let y1 = ctx.y1;
+            assert!(y0 <= y1);
+            let ch = y1 - y0;
+            let n_qx = ctx.dirty_slots.len();
+            assert_eq!(n_qx, width.div_ceil(SUBTILE_W));
+            assert_eq!(prev_hashes.len(), n_qx);
+            assert_eq!(stride, ctx.shadow.stride());
+            if width == 0 || ch == 0 {
+                return true;
+            }
+            let row_bytes = width.checked_mul(4).expect("band row_bytes overflow.");
+            assert!(row_bytes <= stride);
+            let last_row_off = (y1 - 1)
+                .checked_mul(stride)
+                .expect("band data offset overflow.");
+            let last_end = last_row_off
+                .checked_add(row_bytes)
+                .expect("band data offset overflow.");
+            assert!(last_end <= ctx.data.len());
+
+            let key = scans.key();
+            let alpha_mask = _mm256_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
+            let src_base = ctx.data.ptr();
+            let (full_meta_lo, full_meta_hi) = leaf_meta(SUBTILE_W as u32, ch as u32);
+            let full_data_bits = (64u64 + (SUBTILE_W as u64 * 4) * (ch as u64)) * 8;
+            let mut mismatches = 0usize;
+
+            // Screen one `<= 128x128` quadrant at a time using 256-bit VAES
+            // `AEGIS-128X2` (`8` × `64 B` steps per `512 B` row, 8 state YMMs +
+            // `alpha_mask` with zero YMM spills and no software prefetch).
+            const { assert!(SUBTILE_W == 128) };
+            for qx in 0..n_qx {
+                let x0 = qx * SUBTILE_W;
+                let cw = (width - x0).min(SUBTILE_W);
+                let q_hash = if cw == SUBTILE_W {
+                    let mut s = x86_vaes256::init_state(key, full_meta_lo, full_meta_hi);
+                    // SAFETY: Validated `last_end <= ctx.data.len()` above.
+                    let mut row_ptr = unsafe { src_base.add(y0 * stride + x0 * 4) };
+                    for _ in 0..ch {
+                        // SAFETY: `cw == SUBTILE_W == 128` (`512` bytes) is strictly in bounds.
+                        unsafe {
+                            for off in [0usize, 64, 128, 192, 256, 320, 384, 448] {
+                                let mut m0 = _mm256_loadu_si256(row_ptr.add(off).cast());
+                                let mut m1 = _mm256_loadu_si256(row_ptr.add(off + 32).cast());
+                                if !HAS_ALPHA {
+                                    m0 = _mm256_or_si256(m0, alpha_mask);
+                                    m1 = _mm256_or_si256(m1, alpha_mask);
+                                }
+                                x86_vaes256::aegis128x2_step(&mut s, m0, m1);
+                            }
+                            row_ptr = row_ptr.wrapping_add(stride);
+                        }
+                    }
+                    x86_vaes256::finalize(s, full_data_bits)
+                } else {
+                    let qrect = TileRect {
+                        x: x0 as u32,
+                        y: y0 as u32,
+                        w: cw as u32,
+                        h: ch as u32,
+                    };
+                    // SAFETY: Validated `last_end <= ctx.data.len()` above.
+                    unsafe {
+                        x86_vaes256::hash_rect_only_raw::<HAS_ALPHA>(key, src_base, stride, qrect)
+                    }
+                };
+
+                if q_hash != prev_hashes[qx] {
+                    // SAFETY: Quadrant `qx` over `[y0, y1)` is exclusively owned.
+                    let dirty = unsafe {
+                        diff_and_update_single_quad_impl::<HAS_ALPHA>(
+                            kernel,
+                            ctx,
+                            scans,
+                            qx,
+                            &mut prev_hashes[qx],
+                        )
+                    };
+                    if dirty {
+                        mismatches += 1;
+                        if mismatches > SCREEN_MAX_MISMATCHES && qx + 1 < n_qx {
+                            // SAFETY: `qx + 1 < n_qx` and band is exclusively owned.
+                            return unsafe {
+                                finish_screen_bailout_impl::<HAS_ALPHA>(
+                                    kernel,
+                                    ctx,
+                                    scans,
+                                    qx + 1,
+                                    prev_hashes,
+                                )
+                            };
+                        }
+                    }
+                }
+            }
+            true
+        }
     };
 }
 

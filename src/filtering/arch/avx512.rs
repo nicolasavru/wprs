@@ -1544,6 +1544,31 @@ impl RowDiffKernel for Kernel {
             );
         }
     }
+
+    #[inline(always)]
+    unsafe fn screen_and_diff_row_band_2d<const HAS_ALPHA: bool>(
+        self,
+        ctx: &ActiveRowBandCtx<'_>,
+        scans: &crate::filtering::tile_cache::SlotScans,
+        prev_hashes: &mut [tile_hash::TileHash],
+    ) -> bool {
+        if tile_hash::has_hw_vaes() {
+            // SAFETY: `self` witnesses AVX-512BW/VL/VBMI, `has_hw_vaes()` verified `vaes + avx2 + aes`,
+            // and caller upholds disjoint-row shadow and hash-slice invariants.
+            return unsafe {
+                screen_and_diff_row_band_vaes256::<HAS_ALPHA>(self, ctx, scans, prev_hashes)
+            };
+        }
+        if tile_hash::has_hw_aes() {
+            // SAFETY: `self` witnesses AVX-512BW/VL/VBMI, `has_hw_aes()` verified AES-NI,
+            // and caller upholds disjoint-row shadow and hash-slice invariants.
+            return unsafe {
+                screen_and_diff_row_band_aes::<HAS_ALPHA>(self, ctx, scans, prev_hashes)
+            };
+        }
+        // SAFETY: `self` witnesses AVX-512BW/VL/VBMI and caller upholds disjoint-row invariants.
+        unsafe { screen_and_diff_row_band_fallback::<HAS_ALPHA>(self, ctx, scans, prev_hashes) }
+    }
 }
 
 impl_finish_active_row_band_aes!(
