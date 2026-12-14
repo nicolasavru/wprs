@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::mem::MaybeUninit;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
@@ -325,8 +326,8 @@ fn test_shadow_diff_and_copy_miri_safe() {
                 let shadow_rows = DisjointImageMut::from_slice(&mut shadow, stride);
                 // SAFETY: Both rects lie inside `shadow` and are accessed single-threaded.
                 unsafe {
-                    copy_rect_to_shadow(bp, shadow_rows, rect_band);
-                    copy_rect_to_shadow(bp, shadow_rows, rect_strip);
+                    copy_rect_to_shadow(bp, shadow_rows.as_uninit(), rect_band);
+                    copy_rect_to_shadow(bp, shadow_rows.as_uninit(), rect_strip);
                     assert!(!diff_and_update_strip_with_tier::<true>(
                         tier,
                         src_img,
@@ -567,7 +568,7 @@ fn test_compute_partial_row_bands() {
 #[test]
 fn test_copy_rect_to_shadow_zero_width_or_height_is_noop() {
     let src = BufferPointer::from_slice(&[]);
-    let mut shadow_buf = Vec::<u8>::new();
+    let mut shadow_buf = Vec::<MaybeUninit<u8>>::new();
     let shadow = DisjointImageMut::from_slice(&mut shadow_buf, 16);
     for rect in [
         TileRect {
@@ -593,7 +594,7 @@ fn test_copy_rect_to_shadow_zero_width_or_height_is_noop() {
 #[should_panic(expected = "copy_rect_to_shadow")]
 fn test_copy_rect_to_shadow_stride_overflow_panics() {
     let src = BufferPointer::from_slice(&[]);
-    let mut shadow_buf = Vec::<u8>::new();
+    let mut shadow_buf = Vec::<MaybeUninit<u8>>::new();
     let shadow = DisjointImageMut::from_slice(&mut shadow_buf, usize::MAX);
     // SAFETY: `last_row * stride` overflows `usize` and panics before touching `shadow`.
     unsafe {
