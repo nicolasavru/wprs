@@ -230,6 +230,350 @@ mod detect {
     }
 }
 
+/// Defines a single-pass `SIMD + {aes,vaes}` active `RowBand2D` finisher
+/// inside an x86 SIMD tier module (`avx512`, `avx2`, or `ssse3`). Walks each
+/// remaining row strictly contiguously from `x = 0..width` (zero 512 B
+/// prefetcher holes), executing `CopyAndAbsorb` in-place on `bbox.full`
+/// quadrants and absorbing `!bbox.full` active quadrants directly from the
+/// L1d-hot 512 B `shadow` chunk just scanned by `diff_and_update_row`, with
+/// VEX `vaesenc` (zero `vzeroupper` transitions on AVX2/AVX-512) and a
+/// `copy_and_absorb` fast exit once `full_count == n_qx`.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+macro_rules! impl_diff_and_update_active_band_body {
+    (
+        $fn_name:ident,
+        $feat:literal,
+        $hash_mod:ident,
+        $absorb_macro:ident,
+        $alpha_mask:expr
+    ) => {
+        #[inline(never)]
+        #[target_feature(enable = $feat)]
+        unsafe fn $fn_name<const HAS_ALPHA: bool>(
+            kernel: Kernel,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            scans: &crate::filtering::tile_cache::SlotScans,
+            qx_bboxes: &mut [crate::filtering::phase_a::QuadBbox],
+            trigger_y: usize,
+            mut full_count: usize,
+        ) {
+            use std::mem::MaybeUninit;
+            use std::ptr;
+            use std::slice;
+            use std::sync::atomic::Ordering;
+
+            use crate::filtering::phase_a::CROP_CACHE_LOOKUP_MIN_PIXELS;
+            use crate::filtering::phase_a::CROP_MAX_AREA_PCT;
+            use crate::filtering::phase_a::STACK_HASH_CAP;
+            use crate::filtering::phase_a::SlotDirty;
+            use crate::filtering::tile_hash::$hash_mod;
+            use crate::filtering::tile_hash::BandRowAction;
+            use crate::filtering::tile_hash::RowTileHasher;
+            use crate::serialization::framing::SUBTILE_W;
+            use crate::vec4u8::Vec4u8;
+
+            let width = ctx.src.width();
+            let stride = ctx.stride;
+            let y0 = ctx.y0;
+            let y1 = ctx.y1;
+            assert!(y0 <= y1 && y1 <= ctx.src.height());
+            assert_eq!(stride, ctx.shadow.stride());
+            let n_qx = ctx.dirty_slots.len();
+            assert_eq!(n_qx, width.div_ceil(SUBTILE_W));
+            assert_eq!(qx_bboxes.len(), n_qx);
+            if width == 0 {
+                return;
+            }
+            assert!(y0 <= trigger_y && trigger_y < y1);
+            let ch = y1 - y0;
+            assert!(ch <= u16::MAX as usize);
+            let key = scans.key();
+
+            let mut stack_actions = [BandRowAction::Skip; STACK_HASH_CAP];
+            let mut heap_actions;
+            let qx_actions: &mut [BandRowAction] = if n_qx <= STACK_HASH_CAP {
+                &mut stack_actions[..n_qx]
+            } else {
+                heap_actions = vec![BandRowAction::Skip; n_qx];
+                &mut heap_actions
+            };
+            let mut stack_hashers = [MaybeUninit::<RowTileHasher>::uninit(); STACK_HASH_CAP];
+            let mut heap_hashers;
+            let qx_hashers: &mut [MaybeUninit<RowTileHasher>] = if n_qx <= STACK_HASH_CAP {
+                &mut stack_hashers[..n_qx]
+            } else {
+                heap_hashers = vec![MaybeUninit::<RowTileHasher>::uninit(); n_qx];
+                &mut heap_hashers
+            };
+
+            let absorbed_init = (trigger_y - y0) + 1;
+            let mut init_full_count = 0usize;
+            let mut x = 0usize;
+            for ((bbox, act), slot_h) in qx_bboxes
+                .iter()
+                .zip(qx_actions.iter_mut())
+                .zip(qx_hashers.iter_mut())
+            {
+                let cw = (width - x).min(SUBTILE_W);
+                let start_next = if bbox.full {
+                    init_full_count += 1;
+                    Some(BandRowAction::CopyAndAbsorb)
+                } else if ctx.cache_non_empty && bbox.is_dirty() {
+                    let area =
+                        usize::from(bbox.max_x - bbox.min_x) * usize::from(bbox.max_y - bbox.min_y);
+                    (area >= CROP_CACHE_LOOKUP_MIN_PIXELS).then_some(BandRowAction::AbsorbShadow)
+                } else {
+                    None
+                };
+                if let Some(next) = start_next {
+                    // SAFETY: Rows `[y0, trigger_y]` are finalized in `shadow`.
+                    let h = unsafe {
+                        $hash_mod::start_row_hasher_from_shadow::<HAS_ALPHA>(
+                            key,
+                            ctx.shadow.as_ptr(),
+                            stride,
+                            x * 4,
+                            y0,
+                            cw,
+                            ch,
+                            absorbed_init,
+                        )
+                    };
+                    slot_h.write(h);
+                    *act = next;
+                }
+                x += cw;
+            }
+            assert_eq!(full_count, init_full_count);
+
+            if trigger_y + 1 < y1 {
+                let row_bytes = width.checked_mul(4).expect("band row_bytes overflow.");
+                assert!(row_bytes <= stride);
+                let last_row_off = (y1 - 1)
+                    .checked_mul(stride)
+                    .expect("band data offset overflow.");
+                let last_end = last_row_off
+                    .checked_add(row_bytes)
+                    .expect("band data offset overflow.");
+                assert!(last_end <= ctx.data.len());
+            }
+
+            let alpha_mask = $alpha_mask;
+            let src_base = ctx.data.ptr();
+
+            for y in (trigger_y + 1)..y1 {
+                if full_count == n_qx {
+                    // SAFETY: Bounds validated above; every hasher slot is initialized.
+                    unsafe {
+                        $hash_mod::copy_and_absorb_band_rows::<HAS_ALPHA>(
+                            src_base,
+                            ctx.shadow.as_mut_ptr(),
+                            stride,
+                            width,
+                            y,
+                            y1,
+                            qx_hashers,
+                        );
+                    }
+                    break;
+                }
+
+                let ry = y - y0;
+                // SAFETY: `[y0, y1)` bounds validated above; `shadow` is exclusively owned.
+                let sh_row_base = unsafe { ctx.shadow.row_ptr(y, 0) };
+                let mut rem_aos = ctx.src.row(y);
+
+                let mut x = 0usize;
+                for ((bbox, act), slot_h) in qx_bboxes
+                    .iter_mut()
+                    .zip(qx_actions.iter_mut())
+                    .zip(qx_hashers.iter_mut())
+                {
+                    let cw = (width - x).min(SUBTILE_W);
+                    let (src_chunk, rest_aos) = rem_aos.split_at(cw);
+                    rem_aos = rest_aos;
+                    let x_bytes = x * 4;
+                    if bbox.full {
+                        // SAFETY: `bbox.full` guarantees `slot_h` was initialized and
+                        // transitioned to `CopyAndAbsorb` on an earlier row; `src_chunk`
+                        // and `sh_row_base` are valid for `cw * 4` bytes on row `y`.
+                        let h = unsafe { slot_h.assume_init_mut() };
+                        // SAFETY: Caller verified target features and exclusive row bounds.
+                        unsafe {
+                            $hash_mod::$absorb_macro!(
+                                HAS_ALPHA,
+                                true,
+                                h,
+                                src_chunk.ptr().cast::<u8>(),
+                                sh_row_base.add(x_bytes),
+                                alpha_mask
+                            );
+                        }
+                    } else {
+                        // SAFETY: `sh_row_base + x_bytes` is exclusively owned for `cw` `Vec4u8` pixels.
+                        let dst_chunk = unsafe {
+                            slice::from_raw_parts_mut(sh_row_base.add(x_bytes).cast::<Vec4u8>(), cw)
+                        };
+                        let mut became_full = false;
+                        let mut dirty = false;
+                        if let Some((fx, lx)) =
+                            crate::filtering::RowDiffKernel::diff_and_update_row::<HAS_ALPHA>(
+                                kernel, src_chunk, dst_chunk,
+                            )
+                        {
+                            dirty = true;
+                            let max_crop_area = (cw * ch * CROP_MAX_AREA_PCT) / 100;
+                            became_full = bbox.record_row(ry, fx, lx, max_crop_area);
+                            if became_full {
+                                full_count += 1;
+                            }
+                        }
+                        if *act != BandRowAction::Skip {
+                            // SAFETY: Non-`Skip` guarantees `slot_h` is initialized;
+                            // `dst_chunk` is L1d-hot from the diff above.
+                            let h = unsafe { slot_h.assume_init_mut() };
+                            // SAFETY: Caller verified target features and exclusive row bounds.
+                            unsafe {
+                                $hash_mod::$absorb_macro!(
+                                    HAS_ALPHA,
+                                    false,
+                                    h,
+                                    dst_chunk.as_ptr().cast::<u8>(),
+                                    ptr::null_mut(),
+                                    alpha_mask
+                                );
+                            }
+                            if became_full {
+                                *act = BandRowAction::CopyAndAbsorb;
+                            }
+                        } else if dirty {
+                            let area = usize::from(bbox.max_x - bbox.min_x)
+                                * usize::from(bbox.max_y - bbox.min_y);
+                            if became_full
+                                || (ctx.cache_non_empty && area >= CROP_CACHE_LOOKUP_MIN_PIXELS)
+                            {
+                                // SAFETY: Rows `[y0, y]` are finalized in `shadow`.
+                                let h = unsafe {
+                                    $hash_mod::start_row_hasher_from_shadow::<HAS_ALPHA>(
+                                        key,
+                                        ctx.shadow.as_ptr(),
+                                        stride,
+                                        x_bytes,
+                                        y0,
+                                        cw,
+                                        ch,
+                                        ry + 1,
+                                    )
+                                };
+                                slot_h.write(h);
+                                *act = if became_full {
+                                    BandRowAction::CopyAndAbsorb
+                                } else {
+                                    BandRowAction::AbsorbShadow
+                                };
+                            }
+                        }
+                    }
+                    x += cw;
+                }
+            }
+
+            // SAFETY: Every non-`Skip` slot was initialized and absorbed all `ch` rows.
+            unsafe {
+                $hash_mod::finish_band_hashers(qx_actions, qx_hashers, ctx.slot_base, scans);
+            }
+
+            for (slot, bbox) in ctx.dirty_slots.iter().zip(qx_bboxes.iter()) {
+                if bbox.full {
+                    slot.store(SlotDirty::FULL_RAW, Ordering::Relaxed);
+                } else if bbox.is_dirty() {
+                    let crop_area =
+                        usize::from(bbox.max_x - bbox.min_x) * usize::from(bbox.max_y - bbox.min_y);
+                    let has_quad_hash =
+                        ctx.cache_non_empty && crop_area >= CROP_CACHE_LOOKUP_MIN_PIXELS;
+                    slot.store(
+                        SlotDirty::encode_cropped(
+                            bbox.min_x,
+                            bbox.max_x,
+                            bbox.min_y,
+                            bbox.max_y,
+                            has_quad_hash,
+                        ),
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+        }
+    };
+}
+
+/// Defines `diff_and_update_row_band_2d_impl`, `diff_and_update_active_band_fallback`,
+/// and `diff_and_update_active_band_aes` (`AEGIS-128L`) inside an x86 SIMD tier
+/// module (`avx512`, `avx2`, or `ssse3`).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+macro_rules! impl_finish_active_row_band_aes {
+    ($base_feat:literal, $aes_feat:literal) => {
+        #[inline(never)]
+        #[target_feature(enable = $base_feat)]
+        unsafe fn diff_and_update_row_band_2d_impl<const HAS_ALPHA: bool>(
+            kernel: Kernel,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+        ) {
+            // SAFETY: Caller upholds disjoint-row shadow bounds invariants.
+            unsafe {
+                crate::filtering::phase_a::diff_and_update_row_band_2d_with::<Kernel, HAS_ALPHA>(
+                    kernel, ctx,
+                );
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        #[target_feature(enable = $base_feat)]
+        unsafe fn diff_and_update_active_band_fallback<const HAS_ALPHA: bool>(
+            kernel: Kernel,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            qx_bboxes: &mut [crate::filtering::phase_a::QuadBbox],
+            trigger_y: usize,
+            full_count: usize,
+        ) {
+            // SAFETY: Caller upholds disjoint-row shadow bounds invariants.
+            unsafe {
+                crate::filtering::phase_a::finish_active_row_band_2d_with::<Kernel, HAS_ALPHA>(
+                    kernel, ctx, qx_bboxes, trigger_y, full_count,
+                );
+            }
+        }
+
+        impl_diff_and_update_active_band_body!(
+            diff_and_update_active_band_aes,
+            $aes_feat,
+            x86_aes,
+            x86_absorb_one_hasher_row,
+            std::arch::x86_64::_mm_set1_epi32(
+                crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32 as i32
+            )
+        );
+    };
+}
+
+/// Defines `diff_and_update_active_band_vaes` (`AEGIS-128X2`, 256-bit VAES)
+/// inside an AVX2+ x86 SIMD tier module (`avx2` or `avx512`).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+macro_rules! impl_finish_active_row_band_vaes {
+    ($vaes_feat:literal) => {
+        impl_diff_and_update_active_band_body!(
+            diff_and_update_active_band_vaes,
+            $vaes_feat,
+            x86_vaes256,
+            x86_vaes256_absorb_one_hasher_row,
+            std::arch::x86_64::_mm256_set1_epi32(
+                crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32 as i32
+            )
+        );
+    };
+}
+
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod avx512;
 

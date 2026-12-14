@@ -106,6 +106,9 @@ use crate::filtering::palette::decode_palette_2bpp_scalar;
 use crate::filtering::palette::decode_palette_4bpp_scalar;
 use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
+use crate::filtering::phase_a::ActiveRowBandCtx;
+use crate::filtering::phase_a::QuadBbox;
+use crate::filtering::tile_hash;
 use crate::serialization::framing::packed_palette_indices_len;
 use crate::vec4u8::Vec4u8;
 
@@ -1281,7 +1284,55 @@ impl RowDiffKernel for Kernel {
         // SAFETY: `_mm_sfence` is baseline SSE (mandatory on all x86_64 CPUs).
         unsafe { _mm_sfence() };
     }
+
+    #[inline(always)]
+    unsafe fn diff_and_update_row_band_2d<const HAS_ALPHA: bool>(self, ctx: &ActiveRowBandCtx<'_>) {
+        // SAFETY: `self` witnesses `avx2`; caller upholds disjoint-row shadow invariants.
+        unsafe { diff_and_update_row_band_2d_impl::<HAS_ALPHA>(self, ctx) };
+    }
+
+    #[inline(always)]
+    unsafe fn finish_active_row_band_2d<const HAS_ALPHA: bool>(
+        self,
+        ctx: &ActiveRowBandCtx<'_>,
+        qx_bboxes: &mut [QuadBbox],
+        trigger_y: usize,
+        full_count: usize,
+    ) {
+        if let Some(scans) = ctx.slot_scans {
+            if tile_hash::has_hw_vaes() {
+                // SAFETY: `self` witnesses `avx2`, `has_hw_vaes()` verified
+                // `vaes + avx2 + aes`, and caller upholds disjoint-row shadow
+                // invariants.
+                unsafe {
+                    diff_and_update_active_band_vaes::<HAS_ALPHA>(
+                        self, ctx, scans, qx_bboxes, trigger_y, full_count,
+                    );
+                }
+                return;
+            }
+            if tile_hash::has_hw_aes() {
+                // SAFETY: `self` witnesses `avx2`, `has_hw_aes()` verified `aes`,
+                // and caller upholds disjoint-row shadow invariants.
+                unsafe {
+                    diff_and_update_active_band_aes::<HAS_ALPHA>(
+                        self, ctx, scans, qx_bboxes, trigger_y, full_count,
+                    );
+                }
+                return;
+            }
+        }
+        // SAFETY: `self` witnesses `avx2` and caller upholds disjoint-row shadow invariants.
+        unsafe {
+            diff_and_update_active_band_fallback::<HAS_ALPHA>(
+                self, ctx, qx_bboxes, trigger_y, full_count,
+            );
+        }
+    }
 }
+
+impl_finish_active_row_band_aes!("avx2", "avx2,aes");
+impl_finish_active_row_band_vaes!("avx2,vaes,aes");
 
 impl AosKernel for Kernel {
     #[inline(always)]

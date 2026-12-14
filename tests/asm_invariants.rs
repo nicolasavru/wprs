@@ -548,13 +548,15 @@ mod tests {
     fn encode_hot_workers_inlined_and_probe_free() {
         let bin = wprsd_asm();
 
-        // Per-row encode and diff helpers must never outline in `wprsd`.
+        // Per-row encode and hash helpers must never outline in `wprsd`.
         bin.assert_no_defined_filtering_symbols(&[
             "bgra_to_subgreen",
             "select_and_filter_row",
             "row_up",
             "row_sub",
+            "absorb_row",
             "simd_bytes::diff_and_update_row",
+            "simd_bytes::copy_and_scan_row",
             "simd_bytes::is_constant_plane",
         ]);
 
@@ -578,6 +580,56 @@ mod tests {
                 assert!(
                     func.has_register("%ymm"),
                     "Expected `%ymm` SIMD instructions in `{}`.",
+                    func.name,
+                );
+            }
+
+            #[cfg(not(all(
+                target_feature = "vaes",
+                target_feature = "avx2",
+                target_feature = "aes",
+            )))]
+            {
+                let avx2_active_aes =
+                    bin.require_matching("arch::avx2::diff_and_update_active_band_aes", 2, |f| {
+                        f.name
+                            .contains("arch::avx2::diff_and_update_active_band_aes")
+                    });
+                for func in avx2_active_aes {
+                    assert_no_stack_probes(func);
+                    assert_no_forbidden_calls(
+                        func,
+                        &["diff_and_update_row", "absorb_row", "bytemuck::"],
+                    );
+                    assert_no_legacy_movntdq(func);
+                    assert!(
+                        func.has_register("%ymm"),
+                        "Expected `%ymm` SIMD instructions in `{}`.",
+                        func.name,
+                    );
+                    assert!(
+                        func.has_mnemonic("vaesenc"),
+                        "Expected VEX `vaesenc` in `{}`.",
+                        func.name,
+                    );
+                }
+            }
+
+            let avx2_active_vaes =
+                bin.require_matching("arch::avx2::diff_and_update_active_band_vaes", 2, |f| {
+                    f.name
+                        .contains("arch::avx2::diff_and_update_active_band_vaes")
+                });
+            for func in avx2_active_vaes {
+                assert_no_stack_probes(func);
+                assert_no_forbidden_calls(
+                    func,
+                    &["diff_and_update_row", "absorb_row", "bytemuck::"],
+                );
+                assert_no_legacy_movntdq(func);
+                assert!(
+                    func.has_register("%ymm") && func.has_mnemonic("vaesenc"),
+                    "Expected `%ymm` and `vaesenc` in `{}`.",
                     func.name,
                 );
             }
@@ -644,6 +696,52 @@ mod tests {
             assert!(
                 func.has_register("%zmm"),
                 "Expected `%zmm` SIMD instructions in `{}`.",
+                func.name,
+            );
+        }
+
+        #[cfg(not(all(
+            target_feature = "vaes",
+            target_feature = "avx2",
+            target_feature = "aes",
+        )))]
+        {
+            let avx512_active_aes =
+                bin.require_matching("arch::avx512::diff_and_update_active_band_aes", 2, |f| {
+                    f.name
+                        .contains("arch::avx512::diff_and_update_active_band_aes")
+                });
+            for func in avx512_active_aes {
+                assert_no_stack_probes(func);
+                assert_no_forbidden_calls(
+                    func,
+                    &["diff_and_update_row", "absorb_row", "bytemuck::"],
+                );
+                assert_no_legacy_movntdq(func);
+                assert_no_masked_vmovdqu8_in_inner_loops(func);
+                assert!(
+                    func.has_register("%zmm") && func.has_mnemonic("vaesenc"),
+                    "Expected `%zmm` and `vaesenc` in `{}`.",
+                    func.name,
+                );
+            }
+        }
+
+        let avx512_active_vaes =
+            bin.require_matching("arch::avx512::diff_and_update_active_band_vaes", 2, |f| {
+                f.name
+                    .contains("arch::avx512::diff_and_update_active_band_vaes")
+            });
+        for func in avx512_active_vaes {
+            assert_no_stack_probes(func);
+            assert_no_forbidden_calls(func, &["diff_and_update_row", "absorb_row", "bytemuck::"]);
+            assert_no_legacy_movntdq(func);
+            assert_no_masked_vmovdqu8_in_inner_loops(func);
+            assert!(
+                func.has_register("%zmm")
+                    && func.has_register("%ymm")
+                    && func.has_mnemonic("vaesenc"),
+                "Expected `%zmm`, `%ymm`, and `vaesenc` in `{}`.",
                 func.name,
             );
         }
@@ -894,11 +992,14 @@ mod tests {
     fn tile_hash_aes_and_vaes_invariants() {
         let bin = wprsd_asm();
 
-        // Leaf kernels that must have zero calls into `wprs::filtering::`.
+        // Leaf/band kernels that must have zero calls into `wprs::filtering::`.
         let zero_call_kernels = [
+            "copy_and_absorb_band_rows",
             "hash_rect_solid_candidate",
             "copy_and_hash_solid_candidate",
             "copy_and_hash_with_overlap_solid_candidate",
+            "start_row_hasher_from_shadow",
+            "finish_band_hashers",
             "combine_quad_hashes",
         ];
 
@@ -909,7 +1010,7 @@ mod tests {
             target_feature = "aes",
         )))]
         {
-            let aes_syms = bin.require_matching("tile_hash::x86_aes::*", 5, |f| {
+            let aes_syms = bin.require_matching("tile_hash::x86_aes::*", 10, |f| {
                 f.name.contains("tile_hash::x86_aes::")
             });
             for func in &aes_syms {
@@ -922,6 +1023,8 @@ mod tests {
                         "finalize",
                         "aegis128l_step",
                         "load_init_state",
+                        "load_hasher_state",
+                        "store_hasher_state",
                         "xmm_all_opaque",
                         "bytemuck::",
                     ],
@@ -950,7 +1053,7 @@ mod tests {
         }
 
         // --- VAES-256 (`tile_hash::x86_vaes256`, AEGIS-128X2) ---
-        let vaes_syms = bin.require_matching("tile_hash::x86_vaes256::*", 4, |f| {
+        let vaes_syms = bin.require_matching("tile_hash::x86_vaes256::*", 9, |f| {
             f.name.contains("tile_hash::x86_vaes256::")
         });
         for func in &vaes_syms {
@@ -964,6 +1067,8 @@ mod tests {
                     "aegis128x2_step",
                     "aegis128l_step",
                     "load_init_state",
+                    "load_hasher_state",
+                    "store_hasher_state",
                     "ymm_all_opaque",
                     "bytemuck::",
                 ],
