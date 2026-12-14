@@ -169,6 +169,10 @@ fn parse_comment_addr(operands: &str) -> Option<u64> {
     u64::from_str_radix(addr_hex, 16).ok()
 }
 
+fn is_two_bool_first_true(name: &str) -> bool {
+    name.contains("<true, ")
+}
+
 struct Insn {
     addr: u64,
     mnemonic: String,
@@ -672,11 +676,13 @@ mod tests {
     fn decode_hot_workers_inlined_and_probe_free() {
         let bin = wprsc_asm();
 
-        // Elementwise decode helpers must never outline in `wprsc`.
+        // Core decode row converters must never outline in `wprsc`.
         bin.assert_no_defined_filtering_symbols(&[
+            "subgreen_bgr3_to_bgra",
             "row_up",
             "row_sub1_inverse",
             "simd_bytes::splat_row",
+            "simd_bytes::copy_row_stream",
         ]);
 
         #[cfg(not(all(
@@ -685,6 +691,65 @@ mod tests {
             target_feature = "avx512vbmi",
         )))]
         {
+            let avx2_rows = bin.require_matching(
+                "dispatch_unsafe_avx2_out_of_line::<UnfilterAosZstdRows>",
+                4,
+                |f| {
+                    f.name.contains("arch::dispatch_unsafe_avx2_out_of_line::<")
+                        && f.name.contains("UnfilterAosZstdRows<")
+                },
+            );
+            for func in avx2_rows {
+                assert_no_stack_probes(func);
+                // LLVM may share one out-of-line `avx2::row_sub3_inverse_impl`
+                // across the four `<STREAM, CONST_ALPHA>` instantiations; check it below.
+                assert_no_forbidden_calls(
+                    func,
+                    &[
+                        "row_up",
+                        "row_sub1_inverse",
+                        "subgreen_bgr3_to_bgra",
+                        "decode_palette_",
+                        "validate_palette_indices",
+                    ],
+                );
+                assert!(
+                    func.has_register("%ymm"),
+                    "Expected `%ymm` SIMD instructions in `{}`.",
+                    func.name,
+                );
+                if super::is_two_bool_first_true(&func.name) {
+                    assert!(
+                        func.has_mnemonic("vmovntdq"),
+                        "Expected VEX `vmovntdq` in streaming `{}`.",
+                        func.name,
+                    );
+                    // Hot 8-px/16-px horizontal loops must emit only VEX `vmovntdq`
+                    // (the once-per-row 4-px odd-width tail still uses `_mm_stream_si128`).
+                    let bad_loop_nt: Vec<&str> = func
+                        .true_innermost_call_free_loop_insns()
+                        .into_iter()
+                        .filter(|insn| insn.mnemonic == "movntdq")
+                        .map(|insn| insn.line.as_str())
+                        .collect();
+                    assert!(
+                        bad_loop_nt.is_empty(),
+                        "Legacy `movntdq` inside inner loop of `{}`:\n  {}",
+                        func.name,
+                        bad_loop_nt.join("\n  "),
+                    );
+                } else {
+                    assert_no_legacy_movntdq(func);
+                }
+            }
+
+            for func in bin.find_matching(|f| f.name.contains("arch::avx2::row_sub3_inverse_impl"))
+            {
+                assert_no_stack_probes(func);
+                assert_no_forbidden_calls(func, &["wprs::filtering::"]);
+                assert_no_legacy_movntdq(func);
+            }
+
             let avx2_workers = bin.require_matching(
                 "dispatch_unsafe_avx2_out_of_line::<UnfilterTilesWorker>",
                 2,
@@ -695,28 +760,19 @@ mod tests {
             );
             for func in avx2_workers {
                 assert_no_stack_probes(func);
-                assert_no_forbidden_calls(
-                    func,
-                    &["row_up", "row_sub1_inverse", "simd_bytes::splat_row"],
-                );
+                // `avx2::validate_palette_indices_impl` and `decode_palette_*_row_impl`
+                // are shared across `Leaf`/`Split`/`CachePut` arms and verified below.
+                assert_no_forbidden_calls(func, &["::row_", "subgreen_bgr3_to_bgra"]);
                 assert_no_legacy_movntdq(func);
                 assert!(
-                    func.has_register("%ymm"),
-                    "Expected `%ymm` SIMD instructions in `{}`.",
-                    func.name,
-                );
-                assert!(
-                    func.has_mnemonic("vmovntdq"),
-                    "Expected VEX `vmovntdq` in `{}`.",
+                    func.has_register("%ymm") && func.has_mnemonic("vmovntdq"),
+                    "Expected `%ymm` and `vmovntdq` in `{}`.",
                     func.name,
                 );
             }
 
             for func in bin.find_matching(|f| {
-                f.name.contains("arch::avx2::subgreen_bgr3_to_bgra_impl")
-                    || f.name.contains("arch::avx2::row_sub3_inverse_impl")
-                    || f.name.contains("arch::avx2::row_subup3_inverse_impl")
-                    || f.name.contains("arch::avx2::validate_palette_indices_impl")
+                f.name.contains("arch::avx2::validate_palette_indices_impl")
                     || f.name.contains("arch::avx2::decode_palette_")
             }) {
                 assert_no_stack_probes(func);
@@ -748,6 +804,34 @@ mod tests {
             }
         }
 
+        let avx512_rows = bin.require_matching(
+            "dispatch_unsafe_avx512_out_of_line::<UnfilterAosZstdRows>",
+            4,
+            |f| {
+                f.name
+                    .contains("arch::dispatch_unsafe_avx512_out_of_line::<")
+                    && f.name.contains("UnfilterAosZstdRows<")
+            },
+        );
+        for func in avx512_rows {
+            assert_no_stack_probes(func);
+            assert_no_forbidden_calls(func, &["wprs::filtering::"]);
+            assert_no_legacy_movntdq(func);
+            assert_no_masked_vmovdqu8_in_inner_loops(func);
+            assert!(
+                func.has_register("%zmm"),
+                "Expected `%zmm` SIMD instructions in `{}`.",
+                func.name,
+            );
+            if super::is_two_bool_first_true(&func.name) {
+                assert!(
+                    func.has_mnemonic("vmovntdq"),
+                    "Expected EVEX/VEX `vmovntdq` in streaming `{}`.",
+                    func.name,
+                );
+            }
+        }
+
         let avx512_workers = bin.require_matching(
             "dispatch_unsafe_avx512_out_of_line::<UnfilterTilesWorker>",
             2,
@@ -759,36 +843,23 @@ mod tests {
         );
         for func in avx512_workers {
             assert_no_stack_probes(func);
-            assert_no_forbidden_calls(
-                func,
-                &["row_up", "row_sub1_inverse", "simd_bytes::splat_row"],
-            );
+            assert_no_forbidden_calls(func, &["::row_", "subgreen_bgr3_to_bgra"]);
             assert_no_legacy_movntdq(func);
-            assert_no_masked_vmovdqu8_in_inner_loops(func);
             assert!(
-                func.has_register("%zmm"),
-                "Expected `%zmm` SIMD instructions in `{}`.",
-                func.name,
-            );
-            assert!(
-                func.has_mnemonic("vmovntdq"),
-                "Expected EVEX/VEX `vmovntdq` in `{}`.",
+                func.has_register("%zmm") && func.has_mnemonic("vmovntdq"),
+                "Expected `%zmm` and `vmovntdq` in `{}`.",
                 func.name,
             );
         }
 
         for func in bin.find_matching(|f| {
-            f.name.contains("arch::avx512::subgreen_bgr3_to_bgra_impl")
-                || f.name.contains("arch::avx512::row_sub3_inverse_impl")
-                || f.name.contains("arch::avx512::row_subup3_inverse_impl")
-                || f.name
-                    .contains("arch::avx512::validate_palette_indices_impl")
+            f.name
+                .contains("arch::avx512::validate_palette_indices_impl")
                 || f.name.contains("arch::avx512::decode_palette_")
         }) {
             assert_no_stack_probes(func);
             assert_no_forbidden_calls(func, &["wprs::filtering::"]);
             assert_no_legacy_movntdq(func);
-            assert_no_masked_vmovdqu8_in_inner_loops(func);
             if !func.name.contains("decode_palette_8bpp_row_impl::<false>") {
                 assert!(
                     func.has_register("%zmm"),

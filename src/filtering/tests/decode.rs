@@ -17,11 +17,15 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use rkyv::util::AlignedVec;
+
 use super::fill_smooth_photo;
 use super::test_vec;
 use super::with_test_codec;
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::AosKernel;
 use crate::filtering::ClientTileCache;
+use crate::filtering::ScalarKernel;
 use crate::filtering::ServerTileCache;
 use crate::filtering::ValidatedTileStream;
 use crate::filtering::arch;
@@ -32,6 +36,7 @@ use crate::filtering::filter_and_compress;
 use crate::filtering::filter_and_compress_full_streaming;
 use crate::serialization::ClientId;
 use crate::serialization::framing::AlphaChannel;
+use crate::serialization::framing::CachePut;
 use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::framing::CompressedTiles;
@@ -47,6 +52,7 @@ use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::ShardingDecompressor;
+use crate::vec4u8::Vec4u8;
 
 #[test]
 #[cfg_attr(miri, ignore)]
@@ -834,6 +840,154 @@ fn test_palette_streaming_roundtrip_and_malformed_unfilter_all_tiers() {
                 canvas.iter().all(|&b| b == 0xA5),
                 "tier={tier:?} partially corrupted canvas on malformed case {name}"
             );
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_aos_mixed_predictor_transitions_across_tiers() {
+    // Explicit sequence exercising every `(prev_mode -> cur_mode)` transition
+    // among `{0=None, 1=Sub, 2=Up, 3=SubUp}`, including `Up -> None/Sub`
+    // (where fused `Up` skips writing `cur_dec`), `Up -> Up/SubUp` (where
+    // fused `Up` must populate `cur_dec` for the next row), and ending on
+    // `Up` as the final row (`next_needs_prev == false`).
+    let pred_seq: [u8; 20] = [0, 2, 0, 1, 2, 1, 2, 2, 3, 2, 3, 3, 0, 3, 1, 3, 2, 0, 2, 2];
+    let th = pred_seq.len();
+    let mut predictors = vec![0u8; th.div_ceil(4)];
+    for (ry, &p) in pred_seq.iter().enumerate() {
+        predictors[ry >> 2] |= p << ((ry & 3) * 2);
+    }
+
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+    let widths = [
+        1usize, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 15, 16, 17, 23, 24, 25, 31, 32, 40, 48, 63, 64,
+        72, 120, 127, 128, 255, 256,
+    ];
+
+    for &tw in &widths {
+        let row_b = tw * 3;
+        for (format, alpha_kind) in [
+            (BufferFormat::Xrgb8888, 0u8),
+            (BufferFormat::Argb8888, 1),
+            (BufferFormat::Argb8888, 2),
+        ] {
+            let mut expected_px = Vec::with_capacity(tw * th);
+            let mut raw_bgr_rows = Vec::with_capacity(th);
+            let mut raw_alpha = Vec::with_capacity(tw * th);
+            for ry in 0..th {
+                let mut row_px = Vec::with_capacity(tw);
+                for x in 0..tw {
+                    let k = (ry * 131 + x * 37 + tw * 17 + usize::from(alpha_kind) * 53) as u32;
+                    let a = match alpha_kind {
+                        0 => 0xFF,
+                        1 => 0xA7,
+                        _ => ((k * 19 + 7) & 0xFF) as u8,
+                    };
+                    row_px.push(Vec4u8(
+                        ((k * 13 + 5) & 0xFF) as u8,
+                        ((k * 29 + 11) & 0xFF) as u8,
+                        ((k * 43 + 17) & 0xFF) as u8,
+                        a,
+                    ));
+                }
+                let mut bgr = vec![0u8; row_b];
+                let mut alp = vec![0u8; tw];
+                let p = row_px.as_ptr();
+                // SAFETY: `row_px` outlives `bp`.
+                let bp = unsafe { BufferPointer::new(&p, tw) };
+                ScalarKernel.bgra_to_subgreen_bgr3::<true>(bp, &mut bgr, &mut alp);
+                expected_px.extend_from_slice(&row_px);
+                raw_bgr_rows.push(bgr);
+                raw_alpha.extend_from_slice(&alp);
+            }
+
+            let mut filt_bgr = vec![0u8; row_b * th];
+            for ry in 0..th {
+                let dst = &mut filt_bgr[ry * row_b..(ry + 1) * row_b];
+                match pred_seq[ry] {
+                    0 => dst.copy_from_slice(&raw_bgr_rows[ry]),
+                    1 => ScalarKernel.row_sub3_forward(&raw_bgr_rows[ry], dst),
+                    2 => ScalarKernel.row_up_forward(&raw_bgr_rows[ry], &raw_bgr_rows[ry - 1], dst),
+                    _ => {
+                        ScalarKernel.row_up_forward(&raw_bgr_rows[ry], &raw_bgr_rows[ry - 1], dst);
+                        ScalarKernel.row_sub3_forward_in_place(dst);
+                    },
+                }
+            }
+
+            let alpha = match alpha_kind {
+                0 => AlphaChannel::Omitted,
+                1 => AlphaChannel::Constant(0xA7),
+                _ => {
+                    let mut a_filt = vec![0u8; tw * th];
+                    ScalarKernel.row_sub1_forward(&raw_alpha[..tw], &mut a_filt[..tw]);
+                    for ry in 1..th {
+                        ScalarKernel.row_up_forward(
+                            &raw_alpha[ry * tw..(ry + 1) * tw],
+                            &raw_alpha[(ry - 1) * tw..ry * tw],
+                            &mut a_filt[ry * tw..(ry + 1) * tw],
+                        );
+                    }
+                    AlphaChannel::Uncompressed(a_filt)
+                },
+            };
+
+            let payload = LeafPayload::AosZstd {
+                predictors: predictors.clone(),
+                color: EncodedBytes::Uncompressed(filt_bgr),
+                alpha,
+            };
+            let meta = BufferMetadata {
+                width: tw as i32,
+                height: th as i32,
+                stride: (tw * 4) as i32,
+                format,
+            };
+            let tile_rects = [TileRect {
+                x: 0,
+                y: 0,
+                w: tw as u32,
+                h: th as u32,
+            }];
+            let expected_bytes: &[u8] = bytemuck::cast_slice(&expected_px);
+
+            for tier in arch::Tier::supported_tiers() {
+                for use_cache in [false, true] {
+                    let mut cache = ClientTileCache::new();
+                    let mut canvas: AlignedVec<64> = AlignedVec::with_capacity(tw * th * 4);
+                    canvas.resize(tw * th * 4, 0x5A);
+                    let tile = CompressedTile {
+                        tile_idx: 0,
+                        cache_put: use_cache.then_some(CachePut::small(0)),
+                        payload: TilePayload::Leaf(payload.clone()),
+                    };
+                    let emitted = AtomicBool::new(false);
+                    // SAFETY: `tile_rects` is validated within `meta` and `canvas` has exact frame byte length.
+                    unsafe {
+                        unfilter_tiles_parallel_with_tier(
+                            tier,
+                            &mut decomp,
+                            meta,
+                            canvas.len(),
+                            None,
+                            &tile_rects,
+                            Some(&mut canvas),
+                            use_cache.then_some(&mut cache),
+                            || {
+                                (!emitted.swap(true, Ordering::Relaxed))
+                                    .then(|| Ok(Cow::Borrowed(&tile)))
+                            },
+                        )
+                        .unwrap();
+                    }
+                    assert_eq!(
+                        canvas.as_slice(),
+                        expected_bytes,
+                        "tier={tier:?} tw={tw} alpha_kind={alpha_kind} use_cache={use_cache}"
+                    );
+                }
+            }
         }
     }
 }
