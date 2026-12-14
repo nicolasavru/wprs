@@ -470,7 +470,7 @@ fn row_sub1_inverse_impl(src: &[u8], dst: &mut [u8]) {
 fn diff_and_update_row_impl<const HAS_ALPHA: bool>(
     src: BufferPointer<Vec4u8>,
     shadow: &mut [Vec4u8],
-) -> bool {
+) -> Option<(usize, usize)> {
     // SAFETY: `#[target_feature(enable = "ssse3")]` is active.
     unsafe { simd_bytes::diff_and_update_row::<Ssse3Bytes, HAS_ALPHA>(src, shadow) }
 }
@@ -507,7 +507,7 @@ impl RowDiffKernel for Kernel {
         self,
         src: BufferPointer<Vec4u8>,
         shadow: &mut [Vec4u8],
-    ) -> bool {
+    ) -> Option<(usize, usize)> {
         // SAFETY: `Kernel` witnesses SSSE3 support.
         unsafe { diff_and_update_row_impl::<HAS_ALPHA>(src, shadow) }
     }
