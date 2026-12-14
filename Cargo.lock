@@ -2418,6 +2418,7 @@ dependencies = [
  "enum-as-inner 0.7.0",
  "futures-core",
  "getrandom",
+ "hashbrown",
  "home",
  "nix 0.32.0",
  "num_enum",

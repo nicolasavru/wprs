@@ -28,6 +28,7 @@ calloop = { version = "0.14.5", features = ["signals"] }
 crossbeam-channel = "0.5.17"
 enum-as-inner = "0.7.0"
 futures-core = { version = "0.3.34", optional = true, default-features = false }
+hashbrown = { version = "0.17.2", default-features = false }
 home = "0.5.12"
 nix = { version = "0.32.0", features = ["fs", "socket", "user"] }
 num_enum = "0.7.6"
