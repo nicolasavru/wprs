@@ -856,13 +856,6 @@ impl<S> Drop for WorkerPool<S> {
     }
 }
 
-fn tj_error(handle: turbojpeg::raw::tjhandle) -> anyhow::Error {
-    // SAFETY: `tj3GetErrorStr` returns a valid NUL-terminated error string for
-    // either a live handle or `NULL`.
-    let msg = unsafe { CStr::from_ptr(turbojpeg::raw::tj3GetErrorStr(handle)) };
-    anyhow!("turbojpeg: {}", msg.to_string_lossy())
-}
-
 // Perceptual YCbCr luma base quantization matrix (`kBaseQuantMatrixYCbCr[0..64]`)
 // and low-quality frequency exponents (`kExponent`) from upstream `libjxl`
 // (`lib/jpegli/quant.cc`), stored in natural 8x8 row-major DCT order.
@@ -938,8 +931,18 @@ fn compute_jpegli_yc135_tables(quality: u8) -> ([c_uint; 64], [c_uint; 64]) {
     (y_table, c_table)
 }
 
+// Ensure `rustc` links `turbojpeg-sys` (and its static `libturbojpeg.a`) into
+// `wprs` so `src/jpeg_dqt_shim.c`'s `jpeg_*` symbols resolve when linking
+// binaries and integration tests without pulling the `turbojpeg` wrapper crate.
+extern crate turbojpeg_sys as _;
+
 #[repr(C)]
 struct WprsJpegCompressor {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct WprsJpegDecompressor {
     _private: [u8; 0],
 }
 
@@ -965,9 +968,26 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> c_int;
+    fn wprs_jpeg_decompressor_new() -> *mut WprsJpegDecompressor;
+    fn wprs_jpeg_decompressor_free(decomp: *mut WprsJpegDecompressor);
+    fn wprs_jpeg_decompress_bgrx(
+        decomp: *mut WprsJpegDecompressor,
+        src_jpeg: *const u8,
+        src_len: usize,
+        expected_w: u32,
+        expected_h: u32,
+        y_table: *const c_uint,
+        c_table: *const c_uint,
+        dst_bgrx: *mut u8,
+        dst_pitch: usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
 }
 
 struct RawJpegCompressor {
+    // Safety invariant: non-null, exclusively owned handle returned by
+    // `wprs_jpeg_compressor_new` and freed once in `Drop`.
     handle: *mut WprsJpegCompressor,
     cached_quality: Option<u8>,
     y_table: [c_uint; 64],
@@ -1102,41 +1122,124 @@ impl RawJpegCompressor {
 }
 
 struct RawJpegDecompressor {
-    handle: turbojpeg::raw::tjhandle,
+    // Safety invariant: non-null, exclusively owned handle returned by
+    // `wprs_jpeg_decompressor_new` and freed once in `Drop`.
+    handle: *mut WprsJpegDecompressor,
+    cached_quality: Option<u8>,
+    y_table: [c_uint; 64],
+    c_table: [c_uint; 64],
 }
 
-// SAFETY: Each libjpeg-turbo handle owns independent decompression state and is
-// moved into a single worker thread slot (never shared concurrently).
+// SAFETY: Each `WprsJpegDecompressor` owns an independent
+// `jpeg_decompress_struct` and is moved into a single worker thread slot
+// (never shared concurrently).
 unsafe impl Send for RawJpegDecompressor {}
 
 impl Drop for RawJpegDecompressor {
     fn drop(&mut self) {
-        // SAFETY: `self.handle` was created by `tj3Init` and is destroyed once.
-        unsafe { turbojpeg::raw::tj3Destroy(self.handle) };
+        // SAFETY: `self.handle` was created by `wprs_jpeg_decompressor_new` and
+        // is destroyed once.
+        unsafe { wprs_jpeg_decompressor_free(self.handle) };
     }
 }
 
 impl RawJpegDecompressor {
     fn new() -> Result<Self> {
-        // SAFETY: `tj3Init` takes a valid `TJINIT` enum value.
-        let handle =
-            unsafe { turbojpeg::raw::tj3Init(turbojpeg::raw::TJINIT_TJINIT_DECOMPRESS as c_int) };
+        // SAFETY: Allocates and initializes an opaque `wprs_jpeg_decompressor`.
+        let handle = unsafe { wprs_jpeg_decompressor_new() };
         if handle.is_null() {
-            return Err(tj_error(ptr::null_mut()));
+            bail!("libjpeg-turbo: failed to initialize JPEG decompressor");
         }
-        let this = Self { handle };
-        // SAFETY: `self.handle` is a valid live decompressor handle.
-        let res = unsafe {
-            turbojpeg::raw::tj3Set(
-                this.handle,
-                turbojpeg::raw::TJPARAM_TJPARAM_SCANLIMIT as c_int,
-                MAX_JPEG_PROGRESSIVE_SCANS as c_int,
+        Ok(Self {
+            handle,
+            cached_quality: None,
+            y_table: [1; 64],
+            c_table: [1; 64],
+        })
+    }
+
+    /// Validates that `data` is a single-scan 8-bit baseline YCbCr JPEG matching
+    /// `expected_w x expected_h`, pre-seeds deterministic `jpegli-YC135`
+    /// quantization tables for `quality` (`1..=100`) and static Annex K Huffman
+    /// tables, and decodes directly into `dst` (row stride
+    /// `pitch >= expected_w * 4`) as `JCS_EXT_BGRA` (guaranteeing byte 3 is
+    /// `0xFF` for every pixel).
+    ///
+    /// # Safety
+    /// `dst` must be writable (may be uninitialized) for `expected_h` rows of
+    /// `expected_w * 4` bytes separated by `pitch >= expected_w * 4` bytes,
+    /// with no concurrent reads or writes within
+    /// `[row * pitch .. row * pitch + expected_w * 4)`.
+    unsafe fn decompress_bgrx_into(
+        &mut self,
+        data: &[u8],
+        quality: u8,
+        expected_w: usize,
+        expected_h: usize,
+        dst: *mut u8,
+        pitch: usize,
+    ) -> Result<()> {
+        if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
+            bail!(
+                "invalid JPEG quality {quality}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
+            );
+        }
+        if data.is_empty() {
+            bail!("empty JPEG payload");
+        }
+        if expected_w == 0
+            || expected_h == 0
+            || expected_w
+                .checked_mul(4)
+                .is_none_or(|row_bytes| pitch < row_bytes)
+        {
+            bail!("invalid JPEG decode geometry {expected_w}x{expected_h} pitch={pitch}");
+        }
+        let width_u32: u32 = expected_w
+            .try_into()
+            .context(loc!(), "JPEG decode width exceeds u32")?;
+        let height_u32: u32 = expected_h
+            .try_into()
+            .context(loc!(), "JPEG decode height exceeds u32")?;
+
+        if self.cached_quality != Some(quality) {
+            let (y_table, c_table) = compute_jpegli_yc135_tables(quality);
+            self.y_table = y_table;
+            self.c_table = c_table;
+            self.cached_quality = Some(quality);
+        }
+
+        let mut err_buf = [0u8; 256];
+        // SAFETY:
+        // Operation: `wprs_jpeg_decompress_bgrx` FFI call.
+        // Evidence: `self.handle` is a live decompressor allocated by
+        // `wprs_jpeg_decompressor_new`; `data` is readable for `data.len()`
+        // bytes; `self.y_table` and `self.c_table` each hold 64 initialized
+        // `c_uint` entries; the caller upholds `# Safety` for `dst`
+        // (`expected_h` writable rows of `expected_w * 4` bytes at stride
+        // `pitch`, not concurrently accessed); and `err_buf` is an exclusively
+        // borrowed writable stack buffer (`c_char` has align 1 and size 1).
+        let rc = unsafe {
+            wprs_jpeg_decompress_bgrx(
+                self.handle,
+                data.as_ptr(),
+                data.len(),
+                width_u32,
+                height_u32,
+                self.y_table.as_ptr(),
+                self.c_table.as_ptr(),
+                dst,
+                pitch,
+                err_buf.as_mut_ptr().cast::<c_char>(),
+                err_buf.len(),
             )
         };
-        if res != 0 {
-            return Err(tj_error(this.handle));
+        if rc != 0 {
+            let msg = CStr::from_bytes_until_nul(&err_buf)
+                .map_or_else(|_| String::from_utf8_lossy(&err_buf), CStr::to_string_lossy);
+            bail!("libjpeg-turbo: {msg}");
         }
-        Ok(this)
+        Ok(())
     }
 }
 
@@ -1378,6 +1481,33 @@ impl WorkerZstdCompressor {
     }
 }
 
+/// Worst-case compressed JPEG buffer size matching `libjpeg-turbo`'s
+/// `tj3JPEGBufSize(width, height, subsamp)`.
+fn jpeg_compressed_buf_len(width: usize, height: usize, subsamp: JpegSubsamp) -> Result<usize> {
+    if width == 0 || height == 0 {
+        bail!("invalid JPEG dimensions {width}x{height}");
+    }
+    let (mcu_w, mcu_h, chroma_sf): (usize, usize, usize) = match subsamp {
+        JpegSubsamp::Sub444 => (8, 8, 4),
+        JpegSubsamp::Sub422 => (16, 8, 2),
+        JpegSubsamp::Sub420 => (16, 16, 1),
+    };
+    let pad_w = width
+        .checked_next_multiple_of(mcu_w)
+        .context(loc!(), "JPEG padded width overflow")?;
+    let pad_h = height
+        .checked_next_multiple_of(mcu_h)
+        .context(loc!(), "JPEG padded height overflow")?;
+    let pixels = pad_w
+        .checked_mul(pad_h)
+        .context(loc!(), "JPEG padded pixel count overflow")?;
+    let body = pixels
+        .checked_mul(2 + chroma_sf)
+        .context(loc!(), "JPEG compressed buffer size overflow")?;
+    body.checked_add(2048)
+        .context(loc!(), "JPEG compressed buffer size overflow")
+}
+
 pub(crate) struct CompressorWorkerState {
     pub(crate) compressor: WorkerZstdCompressor,
     pub(crate) zstd_scratch: Vec<u8>,
@@ -1499,8 +1629,7 @@ impl CompressorWorkerState {
             bail!("invalid JPEG encode geometry {width}x{height} pitch={pitch}");
         }
 
-        let needed =
-            turbojpeg::compressed_buf_len(width, height, subsamp.into()).location(loc!())?;
+        let needed = jpeg_compressed_buf_len(width, height, subsamp).location(loc!())?;
         if self.jpeg_out.len() < needed {
             self.jpeg_out.resize(needed, 0);
         }
@@ -1592,10 +1721,6 @@ pub(crate) fn compress_bytes(
     EncodedBytes::Uncompressed(data.to_vec())
 }
 
-/// Progressive scan limit for [`RawJpegDecompressor`] (baseline JPEGs use 1
-/// scan; capping prevents crafted multi-scan progressive DoS bombs).
-const MAX_JPEG_PROGRESSIVE_SCANS: u32 = 100;
-
 pub(crate) struct DecompressorWorkerState {
     pub(crate) worker_idx: usize,
     pub(crate) decompressor: Option<Decompressor<'static>>,
@@ -1629,9 +1754,11 @@ impl DecompressorWorkerState {
         })
     }
 
-    /// Validates the JPEG header matches `expected_w x expected_h` in a single
-    /// `tj3DecompressHeader` call and decodes `data` directly into `dst` (with
-    /// row stride `pitch >= expected_w * 4` bytes) as `TJPF_BGRA` (guaranteeing
+    /// Validates the JPEG header matches `expected_w x expected_h` (8-bit
+    /// single-scan baseline YCbCr) in a single pass with deterministic
+    /// `jpegli-YC135(quality)` quantization tables and static Annex K Huffman
+    /// tables pre-seeded, and decodes `data` directly into `dst` (with row
+    /// stride `pitch >= expected_w * 4` bytes) as `JCS_EXT_BGRA` (guaranteeing
     /// byte 3 is `0xFF` for every decoded pixel).
     ///
     /// # Safety
@@ -1645,73 +1772,25 @@ impl DecompressorWorkerState {
     pub(crate) unsafe fn decompress_jpeg_into_raw(
         &mut self,
         data: &[u8],
+        quality: u8,
         expected_w: usize,
         expected_h: usize,
         dst: *mut u8,
         pitch: usize,
     ) -> Result<()> {
-        if expected_w == 0
-            || expected_h == 0
-            || expected_w
-                .checked_mul(4)
-                .is_none_or(|row_bytes| pitch < row_bytes)
-        {
-            bail!("invalid JPEG decode geometry {expected_w}x{expected_h} pitch={pitch}");
-        }
-        let pitch_i: c_int = pitch
-            .try_into()
-            .context(loc!(), "JPEG decode pitch exceeds c_int")?;
-        let data_len: turbojpeg::raw::size_t = data
-            .len()
-            .try_into()
-            .context(loc!(), "JPEG payload len exceeds size_t")?;
-
         let decomp = match &mut self.jpeg_decompressor {
             Some(d) => d,
             None => self
                 .jpeg_decompressor
                 .insert(RawJpegDecompressor::new().location(loc!())?),
         };
-        // SAFETY: `decomp.handle` is a valid decompressor handle and `data` is
-        // readable for `data_len` bytes.
-        let hdr_res =
-            unsafe { turbojpeg::raw::tj3DecompressHeader(decomp.handle, data.as_ptr(), data_len) };
-        if hdr_res != 0 {
-            return Err(tj_error(decomp.handle)).location(loc!());
-        }
-        // SAFETY: `tj3DecompressHeader` succeeded on `decomp.handle`.
-        let (w, h) = unsafe {
-            (
-                turbojpeg::raw::tj3Get(
-                    decomp.handle,
-                    turbojpeg::raw::TJPARAM_TJPARAM_JPEGWIDTH as c_int,
-                ),
-                turbojpeg::raw::tj3Get(
-                    decomp.handle,
-                    turbojpeg::raw::TJPARAM_TJPARAM_JPEGHEIGHT as c_int,
-                ),
-            )
-        };
-        if w < 0 || h < 0 || w as usize != expected_w || h as usize != expected_h {
-            bail!("JPEG dimensions {w}x{h} do not match tile rect {expected_w}x{expected_h}");
-        }
-        // SAFETY: Header dimensions equal `expected_w x expected_h`, and caller
-        // guarantees `dst` is writable for `expected_h` rows of `expected_w * 4`
-        // bytes at stride `pitch`.
-        let res = unsafe {
-            turbojpeg::raw::tj3Decompress8(
-                decomp.handle,
-                data.as_ptr(),
-                data_len,
-                dst,
-                pitch_i,
-                turbojpeg::raw::TJPF_TJPF_BGRA,
-            )
-        };
-        if res != 0 {
-            return Err(tj_error(decomp.handle)).location(loc!());
-        }
-        Ok(())
+        // SAFETY:
+        // Operation: `RawJpegDecompressor::decompress_bgrx_into`.
+        // Evidence: Caller upholds this function's `# Safety` contract that
+        // `dst` is writable for `expected_h` rows of `expected_w * 4` bytes at
+        // stride `pitch` with no concurrent access within each row.
+        unsafe { decomp.decompress_bgrx_into(data, quality, expected_w, expected_h, dst, pitch) }
+            .location(loc!())
     }
 
     /// Validates the JPEG header matches `expected_w x expected_h` and decodes
@@ -1720,6 +1799,7 @@ impl DecompressorWorkerState {
     pub(crate) fn decompress_jpeg_to_scratch(
         &mut self,
         data: &[u8],
+        quality: u8,
         expected_w: usize,
         expected_h: usize,
     ) -> Result<()> {
@@ -1733,9 +1813,15 @@ impl DecompressorWorkerState {
             self.jpeg_pixels.resize(byte_len, 0);
         }
         let dst = self.jpeg_pixels.as_mut_ptr();
-        // SAFETY: `self.jpeg_pixels` owns at least `expected_w * expected_h * 4`
-        // writable bytes and is not accessed by `decompress_jpeg_into_raw`.
-        unsafe { self.decompress_jpeg_into_raw(data, expected_w, expected_h, dst, row_bytes) }
+        // SAFETY:
+        // Operation: `Self::decompress_jpeg_into_raw`.
+        // Evidence: `self.jpeg_pixels` was resized to at least `byte_len ==
+        // row_bytes * expected_h` (with checked `row_bytes = expected_w * 4`)
+        // writable bytes, is exclusively owned by `&mut self`, and is disjoint
+        // from `self.jpeg_decompressor`.
+        unsafe {
+            self.decompress_jpeg_into_raw(data, quality, expected_w, expected_h, dst, row_bytes)
+        }
     }
 }
 
