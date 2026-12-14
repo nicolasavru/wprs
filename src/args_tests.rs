@@ -23,7 +23,7 @@ crate::define_bin_config! {
     optional = struct OptionalTestBinConfig,
     common_vis = ,
     fields = {
-        framerate: u32 = 60 => crate::args::framerate(),
+        framerate: FramerateSetting = FramerateSetting::default() => crate::args::framerate(),
         title_prefix: String = String::new() => crate::args::title_prefix(),
     }
 }
@@ -77,7 +77,10 @@ fn test_ron_config_loading_errors_and_precedence() {
     assert_eq!(missing_cli.read_from_file().unwrap(), None);
     let resolved_missing = resolve_config::<TestBinConfig, _>(missing_cli).unwrap();
     assert_eq!(resolved_missing.config_file, missing_path);
-    assert_eq!(resolved_missing.framerate, 60);
+    assert_eq!(
+        resolved_missing.framerate,
+        FramerateSetting::fixed(60).unwrap()
+    );
     assert_eq!(resolved_missing.title_prefix, "");
 
     // 2. Non-NotFound I/O errors return `Err` with the file path instead of panicking.
@@ -186,7 +189,7 @@ fn test_ron_config_loading_errors_and_precedence() {
     assert_eq!(resolved.stderr_log_level, SerializableLevel(Level::DEBUG));
     assert_eq!(resolved.file_log_level, SerializableLevel(Level::ERROR));
     assert!(resolved.log_priv_data);
-    assert_eq!(resolved.framerate, 120);
+    assert_eq!(resolved.framerate, FramerateSetting::fixed(120).unwrap());
     assert_eq!(resolved.title_prefix, "from-cli");
 
     // 5. Pretty-printed default config roundtrips cleanly through RON parsing.
@@ -397,4 +400,192 @@ fn test_tile_cache_cli_and_ron_parsing() {
             .run_inner(&["--tile-cache-l2-mib", "1025"][..])
             .is_err()
     );
+}
+
+#[test]
+fn test_framerate_setting_cli_and_ron_parsing() {
+    assert_eq!(
+        FramerateSetting::default(),
+        FramerateSetting::fixed(DEFAULT_FRAMERATE_HZ).unwrap()
+    );
+    assert_eq!(FramerateSetting::fixed(60).unwrap().to_string(), "60");
+    assert_eq!(FramerateSetting::Auto.to_string(), "auto");
+
+    assert_eq!(
+        FramerateSetting::from_str("60").unwrap(),
+        FramerateSetting::fixed(60).unwrap()
+    );
+    assert_eq!(
+        FramerateSetting::from_str("144").unwrap(),
+        FramerateSetting::fixed(144).unwrap()
+    );
+    assert_eq!(
+        FramerateSetting::from_str("auto").unwrap(),
+        FramerateSetting::Auto
+    );
+    assert_eq!(
+        FramerateSetting::from_str("Auto").unwrap(),
+        FramerateSetting::Auto
+    );
+    for bad in ["", "0", "-1", "abc", "60hz"] {
+        assert!(
+            FramerateSetting::from_str(bad).is_err(),
+            "expected err for {bad:?}"
+        );
+    }
+
+    // Resolution against output millihertz refresh rates.
+    assert_eq!(
+        FramerateSetting::fixed(75)
+            .unwrap()
+            .resolve_base_hz(Some(144_000)),
+        75
+    );
+    assert_eq!(FramerateSetting::Auto.resolve_base_hz(None), 60);
+    assert_eq!(FramerateSetting::Auto.resolve_base_hz(Some(0)), 60);
+    assert_eq!(FramerateSetting::Auto.resolve_base_hz(Some(-1000)), 60);
+    assert_eq!(FramerateSetting::Auto.resolve_base_hz(Some(59_940)), 60);
+    assert_eq!(FramerateSetting::Auto.resolve_base_hz(Some(144_000)), 144);
+    assert_eq!(
+        FramerateSetting::Auto.resolve_base_hz(Some(15_000)),
+        AUTO_FRAMERATE_MIN_HZ
+    );
+    assert_eq!(
+        FramerateSetting::Auto.resolve_base_hz(Some(360_000)),
+        AUTO_FRAMERATE_MAX_HZ
+    );
+
+    // Direct RON serialization and roundtrip.
+    let fixed_ron = ron::to_string(&FramerateSetting::fixed(60).unwrap()).unwrap();
+    assert_eq!(fixed_ron, "60");
+    assert_eq!(
+        ron::from_str::<FramerateSetting>(&fixed_ron).unwrap(),
+        FramerateSetting::fixed(60).unwrap()
+    );
+    let auto_ron = ron::to_string(&FramerateSetting::Auto).unwrap();
+    assert_eq!(auto_ron, "Auto");
+    assert_eq!(
+        ron::from_str::<FramerateSetting>(&auto_ron).unwrap(),
+        FramerateSetting::Auto
+    );
+    assert_eq!(
+        ron::from_str::<FramerateSetting>("\"auto\"").unwrap(),
+        FramerateSetting::Auto
+    );
+    assert!(ron::from_str::<FramerateSetting>("0").is_err());
+    assert!(ron::from_str::<FramerateSetting>("-10").is_err());
+    assert!(ron::from_str::<FramerateSetting>("Bogus").is_err());
+
+    // Optional struct field under `Extensions::IMPLICIT_SOME` (matches `OptionalWprsdConfig`).
+    #[derive(Debug, Eq, PartialEq, Deserialize)]
+    struct Wrapper {
+        framerate: Option<FramerateSetting>,
+    }
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    assert_eq!(
+        opts.from_str::<Wrapper>("(framerate: 60)")
+            .unwrap()
+            .framerate,
+        Some(FramerateSetting::fixed(60).unwrap())
+    );
+    assert_eq!(
+        opts.from_str::<Wrapper>("(framerate: Auto)")
+            .unwrap()
+            .framerate,
+        Some(FramerateSetting::Auto)
+    );
+    assert_eq!(
+        opts.from_str::<Wrapper>("(framerate: Some(120))")
+            .unwrap()
+            .framerate,
+        Some(FramerateSetting::fixed(120).unwrap())
+    );
+    assert_eq!(
+        opts.from_str::<Wrapper>("(framerate: Some(Auto))")
+            .unwrap()
+            .framerate,
+        Some(FramerateSetting::Auto)
+    );
+    assert_eq!(
+        opts.from_str::<Wrapper>("(framerate: None)")
+            .unwrap()
+            .framerate,
+        None
+    );
+    assert!(opts.from_str::<Wrapper>("(framerate: 0)").is_err());
+    assert!(opts.from_str::<Wrapper>("(framerate: Bogus)").is_err());
+
+    // CLI parser via bpaf.
+    let empty: &[&str] = &[];
+    let fps_opts = framerate().to_options();
+    assert_eq!(fps_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        fps_opts.run_inner(&["--framerate", "60"][..]).unwrap(),
+        Some(FramerateSetting::fixed(60).unwrap())
+    );
+    assert_eq!(
+        fps_opts.run_inner(&["--framerate", "auto"][..]).unwrap(),
+        Some(FramerateSetting::Auto)
+    );
+    assert!(fps_opts.run_inner(&["--framerate", "0"][..]).is_err());
+    assert!(fps_opts.run_inner(&["--framerate", "fast"][..]).is_err());
+}
+
+#[test]
+fn test_adaptive_hybrid_config_ron_and_validation() {
+    let default_cfg = AdaptiveHybridConfig::default();
+    default_cfg.validate().unwrap();
+    assert!(default_cfg.enabled);
+    assert_eq!(default_cfg.tiers.len(), 2);
+    assert_eq!(default_cfg.tiers[0].quality.get(), 85);
+    assert_eq!(default_cfg.tiers[0].subsamp, JpegSubsamp::Sub420);
+    assert_eq!(default_cfg.tiers[1].quality.get(), 70);
+    assert_eq!(default_cfg.tiers[1].subsamp, JpegSubsamp::Sub420);
+    assert_eq!(default_cfg.optimize_coding_max_bps(8), 150_000_000);
+    assert_eq!(default_cfg.optimize_coding_max_bps(4), 40_000_000);
+    assert_eq!(
+        default_cfg.idle_refresh_delay(),
+        Some(Duration::from_millis(350))
+    );
+
+    // Pretty RON roundtrip.
+    let pretty =
+        ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
+    let parsed: AdaptiveHybridConfig = Options::default()
+        .with_default_extension(Extensions::IMPLICIT_SOME)
+        .from_str(&pretty)
+        .unwrap();
+    assert_eq!(parsed, default_cfg);
+
+    // Partial RON override inherits remaining defaults.
+    let partial: AdaptiveHybridConfig =
+        ron::from_str("(enabled: false, idle_refresh_delay_ms: 0)").unwrap();
+    assert!(!partial.enabled);
+    assert_eq!(partial.idle_refresh_delay(), None);
+    assert_eq!(partial.step_down_bps, default_cfg.step_down_bps);
+
+    // Invalid configs fail loudly on RON parse and `validate()`.
+    for bad in [
+        "(step_down_bps: 0)",
+        "(step_down_bps: 60000000, ramp_up_bps: 60000000)",
+        "(step_down_bps: 70000000, ramp_up_bps: 60000000)",
+        "(step_down_queue_delay_ms: 0)",
+        "(step_down_queue_delay_ms: 20, ramp_up_queue_delay_ms: 20)",
+        "(step_down_confirm_samples: 0)",
+        "(step_down_cooldown_ms: 0)",
+        "(ramp_up_confirm_samples: 0)",
+        "(ramp_up_hold_ms: 0)",
+        "(optimize_coding_max_bps_high_workers: 20000000, optimize_coding_max_bps_low_workers: 40000000)",
+        "(min_adaptive_framerate: 0)",
+        "(min_adaptive_framerate: 241)",
+        "(tiers: [(quality: 70, subsamp: Sub420), (quality: 85, subsamp: Sub420)])",
+        "(tiers: [(quality: 85, subsamp: Sub420), (quality: 85, subsamp: Sub420)])",
+        "(tiers: [(quality: 85, subsamp: Sub420), (quality: 70, subsamp: Sub444)])",
+        "(tiers: [(quality: 0, subsamp: Sub420)])",
+    ] {
+        assert!(
+            ron::from_str::<AdaptiveHybridConfig>(bad).is_err(),
+            "expected invalid RON to fail: {bad}"
+        );
+    }
 }

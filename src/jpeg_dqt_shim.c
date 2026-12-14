@@ -133,7 +133,8 @@ void wprs_jpeg_compressor_free(struct wprs_jpeg_compressor *comp) {
 int wprs_jpeg_compress_bgrx(struct wprs_jpeg_compressor *comp,
                             const uint8_t *src_bgrx, uint32_t width,
                             size_t pitch, uint32_t height, int y_h_samp,
-                            int y_v_samp, const unsigned int y_table[DCTSIZE2],
+                            int y_v_samp, int optimize_coding,
+                            const unsigned int y_table[DCTSIZE2],
                             const unsigned int c_table[DCTSIZE2],
                             uint8_t *dst_buf, size_t dst_cap, size_t *out_len,
                             char *err_buf, size_t err_cap) {
@@ -172,6 +173,7 @@ int wprs_jpeg_compress_bgrx(struct wprs_jpeg_compressor *comp,
 
   jpeg_set_defaults(&comp->cinfo);
   comp->cinfo.dct_method = JDCT_ISLOW;
+  comp->cinfo.optimize_coding = optimize_coding ? TRUE : FALSE;
   jpeg_add_quant_table(&comp->cinfo, 0, y_table, 100, TRUE);
   jpeg_add_quant_table(&comp->cinfo, 1, c_table, 100, TRUE);
   comp->cinfo.comp_info[0].quant_tbl_no = 0;

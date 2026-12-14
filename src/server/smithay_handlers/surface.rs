@@ -56,6 +56,7 @@ use crate::filtering;
 use crate::filtering::IncrementalSnapshotOutcome;
 use crate::filtering::PreparedFrame;
 use crate::prelude::*;
+use crate::serialization::CompressionMode;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::framing::RawBufferHeader;
@@ -88,6 +89,7 @@ use crate::server::TrackedSurfaceState;
 use crate::server::WprsServerState;
 use crate::server::encode_worker::EncodeJob;
 use crate::server::fallback_fractional_scale;
+use crate::server::link_estimator::DegradedQuads;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::SurfaceStateExt;
@@ -512,15 +514,44 @@ pub(crate) enum EncodeBufferOutcome {
 }
 
 impl WprsServerState {
-    fn dispatch_prepared_frame(
+    pub(crate) fn dispatch_prepared_frame(
         &mut self,
         mut header: RawBufferHeader,
-        prepared: PreparedFrame,
+        mut prepared: PreparedFrame,
         synced: SyncedSurfaceBuffer,
+        tier0_mode: CompressionMode,
+        tier_idx: usize,
+        optimize_jpeg_coding: bool,
     ) {
+        prepared.set_optimize_jpeg_coding(optimize_jpeg_coding);
         let surface_id = header.surface;
-        let conn_id = self.session_ref().conn_id;
-        header.frame_seq = self.session_mut().frame_backpressure.allocate_seq();
+        let sent_at = Instant::now();
+        let (conn_id, frame_seq) = {
+            let session = self.session_mut();
+            (
+                session.conn_id,
+                session.frame_backpressure.allocate_seq(sent_at),
+            )
+        };
+        header.frame_seq = frame_seq;
+        let header_wire_bytes = filtering::header_wire_bytes(&header);
+        let is_hybrid = matches!(tier0_mode, CompressionMode::Hybrid { .. });
+        let track_lossy = is_hybrid && tier_idx > 0;
+        let needs_degraded_update = track_lossy || !synced.degraded_quads.is_empty();
+        let copy_rects =
+            if needs_degraded_update && header.incremental && !header.copy_rects.is_empty() {
+                header.copy_rects.clone()
+            } else {
+                Vec::new()
+            };
+        let clear_rects = if !track_lossy && !synced.degraded_quads.is_empty() && header.incremental
+        {
+            header.tile_rects.clone()
+        } else {
+            Vec::new()
+        };
+        let tier0_opt = is_hybrid.then_some(tier0_mode);
+
         let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
         self.serializer
             .writer()
@@ -546,12 +577,19 @@ impl WprsServerState {
             surface_id,
             generation,
             discard_shadow: false,
+            clear_degraded_on_return: false,
             pending_cache_op: None,
         });
         self.encode_pipeline
             .enqueue(EncodeJob {
                 surface_id,
                 generation,
+                frame_seq,
+                header_wire_bytes,
+                tier0_mode: tier0_opt,
+                track_lossy,
+                copy_rects,
+                clear_rects,
                 compressor,
                 tile_cache,
                 synced,
@@ -593,8 +631,9 @@ impl WprsServerState {
         // behind. Consume any pending advisory pointer hint on every commit so
         // stale hints never leak to future frames.
         let surface_id = surface_state.id;
+        let encode_params = self.session_ref().link_estimator.current_encode_params();
         let (prev_synced, pending_hint) = self.session_mut().take_buffer_encode_inputs(surface_id);
-        let compression_mode = self.session_ref().compression_mode;
+        let compression_mode = encode_params.mode;
         let compressor = self
             .compressor
             .as_mut()
@@ -700,6 +739,7 @@ impl WprsServerState {
                                 shadow,
                                 last_copy_rects: filtering::LastCopyRects::EMPTY,
                                 last_active: Instant::now(),
+                                degraded_quads: DegradedQuads::default(),
                             },
                             metadata,
                             snapshot,
@@ -747,7 +787,14 @@ impl WprsServerState {
                         }));
                         rects
                     });
-                self.dispatch_prepared_frame(header, prepared, synced);
+                self.dispatch_prepared_frame(
+                    header,
+                    prepared,
+                    synced,
+                    encode_params.tier0_mode,
+                    encode_params.tier_idx,
+                    encode_params.optimize_jpeg_coding,
+                );
                 EncodeBufferOutcome::Sent { metadata, damage }
             },
             Ok(Ok(SnapshotOutcome::Full {
@@ -766,7 +813,14 @@ impl WprsServerState {
                     surface_id,
                     Some(tile_cache),
                 );
-                self.dispatch_prepared_frame(header, prepared, synced);
+                self.dispatch_prepared_frame(
+                    header,
+                    prepared,
+                    synced,
+                    encode_params.tier0_mode,
+                    encode_params.tier_idx,
+                    encode_params.optimize_jpeg_coding,
+                );
                 EncodeBufferOutcome::Sent {
                     metadata,
                     damage: None,
@@ -1135,6 +1189,7 @@ pub fn commit_impl(
                     tracked.dirty = true;
                     if !is_paused {
                         state.session_mut().frame_backpressure.defer(surface_id);
+                        state.notify_backpressure_defer(Instant::now());
                     }
                     state.hold_frame_callbacks(
                         surface,

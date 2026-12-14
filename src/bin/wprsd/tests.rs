@@ -249,3 +249,92 @@ fn test_build_xwayland_command_all_backends() {
         vec![OsStr::new(":103"), OsStr::new("--extra-flag")]
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_config_framerate_and_adaptive_hybrid_ron_and_cli() {
+    let default_cfg = WprsdConfig::default();
+    assert_eq!(default_cfg.framerate, FramerateSetting::fixed(60).unwrap());
+    assert!(default_cfg.adaptive_hybrid.enabled);
+    default_cfg.adaptive_hybrid.validate().unwrap();
+
+    // Pretty RON print-default roundtrip preserves both `framerate: 60` and `adaptive_hybrid`.
+    let printed =
+        ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
+    assert!(printed.contains("framerate: 60"), "printed RON:\n{printed}");
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let parsed: OptionalWprsdConfig = opts.from_str(&printed).unwrap();
+    let mut roundtrip = WprsdConfig::default();
+    parsed.apply_to(&mut roundtrip);
+    assert_eq!(roundtrip, default_cfg);
+
+    // RON overrides: `framerate: Auto` + custom `adaptive_hybrid`, preserved when CLI omits flags.
+    let ron_auto = r#"(
+        framerate: Auto,
+        adaptive_hybrid: (
+            enabled: true,
+            idle_refresh_delay_ms: 250,
+            min_adaptive_framerate: 15,
+        ),
+    )"#;
+    let parsed_auto: OptionalWprsdConfig = opts.from_str(ron_auto).unwrap();
+    let mut auto_cfg = WprsdConfig::default();
+    parsed_auto.apply_to(&mut auto_cfg);
+    let empty: &[&str] = &[];
+    let empty_cli = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(empty)
+        .unwrap();
+    empty_cli.apply_to(&mut auto_cfg);
+    assert_eq!(auto_cfg.framerate, FramerateSetting::Auto);
+    assert_eq!(auto_cfg.adaptive_hybrid.idle_refresh_delay_ms, 250);
+    assert_eq!(auto_cfg.adaptive_hybrid.min_adaptive_framerate, 15);
+    assert_eq!(
+        auto_cfg.adaptive_hybrid.step_down_bps,
+        default_cfg.adaptive_hybrid.step_down_bps
+    );
+
+    // RON `framerate: 60` and `adaptive_hybrid: (enabled: false)` parse cleanly.
+    let parsed_fixed: OptionalWprsdConfig = opts
+        .from_str("(framerate: 60, adaptive_hybrid: (enabled: false))")
+        .unwrap();
+    let mut fixed_cfg = WprsdConfig::default();
+    parsed_fixed.apply_to(&mut fixed_cfg);
+    assert_eq!(fixed_cfg.framerate, FramerateSetting::fixed(60).unwrap());
+    assert!(!fixed_cfg.adaptive_hybrid.enabled);
+
+    // Invalid RON configs fail loudly.
+    assert!(
+        opts.from_str::<OptionalWprsdConfig>("(framerate: 0)")
+            .is_err()
+    );
+    assert!(
+        opts.from_str::<OptionalWprsdConfig>(
+            "(adaptive_hybrid: (step_down_bps: 80000000, ramp_up_bps: 60000000))"
+        )
+        .is_err()
+    );
+
+    // CLI flags `--framerate 60` and `--framerate auto` override RON cleanly.
+    let cli_auto = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(&["--framerate", "auto"][..])
+        .unwrap();
+    let mut cli_cfg = WprsdConfig::default();
+    cli_auto.apply_to(&mut cli_cfg);
+    assert_eq!(cli_cfg.framerate, FramerateSetting::Auto);
+
+    let cli_60 = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(&["--framerate", "60"][..])
+        .unwrap();
+    cli_60.apply_to(&mut cli_cfg);
+    assert_eq!(cli_cfg.framerate, FramerateSetting::fixed(60).unwrap());
+
+    assert!(
+        OptionalWprsdConfig::args_parser()
+            .to_options()
+            .run_inner(&["--framerate", "0"][..])
+            .is_err()
+    );
+}

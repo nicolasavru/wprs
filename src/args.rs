@@ -17,12 +17,14 @@ use std::fmt;
 use std::fmt::Debug;
 use std::fs;
 use std::io;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use bpaf::Parser;
 use optional_struct::Applicable;
@@ -481,8 +483,145 @@ pub fn log_file() -> impl Parser<Option<Option<PathBuf>>> {
         .map(|log_file| log_file.map(Some))
 }
 
-pub fn framerate() -> impl Parser<Option<u32>> {
-    bpaf::long("framerate").argument::<u32>("FPS").optional()
+/// Default target framerate in Hz when fixed or before any host output reports
+/// a valid refresh rate under [`FramerateSetting::Auto`].
+pub const DEFAULT_FRAMERATE_HZ: u32 = 60;
+
+/// Lower bound in Hz when resolving [`FramerateSetting::Auto`] from connected
+/// host output refresh rates.
+pub const AUTO_FRAMERATE_MIN_HZ: u32 = 30;
+
+/// Upper bound in Hz when resolving [`FramerateSetting::Auto`] from connected
+/// host output refresh rates.
+pub const AUTO_FRAMERATE_MAX_HZ: u32 = 240;
+
+/// Target framerate setting for `wprsd`: either a fixed positive rate in Hz or
+/// `Auto` (tracks the maximum connected output refresh rate, clamped to
+/// `30..=240 Hz`, with `60 Hz` fallback before outputs arrive).
+///
+/// Serializes as a plain `u32` (for [`Self::Fixed`], preserving backwards
+/// compatibility with existing `framerate: 60` RON configs) or `Auto` (for
+/// [`Self::Auto`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FramerateSetting {
+    Fixed(NonZeroU32),
+    Auto,
+}
+
+impl FramerateSetting {
+    /// Constructs a validated fixed framerate (`hz >= 1`).
+    pub fn fixed(hz: u32) -> Result<Self> {
+        let nz = NonZeroU32::new(hz).context(
+            loc!(),
+            "Invalid framerate 0: expected a positive integer or \"auto\".",
+        )?;
+        Ok(Self::Fixed(nz))
+    }
+
+    /// Resolves the base target framerate in Hz given the maximum connected
+    /// output refresh rate in millihertz (as carried by `OutputInfo::mode.refresh_rate`).
+    #[inline]
+    pub const fn resolve_base_hz(self, max_output_refresh_mhz: Option<i32>) -> u32 {
+        match self {
+            Self::Fixed(hz) => hz.get(),
+            Self::Auto => match max_output_refresh_mhz {
+                Some(mhz) if mhz > 0 => {
+                    let hz = (mhz as u32).saturating_add(500) / 1000;
+                    if hz < AUTO_FRAMERATE_MIN_HZ {
+                        AUTO_FRAMERATE_MIN_HZ
+                    } else if hz > AUTO_FRAMERATE_MAX_HZ {
+                        AUTO_FRAMERATE_MAX_HZ
+                    } else {
+                        hz
+                    }
+                },
+                _ => DEFAULT_FRAMERATE_HZ,
+            },
+        }
+    }
+
+    /// Converts a positive framerate in Hz into its frame interval.
+    #[inline]
+    pub fn frame_interval_for_hz(hz: u32) -> Duration {
+        assert!(hz > 0, "Framerate Hz must be positive.");
+        Duration::from_secs_f64(1.0 / f64::from(hz))
+    }
+}
+
+impl Default for FramerateSetting {
+    fn default() -> Self {
+        Self::Fixed(const { NonZeroU32::new(DEFAULT_FRAMERATE_HZ).unwrap() })
+    }
+}
+
+impl fmt::Display for FramerateSetting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fixed(hz) => write!(f, "{hz}"),
+            Self::Auto => f.write_str("auto"),
+        }
+    }
+}
+
+impl FromStr for FramerateSetting {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        if s.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        let hz = u32::from_str(s).with_context(loc!(), || {
+            format!("Invalid framerate {s:?}: expected a positive integer or \"auto\".")
+        })?;
+        Self::fixed(hz)
+    }
+}
+
+impl Serialize for FramerateSetting {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Fixed(hz) => serializer.serialize_u32(hz.get()),
+            Self::Auto => serializer.serialize_unit_variant("FramerateSetting", 1, "Auto"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+enum FramerateSettingNamed {
+    Auto,
+    #[serde(rename = "auto")]
+    AutoLower,
+    Fixed(u32),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FramerateSettingRaw {
+    Fixed(u32),
+    Named(FramerateSettingNamed),
+}
+
+impl<'de> Deserialize<'de> for FramerateSetting {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = FramerateSettingRaw::deserialize(deserializer)?;
+        match raw {
+            FramerateSettingRaw::Fixed(hz)
+            | FramerateSettingRaw::Named(FramerateSettingNamed::Fixed(hz)) => {
+                Self::fixed(hz).map_err(serde::de::Error::custom)
+            },
+            FramerateSettingRaw::Named(
+                FramerateSettingNamed::Auto | FramerateSettingNamed::AutoLower,
+            ) => Ok(Self::Auto),
+        }
+    }
+}
+
+pub fn framerate() -> impl Parser<Option<FramerateSetting>> {
+    bpaf::long("framerate")
+        .argument::<String>("FPS|auto")
+        .help("Target framerate in Hz (positive integer, default 60) or \"auto\" to track the highest connected output refresh rate (clamped to 30..=240 Hz).")
+        .parse(|s| FramerateSetting::from_str(&s))
+        .optional()
 }
 
 pub fn log_priv_data() -> impl Parser<Option<bool>> {
@@ -605,6 +744,286 @@ pub fn jpeg_subsamp() -> impl Parser<Option<JpegSubsamp>> {
         .help("JPEG chroma subsampling (444, 422, or 420; default 444) used in hybrid compression mode.")
         .parse(|s| JpegSubsamp::from_str(&s))
         .optional()
+}
+
+/// Maximum number of configured step-down tiers in [`AdaptiveHybridConfig::tiers`].
+pub const MAX_ADAPTIVE_HYBRID_TIERS: usize = 8;
+
+/// Returns a monotonic quality rank for chroma subsampling (`Sub444 > Sub422 > Sub420`).
+#[inline]
+pub const fn jpeg_subsamp_rank(subsamp: JpegSubsamp) -> u8 {
+    match subsamp {
+        JpegSubsamp::Sub420 => 0,
+        JpegSubsamp::Sub422 => 1,
+        JpegSubsamp::Sub444 => 2,
+    }
+}
+
+/// A single step-down quality tier in [`AdaptiveHybridConfig::tiers`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct HybridQualityTier {
+    pub quality: JpegQuality,
+    pub subsamp: JpegSubsamp,
+}
+
+impl HybridQualityTier {
+    /// Constructs a validated quality tier.
+    pub fn new(quality: u8, subsamp: JpegSubsamp) -> Result<Self> {
+        Ok(Self {
+            quality: JpegQuality::new(quality).location(loc!())?,
+            subsamp,
+        })
+    }
+}
+
+/// Default step-down quality ladder anchored below Tier 0 (client's negotiated
+/// `CompressionMode::Hybrid`, default `Q90 4:4:4`).
+pub fn default_adaptive_hybrid_tiers() -> Vec<HybridQualityTier> {
+    vec![
+        HybridQualityTier {
+            quality: JpegQuality::new(85).unwrap(),
+            subsamp: JpegSubsamp::Sub420,
+        },
+        HybridQualityTier {
+            quality: JpegQuality::new(70).unwrap(),
+            subsamp: JpegSubsamp::Sub420,
+        },
+    ]
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct AdaptiveHybridConfigRaw {
+    enabled: bool,
+    tiers: Vec<HybridQualityTier>,
+    step_down_bps: u64,
+    ramp_up_bps: u64,
+    step_down_queue_delay_ms: u32,
+    ramp_up_queue_delay_ms: u32,
+    step_down_confirm_samples: u32,
+    step_down_cooldown_ms: u32,
+    ramp_up_confirm_samples: u32,
+    ramp_up_hold_ms: u32,
+    optimize_coding_max_bps_high_workers: u64,
+    optimize_coding_max_bps_low_workers: u64,
+    idle_refresh_delay_ms: u32,
+    min_adaptive_framerate: u32,
+}
+
+impl Default for AdaptiveHybridConfigRaw {
+    fn default() -> Self {
+        let cfg = AdaptiveHybridConfig::default();
+        Self {
+            enabled: cfg.enabled,
+            tiers: cfg.tiers,
+            step_down_bps: cfg.step_down_bps,
+            ramp_up_bps: cfg.ramp_up_bps,
+            step_down_queue_delay_ms: cfg.step_down_queue_delay_ms,
+            ramp_up_queue_delay_ms: cfg.ramp_up_queue_delay_ms,
+            step_down_confirm_samples: cfg.step_down_confirm_samples,
+            step_down_cooldown_ms: cfg.step_down_cooldown_ms,
+            ramp_up_confirm_samples: cfg.ramp_up_confirm_samples,
+            ramp_up_hold_ms: cfg.ramp_up_hold_ms,
+            optimize_coding_max_bps_high_workers: cfg.optimize_coding_max_bps_high_workers,
+            optimize_coding_max_bps_low_workers: cfg.optimize_coding_max_bps_low_workers,
+            idle_refresh_delay_ms: cfg.idle_refresh_delay_ms,
+            min_adaptive_framerate: cfg.min_adaptive_framerate,
+        }
+    }
+}
+
+/// RON-configurable link-speed/RTT adaptive `Hybrid` quality controller config
+/// for `wprsd`.
+///
+/// Inactive whenever `enabled` is `false` or the client negotiated
+/// `CompressionMode::Lossless`. Tier 0 is always anchored to the client's
+/// requested `CompressionMode::Hybrid { quality, subsamp }`; each entry in
+/// `tiers` is clamped to never exceed Tier 0's quality or chroma subsampling.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "AdaptiveHybridConfigRaw")]
+pub struct AdaptiveHybridConfig {
+    /// Master switch for adaptive quality step-down, WAN-gated optimal JPEG
+    /// Huffman coding, idle sharp refresh, and saturation framerate pacing.
+    pub enabled: bool,
+    /// Ordered step-down tiers below Tier 0 (strictly non-increasing quality
+    /// and chroma subsampling). Default: `(Q85, Sub420) -> (Q70, Sub420)`.
+    pub tiers: Vec<HybridQualityTier>,
+    /// EWMA link throughput (bits/s) below which sustained traffic steps down.
+    pub step_down_bps: u64,
+    /// EWMA link throughput (bits/s) required to ramp back up (must exceed
+    /// `step_down_bps`).
+    pub ramp_up_bps: u64,
+    /// Queuing delay (`ack_rtt - min_rtt`, ms) at or above which sustained
+    /// traffic steps down.
+    pub step_down_queue_delay_ms: u32,
+    /// Maximum queuing delay (`ack_rtt - min_rtt`, ms) permitted to ramp up
+    /// (must be strictly less than `step_down_queue_delay_ms`).
+    pub ramp_up_queue_delay_ms: u32,
+    /// Consecutive pressure samples required before stepping down a tier.
+    pub step_down_confirm_samples: u32,
+    /// Minimum dwell time (ms) between consecutive step-down transitions.
+    pub step_down_cooldown_ms: u32,
+    /// Consecutive headroom samples required before ramping up a tier.
+    pub ramp_up_confirm_samples: u32,
+    /// Minimum dwell time (ms) after the last pressure event or tier change
+    /// before ramping up a tier.
+    pub ramp_up_hold_ms: u32,
+    /// Maximum estimated link throughput (bits/s) at which two-pass optimal
+    /// JPEG Huffman coding (`optimize_coding = true`) engages when `wprsd` has
+    /// `>= 8` worker threads (`0` disables optimal Huffman coding).
+    pub optimize_coding_max_bps_high_workers: u64,
+    /// Maximum estimated link throughput (bits/s) at which two-pass optimal
+    /// JPEG Huffman coding engages when `wprsd` has `< 8` worker threads (`0`
+    /// disables optimal Huffman coding on low-worker hosts).
+    pub optimize_coding_max_bps_low_workers: u64,
+    /// Surface idle delay (ms) before selectively re-encoding degraded lossy
+    /// quadrants at Tier 0 (`0` disables idle sharp refresh).
+    pub idle_refresh_delay_ms: u32,
+    /// Minimum adaptive target framerate (Hz) under sustained WAN saturation.
+    pub min_adaptive_framerate: u32,
+}
+
+impl Default for AdaptiveHybridConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tiers: default_adaptive_hybrid_tiers(),
+            step_down_bps: 40_000_000,
+            ramp_up_bps: 60_000_000,
+            step_down_queue_delay_ms: 40,
+            ramp_up_queue_delay_ms: 15,
+            step_down_confirm_samples: 2,
+            step_down_cooldown_ms: 250,
+            ramp_up_confirm_samples: 8,
+            ramp_up_hold_ms: 3_000,
+            optimize_coding_max_bps_high_workers: 150_000_000,
+            optimize_coding_max_bps_low_workers: 40_000_000,
+            idle_refresh_delay_ms: 350,
+            min_adaptive_framerate: 20,
+        }
+    }
+}
+
+impl AdaptiveHybridConfig {
+    /// Validates all threshold ordering and hysteresis invariants.
+    pub fn validate(&self) -> Result<()> {
+        if self.tiers.len() > MAX_ADAPTIVE_HYBRID_TIERS {
+            bail!(
+                "Invalid adaptive_hybrid.tiers length {}: expected at most {MAX_ADAPTIVE_HYBRID_TIERS}.",
+                self.tiers.len()
+            );
+        }
+        for pair in self.tiers.windows(2) {
+            let prev = pair[0];
+            let next = pair[1];
+            let prev_q = prev.quality.get();
+            let next_q = next.quality.get();
+            let prev_rank = jpeg_subsamp_rank(prev.subsamp);
+            let next_rank = jpeg_subsamp_rank(next.subsamp);
+            if next_q > prev_q
+                || next_rank > prev_rank
+                || (next_q == prev_q && next_rank == prev_rank)
+            {
+                bail!(
+                    "Invalid adaptive_hybrid.tiers ordering: tier (Q{next_q}, {}) must strictly degrade from (Q{prev_q}, {}).",
+                    next.subsamp,
+                    prev.subsamp
+                );
+            }
+        }
+        if self.step_down_bps == 0 {
+            bail!("Invalid adaptive_hybrid.step_down_bps 0: expected > 0.");
+        }
+        if self.ramp_up_bps <= self.step_down_bps {
+            bail!(
+                "Invalid adaptive_hybrid bandwidth thresholds: ramp_up_bps ({}) must exceed step_down_bps ({}).",
+                self.ramp_up_bps,
+                self.step_down_bps
+            );
+        }
+        if self.step_down_queue_delay_ms == 0 {
+            bail!("Invalid adaptive_hybrid.step_down_queue_delay_ms 0: expected > 0.");
+        }
+        if self.ramp_up_queue_delay_ms >= self.step_down_queue_delay_ms {
+            bail!(
+                "Invalid adaptive_hybrid queue delay thresholds: ramp_up_queue_delay_ms ({}) must be strictly less than step_down_queue_delay_ms ({}).",
+                self.ramp_up_queue_delay_ms,
+                self.step_down_queue_delay_ms
+            );
+        }
+        if self.step_down_confirm_samples == 0 {
+            bail!("Invalid adaptive_hybrid.step_down_confirm_samples 0: expected >= 1.");
+        }
+        if self.step_down_cooldown_ms == 0 {
+            bail!("Invalid adaptive_hybrid.step_down_cooldown_ms 0: expected >= 1.");
+        }
+        if self.ramp_up_confirm_samples == 0 {
+            bail!("Invalid adaptive_hybrid.ramp_up_confirm_samples 0: expected >= 1.");
+        }
+        if self.ramp_up_hold_ms == 0 {
+            bail!("Invalid adaptive_hybrid.ramp_up_hold_ms 0: expected >= 1.");
+        }
+        if self.optimize_coding_max_bps_low_workers > self.optimize_coding_max_bps_high_workers {
+            bail!(
+                "Invalid adaptive_hybrid optimize_coding thresholds: low_workers ({}) exceeds high_workers ({}).",
+                self.optimize_coding_max_bps_low_workers,
+                self.optimize_coding_max_bps_high_workers
+            );
+        }
+        if self.min_adaptive_framerate == 0 || self.min_adaptive_framerate > AUTO_FRAMERATE_MAX_HZ {
+            bail!(
+                "Invalid adaptive_hybrid.min_adaptive_framerate {}: expected 1..={AUTO_FRAMERATE_MAX_HZ}.",
+                self.min_adaptive_framerate
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns the idle refresh delay, or `None` when disabled (`0`).
+    #[inline]
+    pub const fn idle_refresh_delay(&self) -> Option<Duration> {
+        if self.idle_refresh_delay_ms == 0 {
+            None
+        } else {
+            Some(Duration::from_millis(self.idle_refresh_delay_ms as u64))
+        }
+    }
+
+    /// Returns the worker-count-aware optimal Huffman coding throughput ceiling
+    /// (bits/s), or `0` when disabled.
+    #[inline]
+    pub const fn optimize_coding_max_bps(&self, worker_count: usize) -> u64 {
+        if worker_count >= 8 {
+            self.optimize_coding_max_bps_high_workers
+        } else {
+            self.optimize_coding_max_bps_low_workers
+        }
+    }
+}
+
+impl TryFrom<AdaptiveHybridConfigRaw> for AdaptiveHybridConfig {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: AdaptiveHybridConfigRaw) -> Result<Self> {
+        let cfg = Self {
+            enabled: raw.enabled,
+            tiers: raw.tiers,
+            step_down_bps: raw.step_down_bps,
+            ramp_up_bps: raw.ramp_up_bps,
+            step_down_queue_delay_ms: raw.step_down_queue_delay_ms,
+            ramp_up_queue_delay_ms: raw.ramp_up_queue_delay_ms,
+            step_down_confirm_samples: raw.step_down_confirm_samples,
+            step_down_cooldown_ms: raw.step_down_cooldown_ms,
+            ramp_up_confirm_samples: raw.ramp_up_confirm_samples,
+            ramp_up_hold_ms: raw.ramp_up_hold_ms,
+            optimize_coding_max_bps_high_workers: raw.optimize_coding_max_bps_high_workers,
+            optimize_coding_max_bps_low_workers: raw.optimize_coding_max_bps_low_workers,
+            idle_refresh_delay_ms: raw.idle_refresh_delay_ms,
+            min_adaptive_framerate: raw.min_adaptive_framerate,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
 }
 
 /// Validated tile cache size in MiB (`0..=MAX_MIB`, where `0` disables the
