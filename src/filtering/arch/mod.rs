@@ -365,7 +365,7 @@ macro_rules! impl_diff_and_update_active_band_body {
                 if full_count == n_qx {
                     // SAFETY: Bounds validated above; every hasher slot is initialized.
                     unsafe {
-                        $hash_mod::copy_and_absorb_band_rows::<HAS_ALPHA>(
+                        $hash_mod::copy_and_absorb_band_rows::<HAS_ALPHA, false>(
                             src_base,
                             ctx.shadow.as_mut_ptr(),
                             stride,
@@ -403,6 +403,7 @@ macro_rules! impl_diff_and_update_active_band_body {
                             $hash_mod::$absorb_macro!(
                                 HAS_ALPHA,
                                 true,
+                                false,
                                 h,
                                 src_chunk.ptr().cast::<u8>(),
                                 sh_row_base.add(x_bytes),
@@ -436,6 +437,7 @@ macro_rules! impl_diff_and_update_active_band_body {
                             unsafe {
                                 $hash_mod::$absorb_macro!(
                                     HAS_ALPHA,
+                                    false,
                                     false,
                                     h,
                                     dst_chunk.as_ptr().cast::<u8>(),
