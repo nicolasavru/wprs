@@ -60,6 +60,8 @@ use crate::filtering::phase_a::zero_shadow_row_padding;
 use crate::filtering::prefetch;
 use crate::filtering::scroll::FrameHints;
 use crate::filtering::scroll::LastCopyRects;
+use crate::filtering::strip_rans;
+use crate::filtering::strip_rans::STRIP_RANS_ENC_MIN_DIM;
 use crate::filtering::tile_cache::ColdSubQuads;
 use crate::filtering::tile_cache::ColdTileOutcome;
 use crate::filtering::tile_cache::LOSSY_MASK_FULL;
@@ -93,12 +95,14 @@ use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::RawBufferHeader;
 use crate::serialization::framing::RowBand;
+use crate::serialization::framing::STRIP_RANS_MAX_DIM;
 use crate::serialization::framing::SUBTILE_H;
 use crate::serialization::framing::SUBTILE_RECT_WIRE_LEN;
 use crate::serialization::framing::SUBTILE_W;
 use crate::serialization::framing::StreamingCompressedTiles;
 use crate::serialization::framing::SubTile;
 use crate::serialization::framing::TILE_PIXELS;
+use crate::serialization::framing::TILE_W;
 use crate::serialization::framing::TilePayload;
 use crate::serialization::framing::TileRect;
 use crate::serialization::wayland::BufferFormat;
@@ -200,31 +204,69 @@ fn fast_match_len_7(buf: &[u8], a: usize, b: usize, limit: usize) -> usize {
     ml
 }
 
-/// Estimates whether Zstd's LZ77 match finder (`MinMatch(7)`) will produce net
-/// bit savings over literal-only 4-way Huffman on a filtered `AosZstd` tile.
+/// Per-tile residual statistics extracted from 4 evenly-spaced 2-row strips
+/// of filtered `Adap4` `SubGreen(BGR)` bytes in a single ~4 us pass.
+#[derive(Copy, Clone, Debug)]
+struct AosResidualProbe {
+    signed_gain_frac: f32,
+    pos_gain_frac: f32,
+    nz_match_frac: f32,
+    small_res_frac: f32,
+}
+
+impl AosResidualProbe {
+    /// Returns `true` when LZ77 matches are predominantly false-economy short
+    /// zero/near-zero runs so literal-only 4-way Huffman beats Zstd LZ77.
+    #[inline]
+    fn use_literal_only(self) -> bool {
+        const MAX_SIGNED_GAIN_FRAC: f32 = 0.005;
+        const MAX_POS_GAIN_FRAC: f32 = 0.04;
+        self.signed_gain_frac <= MAX_SIGNED_GAIN_FRAC && self.pos_gain_frac <= MAX_POS_GAIN_FRAC
+    }
+
+    /// Returns `true` when 2D `MED` + 8-context `StripRans-Esc32` beats 1D
+    /// `Adap4` + Zstd (`P6`: photo/low-LZ tiles with `<= 4/8` low-cost sampled
+    /// rows and `sg <= 0.05`, or continuous-tone mixed tiles with `<= 3/8`
+    /// low-cost rows, `sg <= 0.50`, `<= 15%` non-zero LZ77 matches, and
+    /// `>= 12%` small residuals).
+    #[inline]
+    fn use_strip_rans(self, sample_low_cost: usize) -> bool {
+        const MAX_SR_SIGNED_GAIN_FRAC: f32 = 0.05;
+        const MAX_SR_MIXED_SIGNED_GAIN_FRAC: f32 = 0.50;
+        const MAX_SR_NZ_MATCH_FRAC: f32 = 0.15;
+        const MIN_SR_SMALL_RES_FRAC: f32 = 0.12;
+        sample_low_cost <= 4
+            && (self.signed_gain_frac <= MAX_SR_SIGNED_GAIN_FRAC
+                || (sample_low_cost <= 3
+                    && self.signed_gain_frac <= MAX_SR_MIXED_SIGNED_GAIN_FRAC
+                    && self.nz_match_frac <= MAX_SR_NZ_MATCH_FRAC
+                    && self.small_res_frac >= MIN_SR_SMALL_RES_FRAC))
+    }
+}
+
+/// Samples up to 4 evenly-spaced 2-row strips of filtered `AosZstd` bytes,
+/// computing 0th-order entropy, small non-zero residual density (`1 <= |r| <= 15`),
+/// and 7-byte LZ77 match gains (`signed`, `positive`, and `non-zero`).
 ///
-/// Called out-of-line only after the free row-SAD pre-gate rejects UI/flat-row
-/// tiles, keeping `filter_aos_zstd_leaf_with`'s stack frame and SIMD loop
-/// untouched on non-photo workloads.
-///
-/// Samples up to 4 evenly-spaced 2-row strips (capturing both intra-row and
-/// adjacent-row vertical matches), computes 0th-order symbol entropy `H0`, and
-/// estimates each 7+ byte match's net bit gain `ml * H - seq_bits`. When
-/// signed net gain is `<= 0.5%` and positive-only gain is `<= 4%` of Huffman
-/// bits, LZ77 matches are predominantly false-economy short zero/near-zero runs
-/// that inflate both CPU and wire size relative to literal-only Huffman.
+/// When `th == actual_strips * 2` (packed pre-probe buffer), reads contiguous
+/// 2-row strips `0, 2, 4, 6` without overlap.
 #[inline(never)]
-pub(crate) fn probe_literal_only_huffman(filt_bgr: &[u8], row_b: usize, th: usize) -> bool {
+fn probe_aos_residual_class(filt_bgr: &[u8], row_b: usize, th: usize) -> Option<AosResidualProbe> {
     const N_STRIPS: usize = 4;
     const STRIP_ROWS: usize = 2;
     const SEQ_FIXED_BITS: f32 = 14.0;
-    const MAX_SIGNED_GAIN_FRAC: f32 = 0.005;
-    const MAX_POS_GAIN_FRAC: f32 = 0.04;
 
     if th < STRIP_ROWS || row_b < 8 || filt_bgr.len() < row_b * th {
-        return false;
+        return None;
     }
     let actual_strips = N_STRIPS.min(th / STRIP_ROWS).max(1);
+    let strip_ry0 = |s: usize| -> usize {
+        if th == actual_strips * STRIP_ROWS {
+            s * STRIP_ROWS
+        } else {
+            ((2 * s + 1) * (th - STRIP_ROWS)) / (2 * actual_strips)
+        }
+    };
 
     // 4-way unrolled byte histogram breaks the store-to-load forwarding chain
     // on `0x00` (~45% of filtered photo residuals).
@@ -234,7 +276,7 @@ pub(crate) fn probe_literal_only_huffman(filt_bgr: &[u8], row_b: usize, th: usiz
     let mut c3 = [0u32; 256];
     let mut sampled_bytes = 0usize;
     for s in 0..actual_strips {
-        let ry0 = ((2 * s + 1) * (th - STRIP_ROWS)) / (2 * actual_strips);
+        let ry0 = strip_ry0(s);
         let strip = &filt_bgr[ry0 * row_b..(ry0 + STRIP_ROWS) * row_b];
         let (chunks, rem) = strip.as_chunks::<4>();
         for &[b0, b1, b2, b3] in chunks {
@@ -252,24 +294,30 @@ pub(crate) fn probe_literal_only_huffman(filt_bgr: &[u8], row_b: usize, th: usiz
     let total_f = sampled_bytes as f32;
     let log2_total = fast_log2_f32(total_f);
     let mut sum_c_log_c = 0.0f32;
+    let mut small_res_cnt = 0u32;
     for i in 0..256 {
         let c = c0[i] + c1[i] + c2[i] + c3[i];
         if c > 0 {
             let cf = c as f32;
             sum_c_log_c += cf * fast_log2_f32(cf);
+            if (1..=15).contains(&i) || i >= 241 {
+                small_res_cnt += c;
+            }
         }
     }
     let h_est = ((log2_total - sum_c_log_c / total_f).max(1.0) + 0.05).min(8.0);
+    let small_res_frac = small_res_cnt as f32 / total_f;
 
     // Paired-row 7-byte LZ77 match probe into an L1d-resident 4 KiB hash table.
     let step = if row_b < 384 { 2 } else { 4 };
     let mut htab = [u32::MAX; 1024];
     let mut signed_gain_bits = 0.0f32;
     let mut pos_gain_bits = 0.0f32;
+    let mut nz_matched_bytes = 0usize;
     let mut last_off = 0usize;
 
     for s in 0..actual_strips {
-        let ry0 = ((2 * s + 1) * (th - STRIP_ROWS)) / (2 * actual_strips);
+        let ry0 = strip_ry0(s);
         let strip_start = ry0 * row_b;
         let strip_end = strip_start + STRIP_ROWS * row_b;
         let limit = strip_end.saturating_sub(8);
@@ -296,6 +344,9 @@ pub(crate) fn probe_literal_only_huffman(filt_bgr: &[u8], row_b: usize, th: usiz
                     if gain > 0.0 {
                         pos_gain_bits += gain;
                     }
+                    if k != 0 {
+                        nz_matched_bytes += ml;
+                    }
                     p += ml;
                     continue;
                 }
@@ -305,8 +356,19 @@ pub(crate) fn probe_literal_only_huffman(filt_bgr: &[u8], row_b: usize, th: usiz
     }
 
     let huf_bits = total_f * h_est;
-    signed_gain_bits <= MAX_SIGNED_GAIN_FRAC * huf_bits
-        && pos_gain_bits <= MAX_POS_GAIN_FRAC * huf_bits
+    Some(AosResidualProbe {
+        signed_gain_frac: signed_gain_bits / huf_bits,
+        pos_gain_frac: pos_gain_bits / huf_bits,
+        nz_match_frac: nz_matched_bytes as f32 / total_f,
+        small_res_frac,
+    })
+}
+
+/// Estimates whether Zstd's LZ77 match finder (`MinMatch(7)`) will produce net
+/// bit savings over literal-only 4-way Huffman on a filtered `AosZstd` tile.
+#[cfg(test)]
+pub(crate) fn probe_literal_only_huffman(filt_bgr: &[u8], row_b: usize, th: usize) -> bool {
+    probe_aos_residual_class(filt_bgr, row_b, th).is_some_and(AosResidualProbe::use_literal_only)
 }
 
 fn encode_palette_from_parts<const HAS_ALPHA: bool>(
@@ -663,7 +725,8 @@ fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
         && row_b >= 16
         && !has_near_zero_row
         && low_cost_rows * 5 <= th
-        && probe_literal_only_huffman(&state.filt_bgr[..total_b], row_b, th);
+        && probe_aos_residual_class(&state.filt_bgr[..total_b], row_b, th)
+            .is_some_and(AosResidualProbe::use_literal_only);
     let color = state.compress_aos_bgr(total_b, use_literal_only);
     let alpha = if HAS_ALPHA {
         finish_alpha_channel(alpha_enc.const_alpha(), tw * th, state)
@@ -693,12 +756,231 @@ impl<const HAS_ALPHA: bool> WithRowKernel for FilterAosZstdLeaf<'_, '_, HAS_ALPH
     }
 }
 
+#[cfg(test)]
 pub(crate) fn filter_aos_zstd_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
     img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
     state: &mut CompressorWorkerState,
 ) -> LeafPayload {
+    tier.dispatch_out_of_line(FilterAosZstdLeaf::<HAS_ALPHA> { img, rect, state })
+}
+
+#[inline]
+const fn is_strip_rans_enc_eligible(rect: TileRect) -> bool {
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+    tw >= STRIP_RANS_ENC_MIN_DIM
+        && tw <= STRIP_RANS_MAX_DIM
+        && th >= STRIP_RANS_ENC_MIN_DIM
+        && th <= STRIP_RANS_MAX_DIM
+}
+
+const PRE_PROBE_N_STRIPS: usize = 4;
+const PRE_PROBE_STRIP_ROWS: usize = 2;
+const PRE_PROBE_SAMPLED_ROWS: usize = PRE_PROBE_N_STRIPS * PRE_PROBE_STRIP_ROWS;
+
+#[inline(always)]
+fn pre_probe_strip_rans_rows_with<K: AosKernel>(
+    kernel: K,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    raw_a: &mut [u8],
+    raw_b: &mut [u8],
+    filt: &mut [u8],
+) -> usize {
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+    assert!(is_strip_rans_enc_eligible(rect));
+    let _ = img.assert_rect_in_bounds(rect);
+
+    let row_b = tw * 3;
+    assert_eq!(raw_a.len(), row_b);
+    assert_eq!(raw_b.len(), row_b);
+    assert_eq!(filt.len(), PRE_PROBE_SAMPLED_ROWS * row_b);
+    let low_cost_thresh = (row_b as u64).div_ceil(4);
+    let mut sample_low_cost = 0usize;
+
+    for s in 0..PRE_PROBE_N_STRIPS {
+        let ry0 = (1 + ((2 * s + 1) * (th - 3)) / (2 * PRE_PROBE_N_STRIPS)).min(th - 2);
+        kernel.bgra_to_subgreen_bgr3::<false>(img.sub_row(y0 + ry0 - 1, x0, tw), raw_a, &mut []);
+        let mut prev_is_a = true;
+        for dr in 0..PRE_PROBE_STRIP_ROWS {
+            let (cur, prev): (&mut [u8], &[u8]) = if prev_is_a {
+                (raw_b, raw_a)
+            } else {
+                (raw_a, raw_b)
+            };
+            kernel.bgra_to_subgreen_bgr3::<false>(img.sub_row(y0 + ry0 + dr, x0, tw), cur, &mut []);
+            let dst = &mut filt[(s * PRE_PROBE_STRIP_ROWS + dr) * row_b
+                ..(s * PRE_PROBE_STRIP_ROWS + dr + 1) * row_b];
+            let (_, bc) = select_and_filter_row_with_cost(kernel, 1, cur, prev, dst);
+            sample_low_cost += usize::from(bc < low_cost_thresh);
+            if sample_low_cost > 4 {
+                return sample_low_cost;
+            }
+            prev_is_a = !prev_is_a;
+        }
+    }
+
+    sample_low_cost
+}
+
+struct PreProbeStripRansRows<'a, 'b> {
+    img: ImagePointer<'b, Vec4u8>,
+    rect: TileRect,
+    raw_a: &'a mut [u8],
+    raw_b: &'a mut [u8],
+    filt: &'a mut [u8],
+}
+
+impl WithRowKernel for PreProbeStripRansRows<'_, '_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn call<K: RowKernel>(self, kernel: K) -> usize {
+        pre_probe_strip_rans_rows_with(
+            kernel, self.img, self.rect, self.raw_a, self.raw_b, self.filt,
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pre_probe_strip_rans_rows_for_test(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    raw_a: &mut [u8],
+    raw_b: &mut [u8],
+    filt: &mut [u8],
+) -> usize {
+    tier.dispatch_out_of_line(PreProbeStripRansRows {
+        img,
+        rect,
+        raw_a,
+        raw_b,
+        filt,
+    })
+}
+
+/// Filters 4 evenly-spaced 2-row strips (`8` filtered rows from `12` BGRA rows)
+/// via `AosKernel` SIMD before running full-tile `Adap4` so photo and
+/// continuous-tone tiles jump directly to `StripRans` without wasting a 256-row
+/// `Adap4` pass.
+#[inline(never)]
+pub(crate) fn pre_probe_strip_rans_with_scratch(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    raw_row_a: &mut Vec<u8>,
+    raw_row_b: &mut Vec<u8>,
+    filt_bgr: &mut [u8],
+) -> bool {
+    assert!(is_strip_rans_enc_eligible(rect));
+    let _ = img.assert_rect_in_bounds(rect);
+    let row_b = rect.w as usize * 3;
+    ensure_len(raw_row_a, row_b);
+    ensure_len(raw_row_b, row_b);
+    let sample_low_cost = tier.dispatch_out_of_line(PreProbeStripRansRows {
+        img,
+        rect,
+        raw_a: &mut raw_row_a[..row_b],
+        raw_b: &mut raw_row_b[..row_b],
+        filt: &mut filt_bgr[..PRE_PROBE_SAMPLED_ROWS * row_b],
+    });
+    if sample_low_cost > 4 {
+        return false;
+    }
+    probe_aos_residual_class(
+        &filt_bgr[..PRE_PROBE_SAMPLED_ROWS * row_b],
+        row_b,
+        PRE_PROBE_SAMPLED_ROWS,
+    )
+    .is_some_and(|p| p.use_strip_rans(sample_low_cost))
+}
+
+/// Extracts and encodes the alpha plane directly from `img` (TOCTOU/SIGBUS-safe
+/// via `ImagePointer::sub_row`) when a translucent tile takes `StripRans`
+/// without running the full `Adap4` pass.
+#[inline(never)]
+fn extract_and_finish_alpha_from_image(
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    state: &mut CompressorWorkerState,
+) -> AlphaChannel {
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+    let n_px = img.assert_rect_in_bounds(rect);
+    ensure_len(&mut state.alpha_rows, tw);
+    let prev_a = &mut state.alpha_rows[..tw];
+    let mut row_px = [Vec4u8(0, 0, 0, 0); TILE_W];
+    let mut const_alpha: Option<u8> = None;
+
+    for ry in 0..th {
+        img.sub_row(y0 + ry, x0, tw)
+            .copy_to_nonoverlapping(&mut row_px[..tw]);
+        if ry == 0 {
+            let first = row_px[0].3;
+            if row_px[..tw].iter().all(|p| p.3 == first) {
+                const_alpha = Some(first);
+                continue;
+            }
+            init_filt_alpha_prefix(&mut state.filt_alpha, 0, 0, tw);
+            let mut left = 0u8;
+            for (x, px) in row_px[..tw].iter().enumerate() {
+                state.filt_alpha[x] = px.3.wrapping_sub(left);
+                prev_a[x] = px.3;
+                left = px.3;
+            }
+            continue;
+        }
+        if let Some(first_a) = const_alpha {
+            if row_px[..tw].iter().all(|p| p.3 == first_a) {
+                continue;
+            }
+            const_alpha = None;
+            init_filt_alpha_prefix(&mut state.filt_alpha, first_a, ry, tw);
+            prev_a.fill(first_a);
+        }
+        let dst = &mut state.filt_alpha[ry * tw..(ry + 1) * tw];
+        for (x, px) in row_px[..tw].iter().enumerate() {
+            dst[x] = px.3.wrapping_sub(prev_a[x]);
+            prev_a[x] = px.3;
+        }
+    }
+
+    finish_alpha_channel(const_alpha, n_px, state)
+}
+
+pub(crate) fn filter_aos_or_strip_rans_leaf<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    strip_rans: bool,
+    state: &mut CompressorWorkerState,
+) -> LeafPayload {
+    if strip_rans
+        && is_strip_rans_enc_eligible(rect)
+        && pre_probe_strip_rans_with_scratch(
+            tier,
+            img,
+            rect,
+            &mut state.raw_row_a,
+            &mut state.raw_row_b,
+            &mut state.filt_bgr,
+        )
+    {
+        let alpha = if HAS_ALPHA {
+            extract_and_finish_alpha_from_image(img, rect, state)
+        } else {
+            AlphaChannel::Omitted
+        };
+        return strip_rans::encode_strip_rans_leaf_with_alpha(tier, img, rect, alpha, state);
+    }
     tier.dispatch_out_of_line(FilterAosZstdLeaf::<HAS_ALPHA> { img, rect, state })
 }
 
@@ -736,6 +1018,7 @@ pub(super) fn filter_non_palette_lossless_leaf<const HAS_ALPHA: bool>(
     img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
     band_dict: Option<BandDictEncodeCtx<'_>>,
+    strip_rans: bool,
     state: &mut CompressorWorkerState,
 ) -> LeafPayload {
     if band_reprow::is_sel_s8_text(tier, img, rect) {
@@ -753,7 +1036,7 @@ pub(super) fn filter_non_palette_lossless_leaf<const HAS_ALPHA: bool>(
             band_reprow::filter_band_reprow_leaf::<HAS_ALPHA>(tier, img, rect, state)
         }
     } else {
-        filter_aos_zstd_leaf::<HAS_ALPHA>(tier, img, rect, state)
+        filter_aos_or_strip_rans_leaf::<HAS_ALPHA>(tier, img, rect, strip_rans, state)
     }
 }
 
@@ -763,6 +1046,7 @@ pub(crate) fn filter_lossless_leaf<const HAS_ALPHA: bool>(
     rect: TileRect,
     meta: RectScanMeta,
     band_dict: Option<BandDictEncodeCtx<'_>>,
+    strip_rans: bool,
     state: &mut CompressorWorkerState,
 ) -> LeafPayload {
     if let Some(px) = meta.solid_px {
@@ -774,9 +1058,9 @@ pub(crate) fn filter_lossless_leaf<const HAS_ALPHA: bool>(
         return leaf;
     }
     if HAS_ALPHA && !meta.all_opaque {
-        filter_non_palette_lossless_leaf::<true>(tier, img, rect, band_dict, state)
+        filter_non_palette_lossless_leaf::<true>(tier, img, rect, band_dict, strip_rans, state)
     } else {
-        filter_non_palette_lossless_leaf::<false>(tier, img, rect, band_dict, state)
+        filter_non_palette_lossless_leaf::<false>(tier, img, rect, band_dict, strip_rans, state)
     }
 }
 
@@ -922,7 +1206,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     // strips) always stay lossless where JPEG headers would bloat the payload.
     if tw < MIN_JPEG_DIM || th < MIN_JPEG_DIM {
         return TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
-            tier, img, rect, meta.tile, band_dict, state,
+            tier, img, rect, meta.tile, band_dict, false, state,
         ));
     }
 
@@ -954,9 +1238,13 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
             },
             HybridScan::TextSafeNoPalette => {
                 if HAS_ALPHA && !meta.tile.all_opaque {
-                    filter_non_palette_lossless_leaf::<true>(tier, img, rect, band_dict, state)
+                    filter_non_palette_lossless_leaf::<true>(
+                        tier, img, rect, band_dict, false, state,
+                    )
                 } else {
-                    filter_non_palette_lossless_leaf::<false>(tier, img, rect, band_dict, state)
+                    filter_non_palette_lossless_leaf::<false>(
+                        tier, img, rect, band_dict, false, state,
+                    )
                 }
             },
             HybridScan::Photo => {
@@ -1053,9 +1341,9 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
 
     if text_safe_count == n_quads {
         TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
-            filter_non_palette_lossless_leaf::<true>(tier, img, rect, band_dict, state)
+            filter_non_palette_lossless_leaf::<true>(tier, img, rect, band_dict, false, state)
         } else {
-            filter_non_palette_lossless_leaf::<false>(tier, img, rect, band_dict, state)
+            filter_non_palette_lossless_leaf::<false>(tier, img, rect, band_dict, false, state)
         })
     } else if text_safe_count == 0 {
         TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
@@ -1093,7 +1381,15 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                 // `self.palette`, leaving bottom-row quadrant indices
                 // (`>= SUBTILE_PIXELS`) and `quad_palettes` untouched.
                 assert!((qrect.w as usize) * (qrect.h as usize) <= SUBTILE_PIXELS);
-                filter_lossless_leaf::<HAS_ALPHA>(tier, img, qrect, qmeta, split_band_dict, state)
+                filter_lossless_leaf::<HAS_ALPHA>(
+                    tier,
+                    img,
+                    qrect,
+                    qmeta,
+                    split_band_dict,
+                    false,
+                    state,
+                )
             } else {
                 match scans[q] {
                     HybridScan::Solid(px) => LeafPayload::Solid(px),
@@ -1119,6 +1415,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                                 img,
                                 qrect,
                                 split_band_dict,
+                                false,
                                 state,
                             )
                         } else {
@@ -1127,6 +1424,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                                 img,
                                 qrect,
                                 split_band_dict,
+                                false,
                                 state,
                             )
                         }
@@ -1134,9 +1432,13 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                     HybridScan::Photo => {
                         if (qrect.w as usize) < MIN_JPEG_DIM || (qrect.h as usize) < MIN_JPEG_DIM {
                             if HAS_ALPHA && !qmeta.all_opaque {
-                                filter_aos_zstd_leaf::<true>(tier, img, qrect, state)
+                                filter_aos_or_strip_rans_leaf::<true>(
+                                    tier, img, qrect, false, state,
+                                )
                             } else {
-                                filter_aos_zstd_leaf::<false>(tier, img, qrect, state)
+                                filter_aos_or_strip_rans_leaf::<false>(
+                                    tier, img, qrect, false, state,
+                                )
                             }
                         } else if HAS_ALPHA && !qmeta.all_opaque {
                             encode_jpeg_leaf::<true>(
@@ -1181,13 +1483,14 @@ fn filter_tile<const HAS_ALPHA: bool>(
     rect: TileRect,
     mode: CompressionMode,
     optimize_coding: bool,
+    strip_rans: bool,
     meta: &TileEncodeMeta,
     band_dict: Option<BandDictEncodeCtx<'_>>,
     state: &mut CompressorWorkerState,
 ) -> TilePayload {
     match mode {
         CompressionMode::Lossless => TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
-            tier, img, rect, meta.tile, band_dict, state,
+            tier, img, rect, meta.tile, band_dict, strip_rans, state,
         )),
         CompressionMode::Hybrid { quality, subsamp } => filter_hybrid_tile::<HAS_ALPHA>(
             tier,
@@ -1237,6 +1540,7 @@ fn encode_cached_tile(
     has_alpha: bool,
     mode: CompressionMode,
     optimize_coding: bool,
+    strip_rans: bool,
     is_hybrid: bool,
     band_dict: Option<BandDictEncodeCtx<'_>>,
     tile_idx: usize,
@@ -1267,6 +1571,7 @@ fn encode_cached_tile(
                     rect,
                     mode,
                     optimize_coding,
+                    strip_rans,
                     meta,
                     band_dict,
                     state,
@@ -1279,6 +1584,7 @@ fn encode_cached_tile(
                     rect,
                     mode,
                     optimize_coding,
+                    strip_rans,
                     meta,
                     band_dict,
                     state,
@@ -1314,6 +1620,7 @@ fn encode_cached_tile(
                     rect,
                     mode,
                     optimize_coding,
+                    strip_rans,
                     meta,
                     band_dict,
                     state,
@@ -1326,6 +1633,7 @@ fn encode_cached_tile(
                     rect,
                     mode,
                     optimize_coding,
+                    strip_rans,
                     meta,
                     band_dict,
                     state,
@@ -1658,6 +1966,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                         rect,
                                         mode,
                                         false,
+                                        false,
                                         &enc_meta,
                                         band_dict,
                                         state,
@@ -1669,6 +1978,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                         shadow_rows.is_some(),
                                         rect,
                                         mode,
+                                        false,
                                         false,
                                         &enc_meta,
                                         band_dict,
@@ -1717,6 +2027,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                         rect,
                                         mode,
                                         false,
+                                        false,
                                         &enc_meta,
                                         band_dict,
                                         state,
@@ -1728,6 +2039,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                         shadow_rows.is_some(),
                                         rect,
                                         mode,
+                                        false,
                                         false,
                                         &enc_meta,
                                         band_dict,
@@ -2041,6 +2353,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                     has_alpha,
                     mode,
                     false,
+                    false,
                     is_hybrid,
                     band_dict,
                     tile_idx,
@@ -2194,6 +2507,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                     rect,
                     mode,
                     false,
+                    false,
                     &meta,
                     band_dict,
                     state,
@@ -2205,6 +2519,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                     shadow_rows.is_some(),
                     rect,
                     mode,
+                    false,
                     false,
                     &meta,
                     band_dict,
@@ -2376,6 +2691,9 @@ const fn leaf_payload_wire_body_bytes(leaf: &LeafPayload) -> u64 {
                 + encoded_bytes_wire_len(color)
                 + alpha_channel_wire_len(alpha)
         },
+        LeafPayload::StripRans { data, alpha } => {
+            4 + data.len() as u64 + alpha_channel_wire_len(alpha)
+        },
     }
 }
 
@@ -2486,7 +2804,9 @@ fn leaf_video_stats(area: u64, leaf: &LeafPayload, has_alpha: bool) -> (u64, boo
             has_alpha: pal_alpha,
             ..
         } => (0, has_alpha && *pal_alpha),
-        LeafPayload::AosZstd { alpha, .. } | LeafPayload::BandRepRow { alpha, .. } => {
+        LeafPayload::AosZstd { alpha, .. }
+        | LeafPayload::BandRepRow { alpha, .. }
+        | LeafPayload::StripRans { alpha, .. } => {
             (0, has_alpha && alpha_channel_is_translucent(alpha))
         },
         LeafPayload::Jpeg { alpha, .. } => (area, has_alpha && alpha_channel_is_translucent(alpha)),
@@ -2545,7 +2865,8 @@ fn tile_opaque_photo_mask(rect: TileRect, payload: &TilePayload, has_alpha: bool
             LeafPayload::Solid(_)
             | LeafPayload::Palette { .. }
             | LeafPayload::AosZstd { .. }
-            | LeafPayload::BandRepRow { .. },
+            | LeafPayload::BandRepRow { .. }
+            | LeafPayload::StripRans { .. },
         )
         | TilePayload::CacheHit(_) => 0,
     }
@@ -2603,6 +2924,7 @@ fn run_phase_b_exact_affinity(
     has_alpha: bool,
     mode: CompressionMode,
     optimize_coding: bool,
+    strip_rans: bool,
     is_hybrid: bool,
     band_dict: Option<BandDictEncodeCtx<'_>>,
     affinity: &PhaseBAffinity,
@@ -2713,6 +3035,7 @@ fn run_phase_b_exact_affinity(
                 has_alpha,
                 mode,
                 optimize_coding,
+                strip_rans,
                 is_hybrid,
                 band_dict,
                 tile_idx,
@@ -2770,6 +3093,7 @@ fn encode_prepared_frame_inner(
     let total_pixels = prepared.total_pixels;
     let mode = prepared.mode;
     let optimize_coding = prepared.optimize_jpeg_coding;
+    let strip_rans = prepared.strip_rans && matches!(mode, CompressionMode::Lossless);
     let tier = prepared.tier;
     let is_hybrid = prepared.cache_plan.is_some() && matches!(mode, CompressionMode::Hybrid { .. });
     let band_dict = prepared
@@ -2827,6 +3151,7 @@ fn encode_prepared_frame_inner(
                 has_alpha,
                 mode,
                 optimize_coding,
+                strip_rans,
                 is_hybrid,
                 band_dict,
                 affinity,
@@ -2868,6 +3193,7 @@ fn encode_prepared_frame_inner(
                         has_alpha,
                         mode,
                         optimize_coding,
+                        strip_rans,
                         is_hybrid,
                         band_dict,
                         tile_idx,

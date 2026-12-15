@@ -62,6 +62,7 @@ mod encode;
 pub(crate) mod palette;
 mod phase_a;
 pub(crate) mod scroll;
+pub(crate) mod strip_rans;
 #[cfg(test)]
 mod tests;
 pub mod tile_cache;
@@ -782,14 +783,84 @@ pub(crate) trait BandRepRowKernel: Copy {
     ) -> usize;
 }
 
+/// Architecture-specific strip-parallel 8-band `StripRans-Esc32` kernels for
+/// [`crate::serialization::framing::LeafPayload::StripRans`].
+pub(crate) trait StripRansKernel: Copy {
+    /// Extracts `tw x th` RGB pixels at `(x0, y0)` in `img` into 8-band
+    /// interleaved `SubGreen(G, B-G, R-G)` planes, edge-replicating horizontally
+    /// (`x >= tw -> tw - 1`) and per-band vertically (`y0 + dy >= y1 -> y1 - 1`).
+    fn strip_rans_bgra_to_planes(
+        self,
+        img: view::ImagePointer<'_, Vec4u8>,
+        x0: usize,
+        y0: usize,
+        tw: usize,
+        th: usize,
+        planes: &mut [[u8; strip_rans::MAX_PLANE_BYTES]; 3],
+    );
+
+    /// Runs 8-band forward `MED` + North-only 8-context modeling across all 3
+    /// channels in `sc`, populating `sym_buf`, `ctx_buf`, and `esc_buf`, and
+    /// returning `[esc_len_g, esc_len_b, esc_len_r]`.
+    fn strip_rans_forward_med_and_ctx(
+        self,
+        bh: usize,
+        pw: usize,
+        sc: &mut strip_rans::StripRansEncScratch,
+    ) -> [usize; 3];
+
+    /// Encodes all `3 * n_steps` 32-way rANS steps in reverse, writing each
+    /// 8-lane group's 16-bit word stream backwards from the end of
+    /// `sc.rans_tmp[g]` and returning `(final_states, group_word_counts)`.
+    fn strip_rans_encode_32way(
+        self,
+        n_steps: usize,
+        sc: &mut strip_rans::StripRansEncScratch,
+    ) -> ([u32; strip_rans::N_LANES], [usize; strip_rans::N_GROUPS]);
+
+    /// Decodes all 3 channels from the 4 interleaved 8-lane rANS streams and
+    /// escape stream into `sc.planes`, verifying exact bounds, active contexts,
+    /// and end-of-stream states.
+    #[allow(clippy::too_many_arguments)]
+    fn strip_rans_decode_channels(
+        self,
+        bh: usize,
+        pw: usize,
+        init_states: [u32; strip_rans::N_LANES],
+        group_streams: [&[u8]; strip_rans::N_GROUPS],
+        esc_stream: &[u8],
+        active_masks: [u8; 3],
+        sc: &mut strip_rans::StripRansDecScratch,
+    ) -> crate::prelude::Result<()>;
+
+    /// Unpacks 8-band interleaved `SubGreen(G, B-G, R-G)` planes into `dst` as
+    /// `BGRA` with byte 3 set to `const_alpha`.
+    ///
+    /// # Safety
+    /// When `STREAM` is `true`, `dst.width().is_multiple_of(16)`,
+    /// `dst.height().is_multiple_of(8)`, every row pointer in `dst` must be
+    /// aligned to [`RowDiffKernel::STREAM_ALIGN`], and the caller must call
+    /// [`RowDiffKernel::fence_stream`] before any subsequent read of `dst`.
+    unsafe fn strip_rans_planes_to_bgra<const STREAM: bool>(
+        self,
+        planes: &[[u8; strip_rans::MAX_PLANE_BYTES]; 3],
+        const_alpha: u8,
+        dst: view::TileViewMut<'_, MaybeUninit<Vec4u8>>,
+    );
+}
+
 /// Unified architecture row-kernel supertrait combining [`RowDiffKernel`],
-/// [`AosKernel`], [`PaletteKernel`], and [`BandRepRowKernel`].
+/// [`AosKernel`], [`PaletteKernel`], [`BandRepRowKernel`], and
+/// [`StripRansKernel`].
 pub(crate) trait RowKernel:
-    RowDiffKernel + AosKernel + PaletteKernel + BandRepRowKernel
+    RowDiffKernel + AosKernel + PaletteKernel + BandRepRowKernel + StripRansKernel
 {
 }
 
-impl<T: RowDiffKernel + AosKernel + PaletteKernel + BandRepRowKernel> RowKernel for T {}
+impl<T: RowDiffKernel + AosKernel + PaletteKernel + BandRepRowKernel + StripRansKernel> RowKernel
+    for T
+{
+}
 
 /// Per-byte residual cap for adaptive row-filter selection (`min(|r|, 8)`).
 ///

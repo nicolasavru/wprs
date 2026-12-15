@@ -584,7 +584,9 @@ impl WprsServerState {
         content_type: ContentType,
     ) {
         prepared.set_optimize_jpeg_coding(optimize_jpeg_coding);
-        prepared.set_band_dict_wan(self.session_ref().link_estimator.should_use_wan_band_dict());
+        let link_estimator = &self.session_ref().link_estimator;
+        prepared.set_band_dict_wan(link_estimator.should_use_wan_band_dict());
+        prepared.set_strip_rans(link_estimator.should_use_strip_rans(prepared.mode()));
         let surface_id = header.surface;
         let sent_at = Instant::now();
         let (conn_id, frame_seq) = {

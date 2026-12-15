@@ -3577,7 +3577,8 @@ fn test_in_register_solid_cache_non_pollution_and_argb_opaque_roundtrip() {
                     LeafPayload::Palette { has_alpha, .. } => assert!(!has_alpha),
                     LeafPayload::AosZstd { alpha, .. }
                     | LeafPayload::Jpeg { alpha, .. }
-                    | LeafPayload::BandRepRow { alpha, .. } => {
+                    | LeafPayload::BandRepRow { alpha, .. }
+                    | LeafPayload::StripRans { alpha, .. } => {
                         assert_eq!(*alpha, AlphaChannel::Omitted);
                     },
                 };

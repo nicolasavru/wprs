@@ -2292,6 +2292,37 @@ pub(crate) fn max_jpeg_bytes(pixels: usize) -> usize {
     pixels * 6 + 65_536
 }
 
+/// Minimum wire tile width/height accepted for [`LeafPayload::StripRans`].
+pub(crate) const STRIP_RANS_MIN_DIM: usize = 32;
+
+/// Maximum wire tile width/height accepted for [`LeafPayload::StripRans`].
+pub(crate) const STRIP_RANS_MAX_DIM: usize = TILE_W;
+
+/// Returns `true` iff `rect` has valid wire dimensions for
+/// [`LeafPayload::StripRans`].
+#[inline]
+pub(crate) const fn is_valid_strip_rans_rect(rect: TileRect) -> bool {
+    let w = rect.w as usize;
+    let h = rect.h as usize;
+    w >= STRIP_RANS_MIN_DIM
+        && w <= STRIP_RANS_MAX_DIM
+        && h >= STRIP_RANS_MIN_DIM
+        && h <= STRIP_RANS_MAX_DIM
+}
+
+/// Strict O(1) upper bound on valid [`LeafPayload::StripRans`] wire payload
+/// length for a validated `rect`, enforced before allocating on wire reads.
+#[inline]
+pub(crate) const fn max_strip_rans_bytes(rect: TileRect) -> usize {
+    const BANDS: usize = 8;
+    const MAX_TABLE_HEADER_BYTES: usize = 3 * (1 + 8 * (4 + 31 * 2));
+    const FIXED_META_BYTES: usize = 4 * 3 + 3 + 32 * 4;
+    let bh = (rect.h as usize).div_ceil(BANDS);
+    let pw = (rect.w as usize).next_multiple_of(4);
+    let total_syms = 3 * bh * pw * BANDS;
+    MAX_TABLE_HEADER_BYTES + FIXED_META_BYTES + total_syms * 3
+}
+
 /// Returns `true` iff `rect` fits inside a `TILE_W x TILE_H` tile, exceeds
 /// `SUBTILE_W x SUBTILE_H`, and may be subdivided into `2..=4` sub-tiles.
 #[inline]
@@ -2361,6 +2392,8 @@ enum PayloadTag {
     BandRepRowAlpha = 11,
     BandRepRowDictOpaque = 12,
     BandRepRowDictAlpha = 13,
+    StripRansOpaque = 14,
+    StripRansAlpha = 15,
 }
 
 impl PayloadTag {
@@ -2374,6 +2407,7 @@ impl PayloadTag {
                 | Self::JpegAlpha
                 | Self::BandRepRowAlpha
                 | Self::BandRepRowDictAlpha
+                | Self::StripRansAlpha
         )
     }
 
@@ -2436,6 +2470,10 @@ pub enum LeafPayload {
         color: EncodedBytes,
         alpha: AlphaChannel,
     },
+    StripRans {
+        data: Vec<u8>,
+        alpha: AlphaChannel,
+    },
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -2481,6 +2519,11 @@ impl LeafPayload {
                 ..
             } => PayloadTag::BandRepRowDictOpaque,
             Self::BandRepRow { .. } => PayloadTag::BandRepRowDictAlpha,
+            Self::StripRans {
+                alpha: AlphaChannel::Omitted,
+                ..
+            } => PayloadTag::StripRansOpaque,
+            Self::StripRans { .. } => PayloadTag::StripRansAlpha,
         }
     }
 
@@ -2513,6 +2556,7 @@ impl LeafPayload {
                     + color.len()
                     + alpha.payload_len()
             },
+            Self::StripRans { data, alpha } => data.len() + alpha.payload_len(),
         }
     }
 
@@ -2544,6 +2588,10 @@ impl LeafPayload {
             } => {
                 shrink_vec_if_excess(is_rep);
                 color.shrink_excess_capacity();
+                alpha.shrink_excess_capacity();
+            },
+            Self::StripRans { data, alpha } => {
+                shrink_vec_if_excess(data);
                 alpha.shrink_excess_capacity();
             },
         }
@@ -2643,6 +2691,19 @@ impl LeafPayload {
                     .location(loc!())?;
                 alpha.validate(pixels, has_alpha).location(loc!())
             },
+            Self::StripRans { data, alpha } => {
+                if !is_valid_strip_rans_rect(rect) {
+                    bail!("invalid StripRans tile dimensions {}x{}", rect.w, rect.h);
+                }
+                let max_bytes = max_strip_rans_bytes(rect);
+                if data.is_empty() || data.len() > max_bytes {
+                    bail!(
+                        "invalid StripRans payload len {} (expected 1..={max_bytes})",
+                        data.len()
+                    );
+                }
+                alpha.validate(pixels, has_alpha).location(loc!())
+            },
         }
     }
 
@@ -2724,6 +2785,12 @@ impl LeafPayload {
                 color
                     .write_framed_range(plan.min_stream_len, plan.max_stream_len, stream)
                     .location(loc!())?;
+                if !matches!(alpha, AlphaChannel::Omitted) {
+                    alpha.write_framed(pixels, stream).location(loc!())?;
+                }
+            },
+            Self::StripRans { data, alpha } => {
+                data.framed_write(stream).location(loc!())?;
                 if !matches!(alpha, AlphaChannel::Omitted) {
                     alpha.write_framed(pixels, stream).location(loc!())?;
                 }
@@ -2875,6 +2942,21 @@ impl LeafPayload {
                     alpha,
                 })
             },
+            PayloadTag::StripRansOpaque | PayloadTag::StripRansAlpha => {
+                if !is_valid_strip_rans_rect(rect) {
+                    bail!("invalid StripRans tile dimensions {}x{}", rect.w, rect.h);
+                }
+                let data = read_bounded_vec(stream, max_strip_rans_bytes(rect)).location(loc!())?;
+                if data.is_empty() {
+                    bail!("empty StripRans payload");
+                }
+                let alpha = if tag.has_alpha() {
+                    AlphaChannel::read_framed(pixels, stream).location(loc!())?
+                } else {
+                    AlphaChannel::Omitted
+                };
+                Ok(Self::StripRans { data, alpha })
+            },
             PayloadTag::Split | PayloadTag::CacheHit => {
                 bail!("invalid nested LeafPayload tag: {tag:?}")
             },
@@ -2938,6 +3020,11 @@ impl fmt::Debug for LeafPayload {
                 .field("is_rep_bytes", &is_rep.len())
                 .field("fallback_bg", fallback_bg)
                 .field("color", color)
+                .field("alpha", alpha)
+                .finish(),
+            Self::StripRans { data, alpha } => f
+                .debug_struct("StripRans")
+                .field("bytes", &data.len())
                 .field("alpha", alpha)
                 .finish(),
         }

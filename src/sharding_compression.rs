@@ -49,6 +49,8 @@ use crate::filtering::band_dict::MIN_DICT_COMPRESS_BYTES;
 use crate::filtering::band_dict::ZstdCDict;
 use crate::filtering::band_dict::ZstdDDict;
 use crate::filtering::palette::PaletteScratch;
+use crate::filtering::strip_rans::StripRansDecScratch;
+use crate::filtering::strip_rans::StripRansEncScratch;
 use crate::prelude::*;
 use crate::serialization::framing::EncodedBytes;
 use crate::serialization::framing::JpegSubsamp;
@@ -1661,6 +1663,7 @@ pub(crate) struct CompressorWorkerState {
     jpeg_out: Vec<u8>,
     pub(crate) worker_idx: usize,
     shadow_decompressor: Option<Decompressor<'static>>,
+    strip_rans_enc: Option<Box<StripRansEncScratch>>,
 }
 
 impl CompressorWorkerState {
@@ -1681,7 +1684,14 @@ impl CompressorWorkerState {
             jpeg_out: Vec::new(),
             worker_idx,
             shadow_decompressor: None,
+            strip_rans_enc: None,
         })
+    }
+
+    #[inline]
+    pub(crate) fn strip_rans_enc_mut(&mut self) -> &mut StripRansEncScratch {
+        self.strip_rans_enc
+            .get_or_insert_with(StripRansEncScratch::new_boxed)
     }
 
     #[inline]
@@ -2013,6 +2023,7 @@ pub(crate) struct DecompressorWorkerState {
     /// holding the active template row and small-band transpose buffer for
     /// single-pass streaming `BandRepRow` decode.
     pub(crate) band_scratch: Vec<MaybeUninit<Vec4u8>>,
+    pub(crate) strip_rans_dec: Option<Box<StripRansDecScratch>>,
 }
 
 impl DecompressorWorkerState {
@@ -2030,6 +2041,7 @@ impl DecompressorWorkerState {
             jpeg_pixels: Vec::new(),
             quad_scratch_pixels: Vec::new(),
             band_scratch: Vec::new(),
+            strip_rans_dec: None,
         })
     }
 

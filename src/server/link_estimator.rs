@@ -58,6 +58,10 @@ const MAX_ESTIMATED_BPS: u64 = 10_000_000_000;
 /// dictionaries switch from LAN `fast` (`h15 mm7`) to WAN `lazy` RowMF.
 pub const BAND_DICT_WAN_MAX_BPS: u64 = 80_000_000;
 
+/// Estimated-link-bandwidth ceiling (500 Mbps) below which lossless frames
+/// enable `StripRans-Esc32` for photo and continuous-tone tiles.
+pub const STRIP_RANS_MAX_BPS: u64 = 500_000_000;
+
 /// Returns the lower-chroma-quality subsampling between `requested` and `cap`.
 #[inline]
 const fn clamp_subsamp(requested: JpegSubsamp, cap: JpegSubsamp) -> JpegSubsamp {
@@ -435,6 +439,19 @@ impl LinkEstimator {
     pub fn should_use_wan_band_dict(&self) -> bool {
         self.estimated_bps
             .is_some_and(|bps| bps < BAND_DICT_WAN_MAX_BPS)
+    }
+
+    /// Returns whether `StripRans-Esc32` should be enabled for `mode` on the
+    /// current link (`Lossless` mode with measured throughput `< 500 Mbps`).
+    ///
+    /// Returns `false` for `Hybrid` mode, cold/unmeasured links (`estimated_bps
+    /// == None`), and links at or above [`STRIP_RANS_MAX_BPS`].
+    #[inline]
+    pub fn should_use_strip_rans(&self, mode: CompressionMode) -> bool {
+        matches!(mode, CompressionMode::Lossless)
+            && self
+                .estimated_bps
+                .is_some_and(|bps| bps < STRIP_RANS_MAX_BPS)
     }
 
     /// Returns the estimator-driven in-flight wire-byte budget (`~32 ms` of

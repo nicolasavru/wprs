@@ -27,6 +27,8 @@
 //! `unsafe` unless the *caller* also carries a matching `#[target_feature]`
 //! annotation — the compilation target's default features alone do not suffice.
 
+use std::arch::aarch64::int16x8_t;
+use std::arch::aarch64::uint8x8_t;
 use std::arch::aarch64::uint8x8x3_t;
 use std::arch::aarch64::uint8x8x4_t;
 use std::arch::aarch64::uint8x16_t;
@@ -34,7 +36,9 @@ use std::arch::aarch64::uint8x16x3_t;
 use std::arch::aarch64::uint8x16x4_t;
 use std::arch::aarch64::uint32x4_t;
 use std::arch::aarch64::vabsq_s8;
+use std::arch::aarch64::vabsq_s16;
 use std::arch::aarch64::vadd_u8;
+use std::arch::aarch64::vaddq_s16;
 use std::arch::aarch64::vaddq_u8;
 use std::arch::aarch64::vaddq_u32;
 use std::arch::aarch64::vaddq_u64;
@@ -43,20 +47,29 @@ use std::arch::aarch64::vaddvq_s32;
 use std::arch::aarch64::vaddvq_u16;
 use std::arch::aarch64::vaddvq_u32;
 use std::arch::aarch64::vand_u8;
+use std::arch::aarch64::vandq_s16;
 use std::arch::aarch64::vandq_u8;
 use std::arch::aarch64::vandq_u32;
+use std::arch::aarch64::vbslq_u8;
 use std::arch::aarch64::vbslq_u32;
+use std::arch::aarch64::vceq_u8;
+use std::arch::aarch64::vceqq_u8;
 use std::arch::aarch64::vceqq_u32;
 use std::arch::aarch64::vceqzq_u32;
 use std::arch::aarch64::vcgeq_u16;
+use std::arch::aarch64::vcgeq_u32;
+use std::arch::aarch64::vcgtq_s16;
 use std::arch::aarch64::vcleq_u16;
+use std::arch::aarch64::vcltq_u32;
 use std::arch::aarch64::vcombine_u8;
 use std::arch::aarch64::vdup_n_u8;
 use std::arch::aarch64::vdupq_laneq_u8;
 use std::arch::aarch64::vdupq_laneq_u32;
+use std::arch::aarch64::vdupq_n_s16;
 use std::arch::aarch64::vdupq_n_u8;
 use std::arch::aarch64::vdupq_n_u16;
 use std::arch::aarch64::vdupq_n_u32;
+use std::arch::aarch64::veorq_s16;
 use std::arch::aarch64::veorq_u32;
 use std::arch::aarch64::veorq_u64;
 use std::arch::aarch64::vextq_u8;
@@ -72,28 +85,46 @@ use std::arch::aarch64::vld3_u8;
 use std::arch::aarch64::vld3q_u8;
 use std::arch::aarch64::vld4_u8;
 use std::arch::aarch64::vld4q_u8;
+use std::arch::aarch64::vmaxq_s16;
 use std::arch::aarch64::vmaxvq_u32;
+use std::arch::aarch64::vmin_u8;
+use std::arch::aarch64::vminq_s16;
 use std::arch::aarch64::vminq_u8;
+use std::arch::aarch64::vmovl_s8;
+use std::arch::aarch64::vmovl_u8;
 use std::arch::aarch64::vmovn_u16;
 use std::arch::aarch64::vmull_high_u32;
 use std::arch::aarch64::vmull_u32;
+use std::arch::aarch64::vmulq_u32;
+#[cfg(not(miri))]
+use std::arch::aarch64::vnegq_s32;
 use std::arch::aarch64::vorrq_u8;
 use std::arch::aarch64::vorrq_u32;
 use std::arch::aarch64::vpaddlq_u8;
 use std::arch::aarch64::vqsubq_u8;
 use std::arch::aarch64::vqtbl1q_u8;
+use std::arch::aarch64::vreinterpret_s8_u8;
 use std::arch::aarch64::vreinterpretq_s8_u8;
+use std::arch::aarch64::vreinterpretq_s16_u16;
 use std::arch::aarch64::vreinterpretq_s32_u32;
 use std::arch::aarch64::vreinterpretq_u8_s8;
 use std::arch::aarch64::vreinterpretq_u8_u16;
 use std::arch::aarch64::vreinterpretq_u8_u32;
+use std::arch::aarch64::vreinterpretq_u16_s16;
 use std::arch::aarch64::vreinterpretq_u16_u8;
 use std::arch::aarch64::vreinterpretq_u32_u8;
 use std::arch::aarch64::vreinterpretq_u32_u64;
 use std::arch::aarch64::vreinterpretq_u64_u32;
+use std::arch::aarch64::vshlq_n_s16;
 use std::arch::aarch64::vshlq_n_u8;
+use std::arch::aarch64::vshlq_n_u32;
+#[cfg(not(miri))]
+use std::arch::aarch64::vshlq_u32;
 use std::arch::aarch64::vshr_n_u8;
+use std::arch::aarch64::vshrq_n_s16;
 use std::arch::aarch64::vshrq_n_u8;
+use std::arch::aarch64::vshrq_n_u16;
+use std::arch::aarch64::vshrq_n_u32;
 use std::arch::aarch64::vst1_u8;
 use std::arch::aarch64::vst1q_u8;
 use std::arch::aarch64::vst1q_u32;
@@ -102,6 +133,7 @@ use std::arch::aarch64::vst3q_u8;
 use std::arch::aarch64::vst4_u8;
 use std::arch::aarch64::vst4q_u8;
 use std::arch::aarch64::vsub_u8;
+use std::arch::aarch64::vsubq_s16;
 use std::arch::aarch64::vsubq_u8;
 use std::arch::aarch64::vsubq_u32;
 use std::arch::aarch64::vtrn1q_u32;
@@ -114,6 +146,7 @@ use std::arch::aarch64::vuzp1q_u32;
 use std::arch::aarch64::vuzp2q_u32;
 use std::arch::aarch64::vzip1q_u8;
 use std::arch::aarch64::vzip1q_u16;
+use std::arch::aarch64::vzip2q_u16;
 use std::mem::MaybeUninit;
 use std::ptr;
 
@@ -129,6 +162,7 @@ use crate::filtering::BandRepRowKernel;
 use crate::filtering::PaletteKernel;
 use crate::filtering::ROW_COST_CAP;
 use crate::filtering::RowDiffKernel;
+use crate::filtering::StripRansKernel;
 use crate::filtering::band_reprow::SEL_S8_SHARP_MIN_DELTA;
 use crate::filtering::band_reprow::SEL_S8_SMALL_MAX_DELTA;
 use crate::filtering::band_reprow::SelS8RowCounts;
@@ -151,6 +185,30 @@ use crate::filtering::palette::decode_palette_4bpp_scalar;
 use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
+use crate::filtering::strip_rans::BANDS;
+use crate::filtering::strip_rans::ESC_SYM;
+use crate::filtering::strip_rans::MAX_BH;
+use crate::filtering::strip_rans::MAX_GROUP_WORDS;
+use crate::filtering::strip_rans::MAX_PLANE_BYTES;
+use crate::filtering::strip_rans::MAX_PW;
+use crate::filtering::strip_rans::N_CTX;
+use crate::filtering::strip_rans::N_GROUPS;
+use crate::filtering::strip_rans::N_LANES;
+use crate::filtering::strip_rans::PROB_BITS;
+use crate::filtering::strip_rans::PROB_MASK;
+use crate::filtering::strip_rans::PROB_SCALE;
+use crate::filtering::strip_rans::RANS_L;
+use crate::filtering::strip_rans::StripRansDecScratch;
+use crate::filtering::strip_rans::StripRansEncScratch;
+use crate::filtering::strip_rans::TABLES;
+use crate::filtering::strip_rans::bgra_to_planes_scalar;
+use crate::filtering::strip_rans::planes_to_bgra_scalar;
+use crate::filtering::strip_rans::unpack_escapes32_checked;
+use crate::filtering::strip_rans::validate_row_ctx_active;
+use crate::filtering::strip_rans::verify_decode_eos;
+use crate::filtering::view::ImagePointer;
+use crate::filtering::view::TileViewMut;
+use crate::prelude::*;
 use crate::serialization::framing::TILE_H;
 use crate::serialization::framing::packed_palette_indices_len;
 use crate::vec4u8::Vec4u8;
@@ -2106,6 +2164,868 @@ unsafe fn merge_bgrx_alpha_row_ptr<const CONST_ALPHA: bool>(
                 .write(MaybeUninit::new(Vec4u8(px.0, px.1, px.2, a)));
             x += 1;
         }
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn ctx8_8x16_neon(gs: int16x8_t) -> int16x8_t {
+    let mut c = vdupq_n_s16(0);
+    c = vsubq_s16(c, vreinterpretq_s16_u16(vcgtq_s16(gs, vdupq_n_s16(0))));
+    c = vsubq_s16(c, vreinterpretq_s16_u16(vcgtq_s16(gs, vdupq_n_s16(2))));
+    c = vsubq_s16(c, vreinterpretq_s16_u16(vcgtq_s16(gs, vdupq_n_s16(5))));
+    c = vsubq_s16(c, vreinterpretq_s16_u16(vcgtq_s16(gs, vdupq_n_s16(11))));
+    c = vsubq_s16(c, vreinterpretq_s16_u16(vcgtq_s16(gs, vdupq_n_s16(23))));
+    c = vsubq_s16(c, vreinterpretq_s16_u16(vcgtq_s16(gs, vdupq_n_s16(47))));
+    c = vsubq_s16(c, vreinterpretq_s16_u16(vcgtq_s16(gs, vdupq_n_s16(95))));
+    c
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn load_i16x8_neon(ptr: *const u8, signed: bool) -> int16x8_t {
+    // SAFETY: Caller guarantees `ptr` is readable for 8 bytes.
+    let v8 = unsafe { vld1_u8(ptr) };
+    if signed {
+        vmovl_s8(vreinterpret_s8_u8(v8))
+    } else {
+        vreinterpretq_s16_u16(vmovl_u8(v8))
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn tbl8_from_16_neon(tbl: uint8x16_t, idx: uint8x8_t) -> uint8x8_t {
+    vget_low_u8(vqtbl1q_u8(tbl, vcombine_u8(idx, idx)))
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn strip_rans_bgra_to_planes_neon(
+    img: ImagePointer<'_, Vec4u8>,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+    planes: &mut [[u8; MAX_PLANE_BYTES]; 3],
+) {
+    if !tw.is_multiple_of(4) || !th.is_multiple_of(BANDS) {
+        bgra_to_planes_scalar(img, x0, y0, tw, th, planes);
+        return;
+    }
+    let bh = th / BANDS;
+    assert!(bh <= MAX_BH && tw <= MAX_PW);
+    // SAFETY: Static 16-byte shuffle index arrays.
+    let (shuf_b, shuf_g, shuf_r) = unsafe {
+        (
+            vld1q_u8(
+                [
+                    0u8, 4, 8, 12, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+                    0x80, 0x80,
+                ]
+                .as_ptr(),
+            ),
+            vld1q_u8(
+                [
+                    1u8, 5, 9, 13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+                    0x80, 0x80,
+                ]
+                .as_ptr(),
+            ),
+            vld1q_u8(
+                [
+                    2u8, 6, 10, 14, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+                    0x80, 0x80,
+                ]
+                .as_ptr(),
+            ),
+        )
+    };
+    let p0 = planes[0].as_mut_ptr();
+    let p1 = planes[1].as_mut_ptr();
+    let p2 = planes[2].as_mut_ptr();
+    let zero = vdupq_n_u32(0);
+    for dy in 0..bh {
+        let row_base = dy * tw * BANDS;
+        for bx in (0..tw).step_by(4) {
+            let mut lo = [zero; 4];
+            let mut hi = [zero; 4];
+            for b in 0..4 {
+                let row_lo = img.sub_row(y0 + b * bh + dy, x0 + bx, 4);
+                let row_hi = img.sub_row(y0 + (b + 4) * bh + dy, x0 + bx, 4);
+                // SAFETY: Each `sub_row` has 4 `Vec4u8` (`16` bytes).
+                unsafe {
+                    lo[b] = vld1q_u32(row_lo.ptr().cast());
+                    hi[b] = vld1q_u32(row_hi.ptr().cast());
+                }
+            }
+            // SAFETY: NEON is enabled on this function.
+            unsafe {
+                transpose4x4_u32_neon(&mut lo);
+                transpose4x4_u32_neon(&mut hi);
+            }
+            for k in 0..4 {
+                let lb = vreinterpretq_u8_u32(lo[k]);
+                let hb = vreinterpretq_u8_u32(hi[k]);
+                let g8 = vget_low_u8(vreinterpretq_u8_u32(vtrn1q_u32(
+                    vreinterpretq_u32_u8(vqtbl1q_u8(lb, shuf_g)),
+                    vreinterpretq_u32_u8(vqtbl1q_u8(hb, shuf_g)),
+                )));
+                let b8 = vget_low_u8(vreinterpretq_u8_u32(vtrn1q_u32(
+                    vreinterpretq_u32_u8(vqtbl1q_u8(lb, shuf_b)),
+                    vreinterpretq_u32_u8(vqtbl1q_u8(hb, shuf_b)),
+                )));
+                let r8 = vget_low_u8(vreinterpretq_u8_u32(vtrn1q_u32(
+                    vreinterpretq_u32_u8(vqtbl1q_u8(lb, shuf_r)),
+                    vreinterpretq_u32_u8(vqtbl1q_u8(hb, shuf_r)),
+                )));
+                let vb = vsub_u8(b8, g8);
+                let vr = vsub_u8(r8, g8);
+                let dst = row_base + (bx + k) * BANDS;
+                // SAFETY: `dst + 8 <= MAX_PLANE_BYTES`.
+                unsafe {
+                    vst1_u8(p0.add(dst), g8);
+                    vst1_u8(p1.add(dst), vb);
+                    vst1_u8(p2.add(dst), vr);
+                }
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn compute_row_north_ctx8_neon(
+    ch_plane: &[u8; MAX_PLANE_BYTES],
+    ae_plane: &[u8; MAX_PLANE_BYTES],
+    aeg_plane: &[u8; MAX_PLANE_BYTES],
+    c: usize,
+    dy: usize,
+    pw: usize,
+    ctx_out: &mut [u8],
+) {
+    let row_len = pw * BANDS;
+    assert!(pw >= 4 && pw.is_multiple_of(4) && pw <= MAX_PW && dy < MAX_BH);
+    assert!(ctx_out.len() >= row_len);
+    let out_ptr = ctx_out.as_mut_ptr();
+    if dy == 0 {
+        if c == 0 {
+            let v3 = vdupq_n_u8(3);
+            for off in (0..row_len).step_by(16) {
+                // SAFETY: `row_len` is a multiple of 16 and `off + 16 <= ctx_out.len()`.
+                unsafe { vst1q_u8(out_ptr.add(off), v3) };
+            }
+            return;
+        }
+        let aeg_ptr = aeg_plane.as_ptr();
+        for x in 0..pw {
+            // SAFETY: `x * 8 + 8 <= row_len <= MAX_PLANE_BYTES` and `ctx_out.len()`.
+            unsafe {
+                let eg = load_i16x8_neon(aeg_ptr.add(x * BANDS), false);
+                let cx = ctx8_8x16_neon(eg);
+                vst1_u8(out_ptr.add(x * BANDS), vmovn_u16(vreinterpretq_u16_s16(cx)));
+            }
+        }
+        return;
+    }
+
+    let signed = c > 0;
+    // SAFETY: `1 <= dy < MAX_BH` and `pw <= MAX_PW`, so all offsets stay inside `MAX_PLANE_BYTES`.
+    unsafe {
+        let ch_prev = ch_plane.as_ptr().add((dy - 1) * row_len);
+        let ae_prev = ae_plane.as_ptr().add((dy - 1) * row_len);
+        let aeg_cur = aeg_plane.as_ptr().add(dy * row_len);
+        for x in 0..pw {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(pw - 1);
+            let vn = load_i16x8_neon(ch_prev.add(x * BANDS), signed);
+            let vnw = load_i16x8_neon(ch_prev.add(xm * BANDS), signed);
+            let vne = load_i16x8_neon(ch_prev.add(xp * BANDS), signed);
+            let en = load_i16x8_neon(ae_prev.add(x * BANDS), false);
+            let enw = load_i16x8_neon(ae_prev.add(xm * BANDS), false);
+            let ene = load_i16x8_neon(ae_prev.add(xp * BANDS), false);
+            let half_enw_ene =
+                vreinterpretq_s16_u16(vshrq_n_u16::<1>(vreinterpretq_u16_s16(vaddq_s16(enw, ene))));
+            let mut g = vaddq_s16(
+                vaddq_s16(vabsq_s16(vsubq_s16(vn, vnw)), vabsq_s16(vsubq_s16(vne, vn))),
+                vaddq_s16(en, half_enw_ene),
+            );
+            if signed {
+                let eg = load_i16x8_neon(aeg_cur.add(x * BANDS), false);
+                g = vaddq_s16(g, vshlq_n_s16::<1>(eg));
+            }
+            let gs = vreinterpretq_s16_u16(vshrq_n_u16::<1>(vreinterpretq_u16_s16(g)));
+            let cx = ctx8_8x16_neon(gs);
+            vst1_u8(out_ptr.add(x * BANDS), vmovn_u16(vreinterpretq_u16_s16(cx)));
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn strip_rans_forward_med_and_ctx_neon(
+    bh: usize,
+    pw: usize,
+    sc: &mut StripRansEncScratch,
+) -> [usize; 3] {
+    assert!(bh <= MAX_BH && pw >= 4 && pw.is_multiple_of(4) && pw <= MAX_PW);
+    let row_len = pw * BANDS;
+    let zero = vdupq_n_s16(0);
+    let v_31 = vdup_n_u8(ESC_SYM);
+    // SAFETY: Static 8-byte bit weight array.
+    let bit_weights = unsafe { vld1_u8([1u8, 2, 4, 8, 16, 32, 64, 128].as_ptr()) };
+    let mut esc_lens = [0usize; 3];
+
+    for c in 0..3 {
+        let signed = c > 0;
+        let mut epos = 0usize;
+        let ch_ptr = sc.planes[c].as_ptr();
+        let sym_ptr = sc.sym_buf[c].as_mut_ptr();
+        let ae_ptr = match c {
+            0 => sc.abs_err_g.as_mut_ptr(),
+            1 => sc.abs_err_b.as_mut_ptr(),
+            _ => sc.abs_err_r.as_mut_ptr(),
+        };
+        let esc_ptr = sc.esc_buf[c].as_mut_ptr();
+        for dy in 0..bh {
+            let mut vw = zero;
+            let mut vnw = zero;
+            let row_cur = dy * row_len;
+            let row_prv = if dy > 0 { (dy - 1) * row_len } else { 0 };
+            for x in 0..pw {
+                let off = row_cur + x * BANDS;
+                // SAFETY: `off + 8 <= MAX_PLANE_BYTES` and `epos + 8 < MAX_ESC_BUF_BYTES`.
+                unsafe {
+                    let vcur = load_i16x8_neon(ch_ptr.add(off), signed);
+                    let vn = if dy > 0 {
+                        load_i16x8_neon(ch_ptr.add(row_prv + x * BANDS), signed)
+                    } else {
+                        zero
+                    };
+                    let vpred = if dy == 0 {
+                        vw
+                    } else if x == 0 {
+                        vn
+                    } else {
+                        let mn = vminq_s16(vw, vn);
+                        let mx = vmaxq_s16(vw, vn);
+                        let gr = vsubq_s16(vaddq_s16(vw, vn), vnw);
+                        vminq_s16(vmaxq_s16(gr, mn), mx)
+                    };
+                    let vres = vshrq_n_s16::<8>(vshlq_n_s16::<8>(vsubq_s16(vcur, vpred)));
+                    let vabs = vabsq_s16(vres);
+                    let vu = veorq_s16(vshlq_n_s16::<1>(vres), vshrq_n_s16::<15>(vres));
+                    let u8v = vmovn_u16(vreinterpretq_u16_s16(vu));
+                    let sym8 = vmin_u8(u8v, v_31);
+                    vst1_u8(sym_ptr.add(off), sym8);
+                    let emask8 = usize::from(vaddv_u8(vand_u8(vceq_u8(sym8, v_31), bit_weights)));
+                    if emask8 != 0 {
+                        let idx = vld1_u8(TABLES.enc_esc_shuf8[emask8].as_ptr());
+                        let compacted = tbl8_from_16_neon(vcombine_u8(u8v, u8v), idx);
+                        vst1_u8(esc_ptr.add(epos), compacted);
+                        epos += usize::from(TABLES.popcnt[emask8]);
+                    }
+                    vst1_u8(ae_ptr.add(off), vmovn_u16(vreinterpretq_u16_s16(vabs)));
+                    vnw = vn;
+                    vw = vcur;
+                }
+            }
+        }
+        esc_lens[c] = epos;
+    }
+
+    for c in 0..3 {
+        let ae_src = match c {
+            0 => &sc.abs_err_g,
+            1 => &sc.abs_err_b,
+            _ => &sc.abs_err_r,
+        };
+        for dy in 0..bh {
+            let off = dy * row_len;
+            compute_row_north_ctx8_neon(
+                &sc.planes[c],
+                ae_src,
+                &sc.abs_err_g,
+                c,
+                dy,
+                pw,
+                &mut sc.ctx_buf[c][off..off + row_len],
+            );
+        }
+    }
+
+    esc_lens
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn vshr_var_u32_neon(a: uint32x4_t, sh: uint32x4_t) -> uint32x4_t {
+    #[cfg(not(miri))]
+    {
+        vshlq_u32(a, vnegq_s32(vreinterpretq_s32_u32(sh)))
+    }
+    #[cfg(miri)]
+    {
+        let mut aa = [0u32; 4];
+        let mut ss = [0u32; 4];
+        // SAFETY: `aa` and `ss` are 4-element `u32` arrays; `sh` lanes are in `0..32`.
+        unsafe {
+            vst1q_u32(aa.as_mut_ptr(), a);
+            vst1q_u32(ss.as_mut_ptr(), sh);
+            let out = [
+                aa[0] >> ss[0],
+                aa[1] >> ss[1],
+                aa[2] >> ss[2],
+                aa[3] >> ss[3],
+            ];
+            vld1q_u32(out.as_ptr())
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn rans4_enc_step_neon(
+    v_st: &mut uint32x4_t,
+    rp_ptr: &mut *mut u16,
+    enc_rcp: *const u32,
+    enc_fs: *const u32,
+    cp: *const u8,
+    sp: *const u8,
+    lane_bits: uint32x4_t,
+    shuf_lo16: uint8x16_t,
+) {
+    let mut r_arr = [0u32; 4];
+    let mut fs_arr = [0u32; 4];
+    // SAFETY: Caller guarantees `cp`/`sp` valid for 4 bytes (`ctx < 8`, `sym < 32`),
+    // `enc_rcp`/`enc_fs` have 256 entries, and `rp_ptr` has `>= 4` writable `u16`s below it.
+    unsafe {
+        for b in 0..4 {
+            let key = (usize::from(*cp.add(b)) << 5) | usize::from(*sp.add(b));
+            r_arr[b] = *enc_rcp.add(key);
+            fs_arr[b] = *enc_fs.add(key);
+        }
+        let v_rcp = vld1q_u32(r_arr.as_ptr());
+        let v_fs = vld1q_u32(fs_arr.as_ptr());
+        let v_freq = vandq_u32(v_fs, vdupq_n_u32(0x3FF));
+        let v_start = vandq_u32(vshrq_n_u32::<10>(v_fs), vdupq_n_u32(0x1FF));
+        let v_sh = vshrq_n_u32::<19>(v_fs);
+
+        let mut v_x = *v_st;
+        let v_xmax = vshlq_n_u32::<22>(v_freq);
+        let v_need = vcgeq_u32(v_x, v_xmax);
+        let rmask = vaddvq_u32(vandq_u32(v_need, lane_bits)) as usize;
+        let lo16 = vqtbl1q_u8(vreinterpretq_u8_u32(v_x), shuf_lo16);
+        let shuf = vld1q_u8(TABLES.enc_shuf_u16_4[rmask].as_ptr());
+        vst1_u8((*rp_ptr).sub(4).cast(), vget_low_u8(vqtbl1q_u8(lo16, shuf)));
+        *rp_ptr = (*rp_ptr).sub(usize::from(TABLES.popcnt[rmask]));
+        v_x = vbslq_u32(v_need, vshrq_n_u32::<16>(v_x), v_x);
+
+        let prod_lo = vmull_u32(vget_low_u32(v_x), vget_low_u32(v_rcp));
+        let prod_hi = vmull_high_u32(v_x, v_rcp);
+        let q_hi = vuzp2q_u32(
+            vreinterpretq_u32_u64(prod_lo),
+            vreinterpretq_u32_u64(prod_hi),
+        );
+        let v_q_div = vshr_var_u32_neon(q_hi, v_sh);
+        let v_q = vbslq_u32(vceqq_u32(v_freq, vdupq_n_u32(1)), v_x, v_q_div);
+        let v_rem = vsubq_u32(v_x, vmulq_u32(v_q, v_freq));
+        *v_st = vaddq_u32(
+            vshlq_n_u32::<{ PROB_BITS as i32 }>(v_q),
+            vaddq_u32(v_start, v_rem),
+        );
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn strip_rans_encode_32way_neon(
+    n_steps: usize,
+    sc: &mut StripRansEncScratch,
+) -> ([u32; N_LANES], [usize; N_GROUPS]) {
+    assert!(n_steps <= MAX_PLANE_BYTES / N_LANES);
+    let mut st = [[vdupq_n_u32(RANS_L); 2]; N_GROUPS];
+    // SAFETY: Static 16-byte tables and `n_steps <= 2048` leaves `>= 16` words of headroom.
+    unsafe {
+        let lane_bits = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+        let shuf_lo16 = vld1q_u8(
+            [
+                0u8, 1, 4, 5, 8, 9, 12, 13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+            ]
+            .as_ptr(),
+        );
+        let ends = [
+            sc.rans_tmp[0].as_mut_ptr().add(MAX_GROUP_WORDS),
+            sc.rans_tmp[1].as_mut_ptr().add(MAX_GROUP_WORDS),
+            sc.rans_tmp[2].as_mut_ptr().add(MAX_GROUP_WORDS),
+            sc.rans_tmp[3].as_mut_ptr().add(MAX_GROUP_WORDS),
+        ];
+        let mut rps = ends;
+        for c in (0..3).rev() {
+            let sp = sc.sym_buf[c].as_ptr();
+            let cp = sc.ctx_buf[c].as_ptr();
+            let rcp = sc.enc_rcp[c].as_ptr();
+            let fs = sc.enc_fs[c].as_ptr();
+            for step in (0..n_steps).rev() {
+                let base = step * N_LANES;
+                for g in 0..N_GROUPS {
+                    let g_off = base + g * BANDS;
+                    rans4_enc_step_neon(
+                        &mut st[g][1],
+                        &mut rps[g],
+                        rcp,
+                        fs,
+                        cp.add(g_off + 4),
+                        sp.add(g_off + 4),
+                        lane_bits,
+                        shuf_lo16,
+                    );
+                    rans4_enc_step_neon(
+                        &mut st[g][0],
+                        &mut rps[g],
+                        rcp,
+                        fs,
+                        cp.add(g_off),
+                        sp.add(g_off),
+                        lane_bits,
+                        shuf_lo16,
+                    );
+                }
+            }
+        }
+        let mut states = [0u32; N_LANES];
+        let mut counts = [0usize; N_GROUPS];
+        for g in 0..N_GROUPS {
+            vst1q_u32(states.as_mut_ptr().add(g * BANDS), st[g][0]);
+            vst1q_u32(states.as_mut_ptr().add(g * BANDS + 4), st[g][1]);
+            counts[g] = ends[g].offset_from(rps[g]) as usize;
+        }
+        (states, counts)
+    }
+}
+
+#[cold]
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn rans4_dec_refill_tail_neon(
+    st: uint32x4_t,
+    v_need: uint32x4_t,
+    rmask: usize,
+    stream: &[u8],
+    pos: &mut usize,
+) -> Result<uint32x4_t> {
+    let need_bytes = usize::from(TABLES.popcnt[rmask]) * 2;
+    let rem = stream.len().saturating_sub(*pos);
+    if need_bytes > rem {
+        bail!("Truncated StripRans rANS group stream.");
+    }
+    let mut tmp = [0u8; 16];
+    tmp[..need_bytes].copy_from_slice(&stream[*pos..*pos + need_bytes]);
+    *pos += need_bytes;
+    // SAFETY: `tmp` and `TABLES.dec_shuf_u32_4[rmask]` are 16 bytes.
+    unsafe {
+        let raw16 = vld1q_u8(tmp.as_ptr());
+        let shuf = vld1q_u8(TABLES.dec_shuf_u32_4[rmask].as_ptr());
+        let vals32 = vreinterpretq_u32_u8(vqtbl1q_u8(raw16, shuf));
+        Ok(vbslq_u32(
+            v_need,
+            vorrq_u32(vshlq_n_u32::<16>(st), vals32),
+            st,
+        ))
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn rans4_dec_step_neon(
+    v_st: &mut uint32x4_t,
+    stream: &[u8],
+    pos: &mut usize,
+    clut: &[u32; N_CTX * PROB_SCALE],
+    ctx4: *const u8,
+    v_prob_mask: uint32x4_t,
+    v_freq_mask: uint32x4_t,
+    v_rans_l: uint32x4_t,
+    lane_bits: uint32x4_t,
+) -> Result<[u8; 4]> {
+    let mut st_arr = [0u32; 4];
+    let mut en = [0u32; 4];
+    // SAFETY: Caller guarantees `ctx4` is valid for 4 bytes in `0..8`.
+    unsafe {
+        vst1q_u32(st_arr.as_mut_ptr(), *v_st);
+        let clut_ptr = clut.as_ptr();
+        for b in 0..4 {
+            let idx = (usize::from(*ctx4.add(b)) << PROB_BITS) | ((st_arr[b] & PROB_MASK) as usize);
+            en[b] = *clut_ptr.add(idx);
+        }
+        let v_ent = vld1q_u32(en.as_ptr());
+        let v_freq = vandq_u32(v_ent, v_freq_mask);
+        let v_bias = vandq_u32(vshrq_n_u32::<10>(v_ent), v_prob_mask);
+        let mut st = vaddq_u32(
+            vmulq_u32(vshrq_n_u32::<{ PROB_BITS as i32 }>(*v_st), v_freq),
+            v_bias,
+        );
+        let v_need = vcltq_u32(st, v_rans_l);
+        let rmask = vaddvq_u32(vandq_u32(v_need, lane_bits)) as usize;
+        if *pos + 8 <= stream.len() {
+            let raw8 = vld1_u8(stream.as_ptr().add(*pos));
+            let shuf = vld1q_u8(TABLES.dec_shuf_u32_4[rmask].as_ptr());
+            let vals32 = vreinterpretq_u32_u8(vqtbl1q_u8(vcombine_u8(raw8, raw8), shuf));
+            st = vbslq_u32(v_need, vorrq_u32(vshlq_n_u32::<16>(st), vals32), st);
+            *pos += usize::from(TABLES.popcnt[rmask]) * 2;
+        } else {
+            st = rans4_dec_refill_tail_neon(st, v_need, rmask, stream, pos).location(loc!())?;
+        }
+        *v_st = st;
+        Ok([
+            (en[0] >> 24) as u8,
+            (en[1] >> 24) as u8,
+            (en[2] >> 24) as u8,
+            (en[3] >> 24) as u8,
+        ])
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn strip_rans_decode_channels_neon(
+    bh: usize,
+    pw: usize,
+    init_states: [u32; N_LANES],
+    group_streams: [&[u8]; N_GROUPS],
+    esc_stream: &[u8],
+    active_masks: [u8; 3],
+    sc: &mut StripRansDecScratch,
+) -> Result<()> {
+    assert!(bh <= MAX_BH && pw >= 4 && pw.is_multiple_of(4) && pw <= MAX_PW);
+    let row_len = pw * BANDS;
+    let steps_per_row = row_len / N_LANES;
+    let v_prob_mask = vdupq_n_u32(PROB_MASK);
+    let v_freq_mask = vdupq_n_u32(0x3FF);
+    let v_rans_l = vdupq_n_u32(RANS_L);
+    let v_31_16 = vdupq_n_u8(ESC_SYM);
+    let v_zero = vdupq_n_s16(0);
+    let v_one = vdupq_n_s16(1);
+    let v_mask_ff = vdupq_n_s16(0xFF);
+    // SAFETY: Static arrays and `init_states` has 32 `u32` elements.
+    let (lane_bits, bit_weights, mut st) = unsafe {
+        let lb = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+        let bw = vld1_u8([1u8, 2, 4, 8, 16, 32, 64, 128].as_ptr());
+        let mut s = [[vdupq_n_u32(0); 2]; N_GROUPS];
+        let p = init_states.as_ptr();
+        for (g, slot) in s.iter_mut().enumerate() {
+            slot[0] = vld1q_u32(p.add(g * BANDS));
+            slot[1] = vld1q_u32(p.add(g * BANDS + 4));
+        }
+        (lb, bw, s)
+    };
+    let mut gpos = [0usize; N_GROUPS];
+    let mut esc_pos = 0usize;
+
+    for (c, &active_mask) in active_masks.iter().enumerate() {
+        let signed = c > 0;
+        for dy in 0..bh {
+            let ae_src = if c == 0 {
+                &sc.abs_err_g
+            } else {
+                &sc.abs_err_cur
+            };
+            compute_row_north_ctx8_neon(
+                &sc.planes[c],
+                ae_src,
+                &sc.abs_err_g,
+                c,
+                dy,
+                pw,
+                &mut sc.row_ctx[..row_len],
+            );
+            validate_row_ctx_active(&sc.row_ctx[..row_len], active_mask).location(loc!())?;
+
+            let ctx_ptr = sc.row_ctx.as_ptr();
+            let rup = sc.row_u.as_mut_ptr();
+            let clut = &sc.dec_lut[c];
+            for step in 0..steps_per_row {
+                let base = step * N_LANES;
+                let mut syms32 = [0u8; N_LANES];
+                // SAFETY: `base + 32 <= row_len <= MAX_PW * BANDS`.
+                unsafe {
+                    for g in 0..N_GROUPS {
+                        let g_off = base + g * BANDS;
+                        let s_lo = rans4_dec_step_neon(
+                            &mut st[g][0],
+                            group_streams[g],
+                            &mut gpos[g],
+                            clut,
+                            ctx_ptr.add(g_off),
+                            v_prob_mask,
+                            v_freq_mask,
+                            v_rans_l,
+                            lane_bits,
+                        )
+                        .location(loc!())?;
+                        let s_hi = rans4_dec_step_neon(
+                            &mut st[g][1],
+                            group_streams[g],
+                            &mut gpos[g],
+                            clut,
+                            ctx_ptr.add(g_off + 4),
+                            v_prob_mask,
+                            v_freq_mask,
+                            v_rans_l,
+                            lane_bits,
+                        )
+                        .location(loc!())?;
+                        syms32[g * BANDS..g * BANDS + 4].copy_from_slice(&s_lo);
+                        syms32[g * BANDS + 4..g * BANDS + 8].copy_from_slice(&s_hi);
+                    }
+                    let v0 = vld1q_u8(syms32.as_ptr());
+                    let v1 = vld1q_u8(syms32.as_ptr().add(16));
+                    let cmp0 = vceqq_u8(v0, v_31_16);
+                    let cmp1 = vceqq_u8(v1, v_31_16);
+                    let m0 = usize::from(vaddv_u8(vand_u8(vget_low_u8(cmp0), bit_weights)));
+                    let m1 = usize::from(vaddv_u8(vand_u8(vget_high_u8(cmp0), bit_weights)));
+                    let m2 = usize::from(vaddv_u8(vand_u8(vget_low_u8(cmp1), bit_weights)));
+                    let m3 = usize::from(vaddv_u8(vand_u8(vget_high_u8(cmp1), bit_weights)));
+                    let dst = rup.add(base);
+                    if (m0 | m1 | m2 | m3) == 0 {
+                        vst1q_u8(dst, v0);
+                        vst1q_u8(dst.add(16), v1);
+                    } else if esc_pos + 32 <= esc_stream.len() {
+                        let mut ep = esc_stream.as_ptr().add(esc_pos);
+                        let raw0 = vld1_u8(ep);
+                        let e0 = tbl8_from_16_neon(
+                            vcombine_u8(raw0, raw0),
+                            vld1_u8(TABLES.dec_esc_shuf8[m0].as_ptr()),
+                        );
+                        ep = ep.add(usize::from(TABLES.popcnt[m0]));
+                        let raw1 = vld1_u8(ep);
+                        let e1 = tbl8_from_16_neon(
+                            vcombine_u8(raw1, raw1),
+                            vld1_u8(TABLES.dec_esc_shuf8[m1].as_ptr()),
+                        );
+                        ep = ep.add(usize::from(TABLES.popcnt[m1]));
+                        let raw2 = vld1_u8(ep);
+                        let e2 = tbl8_from_16_neon(
+                            vcombine_u8(raw2, raw2),
+                            vld1_u8(TABLES.dec_esc_shuf8[m2].as_ptr()),
+                        );
+                        ep = ep.add(usize::from(TABLES.popcnt[m2]));
+                        let raw3 = vld1_u8(ep);
+                        let e3 = tbl8_from_16_neon(
+                            vcombine_u8(raw3, raw3),
+                            vld1_u8(TABLES.dec_esc_shuf8[m3].as_ptr()),
+                        );
+                        ep = ep.add(usize::from(TABLES.popcnt[m3]));
+                        esc_pos = ep.offset_from(esc_stream.as_ptr()) as usize;
+                        vst1q_u8(dst, vbslq_u8(cmp0, vcombine_u8(e0, e1), v0));
+                        vst1q_u8(dst.add(16), vbslq_u8(cmp1, vcombine_u8(e2, e3), v1));
+                    } else {
+                        vst1q_u8(dst, v0);
+                        vst1q_u8(dst.add(16), v1);
+                        unpack_escapes32_checked(
+                            std::slice::from_raw_parts_mut(dst, N_LANES),
+                            esc_stream,
+                            &mut esc_pos,
+                        )
+                        .location(loc!())?;
+                    }
+                }
+            }
+
+            let mut vw = v_zero;
+            let mut vnw = v_zero;
+            let row_cur = dy * row_len;
+            let row_prv = if dy > 0 { (dy - 1) * row_len } else { 0 };
+            let ch_mut = sc.planes[c].as_mut_ptr();
+            let ae_mut = if c == 0 {
+                sc.abs_err_g.as_mut_ptr()
+            } else {
+                sc.abs_err_cur.as_mut_ptr()
+            };
+            let rup = sc.row_u.as_ptr();
+            for x in 0..pw {
+                let off = row_cur + x * BANDS;
+                // SAFETY: `off + 8 <= MAX_PLANE_BYTES` and `x * 8 + 8 <= row_len <= sc.row_u.len()`.
+                unsafe {
+                    let vu = load_i16x8_neon(rup.add(x * BANDS), false);
+                    let half_u = vreinterpretq_s16_u16(vshrq_n_u16::<1>(vreinterpretq_u16_s16(vu)));
+                    let vres = veorq_s16(half_u, vsubq_s16(v_zero, vandq_s16(vu, v_one)));
+                    let vn = if dy > 0 {
+                        load_i16x8_neon(ch_mut.add(row_prv + x * BANDS), signed)
+                    } else {
+                        v_zero
+                    };
+                    let vpred = if dy == 0 {
+                        vw
+                    } else if x == 0 {
+                        vn
+                    } else {
+                        let mn = vminq_s16(vw, vn);
+                        let mx = vmaxq_s16(vw, vn);
+                        let gr = vsubq_s16(vaddq_s16(vw, vn), vnw);
+                        vminq_s16(vmaxq_s16(gr, mn), mx)
+                    };
+                    let vsum = vaddq_s16(vpred, vres);
+                    let vcur = if signed {
+                        vshrq_n_s16::<8>(vshlq_n_s16::<8>(vsum))
+                    } else {
+                        vandq_s16(vsum, v_mask_ff)
+                    };
+                    let vabs = vabsq_s16(vres);
+                    let c8: uint8x8_t = vmovn_u16(vreinterpretq_u16_s16(vcur));
+                    vst1_u8(ch_mut.add(off), c8);
+                    vst1_u8(ae_mut.add(off), vmovn_u16(vreinterpretq_u16_s16(vabs)));
+                    vnw = vn;
+                    vw = vcur;
+                }
+            }
+        }
+    }
+
+    let mut flat_st = [0u32; N_LANES];
+    // SAFETY: `flat_st` has 32 `u32` elements.
+    unsafe {
+        let p = flat_st.as_mut_ptr();
+        for (g, slot) in st.iter().enumerate() {
+            vst1q_u32(p.add(g * BANDS), slot[0]);
+            vst1q_u32(p.add(g * BANDS + 4), slot[1]);
+        }
+    }
+    verify_decode_eos(gpos, group_streams, esc_pos, esc_stream, flat_st)
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn strip_rans_planes_to_bgra_neon(
+    planes: &[[u8; MAX_PLANE_BYTES]; 3],
+    const_alpha: u8,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
+) {
+    let tw = dst.width();
+    let th = dst.height();
+    if !tw.is_multiple_of(4) || !th.is_multiple_of(BANDS) {
+        planes_to_bgra_scalar(planes, const_alpha, dst);
+        return;
+    }
+    let bh = th / BANDS;
+    assert!(bh <= MAX_BH && tw <= MAX_PW);
+    let v_a = vdup_n_u8(const_alpha);
+    let p0 = planes[0].as_ptr();
+    let p1 = planes[1].as_ptr();
+    let p2 = planes[2].as_ptr();
+    let zero = vdupq_n_u32(0);
+    for dy in 0..bh {
+        let row_base = dy * tw * BANDS;
+        for bx in (0..tw).step_by(4) {
+            let mut lo = [zero; 4];
+            let mut hi = [zero; 4];
+            for k in 0..4 {
+                let src = row_base + (bx + k) * BANDS;
+                // SAFETY: `src + 8 <= MAX_PLANE_BYTES`.
+                let (vg, vbg, vrg) = unsafe {
+                    (
+                        vld1_u8(p0.add(src)),
+                        vld1_u8(p1.add(src)),
+                        vld1_u8(p2.add(src)),
+                    )
+                };
+                let vb = vadd_u8(vbg, vg);
+                let vr = vadd_u8(vrg, vg);
+                let bg = vreinterpretq_u16_u8(vzip1q_u8(vcombine_u8(vb, vb), vcombine_u8(vg, vg)));
+                let ra =
+                    vreinterpretq_u16_u8(vzip1q_u8(vcombine_u8(vr, vr), vcombine_u8(v_a, v_a)));
+                lo[k] = vreinterpretq_u32_u8(vreinterpretq_u8_u16(vzip1q_u16(bg, ra)));
+                hi[k] = vreinterpretq_u32_u8(vreinterpretq_u8_u16(vzip2q_u16(bg, ra)));
+            }
+            // SAFETY: NEON is enabled on this function.
+            unsafe {
+                transpose4x4_u32_neon(&mut lo);
+                transpose4x4_u32_neon(&mut hi);
+            }
+            for b in 0..4 {
+                let ptr_lo = dst.row_mut(b * bh + dy).as_mut_ptr();
+                let ptr_hi = dst.row_mut((b + 4) * bh + dy).as_mut_ptr();
+                // SAFETY: `bx + 4 <= tw`.
+                unsafe {
+                    vst1q_u32(ptr_lo.add(bx).cast(), lo[b]);
+                    vst1q_u32(ptr_hi.add(bx).cast(), hi[b]);
+                }
+            }
+        }
+    }
+}
+
+impl StripRansKernel for Kernel {
+    #[inline(always)]
+    fn strip_rans_bgra_to_planes(
+        self,
+        img: ImagePointer<'_, Vec4u8>,
+        x0: usize,
+        y0: usize,
+        tw: usize,
+        th: usize,
+        planes: &mut [[u8; MAX_PLANE_BYTES]; 3],
+    ) {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { strip_rans_bgra_to_planes_neon(img, x0, y0, tw, th, planes) };
+    }
+
+    #[inline(always)]
+    fn strip_rans_forward_med_and_ctx(
+        self,
+        bh: usize,
+        pw: usize,
+        sc: &mut StripRansEncScratch,
+    ) -> [usize; 3] {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { strip_rans_forward_med_and_ctx_neon(bh, pw, sc) }
+    }
+
+    #[inline(always)]
+    fn strip_rans_encode_32way(
+        self,
+        n_steps: usize,
+        sc: &mut StripRansEncScratch,
+    ) -> ([u32; N_LANES], [usize; N_GROUPS]) {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { strip_rans_encode_32way_neon(n_steps, sc) }
+    }
+
+    #[inline(always)]
+    fn strip_rans_decode_channels(
+        self,
+        bh: usize,
+        pw: usize,
+        init_states: [u32; N_LANES],
+        group_streams: [&[u8]; N_GROUPS],
+        esc_stream: &[u8],
+        active_masks: [u8; 3],
+        sc: &mut StripRansDecScratch,
+    ) -> Result<()> {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe {
+            strip_rans_decode_channels_neon(
+                bh,
+                pw,
+                init_states,
+                group_streams,
+                esc_stream,
+                active_masks,
+                sc,
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn strip_rans_planes_to_bgra<const STREAM: bool>(
+        self,
+        planes: &[[u8; MAX_PLANE_BYTES]; 3],
+        const_alpha: u8,
+        dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
+    ) {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { strip_rans_planes_to_bgra_neon(planes, const_alpha, dst) };
     }
 }
 

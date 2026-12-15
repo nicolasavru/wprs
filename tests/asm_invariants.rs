@@ -1725,4 +1725,185 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore)]
+    fn strip_rans_simd_and_streaming_invariants() {
+        let enc = wprsd_asm();
+        let dec = wprsc_asm();
+
+        #[cfg(not(all(
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512vbmi",
+        )))]
+        {
+            for func in enc.require_matching(
+                "dispatch_avx2_out_of_line::<PreProbeStripRansRows>",
+                1,
+                |f| {
+                    f.name.contains("arch::dispatch_avx2_out_of_line::<")
+                        && f.name.contains("PreProbeStripRansRows")
+                },
+            ) {
+                assert_no_stack_probes(func);
+                assert_no_forbidden_calls(
+                    func,
+                    &["::row_", "bgra_to_subgreen", "select_and_filter_row"],
+                );
+                assert_no_legacy_movntdq(func);
+                assert!(
+                    func.has_register("%ymm"),
+                    "Expected `%ymm` SIMD instructions in `{}`.",
+                    func.name,
+                );
+            }
+
+            for func in
+                enc.require_matching("dispatch_avx2_out_of_line::<EncodeStripRansData>", 1, |f| {
+                    f.name.contains("arch::dispatch_avx2_out_of_line::<")
+                        && f.name.contains("EncodeStripRansData")
+                })
+            {
+                assert_no_stack_probes(func);
+                assert_no_legacy_movntdq(func);
+                assert!(
+                    !func.has_mnemonic("vpgatherdd"),
+                    "Unexpected `vpgatherdd` in `{}`.",
+                    func.name,
+                );
+                assert!(
+                    func.has_register("%ymm"),
+                    "Expected `%ymm` SIMD instructions in `{}`.",
+                    func.name,
+                );
+            }
+
+            for func in dec.require_matching(
+                "dispatch_unsafe_avx2_out_of_line::<UnfilterStripRansRows>",
+                2,
+                |f| {
+                    f.name.contains("arch::dispatch_unsafe_avx2_out_of_line::<")
+                        && f.name.contains("UnfilterStripRansRows<")
+                },
+            ) {
+                assert_no_stack_probes(func);
+                assert_no_legacy_movntdq(func);
+                assert!(
+                    !func.has_mnemonic("vpgatherdd"),
+                    "Unexpected `vpgatherdd` in `{}`.",
+                    func.name,
+                );
+                assert!(
+                    func.has_register("%ymm"),
+                    "Expected `%ymm` SIMD instructions in `{}`.",
+                    func.name,
+                );
+                if func.name.contains("UnfilterStripRansRows<true>") {
+                    assert!(
+                        func.has_mnemonic("vmovntdq"),
+                        "Expected VEX `vmovntdq` in streaming `{}`.",
+                        func.name,
+                    );
+                }
+            }
+        }
+
+        for func in enc.require_matching(
+            "dispatch_avx512_out_of_line::<PreProbeStripRansRows>",
+            1,
+            |f| {
+                f.name.contains("arch::dispatch_avx512_out_of_line::<")
+                    && f.name.contains("PreProbeStripRansRows")
+            },
+        ) {
+            assert_no_stack_probes(func);
+            assert_no_forbidden_calls(
+                func,
+                &["::row_", "bgra_to_subgreen", "select_and_filter_row"],
+            );
+            assert_no_legacy_movntdq(func);
+            assert_no_masked_vmovdqu8_in_inner_loops(func);
+            assert!(
+                func.has_register("%zmm"),
+                "Expected `%zmm` SIMD instructions in `{}`.",
+                func.name,
+            );
+        }
+
+        for func in enc.require_matching(
+            "dispatch_avx512_out_of_line::<EncodeStripRansData>",
+            1,
+            |f| {
+                f.name.contains("arch::dispatch_avx512_out_of_line::<")
+                    && f.name.contains("EncodeStripRansData")
+            },
+        ) {
+            assert_no_stack_probes(func);
+            assert_no_legacy_movntdq(func);
+            assert!(
+                !func.has_mnemonic("vpgatherdd"),
+                "Unexpected `vpgatherdd` in `{}`.",
+                func.name,
+            );
+            assert!(
+                func.has_register("%zmm"),
+                "Expected `%zmm` SIMD instructions in `{}`.",
+                func.name,
+            );
+        }
+
+        for func in dec.require_matching(
+            "dispatch_unsafe_avx512_out_of_line::<UnfilterStripRansRows>",
+            2,
+            |f| {
+                f.name
+                    .contains("arch::dispatch_unsafe_avx512_out_of_line::<")
+                    && f.name.contains("UnfilterStripRansRows<")
+            },
+        ) {
+            assert_no_stack_probes(func);
+            assert_no_legacy_movntdq(func);
+            assert!(
+                !func.has_mnemonic("vpgatherdd"),
+                "Unexpected `vpgatherdd` in `{}`.",
+                func.name,
+            );
+            if func.name.contains("UnfilterStripRansRows<true>") {
+                assert!(
+                    func.has_register("%zmm"),
+                    "Expected `%zmm` SIMD instructions in streaming `{}`.",
+                    func.name,
+                );
+                assert!(
+                    func.has_mnemonic("vmovntdq"),
+                    "Expected EVEX/VEX `vmovntdq` in streaming `{}`.",
+                    func.name,
+                );
+            } else {
+                assert!(
+                    func.has_register("%ymm"),
+                    "Expected `%ymm` SIMD instructions in `{}`.",
+                    func.name,
+                );
+            }
+        }
+
+        for func in dec.find_matching(|f| f.name.contains("strip_rans_decode_channels_avx")) {
+            assert_no_stack_probes(func);
+            assert_no_legacy_movntdq(func);
+            assert!(
+                !func.has_mnemonic("vpgatherdd"),
+                "Unexpected `vpgatherdd` in `{}`.",
+                func.name,
+            );
+            if func.name.contains("avx512") {
+                assert!(
+                    func.has_register("%zmm"),
+                    "Expected `%zmm` SIMD instructions in `{}`.",
+                    func.name,
+                );
+            }
+        }
+    }
 }

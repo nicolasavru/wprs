@@ -128,7 +128,8 @@ pub(crate) fn payload_lossy_mask(rect: TileRect, payload: &TilePayload) -> u8 {
             LeafPayload::Solid(_)
             | LeafPayload::Palette { .. }
             | LeafPayload::AosZstd { .. }
-            | LeafPayload::BandRepRow { .. },
+            | LeafPayload::BandRepRow { .. }
+            | LeafPayload::StripRans { .. },
         )
         | TilePayload::CacheHit(_) => 0,
         TilePayload::Split(subs) => {
@@ -238,7 +239,8 @@ pub fn payload_lossless_promotion_mask(rect: TileRect, payload: &TilePayload) ->
             LeafPayload::Solid(_)
             | LeafPayload::Palette { .. }
             | LeafPayload::AosZstd { .. }
-            | LeafPayload::BandRepRow { .. },
+            | LeafPayload::BandRepRow { .. }
+            | LeafPayload::StripRans { .. },
         ) => PROMOTE_ALL,
         TilePayload::Split(subs) => {
             let mut mask = 0u8;
@@ -3284,7 +3286,10 @@ fn should_skip_l1(payload: &TilePayload, region: CacheHitRegion) -> bool {
             )
         }),
         TilePayload::Leaf(
-            LeafPayload::AosZstd { .. } | LeafPayload::Jpeg { .. } | LeafPayload::BandRepRow { .. },
+            LeafPayload::AosZstd { .. }
+            | LeafPayload::Jpeg { .. }
+            | LeafPayload::BandRepRow { .. }
+            | LeafPayload::StripRans { .. },
         )
         | TilePayload::CacheHit(_) => false,
     }

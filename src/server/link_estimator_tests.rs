@@ -29,6 +29,7 @@ use crate::server::link_estimator::DegradedQuads;
 use crate::server::link_estimator::FrameDeliverySample;
 use crate::server::link_estimator::LinkEstimator;
 use crate::server::link_estimator::MIN_RTT_WINDOW;
+use crate::server::link_estimator::STRIP_RANS_MAX_BPS;
 
 #[test]
 fn test_inactive_for_lossless_and_disabled_config() {
@@ -643,4 +644,71 @@ fn test_in_flight_wire_byte_budget_across_link_speeds_and_lossless() {
         in_flight_before_ack: 1,
     });
     assert_eq!(est_lossless.in_flight_wire_byte_budget(), Some(40_000));
+}
+
+#[test]
+fn test_should_use_strip_rans_gating() {
+    let t0 = Instant::now();
+    let cfg = AdaptiveHybridConfig::default();
+    let hybrid = CompressionMode::hybrid_default();
+
+    // Cold/unmeasured links (`estimated_bps == None`) disable `StripRans`.
+    let mut est = LinkEstimator::new(cfg, CompressionMode::Lossless, 8, 60, 3);
+    assert!(!est.should_use_strip_rans(CompressionMode::Lossless));
+    assert!(!est.should_use_strip_rans(hybrid));
+
+    // Measured throughput `< 500 Mbps` (200 Mbps: 100 KB in 4 ms) enables
+    // `StripRans` only for `Lossless` mode, never for `Hybrid`.
+    est.record_delivery(FrameDeliverySample {
+        sent_at: t0,
+        ack_at: t0 + Duration::from_millis(4),
+        wire_bytes: 100_000,
+        in_flight_before_ack: 1,
+    });
+    assert!(
+        est.status(0, 0)
+            .estimated_bps
+            .is_some_and(|bps| bps < STRIP_RANS_MAX_BPS)
+    );
+    assert!(est.should_use_strip_rans(CompressionMode::Lossless));
+    assert!(!est.should_use_strip_rans(hybrid));
+
+    // Measured throughput at or above `500 Mbps` disables `StripRans` on LAN.
+    let mut now = t0 + Duration::from_millis(16);
+    for _ in 0..8 {
+        est.record_delivery(FrameDeliverySample {
+            sent_at: now,
+            ack_at: now + Duration::from_micros(800),
+            wire_bytes: 100_000, // 1 Gbps
+            in_flight_before_ack: 1,
+        });
+        now += Duration::from_millis(16);
+    }
+    assert!(
+        est.status(0, 0)
+            .estimated_bps
+            .is_some_and(|bps| bps >= STRIP_RANS_MAX_BPS)
+    );
+    assert!(!est.should_use_strip_rans(CompressionMode::Lossless));
+    assert!(!est.should_use_strip_rans(hybrid));
+
+    // Exact boundary check: `500 Mbps` (`100_000 B / 1600 us`) stays disabled.
+    let mut boundary = LinkEstimator::new(
+        AdaptiveHybridConfig::default(),
+        CompressionMode::Lossless,
+        8,
+        60,
+        3,
+    );
+    boundary.record_delivery(FrameDeliverySample {
+        sent_at: t0,
+        ack_at: t0 + Duration::from_micros(1_600),
+        wire_bytes: 100_000,
+        in_flight_before_ack: 1,
+    });
+    assert_eq!(
+        boundary.status(0, 0).estimated_bps,
+        Some(STRIP_RANS_MAX_BPS)
+    );
+    assert!(!boundary.should_use_strip_rans(CompressionMode::Lossless));
 }

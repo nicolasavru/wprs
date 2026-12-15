@@ -684,6 +684,73 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             .is_err()
     );
 
+    // Malformed StripRans wire payloads must fail cleanly without panicking.
+    // 1. Tile smaller than `STRIP_RANS_MIN_DIM` (`32x32`).
+    let mut bad_sr_small = Vec::new();
+    0u32.framed_write(&mut bad_sr_small).unwrap();
+    u8::from(PayloadTag::StripRansOpaque)
+        .framed_write(&mut bad_sr_small)
+        .unwrap();
+    1u32.framed_write(&mut bad_sr_small).unwrap();
+    bad_sr_small.push(0xAA);
+    assert!(CompressedTile::read_framed(&rects, false, &mut bad_sr_small.as_slice()).is_err());
+
+    // 2. Valid `64x64` tile with empty payload, oversized length, or Alpha tag on Xrgb8888.
+    let sr_rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 64,
+        h: 64,
+    };
+    let sr_rects = [sr_rect];
+    let mut bad_sr_empty = Vec::new();
+    0u32.framed_write(&mut bad_sr_empty).unwrap();
+    u8::from(PayloadTag::StripRansOpaque)
+        .framed_write(&mut bad_sr_empty)
+        .unwrap();
+    0u32.framed_write(&mut bad_sr_empty).unwrap();
+    assert!(CompressedTile::read_framed(&sr_rects, false, &mut bad_sr_empty.as_slice()).is_err());
+
+    let mut bad_sr_huge = Vec::new();
+    0u32.framed_write(&mut bad_sr_huge).unwrap();
+    u8::from(PayloadTag::StripRansOpaque)
+        .framed_write(&mut bad_sr_huge)
+        .unwrap();
+    u32::MAX.framed_write(&mut bad_sr_huge).unwrap();
+    assert!(CompressedTile::read_framed(&sr_rects, false, &mut bad_sr_huge.as_slice()).is_err());
+
+    let mut bad_sr_alpha_xrgb = Vec::new();
+    0u32.framed_write(&mut bad_sr_alpha_xrgb).unwrap();
+    u8::from(PayloadTag::StripRansAlpha)
+        .framed_write(&mut bad_sr_alpha_xrgb)
+        .unwrap();
+    1u32.framed_write(&mut bad_sr_alpha_xrgb).unwrap();
+    bad_sr_alpha_xrgb.push(0x01);
+    assert!(
+        CompressedTile::read_framed(&sr_rects, false, &mut bad_sr_alpha_xrgb.as_slice()).is_err()
+    );
+
+    // 3. Valid `StripRans` roundtrip (opaque and translucent) + `referenced_dict_ids == 0`.
+    for (has_alpha, alpha) in [
+        (false, AlphaChannel::Omitted),
+        (true, AlphaChannel::Constant(0x7F)),
+    ] {
+        let tile = CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::StripRans {
+                data: vec![1, 2, 3, 4],
+                alpha,
+            }),
+        };
+        assert_eq!(tile.payload.referenced_dict_ids().1, 0);
+        let mut wire = Vec::new();
+        tile.write_framed(sr_rect, has_alpha, &mut wire).unwrap();
+        let parsed =
+            CompressedTile::read_framed(&sr_rects, has_alpha, &mut wire.as_slice()).unwrap();
+        assert_eq!(parsed, tile);
+    }
+
     // Invalid payload tag, EncodedBytes tag, and AlphaChannel tag.
     let mut bad_tag = Vec::new();
     0u32.framed_write(&mut bad_tag).unwrap();

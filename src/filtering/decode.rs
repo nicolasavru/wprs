@@ -39,6 +39,7 @@ use crate::filtering::ensure_len;
 use crate::filtering::palette::decode_palette_tile;
 use crate::filtering::palette::parse_palette_header;
 use crate::filtering::predictor_at;
+use crate::filtering::strip_rans::unfilter_strip_rans_leaf;
 use crate::filtering::tile_cache::ClientTileCache;
 use crate::filtering::tile_cache::DirectL2Hit;
 use crate::filtering::tile_cache::FramePut;
@@ -1016,6 +1017,9 @@ fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
                 dst,
                 state,
             )
+        },
+        LeafPayload::StripRans { data, alpha } => {
+            unfilter_strip_rans_leaf::<HAS_ALPHA>(tier, allow_stream, data, alpha, dst, state)
         },
     }
 }

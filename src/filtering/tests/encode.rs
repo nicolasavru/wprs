@@ -1341,7 +1341,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         let th = rect.h as usize;
         if tw < MIN_JPEG_DIM || th < MIN_JPEG_DIM {
             return TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
-                tier, img, rect, meta.tile, None, state,
+                tier, img, rect, meta.tile, None, false, state,
             ));
         }
         if let Some(leaf) =
@@ -1352,9 +1352,9 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         if tw <= SUBTILE_W && th <= SUBTILE_H {
             return TilePayload::Leaf(if ref_is_text_safe(frame, stride_px, rect) {
                 if HAS_ALPHA && !meta.tile.all_opaque {
-                    filter_non_palette_lossless_leaf::<true>(tier, img, rect, None, state)
+                    filter_non_palette_lossless_leaf::<true>(tier, img, rect, None, false, state)
                 } else {
-                    filter_non_palette_lossless_leaf::<false>(tier, img, rect, None, state)
+                    filter_non_palette_lossless_leaf::<false>(tier, img, rect, None, false, state)
                 }
             } else if HAS_ALPHA && !meta.tile.all_opaque {
                 encode_jpeg_leaf::<true>(tier, img, false, rect, quality, subsamp, false, state)
@@ -1372,9 +1372,9 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         }
         if text_safe_count == n_quads {
             TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
-                filter_non_palette_lossless_leaf::<true>(tier, img, rect, None, state)
+                filter_non_palette_lossless_leaf::<true>(tier, img, rect, None, false, state)
             } else {
-                filter_non_palette_lossless_leaf::<false>(tier, img, rect, None, state)
+                filter_non_palette_lossless_leaf::<false>(tier, img, rect, None, false, state)
             })
         } else if text_safe_count == 0 {
             TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
@@ -1390,7 +1390,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                 let payload = if let Some(px) = qmeta.solid_px {
                     LeafPayload::Solid(px)
                 } else if safe[q] {
-                    filter_lossless_leaf::<HAS_ALPHA>(tier, img, qrect, qmeta, None, state)
+                    filter_lossless_leaf::<HAS_ALPHA>(tier, img, qrect, qmeta, None, false, state)
                 } else if (qrect.w as usize) < MIN_JPEG_DIM || (qrect.h as usize) < MIN_JPEG_DIM {
                     if HAS_ALPHA && !qmeta.all_opaque {
                         filter_aos_zstd_leaf::<true>(tier, img, qrect, state)

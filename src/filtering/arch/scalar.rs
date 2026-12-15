@@ -28,6 +28,7 @@ use crate::filtering::PaletteKernel;
 use crate::filtering::RowDiffKernel;
 #[cfg(doc)]
 use crate::filtering::RowKernel;
+use crate::filtering::StripRansKernel;
 use crate::filtering::band_reprow::SelS8RowCounts;
 use crate::filtering::band_reprow::build_side_rep_words_scalar;
 use crate::filtering::band_reprow::decode_sc_band_tail_scalar;
@@ -47,7 +48,20 @@ use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
 use crate::filtering::palette::validate_palette_indices_scalar;
 use crate::filtering::scroll;
+use crate::filtering::strip_rans::MAX_PLANE_BYTES;
+use crate::filtering::strip_rans::N_GROUPS;
+use crate::filtering::strip_rans::N_LANES;
+use crate::filtering::strip_rans::StripRansDecScratch;
+use crate::filtering::strip_rans::StripRansEncScratch;
+use crate::filtering::strip_rans::bgra_to_planes_scalar;
+use crate::filtering::strip_rans::decode_channels_scalar;
+use crate::filtering::strip_rans::encode_32way_scalar;
+use crate::filtering::strip_rans::forward_med_and_ctx_scalar;
+use crate::filtering::strip_rans::planes_to_bgra_scalar;
 use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
+use crate::filtering::view::ImagePointer;
+use crate::filtering::view::TileViewMut;
+use crate::prelude::*;
 use crate::serialization::framing::TILE_H;
 use crate::vec4u8::Vec4u8;
 
@@ -756,6 +770,72 @@ impl BandRepRowKernel for ScalarKernel {
                 src, mask_in, dst_base, stride_px, tw, bh, pad_h, tmpl_row, solid_rgb, 0,
             )
         }
+    }
+}
+
+impl StripRansKernel for ScalarKernel {
+    #[inline(always)]
+    fn strip_rans_bgra_to_planes(
+        self,
+        img: ImagePointer<'_, Vec4u8>,
+        x0: usize,
+        y0: usize,
+        tw: usize,
+        th: usize,
+        planes: &mut [[u8; MAX_PLANE_BYTES]; 3],
+    ) {
+        bgra_to_planes_scalar(img, x0, y0, tw, th, planes);
+    }
+
+    #[inline(always)]
+    fn strip_rans_forward_med_and_ctx(
+        self,
+        bh: usize,
+        pw: usize,
+        sc: &mut StripRansEncScratch,
+    ) -> [usize; 3] {
+        forward_med_and_ctx_scalar(bh, pw, sc)
+    }
+
+    #[inline(always)]
+    fn strip_rans_encode_32way(
+        self,
+        n_steps: usize,
+        sc: &mut StripRansEncScratch,
+    ) -> ([u32; N_LANES], [usize; N_GROUPS]) {
+        encode_32way_scalar(n_steps, sc)
+    }
+
+    #[inline(always)]
+    fn strip_rans_decode_channels(
+        self,
+        bh: usize,
+        pw: usize,
+        init_states: [u32; N_LANES],
+        group_streams: [&[u8]; N_GROUPS],
+        esc_stream: &[u8],
+        active_masks: [u8; 3],
+        sc: &mut StripRansDecScratch,
+    ) -> Result<()> {
+        decode_channels_scalar(
+            bh,
+            pw,
+            init_states,
+            group_streams,
+            esc_stream,
+            active_masks,
+            sc,
+        )
+    }
+
+    #[inline(always)]
+    unsafe fn strip_rans_planes_to_bgra<const STREAM: bool>(
+        self,
+        planes: &[[u8; MAX_PLANE_BYTES]; 3],
+        const_alpha: u8,
+        dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
+    ) {
+        planes_to_bgra_scalar(planes, const_alpha, dst);
     }
 }
 

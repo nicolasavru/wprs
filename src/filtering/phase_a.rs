@@ -4024,6 +4024,7 @@ pub struct PreparedFrame {
     pub(super) optimize_jpeg_coding: bool,
     pub(super) band_dict: Option<PreparedBandDicts>,
     pub(super) band_dict_wan: bool,
+    pub(super) strip_rans: bool,
     pub(super) miss_pixels: u64,
     pub(super) total_pixels: usize,
     pub(super) incremental: bool,
@@ -4055,6 +4056,12 @@ impl PreparedFrame {
         self.incremental
     }
 
+    /// Active compression mode for this prepared frame.
+    #[inline]
+    pub fn mode(&self) -> CompressionMode {
+        self.mode
+    }
+
     /// Enables or disables two-pass optimal JPEG Huffman coding for lossy tiles
     /// encoded from this frame (off by default; zero wire-format change).
     #[inline]
@@ -4067,6 +4074,14 @@ impl PreparedFrame {
     #[inline]
     pub fn set_band_dict_wan(&mut self, wan: bool) {
         self.band_dict_wan = wan;
+    }
+
+    /// Enables or disables `StripRans-Esc32` for eligible lossless photo and
+    /// continuous-tone tiles (off by default; zero wire-format or decoder
+    /// change).
+    #[inline]
+    pub fn set_strip_rans(&mut self, enable: bool) {
+        self.strip_rans = enable;
     }
 }
 
@@ -4587,6 +4602,7 @@ pub fn finalize_incremental_frame(
         optimize_jpeg_coding: false,
         band_dict,
         band_dict_wan: false,
+        strip_rans: false,
         miss_pixels,
         total_pixels: snapshot.total_pixels,
         incremental: true,
@@ -4975,6 +4991,7 @@ pub fn finalize_full_frame(
         optimize_jpeg_coding: false,
         band_dict,
         band_dict_wan: false,
+        strip_rans: false,
         miss_pixels,
         total_pixels: snapshot.total_pixels,
         incremental: false,
@@ -5158,6 +5175,7 @@ pub fn prepare_shadow_refresh_frame(
         optimize_jpeg_coding: false,
         band_dict,
         band_dict_wan: false,
+        strip_rans: false,
         miss_pixels,
         total_pixels,
         incremental: true,
