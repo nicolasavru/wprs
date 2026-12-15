@@ -25,6 +25,7 @@
 
 use std::mem::MaybeUninit;
 use std::slice;
+use std::sync::Arc;
 
 use crate::filtering::BandRepRowKernel;
 use crate::filtering::RowKernel;
@@ -32,6 +33,7 @@ use crate::filtering::arch;
 use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::filtering::arch::WithRowKernel;
 use crate::filtering::band_dict::ServerBandDict;
+use crate::filtering::band_dict::select_best_pool_dict_for_tile;
 use crate::filtering::decode::decode_alpha_rows_in_place;
 use crate::filtering::decode::decode_encoded_bytes_range;
 use crate::filtering::decode::prepare_alpha_decode;
@@ -1589,19 +1591,67 @@ pub(crate) fn encode_band_reprow_dict_stream_with<K: RowKernel>(
     (rep_words, sp, uses_dict)
 }
 
+/// Out-of-line background pre-probe for multi-dictionary sessions
+/// (`pool.len() > 1`): keeps the 632-byte `BandRepRowPlan` probe and Sobol
+/// sampling out of `FilterBandRepRowDictLeaf`'s hot stack frame.
+#[inline(never)]
+fn maybe_select_alt_dict_by_bg<'a>(
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    rep_words: [u64; 4],
+    dict: &'a ServerBandDict,
+    pool: &'a [Arc<ServerBandDict>],
+) -> (&'a ServerBandDict, bool) {
+    if !pool
+        .iter()
+        .any(|d| d.dict_id() != dict.dict_id() && d.meta().dict_bg != dict.meta().dict_bg)
+    {
+        return (dict, false);
+    }
+    let probe_plan =
+        BandRepRowPlan::from_rep_words_dict(rect.w as usize, rect.h as usize, rep_words, 0, false);
+    if probe_plan.n_small == 0 {
+        return (dict, false);
+    }
+    let (tile_bg, _) = find_dominant_bg_sobol64_with_count(img, rect);
+    let bg_l1 = |a: [u8; 3], b: [u8; 3]| -> u16 {
+        u16::from(a[0].abs_diff(b[0]))
+            + u16::from(a[1].abs_diff(b[1]))
+            + u16::from(a[2].abs_diff(b[2]))
+    };
+    let prim_dist = bg_l1(tile_bg, dict.meta().dict_bg);
+    if prim_dist > 0
+        && pool.iter().any(|d| {
+            d.dict_id() != dict.dict_id()
+                && bg_l1(tile_bg, d.meta().dict_bg).saturating_add(24) < prim_dist
+        })
+    {
+        if let Some(alt) = select_best_pool_dict_for_tile(img, rect, rep_words, dict, pool) {
+            return (alt, true);
+        }
+        return (dict, true);
+    }
+    (dict, false)
+}
+
 /// Encodes a non-palette `Sel_S8`-selected text/UI tile using dict-mode
-/// `BRep_DPTmplSC_DB_XS` compressed against `dict` (LAN `dfast` or WAN `lazy`
-/// RowMF), falling back transparently to stateless `BandRepRow` (`dict_id = 0`)
-/// when the tile has zero `_SC` ink bands (`BigRow`-only unsplit tiles).
+/// `BRep_DPTmplSC_DB_XS` compressed against `dict` (or a better-matching
+/// dictionary from `pool` when the tile's background matches another pooled
+/// dictionary or compression under `dict` is poor), falling back transparently
+/// to stateless `BandRepRow` (`dict_id = 0`) on `BigRow`-only unsplit tiles.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn filter_band_reprow_leaf_dict_with<K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
     img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
     dict: &ServerBandDict,
+    pool: &[Arc<ServerBandDict>],
     wan_mode: bool,
     state: &mut CompressorWorkerState,
 ) -> LeafPayload {
+    const POST_PROBE_MIN_BYTES: usize = 1536;
+
     let x0 = rect.x as usize;
     let y0 = rect.y as usize;
     let tw = rect.w as usize;
@@ -1609,22 +1659,60 @@ pub(crate) fn filter_band_reprow_leaf_dict_with<K: RowKernel, const HAS_ALPHA: b
     let n_px = tw * th;
 
     let rep_words = compute_tile_rep_words(kernel, img, rect);
-    let (sp, uses_dict) = encode_band_reprow_dict_stream_from_rep_words(
-        kernel,
-        img,
-        rect,
-        rep_words,
-        dict.meta(),
-        &mut state.filt_bgr,
-    );
-    let (dict_id, color) = if uses_dict {
-        (
-            dict.dict_id(),
-            state.compress_band_reprow_with_dict(sp, dict.cdict_for_mode(wan_mode)),
-        )
+    let (mut chosen, probed_pool) = if pool.len() > 1 {
+        maybe_select_alt_dict_by_bg(img, rect, rep_words, dict, pool)
     } else {
-        (0, state.compress_band_reprow_bgr(sp))
+        (dict, false)
     };
+
+    // Single textual call site for `encode_band_reprow_dict_stream_from_rep_words`
+    // so LLVM never doubles SIMD IR size or outlines `bgra_to_subgreen_bgr3_impl`.
+    // Attempt 1 runs only for same-background dual-font fallback when compression
+    // under `primary` is weak (`< 8:1` on `>= 1.5 KiB`) and a pool probe finds a
+    // strictly better-matching alternate dictionary.
+    let mut attempt = 0usize;
+    let mut prev_best: Option<(u32, EncodedBytes)> = None;
+    let (dict_id, color) = loop {
+        let (sp, uses_dict) = encode_band_reprow_dict_stream_from_rep_words(
+            kernel,
+            img,
+            rect,
+            rep_words,
+            chosen.meta(),
+            &mut state.filt_bgr,
+        );
+        let (cur_dict_id, cur_color) = if uses_dict {
+            (
+                chosen.dict_id(),
+                state.compress_band_reprow_with_dict(sp, chosen.cdict_for_mode(wan_mode)),
+            )
+        } else {
+            (0, state.compress_band_reprow_bgr(sp))
+        };
+        if attempt == 0 {
+            let try_alt = pool.len() > 1
+                && !probed_pool
+                && uses_dict
+                && chosen.dict_id() == dict.dict_id()
+                && cur_color.len() >= POST_PROBE_MIN_BYTES
+                && cur_color.len() * 8 > sp;
+            if try_alt
+                && let Some(alt) = select_best_pool_dict_for_tile(img, rect, rep_words, dict, pool)
+            {
+                prev_best = Some((cur_dict_id, cur_color));
+                chosen = alt;
+                attempt = 1;
+                continue;
+            }
+            break (cur_dict_id, cur_color);
+        }
+        let (prev_dict_id, prev_color) = prev_best.expect("attempt 0 always populates prev_best");
+        if uses_dict && cur_color.len() < prev_color.len() {
+            break (cur_dict_id, cur_color);
+        }
+        break (prev_dict_id, prev_color);
+    };
+
     let alpha = encode_band_reprow_alpha::<K, HAS_ALPHA>(kernel, img, x0, y0, tw, th, n_px, state);
 
     LeafPayload::BandRepRow {
@@ -1665,6 +1753,7 @@ struct FilterBandRepRowDictLeaf<'a, 'b, 'c, const HAS_ALPHA: bool> {
     img: ImagePointer<'b, Vec4u8>,
     rect: TileRect,
     dict: &'c ServerBandDict,
+    pool: &'c [Arc<ServerBandDict>],
     wan_mode: bool,
     state: &'a mut CompressorWorkerState,
 }
@@ -1679,6 +1768,7 @@ impl<const HAS_ALPHA: bool> WithRowKernel for FilterBandRepRowDictLeaf<'_, '_, '
             self.img,
             self.rect,
             self.dict,
+            self.pool,
             self.wan_mode,
             self.state,
         )
@@ -1691,6 +1781,7 @@ pub(super) fn filter_band_reprow_leaf_dict<const HAS_ALPHA: bool>(
     img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
     dict: &ServerBandDict,
+    pool: &[Arc<ServerBandDict>],
     wan_mode: bool,
     state: &mut CompressorWorkerState,
 ) -> LeafPayload {
@@ -1698,6 +1789,7 @@ pub(super) fn filter_band_reprow_leaf_dict<const HAS_ALPHA: bool>(
         img,
         rect,
         dict,
+        pool,
         wan_mode,
         state,
     })

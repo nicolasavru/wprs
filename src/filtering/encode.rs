@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::slice;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
@@ -31,6 +32,7 @@ use crate::filtering::RowKernel;
 use crate::filtering::arch;
 use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::filtering::arch::WithRowKernel;
+use crate::filtering::band_dict::PreparedBandDicts;
 use crate::filtering::band_dict::ServerBandDict;
 use crate::filtering::band_reprow;
 use crate::filtering::ensure_len;
@@ -703,7 +705,30 @@ pub(crate) fn filter_aos_zstd_leaf<const HAS_ALPHA: bool>(
 #[derive(Clone, Copy)]
 pub(crate) struct BandDictEncodeCtx<'a> {
     pub(crate) dict: &'a ServerBandDict,
+    pub(crate) pool: &'a [Arc<ServerBandDict>],
     pub(crate) wan_mode: bool,
+}
+
+impl<'a> BandDictEncodeCtx<'a> {
+    #[inline(always)]
+    pub(crate) fn from_prepared(prepared: &'a PreparedBandDicts, wan_mode: bool) -> Self {
+        Self {
+            dict: &prepared.primary,
+            pool: &prepared.pool,
+            wan_mode,
+        }
+    }
+
+    /// Strips the multi-dictionary pool for `Split` sub-tiles so a single L2
+    /// cache slot never references two distinct `dict_id`s.
+    #[inline(always)]
+    pub(crate) fn without_pool(self) -> Self {
+        Self {
+            dict: self.dict,
+            pool: &[],
+            wan_mode: self.wan_mode,
+        }
+    }
 }
 
 pub(super) fn filter_non_palette_lossless_leaf<const HAS_ALPHA: bool>(
@@ -720,6 +745,7 @@ pub(super) fn filter_non_palette_lossless_leaf<const HAS_ALPHA: bool>(
                 img,
                 rect,
                 ctx.dict,
+                ctx.pool,
                 ctx.wan_mode,
                 state,
             )
@@ -1056,6 +1082,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
             )
         })
     } else {
+        let split_band_dict = band_dict.map(BandDictEncodeCtx::without_pool);
         let mut sub_tiles = Vec::with_capacity(n_quads);
         for q in 0..n_quads {
             let qrect = quads[q];
@@ -1066,7 +1093,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                 // `self.palette`, leaving bottom-row quadrant indices
                 // (`>= SUBTILE_PIXELS`) and `quad_palettes` untouched.
                 assert!((qrect.w as usize) * (qrect.h as usize) <= SUBTILE_PIXELS);
-                filter_lossless_leaf::<HAS_ALPHA>(tier, img, qrect, qmeta, band_dict, state)
+                filter_lossless_leaf::<HAS_ALPHA>(tier, img, qrect, qmeta, split_band_dict, state)
             } else {
                 match scans[q] {
                     HybridScan::Solid(px) => LeafPayload::Solid(px),
@@ -1088,11 +1115,19 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                     HybridScan::TextSafeNoPalette => {
                         if HAS_ALPHA && !qmeta.all_opaque {
                             filter_non_palette_lossless_leaf::<true>(
-                                tier, img, qrect, band_dict, state,
+                                tier,
+                                img,
+                                qrect,
+                                split_band_dict,
+                                state,
                             )
                         } else {
                             filter_non_palette_lossless_leaf::<false>(
-                                tier, img, qrect, band_dict, state,
+                                tier,
+                                img,
+                                qrect,
+                                split_band_dict,
+                                state,
                             )
                         }
                     },
@@ -1372,16 +1407,17 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                 .sum();
             let reset_tile_cache = cache.take_reset_pending();
             let mut dict_ops: Vec<BandDictOp> = Vec::new();
-            let band_dict_arc = cache.band_dicts_mut().prepare_surface_dict_for_frame(
+            let band_dict_prep = cache.band_dicts_mut().prepare_surface_dict_for_frame(
                 client,
                 surface,
                 miss_pixels,
+                Some(src_img),
+                tier,
                 &mut dict_ops,
             );
-            let band_dict = band_dict_arc.as_deref().map(|dict| BandDictEncodeCtx {
-                dict,
-                wan_mode: false,
-            });
+            let band_dict = band_dict_prep
+                .as_ref()
+                .map(|prep| BandDictEncodeCtx::from_prepared(prep, false));
             let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
             let header = RawBufferHeader {
                 frame_seq: 0,
@@ -1952,16 +1988,17 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
             src_img
         };
         let mut dict_ops: Vec<BandDictOp> = Vec::new();
-        let band_dict_arc = cache.band_dicts_mut().prepare_surface_dict_for_frame(
+        let band_dict_prep = cache.band_dicts_mut().prepare_surface_dict_for_frame(
             client,
             surface,
             miss_pixels,
+            Some(encode_img),
+            tier,
             &mut dict_ops,
         );
-        let band_dict = band_dict_arc.as_deref().map(|dict| BandDictEncodeCtx {
-            dict,
-            wan_mode: false,
-        });
+        let band_dict = band_dict_prep
+            .as_ref()
+            .map(|prep| BandDictEncodeCtx::from_prepared(prep, false));
         let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
         let header = RawBufferHeader {
             frame_seq: 0,
@@ -2062,21 +2099,22 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
         .sum();
     let mut disabled_reset = None;
     let mut dict_ops: Vec<BandDictOp> = Vec::new();
-    let band_dict_arc = if let Some(cache) = tile_cache.as_deref_mut() {
+    let band_dict_prep = if let Some(cache) = tile_cache.as_deref_mut() {
         disabled_reset = cache.take_reset_pending();
         cache.band_dicts_mut().prepare_surface_dict_for_frame(
             client,
             surface,
             miss_pixels,
+            Some(src_img),
+            tier,
             &mut dict_ops,
         )
     } else {
         None
     };
-    let band_dict = band_dict_arc.as_deref().map(|dict| BandDictEncodeCtx {
-        dict,
-        wan_mode: false,
-    });
+    let band_dict = band_dict_prep
+        .as_ref()
+        .map(|prep| BandDictEncodeCtx::from_prepared(prep, false));
     let shadow_rows = shadow_out.as_deref_mut().map(|shadow| {
         DisjointImageMut::from_uninit_slice(
             &mut shadow.raw_pixels_mut().spare_capacity_mut()[..byte_len],
@@ -2734,10 +2772,10 @@ fn encode_prepared_frame_inner(
     let optimize_coding = prepared.optimize_jpeg_coding;
     let tier = prepared.tier;
     let is_hybrid = prepared.cache_plan.is_some() && matches!(mode, CompressionMode::Hybrid { .. });
-    let band_dict = prepared.band_dict.as_deref().map(|dict| BandDictEncodeCtx {
-        dict,
-        wan_mode: prepared.band_dict_wan,
-    });
+    let band_dict = prepared
+        .band_dict
+        .as_ref()
+        .map(|prep| BandDictEncodeCtx::from_prepared(prep, prepared.band_dict_wan));
     let track_rent = band_dict.is_none() && tile_cache.is_some();
 
     let byte_len = total_pixels * 4;

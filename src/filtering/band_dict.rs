@@ -925,12 +925,87 @@ fn collect_tile_seed_bands<K: RowKernel>(
     }
 }
 
+/// Compact L1d-resident open-addressed 32-bit hash set of ink columns present
+/// in a [`ServerBandDict`], enabling `< 5 us` `22.4` surface and `25.4` tile
+/// overlap probing.
+#[derive(Debug, Clone)]
+pub(crate) struct InkColHashSet {
+    slots: Box<[u32]>,
+    mask: usize,
+}
+
+impl InkColHashSet {
+    #[inline]
+    fn fold_nonzero(hash: u64) -> u32 {
+        let folded = (hash ^ (hash >> 32)) as u32;
+        if folded == 0 { 1 } else { folded }
+    }
+
+    pub(crate) fn empty() -> Self {
+        Self {
+            slots: Box::new([]),
+            mask: 0,
+        }
+    }
+
+    pub(crate) fn from_hashes(hashes: &[u64]) -> Self {
+        if hashes.is_empty() {
+            return Self::empty();
+        }
+        let n_slots = next_pow2_min(hashes.len().saturating_mul(2), 64);
+        let mask = n_slots - 1;
+        let mut slots = vec![0u32; n_slots].into_boxed_slice();
+        for &h in hashes {
+            let key = Self::fold_nonzero(h);
+            let mut idx = (key as usize) & mask;
+            loop {
+                let cur = slots[idx];
+                if cur == 0 {
+                    slots[idx] = key;
+                    break;
+                }
+                if cur == key {
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        Self { slots, mask }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[inline(always)]
+    pub(crate) fn contains(&self, hash: u64) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let key = Self::fold_nonzero(hash);
+        let mut idx = (key as usize) & self.mask;
+        loop {
+            let cur = self.slots[idx];
+            if cur == key {
+                return true;
+            }
+            if cur == 0 {
+                return false;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
 /// Output of raw (un-finalized) M1 De Bruijn dictionary construction.
 pub(crate) struct RawBandDictBuild {
     pub(crate) meta: BandDictMeta,
     pub(crate) raw_dict: Vec<u8>,
     #[cfg(test)]
     pub(crate) seed_tiles: Vec<TileRect>,
+    pub(crate) col_hash_set: InkColHashSet,
+    pub(crate) sample_hashes: Box<[u64]>,
 }
 
 /// Returns `true` if a cooperative background-build cancellation flag is set.
@@ -1330,11 +1405,18 @@ fn build_raw_band_dict_from_views_with<K: RowKernel>(
     });
 
     let mut raw_dict = Vec::with_capacity(used.min(dict_cap));
+    let mut emitted_hashes = Vec::with_capacity(bt_col.entries.len().min(4096));
+    let mut emitted_flag = vec![false; bt_col.entries.len()];
     for ch in chains.iter().rev() {
         for &cid in &ch.cids {
             let col_bytes = bt_col.bytes(cid);
             if raw_dict.len() + col_bytes.len() <= dict_cap {
                 raw_dict.extend_from_slice(col_bytes);
+                let idx = cid as usize;
+                if !emitted_flag[idx] {
+                    emitted_flag[idx] = true;
+                    emitted_hashes.push(bt_col.entries[idx].hash);
+                }
             }
         }
     }
@@ -1343,11 +1425,31 @@ fn build_raw_band_dict_from_views_with<K: RowKernel>(
         return None;
     }
 
+    const DICT_SIGNATURE_HASH_CAP: usize = 64;
+    let col_hash_set = InkColHashSet::from_hashes(&emitted_hashes);
+    let mut top_cids: Vec<u32> = (0..bt_col.entries.len() as u32)
+        .filter(|&id| emitted_flag[id as usize])
+        .collect();
+    top_cids.sort_unstable_by(|&a, &b| {
+        bt_col.entries[b as usize]
+            .freq
+            .cmp(&bt_col.entries[a as usize].freq)
+            .then_with(|| a.cmp(&b))
+    });
+    let sample_hashes: Box<[u64]> = top_cids
+        .into_iter()
+        .take(DICT_SIGNATURE_HASH_CAP)
+        .map(|id| bt_col.entries[id as usize].hash)
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+
     Some(RawBandDictBuild {
         meta,
         raw_dict,
         #[cfg(test)]
         seed_tiles: seed_views.iter().map(|&(_, rect, _)| rect).collect(),
+        col_hash_set,
+        sample_hashes,
     })
 }
 
@@ -1823,15 +1925,19 @@ pub(crate) struct ServerBandDict {
     wan_cdict: OnceLock<ZstdCDict>,
     #[cfg(miri)]
     wan_cdict: ZstdCDict,
+    col_hash_set: InkColHashSet,
+    sample_hashes: Box<[u64]>,
 }
 
 impl ServerBandDict {
-    fn from_prebuilt(
+    fn from_prebuilt_with_signatures(
         dict_id: u32,
         meta: BandDictMeta,
         kind: BandDictKind,
         raw_dict: Vec<u8>,
         lan_cdict: ZstdCDict,
+        col_hash_set: InkColHashSet,
+        sample_hashes: Box<[u64]>,
     ) -> Result<Self> {
         if dict_id == 0 {
             bail!("ServerBandDict requires non-zero dict_id");
@@ -1850,7 +1956,34 @@ impl ServerBandDict {
             wan_cdict: OnceLock::new(),
             #[cfg(miri)]
             wan_cdict: ZstdCDict {},
+            col_hash_set,
+            sample_hashes,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_signatures(
+        dict_id: u32,
+        meta: BandDictMeta,
+        kind: BandDictKind,
+        raw_dict: Vec<u8>,
+        col_hash_set: InkColHashSet,
+        sample_hashes: Box<[u64]>,
+    ) -> Result<Self> {
+        if dict_id == 0 {
+            bail!("ServerBandDict requires non-zero dict_id");
+        }
+        meta.validate().location(loc!())?;
+        let lan_cdict = ZstdCDict::new_lan(&raw_dict, kind).location(loc!())?;
+        Self::from_prebuilt_with_signatures(
+            dict_id,
+            meta,
+            kind,
+            raw_dict,
+            lan_cdict,
+            col_hash_set,
+            sample_hashes,
+        )
     }
 
     #[cfg(test)]
@@ -1860,12 +1993,14 @@ impl ServerBandDict {
         kind: BandDictKind,
         raw_dict: Vec<u8>,
     ) -> Result<Self> {
-        if dict_id == 0 {
-            bail!("ServerBandDict requires non-zero dict_id");
-        }
-        meta.validate().location(loc!())?;
-        let lan_cdict = ZstdCDict::new_lan(&raw_dict, kind).location(loc!())?;
-        Self::from_prebuilt(dict_id, meta, kind, raw_dict, lan_cdict)
+        Self::new_with_signatures(
+            dict_id,
+            meta,
+            kind,
+            raw_dict,
+            InkColHashSet::empty(),
+            Box::new([]),
+        )
     }
 
     #[inline(always)]
@@ -1876,6 +2011,31 @@ impl ServerBandDict {
     #[inline(always)]
     pub(crate) fn meta(&self) -> BandDictMeta {
         self.meta
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_signatures(&self) -> bool {
+        !self.col_hash_set.is_empty()
+    }
+
+    #[inline(always)]
+    pub(crate) fn contains_col_hash(&self, hash: u64) -> bool {
+        self.col_hash_set.contains(hash)
+    }
+
+    /// Estimated fraction of `self`'s top-frequency ink columns covered by
+    /// `other` (`0.0` immediately when `BandDictMeta` differs).
+    pub(crate) fn coverage_by(&self, other: &Self) -> f32 {
+        if self.meta != other.meta || self.sample_hashes.is_empty() || other.col_hash_set.is_empty()
+        {
+            return 0.0;
+        }
+        let hits = self
+            .sample_hashes
+            .iter()
+            .filter(|&&h| other.col_hash_set.contains(h))
+            .count();
+        hits as f32 / self.sample_hashes.len() as f32
     }
 
     #[cfg(test)]
@@ -1913,6 +2073,17 @@ impl ServerBandDict {
     }
 }
 
+/// Active primary dictionary and optional multi-dictionary pool prepared for
+/// Phase-B encoding of one frame.
+///
+/// When the session has only one active dictionary, `pool` is empty so workers
+/// stay on the zero-overhead single-dictionary path.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedBandDicts {
+    pub(crate) primary: Arc<ServerBandDict>,
+    pub(crate) pool: Vec<Arc<ServerBandDict>>,
+}
+
 /// Client-side immutable dictionary shared lock-free across decode workers.
 #[derive(Debug)]
 pub(crate) struct ClientBandDict {
@@ -1948,6 +2119,14 @@ impl ClientBandDict {
     }
 }
 
+pub(super) struct BuiltSurfaceBandDict {
+    pub(super) meta: BandDictMeta,
+    pub(super) kind: BandDictKind,
+    pub(super) raw_dict: Vec<u8>,
+    pub(super) col_hash_set: InkColHashSet,
+    pub(super) sample_hashes: Box<[u64]>,
+}
+
 struct BuildFromViewsVisitor<'a> {
     seed_views: &'a [(ImagePointer<'a, Vec4u8>, TileRect, u16)],
     dict_cap: usize,
@@ -1956,7 +2135,7 @@ struct BuildFromViewsVisitor<'a> {
 }
 
 impl WithRowKernel for BuildFromViewsVisitor<'_> {
-    type Output = Option<(BandDictMeta, BandDictKind, Vec<u8>)>;
+    type Output = Option<BuiltSurfaceBandDict>;
 
     #[inline(always)]
     fn call<K: RowKernel>(self, kernel: K) -> Self::Output {
@@ -2003,10 +2182,22 @@ impl WithRowKernel for BuildFromViewsVisitor<'_> {
             }
             if let Some(finalized) = finalize_band_dict(&built.raw_dict, &sample_buf, &sample_sizes)
             {
-                return Some((built.meta, BandDictKind::FullDict, finalized));
+                return Some(BuiltSurfaceBandDict {
+                    meta: built.meta,
+                    kind: BandDictKind::FullDict,
+                    raw_dict: finalized,
+                    col_hash_set: built.col_hash_set,
+                    sample_hashes: built.sample_hashes,
+                });
             }
         }
-        Some((built.meta, BandDictKind::RawContent, built.raw_dict))
+        Some(BuiltSurfaceBandDict {
+            meta: built.meta,
+            kind: BandDictKind::RawContent,
+            raw_dict: built.raw_dict,
+            col_hash_set: built.col_hash_set,
+            sample_hashes: built.sample_hashes,
+        })
     }
 }
 
@@ -2217,7 +2408,7 @@ impl OwnedSeedTiles {
             let tile_img = ImagePointer::new(bp, wu, hu, wu);
             views.push((tile_img, TileRect { x: 0, y: 0, w, h }, grid_row));
         }
-        let (meta, kind, raw_dict) = tier.dispatch_out_of_line(BuildFromViewsVisitor {
+        let built = tier.dispatch_out_of_line(BuildFromViewsVisitor {
             seed_views: &views,
             dict_cap,
             finalize,
@@ -2226,17 +2417,19 @@ impl OwnedSeedTiles {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let lan_cdict = ZstdCDict::new_lan(&raw_dict, kind).ok()?;
+        let lan_cdict = ZstdCDict::new_lan(&built.raw_dict, built.kind).ok()?;
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let wire_data = compress_wire_dict(&raw_dict);
+        let wire_data = compress_wire_dict(&built.raw_dict);
         Some(ReadyBandDict {
-            meta,
-            kind,
-            raw_dict,
+            meta: built.meta,
+            kind: built.kind,
+            raw_dict: built.raw_dict,
             lan_cdict,
             wire_data,
+            col_hash_set: built.col_hash_set,
+            sample_hashes: built.sample_hashes,
         })
     }
 }
@@ -2249,7 +2442,7 @@ pub(super) fn build_surface_band_dict(
     tier: arch::Tier,
     dict_cap: usize,
     finalize: bool,
-) -> Option<(BandDictMeta, BandDictKind, Vec<u8>)> {
+) -> Option<BuiltSurfaceBandDict> {
     let width = img.width();
     let height = img.height();
     if width < 64 || height < 48 {
@@ -2304,6 +2497,8 @@ struct ReadyBandDict {
     raw_dict: Vec<u8>,
     lan_cdict: ZstdCDict,
     wire_data: EncodedBytes,
+    col_hash_set: InkColHashSet,
+    sample_hashes: Box<[u64]>,
 }
 
 #[derive(Debug)]
@@ -2321,6 +2516,755 @@ struct PendingDictBuild {
     handle: thread::JoinHandle<CompletedDictBuild>,
 }
 
+/// Minimum ink columns required before trusting a surface or tile overlap score.
+const PROBE_MIN_COLS: usize = 8;
+
+/// Coordinates of one sampled active ink column inside an image band.
+#[derive(Copy, Clone, Debug)]
+struct SampledInkCol {
+    abs_x: u32,
+    abs_y0: u32,
+    bh: u8,
+    tmpl_y: i32,
+}
+
+/// Scalar RGB-only row equality helper used by Miri-safe tile-selection tests.
+///
+/// # Safety
+/// Caller must ensure `a` and `b` are each valid for unaligned reads of `tw`
+/// initialized `Vec4u8` pixels (`tw * 4` bytes) within a single live allocation.
+#[cfg(test)]
+#[inline]
+unsafe fn rows_eq_rgb_fast(a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> bool {
+    if tw == 0 {
+        return true;
+    }
+    // SAFETY: Caller guarantees `[0..tw)` is valid for unaligned `u32` reads on
+    // both `a` and `b`, and `0`, `tw / 3`, `(tw * 2) / 3`, `tw - 1` are `< tw`.
+    unsafe {
+        let pa = a.cast::<u32>();
+        let pb = b.cast::<u32>();
+        for probe in [0usize, tw / 3, (tw * 2) / 3, tw - 1] {
+            let va = u32::from_le(pa.add(probe).read_unaligned());
+            let vb = u32::from_le(pb.add(probe).read_unaligned());
+            if ((va ^ vb) & 0x00FF_FFFF) != 0 {
+                return false;
+            }
+        }
+        let mut x = 0usize;
+        while x + 8 <= tw {
+            let mut diff = 0u32;
+            for k in 0..8 {
+                let va = u32::from_le(pa.add(x + k).read_unaligned());
+                let vb = u32::from_le(pb.add(x + k).read_unaligned());
+                diff |= va ^ vb;
+            }
+            if (diff & 0x00FF_FFFF) != 0 {
+                return false;
+            }
+            x += 8;
+        }
+        let mut tail_diff = 0u32;
+        while x < tw {
+            let va = u32::from_le(pa.add(x).read_unaligned());
+            let vb = u32::from_le(pb.add(x).read_unaligned());
+            tail_diff |= va ^ vb;
+            x += 1;
+        }
+        (tail_diff & 0x00FF_FFFF) == 0
+    }
+}
+
+/// Samples active ink columns from one small band (`3 <= bh <= MAX_BAND_DICT_PAD_H`)
+/// using a coprime horizontal stride and midline-first pixel probing until
+/// `out.len() == quota`.
+#[allow(clippy::too_many_arguments)]
+fn sample_band_ink_cols(
+    img: ImagePointer<'_, Vec4u8>,
+    x0: usize,
+    tw: usize,
+    abs_y0: usize,
+    bh: usize,
+    by0: usize,
+    tmpl_y: i32,
+    fb_rgb: u32,
+    quota: usize,
+    out: &mut Vec<SampledInkCol>,
+) {
+    if out.len() >= quota || tw == 0 || !(3..=MAX_BAND_DICT_PAD_H as usize).contains(&bh) {
+        return;
+    }
+    assert!(
+        x0.checked_add(tw).is_some_and(|e| e <= img.width())
+            && abs_y0.checked_add(bh).is_some_and(|e| e <= img.height())
+            && (tmpl_y < 0 || (tmpl_y as usize) < img.height()),
+        "sample_band_ink_cols out of ImagePointer bounds"
+    );
+    let step = if !tw.is_multiple_of(7) {
+        7
+    } else if !tw.is_multiple_of(5) {
+        5
+    } else {
+        1
+    };
+    let stride_px = img.stride();
+    let start_x = (by0 * 5) % tw;
+    let mid_k = bh / 2;
+    // SAFETY: Assertions above guarantee `[x0..x0+tw) x [abs_y0..abs_y0+bh)`
+    // and row `tmpl_y` (when `>= 0`) lie inside `img`'s single live allocation.
+    unsafe {
+        let base = img.row_ptr(abs_y0).add(x0);
+        let mid_row = base.add(mid_k * stride_px);
+        let tmpl_ptr = (tmpl_y >= 0).then(|| img.row_ptr(tmpl_y as usize).add(x0));
+        for i in 0..tw {
+            let x = (start_x + i * step) % tw;
+            let ref_px = match tmpl_ptr {
+                Some(tp) => u32::from_le(tp.add(x).cast::<u32>().read_unaligned()) | 0xFF00_0000,
+                None => fb_rgb,
+            };
+            // Probe vertical midline first: most active glyph strokes cross `bh / 2`,
+            // avoiding `bh` strided cache-line touches per column.
+            let mid_px = u32::from_le(mid_row.add(x).cast::<u32>().read_unaligned()) | 0xFF00_0000;
+            let mut is_ink = mid_px != ref_px;
+            if !is_ink {
+                for k in 0..bh {
+                    if k == mid_k {
+                        continue;
+                    }
+                    let px =
+                        u32::from_le(base.add(k * stride_px + x).cast::<u32>().read_unaligned())
+                            | 0xFF00_0000;
+                    if px != ref_px {
+                        is_ink = true;
+                        break;
+                    }
+                }
+            }
+            if is_ink {
+                out.push(SampledInkCol {
+                    abs_x: (x0 + x) as u32,
+                    abs_y0: abs_y0 as u32,
+                    bh: bh as u8,
+                    tmpl_y,
+                });
+                if out.len() >= quota {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Samples up to `target_len - out.len()` active ink columns across small text
+/// bands (`3..=MAX_BAND_DICT_PAD_H`) of `rect` using precomputed `rep_words`.
+fn sample_tile_ink_cols_from_rep_words(
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    rep_words: [u64; 4],
+    target_len: usize,
+    out: &mut Vec<SampledInkCol>,
+) {
+    if out.len() >= target_len {
+        return;
+    }
+    let n_px = img.assert_rect_in_bounds(rect);
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+    if n_px == 0 || tw == 0 || !(3..=TILE_H).contains(&th) {
+        return;
+    }
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+
+    let plan = BandRepRowPlan::from_rep_words_dict(tw, th, rep_words, 0, false);
+    let n_elig = plan
+        .bands()
+        .iter()
+        .filter(|b| (3..=MAX_BAND_DICT_PAD_H as usize).contains(&(b.h as usize)))
+        .count();
+    if n_elig == 0 {
+        return;
+    }
+
+    let mut fallback_rgb: Option<u32> = None;
+    let start_len = out.len();
+    let budget = target_len - start_len;
+    let mut band_ord = 0usize;
+
+    for &b in plan.bands() {
+        let by0 = b.y0 as usize;
+        let bh = b.h as usize;
+        if !(3..=MAX_BAND_DICT_PAD_H as usize).contains(&bh) {
+            continue;
+        }
+        band_ord += 1;
+        let band_quota = start_len + (band_ord * budget).div_ceil(n_elig).min(budget);
+        if out.len() >= band_quota {
+            continue;
+        }
+        let abs_y0 = y0 + by0;
+        let tmpl_y: i32 = if by0 > 0 {
+            (abs_y0 - 1) as i32
+        } else if by0 + bh < th {
+            (abs_y0 + bh) as i32
+        } else {
+            -1
+        };
+        let fb_rgb = if tmpl_y < 0 {
+            *fallback_rgb.get_or_insert_with(|| {
+                let (bg, _) = find_dominant_bg_sobol64_with_count(img, rect);
+                u32::from_le_bytes([bg[0], bg[1], bg[2], 0xFF])
+            })
+        } else {
+            0
+        };
+        sample_band_ink_cols(
+            img, x0, tw, abs_y0, bh, by0, tmpl_y, fb_rgb, band_quota, out,
+        );
+    }
+}
+
+/// Scans up to `max_scan_rows` of grid tile `grid_idx` using SIMD
+/// `kernel.rows_eq_rgb`, appending up to `quota - out.len()` active ink
+/// columns across small text bands.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn scan_grid_tile_ink_cols<K: RowKernel>(
+    kernel: K,
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    n_tx: usize,
+    total_grid: usize,
+    grid_idx: usize,
+    max_scan_rows: usize,
+    quota: usize,
+    max_cols_per_band: usize,
+    out: &mut Vec<SampledInkCol>,
+) {
+    if out.len() >= quota || grid_idx >= total_grid {
+        return;
+    }
+    let width = img.width();
+    let height = img.height();
+    let ty = grid_idx / n_tx;
+    let tx = grid_idx % n_tx;
+    let x = tx * TILE_W;
+    let y = ty * TILE_H;
+    let w = (width - x).min(TILE_W);
+    let h = (height - y).min(TILE_H);
+    if w < 64 || h < 48 {
+        return;
+    }
+    let full_rect = TileRect {
+        x: x as u32,
+        y: y as u32,
+        w: w as u32,
+        h: h as u32,
+    };
+    // Only probe `Sel_S8` tiles—the exact tiles `BandRepRow` encodes and dict
+    // construction indexes—so photo/illustration tiles never pollute overlap
+    // scores and trigger false detaches on mixed webpages. Dispatch through
+    // `is_sel_s8_text` to avoid duplicating `scan_sel_s8_row_pair_impl` across
+    // another `RowKernel` instantiation.
+    if !is_sel_s8_text(tier, img, full_rect) {
+        return;
+    }
+    let scan_h = h.min(max_scan_rows);
+    let rect = TileRect {
+        x: x as u32,
+        y: y as u32,
+        w: w as u32,
+        h: scan_h as u32,
+    };
+    img.assert_rect_in_bounds(rect);
+
+    let mut band_start: Option<usize> = None;
+    for ry in 1..scan_h {
+        // SAFETY: `img.assert_rect_in_bounds(rect)` verified `x + w <= width`
+        // and `y + scan_h <= height`, with `1 <= ry < scan_h`.
+        let eq = unsafe {
+            kernel.rows_eq_rgb(
+                img.row_ptr(y + ry).add(x),
+                img.row_ptr(y + ry - 1).add(x),
+                w,
+            )
+        };
+        if eq {
+            if let Some(by0) = band_start.take() {
+                let bh = (ry - 1).saturating_sub(by0);
+                // Skip bands clipped by an interior tile top boundary (`by0 == 0 && y > 0`):
+                // partial mid-glyph slices rarely match whole dictionary columns.
+                if (3..=MAX_BAND_DICT_PAD_H as usize).contains(&bh) && !(by0 == 0 && y > 0) {
+                    let abs_y0 = y + by0;
+                    let tmpl_y: i32 = if by0 > 0 {
+                        (abs_y0 - 1) as i32
+                    } else if by0 + bh < h {
+                        (abs_y0 + bh) as i32
+                    } else {
+                        -1
+                    };
+                    let fb_rgb = if tmpl_y < 0 {
+                        let (bg, _) = find_dominant_bg_sobol64_with_count(img, rect);
+                        u32::from_le_bytes([bg[0], bg[1], bg[2], 0xFF])
+                    } else {
+                        0
+                    };
+                    let band_quota = (out.len() + max_cols_per_band).min(quota);
+                    sample_band_ink_cols(
+                        img, x, w, abs_y0, bh, by0, tmpl_y, fb_rgb, band_quota, out,
+                    );
+                    if out.len() >= quota {
+                        return;
+                    }
+                }
+            }
+        } else if band_start.is_none() {
+            band_start = Some(if ry == 1 { 0 } else { ry });
+        }
+    }
+    if scan_h == h
+        && let Some(by0) = band_start
+    {
+        let bh = h - by0;
+        if (3..=MAX_BAND_DICT_PAD_H as usize).contains(&bh) {
+            let abs_y0 = y + by0;
+            let tmpl_y: i32 = if by0 > 0 { (abs_y0 - 1) as i32 } else { -1 };
+            let fb_rgb = if tmpl_y < 0 {
+                let (bg, _) = find_dominant_bg_sobol64_with_count(img, rect);
+                u32::from_le_bytes([bg[0], bg[1], bg[2], 0xFF])
+            } else {
+                0
+            };
+            sample_band_ink_cols(img, x, w, abs_y0, bh, by0, tmpl_y, fb_rgb, quota, out);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SurfaceSampleMode {
+    /// Attached-surface Tier-1 confirm (`<= 12` `Sel_S8`-gated cols starting at
+    /// `hint`, usually confirming on tile 0).
+    FastAttached { hint: Option<u16> },
+    /// Unattached-surface Tier-1 stratified pool probe (`<= 12` `Sel_S8`-gated
+    /// cols capped at `4` cols per tile across up to `6` stratified tiles so a
+    /// single shared chrome/toolbar tile is capped at `33% < 45%` overlap).
+    FastPool,
+    /// Full Tier-2 stratified pool scan (`8x96`, `<= 64` cols, `is_sel_s8_text`-gated).
+    FullPool,
+}
+
+struct SampleSurfaceColsVisitor<'a> {
+    img: ImagePointer<'a, Vec4u8>,
+    tier: arch::Tier,
+    mode: SurfaceSampleMode,
+}
+
+impl WithRowKernel for SampleSurfaceColsVisitor<'_> {
+    type Output = (Vec<SampledInkCol>, Option<u16>);
+
+    #[inline(always)]
+    fn call<K: RowKernel>(self, kernel: K) -> Self::Output {
+        const SURFACE_PROBE_MAX_COLS: usize = 64;
+        const MAX_SAMPLE_TILES: usize = 8;
+        const MAX_SCAN_ROWS: usize = 96;
+        const FAST_ATTACH_MAX_COLS: usize = 12;
+        const FAST_POOL_MAX_COLS: usize = 12;
+        const FAST_POOL_MAX_COLS_PER_TILE: usize = 4;
+        const FAST_MAX_TILES: usize = 6;
+        const FAST_MAX_SCAN_ROWS: usize = 96;
+
+        let width = self.img.width();
+        let height = self.img.height();
+        if width < 64 || height < 48 {
+            return (Vec::new(), None);
+        }
+        let n_tx = width.div_ceil(TILE_W);
+        let n_ty = height.div_ceil(TILE_H);
+        let total_grid = n_tx * n_ty;
+
+        let fast_step = |total: usize| {
+            // Avoid multiples of `n_tx` so stratified fast sampling spans
+            // distinct columns instead of stacking vertically on one gutter.
+            let mut step = total.div_ceil(FAST_MAX_TILES).max(1);
+            if total > 1 && n_tx > 1 && step.is_multiple_of(n_tx) {
+                step += 1;
+                if step >= total {
+                    step = 1;
+                }
+            }
+            step
+        };
+
+        let (is_fast, per_tile_cap, max_cols, max_scan_rows, n_passes, n_pick, start, step) =
+            match self.mode {
+                SurfaceSampleMode::FastAttached { hint } => {
+                    let start = hint
+                        .map(|h| usize::from(h).min(total_grid - 1))
+                        .unwrap_or(total_grid / 3);
+                    (
+                        true,
+                        FAST_ATTACH_MAX_COLS,
+                        FAST_ATTACH_MAX_COLS,
+                        FAST_MAX_SCAN_ROWS,
+                        1usize,
+                        FAST_MAX_TILES.min(total_grid),
+                        start,
+                        fast_step(total_grid),
+                    )
+                },
+                SurfaceSampleMode::FastPool => (
+                    true,
+                    FAST_POOL_MAX_COLS_PER_TILE,
+                    FAST_POOL_MAX_COLS,
+                    FAST_MAX_SCAN_ROWS,
+                    1usize,
+                    FAST_MAX_TILES.min(total_grid),
+                    total_grid / 3,
+                    fast_step(total_grid),
+                ),
+                SurfaceSampleMode::FullPool => {
+                    let step = total_grid.div_ceil(MAX_SAMPLE_TILES).max(1);
+                    let n_pick = total_grid.div_ceil(step).min(MAX_SAMPLE_TILES);
+                    let passes = if step >= 2 { 2usize } else { 1usize };
+                    (
+                        false,
+                        SURFACE_PROBE_MAX_COLS,
+                        SURFACE_PROBE_MAX_COLS,
+                        MAX_SCAN_ROWS,
+                        passes,
+                        n_pick,
+                        0usize,
+                        step,
+                    )
+                },
+            };
+
+        let mut out = Vec::with_capacity(max_cols);
+        let mut first_hit_tile: Option<u16> = None;
+
+        for pass in 0..n_passes {
+            if pass == 1 && out.len() >= PROBE_MIN_COLS {
+                break;
+            }
+            let pass_off = if pass == 0 { 0 } else { step / 2 };
+            for i in 0..n_pick {
+                let grid_idx = if is_fast {
+                    (start + i * step) % total_grid
+                } else {
+                    i * step + pass_off
+                };
+                let quota = if is_fast {
+                    out.len().saturating_add(per_tile_cap).min(max_cols)
+                } else {
+                    ((i + 1) * max_cols) / n_pick
+                };
+                let max_cols_per_band = if per_tile_cap <= 4 { 2 } else { 4 };
+                let before = out.len();
+                scan_grid_tile_ink_cols(
+                    kernel,
+                    self.tier,
+                    self.img,
+                    n_tx,
+                    total_grid,
+                    grid_idx,
+                    max_scan_rows,
+                    quota,
+                    max_cols_per_band,
+                    &mut out,
+                );
+                if out.len() > before && first_hit_tile.is_none() {
+                    first_hit_tile = u16::try_from(grid_idx).ok();
+                }
+                if out.len() >= max_cols {
+                    return (out, first_hit_tile);
+                }
+            }
+        }
+        (out, first_hit_tile)
+    }
+}
+
+/// Samples up to 64 stratified active ink columns across `img` via SIMD row
+/// comparisons for cross-surface and tab-switch pool overlap probing.
+#[cfg(test)]
+#[inline(never)]
+fn sample_surface_ink_cols(img: ImagePointer<'_, Vec4u8>, tier: arch::Tier) -> Vec<SampledInkCol> {
+    tier.dispatch_out_of_line(SampleSurfaceColsVisitor {
+        img,
+        tier,
+        mode: SurfaceSampleMode::FullPool,
+    })
+    .0
+}
+
+/// Samples active ink columns across `img` under `mode`, returning both the
+/// sampled columns and the first grid tile index that yielded an ink column.
+#[inline(never)]
+fn sample_surface_ink_cols_with_mode(
+    img: ImagePointer<'_, Vec4u8>,
+    tier: arch::Tier,
+    mode: SurfaceSampleMode,
+) -> (Vec<SampledInkCol>, Option<u16>) {
+    tier.dispatch_out_of_line(SampleSurfaceColsVisitor { img, tier, mode })
+}
+
+/// Scores sampled ink columns against up to [`MAX_SERVER_ACTIVE_BAND_DICTS`]
+/// dictionaries, grouping by unique [`BandDictMeta`] so each column is hashed
+/// at most once per distinct `(dict_bg, dict_pad_h)` pair.
+///
+/// Writes `(dict_id, overlap_fraction, first_matching_grid_tile)` into
+/// `out_scores[..scored]` and returns `(scored_count, union_coverage)` where
+/// `union_coverage` is the fraction of sampled columns (`cols[..min(len, 64)]`)
+/// matched by at least one dictionary in `pool`.
+fn score_sampled_cols_against_pool(
+    img: ImagePointer<'_, Vec4u8>,
+    cols: &[SampledInkCol],
+    pool: &[&ServerBandDict],
+    out_scores: &mut [(u32, f32, Option<u16>); MAX_SERVER_ACTIVE_BAND_DICTS],
+) -> (usize, f32) {
+    let n = pool.len().min(MAX_SERVER_ACTIVE_BAND_DICTS);
+    let nc = cols.len().min(64);
+    if n == 0 || nc == 0 {
+        return (0, 0.0);
+    }
+    let w = img.width();
+    let h = img.height();
+    let n_tx = w.div_ceil(TILE_W);
+    let stride_px = img.stride();
+    let mut col_ref_bg = [[0u8; 3]; 64];
+    let mut col_has_tmpl = [false; 64];
+    for (ci, col) in cols[..nc].iter().enumerate() {
+        let bh = usize::from(col.bh);
+        assert!(
+            (col.abs_x as usize) < w
+                && (3..=MAX_BAND_DICT_PAD_H as usize).contains(&bh)
+                && (col.abs_y0 as usize).saturating_add(bh) <= h
+                && (col.tmpl_y < 0 || (col.tmpl_y as usize) < h),
+            "SampledInkCol out of ImagePointer bounds"
+        );
+        if col.tmpl_y >= 0 {
+            col_has_tmpl[ci] = true;
+            // SAFETY: Bounds validated immediately above (`abs_x < w`, `tmpl_y < h`).
+            let px = unsafe {
+                u32::from_le(
+                    img.row_ptr(col.tmpl_y as usize)
+                        .add(col.abs_x as usize)
+                        .cast::<u32>()
+                        .read_unaligned(),
+                )
+                .to_le_bytes()
+            };
+            col_ref_bg[ci] = [px[0], px[1], px[2]];
+        }
+    }
+
+    let mut metas = [BandDictMeta {
+        dict_bg: [0; 3],
+        dict_pad_h: 0,
+    }; MAX_SERVER_ACTIVE_BAND_DICTS];
+    let mut dict_group = [0u8; MAX_SERVER_ACTIVE_BAND_DICTS];
+    let mut n_groups = 0usize;
+    for (i, d) in pool[..n].iter().enumerate() {
+        let m = d.meta();
+        if let Some(pos) = metas[..n_groups].iter().position(|&x| x == m) {
+            dict_group[i] = pos as u8;
+        } else {
+            metas[n_groups] = m;
+            dict_group[i] = n_groups as u8;
+            n_groups += 1;
+        }
+    }
+
+    let mut hits = [0u32; MAX_SERVER_ACTIVE_BAND_DICTS];
+    let mut first_hit_col = [u8::MAX; MAX_SERVER_ACTIVE_BAND_DICTS];
+    let mut union_hit_mask = 0u64;
+    let mut col_tmp = [0u8; MAX_PAD_H * 3];
+
+    for (g, &meta) in metas[..n_groups].iter().enumerate() {
+        // Skip metas whose dictionaries carry no signature hashes (e.g. synthetic test dicts).
+        if !pool[..n]
+            .iter()
+            .enumerate()
+            .any(|(i, d)| dict_group[i] as usize == g && d.has_signatures())
+        {
+            continue;
+        }
+        let dict_sg = subgreen_fwd_rgb(meta.dict_bg[0], meta.dict_bg[1], meta.dict_bg[2]);
+        let dict_pad_h = usize::from(meta.dict_pad_h);
+
+        for (col_idx, col) in cols[..nc].iter().enumerate() {
+            let abs_x = col.abs_x as usize;
+            let abs_y0 = col.abs_y0 as usize;
+            let bh = usize::from(col.bh);
+            let pad_h = if dict_pad_h >= 3 && bh >= 3 && bh <= dict_pad_h {
+                dict_pad_h
+            } else {
+                bh
+            };
+            let col_len = pad_h * 3;
+            let pad3 = if col_has_tmpl[col_idx] {
+                let rb = col_ref_bg[col_idx];
+                let ref_sg = subgreen_fwd_rgb(rb[0], rb[1], rb[2]);
+                [
+                    ref_sg[0].wrapping_sub(dict_sg[0]),
+                    ref_sg[1].wrapping_sub(dict_sg[1]),
+                    ref_sg[2].wrapping_sub(dict_sg[2]),
+                ]
+            } else {
+                [0, 0, 0]
+            };
+            // SAFETY: The validation loop above asserted `abs_x < img.width()`
+            // and `abs_y0 + bh <= img.height()`, so every pixel pointer lies
+            // within `img`'s single live allocation and `pad_h <= MAX_PAD_H`.
+            unsafe {
+                let base = img.row_ptr(abs_y0).add(abs_x);
+                let mut p = 0usize;
+                for k in 0..bh {
+                    let px = u32::from_le(base.add(k * stride_px).cast::<u32>().read_unaligned())
+                        .to_le_bytes();
+                    let sg = subgreen_fwd_rgb(px[0], px[1], px[2]);
+                    col_tmp[p] = sg[0].wrapping_sub(dict_sg[0]);
+                    col_tmp[p + 1] = sg[1].wrapping_sub(dict_sg[1]);
+                    col_tmp[p + 2] = sg[2].wrapping_sub(dict_sg[2]);
+                    p += 3;
+                }
+                for _ in bh..pad_h {
+                    col_tmp[p] = pad3[0];
+                    col_tmp[p + 1] = pad3[1];
+                    col_tmp[p + 2] = pad3[2];
+                    p += 3;
+                }
+            }
+            let h = hash_ink_bytes(&col_tmp[..col_len]);
+            let mut matched_any = false;
+            for (i, d) in pool[..n].iter().enumerate() {
+                if dict_group[i] as usize == g && d.contains_col_hash(h) {
+                    hits[i] += 1;
+                    if first_hit_col[i] == u8::MAX {
+                        first_hit_col[i] = col_idx as u8;
+                    }
+                    matched_any = true;
+                }
+            }
+            if matched_any {
+                union_hit_mask |= 1u64 << col_idx;
+            }
+        }
+    }
+
+    let inv_n = 1.0 / nc as f32;
+    for i in 0..n {
+        let hit_tile = (first_hit_col[i] != u8::MAX)
+            .then(|| {
+                let c = cols[usize::from(first_hit_col[i])];
+                let grid_idx = (c.abs_y0 as usize / TILE_H) * n_tx + (c.abs_x as usize / TILE_W);
+                u16::try_from(grid_idx).ok()
+            })
+            .flatten();
+        out_scores[i] = (pool[i].dict_id(), hits[i] as f32 * inv_n, hit_tile);
+    }
+    (n, union_hit_mask.count_ones() as f32 * inv_n)
+}
+
+/// Probes up to 24 ink columns of `rect` against the active dictionary pool and
+/// returns a better-matching alternative dictionary when it clears both
+/// minimum absolute coverage (`>= 35%`) and margin (`>= +15 pp` over `primary`).
+///
+/// Kept non-generic and `#[inline(never)]` (zero SIMD `RowKernel` calls) so
+/// Phase-B workers incur zero hot-loop stack or codegen bloat on the common
+/// single-dictionary path.
+#[inline(never)]
+pub(crate) fn select_best_pool_dict_for_tile<'a>(
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    rep_words: [u64; 4],
+    primary: &'a ServerBandDict,
+    pool: &'a [Arc<ServerBandDict>],
+) -> Option<&'a ServerBandDict> {
+    const TILE_PROBE_MAX_COLS: usize = 24;
+    const TILE_SWITCH_OVERLAP_MIN: f32 = 0.35;
+    const TILE_SWITCH_OVERLAP_MARGIN: f32 = 0.15;
+
+    if pool.len() <= 1 {
+        return None;
+    }
+    let mut cols = Vec::with_capacity(TILE_PROBE_MAX_COLS);
+    sample_tile_ink_cols_from_rep_words(img, rect, rep_words, TILE_PROBE_MAX_COLS, &mut cols);
+    if cols.len() < PROBE_MIN_COLS {
+        return None;
+    }
+
+    let mut refs: [&ServerBandDict; MAX_SERVER_ACTIVE_BAND_DICTS] =
+        [primary; MAX_SERVER_ACTIVE_BAND_DICTS];
+    let n = pool.len().min(MAX_SERVER_ACTIVE_BAND_DICTS);
+    for (slot, d) in refs[..n].iter_mut().zip(pool[..n].iter()) {
+        *slot = d.as_ref();
+    }
+    let mut scores = [(0u32, 0.0f32, None); MAX_SERVER_ACTIVE_BAND_DICTS];
+    let (scored, _) = score_sampled_cols_against_pool(img, &cols, &refs[..n], &mut scores);
+
+    let primary_id = primary.dict_id();
+    let mut primary_sim = 0.0f32;
+    let mut best_idx = None;
+    let mut best_sim = 0.0f32;
+    for (i, &(did, sim, _)) in scores[..scored].iter().enumerate() {
+        if did == primary_id {
+            primary_sim = sim;
+        }
+        if sim > best_sim {
+            best_sim = sim;
+            best_idx = Some(i);
+        }
+    }
+    let idx = best_idx?;
+    let best = pool[idx].as_ref();
+    if best.dict_id() != primary_id
+        && best_sim >= TILE_SWITCH_OVERLAP_MIN
+        && best_sim >= primary_sim + TILE_SWITCH_OVERLAP_MARGIN
+    {
+        Some(best)
+    } else {
+        None
+    }
+}
+
+/// Minimum ink-column overlap fraction (`40%`) for cross-surface and tab-switch
+/// pool reuse without building or sending a duplicate dictionary.
+pub(crate) const POOL_REUSE_OVERLAP_MIN: f32 = 0.40;
+
+/// Attached-dictionary overlap threshold (`15%`) below which a large redraw
+/// (`>= TAB_SWITCH_MIN_MISS_PIXELS`) is treated as a tab/theme switch so the
+/// surface re-probes the pool while keeping the old dictionary pooled.
+pub(crate) const TAB_SWITCH_DRIFT_OVERLAP_MAX: f32 = 0.15;
+
+/// Fast Tier-1 attached-surface confirm threshold (`30%`): if the quick
+/// 12-column check against the currently attached dictionary clears this bar,
+/// skip the full-pool scan entirely.
+const FAST_ATTACH_CONFIRM_OVERLAP_MIN: f32 = 0.30;
+
+/// Fast Tier-1 stratified pool-accept threshold (`45%`): if the 3-tile x 4-col
+/// Tier-1 sample (`12` cols across `>= 3` distinct `Sel_S8` tiles) scores at
+/// least this high against a pooled dictionary, attach immediately without
+/// paying for a Tier-2 64-column scan.
+const FAST_POOL_ACCEPT_OVERLAP_MIN: f32 = 0.45;
+
+/// Minimum ink columns required in a fast Tier-1 stratified pool sample
+/// (`>= 3` distinct `Sel_S8` tiles x `4` cols) before trusting a fast-accept or
+/// fast-reject without escalating to Tier 2.
+const FAST_POOL_DECISIVE_COLS: usize = 12;
+
+/// Minimum ink columns required in a fast Tier-1 attached-surface check before
+/// trusting an early confirmation without escalating to Tier 2.
+const FAST_ATTACH_MIN_COLS: usize = 6;
+
+/// Minimum uncached pixel area (`8` full `256x256` tiles) before an attached
+/// surface probes for tab/theme drift (keeps incremental edits and small
+/// scrolls at zero probe cost).
+pub(crate) const TAB_SWITCH_MIN_MISS_PIXELS: u64 = 8 * TILE_PIXELS as u64;
+
+/// Per-frame exponential activity decay factor for Submodular Facility-Location
+/// eviction weights.
+const FACILITY_ACTIVITY_DECAY: f32 = 0.97;
 type SurfaceKey = (ClientId, WlSurfaceId);
 
 #[derive(Debug)]
@@ -2329,26 +3273,36 @@ struct ServerDictEntry {
     active: bool,
     l2_refs: u32,
     last_used_seq: u64,
-    owner: Option<SurfaceKey>,
+    owners: Vec<SurfaceKey>,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct SurfaceDictState {
     dict_id: Option<u32>,
     frames_seen: u32,
     first_frame_rent: u64,
     rent_bytes: u64,
     retry_after_rent: u64,
+    last_tick: u64,
+    activity_weight: f32,
+    overlaps: Vec<(u32, f32)>,
+    last_probed_pool_gen: u64,
+    last_hit_grid_idx: Option<u16>,
 }
 
-/// Server-side session dictionary table tracking per-surface ownership,
-/// 2-stage Ski-Rental admission, off-critical-path background dictionary
-/// construction (at most one build in flight), active-dict LRU eviction
-/// (`<= 16`), and lockstep L2 slot refcounts (`<= 32` total live client dicts).
+/// Server-side session dictionary table tracking shared cross-surface
+/// ownership, 2-stage Ski-Rental admission, off-critical-path background
+/// dictionary construction (at most one build in flight), `<= 16` pool reuse
+/// and two-tier tab-switch reattachment, Submodular Facility-Location
+/// marginal-contribution eviction, and lockstep L2 slot refcounts (`<= 32`
+/// total live client dicts).
 #[derive(Debug)]
 pub(crate) struct ServerBandDictTable {
     next_dict_id: u32,
     use_seq: u64,
+    frame_tick: u64,
+    pool_gen: u64,
+    max_active_dicts: usize,
     entries: HashMap<u32, ServerDictEntry>,
     active_count: usize,
     surfaces: HashMap<SurfaceKey, SurfaceDictState>,
@@ -2374,6 +3328,9 @@ impl ServerBandDictTable {
         Self {
             next_dict_id: 1,
             use_seq: 0,
+            frame_tick: 0,
+            pool_gen: 0,
+            max_active_dicts: MAX_SERVER_ACTIVE_BAND_DICTS,
             entries: HashMap::new(),
             active_count: 0,
             surfaces: HashMap::new(),
@@ -2405,10 +3362,17 @@ impl ServerBandDictTable {
         self.cancel_pending_build();
         self.next_dict_id = 1;
         self.use_seq = 0;
+        self.frame_tick = 0;
+        self.pool_gen = 0;
         self.entries.clear();
         self.active_count = 0;
         self.surfaces.clear();
         self.pending_retires.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_active_dicts(&mut self, cap: usize) {
+        self.max_active_dicts = cap.clamp(1, MAX_SERVER_ACTIVE_BAND_DICTS);
     }
 
     #[cfg(test)]
@@ -2443,8 +3407,83 @@ impl ServerBandDictTable {
         self.pending_build.is_some()
     }
 
-    /// Marks `surface`'s owned dictionary (if any) for wire retirement on the
-    /// next emitted frame and drops its Ski-Rental tracking state.
+    fn set_overlap(overlaps: &mut Vec<(u32, f32)>, dict_id: u32, sim: f32) {
+        if let Some(pos) = overlaps.iter().position(|&(id, _)| id == dict_id) {
+            if sim > 0.0 {
+                overlaps[pos].1 = sim;
+            } else {
+                overlaps.swap_remove(pos);
+            }
+        } else if sim > 0.0 {
+            overlaps.push((dict_id, sim));
+        }
+    }
+
+    fn update_surface_activity(frame_tick: u64, state: &mut SurfaceDictState) {
+        let dt = frame_tick.saturating_sub(state.last_tick).min(1024) as i32;
+        state.activity_weight =
+            (state.activity_weight * FACILITY_ACTIVITY_DECAY.powi(dt) + 1.0).min(32.0);
+        state.last_tick = frame_tick;
+    }
+
+    fn collect_active_dicts_sorted(&self) -> Vec<Arc<ServerBandDict>> {
+        let mut pool: Vec<Arc<ServerBandDict>> = self
+            .entries
+            .values()
+            .filter_map(|e| e.active.then(|| e.dict.as_ref().map(Arc::clone)).flatten())
+            .collect();
+        pool.sort_unstable_by_key(|d| d.dict_id());
+        pool
+    }
+
+    fn build_prepared(&self, primary: Arc<ServerBandDict>) -> PreparedBandDicts {
+        let pool = if self.active_count <= 1 {
+            Vec::new()
+        } else {
+            self.collect_active_dicts_sorted()
+        };
+        PreparedBandDicts { primary, pool }
+    }
+
+    fn detach_surface_from_dict(&mut self, key: SurfaceKey, dict_id: u32) {
+        if let Some(entry) = self.entries.get_mut(&dict_id) {
+            entry.owners.retain(|&o| o != key);
+        }
+    }
+
+    fn attach_surface_to_dict(
+        &mut self,
+        key: SurfaceKey,
+        dict_id: u32,
+    ) -> Option<PreparedBandDicts> {
+        let prev_id = self.surfaces.get(&key).and_then(|s| s.dict_id);
+        if let Some(old_id) = prev_id
+            && old_id != dict_id
+        {
+            self.detach_surface_from_dict(key, old_id);
+        }
+        let arc = {
+            let entry = self.entries.get_mut(&dict_id)?;
+            if !entry.active {
+                return None;
+            }
+            let dict = Arc::clone(entry.dict.as_ref()?);
+            self.use_seq = self.use_seq.saturating_add(1);
+            entry.last_used_seq = self.use_seq;
+            if !entry.owners.contains(&key) {
+                entry.owners.push(key);
+            }
+            dict
+        };
+        let state = self.surfaces.entry(key).or_default();
+        state.dict_id = Some(dict_id);
+        state.frames_seen = state.frames_seen.max(1);
+        Some(self.build_prepared(arc))
+    }
+
+    /// Removes `surface` from its attached dictionary's owner set, scheduling
+    /// wire retirement only when no live surface still references it (or when
+    /// the last live surface in the session closes).
     pub(crate) fn retire_surface(&mut self, client: ClientId, surface: WlSurfaceId) {
         let key = (client, surface);
         if let Some(pending) = &self.pending_build
@@ -2461,30 +3500,48 @@ impl ServerBandDictTable {
             && let Some(dict_id) = state.dict_id
             && let Some(entry) = self.entries.get_mut(&dict_id)
         {
-            entry.owner = None;
-            if entry.active && !self.pending_retires.contains(&dict_id) {
+            entry.owners.retain(|&o| o != key);
+            if entry.owners.is_empty() && entry.active && !self.pending_retires.contains(&dict_id) {
                 self.pending_retires.push(dict_id);
+            }
+        }
+        if self.surfaces.is_empty() {
+            for (&dict_id, entry) in &self.entries {
+                if entry.active
+                    && entry.owners.is_empty()
+                    && !self.pending_retires.contains(&dict_id)
+                {
+                    self.pending_retires.push(dict_id);
+                }
             }
         }
     }
 
     fn retire_entry_now(&mut self, dict_id: u32) -> bool {
-        let Some(entry) = self.entries.get_mut(&dict_id) else {
-            return false;
+        let owners = {
+            let Some(entry) = self.entries.get_mut(&dict_id) else {
+                return false;
+            };
+            if !entry.active {
+                return false;
+            }
+            entry.active = false;
+            entry.dict = None;
+            std::mem::take(&mut entry.owners)
         };
-        if !entry.active {
-            return false;
+        for owner in owners {
+            if let Some(s) = self.surfaces.get_mut(&owner)
+                && s.dict_id == Some(dict_id)
+            {
+                s.dict_id = None;
+            }
         }
-        entry.active = false;
-        entry.dict = None;
-        if let Some(owner) = entry.owner.take()
-            && let Some(s) = self.surfaces.get_mut(&owner)
-            && s.dict_id == Some(dict_id)
-        {
-            s.dict_id = None;
+        for s in self.surfaces.values_mut() {
+            s.overlaps.retain(|&(id, _)| id != dict_id);
         }
         self.active_count -= 1;
-        if entry.l2_refs == 0 {
+        self.pool_gen = self.pool_gen.saturating_add(1);
+        if self.entries.get(&dict_id).is_some_and(|e| e.l2_refs == 0) {
             self.entries.remove(&dict_id);
         }
         true
@@ -2509,7 +3566,7 @@ impl ServerBandDictTable {
     }
 
     /// Records cumulative `BandRepRow` wire bytes emitted on a frame without a
-    /// dictionary for 2-stage Ski-Rental (`29.7.A(a)`).
+    /// dictionary for 2-stage Ski-Rental.
     ///
     /// Frame 0's initial full-paint rent is tracked separately (capped at
     /// `SKI_RENTAL_BUY_BYTES / 2`) from sustained post-Frame-0 `rent_bytes` so
@@ -2575,12 +3632,131 @@ impl ServerBandDictTable {
         }
     }
 
-    fn select_lru_evict_candidate(&self, exclude_owner: SurfaceKey) -> Option<u32> {
-        self.entries
+    /// Selects the active dictionary to evict by Submodular Facility-Location
+    /// unique marginal contribution:
+    ///
+    /// `Delta(d) = sum_{i: argmax(i) == d} w_i * (best1(i) - best2(i))`
+    ///
+    /// where `w_i` is surface `i`'s exponentially decayed activity weight.
+    /// Ties break by oldest `last_used_seq`, then smallest `dict_id`.
+    fn select_facility_location_evict_candidate(&self, exclude_owner: SurfaceKey) -> Option<u32> {
+        let mut cands: Vec<(u32, f32, u64)> = self
+            .entries
             .iter()
-            .filter(|(_, e)| e.active && e.owner != Some(exclude_owner))
-            .min_by_key(|&(&id, e)| (e.last_used_seq, id))
-            .map(|(&id, _)| id)
+            .filter(|(_, e)| e.active && !(e.owners.len() == 1 && e.owners[0] == exclude_owner))
+            .map(|(&id, e)| (id, 0.0f32, e.last_used_seq))
+            .collect();
+        if cands.is_empty() {
+            return None;
+        }
+
+        for s in self.surfaces.values() {
+            let dt = self.frame_tick.saturating_sub(s.last_tick).min(1024) as i32;
+            let w = (s.activity_weight * FACILITY_ACTIVITY_DECAY.powi(dt)).max(1e-4);
+            let mut best1_idx = None;
+            let mut best1_sim = 0.0f32;
+            let mut best2_sim = 0.0f32;
+
+            for (idx, &(cid, _, _)) in cands.iter().enumerate() {
+                let mut sim = s
+                    .overlaps
+                    .iter()
+                    .find(|&&(id, _)| id == cid)
+                    .map_or(0.0, |&(_, v)| v);
+                if sim == 0.0 && s.dict_id == Some(cid) {
+                    sim = 0.85;
+                }
+                if sim > best1_sim {
+                    best2_sim = best1_sim;
+                    best1_sim = sim;
+                    best1_idx = Some(idx);
+                } else if sim > best2_sim {
+                    best2_sim = sim;
+                }
+            }
+            if let Some(idx) = best1_idx
+                && best1_sim > 0.0
+            {
+                cands[idx].1 += w * (best1_sim - best2_sim);
+            }
+        }
+
+        cands
+            .into_iter()
+            .min_by(|&(id_a, m_a, seq_a), &(id_b, m_b, seq_b)| {
+                let qa = if m_a < 1e-6 { 0.0 } else { m_a };
+                let qb = if m_b < 1e-6 { 0.0 } else { m_b };
+                qa.total_cmp(&qb)
+                    .then_with(|| seq_a.cmp(&seq_b))
+                    .then_with(|| id_a.cmp(&id_b))
+            })
+            .map(|(id, _, _)| id)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn score_cols_against_active_pool(
+        &self,
+        img: ImagePointer<'_, Vec4u8>,
+        cols: &[SampledInkCol],
+    ) -> Option<(
+        [(u32, f32, Option<u16>); MAX_SERVER_ACTIVE_BAND_DICTS],
+        usize,
+        f32,
+    )> {
+        if self.active_count == 0 || cols.is_empty() {
+            return None;
+        }
+        let mut refs: [Option<&ServerBandDict>; MAX_SERVER_ACTIVE_BAND_DICTS] =
+            [None; MAX_SERVER_ACTIVE_BAND_DICTS];
+        let mut n = 0usize;
+        for entry in self.entries.values() {
+            if entry.active
+                && let Some(dict) = entry.dict.as_deref()
+                && dict.has_signatures()
+            {
+                refs[n] = Some(dict);
+                n += 1;
+                if n == MAX_SERVER_ACTIVE_BAND_DICTS {
+                    break;
+                }
+            }
+        }
+        if n == 0 {
+            return None;
+        }
+        let first = refs[0].expect("n > 0 guarantees first active dict");
+        let mut dense = [first; MAX_SERVER_ACTIVE_BAND_DICTS];
+        for (slot, opt) in dense[..n].iter_mut().zip(refs[..n].iter()) {
+            *slot = opt.expect("refs[..n] are populated");
+        }
+        dense[..n].sort_unstable_by_key(|d| d.dict_id());
+        let mut scores = [(0u32, 0.0f32, None); MAX_SERVER_ACTIVE_BAND_DICTS];
+        let (scored, union_cov) =
+            score_sampled_cols_against_pool(img, cols, &dense[..n], &mut scores);
+        Some((scores, scored, union_cov))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn probe_surface_against_active_pool(
+        &self,
+        img: ImagePointer<'_, Vec4u8>,
+        tier: arch::Tier,
+    ) -> Option<(
+        [(u32, f32, Option<u16>); MAX_SERVER_ACTIVE_BAND_DICTS],
+        usize,
+        f32,
+        Option<u16>,
+    )> {
+        if self.active_count == 0 {
+            return None;
+        }
+        let (cols, hit_tile) =
+            sample_surface_ink_cols_with_mode(img, tier, SurfaceSampleMode::FullPool);
+        if cols.len() < PROBE_MIN_COLS {
+            return None;
+        }
+        let (scores, scored, union_cov) = self.score_cols_against_active_pool(img, &cols)?;
+        Some((scores, scored, union_cov, hit_tile))
     }
 
     fn alloc_dict_id(&mut self) -> Option<u32> {
@@ -2602,9 +3778,9 @@ impl ServerBandDictTable {
     }
 
     fn has_budget_for_define(&self, key: SurfaceKey, ops_len: usize) -> Option<Option<u32>> {
-        let need_evict = self.active_count >= MAX_SERVER_ACTIVE_BAND_DICTS;
+        let need_evict = self.active_count >= self.max_active_dicts;
         let evict_cand = if need_evict {
-            Some(self.select_lru_evict_candidate(key)?)
+            Some(self.select_facility_location_evict_candidate(key)?)
         } else {
             None
         };
@@ -2628,13 +3804,11 @@ impl ServerBandDictTable {
         &mut self,
         completed: CompletedDictBuild,
         ops: &mut Vec<BandDictOp>,
-    ) {
+    ) -> Option<u32> {
         let key = completed.key;
-        let Some(state) = self.surfaces.get(&key) else {
-            return;
-        };
+        let state = self.surfaces.get(&key)?;
         if state.dict_id.is_some() {
-            return;
+            return None;
         }
         let Some(ready) = completed.ready else {
             if !completed.cancelled
@@ -2645,7 +3819,7 @@ impl ServerBandDictTable {
                     .saturating_add(s.rent_bytes)
                     .saturating_add(SKI_RENTAL_BUY_BYTES);
             }
-            return;
+            return None;
         };
         let Some(evict_cand) = self.has_budget_for_define(key, ops.len()) else {
             // Defer installation until a subsequent frame has op/slot room.
@@ -2654,17 +3828,17 @@ impl ServerBandDictTable {
                 cancelled: false,
                 ready: Some(ready),
             });
-            return;
+            return None;
         };
-        let Some(dict_id) = self.alloc_dict_id() else {
-            return;
-        };
-        let Ok(server_dict) = ServerBandDict::from_prebuilt(
+        let dict_id = self.alloc_dict_id()?;
+        let Ok(server_dict) = ServerBandDict::from_prebuilt_with_signatures(
             dict_id,
             ready.meta,
             ready.kind,
             ready.raw_dict,
             ready.lan_cdict,
+            ready.col_hash_set,
+            ready.sample_hashes,
         ) else {
             if let Some(s) = self.surfaces.get_mut(&key) {
                 s.retry_after_rent = s
@@ -2672,7 +3846,7 @@ impl ServerBandDictTable {
                     .saturating_add(s.rent_bytes)
                     .saturating_add(SKI_RENTAL_BUY_BYTES);
             }
-            return;
+            return None;
         };
 
         // Emit Retire BEFORE Define so client live count never exceeds cap.
@@ -2690,6 +3864,35 @@ impl ServerBandDictTable {
         });
 
         let arc = Arc::new(server_dict);
+
+        // Propagate cross-dictionary column coverage into existing surfaces'
+        // Facility-Location overlap rows before inserting `dict_id`.
+        let mut cross_updates: Vec<(SurfaceKey, f32)> = Vec::new();
+        let mut self_cross: Vec<(u32, f32)> = Vec::new();
+        for (&other_id, other_entry) in &self.entries {
+            if !other_entry.active {
+                continue;
+            }
+            let Some(other_dict) = other_entry.dict.as_ref() else {
+                continue;
+            };
+            let new_covers_old = other_dict.coverage_by(&arc);
+            if new_covers_old > 0.0 {
+                for &owner in &other_entry.owners {
+                    cross_updates.push((owner, new_covers_old));
+                }
+            }
+            let old_covers_new = arc.coverage_by(other_dict);
+            if old_covers_new > 0.0 {
+                self_cross.push((other_id, old_covers_new));
+            }
+        }
+        for (owner, sim) in cross_updates {
+            if let Some(s) = self.surfaces.get_mut(&owner) {
+                Self::set_overlap(&mut s.overlaps, dict_id, sim);
+            }
+        }
+
         self.use_seq = self.use_seq.saturating_add(1);
         self.entries.insert(
             dict_id,
@@ -2698,16 +3901,31 @@ impl ServerBandDictTable {
                 active: true,
                 l2_refs: 0,
                 last_used_seq: self.use_seq,
-                owner: Some(key),
+                owners: vec![key],
             },
         );
         self.active_count += 1;
-        if let Some(state) = self.surfaces.get_mut(&key) {
-            state.dict_id = Some(dict_id);
+        self.pool_gen = self.pool_gen.saturating_add(1);
+
+        let frame_tick = self.frame_tick;
+        let pool_gen = self.pool_gen;
+        let state = self.surfaces.entry(key).or_default();
+        state.dict_id = Some(dict_id);
+        state.last_probed_pool_gen = pool_gen;
+        if state.activity_weight == 0.0 {
+            state.activity_weight = 1.0;
+            state.last_tick = frame_tick;
         }
+        Self::set_overlap(&mut state.overlaps, dict_id, 1.0);
+        for (other_id, sim) in self_cross {
+            if !state.overlaps.iter().any(|&(id, _)| id == other_id) {
+                Self::set_overlap(&mut state.overlaps, other_id, sim);
+            }
+        }
+        Some(dict_id)
     }
 
-    fn poll_completed_build(&mut self, ops: &mut Vec<BandDictOp>) {
+    fn poll_completed_build(&mut self, ops: &mut Vec<BandDictOp>) -> Option<u32> {
         if self.ready_build.is_none()
             && self
                 .pending_build
@@ -2719,37 +3937,258 @@ impl ServerBandDictTable {
             self.ready_build = Some(completed);
         }
         if let Some(completed) = self.ready_build.take() {
-            self.install_completed_build(completed, ops);
+            return self.install_completed_build(completed, ops);
         }
+        None
     }
 
-    /// Prepares the active dictionary (and any `BandDictOp` header ops) for an
-    /// upcoming frame of `(client, surface)`.
+    /// Prepares the active dictionary (and optional multi-dictionary pool plus
+    /// any `BandDictOp` header ops) for an upcoming frame of `(client, surface)`.
     ///
     /// Completed background builds are installed only on frames with uncached
     /// pixels (`miss_pixels > 0`) so pure L2 cache-hit frames never carry a
-    /// `BandDictOp::Define` payload.
+    /// `BandDictOp::Define` payload. Attached surfaces verify steady-state
+    /// alignment via a fast Tier-1 check (`<= 12` ink columns against only the
+    /// attached dictionary), escalating to the full 64-column pool scan only on
+    /// suspected drift.
     pub(super) fn prepare_surface_dict_for_frame(
         &mut self,
         client: ClientId,
         surface: WlSurfaceId,
         miss_pixels: u64,
+        img: Option<ImagePointer<'_, Vec4u8>>,
+        tier: arch::Tier,
         ops: &mut Vec<BandDictOp>,
-    ) -> Option<Arc<ServerBandDict>> {
+    ) -> Option<PreparedBandDicts> {
         self.drain_pending_retires(ops, 2);
-        if miss_pixels > 0 {
-            self.poll_completed_build(ops);
-        }
+        let just_installed = if miss_pixels > 0 {
+            self.frame_tick = self.frame_tick.saturating_add(1);
+            self.poll_completed_build(ops)
+        } else {
+            None
+        };
 
         let key = (client, surface);
-        if let Some(dict_id) = self.surfaces.get(&key).and_then(|s| s.dict_id)
-            && let Some(entry) = self.entries.get_mut(&dict_id)
-            && entry.active
-            && let Some(dict) = &entry.dict
+        if miss_pixels > 0
+            && let Some(state) = self.surfaces.get_mut(&key)
         {
-            self.use_seq = self.use_seq.saturating_add(1);
-            entry.last_used_seq = self.use_seq;
-            return Some(Arc::clone(dict));
+            Self::update_surface_activity(self.frame_tick, state);
+        }
+
+        // 1. Attached surface path: two-tier drift detection (fast Tier-1 confirm
+        //    against `cur_id` only; escalate to full pool scan only on drift).
+        if let Some(cur_id) = self.surfaces.get(&key).and_then(|s| s.dict_id)
+            && let Some(cur_dict) = self
+                .entries
+                .get(&cur_id)
+                .and_then(|e| e.active.then(|| e.dict.as_ref().map(Arc::clone)).flatten())
+        {
+            if just_installed != Some(cur_id)
+                && cur_dict.has_signatures()
+                && miss_pixels >= TAB_SWITCH_MIN_MISS_PIXELS
+                && let Some(img) = img
+            {
+                let hint = self.surfaces.get(&key).and_then(|s| s.last_hit_grid_idx);
+                let (fast_cols, hit_tile) = sample_surface_ink_cols_with_mode(
+                    img,
+                    tier,
+                    SurfaceSampleMode::FastAttached { hint },
+                );
+                let (fast_confirmed, fast_match_tile) = if fast_cols.len() >= FAST_ATTACH_MIN_COLS {
+                    let mut fast_scores = [(0u32, 0.0f32, None); MAX_SERVER_ACTIVE_BAND_DICTS];
+                    let _ = score_sampled_cols_against_pool(
+                        img,
+                        &fast_cols,
+                        &[cur_dict.as_ref()],
+                        &mut fast_scores,
+                    );
+                    (
+                        fast_scores[0].1 >= FAST_ATTACH_CONFIRM_OVERLAP_MIN,
+                        fast_scores[0].2,
+                    )
+                } else {
+                    (false, None)
+                };
+
+                if fast_confirmed {
+                    if let Some(state) = self.surfaces.get_mut(&key) {
+                        state.last_hit_grid_idx =
+                            fast_match_tile.or(hit_tile).or(state.last_hit_grid_idx);
+                    }
+                    return self.attach_surface_to_dict(key, cur_id);
+                }
+
+                // On a single-dict session, when 6 stratified tiles x 96 rows
+                // still have < 6 text ink columns (photo/blank frame), skip the
+                // redundant 16-tile Tier-2 escalation and stay attached.
+                if fast_cols.len() < FAST_ATTACH_MIN_COLS && self.active_count <= 1 {
+                    return self.attach_surface_to_dict(key, cur_id);
+                }
+
+                // Tier 2 escalation: full 64-col x pool probe to catch tab/theme
+                // switches immediately on Frame 1 without false detaches.
+                if let Some((scores, scored, union_cov, tier2_hit)) =
+                    self.probe_surface_against_active_pool(img, tier)
+                {
+                    let mut cur_sim = 0.0f32;
+                    let mut cur_tile: Option<u16> = None;
+                    let mut best_id = cur_id;
+                    let mut best_sim = 0.0f32;
+                    let mut best_tile: Option<u16> = None;
+                    if let Some(state) = self.surfaces.get_mut(&key) {
+                        state.last_probed_pool_gen = self.pool_gen;
+                        for &(did, sim, mtile) in &scores[..scored] {
+                            Self::set_overlap(&mut state.overlaps, did, sim);
+                            if did == cur_id {
+                                cur_sim = sim;
+                                cur_tile = mtile;
+                            }
+                            if sim > best_sim {
+                                best_sim = sim;
+                                best_id = did;
+                                best_tile = mtile;
+                            }
+                        }
+                    }
+                    if cur_sim < TAB_SWITCH_DRIFT_OVERLAP_MAX {
+                        let pool_covers = best_sim >= POOL_REUSE_OVERLAP_MIN
+                            || (scored >= 2 && union_cov >= 0.55 && best_sim >= 0.25);
+                        if best_id != cur_id && pool_covers {
+                            if let Some(state) = self.surfaces.get_mut(&key) {
+                                state.last_hit_grid_idx = best_tile.or(tier2_hit);
+                            }
+                            return self.attach_surface_to_dict(key, best_id);
+                        }
+                        // Detach from `cur_id` without retiring it (stays pooled
+                        // for instant A->B->A reuse) and start fresh 2-stage
+                        // Ski-Rental for the new tab.
+                        self.detach_surface_from_dict(key, cur_id);
+                        if let Some(state) = self.surfaces.get_mut(&key) {
+                            state.dict_id = None;
+                            state.frames_seen = 0;
+                            state.first_frame_rent = 0;
+                            state.rent_bytes = 0;
+                            state.retry_after_rent = 0;
+                            state.last_hit_grid_idx = None;
+                        }
+                        return None;
+                    }
+                    if let Some(state) = self.surfaces.get_mut(&key) {
+                        state.last_hit_grid_idx =
+                            cur_tile.or(tier2_hit).or(state.last_hit_grid_idx);
+                    }
+                }
+            }
+            return self.attach_surface_to_dict(key, cur_id);
+        }
+
+        // 2. Unattached surface path: two-tier pool probe for instant
+        //    cross-surface or tab-return reuse before paying Ski-Rental build.
+        if self.active_count > 0
+            && miss_pixels > 0
+            && let Some(img) = img
+        {
+            let has_pending_for_key = self.pending_build.as_ref().is_some_and(|p| p.key == key);
+            let frame_pixels = (img.width() as u64).saturating_mul(img.height() as u64);
+            let full_probe_due = match self.surfaces.get(&key) {
+                None => true,
+                Some(s) => {
+                    s.last_probed_pool_gen != self.pool_gen
+                        || (!has_pending_for_key
+                            && self.should_build_surface_dict(
+                                client,
+                                surface,
+                                miss_pixels,
+                                frame_pixels,
+                            ))
+                },
+            };
+            let try_fast_probe = full_probe_due
+                || (!has_pending_for_key && miss_pixels >= TAB_SWITCH_MIN_MISS_PIXELS);
+            if try_fast_probe {
+                let (fast_cols, fast_hit) =
+                    sample_surface_ink_cols_with_mode(img, tier, SurfaceSampleMode::FastPool);
+                let mut escalate_tier2 = full_probe_due;
+                if fast_cols.len() >= FAST_ATTACH_MIN_COLS
+                    && let Some((scores, scored, union_cov)) =
+                        self.score_cols_against_active_pool(img, &fast_cols)
+                {
+                    let mut best_id = 0u32;
+                    let mut best_sim = 0.0f32;
+                    let mut best_tile: Option<u16> = None;
+                    for &(did, sim, mtile) in &scores[..scored] {
+                        if sim > best_sim {
+                            best_sim = sim;
+                            best_id = did;
+                            best_tile = mtile;
+                        }
+                    }
+                    // Require a full stratified sample (>= 3 distinct `Sel_S8`
+                    // tiles x 4 cols) before fast-accepting or fast-rejecting;
+                    // sparse pages (`< 12` cols) fall through to Tier 2.
+                    if fast_cols.len() >= FAST_POOL_DECISIVE_COLS {
+                        let fast_accept = best_id != 0
+                            && (best_sim >= FAST_POOL_ACCEPT_OVERLAP_MIN
+                                || (scored >= 2 && union_cov >= 0.55 && best_sim >= 0.25));
+                        if fast_accept {
+                            let state = self.surfaces.entry(key).or_default();
+                            state.last_probed_pool_gen = self.pool_gen;
+                            if state.activity_weight == 0.0 {
+                                state.activity_weight = 1.0;
+                                state.last_tick = self.frame_tick;
+                            }
+                            for &(did, sim, _) in &scores[..scored] {
+                                Self::set_overlap(&mut state.overlaps, did, sim);
+                            }
+                            state.last_hit_grid_idx = best_tile.or(fast_hit);
+                            return self.attach_surface_to_dict(key, best_id);
+                        }
+                        if best_sim < 0.10 && union_cov < 0.15 {
+                            let state = self.surfaces.entry(key).or_default();
+                            state.last_probed_pool_gen = self.pool_gen;
+                            if state.activity_weight == 0.0 {
+                                state.activity_weight = 1.0;
+                                state.last_tick = self.frame_tick;
+                            }
+                            for &(did, sim, _) in &scores[..scored] {
+                                Self::set_overlap(&mut state.overlaps, did, sim);
+                            }
+                            return None;
+                        }
+                    }
+                    escalate_tier2 = full_probe_due || best_sim >= 0.20 || union_cov >= 0.20;
+                }
+                if escalate_tier2 {
+                    let probe_res = self.probe_surface_against_active_pool(img, tier);
+                    if let Some((scores, scored, union_cov, tier2_hit)) = probe_res {
+                        let mut best_id = 0u32;
+                        let mut best_sim = 0.0f32;
+                        let mut best_tile: Option<u16> = None;
+                        let state = self.surfaces.entry(key).or_default();
+                        state.last_probed_pool_gen = self.pool_gen;
+                        if state.activity_weight == 0.0 {
+                            state.activity_weight = 1.0;
+                            state.last_tick = self.frame_tick;
+                        }
+                        for &(did, sim, mtile) in &scores[..scored] {
+                            Self::set_overlap(&mut state.overlaps, did, sim);
+                            if sim > best_sim {
+                                best_sim = sim;
+                                best_id = did;
+                                best_tile = mtile;
+                            }
+                        }
+                        let pool_covers = best_sim >= POOL_REUSE_OVERLAP_MIN
+                            || (scored >= 2 && union_cov >= 0.55 && best_sim >= 0.25);
+                        if best_id != 0 && pool_covers {
+                            state.last_hit_grid_idx = best_tile.or(tier2_hit);
+                            return self.attach_surface_to_dict(key, best_id);
+                        }
+                    } else if let Some(state) = self.surfaces.get_mut(&key) {
+                        state.last_probed_pool_gen = self.pool_gen;
+                    }
+                }
+            }
         }
         None
     }
@@ -2818,7 +4257,8 @@ impl ServerBandDictTable {
         }
     }
 
-    /// Registers a synthetic active dictionary directly for lockstep tests.
+    /// Registers a synthetic active dictionary directly for lockstep and
+    /// eviction-policy unit tests.
     #[cfg(test)]
     pub(crate) fn define_synthetic_for_test(
         &mut self,
@@ -2828,15 +4268,31 @@ impl ServerBandDictTable {
         raw_dict: Vec<u8>,
         ops: &mut Vec<BandDictOp>,
     ) -> Result<u32> {
+        self.define_synthetic_with_overlaps_for_test(client, surface, meta, raw_dict, &[], ops)
+    }
+
+    /// Registers a synthetic active dictionary with explicit Facility-Location
+    /// overlap rows (`(existing_dict_id, sim)`) for deterministic eviction tests.
+    #[cfg(test)]
+    pub(crate) fn define_synthetic_with_overlaps_for_test(
+        &mut self,
+        client: ClientId,
+        surface: WlSurfaceId,
+        meta: BandDictMeta,
+        raw_dict: Vec<u8>,
+        cross_overlaps: &[(u32, f32)],
+        ops: &mut Vec<BandDictOp>,
+    ) -> Result<u32> {
         self.drain_pending_retires(ops, 2);
+        self.frame_tick = self.frame_tick.saturating_add(1);
         let key = (client, surface);
         if let Some(old_id) = self.surfaces.get(&key).and_then(|s| s.dict_id)
             && self.retire_entry_now(old_id)
         {
             ops.push(BandDictOp::Retire { dict_id: old_id });
         }
-        if self.active_count >= MAX_SERVER_ACTIVE_BAND_DICTS
-            && let Some(evict_id) = self.select_lru_evict_candidate(key)
+        if self.active_count >= self.max_active_dicts
+            && let Some(evict_id) = self.select_facility_location_evict_candidate(key)
             && self.retire_entry_now(evict_id)
         {
             ops.push(BandDictOp::Retire { dict_id: evict_id });
@@ -2864,13 +4320,59 @@ impl ServerBandDictTable {
                 active: true,
                 l2_refs: 0,
                 last_used_seq: self.use_seq,
-                owner: Some(key),
+                owners: vec![key],
             },
         );
         self.active_count += 1;
+        self.pool_gen = self.pool_gen.saturating_add(1);
+
+        let mut peer_owners = Vec::new();
+        for &(other_id, sim) in cross_overlaps {
+            if let Some(entry) = self.entries.get(&other_id)
+                && entry.active
+            {
+                for &o in &entry.owners {
+                    peer_owners.push((o, sim));
+                }
+            }
+        }
+        for (owner, sim) in peer_owners {
+            if let Some(s) = self.surfaces.get_mut(&owner) {
+                Self::set_overlap(&mut s.overlaps, dict_id, sim);
+            }
+        }
+
+        let frame_tick = self.frame_tick;
+        let pool_gen = self.pool_gen;
         let state = self.surfaces.entry(key).or_default();
+        Self::update_surface_activity(frame_tick, state);
         state.dict_id = Some(dict_id);
+        state.last_probed_pool_gen = pool_gen;
+        Self::set_overlap(&mut state.overlaps, dict_id, 1.0);
+        for &(other_id, sim) in cross_overlaps {
+            Self::set_overlap(&mut state.overlaps, other_id, sim);
+        }
         Ok(dict_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn touch_surface_for_test(&mut self, client: ClientId, surface: WlSurfaceId) {
+        self.frame_tick = self.frame_tick.saturating_add(1);
+        let key = (client, surface);
+        let frame_tick = self.frame_tick;
+        let dict_id = if let Some(state) = self.surfaces.get_mut(&key) {
+            Self::update_surface_activity(frame_tick, state);
+            state.dict_id
+        } else {
+            None
+        };
+        if let Some(dict_id) = dict_id
+            && let Some(entry) = self.entries.get_mut(&dict_id)
+            && entry.active
+        {
+            self.use_seq = self.use_seq.saturating_add(1);
+            entry.last_used_seq = self.use_seq;
+        }
     }
 
     #[inline]

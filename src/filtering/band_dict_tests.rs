@@ -37,6 +37,7 @@ use crate::serialization::framing::EncodedBytes;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::TILE_W;
 use crate::serialization::framing::TileCacheConfig;
+use crate::serialization::framing::TilePayload;
 use crate::serialization::framing::TileRect;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
@@ -578,9 +579,9 @@ fn test_session_cdict_roundtrip_lan_wan_raw_finalized_alpha_xsplit_and_lifecycle
                 // SAFETY: `frames[0]` has exact length `w * h * 4`.
                 let aos = unsafe { BufferPointer::new(&ptr, w * h) };
                 let img = ImagePointer::new(aos, w, h, w);
-                let (dmeta, dkind, raw_dict) =
-                    build_surface_band_dict(img, arch::Tier::detect(), 64 * 1024, finalize)
-                        .expect("synthetic frame must build dict");
+                let built = build_surface_band_dict(img, arch::Tier::detect(), 64 * 1024, finalize)
+                    .expect("synthetic frame must build dict");
+                let (dmeta, dkind, raw_dict) = (built.meta, built.kind, built.raw_dict);
                 if finalize {
                     assert_eq!(dkind, BandDictKind::FullDict);
                 } else {
@@ -632,6 +633,7 @@ fn test_session_cdict_roundtrip_lan_wan_raw_finalized_alpha_xsplit_and_lifecycle
                                     fimg,
                                     rect,
                                     &srv_dict,
+                                    &[],
                                     wan_mode,
                                     st,
                                 )
@@ -641,6 +643,7 @@ fn test_session_cdict_roundtrip_lan_wan_raw_finalized_alpha_xsplit_and_lifecycle
                                     fimg,
                                     rect,
                                     &srv_dict,
+                                    &[],
                                     wan_mode,
                                     st,
                                 )
@@ -1557,8 +1560,14 @@ fn test_async_dict_build_cancel_and_cross_tile_gate_miri_safe() {
     table.record_band_reprow_rent(client, s1, SKI_RENTAL_BUY_BYTES);
     table.record_band_reprow_rent(client, s1, SKI_RENTAL_BUY_BYTES);
     let mut ops = Vec::new();
-    let d0 =
-        table.prepare_surface_dict_for_frame(client, s1, SKI_RENTAL_FAST_BUY_MIN_PIXELS, &mut ops);
+    let d0 = table.prepare_surface_dict_for_frame(
+        client,
+        s1,
+        SKI_RENTAL_FAST_BUY_MIN_PIXELS,
+        Some(timg),
+        arch::Tier::detect(),
+        &mut ops,
+    );
     assert!(d0.is_none());
     assert!(ops.is_empty());
     table.maybe_start_async_dict_build(
@@ -1575,7 +1584,14 @@ fn test_async_dict_build_cancel_and_cross_tile_gate_miri_safe() {
     table.retire_surface(client, s1);
     table.wait_for_pending_dict_build();
     let s2 = WlSurfaceId(11);
-    let _ = table.prepare_surface_dict_for_frame(client, s2, 65_536, &mut ops);
+    let _ = table.prepare_surface_dict_for_frame(
+        client,
+        s2,
+        65_536,
+        Some(timg),
+        arch::Tier::detect(),
+        &mut ops,
+    );
     assert!(
         ops.is_empty(),
         "retired surface's in-flight build must not emit BandDictOp::Define"
@@ -1617,19 +1633,387 @@ fn test_async_dict_build_cancel_and_cross_tile_gate_miri_safe() {
             raw_dict: raw_synth.clone(),
             lan_cdict,
             wire_data: EncodedBytes::Uncompressed(raw_synth),
+            col_hash_set: InkColHashSet::from_hashes(&[0xDEAD_BEEF_u64]),
+            sample_hashes: vec![0xDEAD_BEEF_u64].into_boxed_slice(),
         }),
     });
-    let d_zero = table.prepare_surface_dict_for_frame(client, s2, 0, &mut ops);
+    let d_zero = table.prepare_surface_dict_for_frame(
+        client,
+        s2,
+        0,
+        Some(timg),
+        arch::Tier::detect(),
+        &mut ops,
+    );
     assert!(d_zero.is_none());
     assert!(
         ops.is_empty(),
         "zero-miss L2 cache-hit frame must defer BandDictOp::Define"
     );
-    let d_miss = table.prepare_surface_dict_for_frame(client, s2, 65_536, &mut ops);
-    assert!(d_miss.is_some());
+    // Even though `col_hash_set` does not match `timg`, a freshly installed
+    // dictionary must NOT be detached on the exact frame it emits Define.
+    let d_miss = table.prepare_surface_dict_for_frame(
+        client,
+        s2,
+        TAB_SWITCH_MIN_MISS_PIXELS,
+        Some(timg),
+        arch::Tier::detect(),
+        &mut ops,
+    );
+    assert!(
+        d_miss.is_some(),
+        "freshly installed dict must not detach on its Define frame"
+    );
     assert_eq!(ops.len(), 1);
     table.clear();
     assert_eq!(table.active_count(), 0);
+}
+
+/// Synthesizes a frame with custom font metrics (`row_pitch`, `glyph_h`,
+/// `cell_w`) so dual-font same-background panes have distinct ink-column
+/// signatures.
+fn make_synthetic_font_frame(
+    w: usize,
+    h: usize,
+    bg: [u8; 3],
+    fg: [u8; 3],
+    seed: u32,
+    row_pitch: usize,
+    glyph_h: usize,
+    cell_w: usize,
+) -> Vec<u8> {
+    let mut out = vec![0u8; w * h * 4];
+    let bg_px = [bg[0], bg[1], bg[2], 0xFF];
+    for (y, row) in out.chunks_exact_mut(w * 4).enumerate() {
+        let local_y = y % row_pitch;
+        let (pixels, _) = row.as_chunks_mut::<4>();
+        if local_y < 2 || local_y >= 2 + glyph_h {
+            pixels.fill(bg_px);
+            continue;
+        }
+        let line_idx = (y / row_pitch) as u32;
+        for (x, px) in pixels.iter_mut().enumerate() {
+            let mut rgb = bg;
+            let col_in_cell = x % cell_w;
+            let cell_idx = (x / cell_w) as u32;
+            let glyph_id = (line_idx
+                .wrapping_mul(37)
+                .wrapping_add(cell_idx.wrapping_mul(19))
+                .wrapping_add(seed))
+                % 29;
+            if glyph_id < 24 && col_in_cell >= 1 && col_in_cell + 2 < cell_w {
+                let gy = (local_y - 2) as u32;
+                let gx = (col_in_cell - 1) as u32;
+                let bit = ((glyph_id.wrapping_mul(2246822519) >> ((gy * 5 + gx) & 23)) & 3) != 0
+                    && (gx == 0
+                        || gy == 0
+                        || gy == glyph_h as u32 - 1
+                        || (gx * 3 + gy + glyph_id).is_multiple_of(3));
+                if bit {
+                    let tint_idx = (line_idx.wrapping_mul(11).wrapping_add(cell_idx)) & 63;
+                    let fg_tint = [
+                        fg[0].wrapping_sub(((tint_idx & 7) * 12) as u8),
+                        fg[1].wrapping_sub((((tint_idx >> 3) & 7) * 10) as u8),
+                        fg[2].wrapping_sub((((tint_idx ^ (tint_idx >> 3)) & 7) * 8) as u8),
+                    ];
+                    let shade = match (gx % 3, gy % 2) {
+                        (0, 0) => 168u16,
+                        (0, _) => 192u16,
+                        (1, 0) => 212u16,
+                        (1, _) => 228u16,
+                        (_, 0) => 242u16,
+                        (_, _) => 255u16,
+                    };
+                    let inv = 255 - shade;
+                    rgb = [
+                        ((u16::from(fg_tint[0]) * shade + u16::from(bg[0]) * inv) / 255) as u8,
+                        ((u16::from(fg_tint[1]) * shade + u16::from(bg[1]) * inv) / 255) as u8,
+                        ((u16::from(fg_tint[2]) * shade + u16::from(bg[2]) * inv) / 255) as u8,
+                    ];
+                }
+            }
+            *px = [rgb[0], rgb[1], rgb[2], 0xFF];
+        }
+    }
+    out
+}
+
+#[test]
+fn test_facility_location_evicts_redundant_dict_over_unique_miri_safe() {
+    let mut table = ServerBandDictTable::new();
+    table.set_max_active_dicts(4);
+    let client = ClientId(1);
+    let dark_meta = BandDictMeta {
+        dict_bg: [30, 30, 34],
+        dict_pad_h: 12,
+    };
+    let light_meta = BandDictMeta {
+        dict_bg: [248, 248, 248],
+        dict_pad_h: 14,
+    };
+    let mut ops = Vec::new();
+
+    // Surface 1: unique light theme (`d_unique`).
+    let d_unique = table
+        .define_synthetic_with_overlaps_for_test(
+            client,
+            WlSurfaceId(1),
+            light_meta,
+            vec![0x11; 64],
+            &[],
+            &mut ops,
+        )
+        .unwrap();
+    // Surfaces 2, 3, 4: three heavily overlapping dark IDE tabs (0.85 mutual coverage).
+    let d_dark1 = table
+        .define_synthetic_with_overlaps_for_test(
+            client,
+            WlSurfaceId(2),
+            dark_meta,
+            vec![0x22; 64],
+            &[],
+            &mut ops,
+        )
+        .unwrap();
+    let d_dark2 = table
+        .define_synthetic_with_overlaps_for_test(
+            client,
+            WlSurfaceId(3),
+            dark_meta,
+            vec![0x33; 64],
+            &[(d_dark1, 0.85)],
+            &mut ops,
+        )
+        .unwrap();
+    let d_dark3 = table
+        .define_synthetic_with_overlaps_for_test(
+            client,
+            WlSurfaceId(4),
+            dark_meta,
+            vec![0x44; 64],
+            &[(d_dark1, 0.85), (d_dark2, 0.85)],
+            &mut ops,
+        )
+        .unwrap();
+
+    // Touch the dark tabs so `d_unique` is strictly the oldest (LRU would evict `d_unique`!).
+    table.touch_surface_for_test(client, WlSurfaceId(2));
+    table.touch_surface_for_test(client, WlSurfaceId(3));
+    table.touch_surface_for_test(client, WlSurfaceId(4));
+
+    ops.clear();
+    // Surface 5 arrives with a new distinct theme -> must evict one of the
+    // redundant dark dicts, NOT `d_unique`.
+    let d_new = table
+        .define_synthetic_with_overlaps_for_test(
+            client,
+            WlSurfaceId(5),
+            BandDictMeta {
+                dict_bg: [16, 42, 24],
+                dict_pad_h: 16,
+            },
+            vec![0x55; 64],
+            &[],
+            &mut ops,
+        )
+        .unwrap();
+    assert_eq!(table.active_count(), 4);
+    assert_eq!(
+        table.surface_dict_id(client, WlSurfaceId(1)),
+        Some(d_unique)
+    );
+    assert_eq!(table.surface_dict_id(client, WlSurfaceId(5)), Some(d_new));
+    let retired: Vec<u32> = ops
+        .iter()
+        .filter_map(|op| match op {
+            BandDictOp::Retire { dict_id } => Some(*dict_id),
+            BandDictOp::Define { .. } => None,
+        })
+        .collect();
+    assert_eq!(retired.len(), 1);
+    assert!(
+        [d_dark1, d_dark2, d_dark3].contains(&retired[0]),
+        "Facility-Location must evict a redundant dark dict, got {retired:?} (unique={d_unique})"
+    );
+}
+
+#[test]
+fn test_pool_probe_and_tile_dict_selection_miri_safe() {
+    // Verify `InkColHashSet`, `sample_surface_ink_cols`, `score_sampled_cols_against_pool`,
+    // and `select_best_pool_dict_for_tile` under Stacked + Tree Borrows Miri.
+    // Under Miri, 69x54 (`4*16 + 5` odd-tail AVX-512 width, `3726 >= 2048` SEL_S8
+    // min pixels, 2+ bands for both 18px and 24px pitches) exercises every SIMD
+    // and probing path in ~65s instead of ~3m.
+    let (w, h) = if cfg!(miri) { (69, 54) } else { (512, 512) };
+    let dark_bg = [30, 30, 34];
+    let light_bg = [248, 248, 248];
+    let dark_px = make_synthetic_text_frame(w, h, dark_bg, [220, 220, 215], 1, false, false);
+    let light_px = make_synthetic_text_frame(w, h, light_bg, [24, 24, 30], 11, false, false);
+    let dark_alt_px = make_synthetic_font_frame(w, h, dark_bg, [180, 235, 190], 41, 24, 16, 11);
+
+    let build_one = |px: &[u8], dict_id: u32| -> Arc<ServerBandDict> {
+        let p = px.as_ptr().cast::<Vec4u8>();
+        // SAFETY: `px` has exact length `w * h * 4`.
+        let aos = unsafe { BufferPointer::new(&p, w * h) };
+        let img = ImagePointer::new(aos, w, h, w);
+        let tile = TileRect {
+            x: 0,
+            y: 0,
+            w: w.min(TILE_W) as u32,
+            h: h.min(TILE_H) as u32,
+        };
+        let mut tiles = vec![tile; BAND_DICT_MIN_SEED_TILES];
+        if w > TILE_W && h > TILE_H {
+            tiles = vec![
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 256,
+                    h: 256,
+                },
+                TileRect {
+                    x: 256,
+                    y: 0,
+                    w: 256,
+                    h: 256,
+                },
+                TileRect {
+                    x: 0,
+                    y: 256,
+                    w: 256,
+                    h: 256,
+                },
+                TileRect {
+                    x: 256,
+                    y: 256,
+                    w: 256,
+                    h: 256,
+                },
+            ];
+        }
+        let cap = if cfg!(miri) {
+            32 * 1024
+        } else {
+            BAND_DICT_TARGET_BYTES
+        };
+        let seed_views: Vec<(ImagePointer<'_, Vec4u8>, TileRect, u16)> = tiles
+            .into_iter()
+            .map(|r| (img, r, (r.y / TILE_H as u32) as u16))
+            .collect();
+        let built = build_raw_band_dict_from_views_with(
+            crate::filtering::arch::ScalarKernel,
+            &seed_views,
+            cap,
+            None,
+        )
+        .expect("synthetic frame must build dict");
+        Arc::new(
+            ServerBandDict::new_with_signatures(
+                dict_id,
+                built.meta,
+                BandDictKind::RawContent,
+                built.raw_dict,
+                built.col_hash_set,
+                built.sample_hashes,
+            )
+            .unwrap(),
+        )
+    };
+
+    let d_dark = build_one(&dark_px, 1);
+    let d_light = build_one(&light_px, 2);
+    let d_dark_alt = build_one(&dark_alt_px, 3);
+    assert!(d_dark.has_signatures());
+    assert!(d_dark.coverage_by(&d_dark) > 0.99);
+    assert_eq!(d_dark.coverage_by(&d_light), 0.0);
+
+    let pool = vec![
+        Arc::clone(&d_dark),
+        Arc::clone(&d_light),
+        Arc::clone(&d_dark_alt),
+    ];
+
+    // Helper to compute rep_words via scalar `rows_eq_rgb_fast` and probe tile dict.
+    let probe_tile = |px: &[u8], primary: &ServerBandDict| -> Option<u32> {
+        let tw = w.min(TILE_W);
+        let th = h.min(TILE_H);
+        let rect = TileRect {
+            x: 0,
+            y: 0,
+            w: tw as u32,
+            h: th as u32,
+        };
+        let p = px.as_ptr().cast::<Vec4u8>();
+        // SAFETY: `px` has exact length `w * h * 4`.
+        let aos = unsafe { BufferPointer::new(&p, w * h) };
+        let img = ImagePointer::new(aos, w, h, w);
+        let mut rep_words = [0u64; 4];
+        for ry in 1..th {
+            // SAFETY: `rect` covers `0..tw x 0..th` inside `img`.
+            if unsafe { rows_eq_rgb_fast(img.row_ptr(ry), img.row_ptr(ry - 1), tw) } {
+                rep_words[ry >> 6] |= 1u64 << (ry & 63);
+            }
+        }
+        select_best_pool_dict_for_tile(img, rect, rep_words, primary, &pool)
+            .map(ServerBandDict::dict_id)
+    };
+
+    // Light tile under dark primary -> switches to `d_light`.
+    assert_eq!(probe_tile(&light_px, &d_dark), Some(2));
+    // Same-bg alternate-font tile under dark primary -> switches to `d_dark_alt`.
+    assert_eq!(probe_tile(&dark_alt_px, &d_dark), Some(3));
+    // Matching dark tile under dark primary -> keeps primary (`None`).
+    assert_eq!(probe_tile(&dark_px, &d_dark), None);
+
+    // Surface probe on `light_px` finds high overlap with `d_light`, zero with `d_dark`.
+    let lp = light_px.as_ptr().cast::<Vec4u8>();
+    // SAFETY: `light_px` has exact length `w * h * 4`.
+    let laos = unsafe { BufferPointer::new(&lp, w * h) };
+    let limg = ImagePointer::new(laos, w, h, w);
+    let cols = sample_surface_ink_cols(limg, arch::Tier::detect());
+    assert!(cols.len() >= PROBE_MIN_COLS);
+    let mut scores = [(0u32, 0.0f32, None); MAX_SERVER_ACTIVE_BAND_DICTS];
+    let (n, union_cov) = score_sampled_cols_against_pool(
+        limg,
+        &cols,
+        &[d_dark.as_ref(), d_light.as_ref(), d_dark_alt.as_ref()],
+        &mut scores,
+    );
+    assert_eq!(n, 3);
+    assert!(union_cov >= POOL_REUSE_OVERLAP_MIN);
+    assert!(scores[0].1 < TAB_SWITCH_DRIFT_OVERLAP_MAX);
+    assert!(scores[1].1 >= POOL_REUSE_OVERLAP_MIN);
+
+    // Fast Tier-1 drift sampler confirms `d_light` directly and rejects `d_dark`
+    // (guaranteeing immediate Tier-2 escalation on tab switches).
+    let (fast_cols, hit_tile) = sample_surface_ink_cols_with_mode(
+        limg,
+        arch::Tier::detect(),
+        SurfaceSampleMode::FastAttached { hint: None },
+    );
+    assert!(fast_cols.len() >= FAST_ATTACH_MIN_COLS);
+    assert!(hit_tile.is_some());
+    let _ = score_sampled_cols_against_pool(limg, &fast_cols, &[d_light.as_ref()], &mut scores);
+    assert!(scores[0].1 >= FAST_ATTACH_CONFIRM_OVERLAP_MIN);
+    let _ = score_sampled_cols_against_pool(limg, &fast_cols, &[d_dark.as_ref()], &mut scores);
+    assert!(scores[0].1 < FAST_ATTACH_CONFIRM_OVERLAP_MIN);
+
+    // Unattached Tier-1 pool probe (`FastPool`, `is_sel_s8_text`-gated) also
+    // hits `d_light` directly for fast-accept without requiring Tier-2 scan
+    // (1-tile Miri image caps at 4 cols/tile; 4-tile native image yields 12).
+    let (pool_cols, pool_hit) =
+        sample_surface_ink_cols_with_mode(limg, arch::Tier::detect(), SurfaceSampleMode::FastPool);
+    let min_pool_cols = if cfg!(miri) {
+        4
+    } else {
+        FAST_POOL_DECISIVE_COLS
+    };
+    assert!(pool_cols.len() >= min_pool_cols);
+    assert!(pool_hit.is_some());
+    let _ = score_sampled_cols_against_pool(limg, &pool_cols, &[d_light.as_ref()], &mut scores);
+    assert!(scores[0].1 >= FAST_POOL_ACCEPT_OVERLAP_MIN);
+    let _ = score_sampled_cols_against_pool(limg, &pool_cols, &[d_dark.as_ref()], &mut scores);
+    assert!(scores[0].1 < TAB_SWITCH_DRIFT_OVERLAP_MAX);
 }
 
 #[test]
@@ -1644,10 +2028,20 @@ fn test_dedicated_dict_cctx_stateless_isolation() {
     // SAFETY: `frame_px` has exact length `w * h * 4`.
     let aos = unsafe { BufferPointer::new(&p, w * h) };
     let img = ImagePointer::new(aos, w, h, w);
-    let (meta, kind, raw_dict) =
+    let built =
         build_surface_band_dict(img, arch::Tier::detect(), BAND_DICT_TARGET_BYTES, true).unwrap();
-    let srv_dict = ServerBandDict::new(1, meta, kind, raw_dict.clone()).unwrap();
-    let cli_dict = ClientBandDict::from_wire(meta, kind, &compress_wire_dict(&raw_dict)).unwrap();
+    let srv_dict = ServerBandDict::new_with_signatures(
+        1,
+        built.meta,
+        built.kind,
+        built.raw_dict.clone(),
+        built.col_hash_set,
+        built.sample_hashes,
+    )
+    .unwrap();
+    let cli_dict =
+        ClientBandDict::from_wire(built.meta, built.kind, &compress_wire_dict(&built.raw_dict))
+            .unwrap();
 
     let mut comp = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
     let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
@@ -1841,4 +2235,433 @@ fn test_owned_seed_tiles_contiguous_snapshot_and_cross_row_gate_miri_safe() {
             "320x320 seed tiles must preserve distinct grid_row values"
         );
     }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_cross_surface_pool_reuse_tab_switch_and_dual_pane_end_to_end() {
+    let w = 1024usize;
+    let h = 1024usize;
+    let meta = BufferMetadata {
+        width: w as i32,
+        height: h as i32,
+        stride: (w * 4) as i32,
+        format: BufferFormat::Xrgb8888,
+    };
+
+    let dark_bg = [28, 30, 34];
+    let light_bg = [248, 248, 250];
+    let dark_tab_a1 = make_synthetic_text_frame(w, h, dark_bg, [224, 224, 218], 1, false, false);
+    let dark_tab_a2 = make_synthetic_text_frame(w, h, dark_bg, [224, 224, 218], 17, false, false);
+    let dark_tab_a2_def =
+        make_synthetic_text_frame(w, h, dark_bg, [224, 224, 218], 23, false, false);
+    let dark_sibling = make_synthetic_text_frame(w, h, dark_bg, [224, 224, 218], 33, false, false);
+    let light_tab_b1 = make_synthetic_text_frame(w, h, light_bg, [24, 24, 30], 5, false, false);
+    let light_tab_b2 = make_synthetic_text_frame(w, h, light_bg, [24, 24, 30], 21, false, false);
+    let light_tab_b2_def =
+        make_synthetic_text_frame(w, h, light_bg, [24, 24, 30], 27, false, false);
+    let dark_alt_font = make_synthetic_font_frame(w, h, dark_bg, [180, 235, 195], 51, 24, 16, 11);
+    let dark_alt_font2 = make_synthetic_font_frame(w, h, dark_bg, [180, 235, 195], 67, 24, 16, 11);
+    let dark_alt_font3 = make_synthetic_font_frame(w, h, dark_bg, [180, 235, 195], 71, 24, 16, 11);
+
+    // Dual-pane frames built from fresh uncached seeds so tiles actually encode
+    // through `filter_band_reprow_leaf_dict` instead of hitting L2 cache.
+    let dark_dual_src = make_synthetic_text_frame(w, h, dark_bg, [224, 224, 218], 71, false, false);
+    let dark_dual_src2 =
+        make_synthetic_text_frame(w, h, dark_bg, [224, 224, 218], 83, false, false);
+    let light_dual_src = make_synthetic_text_frame(w, h, light_bg, [24, 24, 30], 73, false, false);
+    let dark_alt_dual_src =
+        make_synthetic_font_frame(w, h, dark_bg, [180, 235, 195], 79, 24, 16, 11);
+    let mut dual_bg_pane = vec![0u8; w * h * 4];
+    let mut dual_font_pane = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let row_off = y * w * 4;
+        let half_b = (w / 2) * 4;
+        dual_bg_pane[row_off..row_off + half_b]
+            .copy_from_slice(&dark_dual_src[row_off..row_off + half_b]);
+        dual_bg_pane[row_off + half_b..row_off + w * 4]
+            .copy_from_slice(&light_dual_src[row_off + half_b..row_off + w * 4]);
+        dual_font_pane[row_off..row_off + half_b]
+            .copy_from_slice(&dark_dual_src2[row_off..row_off + half_b]);
+        dual_font_pane[row_off + half_b..row_off + w * 4]
+            .copy_from_slice(&dark_alt_dual_src[row_off + half_b..row_off + w * 4]);
+    }
+
+    let cfg = TileCacheConfig::new(8 * 1024 * 1024, 1024).unwrap();
+    let mut srv = ServerTileCache::with_config(cfg);
+    let mut cli = ClientTileCache::with_budgets(0, cfg);
+    let mut comp = ShardingCompressor::new(NonZeroUsize::new(2).unwrap(), 1).unwrap();
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
+    let mut canvas = vec![0u8; w * h * 4];
+    let client = ClientId(1);
+
+    let send_full = |px: &[u8],
+                     surf: WlSurfaceId,
+                     shadow: &mut ShadowBuffer,
+                     srv: &mut ServerTileCache,
+                     cli: &mut ClientTileCache,
+                     comp: &mut ShardingCompressor,
+                     decomp: &mut ShardingDecompressor,
+                     dst: &mut [u8]|
+     -> (Vec<BandDictOp>, Vec<u32>) {
+        let mut out_stream = None;
+        let p = px.as_ptr();
+        // SAFETY: `px` outlives `bp`.
+        let bp = unsafe { BufferPointer::new(&p, px.len()) };
+        filter_and_compress_full_streaming(
+            bp,
+            client,
+            surf,
+            meta,
+            CompressionMode::Lossless,
+            Some(shadow),
+            Some(srv),
+            comp,
+            |st| out_stream = Some(st),
+        );
+        let st = out_stream.unwrap();
+        let ops = st.header.dict_ops.clone();
+        let mut tile_dict_ids = Vec::new();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for t in st.tiles.iter() {
+            if let TilePayload::Leaf(LeafPayload::BandRepRow { dict_id, .. }) = &t.payload
+                && *dict_id != 0
+            {
+                tile_dict_ids.push(*dict_id);
+            }
+            tx.send(Ok(t)).unwrap();
+        }
+        drop(tx);
+        let validated = ValidatedTileStream::new(CompressedTileStream {
+            header: st.header,
+            tiles: rx,
+        })
+        .unwrap();
+        decompress_and_unfilter_streaming(validated, decomp, dst, Some(cli)).unwrap();
+        assert_eq!(dst, px);
+        (ops, tile_dict_ids)
+    };
+
+    // 1. Window 1 builds `dict_dark` via 2-stage Ski-Rental + async builder.
+    let mut sh1 = ShadowBuffer::new();
+    let (ops, _) = send_full(
+        &dark_tab_a1,
+        WlSurfaceId(1),
+        &mut sh1,
+        &mut srv,
+        &mut cli,
+        &mut comp,
+        &mut decomp,
+        &mut canvas,
+    );
+    assert!(ops.is_empty());
+    let (ops, _) = send_full(
+        &dark_tab_a2,
+        WlSurfaceId(1),
+        &mut sh1,
+        &mut srv,
+        &mut cli,
+        &mut comp,
+        &mut decomp,
+        &mut canvas,
+    );
+    assert!(ops.is_empty());
+    srv.wait_for_pending_dict_build();
+    let (ops, _) = send_full(
+        &dark_tab_a2_def,
+        WlSurfaceId(1),
+        &mut sh1,
+        &mut srv,
+        &mut cli,
+        &mut comp,
+        &mut decomp,
+        &mut canvas,
+    );
+    assert!(ops.iter().any(|op| matches!(op, BandDictOp::Define { .. })));
+    let dict_dark = srv
+        .band_dicts()
+        .surface_dict_id(client, WlSurfaceId(1))
+        .unwrap();
+
+    // 2. Sibling Window 2 (`22.4`) reuses `dict_dark` immediately on Frame 1 with ZERO Define!
+    let mut sh2 = ShadowBuffer::new();
+    let (ops_sib, sib_ids) = send_full(
+        &dark_sibling,
+        WlSurfaceId(2),
+        &mut sh2,
+        &mut srv,
+        &mut cli,
+        &mut comp,
+        &mut decomp,
+        &mut canvas,
+    );
+    assert!(
+        ops_sib.is_empty(),
+        "sibling window must reuse pooled dict without Define, got {ops_sib:?}"
+    );
+    assert_eq!(
+        srv.band_dicts().surface_dict_id(client, WlSurfaceId(2)),
+        Some(dict_dark)
+    );
+    assert!(sib_ids.iter().all(|&id| id == dict_dark) && !sib_ids.is_empty());
+
+    // Closing Window 2 must NOT retire `dict_dark` while Window 1 still owns it.
+    srv.retire_surface_band_dict(client, WlSurfaceId(2));
+
+    // 3. Single-surface Tab A -> Tab B -> Tab A (`22.4`) on Window 1.
+    let (ops_b1, _) = send_full(
+        &light_tab_b1,
+        WlSurfaceId(1),
+        &mut sh1,
+        &mut srv,
+        &mut cli,
+        &mut comp,
+        &mut decomp,
+        &mut canvas,
+    );
+    // `dict_dark` stays active in pool (not retired!), Window 1 detached onto Ski-Rental Frame 1.
+    assert!(ops_b1.is_empty());
+    assert_eq!(srv.band_dicts().active_count(), 1);
+    assert_eq!(
+        srv.band_dicts().surface_dict_id(client, WlSurfaceId(1)),
+        None
+    );
+
+    let (ops_b2, _) = send_full(
+        &light_tab_b2,
+        WlSurfaceId(1),
+        &mut sh1,
+        &mut srv,
+        &mut cli,
+        &mut comp,
+        &mut decomp,
+        &mut canvas,
+    );
+    assert!(ops_b2.is_empty());
+    srv.wait_for_pending_dict_build();
+    let (ops_b3, _) = send_full(
+        &light_tab_b2_def,
+        WlSurfaceId(1),
+        &mut sh1,
+        &mut srv,
+        &mut cli,
+        &mut comp,
+        &mut decomp,
+        &mut canvas,
+    );
+    assert!(
+        ops_b3
+            .iter()
+            .any(|op| matches!(op, BandDictOp::Define { .. }))
+    );
+    let dict_light = srv
+        .band_dicts()
+        .surface_dict_id(client, WlSurfaceId(1))
+        .unwrap();
+    assert_ne!(dict_light, dict_dark);
+    assert_eq!(srv.band_dicts().active_count(), 2);
+
+    // Switch Window 1 back to an uncached Tab A frame: instant zero-Define reattach to `dict_dark`!
+    let dark_tab_a3 = make_synthetic_text_frame(w, h, dark_bg, [224, 224, 218], 49, false, false);
+    let (ops_back_a, back_a_ids) = send_full(
+        &dark_tab_a3,
+        WlSurfaceId(1),
+        &mut sh1,
+        &mut srv,
+        &mut cli,
+        &mut comp,
+        &mut decomp,
+        &mut canvas,
+    );
+    assert!(
+        ops_back_a.is_empty(),
+        "Tab A return must not rebuild dict: {ops_back_a:?}"
+    );
+    assert_eq!(
+        srv.band_dicts().surface_dict_id(client, WlSurfaceId(1)),
+        Some(dict_dark)
+    );
+    assert!(!back_a_ids.is_empty() && back_a_ids.iter().all(|&id| id == dict_dark));
+
+    // Switch Window 1 back to an uncached Tab B frame: instant zero-Define reattach to `dict_light`!
+    let light_tab_b3 = make_synthetic_text_frame(w, h, light_bg, [24, 24, 30], 53, false, false);
+    let (ops_back_b, back_b_ids) = send_full(
+        &light_tab_b3,
+        WlSurfaceId(1),
+        &mut sh1,
+        &mut srv,
+        &mut cli,
+        &mut comp,
+        &mut decomp,
+        &mut canvas,
+    );
+    assert!(
+        ops_back_b.is_empty(),
+        "Tab B return must not rebuild dict: {ops_back_b:?}"
+    );
+    assert_eq!(
+        srv.band_dicts().surface_dict_id(client, WlSurfaceId(1)),
+        Some(dict_light)
+    );
+    assert!(!back_b_ids.is_empty() && back_b_ids.iter().all(|&id| id == dict_light));
+
+    // 4. Build a third dict (`dark_alt_font`, same dark bg, different font) on Window 3.
+    let mut sh3 = ShadowBuffer::new();
+    let _ = send_full(
+        &dark_alt_font,
+        WlSurfaceId(3),
+        &mut sh3,
+        &mut srv,
+        &mut cli,
+        &mut comp,
+        &mut decomp,
+        &mut canvas,
+    );
+    let (ops_alt_trigger, _) = send_full(
+        &dark_alt_font2,
+        WlSurfaceId(3),
+        &mut sh3,
+        &mut srv,
+        &mut cli,
+        &mut comp,
+        &mut decomp,
+        &mut canvas,
+    );
+    assert!(ops_alt_trigger.is_empty());
+    srv.wait_for_pending_dict_build();
+    let (ops_alt, _) = send_full(
+        &dark_alt_font3,
+        WlSurfaceId(3),
+        &mut sh3,
+        &mut srv,
+        &mut cli,
+        &mut comp,
+        &mut decomp,
+        &mut canvas,
+    );
+    assert!(
+        ops_alt
+            .iter()
+            .any(|op| matches!(op, BandDictOp::Define { .. }))
+    );
+    let dict_dark_alt = srv
+        .band_dicts()
+        .surface_dict_id(client, WlSurfaceId(3))
+        .unwrap();
+    assert_eq!(srv.band_dicts().active_count(), 3);
+
+    // 5. Dual-bg pane (`25.4`): tiles on left use `dict_dark`, tiles on right use `dict_light`!
+    let mut sh4 = ShadowBuffer::new();
+    let (ops_dual_bg, dual_bg_ids) = send_full(
+        &dual_bg_pane,
+        WlSurfaceId(4),
+        &mut sh4,
+        &mut srv,
+        &mut cli,
+        &mut comp,
+        &mut decomp,
+        &mut canvas,
+    );
+    assert!(ops_dual_bg.is_empty());
+    assert!(
+        dual_bg_ids.contains(&dict_dark) && dual_bg_ids.contains(&dict_light),
+        "expected both dict_dark ({dict_dark}) and dict_light ({dict_light}) in dual-bg frame, got {dual_bg_ids:?}"
+    );
+
+    // 6. Same-bg dual-font pane (`25.4`): tiles on left use `dict_dark`, tiles on right use `dict_dark_alt`!
+    let mut sh5 = ShadowBuffer::new();
+    let (ops_dual_font, dual_font_ids) = send_full(
+        &dual_font_pane,
+        WlSurfaceId(5),
+        &mut sh5,
+        &mut srv,
+        &mut cli,
+        &mut comp,
+        &mut decomp,
+        &mut canvas,
+    );
+    assert!(ops_dual_font.is_empty());
+    assert!(
+        dual_font_ids.contains(&dict_dark) && dual_font_ids.contains(&dict_dark_alt),
+        "expected both dict_dark ({dict_dark}) and dict_dark_alt ({dict_dark_alt}) in same-bg dual-font frame, got {dual_font_ids:?}"
+    );
+
+    // Verify exact server/client L2 refcount lockstep across all 3 active dicts!
+    assert_eq!(
+        srv.band_dicts().active_count(),
+        cli.band_dicts().active_count()
+    );
+    assert_eq!(srv.band_dicts().live_count(), cli.band_dicts().live_count());
+    for id in [dict_dark, dict_light, dict_dark_alt] {
+        assert_eq!(
+            srv.band_dicts().l2_refcount(id),
+            cli.band_dicts().l2_refcount(id),
+            "L2 refcount mismatch for dict_id={id}"
+        );
+    }
+}
+
+#[test]
+fn test_fast_pool_stratification_and_pending_build_probe_skip_miri_safe() {
+    // Native runs 1024x512 (4x2 grid of 256x256 tiles). Under Miri, use 325x64
+    // (256x64 full tile 0 + 69x64 odd-tail tile 1, `69 = 4*16 + 5` AVX-512 tail,
+    // `stride = 325 > 256`), synthesizing tile 0 directly as light and tile 1 as
+    // dark in a single buffer to avoid allocating two full frames and 256
+    // per-row slice copies under Tree Borrows.
+    let (w, h) = if cfg!(miri) {
+        (325usize, 64usize)
+    } else {
+        (1024usize, 512usize)
+    };
+    let mixed_px = if cfg!(miri) {
+        let mut buf =
+            make_synthetic_text_frame(w, h, [28, 30, 34], [224, 224, 218], 13, false, false);
+        let tile0_w = TILE_W.min(w);
+        let light_tile =
+            make_synthetic_text_frame(tile0_w, h, [246, 246, 244], [22, 24, 28], 17, false, false);
+        for (dst_row, src_row) in buf
+            .chunks_exact_mut(w * 4)
+            .zip(light_tile.chunks_exact(tile0_w * 4))
+        {
+            dst_row[..tile0_w * 4].copy_from_slice(src_row);
+        }
+        buf
+    } else {
+        let mut buf =
+            make_synthetic_text_frame(w, h, [28, 30, 34], [224, 224, 218], 13, false, false);
+        let light_px =
+            make_synthetic_text_frame(w, h, [246, 246, 244], [22, 24, 28], 17, false, false);
+        for (dst_row, src_row) in buf
+            .chunks_exact_mut(w * 4)
+            .take(256.min(h))
+            .zip(light_px.chunks_exact(w * 4))
+        {
+            dst_row[..256 * 4].copy_from_slice(&src_row[..256 * 4]);
+        }
+        buf
+    };
+    let mp = mixed_px.as_ptr().cast::<Vec4u8>();
+    // SAFETY: `mixed_px` has exact length `w * h * 4`.
+    let maos = unsafe { BufferPointer::new(&mp, w * h) };
+    let mimg = ImagePointer::new(maos, w, h, w);
+
+    let (cols, first_hit) =
+        sample_surface_ink_cols_with_mode(mimg, arch::Tier::detect(), SurfaceSampleMode::FastPool);
+    assert!(first_hit.is_some());
+    assert!(cols.len() >= 6);
+    // Verify per-tile stratification: no single 256x256 tile contributes > 4 columns.
+    let mut per_tile_counts = std::collections::HashMap::<(u32, u32), usize>::new();
+    for c in &cols {
+        *per_tile_counts
+            .entry((c.abs_x / TILE_W as u32, c.abs_y0 / TILE_H as u32))
+            .or_insert(0) += 1;
+    }
+    assert!(
+        per_tile_counts.values().all(|&cnt| cnt <= 4),
+        "FastPool must cap sampled columns at 4 per tile, got {per_tile_counts:?}"
+    );
+    assert!(
+        per_tile_counts.len() >= 2,
+        "FastPool must stratify across multiple tiles, got {per_tile_counts:?}"
+    );
 }

@@ -21,7 +21,6 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::slice;
-use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
@@ -37,7 +36,7 @@ use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
 use crate::filtering::arch::UnsafeWithRowKernel;
-use crate::filtering::band_dict::ServerBandDict;
+use crate::filtering::band_dict::PreparedBandDicts;
 use crate::filtering::prefetch;
 use crate::filtering::scroll;
 use crate::filtering::scroll::FrameHints;
@@ -4023,7 +4022,7 @@ pub struct PreparedFrame {
     pub(super) metadata: BufferMetadata,
     pub(super) mode: CompressionMode,
     pub(super) optimize_jpeg_coding: bool,
-    pub(super) band_dict: Option<Arc<ServerBandDict>>,
+    pub(super) band_dict: Option<PreparedBandDicts>,
     pub(super) band_dict_wan: bool,
     pub(super) miss_pixels: u64,
     pub(super) total_pixels: usize,
@@ -4535,10 +4534,17 @@ pub fn finalize_incremental_frame(
     };
     let mut dict_ops: Vec<BandDictOp> = Vec::new();
     let band_dict = if let Some(cache) = tile_cache {
+        let byte_len = snapshot.total_pixels * 4;
+        let stride_px = snapshot.metadata.stride as usize / 4;
+        let shadow_aos =
+            BufferPointer::from_slice(&shadow.raw_pixels()[..byte_len]).cast::<Vec4u8>();
+        let shadow_img = ImagePointer::new(shadow_aos, width, height, stride_px);
         cache.band_dicts_mut().prepare_surface_dict_for_frame(
             client,
             surface,
             miss_pixels,
+            Some(shadow_img),
+            snapshot.tier,
             &mut dict_ops,
         )
     } else {
@@ -4912,11 +4918,21 @@ pub fn finalize_full_frame(
     };
     let mut dict_ops: Vec<BandDictOp> = Vec::new();
     let band_dict = if let Some(cache) = tile_cache {
-        let _ = shadow;
+        let shadow_img = shadow.map(|s| {
+            let byte_len = snapshot.total_pixels * 4;
+            let width = snapshot.metadata.width as usize;
+            let height = snapshot.metadata.height as usize;
+            let stride_px = snapshot.metadata.stride as usize / 4;
+            let shadow_aos =
+                BufferPointer::from_slice(&s.raw_pixels()[..byte_len]).cast::<Vec4u8>();
+            ImagePointer::new(shadow_aos, width, height, stride_px)
+        });
         cache.band_dicts_mut().prepare_surface_dict_for_frame(
             client,
             surface,
             miss_pixels,
+            shadow_img,
+            snapshot.tier,
             &mut dict_ops,
         )
     } else {
@@ -5107,10 +5123,15 @@ pub fn prepare_shadow_refresh_frame(
     };
     let mut dict_ops: Vec<BandDictOp> = Vec::new();
     let band_dict = if let Some(cache) = tile_cache {
+        let shadow_aos =
+            BufferPointer::from_slice(&shadow.raw_pixels()[..byte_len]).cast::<Vec4u8>();
+        let shadow_img = ImagePointer::new(shadow_aos, width as usize, height as usize, stride_px);
         cache.band_dicts_mut().prepare_surface_dict_for_frame(
             client,
             surface,
             miss_pixels,
+            Some(shadow_img),
+            tier,
             &mut dict_ops,
         )
     } else {
