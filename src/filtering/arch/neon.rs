@@ -84,11 +84,14 @@ use std::arch::aarch64::vreinterpretq_u8_u16;
 use std::arch::aarch64::vreinterpretq_u8_u32;
 use std::arch::aarch64::vreinterpretq_u16_u8;
 use std::arch::aarch64::vreinterpretq_u32_u8;
+use std::arch::aarch64::vreinterpretq_u32_u64;
+use std::arch::aarch64::vreinterpretq_u64_u32;
 use std::arch::aarch64::vshlq_n_u8;
 use std::arch::aarch64::vshr_n_u8;
 use std::arch::aarch64::vshrq_n_u8;
 use std::arch::aarch64::vst1_u8;
 use std::arch::aarch64::vst1q_u8;
+use std::arch::aarch64::vst1q_u32;
 use std::arch::aarch64::vst3_u8;
 use std::arch::aarch64::vst3q_u8;
 use std::arch::aarch64::vst4_u8;
@@ -96,6 +99,10 @@ use std::arch::aarch64::vst4q_u8;
 use std::arch::aarch64::vsub_u8;
 use std::arch::aarch64::vsubq_u8;
 use std::arch::aarch64::vsubq_u32;
+use std::arch::aarch64::vtrn1q_u32;
+use std::arch::aarch64::vtrn1q_u64;
+use std::arch::aarch64::vtrn2q_u32;
+use std::arch::aarch64::vtrn2q_u64;
 use std::arch::aarch64::vtstq_u8;
 use std::arch::aarch64::vtstq_u32;
 use std::arch::aarch64::vuzp1q_u32;
@@ -113,9 +120,17 @@ use super::simd_bytes;
 use super::simd_bytes::NeonBytes;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::AosKernel;
+use crate::filtering::BandRepRowKernel;
 use crate::filtering::PaletteKernel;
 use crate::filtering::ROW_COST_CAP;
 use crate::filtering::RowDiffKernel;
+use crate::filtering::band_reprow::SEL_S8_SHARP_MIN_DELTA;
+use crate::filtering::band_reprow::SEL_S8_SMALL_MAX_DELTA;
+use crate::filtering::band_reprow::SelS8RowCounts;
+use crate::filtering::band_reprow::decode_sc_band_subtmpl_tail_cold;
+use crate::filtering::band_reprow::encode_sc_band_subtmpl_tail_cold;
+use crate::filtering::band_reprow::rows_eq_rgb_scalar;
+use crate::filtering::band_reprow::scan_sel_s8_row_pair_scalar;
 use crate::filtering::capped_sad_byte;
 use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
 use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
@@ -1283,6 +1298,526 @@ impl PaletteKernel for Kernel {
 
             (smooth, sharp, runs)
         }
+    }
+}
+
+#[inline(always)]
+unsafe fn transpose4x4_u32_neon(r: &mut [uint32x4_t; 4]) {
+    // SAFETY: NEON is mandatory on AArch64.
+    unsafe {
+        let t0 = vtrn1q_u32(r[0], r[1]);
+        let t1 = vtrn2q_u32(r[0], r[1]);
+        let t2 = vtrn1q_u32(r[2], r[3]);
+        let t3 = vtrn2q_u32(r[2], r[3]);
+        r[0] = vreinterpretq_u32_u64(vtrn1q_u64(
+            vreinterpretq_u64_u32(t0),
+            vreinterpretq_u64_u32(t2),
+        ));
+        r[1] = vreinterpretq_u32_u64(vtrn1q_u64(
+            vreinterpretq_u64_u32(t1),
+            vreinterpretq_u64_u32(t3),
+        ));
+        r[2] = vreinterpretq_u32_u64(vtrn2q_u64(
+            vreinterpretq_u64_u32(t0),
+            vreinterpretq_u64_u32(t2),
+        ));
+        r[3] = vreinterpretq_u32_u64(vtrn2q_u64(
+            vreinterpretq_u64_u32(t1),
+            vreinterpretq_u64_u32(t3),
+        ));
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn load_16_tail_neon(src: &[u8], off: usize, rem_b: usize) -> uint8x16_t {
+    let mut tmp = [0u8; 16];
+    tmp[..rem_b].copy_from_slice(&src[off..off + rem_b]);
+    // SAFETY: NEON is mandatory on AArch64 and `tmp` has 16 initialized bytes.
+    unsafe { vld1q_u8(tmp.as_ptr()) }
+}
+
+#[inline]
+unsafe fn copy_col_bytes_neon(src: *const u8, dst: *mut u8, len: usize) {
+    // Loop-free overlapping stores keep LLVM's loop-idiom pass from turning
+    // short (`3..=144` B) column copies into `memcpy` calls.
+    // SAFETY: NEON is mandatory on AArch64; caller guarantees `src` is readable
+    // and `dst` is writable for `len <= 144` bytes.
+    unsafe {
+        if len >= 16 {
+            vst1q_u8(dst, vld1q_u8(src));
+            if len > 32 {
+                vst1q_u8(dst.add(16), vld1q_u8(src.add(16)));
+                if len > 48 {
+                    vst1q_u8(dst.add(32), vld1q_u8(src.add(32)));
+                    if len > 64 {
+                        vst1q_u8(dst.add(48), vld1q_u8(src.add(48)));
+                        if len > 80 {
+                            vst1q_u8(dst.add(64), vld1q_u8(src.add(64)));
+                            if len > 96 {
+                                vst1q_u8(dst.add(80), vld1q_u8(src.add(80)));
+                                if len > 112 {
+                                    vst1q_u8(dst.add(96), vld1q_u8(src.add(96)));
+                                    if len > 128 {
+                                        vst1q_u8(dst.add(112), vld1q_u8(src.add(112)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if len > 16 {
+                let tail = len - 16;
+                vst1q_u8(dst.add(tail), vld1q_u8(src.add(tail)));
+            }
+            return;
+        }
+        if len >= 8 {
+            dst.cast::<u64>()
+                .write_unaligned(src.cast::<u64>().read_unaligned());
+            let tail = len - 8;
+            dst.add(tail)
+                .cast::<u64>()
+                .write_unaligned(src.add(tail).cast::<u64>().read_unaligned());
+            return;
+        }
+        if len >= 4 {
+            dst.cast::<u32>()
+                .write_unaligned(src.cast::<u32>().read_unaligned());
+            let tail = len - 4;
+            dst.add(tail)
+                .cast::<u32>()
+                .write_unaligned(src.add(tail).cast::<u32>().read_unaligned());
+            return;
+        }
+        if len >= 2 {
+            dst.cast::<u16>()
+                .write_unaligned(src.cast::<u16>().read_unaligned());
+            dst.add(len - 1).write(src.add(len - 1).read());
+        } else if len == 1 {
+            dst.write(src.read());
+        }
+    }
+}
+
+#[inline]
+unsafe fn zero_pad_col_neon(col_ptr: *mut u8, start: usize, col_b: usize, zero_u8: uint8x16_t) {
+    // SAFETY: NEON is mandatory on AArch64; caller guarantees `col_ptr` is
+    // writable for 160 bytes and `start < col_b <= 144`.
+    unsafe {
+        vst1q_u8(col_ptr.add(start), zero_u8);
+        if start + 16 < col_b {
+            vst1q_u8(col_ptr.add(start + 16), zero_u8);
+            if start + 32 < col_b {
+                vst1q_u8(col_ptr.add(start + 32), zero_u8);
+                if start + 48 < col_b {
+                    vst1q_u8(col_ptr.add(start + 48), zero_u8);
+                    if start + 64 < col_b {
+                        vst1q_u8(col_ptr.add(start + 64), zero_u8);
+                        if start + 80 < col_b {
+                            vst1q_u8(col_ptr.add(start + 80), zero_u8);
+                            if start + 96 < col_b {
+                                vst1q_u8(col_ptr.add(start + 96), zero_u8);
+                                if start + 112 < col_b {
+                                    vst1q_u8(col_ptr.add(start + 112), zero_u8);
+                                    if start + 128 < col_b {
+                                        vst1q_u8(col_ptr.add(start + 128), zero_u8);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[repr(align(16))]
+struct ColBuf4 {
+    _data: [[u8; 160]; 4],
+}
+
+#[repr(align(16))]
+struct ColBgra4 {
+    _data: [[u32; 48]; 4],
+}
+
+impl BandRepRowKernel for Kernel {
+    #[inline(always)]
+    unsafe fn scan_sel_s8_row_pair(
+        self,
+        r0: *const Vec4u8,
+        r1: *const Vec4u8,
+        tw: usize,
+    ) -> SelS8RowCounts {
+        if tw < 5 {
+            // SAFETY: Caller guarantees `r0` and `r1` are valid for `tw >= 2` reads.
+            return unsafe { scan_sel_s8_row_pair_scalar(r0, r1, tw) };
+        }
+        // SAFETY: NEON is mandatory on AArch64; `tw >= 5` guarantees every
+        // 4-pixel (`16 B`) load stays strictly inside `[0..tw)`.
+        unsafe {
+            let mask_rgb = vreinterpretq_u8_u32(vdupq_n_u32(0x00FF_FFFF));
+            let v_s8 = vdupq_n_u8(SEL_S8_SMALL_MAX_DELTA);
+            let v_sh24_m1 = vdupq_n_u8(SEL_S8_SHARP_MIN_DELTA - 1);
+            let lane_bits = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+
+            let mut h_zero_acc = vdupq_n_u32(0);
+            let mut h_le8_acc = vdupq_n_u32(0);
+            let mut h_lt24_acc = vdupq_n_u32(0);
+            let mut x = 1usize;
+            while x + 4 <= tw {
+                let a = vld1q_u8(r0.add(x - 1).cast::<u8>());
+                let b = vld1q_u8(r0.add(x).cast::<u8>());
+                let diff = vandq_u8(vabdq_u8(a, b), mask_rgb);
+                h_zero_acc = vsubq_u32(h_zero_acc, vceqzq_u32(vreinterpretq_u32_u8(diff)));
+                h_le8_acc = vsubq_u32(
+                    h_le8_acc,
+                    vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_s8))),
+                );
+                h_lt24_acc = vsubq_u32(
+                    h_lt24_acc,
+                    vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_sh24_m1))),
+                );
+                x += 4;
+            }
+            let mut h_zero = vaddvq_u32(h_zero_acc) as usize;
+            let mut h_le8 = vaddvq_u32(h_le8_acc) as usize;
+            let mut h_lt24 = vaddvq_u32(h_lt24_acc) as usize;
+            if x < tw {
+                let shift = 4 - (tw - x);
+                let a = vld1q_u8(r0.add(tw - 5).cast::<u8>());
+                let b = vld1q_u8(r0.add(tw - 4).cast::<u8>());
+                let diff = vandq_u8(vabdq_u8(a, b), mask_rgb);
+                let m_z = vaddvq_u32(vandq_u32(vceqzq_u32(vreinterpretq_u32_u8(diff)), lane_bits))
+                    >> shift;
+                let m_le8 = vaddvq_u32(vandq_u32(
+                    vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_s8))),
+                    lane_bits,
+                )) >> shift;
+                let m_lt24 = vaddvq_u32(vandq_u32(
+                    vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_sh24_m1))),
+                    lane_bits,
+                )) >> shift;
+                h_zero += m_z.count_ones() as usize;
+                h_le8 += m_le8.count_ones() as usize;
+                h_lt24 += m_lt24.count_ones() as usize;
+            }
+
+            let mut v_zero_acc = vdupq_n_u32(0);
+            let mut v_le8_acc = vdupq_n_u32(0);
+            let mut vx = 0usize;
+            while vx + 4 <= tw {
+                let a = vld1q_u8(r0.add(vx).cast::<u8>());
+                let b = vld1q_u8(r1.add(vx).cast::<u8>());
+                let diff = vandq_u8(vabdq_u8(a, b), mask_rgb);
+                v_zero_acc = vsubq_u32(v_zero_acc, vceqzq_u32(vreinterpretq_u32_u8(diff)));
+                v_le8_acc = vsubq_u32(
+                    v_le8_acc,
+                    vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_s8))),
+                );
+                vx += 4;
+            }
+            let mut v_zero = vaddvq_u32(v_zero_acc) as usize;
+            let mut v_le8 = vaddvq_u32(v_le8_acc) as usize;
+            if vx < tw {
+                let shift = 4 - (tw - vx);
+                let a = vld1q_u8(r0.add(tw - 4).cast::<u8>());
+                let b = vld1q_u8(r1.add(tw - 4).cast::<u8>());
+                let diff = vandq_u8(vabdq_u8(a, b), mask_rgb);
+                let m_z = vaddvq_u32(vandq_u32(vceqzq_u32(vreinterpretq_u32_u8(diff)), lane_bits))
+                    >> shift;
+                let m_le8 = vaddvq_u32(vandq_u32(
+                    vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_s8))),
+                    lane_bits,
+                )) >> shift;
+                v_zero += m_z.count_ones() as usize;
+                v_le8 += m_le8.count_ones() as usize;
+            }
+
+            SelS8RowCounts {
+                h_nf: (tw - 1) - h_zero,
+                h_s8: h_le8 - h_zero,
+                h_sh24: (tw - 1) - h_lt24,
+                v_nf: tw - v_zero,
+                v_s8: v_le8 - v_zero,
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn rows_eq_rgb(self, a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> bool {
+        let mut x = 0usize;
+        // SAFETY: NEON is mandatory on AArch64; caller guarantees `a`/`b` valid for `tw` reads.
+        unsafe {
+            let mask_rgb = vdupq_n_u32(0x00FF_FFFF);
+            while x + 4 <= tw {
+                let va = vld1q_u32(a.add(x).cast::<u32>());
+                let vb = vld1q_u32(b.add(x).cast::<u32>());
+                if vmaxvq_u32(vandq_u32(veorq_u32(va, vb), mask_rgb)) != 0 {
+                    return false;
+                }
+                x += 4;
+            }
+            if x < tw {
+                return rows_eq_rgb_scalar(a.add(x), b.add(x), tw - x);
+            }
+        }
+        true
+    }
+
+    #[inline(always)]
+    unsafe fn encode_sc_band_subtmpl(
+        self,
+        src_base: *const Vec4u8,
+        stride_px: usize,
+        tw: usize,
+        bh: usize,
+        pad_h: usize,
+        tmpl_row: Option<*const Vec4u8>,
+        solid_rgb: [u8; 3],
+        mask_out: &mut [u8],
+        dst: &mut [u8],
+    ) -> usize {
+        assert!(bh >= 1 && bh <= pad_h && pad_h <= 48);
+        let col_b = pad_h * 3;
+        let mut out_pos = 0usize;
+        let mut xb = 0usize;
+
+        // SAFETY: NEON is mandatory on AArch64; caller upholds all preconditions.
+        unsafe {
+            let mask_rgb = vdupq_n_u32(0x00FF_FFFF);
+            let zero = vdupq_n_u32(0);
+            let zero_u8 = vdupq_n_u8(0);
+            let lane_bits = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+            let shuf_g = vld1q_u8(
+                [
+                    1u8, 0xFF, 1, 0xFF, 5, 0xFF, 5, 0xFF, 9, 0xFF, 9, 0xFF, 13, 0xFF, 13, 0xFF,
+                ]
+                .as_ptr(),
+            );
+            let shuf_pack = vld1q_u8(
+                [
+                    0u8, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0xFF, 0xFF, 0xFF, 0xFF,
+                ]
+                .as_ptr(),
+            );
+            let solid_bgrx = u32::from_le_bytes([solid_rgb[0], solid_rgb[1], solid_rgb[2], 0xFF]);
+            let vsolid = vdupq_n_u32(solid_bgrx);
+            let mut col4 = MaybeUninit::<ColBuf4>::uninit();
+            let col4_base = col4.as_mut_ptr().cast::<u8>();
+            let dst_ptr = dst.as_mut_ptr();
+
+            while xb + 4 <= tw {
+                let vref = match tmpl_row {
+                    Some(tp) => vld1q_u32(tp.add(xb).cast::<u32>()),
+                    None => vsolid,
+                };
+                let mut acc = zero;
+                for k in 0..bh {
+                    let v = vld1q_u32(src_base.add(k * stride_px + xb).cast::<u32>());
+                    acc = vorrq_u32(acc, veorq_u32(v, vref));
+                }
+                let acc_rgb = vandq_u32(acc, mask_rgb);
+                let blank4 = vaddvq_u32(vandq_u32(vceqzq_u32(acc_rgb), lane_bits)) as u8;
+                if (xb & 4) == 0 {
+                    mask_out[xb >> 3] = blank4;
+                } else {
+                    mask_out[xb >> 3] |= blank4 << 4;
+                }
+                let act_m = (!u32::from(blank4)) & 0xF;
+                if act_m == 0 {
+                    xb += 4;
+                    continue;
+                }
+
+                let vref_b = vreinterpretq_u8_u32(vref);
+                let vref_sg = vsubq_u8(vref_b, vqtbl1q_u8(vref_b, shuf_g));
+                let mut sgt = [0u32; 4];
+                vst1q_u32(sgt.as_mut_ptr(), vreinterpretq_u32_u8(vref_sg));
+
+                let mut y = 0usize;
+                while y < bh {
+                    let mut r = [zero; 4];
+                    let yp = src_base.add(y * stride_px + xb);
+                    let lim = (bh - y).min(4);
+                    for (k, slot) in r.iter_mut().enumerate().take(lim) {
+                        *slot = vld1q_u32(yp.add(k * stride_px).cast::<u32>());
+                    }
+                    transpose4x4_u32_neon(&mut r);
+                    let mut m = act_m;
+                    let yoff = y * 3;
+                    while m != 0 {
+                        let c = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let vs = vreinterpretq_u8_u32(vdupq_n_u32(sgt[c] & 0x00FF_FFFF));
+                        let rb = vreinterpretq_u8_u32(r[c]);
+                        let sg = vsubq_u8(vsubq_u8(rb, vqtbl1q_u8(rb, shuf_g)), vs);
+                        let pk = vqtbl1q_u8(sg, shuf_pack);
+                        vst1q_u8(col4_base.add(c * 160 + yoff), pk);
+                    }
+                    y += 4;
+                }
+
+                let mut m = act_m;
+                let pad_start = bh * 3;
+                while m != 0 {
+                    let c = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let col_ptr = col4_base.add(c * 160);
+                    if pad_h > bh {
+                        zero_pad_col_neon(col_ptr, pad_start, col_b, zero_u8);
+                    }
+                    copy_col_bytes_neon(col_ptr, dst_ptr.add(out_pos), col_b);
+                    out_pos += col_b;
+                }
+                xb += 4;
+            }
+
+            if xb < tw {
+                out_pos += encode_sc_band_subtmpl_tail_cold(
+                    src_base,
+                    stride_px,
+                    tw,
+                    bh,
+                    pad_h,
+                    tmpl_row,
+                    solid_rgb,
+                    xb,
+                    mask_out,
+                    &mut dst[out_pos..],
+                );
+            }
+        }
+
+        out_pos
+    }
+
+    #[inline(always)]
+    unsafe fn decode_sc_band_subtmpl(
+        self,
+        src: &[u8],
+        mask_in: &[u8],
+        dst_base: *mut MaybeUninit<Vec4u8>,
+        stride_px: usize,
+        tw: usize,
+        bh: usize,
+        pad_h: usize,
+        tmpl_row: Option<*const Vec4u8>,
+        solid_rgb: [u8; 3],
+    ) -> usize {
+        let col_b = pad_h * 3;
+        let mut in_pos = 0usize;
+        let mut xb = 0usize;
+
+        // SAFETY: NEON is mandatory on AArch64; caller upholds all preconditions.
+        unsafe {
+            let shuf_unpk = vld1q_u8(
+                [
+                    0u8, 1, 2, 0xFF, 3, 4, 5, 0xFF, 6, 7, 8, 0xFF, 9, 10, 11, 0xFF,
+                ]
+                .as_ptr(),
+            );
+            let shuf_g = vld1q_u8(
+                [
+                    1u8, 0xFF, 1, 0xFF, 5, 0xFF, 5, 0xFF, 9, 0xFF, 9, 0xFF, 13, 0xFF, 13, 0xFF,
+                ]
+                .as_ptr(),
+            );
+            let am = vdupq_n_u32(0xFF00_0000);
+            let solid_bgrx = u32::from_le_bytes([solid_rgb[0], solid_rgb[1], solid_rgb[2], 0xFF]);
+            let vsolid = vdupq_n_u32(solid_bgrx);
+            let mut col_bgra = MaybeUninit::<ColBgra4>::uninit();
+            let col_bgra_base = col_bgra.as_mut_ptr().cast::<u32>();
+
+            while xb + 4 <= tw {
+                let blank4 = u32::from((mask_in[xb >> 3] >> (xb & 4)) & 0xF);
+                let act_m = (!blank4) & 0xF;
+                let vref = match tmpl_row {
+                    Some(tp) => vorrq_u32(vld1q_u32(tp.add(xb).cast::<u32>()), am),
+                    None => vsolid,
+                };
+                if act_m == 0 {
+                    for k in 0..bh {
+                        vst1q_u32(dst_base.add(k * stride_px + xb).cast::<u32>(), vref);
+                    }
+                    xb += 4;
+                    continue;
+                }
+
+                let mut ref4 = [0u32; 4];
+                let mut sgt = [0u32; 4];
+                vst1q_u32(ref4.as_mut_ptr(), vref);
+                let vref_b = vreinterpretq_u8_u32(vref);
+                let vref_sg = vsubq_u8(vref_b, vqtbl1q_u8(vref_b, shuf_g));
+                vst1q_u32(sgt.as_mut_ptr(), vreinterpretq_u32_u8(vref_sg));
+
+                for c in 0..4 {
+                    let col_ptr = col_bgra_base.add(c * 48);
+                    if ((act_m >> c) & 1) != 0 {
+                        let vs = vreinterpretq_u8_u32(vdupq_n_u32(sgt[c] & 0x00FF_FFFF));
+                        let mut y = 0usize;
+                        while y < bh {
+                            let off = in_pos + y * 3;
+                            let v_in = if off + 16 <= src.len() {
+                                vld1q_u8(src.as_ptr().add(off))
+                            } else {
+                                load_16_tail_neon(src, off, (bh - y).min(4) * 3)
+                            };
+                            let u = vaddq_u8(vqtbl1q_u8(v_in, shuf_unpk), vs);
+                            let px4 = vorrq_u32(
+                                vreinterpretq_u32_u8(vaddq_u8(u, vqtbl1q_u8(u, shuf_g))),
+                                am,
+                            );
+                            vst1q_u32(col_ptr.add(y), px4);
+                            y += 4;
+                        }
+                        in_pos += col_b;
+                    } else {
+                        let vr = vdupq_n_u32(ref4[c]);
+                        let mut y = 0usize;
+                        while y < bh {
+                            vst1q_u32(col_ptr.add(y), vr);
+                            y += 4;
+                        }
+                    }
+                }
+
+                let mut y = 0usize;
+                while y < bh {
+                    let mut r = [vdupq_n_u32(0); 4];
+                    for (c, slot) in r.iter_mut().enumerate() {
+                        *slot = vld1q_u32(col_bgra_base.add(c * 48 + y));
+                    }
+                    transpose4x4_u32_neon(&mut r);
+                    let lim = (bh - y).min(4);
+                    for (k, &row_v) in r.iter().take(lim).enumerate() {
+                        vst1q_u32(dst_base.add((y + k) * stride_px + xb).cast::<u32>(), row_v);
+                    }
+                    y += 4;
+                }
+                xb += 4;
+            }
+
+            if xb < tw {
+                in_pos += decode_sc_band_subtmpl_tail_cold(
+                    &src[in_pos..],
+                    mask_in,
+                    dst_base,
+                    stride_px,
+                    tw,
+                    bh,
+                    pad_h,
+                    tmpl_row,
+                    solid_rgb,
+                    xb,
+                );
+            }
+        }
+
+        in_pos
     }
 }
 

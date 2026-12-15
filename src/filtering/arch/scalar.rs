@@ -23,10 +23,16 @@ use std::ptr;
 
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::AosKernel;
+use crate::filtering::BandRepRowKernel;
 use crate::filtering::PaletteKernel;
 use crate::filtering::RowDiffKernel;
 #[cfg(doc)]
 use crate::filtering::RowKernel;
+use crate::filtering::band_reprow::SelS8RowCounts;
+use crate::filtering::band_reprow::decode_sc_band_subtmpl_tail_scalar;
+use crate::filtering::band_reprow::encode_sc_band_subtmpl_tail_scalar;
+use crate::filtering::band_reprow::rows_eq_rgb_scalar;
+use crate::filtering::band_reprow::scan_sel_s8_row_pair_scalar;
 use crate::filtering::capped_sad_byte;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
 use crate::filtering::palette::PaletteLut4;
@@ -627,6 +633,67 @@ impl PaletteKernel for ScalarKernel {
     unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
         // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
         unsafe { scan_bimodal_row_scalar(row_ptr, tw) }
+    }
+}
+
+impl BandRepRowKernel for ScalarKernel {
+    #[inline(always)]
+    unsafe fn scan_sel_s8_row_pair(
+        self,
+        r0: *const Vec4u8,
+        r1: *const Vec4u8,
+        tw: usize,
+    ) -> SelS8RowCounts {
+        // SAFETY: Caller guarantees `r0` and `r1` are valid for `tw >= 2` reads.
+        unsafe { scan_sel_s8_row_pair_scalar(r0, r1, tw) }
+    }
+
+    #[inline(always)]
+    unsafe fn rows_eq_rgb(self, a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> bool {
+        // SAFETY: Caller guarantees `a` and `b` are valid for `tw` reads.
+        unsafe { rows_eq_rgb_scalar(a, b, tw) }
+    }
+
+    #[inline(always)]
+    unsafe fn encode_sc_band_subtmpl(
+        self,
+        src_base: *const Vec4u8,
+        stride_px: usize,
+        tw: usize,
+        bh: usize,
+        pad_h: usize,
+        tmpl_row: Option<*const Vec4u8>,
+        solid_rgb: [u8; 3],
+        mask_out: &mut [u8],
+        dst: &mut [u8],
+    ) -> usize {
+        // SAFETY: Caller upholds all `encode_sc_band_subtmpl_tail_scalar` invariants.
+        unsafe {
+            encode_sc_band_subtmpl_tail_scalar(
+                src_base, stride_px, tw, bh, pad_h, tmpl_row, solid_rgb, 0, mask_out, dst,
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_sc_band_subtmpl(
+        self,
+        src: &[u8],
+        mask_in: &[u8],
+        dst_base: *mut MaybeUninit<Vec4u8>,
+        stride_px: usize,
+        tw: usize,
+        bh: usize,
+        pad_h: usize,
+        tmpl_row: Option<*const Vec4u8>,
+        solid_rgb: [u8; 3],
+    ) -> usize {
+        // SAFETY: Caller upholds all `decode_sc_band_subtmpl_tail_scalar` invariants.
+        unsafe {
+            decode_sc_band_subtmpl_tail_scalar(
+                src, mask_in, dst_base, stride_px, tw, bh, pad_h, tmpl_row, solid_rgb, 0,
+            )
+        }
     }
 }
 

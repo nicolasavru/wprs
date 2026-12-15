@@ -55,6 +55,7 @@
 //! - Other architectures: portable scalar reference backend (`ScalarKernel`).
 
 pub(crate) mod arch;
+mod band_reprow;
 mod decode;
 mod encode;
 pub(crate) mod palette;
@@ -210,6 +211,7 @@ pub use tile_cache::ClientTileCache;
 pub use tile_cache::ServerTileCache;
 
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::band_reprow::SelS8RowCounts;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
 use crate::filtering::palette::PaletteLut4;
 use crate::filtering::phase_a::ActiveRowBandCtx;
@@ -648,11 +650,89 @@ pub(crate) trait PaletteKernel: Copy {
     unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize);
 }
 
-/// Unified architecture row-kernel supertrait combining [`RowDiffKernel`],
-/// [`AosKernel`], and [`PaletteKernel`].
-pub(crate) trait RowKernel: RowDiffKernel + AosKernel + PaletteKernel {}
+/// Architecture-specific row and column-band SIMD kernels for
+/// [`crate::serialization::framing::LeafPayload::BandRepRow`].
+pub(crate) trait BandRepRowKernel: Copy {
+    /// Counts `Sel_S8` horizontal (`r0[x]` vs `r0[x-1]`) and vertical (`r0[x]`
+    /// vs `r1[x]`) RGB pixel-difference statistics over `tw >= 2` pixels,
+    /// ignoring byte 3 (alpha / padding).
+    ///
+    /// # Safety
+    /// `r0` and `r1` must each be valid for `tw` `Vec4u8` reads (`tw >= 2`).
+    unsafe fn scan_sel_s8_row_pair(
+        self,
+        r0: *const Vec4u8,
+        r1: *const Vec4u8,
+        tw: usize,
+    ) -> SelS8RowCounts;
 
-impl<T: RowDiffKernel + AosKernel + PaletteKernel> RowKernel for T {}
+    /// Returns `true` iff `a[..tw]` and `b[..tw]` have identical RGB bytes
+    /// (ignoring byte 3).
+    ///
+    /// # Safety
+    /// `a` and `b` must each be valid for `tw` `Vec4u8` reads.
+    unsafe fn rows_eq_rgb(self, a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> bool;
+
+    /// Encodes a small active band (`1 <= bh <= pad_h <= 48`) in column-major
+    /// skip-column (`_SC`) order against `tmpl_row` (or `solid_rgb` when
+    /// `None`), writing `tw.div_ceil(8)` blank-column mask bytes into
+    /// `mask_out` (with trailing unused bits zeroed) and `SubGreen(px) -
+    /// SubGreen(ref[x])` active columns (zero-padded for `bh..pad_h`) into
+    /// `dst`. Returns exact bytes written to `dst`.
+    ///
+    /// # Safety
+    /// Caller must ensure `1 <= bh <= pad_h <= 48`, `tw >= 1`, `stride_px >= tw`,
+    /// `src_base` valid for `bh` rows of `tw` pixels at stride `stride_px`,
+    /// `tmpl_row` (when `Some`) valid for `tw` reads,
+    /// `mask_out.len() == tw.div_ceil(8)`, and `dst.len() >= tw * pad_h * 3`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn encode_sc_band_subtmpl(
+        self,
+        src_base: *const Vec4u8,
+        stride_px: usize,
+        tw: usize,
+        bh: usize,
+        pad_h: usize,
+        tmpl_row: Option<*const Vec4u8>,
+        solid_rgb: [u8; 3],
+        mask_out: &mut [u8],
+        dst: &mut [u8],
+    ) -> usize;
+
+    /// Decodes a small active band (`1 <= bh <= pad_h <= 48`) from column-major
+    /// `_SC` `src` + `mask_in` into `dst_base` (writing opaque `A = 0xFF`
+    /// BGRA pixels). Returns exact bytes consumed from `src`.
+    ///
+    /// # Safety
+    /// Caller must ensure `1 <= bh <= pad_h <= 48`, `tw >= 1`, `stride_px >= tw`,
+    /// `mask_in.len() == tw.div_ceil(8)` with trailing unused bits zeroed,
+    /// `src.len() >= active_cols * pad_h * 3`, `dst_base` valid for exclusive
+    /// writes to `bh` rows of `tw` pixels at stride `stride_px`, and `tmpl_row`
+    /// (when `Some`) valid for `tw` initialized reads strictly disjoint from
+    /// `dst_base[0..bh]`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn decode_sc_band_subtmpl(
+        self,
+        src: &[u8],
+        mask_in: &[u8],
+        dst_base: *mut MaybeUninit<Vec4u8>,
+        stride_px: usize,
+        tw: usize,
+        bh: usize,
+        pad_h: usize,
+        tmpl_row: Option<*const Vec4u8>,
+        solid_rgb: [u8; 3],
+    ) -> usize;
+}
+
+/// Unified architecture row-kernel supertrait combining [`RowDiffKernel`],
+/// [`AosKernel`], [`PaletteKernel`], and [`BandRepRowKernel`].
+pub(crate) trait RowKernel:
+    RowDiffKernel + AosKernel + PaletteKernel + BandRepRowKernel
+{
+}
+
+impl<T: RowDiffKernel + AosKernel + PaletteKernel + BandRepRowKernel> RowKernel for T {}
 
 /// Per-byte residual cap for adaptive row-filter selection (`min(|r|, 8)`).
 ///

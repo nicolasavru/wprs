@@ -3571,7 +3571,9 @@ fn test_in_register_solid_cache_non_pollution_and_argb_opaque_roundtrip() {
                 let check_leaf = |leaf: &LeafPayload| match leaf {
                     LeafPayload::Solid(px) => assert_eq!(px[3], 0xFF),
                     LeafPayload::Palette { has_alpha, .. } => assert!(!has_alpha),
-                    LeafPayload::AosZstd { alpha, .. } | LeafPayload::Jpeg { alpha, .. } => {
+                    LeafPayload::AosZstd { alpha, .. }
+                    | LeafPayload::Jpeg { alpha, .. }
+                    | LeafPayload::BandRepRow { alpha, .. } => {
                         assert_eq!(*alpha, AlphaChannel::Omitted);
                     },
                 };

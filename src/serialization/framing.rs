@@ -486,6 +486,212 @@ impl CacheHitRef {
     }
 }
 
+/// Maximum active band height (rows) encoded in column-major skip-column
+/// (`_SC`) order in [`LeafPayload::BandRepRow`]; taller bands fall back to
+/// row-major `SubGreen(BGR)`.
+pub(crate) const BAND_REPROW_BIGROW_MAX_H: usize = 48;
+
+/// Minimum active band height (rows) eligible for `PAD_TOP_MAX24` uniform
+/// bottom-padding in [`LeafPayload::BandRepRow`].
+pub(crate) const BAND_REPROW_PAD_MIN_H: usize = 3;
+
+/// Maximum active band height (rows) eligible for `PAD_TOP_MAX24` uniform
+/// bottom-padding in [`LeafPayload::BandRepRow`].
+pub(crate) const BAND_REPROW_PAD_MAX_H: usize = 24;
+
+/// Maximum number of active bands possible in a tile of height `<= TILE_H`
+/// (adjacent bands are separated by at least 2 gap rows: 1 template + 1 repeat).
+pub(crate) const MAX_BAND_REPROW_BANDS: usize = TILE_H.div_ceil(3);
+
+/// Active row band extracted from a [`LeafPayload::BandRepRow`] `is_rep` bitmask.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub(crate) struct BandRepRowBand {
+    pub(crate) y0: u16,
+    pub(crate) h: u16,
+    pub(crate) pad_h: u16,
+}
+
+/// Bitmask-native row classification and band layout for
+/// [`LeafPayload::BandRepRow`] (`th <= TILE_H`), shared identically by wire
+/// validation, encoder, and decoder.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct BandRepRowPlan {
+    pub(crate) rep_words: [u64; 4],
+    pub(crate) tmpl_words: [u64; 4],
+    bands: [BandRepRowBand; MAX_BAND_REPROW_BANDS],
+    n_bands: usize,
+    pub(crate) n_tmpl: usize,
+    pub(crate) n_small: usize,
+    pub(crate) big_rows: usize,
+    pub(crate) needs_fallback_bg: bool,
+    pub(crate) min_stream_len: usize,
+    pub(crate) max_stream_len: usize,
+}
+
+#[inline]
+const fn valid_row_word_mask(word_idx: usize, th: usize) -> u64 {
+    let base = word_idx * 64;
+    if base >= th {
+        0
+    } else if th - base >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << (th - base)) - 1
+    }
+}
+
+impl BandRepRowPlan {
+    /// Builds a validated band plan directly from `[u64; 4]` row-repeat words.
+    ///
+    /// Caller must ensure `1 <= th <= TILE_H`, `tw >= 1`, `tw * th <= TILE_PIXELS`,
+    /// bit 0 of `rep_words[0]` is `0`, and all bits `>= th` are `0`.
+    pub(crate) fn from_rep_words(tw: usize, th: usize, rep_words: [u64; 4]) -> Self {
+        assert!(tw >= 1 && (1..=TILE_H).contains(&th) && tw * th <= TILE_PIXELS);
+        assert!((rep_words[0] & 1) == 0);
+
+        let mut tmpl_words = [0u64; 4];
+        let mut bands = [BandRepRowBand::default(); MAX_BAND_REPROW_BANDS];
+        let mut n_bands = 0usize;
+        let mut n_tmpl = 0usize;
+
+        for w_idx in 0..4 {
+            let valid = valid_row_word_mask(w_idx, th);
+            let rep = rep_words[w_idx];
+            assert!((rep & !valid) == 0);
+            let next_bit0 = if w_idx + 1 < 4 {
+                rep_words[w_idx + 1] & 1
+            } else {
+                0
+            };
+            let rep_next = (rep >> 1) | (next_bit0 << 63);
+            let tmpl = (!rep) & rep_next & valid;
+            tmpl_words[w_idx] = tmpl;
+            n_tmpl += tmpl.count_ones() as usize;
+
+            // Extract every contiguous 1-run in `active = !(rep | rep_next) & valid`
+            // via rightmost-1-run carry-clear (`x + (x & -x)`), merging runs that
+            // span a 64-bit word boundary.
+            let base = (w_idx * 64) as u16;
+            let mut active = !(rep | rep_next) & valid;
+            while active != 0 {
+                let start = active.trailing_zeros() as u16;
+                let lsb = active.isolate_lowest_one();
+                let carried = active.wrapping_add(lsb);
+                let end = if carried == 0 {
+                    64u16
+                } else {
+                    carried.trailing_zeros() as u16
+                };
+                active &= carried;
+                let y0 = base + start;
+                let h = end - start;
+                if start == 0 && n_bands > 0 && bands[n_bands - 1].y0 + bands[n_bands - 1].h == y0 {
+                    bands[n_bands - 1].h += h;
+                    bands[n_bands - 1].pad_h += h;
+                } else {
+                    bands[n_bands] = BandRepRowBand { y0, h, pad_h: h };
+                    n_bands += 1;
+                }
+            }
+        }
+
+        // `PAD_TOP_MAX24`: align uniform text-line bands (`3..=24` rows) to
+        // the tile's tallest band in `3..=24` rows (0 extra wire bytes).
+        let mut pad_target = 0u16;
+        for b in &bands[..n_bands] {
+            if (BAND_REPROW_PAD_MIN_H as u16..=BAND_REPROW_PAD_MAX_H as u16).contains(&b.h)
+                && b.h > pad_target
+            {
+                pad_target = b.h;
+            }
+        }
+        if pad_target > 0 {
+            for b in &mut bands[..n_bands] {
+                if b.h >= BAND_REPROW_PAD_MIN_H as u16 && b.h < pad_target {
+                    b.pad_h = pad_target;
+                }
+            }
+        }
+
+        let mut n_small = 0usize;
+        let mut big_rows = 0usize;
+        let mut small_pad_rows = 0usize;
+        for b in &bands[..n_bands] {
+            if b.h as usize > BAND_REPROW_BIGROW_MAX_H {
+                big_rows += b.h as usize;
+            } else {
+                n_small += 1;
+                small_pad_rows += b.pad_h as usize;
+            }
+        }
+
+        let needs_fallback_bg = n_bands == 1
+            && bands[0].y0 == 0
+            && bands[0].h as usize == th
+            && th <= BAND_REPROW_BIGROW_MAX_H;
+        let mask_bytes = tw.div_ceil(8);
+        let min_stream_len = (n_tmpl + big_rows) * tw * 3 + n_small * mask_bytes;
+        let max_stream_len = min_stream_len + small_pad_rows * tw * 3;
+
+        Self {
+            rep_words,
+            tmpl_words,
+            bands,
+            n_bands,
+            n_tmpl,
+            n_small,
+            big_rows,
+            needs_fallback_bg,
+            min_stream_len,
+            max_stream_len,
+        }
+    }
+
+    /// Validates wire `is_rep` bytes for a `tw x th` tile and constructs its
+    /// [`BandRepRowPlan`].
+    pub(crate) fn from_wire_bytes(tw: usize, th: usize, is_rep: &[u8]) -> Result<Self> {
+        if tw == 0 || th == 0 || th > TILE_H || tw.saturating_mul(th) > TILE_PIXELS {
+            bail!("invalid BandRepRow tile dimensions {tw}x{th}");
+        }
+        let expected_len = th.div_ceil(8);
+        validate_exact_len(is_rep.len(), expected_len, "BandRepRow is_rep")?;
+        if (is_rep[0] & 1) != 0 {
+            bail!("invalid BandRepRow is_rep: bit 0 must be 0");
+        }
+        let rem_bits = th & 7;
+        if rem_bits != 0 && (is_rep[expected_len - 1] >> rem_bits) != 0 {
+            bail!("non-zero padding bits in BandRepRow is_rep");
+        }
+        let mut raw = [0u8; 32];
+        raw[..expected_len].copy_from_slice(is_rep);
+        let rep_words = [
+            u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+            u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            u64::from_le_bytes(raw[16..24].try_into().unwrap()),
+            u64::from_le_bytes(raw[24..32].try_into().unwrap()),
+        ];
+        Ok(Self::from_rep_words(tw, th, rep_words))
+    }
+
+    /// Serializes `self.rep_words` into the exact `th.div_ceil(8)`-byte wire
+    /// representation.
+    #[inline]
+    pub(crate) fn to_is_rep_bytes(&self, th: usize) -> Vec<u8> {
+        let n_bytes = th.div_ceil(8);
+        let mut raw = [0u8; 32];
+        raw[0..8].copy_from_slice(&self.rep_words[0].to_le_bytes());
+        raw[8..16].copy_from_slice(&self.rep_words[1].to_le_bytes());
+        raw[16..24].copy_from_slice(&self.rep_words[2].to_le_bytes());
+        raw[24..32].copy_from_slice(&self.rep_words[3].to_le_bytes());
+        raw[..n_bytes].to_vec()
+    }
+
+    #[inline]
+    pub(crate) fn bands(&self) -> &[BandRepRowBand] {
+        &self.bands[..self.n_bands]
+    }
+}
+
 /// Returns the exact bitpacked index byte length for `n_pixels` pixels indexed
 /// into an `n_colors`-entry palette (`1`/`2`/`4`/`8` bpp for `2`/`3..=4`/
 /// `5..=16`/`17..=256` colors).
@@ -1450,6 +1656,74 @@ impl EncodedBytes {
             )),
         }
     }
+
+    fn validate_range(
+        &self,
+        min_uncompressed_len: usize,
+        max_uncompressed_len: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Uncompressed(data) => {
+                if !(min_uncompressed_len..=max_uncompressed_len).contains(&data.len()) {
+                    bail!(
+                        "uncompressed payload len {} outside {min_uncompressed_len}..={max_uncompressed_len}",
+                        data.len()
+                    );
+                }
+                Ok(())
+            },
+            Self::Zstd(data) => {
+                if data.is_empty() {
+                    bail!("empty zstd payload");
+                }
+                validate_zstd_len(data.len(), max_uncompressed_len, "zstd payload")
+            },
+        }
+    }
+
+    fn write_framed_range<W: Write>(
+        &self,
+        min_uncompressed_len: usize,
+        max_uncompressed_len: usize,
+        stream: &mut W,
+    ) -> Result<()> {
+        self.validate_range(min_uncompressed_len, max_uncompressed_len)
+            .location(loc!())?;
+        let (tag, data) = match self {
+            Self::Uncompressed(data) => (CompressionTag::Uncompressed, data),
+            Self::Zstd(data) => (CompressionTag::Zstd, data),
+        };
+        u8::from(tag).framed_write(stream).location(loc!())?;
+        data.framed_write(stream).location(loc!())
+    }
+
+    fn read_framed_range<R: Read>(
+        min_uncompressed_len: usize,
+        max_uncompressed_len: usize,
+        stream: &mut R,
+    ) -> Result<Self> {
+        match read_tag(stream, "EncodedBytes").location(loc!())? {
+            CompressionTag::Uncompressed => {
+                let len = u32::framed_read(stream).location(loc!())? as usize;
+                if !(min_uncompressed_len..=max_uncompressed_len).contains(&len) {
+                    bail!(
+                        "uncompressed payload len {len} outside {min_uncompressed_len}..={max_uncompressed_len}"
+                    );
+                }
+                Ok(Self::Uncompressed(
+                    read_exact_vec(stream, len).location(loc!())?,
+                ))
+            },
+            CompressionTag::Zstd => {
+                let data = read_bounded_vec(stream, zstd_compress_bound(max_uncompressed_len))
+                    .location(loc!())?;
+                if data.is_empty() {
+                    bail!("empty zstd payload");
+                }
+                Ok(Self::Zstd(data))
+            },
+        }
+    }
 }
 
 impl fmt::Debug for EncodedBytes {
@@ -1623,6 +1897,8 @@ enum PayloadTag {
     JpegAlpha = 7,
     Split = 8,
     CacheHit = 9,
+    BandRepRowOpaque = 10,
+    BandRepRowAlpha = 11,
 }
 
 impl PayloadTag {
@@ -1630,7 +1906,11 @@ impl PayloadTag {
     const fn has_alpha(self) -> bool {
         matches!(
             self,
-            Self::SolidAlpha | Self::PaletteAlpha | Self::AosAlpha | Self::JpegAlpha
+            Self::SolidAlpha
+                | Self::PaletteAlpha
+                | Self::AosAlpha
+                | Self::JpegAlpha
+                | Self::BandRepRowAlpha
         )
     }
 }
@@ -1679,6 +1959,12 @@ pub enum LeafPayload {
         data: Vec<u8>,
         alpha: AlphaChannel,
     },
+    BandRepRow {
+        is_rep: Vec<u8>,
+        fallback_bg: Option<[u8; 3]>,
+        color: EncodedBytes,
+        alpha: AlphaChannel,
+    },
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -1713,6 +1999,11 @@ impl LeafPayload {
                 ..
             } => PayloadTag::JpegOpaque,
             Self::Jpeg { .. } => PayloadTag::JpegAlpha,
+            Self::BandRepRow {
+                alpha: AlphaChannel::Omitted,
+                ..
+            } => PayloadTag::BandRepRowOpaque,
+            Self::BandRepRow { .. } => PayloadTag::BandRepRowAlpha,
         }
     }
 
@@ -1732,6 +2023,17 @@ impl LeafPayload {
                 alpha,
             } => predictors.len() + color.len() + alpha.payload_len(),
             Self::Jpeg { data, alpha, .. } => 1 + data.len() + alpha.payload_len(),
+            Self::BandRepRow {
+                is_rep,
+                fallback_bg,
+                color,
+                alpha,
+            } => {
+                is_rep.len()
+                    + if fallback_bg.is_some() { 3 } else { 0 }
+                    + color.len()
+                    + alpha.payload_len()
+            },
         }
     }
 
@@ -1753,6 +2055,16 @@ impl LeafPayload {
             },
             Self::Jpeg { data, alpha, .. } => {
                 shrink_vec_if_excess(data);
+                alpha.shrink_excess_capacity();
+            },
+            Self::BandRepRow {
+                is_rep,
+                color,
+                alpha,
+                ..
+            } => {
+                shrink_vec_if_excess(is_rep);
+                color.shrink_excess_capacity();
                 alpha.shrink_excess_capacity();
             },
         }
@@ -1817,12 +2129,38 @@ impl LeafPayload {
                 }
                 alpha.validate(pixels, has_alpha).location(loc!())
             },
+            Self::BandRepRow {
+                is_rep,
+                fallback_bg,
+                color,
+                alpha,
+            } => {
+                let plan =
+                    BandRepRowPlan::from_wire_bytes(rect.w as usize, rect.h as usize, is_rep)
+                        .location(loc!())?;
+                if fallback_bg.is_some() != plan.needs_fallback_bg {
+                    bail!(
+                        "BandRepRow fallback_bg presence ({}) disagrees with plan ({})",
+                        fallback_bg.is_some(),
+                        plan.needs_fallback_bg
+                    );
+                }
+                color
+                    .validate_range(plan.min_stream_len, plan.max_stream_len)
+                    .location(loc!())?;
+                alpha.validate(pixels, has_alpha).location(loc!())
+            },
         }
     }
 
     /// Writes the wire body of a pre-validated [`LeafPayload`] after its tag
     /// (and optional `CachePut` slot ID) have already been emitted.
-    fn write_body_framed<W: Write>(&self, pixels: usize, stream: &mut W) -> Result<()> {
+    fn write_body_framed<W: Write>(
+        &self,
+        rect: TileRect,
+        pixels: usize,
+        stream: &mut W,
+    ) -> Result<()> {
         match self {
             Self::Solid(px) => {
                 if px[3] == 0xFF {
@@ -1867,6 +2205,26 @@ impl LeafPayload {
                     alpha.write_framed(pixels, stream).location(loc!())?;
                 }
             },
+            Self::BandRepRow {
+                is_rep,
+                fallback_bg,
+                color,
+                alpha,
+            } => {
+                let plan =
+                    BandRepRowPlan::from_wire_bytes(rect.w as usize, rect.h as usize, is_rep)
+                        .location(loc!())?;
+                stream.write_all(is_rep).location(loc!())?;
+                if let Some(bg) = fallback_bg {
+                    stream.write_all(bg).location(loc!())?;
+                }
+                color
+                    .write_framed_range(plan.min_stream_len, plan.max_stream_len, stream)
+                    .location(loc!())?;
+                if !matches!(alpha, AlphaChannel::Omitted) {
+                    alpha.write_framed(pixels, stream).location(loc!())?;
+                }
+            },
         }
         Ok(())
     }
@@ -1882,7 +2240,7 @@ impl LeafPayload {
         u8::from(self.wire_tag())
             .framed_write(stream)
             .location(loc!())?;
-        self.write_body_framed(pixels, stream)
+        self.write_body_framed(rect, pixels, stream)
     }
 
     fn read_framed_with_tag<R: Read>(
@@ -1960,6 +2318,39 @@ impl LeafPayload {
                     alpha,
                 })
             },
+            PayloadTag::BandRepRowOpaque | PayloadTag::BandRepRowAlpha => {
+                let th = rect.h as usize;
+                if th > TILE_H {
+                    bail!("BandRepRow tile height {th} exceeds TILE_H ({TILE_H})");
+                }
+                let is_rep = read_exact_vec(stream, th.div_ceil(8)).location(loc!())?;
+                let plan = BandRepRowPlan::from_wire_bytes(rect.w as usize, th, &is_rep)
+                    .location(loc!())?;
+                let fallback_bg = if plan.needs_fallback_bg {
+                    let mut bg = [0u8; 3];
+                    stream.read_exact(&mut bg).location(loc!())?;
+                    Some(bg)
+                } else {
+                    None
+                };
+                let color = EncodedBytes::read_framed_range(
+                    plan.min_stream_len,
+                    plan.max_stream_len,
+                    stream,
+                )
+                .location(loc!())?;
+                let alpha = if tag.has_alpha() {
+                    AlphaChannel::read_framed(pixels, stream).location(loc!())?
+                } else {
+                    AlphaChannel::Omitted
+                };
+                Ok(Self::BandRepRow {
+                    is_rep,
+                    fallback_bg,
+                    color,
+                    alpha,
+                })
+            },
             PayloadTag::Split | PayloadTag::CacheHit => {
                 bail!("invalid nested LeafPayload tag: {tag:?}")
             },
@@ -2009,6 +2400,18 @@ impl fmt::Debug for LeafPayload {
                 .debug_struct("Jpeg")
                 .field("quality", quality)
                 .field("bytes", &data.len())
+                .field("alpha", alpha)
+                .finish(),
+            Self::BandRepRow {
+                is_rep,
+                fallback_bg,
+                color,
+                alpha,
+            } => f
+                .debug_struct("BandRepRow")
+                .field("is_rep_bytes", &is_rep.len())
+                .field("fallback_bg", fallback_bg)
+                .field("color", color)
                 .field("alpha", alpha)
                 .finish(),
         }
@@ -2101,7 +2504,7 @@ impl TilePayload {
             Self::Leaf(leaf) => {
                 leaf.validate(rect, pixels, has_alpha).location(loc!())?;
                 write_payload_tag(leaf.wire_tag(), cache_put, stream)?;
-                leaf.write_body_framed(pixels, stream)
+                leaf.write_body_framed(rect, pixels, stream)
             },
             Self::Split(sub_tiles) => {
                 validate_split_rects(rect, sub_tiles).location(loc!())?;

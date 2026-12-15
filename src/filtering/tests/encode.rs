@@ -51,6 +51,7 @@ use crate::filtering::encode::filter_and_compress_incremental_streaming_with_tie
 use crate::filtering::encode::filter_aos_zstd_leaf;
 use crate::filtering::encode::filter_hybrid_tile;
 use crate::filtering::encode::filter_lossless_leaf;
+use crate::filtering::encode::filter_non_palette_lossless_leaf;
 use crate::filtering::encode::probe_literal_only_huffman;
 use crate::filtering::encode::try_encode_palette_leaf;
 use crate::filtering::encode_prepared_frame;
@@ -676,7 +677,7 @@ fn test_hybrid_quadtree_merge_split_and_quality() {
             if cleartype {
                 assert!(matches!(
                     tiles.tiles[0].payload,
-                    TilePayload::Leaf(LeafPayload::AosZstd { .. })
+                    TilePayload::Leaf(LeafPayload::BandRepRow { .. })
                 ));
             } else {
                 assert!(matches!(
@@ -776,7 +777,7 @@ fn test_hybrid_quadtree_merge_split_and_quality() {
         };
         assert_eq!(subs.len(), 4);
         assert!(matches!(subs[0].payload, LeafPayload::Palette { .. }));
-        assert!(matches!(subs[1].payload, LeafPayload::AosZstd { .. }));
+        assert!(matches!(subs[1].payload, LeafPayload::BandRepRow { .. }));
         assert!(matches!(subs[2].payload, LeafPayload::Jpeg { .. }));
         assert!(matches!(subs[3].payload, LeafPayload::Jpeg { .. }));
 
@@ -1351,9 +1352,9 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         if tw <= SUBTILE_W && th <= SUBTILE_H {
             return TilePayload::Leaf(if ref_is_text_safe(frame, stride_px, rect) {
                 if HAS_ALPHA && !meta.tile.all_opaque {
-                    filter_aos_zstd_leaf::<true>(tier, img, rect, state)
+                    filter_non_palette_lossless_leaf::<true>(tier, img, rect, state)
                 } else {
-                    filter_aos_zstd_leaf::<false>(tier, img, rect, state)
+                    filter_non_palette_lossless_leaf::<false>(tier, img, rect, state)
                 }
             } else if HAS_ALPHA && !meta.tile.all_opaque {
                 encode_jpeg_leaf::<true>(tier, img, false, rect, quality, subsamp, false, state)
@@ -1371,9 +1372,9 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         }
         if text_safe_count == n_quads {
             TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
-                filter_aos_zstd_leaf::<true>(tier, img, rect, state)
+                filter_non_palette_lossless_leaf::<true>(tier, img, rect, state)
             } else {
-                filter_aos_zstd_leaf::<false>(tier, img, rect, state)
+                filter_non_palette_lossless_leaf::<false>(tier, img, rect, state)
             })
         } else if text_safe_count == 0 {
             TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
@@ -3267,6 +3268,18 @@ fn test_wire_byte_accounting_matches_framed_write_exactly() {
             w: 16,
             h: 16,
         },
+        TileRect {
+            x: 16,
+            y: 0,
+            w: 8,
+            h: 4,
+        },
+        TileRect {
+            x: 24,
+            y: 0,
+            w: 8,
+            h: 4,
+        },
     ];
     let tiles = vec![
         CompressedTile {
@@ -3335,6 +3348,26 @@ fn test_wire_byte_accounting_matches_framed_write_exactly() {
             payload: TilePayload::CacheHit(CacheHitRef {
                 slot_id: 7,
                 region: CacheHitRegion::Full,
+            }),
+        },
+        CompressedTile {
+            tile_idx: 6,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+                is_rep: vec![0b0000_0010],
+                fallback_bg: None,
+                color: EncodedBytes::Zstd(vec![0xDD; 11]),
+                alpha: AlphaChannel::Omitted,
+            }),
+        },
+        CompressedTile {
+            tile_idx: 7,
+            cache_put: Some(CachePut::main(10)),
+            payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+                is_rep: vec![0b0000_0000],
+                fallback_bg: Some([10, 20, 30]),
+                color: EncodedBytes::Uncompressed(vec![0xFF]),
+                alpha: AlphaChannel::Constant(0x90),
             }),
         },
     ];

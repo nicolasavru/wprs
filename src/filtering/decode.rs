@@ -25,6 +25,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use zstd::bulk::Decompressor;
+use zstd::zstd_safe;
 
 use crate::filtering::AosKernel;
 use crate::filtering::RowDiffKernel;
@@ -32,6 +33,7 @@ use crate::filtering::RowKernel;
 use crate::filtering::arch;
 use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::filtering::arch::WithRowKernel;
+use crate::filtering::band_reprow::unfilter_band_reprow_leaf;
 use crate::filtering::ensure_len;
 use crate::filtering::palette::decode_palette_tile;
 use crate::filtering::palette::parse_palette_header;
@@ -108,7 +110,48 @@ fn decode_encoded_bytes<'a>(
     }
 }
 
-fn prepare_alpha_decode<'a, const HAS_ALPHA: bool>(
+#[inline]
+pub(super) fn decode_encoded_bytes_range<'a>(
+    encoded: &'a EncodedBytes,
+    min_len: usize,
+    max_len: usize,
+    scratch: &'a mut Vec<u8>,
+    decompressor: &mut Option<Decompressor<'static>>,
+) -> Result<&'a [u8]> {
+    match encoded {
+        EncodedBytes::Uncompressed(data) => {
+            if !(min_len..=max_len).contains(&data.len()) {
+                bail!(
+                    "uncompressed payload len {} outside {min_len}..={max_len}",
+                    data.len()
+                );
+            }
+            Ok(data.as_slice())
+        },
+        EncodedBytes::Zstd(data) => {
+            let Some(frame_size_u64) = zstd_safe::get_frame_content_size(data).ok().flatten()
+            else {
+                bail!("missing or invalid zstd frame content size");
+            };
+            let frame_size = usize::try_from(frame_size_u64)
+                .context(loc!(), "zstd frame content size exceeds usize::MAX")?;
+            if !(min_len..=max_len).contains(&frame_size) {
+                bail!("zstd frame content size {frame_size} outside {min_len}..={max_len}");
+            }
+            ensure_len(scratch, frame_size);
+            let out = &mut scratch[..frame_size];
+            let written = get_zstd_decompressor(decompressor)?
+                .decompress_to_buffer(data, out)
+                .location(loc!())?;
+            if written != frame_size {
+                bail!("decompressed payload len {written} != frame content size {frame_size}");
+            }
+            Ok(out)
+        },
+    }
+}
+
+pub(super) fn prepare_alpha_decode<'a, const HAS_ALPHA: bool>(
     alpha: &'a AlphaChannel,
     n_px: usize,
     alpha_filt: &'a mut Vec<u8>,
@@ -265,6 +308,33 @@ impl<const CONST_ALPHA: bool> WithRowKernel for DecodeJpegAlphaRowsInPlace<'_, C
             self.alpha_row_a,
             self.alpha_row_b,
         );
+    }
+}
+
+pub(super) fn decode_alpha_rows_in_place(
+    tier: arch::Tier,
+    const_alpha: Option<u8>,
+    alpha_filt: Option<&[u8]>,
+    dst: TileViewMut<'_, Vec4u8>,
+    alpha_row_a: &mut Vec<u8>,
+    alpha_row_b: &mut Vec<u8>,
+) {
+    if let Some(a) = const_alpha {
+        tier.dispatch_out_of_line(DecodeJpegAlphaRowsInPlace::<true> {
+            a_filt: &[],
+            const_alpha: a,
+            dst,
+            alpha_row_a,
+            alpha_row_b,
+        });
+    } else if let Some(a_filt) = alpha_filt {
+        tier.dispatch_out_of_line(DecodeJpegAlphaRowsInPlace::<false> {
+            a_filt,
+            const_alpha: 0,
+            dst,
+            alpha_row_a,
+            alpha_row_b,
+        });
     }
 }
 
@@ -849,6 +919,21 @@ fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
             data,
             alpha,
         } => unfilter_jpeg_leaf::<HAS_ALPHA>(tier, allow_stream, *quality, data, alpha, dst, state),
+        LeafPayload::BandRepRow {
+            is_rep,
+            fallback_bg,
+            color,
+            alpha,
+        } => unfilter_band_reprow_leaf::<HAS_ALPHA>(
+            tier,
+            allow_stream,
+            is_rep,
+            *fallback_bg,
+            color,
+            alpha,
+            dst,
+            state,
+        ),
     }
 }
 

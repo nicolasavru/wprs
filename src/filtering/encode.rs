@@ -31,6 +31,7 @@ use crate::filtering::RowKernel;
 use crate::filtering::arch;
 use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::filtering::arch::WithRowKernel;
+use crate::filtering::band_reprow;
 use crate::filtering::ensure_len;
 use crate::filtering::palette;
 use crate::filtering::palette::HybridScan;
@@ -372,21 +373,21 @@ fn init_filt_alpha_prefix(filt_alpha: &mut Vec<u8>, first_a: u8, ry: usize, tw: 
 /// is neither allocated nor written. On the first non-constant row `ry`, rows
 /// `0..ry` backfill once via [`init_filt_alpha_prefix`] and subsequent rows
 /// run `row_up_forward` directly.
-struct AlphaRowEncoder(Option<u8>);
+pub(super) struct AlphaRowEncoder(Option<u8>);
 
 impl AlphaRowEncoder {
     #[inline(always)]
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self(None)
     }
 
     #[inline(always)]
-    const fn const_alpha(self) -> Option<u8> {
+    pub(super) const fn const_alpha(self) -> Option<u8> {
         self.0
     }
 
     #[inline(always)]
-    fn push_row<K: AosKernel>(
+    pub(super) fn push_row<K: AosKernel>(
         &mut self,
         kernel: K,
         ry: usize,
@@ -420,7 +421,7 @@ impl AlphaRowEncoder {
 }
 
 #[inline(always)]
-fn finish_alpha_channel(
+pub(super) fn finish_alpha_channel(
     const_alpha: Option<u8>,
     n_px: usize,
     state: &mut CompressorWorkerState,
@@ -696,6 +697,19 @@ pub(crate) fn filter_aos_zstd_leaf<const HAS_ALPHA: bool>(
     tier.dispatch_out_of_line(FilterAosZstdLeaf::<HAS_ALPHA> { img, rect, state })
 }
 
+pub(super) fn filter_non_palette_lossless_leaf<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    state: &mut CompressorWorkerState,
+) -> LeafPayload {
+    if band_reprow::is_sel_s8_text(tier, img, rect) {
+        band_reprow::filter_band_reprow_leaf::<HAS_ALPHA>(tier, img, rect, state)
+    } else {
+        filter_aos_zstd_leaf::<HAS_ALPHA>(tier, img, rect, state)
+    }
+}
+
 pub(crate) fn filter_lossless_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
     img: ImagePointer<'_, Vec4u8>,
@@ -712,9 +726,9 @@ pub(crate) fn filter_lossless_leaf<const HAS_ALPHA: bool>(
         return leaf;
     }
     if HAS_ALPHA && !meta.all_opaque {
-        filter_aos_zstd_leaf::<true>(tier, img, rect, state)
+        filter_non_palette_lossless_leaf::<true>(tier, img, rect, state)
     } else {
-        filter_aos_zstd_leaf::<false>(tier, img, rect, state)
+        filter_non_palette_lossless_leaf::<false>(tier, img, rect, state)
     }
 }
 
@@ -891,9 +905,9 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
             },
             HybridScan::TextSafeNoPalette => {
                 if HAS_ALPHA && !meta.tile.all_opaque {
-                    filter_aos_zstd_leaf::<true>(tier, img, rect, state)
+                    filter_non_palette_lossless_leaf::<true>(tier, img, rect, state)
                 } else {
-                    filter_aos_zstd_leaf::<false>(tier, img, rect, state)
+                    filter_non_palette_lossless_leaf::<false>(tier, img, rect, state)
                 }
             },
             HybridScan::Photo => {
@@ -990,9 +1004,9 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
 
     if text_safe_count == n_quads {
         TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
-            filter_aos_zstd_leaf::<true>(tier, img, rect, state)
+            filter_non_palette_lossless_leaf::<true>(tier, img, rect, state)
         } else {
-            filter_aos_zstd_leaf::<false>(tier, img, rect, state)
+            filter_non_palette_lossless_leaf::<false>(tier, img, rect, state)
         })
     } else if text_safe_count == 0 {
         TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
@@ -1050,9 +1064,9 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                     },
                     HybridScan::TextSafeNoPalette => {
                         if HAS_ALPHA && !qmeta.all_opaque {
-                            filter_aos_zstd_leaf::<true>(tier, img, qrect, state)
+                            filter_non_palette_lossless_leaf::<true>(tier, img, qrect, state)
                         } else {
-                            filter_aos_zstd_leaf::<false>(tier, img, qrect, state)
+                            filter_non_palette_lossless_leaf::<false>(tier, img, qrect, state)
                         }
                     },
                     HybridScan::Photo => {
@@ -2090,6 +2104,17 @@ const fn leaf_payload_wire_body_bytes(leaf: &LeafPayload) -> u64 {
             data,
             alpha,
         } => 1 + 4 + data.len() as u64 + alpha_channel_wire_len(alpha),
+        LeafPayload::BandRepRow {
+            is_rep,
+            fallback_bg,
+            color,
+            alpha,
+        } => {
+            is_rep.len() as u64
+                + if fallback_bg.is_some() { 3 } else { 0 }
+                + encoded_bytes_wire_len(color)
+                + alpha_channel_wire_len(alpha)
+        },
     }
 }
 
@@ -2187,7 +2212,9 @@ fn leaf_video_stats(area: u64, leaf: &LeafPayload, has_alpha: bool) -> (u64, boo
             has_alpha: pal_alpha,
             ..
         } => (0, has_alpha && *pal_alpha),
-        LeafPayload::AosZstd { alpha, .. } => (0, has_alpha && alpha_channel_is_translucent(alpha)),
+        LeafPayload::AosZstd { alpha, .. } | LeafPayload::BandRepRow { alpha, .. } => {
+            (0, has_alpha && alpha_channel_is_translucent(alpha))
+        },
         LeafPayload::Jpeg { alpha, .. } => (area, has_alpha && alpha_channel_is_translucent(alpha)),
     }
 }
@@ -2241,7 +2268,10 @@ fn tile_opaque_photo_mask(rect: TileRect, payload: &TilePayload, has_alpha: bool
             }
         },
         TilePayload::Leaf(
-            LeafPayload::Solid(_) | LeafPayload::Palette { .. } | LeafPayload::AosZstd { .. },
+            LeafPayload::Solid(_)
+            | LeafPayload::Palette { .. }
+            | LeafPayload::AosZstd { .. }
+            | LeafPayload::BandRepRow { .. },
         )
         | TilePayload::CacheHit(_) => 0,
     }

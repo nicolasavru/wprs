@@ -1496,4 +1496,199 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore)]
+    fn band_reprow_simd_and_streaming_invariants() {
+        let enc = wprsd_asm();
+        let dec = wprsc_asm();
+
+        // Per-row `Sel_S8` and `rows_eq_rgb` helpers must never outline.
+        enc.assert_no_defined_filtering_symbols(&["scan_sel_s8_row_pair", "rows_eq_rgb"]);
+
+        #[cfg(not(all(
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512vbmi",
+        )))]
+        {
+            for func in enc.require_matching("dispatch_avx2_out_of_line::<IsSelS8Text>", 1, |f| {
+                f.name.contains("arch::dispatch_avx2_out_of_line::<")
+                    && f.name.contains("IsSelS8Text")
+            }) {
+                assert_no_stack_probes(func);
+                assert_no_legacy_movntdq(func);
+                assert!(
+                    func.has_register("%ymm"),
+                    "Expected `%ymm` SIMD instructions in `{}`.",
+                    func.name,
+                );
+            }
+
+            for func in enc.require_matching(
+                "dispatch_avx2_out_of_line::<FilterBandRepRowLeaf>",
+                2,
+                |f| {
+                    f.name.contains("arch::dispatch_avx2_out_of_line::<")
+                        && f.name.contains("FilterBandRepRowLeaf<")
+                },
+            ) {
+                assert_no_stack_probes(func);
+                assert_no_legacy_movntdq(func);
+                assert!(
+                    func.has_register("%ymm"),
+                    "Expected `%ymm` SIMD instructions in `{}`.",
+                    func.name,
+                );
+            }
+
+            for func in dec.require_matching(
+                "dispatch_unsafe_avx2_out_of_line::<UnfilterBandRepRowRows>",
+                2,
+                |f| {
+                    f.name.contains("arch::dispatch_unsafe_avx2_out_of_line::<")
+                        && f.name.contains("UnfilterBandRepRowRows<")
+                },
+            ) {
+                assert_no_stack_probes(func);
+                assert!(
+                    func.has_register("%ymm"),
+                    "Expected `%ymm` SIMD instructions in `{}`.",
+                    func.name,
+                );
+                if func.name.contains("<true>") {
+                    assert!(
+                        func.has_mnemonic("vmovntdq"),
+                        "Expected VEX `vmovntdq` in streaming `{}`.",
+                        func.name,
+                    );
+                    let bad_loop_nt: Vec<&str> = func
+                        .true_innermost_call_free_loop_insns()
+                        .into_iter()
+                        .filter(|insn| insn.mnemonic == "movntdq")
+                        .map(|insn| insn.line.as_str())
+                        .collect();
+                    assert!(
+                        bad_loop_nt.is_empty(),
+                        "Legacy `movntdq` inside inner loop of `{}`:\n  {}",
+                        func.name,
+                        bad_loop_nt.join("\n  "),
+                    );
+                } else {
+                    assert_no_legacy_movntdq(func);
+                }
+            }
+
+            for func in
+                enc.find_matching(|f| f.name.contains("arch::avx2::encode_sc_band_subtmpl_impl"))
+            {
+                assert_no_stack_probes(func);
+                assert_no_legacy_movntdq(func);
+                // Guard against loop-idiom `memset`/`memcpy` + `vzeroupper`
+                // regressions on active-column padding and output copies.
+                assert_no_forbidden_calls(func, &["memset", "memcpy"]);
+                assert!(
+                    func.has_register("%ymm"),
+                    "Expected `%ymm` SIMD instructions in `{}`.",
+                    func.name,
+                );
+            }
+
+            for func in
+                dec.find_matching(|f| f.name.contains("arch::avx2::decode_sc_band_subtmpl_impl"))
+            {
+                assert_no_stack_probes(func);
+                assert_no_legacy_movntdq(func);
+                // Guard against per-band stack zero-init (`memset`) and per-column
+                // tail `memcpy` regressions in the AVX2 `_SC` decoder.
+                assert_no_forbidden_calls(func, &["memset", "memcpy"]);
+                assert!(
+                    func.has_register("%ymm"),
+                    "Expected `%ymm` SIMD instructions in `{}`.",
+                    func.name,
+                );
+            }
+        }
+
+        for func in enc.require_matching("dispatch_avx512_out_of_line::<IsSelS8Text>", 1, |f| {
+            f.name.contains("arch::dispatch_avx512_out_of_line::<")
+                && f.name.contains("IsSelS8Text")
+        }) {
+            assert_no_stack_probes(func);
+            assert_no_legacy_movntdq(func);
+            assert!(
+                func.has_register("%zmm"),
+                "Expected `%zmm` SIMD instructions in `{}`.",
+                func.name,
+            );
+        }
+
+        for func in enc.require_matching(
+            "dispatch_avx512_out_of_line::<FilterBandRepRowLeaf>",
+            2,
+            |f| {
+                f.name.contains("arch::dispatch_avx512_out_of_line::<")
+                    && f.name.contains("FilterBandRepRowLeaf<")
+            },
+        ) {
+            assert_no_stack_probes(func);
+            assert_no_legacy_movntdq(func);
+            assert!(
+                func.has_register("%zmm"),
+                "Expected `%zmm` SIMD instructions in `{}`.",
+                func.name,
+            );
+        }
+
+        for func in dec.require_matching(
+            "dispatch_unsafe_avx512_out_of_line::<UnfilterBandRepRowRows>",
+            2,
+            |f| {
+                f.name
+                    .contains("arch::dispatch_unsafe_avx512_out_of_line::<")
+                    && f.name.contains("UnfilterBandRepRowRows<")
+            },
+        ) {
+            assert_no_stack_probes(func);
+            assert_no_legacy_movntdq(func);
+            assert!(
+                func.has_register("%zmm"),
+                "Expected `%zmm` SIMD instructions in `{}`.",
+                func.name,
+            );
+            if func.name.contains("<true>") {
+                assert!(
+                    func.has_mnemonic("vmovntdq"),
+                    "Expected EVEX/VEX `vmovntdq` in streaming `{}`.",
+                    func.name,
+                );
+            }
+        }
+
+        for func in
+            enc.find_matching(|f| f.name.contains("arch::avx512::encode_sc_band_subtmpl_impl"))
+        {
+            assert_no_stack_probes(func);
+            assert_no_legacy_movntdq(func);
+            assert_no_forbidden_calls(func, &["memset", "memcpy"]);
+            assert!(
+                func.has_register("%ymm"),
+                "Expected `%ymm` SIMD instructions in `{}`.",
+                func.name,
+            );
+        }
+
+        for func in
+            dec.find_matching(|f| f.name.contains("arch::avx512::decode_sc_band_subtmpl_impl"))
+        {
+            assert_no_stack_probes(func);
+            assert_no_legacy_movntdq(func);
+            assert_no_forbidden_calls(func, &["memset", "memcpy"]);
+            assert!(
+                func.has_register("%ymm"),
+                "Expected `%ymm` SIMD instructions in `{}`.",
+                func.name,
+            );
+        }
+    }
 }

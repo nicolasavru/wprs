@@ -20,6 +20,7 @@ use std::ffi::c_int;
 use std::ffi::c_uint;
 use std::ffi::c_void;
 use std::hint;
+use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::panic;
 use std::panic::AssertUnwindSafe;
@@ -1360,8 +1361,8 @@ impl WorkerZstdCompressor {
 
     /// Compresses `src` into `dst`'s spare capacity via `ZSTD_compress2` at
     /// the standard per-worker level (ensuring non-AoS payloads such as
-    /// palette, alpha, and dormant shadow stay on level 1), advancing
-    /// `dst.len()` by the written byte count.
+    /// palette, alpha, `BandRepRow`, and dormant shadow stay on level 1),
+    /// advancing `dst.len()` by the written byte count.
     pub(crate) fn compress_to_buffer(&mut self, src: &[u8], dst: &mut Vec<u8>) -> Result<usize> {
         self.set_aos_fast(false);
         self.compress_to_buffer_raw(src, dst)
@@ -1584,6 +1585,17 @@ impl CompressorWorkerState {
         }
     }
 
+    /// Compresses `self.filt_bgr[..len]` for `LeafPayload::BandRepRow` using
+    /// the standard level-1 compressor (`L1 + Huffman + MinMatch(7)` at default
+    /// level 1).
+    pub(crate) fn compress_band_reprow_bgr(&mut self, len: usize) -> EncodedBytes {
+        compress_bytes(
+            &mut self.compressor,
+            &mut self.zstd_scratch,
+            &self.filt_bgr[..len],
+        )
+    }
+
     /// Returns this worker's lazily allocated Zstd decompressor for waking
     /// dormant compressed [`crate::filtering::ShadowBuffer`] instances.
     pub(crate) fn shadow_decompressor(&mut self) -> Result<&mut Decompressor<'static>> {
@@ -1735,10 +1747,14 @@ pub(crate) struct DecompressorWorkerState {
     /// Lazily allocated scratch tile buffer used when decoding a `128x128`
     /// quadrant hit directly from an L2-cached `256x256` tile without L1.
     pub(crate) quad_scratch_pixels: Vec<Vec4u8>,
+    /// Lazily allocated contiguous L1/L2 scratch buffer (`tw * (1 + max_small_bh)`)
+    /// holding the active template row and small-band transpose buffer for
+    /// single-pass streaming `BandRepRow` decode.
+    pub(crate) band_scratch: Vec<MaybeUninit<Vec4u8>>,
 }
 
 impl DecompressorWorkerState {
-    fn new(worker_idx: usize) -> Result<Self> {
+    pub(crate) fn new(worker_idx: usize) -> Result<Self> {
         Ok(Self {
             worker_idx,
             decompressor: None,
@@ -1751,6 +1767,7 @@ impl DecompressorWorkerState {
             jpeg_decompressor: None,
             jpeg_pixels: Vec::new(),
             quad_scratch_pixels: Vec::new(),
+            band_scratch: Vec::new(),
         })
     }
 

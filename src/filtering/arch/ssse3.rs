@@ -22,6 +22,7 @@ use std::arch::x86_64::_mm_add_epi32;
 use std::arch::x86_64::_mm_add_epi64;
 use std::arch::x86_64::_mm_alignr_epi8;
 use std::arch::x86_64::_mm_and_si128;
+use std::arch::x86_64::_mm_andnot_si128;
 use std::arch::x86_64::_mm_castsi128_ps;
 use std::arch::x86_64::_mm_cmpeq_epi32;
 use std::arch::x86_64::_mm_cvtsi32_si128;
@@ -62,9 +63,11 @@ use std::arch::x86_64::_mm_sub_epi32;
 use std::arch::x86_64::_mm_subs_epu8;
 use std::arch::x86_64::_mm_unpackhi_epi8;
 use std::arch::x86_64::_mm_unpackhi_epi16;
+use std::arch::x86_64::_mm_unpackhi_epi32;
 use std::arch::x86_64::_mm_unpackhi_epi64;
 use std::arch::x86_64::_mm_unpacklo_epi8;
 use std::arch::x86_64::_mm_unpacklo_epi16;
+use std::arch::x86_64::_mm_unpacklo_epi32;
 use std::arch::x86_64::_mm_unpacklo_epi64;
 use std::arch::x86_64::_mm_xor_si128;
 use std::mem::MaybeUninit;
@@ -75,9 +78,17 @@ use super::simd_bytes;
 use super::simd_bytes::Ssse3Bytes;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::AosKernel;
+use crate::filtering::BandRepRowKernel;
 use crate::filtering::PaletteKernel;
 use crate::filtering::ROW_COST_CAP;
 use crate::filtering::RowDiffKernel;
+use crate::filtering::band_reprow::SEL_S8_SHARP_MIN_DELTA;
+use crate::filtering::band_reprow::SEL_S8_SMALL_MAX_DELTA;
+use crate::filtering::band_reprow::SelS8RowCounts;
+use crate::filtering::band_reprow::decode_sc_band_subtmpl_tail_cold;
+use crate::filtering::band_reprow::encode_sc_band_subtmpl_tail_cold;
+use crate::filtering::band_reprow::rows_eq_rgb_scalar;
+use crate::filtering::band_reprow::scan_sel_s8_row_pair_scalar;
 use crate::filtering::capped_sad_byte;
 use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
 use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
@@ -1940,5 +1951,615 @@ impl PaletteKernel for Kernel {
     unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
         // SAFETY: `self` witnesses `ssse3` support; caller guarantees `row_ptr` is valid for `tw >= 2`.
         unsafe { scan_bimodal_row_impl(row_ptr, tw) }
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+fn hsum_epi32_128(v: __m128i) -> usize {
+    let sum2 = _mm_add_epi32(v, _mm_srli_si128::<8>(v));
+    let sum1 = _mm_add_epi32(sum2, _mm_srli_si128::<4>(sum2));
+    _mm_cvtsi128_si32(sum1).cast_unsigned() as usize
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn scan_sel_s8_row_pair_impl(
+    r0: *const Vec4u8,
+    r1: *const Vec4u8,
+    tw: usize,
+) -> SelS8RowCounts {
+    if tw < 5 {
+        // SAFETY: Caller guarantees `r0` and `r1` are valid for `tw >= 2` reads.
+        return unsafe { scan_sel_s8_row_pair_scalar(r0, r1, tw) };
+    }
+    // SAFETY: Caller guarantees SSSE3 and `r0`/`r1` valid for `tw >= 5` pixels;
+    // every 4-pixel (`16 B`) load stays strictly inside `[0..tw)`.
+    unsafe {
+        let mask_rgb = _mm_set1_epi32(0x00FF_FFFF);
+        let v_s8 = _mm_set1_epi8(SEL_S8_SMALL_MAX_DELTA.cast_signed());
+        let v_sh24_m1 = _mm_set1_epi8((SEL_S8_SHARP_MIN_DELTA - 1).cast_signed());
+        let zero = _mm_setzero_si128();
+
+        let mut h_zero_acc = zero;
+        let mut h_le8_acc = zero;
+        let mut h_lt24_acc = zero;
+        let mut x = 1usize;
+        while x + 4 <= tw {
+            let a = _mm_loadu_si128(r0.add(x - 1).cast::<__m128i>());
+            let b = _mm_loadu_si128(r0.add(x).cast::<__m128i>());
+            let diff = _mm_and_si128(
+                _mm_sub_epi8(_mm_max_epu8(a, b), _mm_min_epu8(a, b)),
+                mask_rgb,
+            );
+            h_zero_acc = _mm_sub_epi32(h_zero_acc, _mm_cmpeq_epi32(diff, zero));
+            h_le8_acc = _mm_sub_epi32(h_le8_acc, _mm_cmpeq_epi32(_mm_subs_epu8(diff, v_s8), zero));
+            h_lt24_acc = _mm_sub_epi32(
+                h_lt24_acc,
+                _mm_cmpeq_epi32(_mm_subs_epu8(diff, v_sh24_m1), zero),
+            );
+            x += 4;
+        }
+        let mut h_zero = hsum_epi32_128(h_zero_acc);
+        let mut h_le8 = hsum_epi32_128(h_le8_acc);
+        let mut h_lt24 = hsum_epi32_128(h_lt24_acc);
+        if x < tw {
+            let shift = 4 - (tw - x);
+            let a = _mm_loadu_si128(r0.add(tw - 5).cast::<__m128i>());
+            let b = _mm_loadu_si128(r0.add(tw - 4).cast::<__m128i>());
+            let diff = _mm_and_si128(
+                _mm_sub_epi8(_mm_max_epu8(a, b), _mm_min_epu8(a, b)),
+                mask_rgb,
+            );
+            let m_z = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(diff, zero)))
+                .cast_unsigned()
+                >> shift;
+            let m_le8 = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
+                _mm_subs_epu8(diff, v_s8),
+                zero,
+            )))
+            .cast_unsigned()
+                >> shift;
+            let m_lt24 = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
+                _mm_subs_epu8(diff, v_sh24_m1),
+                zero,
+            )))
+            .cast_unsigned()
+                >> shift;
+            h_zero += m_z.count_ones() as usize;
+            h_le8 += m_le8.count_ones() as usize;
+            h_lt24 += m_lt24.count_ones() as usize;
+        }
+
+        let mut v_zero_acc = zero;
+        let mut v_le8_acc = zero;
+        let mut vx = 0usize;
+        while vx + 4 <= tw {
+            let a = _mm_loadu_si128(r0.add(vx).cast::<__m128i>());
+            let b = _mm_loadu_si128(r1.add(vx).cast::<__m128i>());
+            let diff = _mm_and_si128(
+                _mm_sub_epi8(_mm_max_epu8(a, b), _mm_min_epu8(a, b)),
+                mask_rgb,
+            );
+            v_zero_acc = _mm_sub_epi32(v_zero_acc, _mm_cmpeq_epi32(diff, zero));
+            v_le8_acc = _mm_sub_epi32(v_le8_acc, _mm_cmpeq_epi32(_mm_subs_epu8(diff, v_s8), zero));
+            vx += 4;
+        }
+        let mut v_zero = hsum_epi32_128(v_zero_acc);
+        let mut v_le8 = hsum_epi32_128(v_le8_acc);
+        if vx < tw {
+            let shift = 4 - (tw - vx);
+            let a = _mm_loadu_si128(r0.add(tw - 4).cast::<__m128i>());
+            let b = _mm_loadu_si128(r1.add(tw - 4).cast::<__m128i>());
+            let diff = _mm_and_si128(
+                _mm_sub_epi8(_mm_max_epu8(a, b), _mm_min_epu8(a, b)),
+                mask_rgb,
+            );
+            let m_z = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(diff, zero)))
+                .cast_unsigned()
+                >> shift;
+            let m_le8 = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
+                _mm_subs_epu8(diff, v_s8),
+                zero,
+            )))
+            .cast_unsigned()
+                >> shift;
+            v_zero += m_z.count_ones() as usize;
+            v_le8 += m_le8.count_ones() as usize;
+        }
+
+        SelS8RowCounts {
+            h_nf: (tw - 1) - h_zero,
+            h_s8: h_le8 - h_zero,
+            h_sh24: (tw - 1) - h_lt24,
+            v_nf: tw - v_zero,
+            v_s8: v_le8 - v_zero,
+        }
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn rows_eq_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> bool {
+    let mut x = 0usize;
+    // SAFETY: Caller guarantees SSSE3 and `a`/`b` valid for `tw` reads.
+    unsafe {
+        let mask_rgb = _mm_set1_epi32(0x00FF_FFFF);
+        let zero = _mm_setzero_si128();
+        while x + 4 <= tw {
+            let va = _mm_loadu_si128(a.add(x).cast::<__m128i>());
+            let vb = _mm_loadu_si128(b.add(x).cast::<__m128i>());
+            let diff = _mm_and_si128(_mm_xor_si128(va, vb), mask_rgb);
+            if _mm_movemask_epi8(_mm_cmpeq_epi32(diff, zero)) != 0xFFFF {
+                return false;
+            }
+            x += 4;
+        }
+        if x < tw {
+            return rows_eq_rgb_scalar(a.add(x), b.add(x), tw - x);
+        }
+    }
+    true
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+fn transpose4x4_u32_ssse3(r: &mut [__m128i; 4]) {
+    let t0 = _mm_unpacklo_epi32(r[0], r[1]);
+    let t1 = _mm_unpackhi_epi32(r[0], r[1]);
+    let t2 = _mm_unpacklo_epi32(r[2], r[3]);
+    let t3 = _mm_unpackhi_epi32(r[2], r[3]);
+    r[0] = _mm_unpacklo_epi64(t0, t2);
+    r[1] = _mm_unpackhi_epi64(t0, t2);
+    r[2] = _mm_unpacklo_epi64(t1, t3);
+    r[3] = _mm_unpackhi_epi64(t1, t3);
+}
+
+#[target_feature(enable = "ssse3")]
+#[cold]
+#[inline(never)]
+unsafe fn load_16_tail_ssse3(src: &[u8], off: usize, rem_b: usize) -> __m128i {
+    let mut tmp = [0u8; 16];
+    tmp[..rem_b].copy_from_slice(&src[off..off + rem_b]);
+    // SAFETY: `tmp` has 16 initialized bytes and SSSE3 is enabled.
+    unsafe { _mm_loadu_si128(tmp.as_ptr().cast::<__m128i>()) }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn copy_col_bytes_ssse3(src: *const u8, dst: *mut u8, len: usize) {
+    // Loop-free overlapping stores keep LLVM's loop-idiom pass from turning
+    // short (`3..=144` B) column copies into `memcpy` calls.
+    // SAFETY: Caller guarantees `src` is readable and `dst` is writable for `len <= 144` bytes.
+    unsafe {
+        if len >= 16 {
+            _mm_storeu_si128(
+                dst.cast::<__m128i>(),
+                _mm_loadu_si128(src.cast::<__m128i>()),
+            );
+            if len > 32 {
+                _mm_storeu_si128(
+                    dst.add(16).cast::<__m128i>(),
+                    _mm_loadu_si128(src.add(16).cast::<__m128i>()),
+                );
+                if len > 48 {
+                    _mm_storeu_si128(
+                        dst.add(32).cast::<__m128i>(),
+                        _mm_loadu_si128(src.add(32).cast::<__m128i>()),
+                    );
+                    if len > 64 {
+                        _mm_storeu_si128(
+                            dst.add(48).cast::<__m128i>(),
+                            _mm_loadu_si128(src.add(48).cast::<__m128i>()),
+                        );
+                        if len > 80 {
+                            _mm_storeu_si128(
+                                dst.add(64).cast::<__m128i>(),
+                                _mm_loadu_si128(src.add(64).cast::<__m128i>()),
+                            );
+                            if len > 96 {
+                                _mm_storeu_si128(
+                                    dst.add(80).cast::<__m128i>(),
+                                    _mm_loadu_si128(src.add(80).cast::<__m128i>()),
+                                );
+                                if len > 112 {
+                                    _mm_storeu_si128(
+                                        dst.add(96).cast::<__m128i>(),
+                                        _mm_loadu_si128(src.add(96).cast::<__m128i>()),
+                                    );
+                                    if len > 128 {
+                                        _mm_storeu_si128(
+                                            dst.add(112).cast::<__m128i>(),
+                                            _mm_loadu_si128(src.add(112).cast::<__m128i>()),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if len > 16 {
+                let tail = len - 16;
+                _mm_storeu_si128(
+                    dst.add(tail).cast::<__m128i>(),
+                    _mm_loadu_si128(src.add(tail).cast::<__m128i>()),
+                );
+            }
+            return;
+        }
+        if len >= 8 {
+            dst.cast::<u64>()
+                .write_unaligned(src.cast::<u64>().read_unaligned());
+            let tail = len - 8;
+            dst.add(tail)
+                .cast::<u64>()
+                .write_unaligned(src.add(tail).cast::<u64>().read_unaligned());
+            return;
+        }
+        if len >= 4 {
+            dst.cast::<u32>()
+                .write_unaligned(src.cast::<u32>().read_unaligned());
+            let tail = len - 4;
+            dst.add(tail)
+                .cast::<u32>()
+                .write_unaligned(src.add(tail).cast::<u32>().read_unaligned());
+            return;
+        }
+        if len >= 2 {
+            dst.cast::<u16>()
+                .write_unaligned(src.cast::<u16>().read_unaligned());
+            dst.add(len - 1).write(src.add(len - 1).read());
+        } else if len == 1 {
+            dst.write(src.read());
+        }
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn zero_pad_col_ssse3(col_ptr: *mut u8, start: usize, col_b: usize, zero: __m128i) {
+    // SAFETY: Caller guarantees `col_ptr` is writable for 160 bytes and `start < col_b <= 144`.
+    unsafe {
+        _mm_storeu_si128(col_ptr.add(start).cast::<__m128i>(), zero);
+        if start + 16 < col_b {
+            _mm_storeu_si128(col_ptr.add(start + 16).cast::<__m128i>(), zero);
+            if start + 32 < col_b {
+                _mm_storeu_si128(col_ptr.add(start + 32).cast::<__m128i>(), zero);
+                if start + 48 < col_b {
+                    _mm_storeu_si128(col_ptr.add(start + 48).cast::<__m128i>(), zero);
+                    if start + 64 < col_b {
+                        _mm_storeu_si128(col_ptr.add(start + 64).cast::<__m128i>(), zero);
+                        if start + 80 < col_b {
+                            _mm_storeu_si128(col_ptr.add(start + 80).cast::<__m128i>(), zero);
+                            if start + 96 < col_b {
+                                _mm_storeu_si128(col_ptr.add(start + 96).cast::<__m128i>(), zero);
+                                if start + 112 < col_b {
+                                    _mm_storeu_si128(
+                                        col_ptr.add(start + 112).cast::<__m128i>(),
+                                        zero,
+                                    );
+                                    if start + 128 < col_b {
+                                        _mm_storeu_si128(
+                                            col_ptr.add(start + 128).cast::<__m128i>(),
+                                            zero,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[repr(align(16))]
+struct ColBuf4 {
+    _data: [[u8; 160]; 4],
+}
+
+#[repr(align(16))]
+struct ColBgra4 {
+    _data: [[u32; 48]; 4],
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn encode_sc_band_subtmpl_impl(
+    src_base: *const Vec4u8,
+    stride_px: usize,
+    tw: usize,
+    bh: usize,
+    pad_h: usize,
+    tmpl_row: Option<*const Vec4u8>,
+    solid_rgb: [u8; 3],
+    mask_out: &mut [u8],
+    dst: &mut [u8],
+) -> usize {
+    assert!(bh >= 1 && bh <= pad_h && pad_h <= 48);
+    let col_b = pad_h * 3;
+    let mut out_pos = 0usize;
+    let mut xb = 0usize;
+
+    // SAFETY: Caller guarantees SSSE3, `1 <= bh <= pad_h <= 48`, `src_base`
+    // valid for `bh` rows of `tw` pixels at `stride_px`, `tmpl_row` (when
+    // `Some`) valid for `tw` reads, `mask_out.len() == tw.div_ceil(8)`, and
+    // `dst.len() >= tw * pad_h * 3`.
+    unsafe {
+        let am = _mm_set1_epi32(0xFF00_0000u32.cast_signed());
+        let zero = _mm_setzero_si128();
+        let shuf_g = _mm_setr_epi8(1, -1, 1, -1, 5, -1, 5, -1, 9, -1, 9, -1, 13, -1, 13, -1);
+        let shuf_pack = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+        let solid_bgrx = u32::from_le_bytes([solid_rgb[0], solid_rgb[1], solid_rgb[2], 0xFF]);
+        let vsolid = _mm_set1_epi32(solid_bgrx.cast_signed());
+        let mut col4 = MaybeUninit::<ColBuf4>::uninit();
+        let col4_base = col4.as_mut_ptr().cast::<u8>();
+        let dst_ptr = dst.as_mut_ptr();
+
+        while xb + 4 <= tw {
+            let vref = match tmpl_row {
+                Some(tp) => _mm_loadu_si128(tp.add(xb).cast::<__m128i>()),
+                None => vsolid,
+            };
+            let mut acc = zero;
+            for k in 0..bh {
+                let v = _mm_loadu_si128(src_base.add(k * stride_px + xb).cast::<__m128i>());
+                acc = _mm_or_si128(acc, _mm_xor_si128(v, vref));
+            }
+            let acc_rgb = _mm_andnot_si128(am, acc);
+            let blank4 = (_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(acc_rgb, zero)))
+                .cast_unsigned()
+                & 0xF) as u8;
+            if (xb & 4) == 0 {
+                mask_out[xb >> 3] = blank4;
+            } else {
+                mask_out[xb >> 3] |= blank4 << 4;
+            }
+            let act_m = (!u32::from(blank4)) & 0xF;
+            if act_m == 0 {
+                xb += 4;
+                continue;
+            }
+
+            let vref_sg = _mm_sub_epi8(vref, _mm_shuffle_epi8(vref, shuf_g));
+            let mut sgt = [0u32; 4];
+            _mm_storeu_si128(sgt.as_mut_ptr().cast::<__m128i>(), vref_sg);
+
+            let mut y = 0usize;
+            while y < bh {
+                let mut r = [zero; 4];
+                let yp = src_base.add(y * stride_px + xb);
+                let lim = (bh - y).min(4);
+                for (k, slot) in r.iter_mut().enumerate().take(lim) {
+                    *slot = _mm_loadu_si128(yp.add(k * stride_px).cast::<__m128i>());
+                }
+                transpose4x4_u32_ssse3(&mut r);
+                let mut m = act_m;
+                let yoff = y * 3;
+                while m != 0 {
+                    let c = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let vs = _mm_set1_epi32((sgt[c] & 0x00FF_FFFF).cast_signed());
+                    let g = _mm_shuffle_epi8(r[c], shuf_g);
+                    let sg = _mm_sub_epi8(_mm_sub_epi8(r[c], g), vs);
+                    let pk = _mm_shuffle_epi8(sg, shuf_pack);
+                    _mm_storeu_si128(col4_base.add(c * 160 + yoff).cast::<__m128i>(), pk);
+                }
+                y += 4;
+            }
+
+            let mut m = act_m;
+            let pad_start = bh * 3;
+            while m != 0 {
+                let c = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let col_ptr = col4_base.add(c * 160);
+                if pad_h > bh {
+                    zero_pad_col_ssse3(col_ptr, pad_start, col_b, zero);
+                }
+                copy_col_bytes_ssse3(col_ptr, dst_ptr.add(out_pos), col_b);
+                out_pos += col_b;
+            }
+            xb += 4;
+        }
+
+        if xb < tw {
+            out_pos += encode_sc_band_subtmpl_tail_cold(
+                src_base,
+                stride_px,
+                tw,
+                bh,
+                pad_h,
+                tmpl_row,
+                solid_rgb,
+                xb,
+                mask_out,
+                &mut dst[out_pos..],
+            );
+        }
+    }
+
+    out_pos
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn decode_sc_band_subtmpl_impl(
+    src: &[u8],
+    mask_in: &[u8],
+    dst_base: *mut MaybeUninit<Vec4u8>,
+    stride_px: usize,
+    tw: usize,
+    bh: usize,
+    pad_h: usize,
+    tmpl_row: Option<*const Vec4u8>,
+    solid_rgb: [u8; 3],
+) -> usize {
+    let col_b = pad_h * 3;
+    let mut in_pos = 0usize;
+    let mut xb = 0usize;
+
+    // SAFETY: Caller guarantees SSSE3, `1 <= bh <= pad_h <= 48`, validated
+    // `mask_in`, `src.len() >= active_cols * col_b`, `dst_base` valid for
+    // exclusive writes, and `tmpl_row` (when `Some`) disjoint from `dst_base`.
+    unsafe {
+        let shuf_unpk = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
+        let shuf_g = _mm_setr_epi8(1, -1, 1, -1, 5, -1, 5, -1, 9, -1, 9, -1, 13, -1, 13, -1);
+        let am = _mm_set1_epi32(0xFF00_0000u32.cast_signed());
+        let solid_bgrx = u32::from_le_bytes([solid_rgb[0], solid_rgb[1], solid_rgb[2], 0xFF]);
+        let vsolid = _mm_set1_epi32(solid_bgrx.cast_signed());
+        let mut col_bgra = MaybeUninit::<ColBgra4>::uninit();
+        let col_bgra_base = col_bgra.as_mut_ptr().cast::<u32>();
+
+        while xb + 4 <= tw {
+            let blank4 = u32::from((mask_in[xb >> 3] >> (xb & 4)) & 0xF);
+            let act_m = (!blank4) & 0xF;
+            let vref = match tmpl_row {
+                Some(tp) => _mm_or_si128(_mm_loadu_si128(tp.add(xb).cast::<__m128i>()), am),
+                None => vsolid,
+            };
+            if act_m == 0 {
+                for k in 0..bh {
+                    _mm_storeu_si128(dst_base.add(k * stride_px + xb).cast::<__m128i>(), vref);
+                }
+                xb += 4;
+                continue;
+            }
+
+            let mut ref4 = [0u32; 4];
+            let mut sgt = [0u32; 4];
+            _mm_storeu_si128(ref4.as_mut_ptr().cast::<__m128i>(), vref);
+            let vref_sg = _mm_sub_epi8(vref, _mm_shuffle_epi8(vref, shuf_g));
+            _mm_storeu_si128(sgt.as_mut_ptr().cast::<__m128i>(), vref_sg);
+
+            for c in 0..4 {
+                let col_ptr = col_bgra_base.add(c * 48);
+                if ((act_m >> c) & 1) != 0 {
+                    let vs = _mm_set1_epi32((sgt[c] & 0x00FF_FFFF).cast_signed());
+                    let mut y = 0usize;
+                    while y < bh {
+                        let off = in_pos + y * 3;
+                        let v_in = if off + 16 <= src.len() {
+                            _mm_loadu_si128(src.as_ptr().add(off).cast::<__m128i>())
+                        } else {
+                            load_16_tail_ssse3(src, off, (bh - y).min(4) * 3)
+                        };
+                        let u = _mm_add_epi8(_mm_shuffle_epi8(v_in, shuf_unpk), vs);
+                        let g = _mm_shuffle_epi8(u, shuf_g);
+                        let px4 = _mm_or_si128(_mm_add_epi8(u, g), am);
+                        _mm_storeu_si128(col_ptr.add(y).cast::<__m128i>(), px4);
+                        y += 4;
+                    }
+                    in_pos += col_b;
+                } else {
+                    let vr = _mm_set1_epi32(ref4[c].cast_signed());
+                    let mut y = 0usize;
+                    while y < bh {
+                        _mm_storeu_si128(col_ptr.add(y).cast::<__m128i>(), vr);
+                        y += 4;
+                    }
+                }
+            }
+
+            let mut y = 0usize;
+            while y < bh {
+                let mut r = [_mm_setzero_si128(); 4];
+                for (c, slot) in r.iter_mut().enumerate() {
+                    *slot = _mm_loadu_si128(col_bgra_base.add(c * 48 + y).cast::<__m128i>());
+                }
+                transpose4x4_u32_ssse3(&mut r);
+                let lim = (bh - y).min(4);
+                for (k, &row_v) in r.iter().take(lim).enumerate() {
+                    _mm_storeu_si128(
+                        dst_base.add((y + k) * stride_px + xb).cast::<__m128i>(),
+                        row_v,
+                    );
+                }
+                y += 4;
+            }
+            xb += 4;
+        }
+
+        if xb < tw {
+            in_pos += decode_sc_band_subtmpl_tail_cold(
+                &src[in_pos..],
+                mask_in,
+                dst_base,
+                stride_px,
+                tw,
+                bh,
+                pad_h,
+                tmpl_row,
+                solid_rgb,
+                xb,
+            );
+        }
+    }
+
+    in_pos
+}
+
+impl BandRepRowKernel for Kernel {
+    #[inline(always)]
+    unsafe fn scan_sel_s8_row_pair(
+        self,
+        r0: *const Vec4u8,
+        r1: *const Vec4u8,
+        tw: usize,
+    ) -> SelS8RowCounts {
+        // SAFETY: `self` witnesses `ssse3` support; caller guarantees `r0`/`r1` valid for `tw >= 2`.
+        unsafe { scan_sel_s8_row_pair_impl(r0, r1, tw) }
+    }
+
+    #[inline(always)]
+    unsafe fn rows_eq_rgb(self, a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> bool {
+        // SAFETY: `self` witnesses `ssse3` support; caller guarantees `a`/`b` valid for `tw` reads.
+        unsafe { rows_eq_rgb_impl(a, b, tw) }
+    }
+
+    #[inline(always)]
+    unsafe fn encode_sc_band_subtmpl(
+        self,
+        src_base: *const Vec4u8,
+        stride_px: usize,
+        tw: usize,
+        bh: usize,
+        pad_h: usize,
+        tmpl_row: Option<*const Vec4u8>,
+        solid_rgb: [u8; 3],
+        mask_out: &mut [u8],
+        dst: &mut [u8],
+    ) -> usize {
+        // SAFETY: `self` witnesses `ssse3` support; caller upholds all preconditions.
+        unsafe {
+            encode_sc_band_subtmpl_impl(
+                src_base, stride_px, tw, bh, pad_h, tmpl_row, solid_rgb, mask_out, dst,
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_sc_band_subtmpl(
+        self,
+        src: &[u8],
+        mask_in: &[u8],
+        dst_base: *mut MaybeUninit<Vec4u8>,
+        stride_px: usize,
+        tw: usize,
+        bh: usize,
+        pad_h: usize,
+        tmpl_row: Option<*const Vec4u8>,
+        solid_rgb: [u8; 3],
+    ) -> usize {
+        // SAFETY: `self` witnesses `ssse3` support; caller upholds all preconditions.
+        unsafe {
+            decode_sc_band_subtmpl_impl(
+                src, mask_in, dst_base, stride_px, tw, bh, pad_h, tmpl_row, solid_rgb,
+            )
+        }
     }
 }

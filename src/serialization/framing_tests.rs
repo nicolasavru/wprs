@@ -410,6 +410,26 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         CompressedTile {
             tile_idx: 0,
             cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+                is_rep: vec![0b0000_0000],
+                fallback_bg: Some([10, 20, 30]),
+                color: EncodedBytes::Uncompressed(vec![0x0F]),
+                alpha: AlphaChannel::Omitted,
+            }),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+                is_rep: vec![0b0000_0010],
+                fallback_bg: None,
+                color: EncodedBytes::Zstd(vec![1, 2, 3, 4]),
+                alpha: AlphaChannel::Omitted,
+            }),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Jpeg {
                 quality: 90,
                 data: vec![0xFF, 0xD8, 0xFF, 0xD9],
@@ -465,6 +485,36 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::AosZstd {
                 predictors: vec![0],
+                color: EncodedBytes::Zstd(vec![1, 2, 3, 4]),
+                alpha: AlphaChannel::Zstd(vec![5, 6]),
+            }),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+                is_rep: vec![0b0000_0010],
+                fallback_bg: None,
+                color: EncodedBytes::Zstd(vec![1, 2, 3, 4]),
+                alpha: AlphaChannel::Constant(0x80),
+            }),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+                is_rep: vec![0b0000_0000],
+                fallback_bg: Some([4, 5, 6]),
+                color: EncodedBytes::Uncompressed(vec![0x0F]),
+                alpha: AlphaChannel::Uncompressed(vec![0x55; 12]),
+            }),
+        },
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+                is_rep: vec![0b0000_0010],
+                fallback_bg: None,
                 color: EncodedBytes::Zstd(vec![1, 2, 3, 4]),
                 alpha: AlphaChannel::Zstd(vec![5, 6]),
             }),
@@ -564,6 +614,56 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         .unwrap();
     bad_pal_count.push(255);
     assert!(CompressedTile::read_framed(&rects, false, &mut bad_pal_count.as_slice()).is_err());
+
+    // Malformed BandRepRow wire payloads must fail cleanly without panicking.
+    // 1. Bit 0 set in `is_rep`.
+    let mut bad_brr_bit0 = Vec::new();
+    0u32.framed_write(&mut bad_brr_bit0).unwrap();
+    u8::from(PayloadTag::BandRepRowOpaque)
+        .framed_write(&mut bad_brr_bit0)
+        .unwrap();
+    bad_brr_bit0.push(0x01);
+    assert!(CompressedTile::read_framed(&rects, false, &mut bad_brr_bit0.as_slice()).is_err());
+
+    // 2. Trailing unused bit set in `is_rep` for `h = 3` (only bits 1..3 valid).
+    let mut bad_brr_trail = Vec::new();
+    0u32.framed_write(&mut bad_brr_trail).unwrap();
+    u8::from(PayloadTag::BandRepRowOpaque)
+        .framed_write(&mut bad_brr_trail)
+        .unwrap();
+    bad_brr_trail.push(0x08);
+    assert!(CompressedTile::read_framed(&rects, false, &mut bad_brr_trail.as_slice()).is_err());
+
+    // 3. Oversized uncompressed color length (> plan.max_stream_len) rejected before allocation.
+    let mut bad_brr_len = Vec::new();
+    0u32.framed_write(&mut bad_brr_len).unwrap();
+    u8::from(PayloadTag::BandRepRowOpaque)
+        .framed_write(&mut bad_brr_len)
+        .unwrap();
+    bad_brr_len.push(0x00); // all 3 rows active -> fallback_bg needed
+    bad_brr_len.extend_from_slice(&[1, 2, 3]); // fallback_bg
+    u8::from(CompressionTag::Uncompressed)
+        .framed_write(&mut bad_brr_len)
+        .unwrap();
+    u32::MAX.framed_write(&mut bad_brr_len).unwrap();
+    assert!(CompressedTile::read_framed(&rects, false, &mut bad_brr_len.as_slice()).is_err());
+
+    // 4. Write-side rejection of mismatched `fallback_bg` presence.
+    let bad_write_brr = CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+            is_rep: vec![0x00],
+            fallback_bg: None,
+            color: EncodedBytes::Uncompressed(vec![0x0F]),
+            alpha: AlphaChannel::Omitted,
+        }),
+    };
+    assert!(
+        bad_write_brr
+            .write_framed(rect, false, &mut Vec::new())
+            .is_err()
+    );
 
     // Invalid payload tag, EncodedBytes tag, and AlphaChannel tag.
     let mut bad_tag = Vec::new();
