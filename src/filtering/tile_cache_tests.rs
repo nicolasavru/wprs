@@ -73,7 +73,7 @@ fn drive_synthetic_frame(
 
     let plan = srv.plan_frame(&entries, None, &scans, has_alpha, CompressionMode::Lossless);
     if let Some(reset) = plan.reset_tile_cache {
-        cli.apply_header_ops(Some(reset)).unwrap();
+        cli.apply_header_ops(Some(reset), &[]).unwrap();
     }
 
     let n = plan.tile_rects.len();
@@ -142,7 +142,7 @@ fn drive_tile2d_frame(
 
     let plan = srv.plan_frame(&entries, None, &scans, has_alpha, mode);
     if let Some(reset) = plan.reset_tile_cache {
-        cli.apply_header_ops(Some(reset)).unwrap();
+        cli.apply_header_ops(Some(reset), &[]).unwrap();
     }
     let n = plan.tile_rects.len();
     let put_results: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
@@ -380,9 +380,9 @@ fn test_s3fifo_untrusted_wire_rejections() {
 
     // 1. Server announcing a budget or slot limit above client's configured L2 is rejected.
     let oversized_budget = TileCacheConfig::new(128 * 1024, 256).unwrap();
-    assert!(cli.apply_header_ops(Some(oversized_budget)).is_err());
+    assert!(cli.apply_header_ops(Some(oversized_budget), &[]).is_err());
     let oversized_slots = TileCacheConfig::new(64 * 1024, 512).unwrap();
-    assert!(cli.apply_header_ops(Some(oversized_slots)).is_err());
+    assert!(cli.apply_header_ops(Some(oversized_slots), &[]).is_err());
 
     // Populate valid slot 0 (16x16, XRGB / has_alpha = false).
     let put0 = FramePut {
@@ -535,7 +535,7 @@ fn test_client_l1_lazy_promotion_pinning_rollback_and_recycling() {
 
     // Execute Step-2 promotions via `SyncL1Slots` + RAII `ClaimedL1Slot`.
     {
-        let (sync_l1, l2_slots) = cli.step2_views();
+        let (sync_l1, l2_slots, _) = cli.step2_views();
         for (worker_idx, &job) in plan1.l1_promote_jobs.iter().enumerate() {
             assert!(matches!(
                 l2_slots[job.l2_slot as usize],
@@ -594,7 +594,7 @@ fn test_client_l1_lazy_promotion_pinning_rollback_and_recycling() {
         .unwrap();
     assert_eq!(plan3.l1_promote_jobs.len(), 1);
     {
-        let (sync_l1, _) = cli.step2_views();
+        let (sync_l1, _, _) = cli.step2_views();
         let claimed = unsafe { sync_l1.claim_l1_slot(0, plan3.l1_promote_jobs[0]) };
         drop(claimed);
     }
@@ -629,7 +629,7 @@ fn test_client_l1_lazy_promotion_pinning_rollback_and_recycling() {
         .prepare_step2_hits(&hit_256k, &[full_rect], &[], false)
         .unwrap();
     {
-        let (sync_l1, _) = cli_256k.step2_views();
+        let (sync_l1, _, _) = cli_256k.step2_views();
         let mut claimed = unsafe { sync_l1.claim_l1_slot(0, p_256k.l1_promote_jobs[0]) };
         {
             let mut view = claimed.pixels_spare_view_mut();
@@ -665,7 +665,7 @@ fn test_client_l1_lazy_promotion_pinning_rollback_and_recycling() {
         .prepare_step2_hits(&hit_256k, &[full_rect], &[], false)
         .unwrap();
     {
-        let (sync_l1, _) = cli_256k.step2_views();
+        let (sync_l1, _, _) = cli_256k.step2_views();
         let mut claimed = unsafe { sync_l1.claim_l1_slot(0, p_256k_2.l1_promote_jobs[0]) };
         {
             let mut view = claimed.pixels_spare_view_mut();
@@ -1151,6 +1151,7 @@ fn test_flat_server_client_lockstep_subquads_hybrid_cold_fill_and_scale() {
                 sub_quads: Some(sq),
                 l2_bytes: 512,
                 promo_mask: promo,
+                dict_id: 0,
             },
             ColdTileOutcome::Hit(put0.slot_id),
             ColdTileOutcome::Hit(put0.slot_id),
@@ -1474,7 +1475,7 @@ fn drive_mode_frame(
 
     let plan = srv.plan_frame(&entries, None, &scans, false, mode);
     if let Some(reset) = plan.reset_tile_cache {
-        cli.apply_header_ops(Some(reset)).unwrap();
+        cli.apply_header_ops(Some(reset), &[]).unwrap();
     }
     let n = plan.tile_rects.len();
     let put_results: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();

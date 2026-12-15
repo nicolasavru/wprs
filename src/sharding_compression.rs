@@ -43,6 +43,11 @@ use zstd::bulk::Decompressor;
 use zstd::zstd_safe;
 use zstd::zstd_safe::zstd_sys;
 
+#[cfg(not(miri))]
+use crate::filtering::band_dict::BAND_DICT_WINDOW_LOG;
+use crate::filtering::band_dict::MIN_DICT_COMPRESS_BYTES;
+use crate::filtering::band_dict::ZstdCDict;
+use crate::filtering::band_dict::ZstdDDict;
 use crate::filtering::palette::PaletteScratch;
 use crate::prelude::*;
 use crate::serialization::framing::EncodedBytes;
@@ -1261,37 +1266,62 @@ pub(crate) const LITERAL_ONLY_ZSTD_PAD_BYTES: usize = 8;
 /// `cannotProduce_uncompressedBlock`.
 const LITERAL_ONLY_SINGLE_BLOCK_MAX: usize = 128 * 1024 - 16;
 
-/// Single per-worker `ZSTD_CCtx` supporting level-1 compression for palette,
-/// alpha, and dormant-shadow payloads, level `-2` with Huffman literals for
-/// 3-byte AoS BGR tiles (`stepSize = 3`, L1d-resident hash table), and
-/// zero-LZ77 literal-only 4-way Huffman compression via
-/// `ZSTD_compressSequencesAndLiterals` (`Nb_Sequences = 0`).
+/// Per-worker Zstd compressor owning a primary stateless `ZSTD_CCtx` (level-1
+/// for palette/alpha/dormant-shadow/stateless `BandRepRow`, level `-2` with
+/// Huffman literals for 3-byte AoS BGR tiles, and zero-LZ77 literal-only 4-way
+/// Huffman framing via `ZSTD_compressSequencesAndLiterals`) plus a lazily
+/// allocated dedicated `ZSTD_CCtx` for dictionary-backed `BandRepRow` tiles.
 ///
-/// Sharing one `ZSTD_CCtx` saves 32 KiB of workspace memory per worker on
-/// active 256x256 tiles (`hashLog` 13 vs 14): `ZSTD_c_stableInBuffer` /
-/// `ZSTD_c_stableOutBuffer` avoid streaming buffer allocation, while
-/// `ZSTD_c_blockDelimiters`, `ZSTD_c_validateSequences`, and
-/// `ZSTD_c_repcodeResolution` are read exclusively by the external-sequences
-/// API and ignored by `ZSTD_compress2`. All paths emit standard RFC 8878 Zstd
-/// frames decoded verbatim by `ZSTD_decompressDCtx`.
+/// Keeping dictionary compression on a separate lazily-allocated `ZSTD_CCtx`
+/// costs 0 bytes on non-dict sessions while preventing `Aos`/`Palette` <->
+/// `CDict` parameter and `hashLog` flips from triggering `ZSTD_cwksp_clean_tables`
+/// workspace resets on mixed frames. All paths emit standard RFC 8878 Zstd
+/// frames decoded verbatim by `ZSTD_decompressDCtx` / `ZSTD_decompress_usingDDict`.
 pub(crate) struct WorkerZstdCompressor {
     cctx: *mut zstd_sys::ZSTD_CCtx,
+    #[cfg(not(miri))]
+    dict_cctx: Option<*mut zstd_sys::ZSTD_CCtx>,
     literal_only_enabled: bool,
     aos_fast_active: bool,
 }
 
-// SAFETY: Each `ZSTD_CCtx` owns independent compression state and is moved
-// into a single worker thread slot (never shared concurrently).
+// SAFETY: Both `self.cctx` and the optional `self.dict_cctx` own independent
+// compression state and live exclusively inside a single worker thread slot
+// (never shared concurrently).
 unsafe impl Send for WorkerZstdCompressor {}
 
 impl Drop for WorkerZstdCompressor {
     fn drop(&mut self) {
         // SAFETY: `self.cctx` was allocated by `ZSTD_createCCtx` and is freed once.
         unsafe { zstd_sys::ZSTD_freeCCtx(self.cctx) };
+        #[cfg(not(miri))]
+        if let Some(dict_cctx) = self.dict_cctx {
+            // SAFETY: `dict_cctx` was allocated by `ZSTD_createCCtx` in
+            // `get_or_init_dict_cctx` and is freed once.
+            unsafe { zstd_sys::ZSTD_freeCCtx(dict_cctx) };
+        }
     }
 }
 
 impl WorkerZstdCompressor {
+    fn set_param_on(
+        cctx: *mut zstd_sys::ZSTD_CCtx,
+        param: zstd_sys::ZSTD_cParameter,
+        value: c_int,
+    ) -> Result<()> {
+        // SAFETY: Caller guarantees `cctx` is a valid live `ZSTD_CCtx`.
+        let rc = unsafe { zstd_sys::ZSTD_CCtx_setParameter(cctx, param, value) };
+        // SAFETY: `ZSTD_isError` inspects a libzstd status code.
+        if unsafe { zstd_sys::ZSTD_isError(rc) } != 0 {
+            return Err(zstd_error(rc));
+        }
+        Ok(())
+    }
+
+    fn set_param(&mut self, param: zstd_sys::ZSTD_cParameter, value: c_int) -> Result<()> {
+        Self::set_param_on(self.cctx, param, value)
+    }
+
     fn new(compression_level: i32) -> Result<Self> {
         // SAFETY: `ZSTD_createCCtx` takes no arguments and returns NULL on OOM.
         let cctx = unsafe { zstd_sys::ZSTD_createCCtx() };
@@ -1301,6 +1331,8 @@ impl WorkerZstdCompressor {
         let literal_only_enabled = compression_level == 1;
         let mut this = Self {
             cctx,
+            #[cfg(not(miri))]
+            dict_cctx: None,
             literal_only_enabled,
             aos_fast_active: false,
         };
@@ -1333,14 +1365,48 @@ impl WorkerZstdCompressor {
         Ok(this)
     }
 
-    fn set_param(&mut self, param: zstd_sys::ZSTD_cParameter, value: c_int) -> Result<()> {
-        // SAFETY: `self.cctx` is a valid live `ZSTD_CCtx`.
-        let rc = unsafe { zstd_sys::ZSTD_CCtx_setParameter(self.cctx, param, value) };
-        // SAFETY: `ZSTD_isError` inspects a libzstd status code.
-        if unsafe { zstd_sys::ZSTD_isError(rc) } != 0 {
-            return Err(zstd_error(rc));
+    #[cfg(not(miri))]
+    fn get_or_init_dict_cctx(&mut self) -> Result<*mut zstd_sys::ZSTD_CCtx> {
+        if let Some(dict_cctx) = self.dict_cctx {
+            return Ok(dict_cctx);
         }
-        Ok(())
+        // SAFETY: `ZSTD_createCCtx` takes no arguments and returns NULL on OOM.
+        let cctx = unsafe { zstd_sys::ZSTD_createCCtx() };
+        if cctx.is_null() {
+            bail!("zstd: ZSTD_createCCtx failed for dict_cctx");
+        }
+        struct CCtxGuard(*mut zstd_sys::ZSTD_CCtx);
+        impl Drop for CCtxGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` was allocated by `ZSTD_createCCtx` and not yet stored.
+                    unsafe { zstd_sys::ZSTD_freeCCtx(self.0) };
+                }
+            }
+        }
+        let mut guard = CCtxGuard(cctx);
+        Self::set_param_on(
+            guard.0,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_windowLog,
+            BAND_DICT_WINDOW_LOG as c_int,
+        )?;
+        // `ZSTD_c_forceAttachDict = ZSTD_dictForceAttach` (`1`)
+        Self::set_param_on(
+            guard.0,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam4,
+            1,
+        )?;
+        Self::set_param_on(guard.0, zstd_sys::ZSTD_cParameter::ZSTD_c_dictIDFlag, 0)?;
+        // `ZSTD_c_literalCompressionMode = ZSTD_lcm_huffman` (`1`)
+        Self::set_param_on(
+            guard.0,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5,
+            1,
+        )?;
+        let ptr = guard.0;
+        guard.0 = ptr::null_mut();
+        self.dict_cctx = Some(ptr);
+        Ok(ptr)
     }
 
     #[inline]
@@ -1396,6 +1462,78 @@ impl WorkerZstdCompressor {
         // SAFETY: `ZSTD_compress2` initialized `rc <= spare` bytes at `start`.
         unsafe { dst.set_len(start + rc) };
         Ok(rc)
+    }
+
+    /// Compresses `src` into `dst`'s spare capacity via `ZSTD_compress2` on
+    /// this worker's lazily allocated dictionary `ZSTD_CCtx` with an attached
+    /// read-only [`ZstdCDict`], unconditionally detaching the dictionary before
+    /// returning so no `CDict` pointer can dangle after a dictionary is retired.
+    #[cfg(not(miri))]
+    pub(crate) fn compress_with_cdict(
+        &mut self,
+        src: &[u8],
+        cdict: &ZstdCDict,
+        dst: &mut Vec<u8>,
+    ) -> Result<usize> {
+        let dict_cctx = self.get_or_init_dict_cctx()?;
+        let start = dst.len();
+        let spare = dst.capacity() - start;
+        // SAFETY: `dict_cctx` is a valid `ZSTD_CCtx` in `zcss_init` and `cdict`
+        // stays alive for the entire duration of the `ZSTD_compress2` call
+        // until detached below.
+        let ref_rc = unsafe { zstd_sys::ZSTD_CCtx_refCDict(dict_cctx, cdict.as_ptr()) };
+        // SAFETY: `ZSTD_isError` inspects a libzstd status code.
+        if unsafe { zstd_sys::ZSTD_isError(ref_rc) } != 0 {
+            return Err(zstd_error(ref_rc));
+        }
+        // SAFETY: `dict_cctx` is valid, `src` is readable for `src.len()`, and
+        // `dst.as_mut_ptr().add(start)` is writable for `spare` bytes.
+        let rc = unsafe {
+            zstd_sys::ZSTD_compress2(
+                dict_cctx,
+                dst.as_mut_ptr().add(start).cast::<c_void>(),
+                spare,
+                src.as_ptr().cast::<c_void>(),
+                src.len(),
+            )
+        };
+        // SAFETY: `ZSTD_isError` inspects a libzstd status code.
+        let failed = unsafe { zstd_sys::ZSTD_isError(rc) } != 0 || rc > spare;
+        if failed {
+            // SAFETY: Reset failed session before detaching `CDict`.
+            unsafe {
+                zstd_sys::ZSTD_CCtx_reset(
+                    dict_cctx,
+                    zstd_sys::ZSTD_ResetDirective::ZSTD_reset_session_only,
+                );
+            }
+        }
+        // Detach unconditionally so `dict_cctx` cannot retain a dangling
+        // pointer after `cdict` is retired.
+        // SAFETY: `dict_cctx` is in `zcss_init`.
+        let detach_rc = unsafe { zstd_sys::ZSTD_CCtx_refCDict(dict_cctx, ptr::null()) };
+        // SAFETY: `ZSTD_isError` inspects a libzstd status code.
+        assert_eq!(
+            unsafe { zstd_sys::ZSTD_isError(detach_rc) },
+            0,
+            "ZSTD_CCtx_refCDict(NULL) failed after compress_with_cdict"
+        );
+        if failed {
+            return Err(zstd_error(rc));
+        }
+        // SAFETY: `ZSTD_compress2` initialized `rc <= spare` bytes at `start`.
+        unsafe { dst.set_len(start + rc) };
+        Ok(rc)
+    }
+
+    #[cfg(miri)]
+    pub(crate) fn compress_with_cdict(
+        &mut self,
+        _src: &[u8],
+        _cdict: &ZstdCDict,
+        _dst: &mut Vec<u8>,
+    ) -> Result<usize> {
+        bail!("zstd CDict compression unsupported under miri")
     }
 
     /// Compresses `padded_src[..src_len]` as 1 or 2 literal-only Huffman Zstd
@@ -1596,6 +1734,30 @@ impl CompressorWorkerState {
         )
     }
 
+    /// Compresses `self.filt_bgr[..len]` for dict-mode `LeafPayload::BandRepRow`
+    /// using an attached [`ZstdCDict`], falling back to uncompressed on tiny
+    /// (`< MIN_DICT_COMPRESS_BYTES`) or incompressible payloads.
+    pub(crate) fn compress_band_reprow_with_dict(
+        &mut self,
+        len: usize,
+        cdict: &ZstdCDict,
+    ) -> EncodedBytes {
+        let data = &self.filt_bgr[..len];
+        if len >= MIN_DICT_COMPRESS_BYTES {
+            let bound = zstd_safe::compress_bound(len);
+            self.zstd_scratch.clear();
+            self.zstd_scratch.reserve(bound);
+            if let Ok(n) = self
+                .compressor
+                .compress_with_cdict(data, cdict, &mut self.zstd_scratch)
+                && n < len
+            {
+                return EncodedBytes::Zstd(self.zstd_scratch[..n].to_vec());
+            }
+        }
+        EncodedBytes::Uncompressed(data.to_vec())
+    }
+
     /// Returns this worker's lazily allocated Zstd decompressor for waking
     /// dormant compressed [`crate::filtering::ShadowBuffer`] instances.
     pub(crate) fn shadow_decompressor(&mut self) -> Result<&mut Decompressor<'static>> {
@@ -1733,9 +1895,109 @@ pub(crate) fn compress_bytes(
     EncodedBytes::Uncompressed(data.to_vec())
 }
 
+/// Per-worker `ZSTD_DCtx` supporting both stateless decompression
+/// (`ZSTD_decompressDCtx`) and per-call dictionary decompression
+/// (`ZSTD_decompress_usingDDict`, strictly `ZSTD_use_once` with zero cross-tile
+/// state bleed).
+pub(crate) struct WorkerZstdDecompressor {
+    #[cfg(not(miri))]
+    dctx: *mut zstd_sys::ZSTD_DCtx,
+}
+
+// SAFETY: Each `ZSTD_DCtx` owns independent decompression state and lives
+// inside a single worker slot (never shared concurrently).
+unsafe impl Send for WorkerZstdDecompressor {}
+
+#[cfg(not(miri))]
+impl Drop for WorkerZstdDecompressor {
+    fn drop(&mut self) {
+        // SAFETY: `self.dctx` was allocated by `ZSTD_createDCtx` and is freed once.
+        unsafe { zstd_sys::ZSTD_freeDCtx(self.dctx) };
+    }
+}
+
+impl WorkerZstdDecompressor {
+    #[cfg(not(miri))]
+    pub(crate) fn new() -> Result<Self> {
+        // SAFETY: `ZSTD_createDCtx` takes no arguments and returns NULL on OOM.
+        let dctx = unsafe { zstd_sys::ZSTD_createDCtx() };
+        if dctx.is_null() {
+            bail!("zstd: ZSTD_createDCtx failed");
+        }
+        Ok(Self { dctx })
+    }
+
+    #[cfg(miri)]
+    pub(crate) fn new() -> Result<Self> {
+        Ok(Self {})
+    }
+
+    #[cfg(not(miri))]
+    pub(crate) fn decompress_to_buffer(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
+        // SAFETY: `self.dctx` is valid, `src` is readable for `src.len()`, and
+        // `dst` is writable for `dst.len()`.
+        let rc = unsafe {
+            zstd_sys::ZSTD_decompressDCtx(
+                self.dctx,
+                dst.as_mut_ptr().cast::<c_void>(),
+                dst.len(),
+                src.as_ptr().cast::<c_void>(),
+                src.len(),
+            )
+        };
+        // SAFETY: `ZSTD_isError` inspects a libzstd status code.
+        if unsafe { zstd_sys::ZSTD_isError(rc) } != 0 || rc > dst.len() {
+            return Err(zstd_error(rc));
+        }
+        Ok(rc)
+    }
+
+    #[cfg(miri)]
+    pub(crate) fn decompress_to_buffer(&mut self, _src: &[u8], _dst: &mut [u8]) -> Result<usize> {
+        bail!("zstd decompression unsupported under miri")
+    }
+
+    #[cfg(not(miri))]
+    pub(crate) fn decompress_to_buffer_with_ddict(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        ddict: &ZstdDDict,
+    ) -> Result<usize> {
+        // SAFETY: `self.dctx` is valid, `ddict.as_ptr()` is a valid read-only
+        // `ZSTD_DDict`, `src` is readable for `src.len()`, and `dst` is
+        // writable for `dst.len()`.
+        let rc = unsafe {
+            zstd_sys::ZSTD_decompress_usingDDict(
+                self.dctx,
+                dst.as_mut_ptr().cast::<c_void>(),
+                dst.len(),
+                src.as_ptr().cast::<c_void>(),
+                src.len(),
+                ddict.as_ptr(),
+            )
+        };
+        // SAFETY: `ZSTD_isError` inspects a libzstd status code.
+        if unsafe { zstd_sys::ZSTD_isError(rc) } != 0 || rc > dst.len() {
+            return Err(zstd_error(rc));
+        }
+        Ok(rc)
+    }
+
+    #[cfg(miri)]
+    pub(crate) fn decompress_to_buffer_with_ddict(
+        &mut self,
+        _src: &[u8],
+        _dst: &mut [u8],
+        _ddict: &ZstdDDict,
+    ) -> Result<usize> {
+        bail!("zstd DDict decompression unsupported under miri")
+    }
+}
+
 pub(crate) struct DecompressorWorkerState {
     pub(crate) worker_idx: usize,
-    pub(crate) decompressor: Option<Decompressor<'static>>,
+    pub(crate) decompressor: Option<WorkerZstdDecompressor>,
     pub(crate) filt_bgr: Vec<u8>,
     pub(crate) dec_row_a: Vec<u8>,
     pub(crate) dec_row_b: Vec<u8>,

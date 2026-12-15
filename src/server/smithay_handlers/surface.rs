@@ -584,6 +584,7 @@ impl WprsServerState {
         content_type: ContentType,
     ) {
         prepared.set_optimize_jpeg_coding(optimize_jpeg_coding);
+        prepared.set_band_dict_wan(self.session_ref().link_estimator.should_use_wan_band_dict());
         let surface_id = header.surface;
         let sent_at = Instant::now();
         let (conn_id, frame_seq) = {
@@ -651,6 +652,7 @@ impl WprsServerState {
             discard_video_encoder: false,
             clear_degraded_on_return: false,
             pending_cache_op: None,
+            pending_dict_retires: Vec::new(),
         });
         self.encode_pipeline
             .enqueue(EncodeJob {
@@ -736,6 +738,7 @@ impl WprsServerState {
             discard_video_encoder: false,
             clear_degraded_on_return: false,
             pending_cache_op: None,
+            pending_dict_retires: Vec::new(),
         });
         self.encode_pipeline
             .enqueue(EncodeJob {
@@ -1182,6 +1185,7 @@ impl WprsServerState {
                     snapshot,
                     surface_state.client,
                     surface_id,
+                    Some(&synced.shadow),
                     Some(tile_cache),
                 );
                 self.dispatch_prepared_frame(

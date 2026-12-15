@@ -441,6 +441,7 @@ fn test_request_and_event_priority_classification() {
             incremental: false,
             copy_rects: Vec::new(),
             reset_tile_cache: None,
+            dict_ops: Vec::new(),
             tile_rects: Vec::new(),
         },
         tiles: rx,
@@ -624,6 +625,7 @@ fn test_live_write_read_loop_tile_boundary_interleaving() {
         incremental: false,
         copy_rects: Vec::new(),
         reset_tile_cache: None,
+        dict_ops: Vec::new(),
         tile_rects,
     };
 
@@ -783,6 +785,7 @@ fn test_live_write_read_loop_strict_surface_fifo_ordering() {
             incremental: false,
             copy_rects: Vec::new(),
             reset_tile_cache: None,
+            dict_ops: Vec::new(),
             tile_rects: vec![rect],
         },
         tiles: tiles_rx,
@@ -1135,6 +1138,7 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                dict_ops: Vec::new(),
                 tile_rects: vec![framing::TileRect {
                     x: 0,
                     y: 0,

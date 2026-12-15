@@ -732,6 +732,7 @@ impl PreparedIncremental {
             )
             .unwrap();
             let rec = collect_streaming_tiles(stream);
+            server_cache.wait_for_pending_dict_build();
             let validated = make_validated_stream(&rec);
             decode_validated_frame(
                 validated,
@@ -771,6 +772,7 @@ impl PreparedIncremental {
             )
             .unwrap();
             let rec = collect_streaming_tiles(stream);
+            server_cache.wait_for_pending_dict_build();
             if !rec.header.copy_rects.is_empty() {
                 saw_copy_rect = true;
             }
@@ -1055,6 +1057,10 @@ impl PreparedIncremental {
                     );
                     drop(s);
                 }
+                // Drain any background dictionary build triggered by untimed
+                // init frames so it does not compete with the timed loop on
+                // single-core runs.
+                server_cache.wait_for_pending_dict_build();
             },
             ResetStrategy::WarmToggle { back_init_idx } => {
                 if !*primed {
@@ -1072,6 +1078,7 @@ impl PreparedIncremental {
                         );
                         drop(s);
                     }
+                    server_cache.wait_for_pending_dict_build();
                     *primed = true;
                 } else {
                     let s = encode_sequence_frame(

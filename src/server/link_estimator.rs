@@ -54,6 +54,10 @@ const MIN_DELIVERY_DURATION: Duration = Duration::from_micros(50);
 /// stay well above LAN/WAN thresholds without pinning log-space EWMA decay.
 const MAX_ESTIMATED_BPS: u64 = 10_000_000_000;
 
+/// Estimated-link-bandwidth ceiling (80 Mbps) below which session `BandRepRow`
+/// dictionaries switch from LAN `fast` (`h15 mm7`) to WAN `lazy` RowMF.
+pub const BAND_DICT_WAN_MAX_BPS: u64 = 80_000_000;
+
 /// Returns the lower-chroma-quality subsampling between `requested` and `cap`.
 #[inline]
 const fn clamp_subsamp(requested: JpegSubsamp, cap: JpegSubsamp) -> JpegSubsamp {
@@ -419,6 +423,18 @@ impl LinkEstimator {
     #[inline]
     pub fn should_optimize_jpeg_coding(&self) -> bool {
         self.optimize_jpeg_coding
+    }
+
+    /// Returns whether the estimated link throughput is below
+    /// [`BAND_DICT_WAN_MAX_BPS`] (`80 Mbps`), enabling WAN `lazy` RowMF
+    /// compression for session `BandRepRow` dictionaries.
+    ///
+    /// Applies in both `Hybrid` and `Lossless` modes because `estimated_bps` is
+    /// updated on every eligible delivery sample regardless of compression mode.
+    #[inline]
+    pub fn should_use_wan_band_dict(&self) -> bool {
+        self.estimated_bps
+            .is_some_and(|bps| bps < BAND_DICT_WAN_MAX_BPS)
     }
 
     /// Returns the estimator-driven in-flight wire-byte budget (`~32 ms` of

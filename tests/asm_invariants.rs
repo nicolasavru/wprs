@@ -1542,9 +1542,26 @@ mod tests {
                 );
             }
 
+            for func in enc.require_matching(
+                "dispatch_avx2_out_of_line::<FilterBandRepRowDictLeaf>",
+                2,
+                |f| {
+                    f.name.contains("arch::dispatch_avx2_out_of_line::<")
+                        && f.name.contains("FilterBandRepRowDictLeaf<")
+                },
+            ) {
+                assert_no_stack_probes(func);
+                assert_no_legacy_movntdq(func);
+                assert!(
+                    func.has_register("%ymm"),
+                    "Expected `%ymm` SIMD instructions in `{}`.",
+                    func.name,
+                );
+            }
+
             for func in dec.require_matching(
                 "dispatch_unsafe_avx2_out_of_line::<UnfilterBandRepRowRows>",
-                2,
+                4,
                 |f| {
                     f.name.contains("arch::dispatch_unsafe_avx2_out_of_line::<")
                         && f.name.contains("UnfilterBandRepRowRows<")
@@ -1556,7 +1573,7 @@ mod tests {
                     "Expected `%ymm` SIMD instructions in `{}`.",
                     func.name,
                 );
-                if func.name.contains("<true>") {
+                if super::is_two_bool_first_true(&func.name) {
                     assert!(
                         func.has_mnemonic("vmovntdq"),
                         "Expected VEX `vmovntdq` in streaming `{}`.",
@@ -1640,9 +1657,26 @@ mod tests {
             );
         }
 
+        for func in enc.require_matching(
+            "dispatch_avx512_out_of_line::<FilterBandRepRowDictLeaf>",
+            2,
+            |f| {
+                f.name.contains("arch::dispatch_avx512_out_of_line::<")
+                    && f.name.contains("FilterBandRepRowDictLeaf<")
+            },
+        ) {
+            assert_no_stack_probes(func);
+            assert_no_legacy_movntdq(func);
+            assert!(
+                func.has_register("%zmm"),
+                "Expected `%zmm` SIMD instructions in `{}`.",
+                func.name,
+            );
+        }
+
         for func in dec.require_matching(
             "dispatch_unsafe_avx512_out_of_line::<UnfilterBandRepRowRows>",
-            2,
+            4,
             |f| {
                 f.name
                     .contains("arch::dispatch_unsafe_avx512_out_of_line::<")
@@ -1656,7 +1690,7 @@ mod tests {
                 "Expected `%zmm` SIMD instructions in `{}`.",
                 func.name,
             );
-            if func.name.contains("<true>") {
+            if super::is_two_bool_first_true(&func.name) {
                 assert!(
                     func.has_mnemonic("vmovntdq"),
                     "Expected EVEX/VEX `vmovntdq` in streaming `{}`.",

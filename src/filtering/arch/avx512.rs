@@ -70,6 +70,8 @@ use std::arch::x86_64::_mm512_castsi256_si512;
 use std::arch::x86_64::_mm512_castsi512_si128;
 use std::arch::x86_64::_mm512_castsi512_si256;
 use std::arch::x86_64::_mm512_cmpeq_epi32_mask;
+use std::arch::x86_64::_mm512_cmpge_epu16_mask;
+use std::arch::x86_64::_mm512_cmple_epu16_mask;
 use std::arch::x86_64::_mm512_cmpneq_epi32_mask;
 use std::arch::x86_64::_mm512_cvtepi16_epi8;
 use std::arch::x86_64::_mm512_cvtepi32_epi8;
@@ -133,9 +135,11 @@ use crate::filtering::RowDiffKernel;
 use crate::filtering::band_reprow::SEL_S8_SHARP_MIN_DELTA;
 use crate::filtering::band_reprow::SEL_S8_SMALL_MAX_DELTA;
 use crate::filtering::band_reprow::SelS8RowCounts;
-use crate::filtering::band_reprow::decode_sc_band_subtmpl_tail_cold;
-use crate::filtering::band_reprow::encode_sc_band_subtmpl_tail_cold;
+use crate::filtering::band_reprow::decode_sc_band_tail_cold;
+use crate::filtering::band_reprow::encode_sc_band_tail_cold;
 use crate::filtering::band_reprow::scan_sel_s8_row_pair_scalar;
+use crate::filtering::band_reprow::subgreen_fwd_rgb;
+use crate::filtering::band_reprow::valid_row_mask;
 use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
 use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
@@ -149,6 +153,7 @@ use crate::filtering::palette::scan_bimodal_row_scalar;
 use crate::filtering::phase_a::ActiveRowBandCtx;
 use crate::filtering::phase_a::QuadBbox;
 use crate::filtering::tile_hash;
+use crate::serialization::framing::TILE_H;
 use crate::serialization::framing::packed_palette_indices_len;
 use crate::vec4u8::Vec4u8;
 
@@ -425,22 +430,32 @@ fn sub3_inverse_192(
     pack_4x48_to_192(o0, o1, o2, o3)
 }
 
-/// Applies `SubGreen` (`B-G, G, R-G, A`) to 16 BGRA pixels and packs the 48 BGR
-/// bytes into lanes `0..48` and 16 alpha bytes into lanes `48..64`.
+/// Applies `SubGreen` (`B-G, G, R-G, A`) to 16 BGRA pixels (optionally
+/// subtracting `sub_sg_vec` when `SUB_BG` is `true`) and packs the 48 BGR bytes
+/// into lanes `0..48` and 16 alpha bytes into lanes `48..64`.
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-fn subgreen_pack_16px(v: __m512i, shuf_g: __m512i, pack_idx: __m512i) -> __m512i {
+fn subgreen_pack_16px<const SUB_BG: bool>(
+    v: __m512i,
+    shuf_g: __m512i,
+    pack_idx: __m512i,
+    sub_sg_vec: __m512i,
+) -> __m512i {
     let g = _mm512_shuffle_epi8(v, shuf_g);
-    let sg = _mm512_sub_epi8(v, g);
+    let mut sg = _mm512_sub_epi8(v, g);
+    if SUB_BG {
+        sg = _mm512_sub_epi8(sg, sub_sg_vec);
+    }
     _mm512_permutexvar_epi8(pack_idx, sg)
 }
 
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool>(
+fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool, const SUB_BG: bool>(
     src: BufferPointer<Vec4u8>,
     dst_bgr: &mut [u8],
     dst_alpha: &mut [u8],
+    sub_sg: [u8; 3],
 ) {
     let tw = src.len();
     assert_eq!(dst_bgr.len(), tw * 3);
@@ -464,12 +479,20 @@ fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool>(
     unsafe {
         let shuf_g = load_table(&SHUF_G);
         let pack_idx = load_table(&PACK_BGR_ALPHA_IDX);
+        let sub_sg_vec = _mm512_set1_epi32(
+            u32::from_le_bytes([sub_sg[0], sub_sg[1], sub_sg[2], 0]).cast_signed(),
+        );
         let src_p = src.ptr();
         let bgr_p = dst_bgr.as_mut_ptr();
         let alpha_p = dst_alpha.as_mut_ptr();
 
         while x < lim64 {
-            let p0 = subgreen_pack_16px(_mm512_loadu_si512(src_p.add(x).cast()), shuf_g, pack_idx);
+            let p0 = subgreen_pack_16px::<SUB_BG>(
+                _mm512_loadu_si512(src_p.add(x).cast()),
+                shuf_g,
+                pack_idx,
+                sub_sg_vec,
+            );
             if HAS_ALPHA {
                 _mm_storeu_si128(
                     alpha_p.add(x).cast::<__m128i>(),
@@ -477,10 +500,11 @@ fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool>(
                 );
             }
 
-            let p1 = subgreen_pack_16px(
+            let p1 = subgreen_pack_16px::<SUB_BG>(
                 _mm512_loadu_si512(src_p.add(x + 16).cast()),
                 shuf_g,
                 pack_idx,
+                sub_sg_vec,
             );
             if HAS_ALPHA {
                 _mm_storeu_si128(
@@ -489,10 +513,11 @@ fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool>(
                 );
             }
 
-            let p2 = subgreen_pack_16px(
+            let p2 = subgreen_pack_16px::<SUB_BG>(
                 _mm512_loadu_si512(src_p.add(x + 32).cast()),
                 shuf_g,
                 pack_idx,
+                sub_sg_vec,
             );
             if HAS_ALPHA {
                 _mm_storeu_si128(
@@ -501,10 +526,11 @@ fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool>(
                 );
             }
 
-            let p3 = subgreen_pack_16px(
+            let p3 = subgreen_pack_16px::<SUB_BG>(
                 _mm512_loadu_si512(src_p.add(x + 48).cast()),
                 shuf_g,
                 pack_idx,
+                sub_sg_vec,
             );
             if HAS_ALPHA {
                 _mm_storeu_si128(
@@ -522,8 +548,12 @@ fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool>(
             di += 192;
         }
         while x < lim16 {
-            let packed =
-                subgreen_pack_16px(_mm512_loadu_si512(src_p.add(x).cast()), shuf_g, pack_idx);
+            let packed = subgreen_pack_16px::<SUB_BG>(
+                _mm512_loadu_si512(src_p.add(x).cast()),
+                shuf_g,
+                pack_idx,
+                sub_sg_vec,
+            );
             store_48(&mut *bgr_p.add(di).cast::<[u8; 48]>(), packed);
             if HAS_ALPHA {
                 _mm_storeu_si128(
@@ -538,10 +568,11 @@ fn bgra_to_subgreen_bgr3_impl<const HAS_ALPHA: bool>(
         if rem != 0 {
             let src_mask = (1u64 << (rem * 4)) - 1;
             let bgr_mask = (1u64 << (rem * 3)) - 1;
-            let packed = subgreen_pack_16px(
+            let packed = subgreen_pack_16px::<SUB_BG>(
                 _mm512_maskz_loadu_epi8(src_mask, src_p.add(lim16).cast()),
                 shuf_g,
                 pack_idx,
+                sub_sg_vec,
             );
             _mm512_mask_storeu_epi8(bgr_p.add(di).cast(), bgr_mask, packed);
             if HAS_ALPHA {
@@ -841,11 +872,16 @@ fn row_subup3_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
-unsafe fn unpack_16px_bgr_to_bgra<const STREAM: bool, const CONST_ALPHA: bool>(
+unsafe fn unpack_16px_bgr_to_bgra<
+    const STREAM: bool,
+    const CONST_ALPHA: bool,
+    const ADD_BG: bool,
+>(
     bgr: __m512i,
     shuf_g: __m512i,
     unpack_bgr: __m512i,
     unpack_bgra: __m512i,
+    add_sg_vec: __m512i,
     rgb_mask: __m512i,
     const_alpha_vec: __m512i,
     alpha_p: *const u8,
@@ -857,14 +893,20 @@ unsafe fn unpack_16px_bgr_to_bgra<const STREAM: bool, const CONST_ALPHA: bool>(
     // `dst_p.add(x)` when `STREAM` is `true`.
     unsafe {
         let bgra = if CONST_ALPHA {
-            let sg = _mm512_permutexvar_epi8(unpack_bgr, bgr);
+            let mut sg = _mm512_permutexvar_epi8(unpack_bgr, bgr);
+            if ADD_BG {
+                sg = _mm512_add_epi8(sg, add_sg_vec);
+            }
             let g = _mm512_shuffle_epi8(sg, shuf_g);
             // `(A & B) | C` (`0xEA`): preserves B, G, R and overwrites alpha
             // byte `3` with `const_alpha` using zero opmask registers.
             _mm512_ternarylogic_epi32::<0xEA>(_mm512_add_epi8(sg, g), rgb_mask, const_alpha_vec)
         } else {
             let a128 = _mm_loadu_si128(alpha_p.add(x).cast::<__m128i>());
-            let sg = _mm512_permutex2var_epi8(bgr, unpack_bgra, _mm512_zextsi128_si512(a128));
+            let mut sg = _mm512_permutex2var_epi8(bgr, unpack_bgra, _mm512_zextsi128_si512(a128));
+            if ADD_BG {
+                sg = _mm512_add_epi8(sg, add_sg_vec);
+            }
             let g = _mm512_shuffle_epi8(sg, shuf_g);
             _mm512_add_epi8(sg, g)
         };
@@ -879,10 +921,15 @@ unsafe fn unpack_16px_bgr_to_bgra<const STREAM: bool, const CONST_ALPHA: bool>(
 
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-unsafe fn subgreen_bgr3_to_bgra_impl<const STREAM: bool, const CONST_ALPHA: bool>(
+unsafe fn subgreen_bgr3_to_bgra_impl<
+    const STREAM: bool,
+    const CONST_ALPHA: bool,
+    const ADD_BG: bool,
+>(
     src_bgr: &[u8],
     alpha_row: &[u8],
     const_alpha: u8,
+    add_sg: [u8; 3],
     dst: &mut [MaybeUninit<Vec4u8>],
 ) {
     let tw = dst.len();
@@ -909,6 +956,9 @@ unsafe fn subgreen_bgr3_to_bgra_impl<const STREAM: bool, const CONST_ALPHA: bool
         let shuf_g = load_table(&SHUF_G);
         let unpack_bgr = load_table(&UNPACK_BGR_IDX);
         let unpack_bgra = load_table(&UNPACK_BGRA_IDX);
+        let add_sg_vec = _mm512_set1_epi32(
+            u32::from_le_bytes([add_sg[0], add_sg[1], add_sg[2], 0]).cast_signed(),
+        );
         let rgb_mask = _mm512_set1_epi32(0x00FF_FFFFu32.cast_signed());
         let const_alpha_vec = _mm512_set1_epi32((u32::from(const_alpha) << 24).cast_signed());
         let src_p = src_bgr.as_ptr();
@@ -920,44 +970,48 @@ unsafe fn subgreen_bgr3_to_bgra_impl<const STREAM: bool, const CONST_ALPHA: bool
             let v1 = _mm512_loadu_si512(src_p.add(si + 64).cast());
             let v2 = _mm512_loadu_si512(src_p.add(si + 128).cast());
             let [c0, c1, c2, c3] = split_192_to_4x48(v0, v1, v2);
-            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA, ADD_BG>(
                 c0,
                 shuf_g,
                 unpack_bgr,
                 unpack_bgra,
+                add_sg_vec,
                 rgb_mask,
                 const_alpha_vec,
                 alpha_p,
                 dst_p,
                 x,
             );
-            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA, ADD_BG>(
                 c1,
                 shuf_g,
                 unpack_bgr,
                 unpack_bgra,
+                add_sg_vec,
                 rgb_mask,
                 const_alpha_vec,
                 alpha_p,
                 dst_p,
                 x + 16,
             );
-            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA, ADD_BG>(
                 c2,
                 shuf_g,
                 unpack_bgr,
                 unpack_bgra,
+                add_sg_vec,
                 rgb_mask,
                 const_alpha_vec,
                 alpha_p,
                 dst_p,
                 x + 32,
             );
-            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA, ADD_BG>(
                 c3,
                 shuf_g,
                 unpack_bgr,
                 unpack_bgra,
+                add_sg_vec,
                 rgb_mask,
                 const_alpha_vec,
                 alpha_p,
@@ -969,11 +1023,12 @@ unsafe fn subgreen_bgr3_to_bgra_impl<const STREAM: bool, const CONST_ALPHA: bool
         }
         while x < lim16 {
             let bgr = load_48(&*src_p.add(si).cast::<[u8; 48]>());
-            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA, ADD_BG>(
                 bgr,
                 shuf_g,
                 unpack_bgr,
                 unpack_bgra,
+                add_sg_vec,
                 rgb_mask,
                 const_alpha_vec,
                 alpha_p,
@@ -989,13 +1044,19 @@ unsafe fn subgreen_bgr3_to_bgra_impl<const STREAM: bool, const CONST_ALPHA: bool
             let dst_mask = (1u64 << (rem * 4)) - 1;
             let bgr = _mm512_maskz_loadu_epi8(bgr_mask, src_p.add(si).cast());
             let bgra = if CONST_ALPHA {
-                let sg = _mm512_permutexvar_epi8(unpack_bgr, bgr);
+                let mut sg = _mm512_permutexvar_epi8(unpack_bgr, bgr);
+                if ADD_BG {
+                    sg = _mm512_add_epi8(sg, add_sg_vec);
+                }
                 let g = _mm512_shuffle_epi8(sg, shuf_g);
                 _mm512_ternarylogic_epi32::<0xEA>(_mm512_add_epi8(sg, g), rgb_mask, const_alpha_vec)
             } else {
                 let alpha_mask = (1u64 << rem) - 1;
                 let a = _mm512_maskz_loadu_epi8(alpha_mask, alpha_p.add(lim16).cast());
-                let sg = _mm512_permutex2var_epi8(bgr, unpack_bgra, a);
+                let mut sg = _mm512_permutex2var_epi8(bgr, unpack_bgra, a);
+                if ADD_BG {
+                    sg = _mm512_add_epi8(sg, add_sg_vec);
+                }
                 let g = _mm512_shuffle_epi8(sg, shuf_g);
                 _mm512_add_epi8(sg, g)
             };
@@ -1073,44 +1134,49 @@ unsafe fn row_up_subgreen_bgr3_to_bgra_impl<
                 _mm512_storeu_si512(dec_p.add(si + 128).cast(), d2);
             }
             let [c0, c1, c2, c3] = split_192_to_4x48(d0, d1, d2);
-            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+            let zero_bg = _mm512_setzero_si512();
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA, false>(
                 c0,
                 shuf_g,
                 unpack_bgr,
                 unpack_bgra,
+                zero_bg,
                 rgb_mask,
                 const_alpha_vec,
                 alpha_p,
                 dst_p,
                 x,
             );
-            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA, false>(
                 c1,
                 shuf_g,
                 unpack_bgr,
                 unpack_bgra,
+                zero_bg,
                 rgb_mask,
                 const_alpha_vec,
                 alpha_p,
                 dst_p,
                 x + 16,
             );
-            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA, false>(
                 c2,
                 shuf_g,
                 unpack_bgr,
                 unpack_bgra,
+                zero_bg,
                 rgb_mask,
                 const_alpha_vec,
                 alpha_p,
                 dst_p,
                 x + 32,
             );
-            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA, false>(
                 c3,
                 shuf_g,
                 unpack_bgr,
                 unpack_bgra,
+                zero_bg,
                 rgb_mask,
                 const_alpha_vec,
                 alpha_p,
@@ -1134,11 +1200,12 @@ unsafe fn row_up_subgreen_bgr3_to_bgra_impl<
                 _mm_storeu_si128(dec_p.add(si + 32).cast::<__m128i>(), d_hi);
             }
             let dec = _mm512_inserti32x4::<2>(_mm512_zextsi256_si512(d_lo), d_hi);
-            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA>(
+            unpack_16px_bgr_to_bgra::<STREAM, CONST_ALPHA, false>(
                 dec,
                 shuf_g,
                 unpack_bgr,
                 unpack_bgra,
+                _mm512_setzero_si512(),
                 rgb_mask,
                 const_alpha_vec,
                 alpha_p,
@@ -1673,7 +1740,7 @@ impl AosKernel for Kernel {
         dst_alpha: &mut [u8],
     ) {
         // SAFETY: `Kernel` witnesses AVX-512 support.
-        unsafe { bgra_to_subgreen_bgr3_impl::<HAS_ALPHA>(src, dst_bgr, dst_alpha) };
+        unsafe { bgra_to_subgreen_bgr3_impl::<HAS_ALPHA, false>(src, dst_bgr, dst_alpha, [0; 3]) };
     }
 
     #[inline(always)]
@@ -1728,7 +1795,13 @@ impl AosKernel for Kernel {
     ) {
         // SAFETY: `Kernel` witnesses AVX-512 support and caller upholds alignment.
         unsafe {
-            subgreen_bgr3_to_bgra_impl::<STREAM, CONST_ALPHA>(src_bgr, alpha_row, const_alpha, dst)
+            subgreen_bgr3_to_bgra_impl::<STREAM, CONST_ALPHA, false>(
+                src_bgr,
+                alpha_row,
+                const_alpha,
+                [0; 3],
+                dst,
+            )
         };
     }
 
@@ -2611,8 +2684,118 @@ struct ColBgra8 {
 
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
+unsafe fn row_first_diff_x_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> u16 {
+    let mut x = 0usize;
+    // SAFETY: Caller guarantees AVX-512BW+VL+VBMI and `a`/`b` valid for `tw` reads.
+    unsafe {
+        let mask_rgb = _mm512_set1_epi32(0x00FF_FFFF);
+        while x + 16 <= tw {
+            let va = _mm512_loadu_si512(a.add(x).cast::<__m512i>());
+            let vb = _mm512_loadu_si512(b.add(x).cast::<__m512i>());
+            let neq = _mm512_test_epi32_mask(_mm512_xor_si512(va, vb), mask_rgb);
+            if neq != 0 {
+                return (x + neq.trailing_zeros() as usize) as u16;
+            }
+            x += 16;
+        }
+        if x < tw {
+            let k = (1u16 << (tw - x)) - 1;
+            let va = _mm512_maskz_loadu_epi32(k, a.add(x).cast::<i32>());
+            let vb = _mm512_maskz_loadu_epi32(k, b.add(x).cast::<i32>());
+            let neq = _mm512_test_epi32_mask(_mm512_xor_si512(va, vb), mask_rgb);
+            if neq != 0 {
+                return (x + neq.trailing_zeros() as usize) as u16;
+            }
+        }
+    }
+    tw as u16
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn row_last_diff_end_rgb_impl(a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> u16 {
+    let mut x = tw;
+    // SAFETY: Caller guarantees AVX-512BW+VL+VBMI and `a`/`b` valid for `tw` reads.
+    unsafe {
+        let mask_rgb = _mm512_set1_epi32(0x00FF_FFFF);
+        while x >= 16 {
+            x -= 16;
+            let va = _mm512_loadu_si512(a.add(x).cast::<__m512i>());
+            let vb = _mm512_loadu_si512(b.add(x).cast::<__m512i>());
+            let neq = _mm512_test_epi32_mask(_mm512_xor_si512(va, vb), mask_rgb);
+            if neq != 0 {
+                return (x + (16 - neq.leading_zeros() as usize)) as u16;
+            }
+        }
+        if x > 0 {
+            let k = (1u16 << x) - 1;
+            let va = _mm512_maskz_loadu_epi32(k, a.cast::<i32>());
+            let vb = _mm512_maskz_loadu_epi32(k, b.cast::<i32>());
+            let neq = _mm512_test_epi32_mask(_mm512_xor_si512(va, vb), mask_rgb);
+            if neq != 0 {
+                return (16 - neq.leading_zeros() as usize) as u16;
+            }
+        }
+    }
+    0
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn build_side_rep_words_impl<const IS_LEFT: bool>(
+    bounds: &[u16; TILE_H],
+    bh: usize,
+    sx: u16,
+) -> [u64; 4] {
+    assert!(bh <= TILE_H);
+    let mut words = [0u64; 4];
+    let n_words = bh.div_ceil(64);
+    let vsx = _mm512_set1_epi16(sx.cast_signed());
+    let base = bounds.as_ptr();
+    // SAFETY: `bounds` has `TILE_H = 256` initialized `u16`s, so every
+    // 32-element (`64 B`) load at `w_idx * 64 + {0, 32}` (`w_idx < 4`) is
+    // strictly in bounds.
+    unsafe {
+        for (w_idx, slot) in words.iter_mut().enumerate().take(n_words) {
+            let p = base.add(w_idx * 64);
+            let v0 = _mm512_loadu_si512(p.cast::<__m512i>());
+            let v1 = _mm512_loadu_si512(p.add(32).cast::<__m512i>());
+            let (lo32, hi32) = if IS_LEFT {
+                (
+                    _mm512_cmpge_epu16_mask(v0, vsx),
+                    _mm512_cmpge_epu16_mask(v1, vsx),
+                )
+            } else {
+                (
+                    _mm512_cmple_epu16_mask(v0, vsx),
+                    _mm512_cmple_epu16_mask(v1, vsx),
+                )
+            };
+            *slot = (u64::from(lo32) | (u64::from(hi32) << 32)) & valid_row_mask(w_idx, bh);
+        }
+    }
+    words
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn pad_col_3b_avx512(col_ptr: *mut u8, bh: usize, pad_h: usize, pad_u32: u32) {
+    // SAFETY: Caller guarantees `col_ptr` is writable for 176 bytes and `bh < pad_h <= 48`.
+    unsafe {
+        let mut p = bh * 3;
+        let end = pad_h * 3;
+        let le = pad_u32.to_le();
+        while p < end {
+            col_ptr.add(p).cast::<u32>().write_unaligned(le);
+            p += 3;
+        }
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
 #[allow(clippy::too_many_arguments)]
-unsafe fn encode_sc_band_subtmpl_impl(
+unsafe fn encode_sc_band_subtmpl_impl<const SUB_BG: bool>(
     src_base: *const Vec4u8,
     stride_px: usize,
     tw: usize,
@@ -2645,6 +2828,10 @@ unsafe fn encode_sc_band_subtmpl_impl(
         );
         let solid_bgrx = u32::from_le_bytes([solid_rgb[0], solid_rgb[1], solid_rgb[2], 0xFF]);
         let vsolid = _mm256_set1_epi32(solid_bgrx.cast_signed());
+        let dict_sg = subgreen_fwd_rgb(solid_rgb[0], solid_rgb[1], solid_rgb[2]);
+        let vdict_sg = _mm256_set1_epi32(
+            u32::from_le_bytes([dict_sg[0], dict_sg[1], dict_sg[2], 0]).cast_signed(),
+        );
         let mut col8 = MaybeUninit::<ColBuf8>::uninit();
         let col8_base = col8.as_mut_ptr().cast::<u8>();
         let dst_ptr = dst.as_mut_ptr();
@@ -2670,9 +2857,15 @@ unsafe fn encode_sc_band_subtmpl_impl(
                 continue;
             }
 
-            let vref_sg = _mm256_sub_epi8(vref, _mm256_shuffle_epi8(vref, shuf_g));
             let mut sgt = [0u32; 8];
-            _mm256_storeu_si256(sgt.as_mut_ptr().cast::<__m256i>(), vref_sg);
+            if !SUB_BG {
+                let vref_sg = _mm256_sub_epi8(vref, _mm256_shuffle_epi8(vref, shuf_g));
+                _mm256_storeu_si256(sgt.as_mut_ptr().cast::<__m256i>(), vref_sg);
+            } else if pad_h > bh {
+                let vref_sg = _mm256_sub_epi8(vref, _mm256_shuffle_epi8(vref, shuf_g));
+                let vpad_sg = _mm256_sub_epi8(vref_sg, vdict_sg);
+                _mm256_storeu_si256(sgt.as_mut_ptr().cast::<__m256i>(), vpad_sg);
+            }
 
             let mut y = 0usize;
             while y < bh {
@@ -2688,7 +2881,11 @@ unsafe fn encode_sc_band_subtmpl_impl(
                 while m != 0 {
                     let c = m.trailing_zeros() as usize;
                     m &= m - 1;
-                    let vs = _mm256_set1_epi32((sgt[c] & 0x00FF_FFFF).cast_signed());
+                    let vs = if SUB_BG {
+                        vdict_sg
+                    } else {
+                        _mm256_set1_epi32((sgt[c] & 0x00FF_FFFF).cast_signed())
+                    };
                     store_sg_bgr3_sub_8px_avx512(
                         r[c],
                         col8_base.add(c * 176 + yoff),
@@ -2707,7 +2904,11 @@ unsafe fn encode_sc_band_subtmpl_impl(
                 m &= m - 1;
                 let col_ptr = col8_base.add(c * 176);
                 if pad_h > bh {
-                    zero_pad_col_avx512(col_ptr, pad_start, col_b, zero);
+                    if SUB_BG && (sgt[c] & 0x00FF_FFFF) != 0 {
+                        pad_col_3b_avx512(col_ptr, bh, pad_h, sgt[c]);
+                    } else {
+                        zero_pad_col_avx512(col_ptr, pad_start, col_b, zero);
+                    }
                 }
                 copy_col_bytes_avx512(col_ptr, dst_ptr.add(out_pos), col_b);
                 out_pos += col_b;
@@ -2716,7 +2917,7 @@ unsafe fn encode_sc_band_subtmpl_impl(
         }
 
         if xb < tw {
-            out_pos += encode_sc_band_subtmpl_tail_cold(
+            out_pos += encode_sc_band_tail_cold::<SUB_BG>(
                 src_base,
                 stride_px,
                 tw,
@@ -2737,7 +2938,7 @@ unsafe fn encode_sc_band_subtmpl_impl(
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
-unsafe fn decode_sc_band_subtmpl_impl(
+unsafe fn decode_sc_band_subtmpl_impl<const SUB_BG: bool>(
     src: &[u8],
     mask_in: &[u8],
     dst_base: *mut MaybeUninit<Vec4u8>,
@@ -2767,6 +2968,10 @@ unsafe fn decode_sc_band_subtmpl_impl(
         let am = _mm256_set1_epi32(0xFF00_0000u32.cast_signed());
         let solid_bgrx = u32::from_le_bytes([solid_rgb[0], solid_rgb[1], solid_rgb[2], 0xFF]);
         let vsolid = _mm256_set1_epi32(solid_bgrx.cast_signed());
+        let dict_sg = subgreen_fwd_rgb(solid_rgb[0], solid_rgb[1], solid_rgb[2]);
+        let vdict_sg = _mm256_set1_epi32(
+            u32::from_le_bytes([dict_sg[0], dict_sg[1], dict_sg[2], 0]).cast_signed(),
+        );
         let mut col_bgra = MaybeUninit::<ColBgra8>::uninit();
         let col_bgra_base = col_bgra.as_mut_ptr().cast::<u32>();
 
@@ -2788,13 +2993,19 @@ unsafe fn decode_sc_band_subtmpl_impl(
             let mut ref8 = [0u32; 8];
             let mut sgt = [0u32; 8];
             _mm256_storeu_si256(ref8.as_mut_ptr().cast::<__m256i>(), vref);
-            let vref_sg = _mm256_sub_epi8(vref, _mm256_shuffle_epi8(vref, shuf_g));
-            _mm256_storeu_si256(sgt.as_mut_ptr().cast::<__m256i>(), vref_sg);
+            if !SUB_BG {
+                let vref_sg = _mm256_sub_epi8(vref, _mm256_shuffle_epi8(vref, shuf_g));
+                _mm256_storeu_si256(sgt.as_mut_ptr().cast::<__m256i>(), vref_sg);
+            }
 
             for c in 0..8 {
                 let col_ptr = col_bgra_base.add(c * 48);
                 if ((act_m >> c) & 1) != 0 {
-                    let vs = _mm256_set1_epi32((sgt[c] & 0x00FF_FFFF).cast_signed());
+                    let vs = if SUB_BG {
+                        vdict_sg
+                    } else {
+                        _mm256_set1_epi32((sgt[c] & 0x00FF_FFFF).cast_signed())
+                    };
                     let mut y = 0usize;
                     while y < bh {
                         let off = in_pos + y * 3;
@@ -2851,7 +3062,7 @@ unsafe fn decode_sc_band_subtmpl_impl(
         }
 
         if xb < tw {
-            in_pos += decode_sc_band_subtmpl_tail_cold(
+            in_pos += decode_sc_band_tail_cold::<SUB_BG>(
                 &src[in_pos..],
                 mask_in,
                 dst_base,
@@ -2890,7 +3101,57 @@ impl BandRepRowKernel for Kernel {
     }
 
     #[inline(always)]
-    unsafe fn encode_sc_band_subtmpl(
+    unsafe fn row_first_diff_x_rgb(self, a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> u16 {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support;
+        // caller guarantees `a`/`b` valid for `tw` reads.
+        unsafe { row_first_diff_x_rgb_impl(a, b, tw) }
+    }
+
+    #[inline(always)]
+    unsafe fn row_last_diff_end_rgb(self, a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> u16 {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support;
+        // caller guarantees `a`/`b` valid for `tw` reads.
+        unsafe { row_last_diff_end_rgb_impl(a, b, tw) }
+    }
+
+    #[inline(always)]
+    fn build_side_rep_words<const IS_LEFT: bool>(
+        self,
+        bounds: &[u16; TILE_H],
+        bh: usize,
+        sx: u16,
+    ) -> [u64; 4] {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { build_side_rep_words_impl::<IS_LEFT>(bounds, bh, sx) }
+    }
+
+    #[inline(always)]
+    fn bgra_to_subgreen_bgr3_subbg(
+        self,
+        src: BufferPointer<Vec4u8>,
+        dst_bgr: &mut [u8],
+        sub_sg: [u8; 3],
+    ) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { bgra_to_subgreen_bgr3_impl::<false, true>(src, dst_bgr, &mut [], sub_sg) };
+    }
+
+    #[inline(always)]
+    unsafe fn subgreen_bgr3_addbg_to_bgra<const STREAM: bool>(
+        self,
+        src_bgr: &[u8],
+        add_sg: [u8; 3],
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support;
+        // caller upholds alignment.
+        unsafe {
+            subgreen_bgr3_to_bgra_impl::<STREAM, true, true>(src_bgr, &[], 0xFF, add_sg, dst)
+        };
+    }
+
+    #[inline(always)]
+    unsafe fn encode_sc_band<const SUB_BG: bool>(
         self,
         src_base: *const Vec4u8,
         stride_px: usize,
@@ -2905,14 +3166,14 @@ impl BandRepRowKernel for Kernel {
         // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support;
         // caller upholds all preconditions.
         unsafe {
-            encode_sc_band_subtmpl_impl(
+            encode_sc_band_subtmpl_impl::<SUB_BG>(
                 src_base, stride_px, tw, bh, pad_h, tmpl_row, solid_rgb, mask_out, dst,
             )
         }
     }
 
     #[inline(always)]
-    unsafe fn decode_sc_band_subtmpl(
+    unsafe fn decode_sc_band<const SUB_BG: bool>(
         self,
         src: &[u8],
         mask_in: &[u8],
@@ -2927,7 +3188,7 @@ impl BandRepRowKernel for Kernel {
         // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support;
         // caller upholds all preconditions.
         unsafe {
-            decode_sc_band_subtmpl_impl(
+            decode_sc_band_subtmpl_impl::<SUB_BG>(
                 src, mask_in, dst_base, stride_px, tw, bh, pad_h, tmpl_row, solid_rgb,
             )
         }

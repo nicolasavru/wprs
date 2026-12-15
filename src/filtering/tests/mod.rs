@@ -2448,6 +2448,7 @@ fn decompress_and_unfilter_with_tier(
             tiles.metadata,
             tiles.metadata.stride as usize,
             None,
+            &[],
             &tiles.tile_rects,
             Some(output_buf),
             None,

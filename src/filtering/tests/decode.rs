@@ -332,6 +332,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                dict_ops: Vec::new(),
                 tile_rects: two_tiles.tile_rects.clone(),
             },
             tiles: rx_short,
@@ -358,6 +359,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                dict_ops: Vec::new(),
                 tile_rects: vec![],
             },
             // Non-incremental covering only half the frame.
@@ -369,6 +371,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                dict_ops: Vec::new(),
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -385,6 +388,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                dict_ops: Vec::new(),
                 tile_rects: vec![
                     TileRect {
                         x: 0,
@@ -409,6 +413,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                dict_ops: Vec::new(),
                 tile_rects: vec![TileRect {
                     x: 32,
                     y: 0,
@@ -432,6 +437,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                     h: 56,
                 }],
                 reset_tile_cache: None,
+                dict_ops: Vec::new(),
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -838,6 +844,7 @@ fn test_palette_streaming_roundtrip_and_malformed_unfilter_all_tiers() {
                     meta,
                     meta.stride as usize,
                     None,
+                    &[],
                     &tile_rects,
                     Some(&mut canvas),
                     None,
@@ -983,6 +990,7 @@ fn test_aos_mixed_predictor_transitions_across_tiers() {
                             meta,
                             meta.stride as usize,
                             None,
+                            &[],
                             &tile_rects,
                             Some(&mut canvas),
                             use_cache.then_some(&mut cache),

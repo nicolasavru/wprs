@@ -1320,6 +1320,7 @@ fn test_tile_cache_with_copy_rect_and_malformed_decode_rejections() {
             incremental: true,
             copy_rects: Vec::new(),
             reset_tile_cache: reset,
+            dict_ops: Vec::new(),
             tile_rects: rects,
         };
 
@@ -1653,7 +1654,7 @@ fn test_client_tile_cache_evict_resync_capacity_retention_and_rss_cap() {
             assert_eq!(plan.l1_promote_jobs.len(), 1);
             let job = plan.l1_promote_jobs[0];
             {
-                let (sync_l1, _) = cli.step2_views();
+                let (sync_l1, _, _) = cli.step2_views();
                 // SAFETY: Exclusive single-threaded ownership of `job.l1_idx`.
                 let mut claimed = unsafe { sync_l1.claim_l1_slot(worker_idx, job) };
                 {
@@ -1691,7 +1692,7 @@ fn test_client_tile_cache_evict_resync_capacity_retention_and_rss_cap() {
 
     // 2. In-band reset retains L1 capacity and returns each 256 KiB buffer
     //    to its owning worker's recycle shard.
-    cli.apply_header_ops(Some(l2_cfg)).unwrap();
+    cli.apply_header_ops(Some(l2_cfg), &[]).unwrap();
     assert_eq!(cli.occupied_slots(), 0);
     assert_eq!(cli.l1_occupied_slots(), 0);
     assert_eq!(cli.l1_used_bytes(), 0);
@@ -2029,6 +2030,7 @@ fn test_direct_cold_fill_concurrent_dedup_hybrid_disconnect_and_overflow() {
                 sub_quads: None,
                 l2_bytes: 1024,
                 promo_mask: 0,
+                dict_id: 0,
             });
         }
         srv_bytes.commit_cold_fill(
@@ -2137,6 +2139,7 @@ fn test_s3fifo_step2_l1_zero_and_deferred_hits_miri_safe() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                dict_ops: Vec::new(),
                 tile_rects,
             },
             tiles: rx,
@@ -2822,7 +2825,7 @@ fn test_uninit_shadow_slot_and_row_scratch_miri_safe() {
     assert_eq!(plan.l1_promote_jobs.len(), 1);
     let job = plan.l1_promote_jobs[0];
     {
-        let (sync_l1, _) = cli.step2_views();
+        let (sync_l1, _, _) = cli.step2_views();
         // SAFETY: Single-threaded exclusive ownership of `job.l1_idx`.
         let mut claimed = unsafe { sync_l1.claim_l1_slot(0, job) };
         {
@@ -3212,6 +3215,7 @@ fn test_uninit_shadow_full_frame_and_puts_only_soundness() {
                     incremental: true,
                     copy_rects: Vec::new(),
                     reset_tile_cache: None,
+                    dict_ops: Vec::new(),
                     tile_rects: vec![r64],
                 },
                 tiles: rx,
@@ -4645,6 +4649,7 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                dict_ops: Vec::new(),
                 tile_rects: rects,
             },
             tiles: rx,

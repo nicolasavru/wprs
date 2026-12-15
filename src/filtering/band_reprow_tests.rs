@@ -271,7 +271,7 @@ impl WithRowKernel for CrossTierParityCheck<'_> {
         let tmpl_ptr = self.tmpl.map(<[Vec4u8]>::as_ptr);
         // SAFETY: Buffers sized to exact contract.
         let written = unsafe {
-            kernel.encode_sc_band_subtmpl(
+            kernel.encode_sc_band::<false>(
                 self.band.as_ptr(),
                 self.stride_px,
                 self.tw,
@@ -287,9 +287,9 @@ impl WithRowKernel for CrossTierParityCheck<'_> {
 
         let mut decoded = vec![MaybeUninit::<Vec4u8>::uninit(); self.bh * self.stride_px];
         // SAFETY: `decoded` has `bh * stride_px` slots, `tmpl_ptr` is disjoint,
-        // `mask` and `encoded` came straight from `encode_sc_band_subtmpl`.
+        // `mask` and `encoded` came straight from `encode_sc_band::<false>`.
         let consumed = unsafe {
-            kernel.decode_sc_band_subtmpl(
+            kernel.decode_sc_band::<false>(
                 &encoded,
                 &mask,
                 decoded.as_mut_ptr(),
@@ -463,6 +463,311 @@ fn test_band_reprow_simd_kernels_match_scalar_across_all_tiers() {
     }
 }
 
+struct DictSimdParityCheck<'a> {
+    r0: &'a [Vec4u8],
+    r1: &'a [Vec4u8],
+    band: &'a [Vec4u8],
+    stride_px: usize,
+    tw: usize,
+    bh: usize,
+    pad_h: usize,
+    tmpl: Option<&'a [Vec4u8]>,
+    dict_bg: [u8; 3],
+    bounds: &'a [u16; TILE_H],
+    bound_bh: usize,
+    sx: u16,
+    allow_stream: bool,
+}
+
+impl WithRowKernel for DictSimdParityCheck<'_> {
+    type Output = (
+        u16,
+        u16,
+        [u64; 4],
+        [u64; 4],
+        Vec<u8>,
+        Vec<Vec4u8>,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<Vec4u8>,
+    );
+
+    fn call<K: RowKernel>(self, kernel: K) -> Self::Output {
+        // SAFETY: Test slices have exact length `tw`.
+        let first_diff =
+            unsafe { kernel.row_first_diff_x_rgb(self.r0.as_ptr(), self.r1.as_ptr(), self.tw) };
+        // SAFETY: Test slices have exact length `tw`.
+        let last_diff =
+            unsafe { kernel.row_last_diff_end_rgb(self.r0.as_ptr(), self.r1.as_ptr(), self.tw) };
+        let left_rep = kernel.build_side_rep_words::<true>(self.bounds, self.bound_bh, self.sx);
+        let right_rep = kernel.build_side_rep_words::<false>(self.bounds, self.bound_bh, self.sx);
+
+        let sg_dict = subgreen_fwd_rgb(self.dict_bg[0], self.dict_bg[1], self.dict_bg[2]);
+        let mut row_bgr = vec![0xAAu8; self.tw * 3];
+        let r0_ptr = self.r0.as_ptr();
+        // SAFETY: `self.r0` outlives `bp`.
+        let bp = unsafe { BufferPointer::new(&r0_ptr, self.tw) };
+        kernel.bgra_to_subgreen_bgr3_subbg(bp, &mut row_bgr, sg_dict);
+
+        let mut aligned_row = rkyv::util::AlignedVec::<64>::with_capacity(self.tw * 4);
+        aligned_row.resize(self.tw * 4, 0x5Au8);
+        // SAFETY: `aligned_row` is 64-byte aligned and holds `self.tw` `Vec4u8`s.
+        let dst_row_uninit = unsafe {
+            std::slice::from_raw_parts_mut(
+                aligned_row.as_mut_ptr().cast::<MaybeUninit<Vec4u8>>(),
+                self.tw,
+            )
+        };
+        if self.allow_stream && self.tw.is_multiple_of(16) {
+            // SAFETY: `aligned_row` is 64-byte aligned and `tw % 16 == 0`.
+            unsafe {
+                kernel.subgreen_bgr3_addbg_to_bgra::<true>(&row_bgr, sg_dict, dst_row_uninit);
+            }
+            kernel.fence_stream();
+        } else {
+            // SAFETY: `STREAM = false` requires no extra alignment.
+            unsafe {
+                kernel.subgreen_bgr3_addbg_to_bgra::<false>(&row_bgr, sg_dict, dst_row_uninit);
+            }
+        }
+        let mut dec_row = Vec::with_capacity(self.tw);
+        for slot in dst_row_uninit {
+            // SAFETY: `subgreen_bgr3_addbg_to_bgra` initialized every element.
+            dec_row.push(unsafe { slot.assume_init() });
+        }
+
+        let mut mask = vec![0xAAu8; self.tw.div_ceil(8)];
+        let mut encoded = vec![0xCCu8; self.tw * self.pad_h * 3];
+        let tmpl_ptr = self.tmpl.map(<[Vec4u8]>::as_ptr);
+        // SAFETY: Buffers sized to exact contract.
+        let written = unsafe {
+            kernel.encode_sc_band::<true>(
+                self.band.as_ptr(),
+                self.stride_px,
+                self.tw,
+                self.bh,
+                self.pad_h,
+                tmpl_ptr,
+                self.dict_bg,
+                &mut mask,
+                &mut encoded,
+            )
+        };
+        encoded.truncate(written);
+
+        let mut decoded = vec![MaybeUninit::<Vec4u8>::uninit(); self.bh * self.stride_px];
+        // SAFETY: `decoded` has `bh * stride_px` slots, `tmpl_ptr` is disjoint,
+        // `mask` and `encoded` came directly from `encode_sc_band::<true>`.
+        let consumed = unsafe {
+            kernel.decode_sc_band::<true>(
+                &encoded,
+                &mask,
+                decoded.as_mut_ptr(),
+                self.stride_px,
+                self.tw,
+                self.bh,
+                self.pad_h,
+                tmpl_ptr,
+                self.dict_bg,
+            )
+        };
+        assert_eq!(consumed, written);
+
+        let mut out_px = Vec::with_capacity(self.bh * self.tw);
+        for k in 0..self.bh {
+            for x in 0..self.tw {
+                // SAFETY: `decode_sc_band::<true>` initialized `[0..bh) x [0..tw)`.
+                out_px.push(unsafe { decoded[k * self.stride_px + x].assume_init() });
+            }
+        }
+        (
+            first_diff, last_diff, left_rep, right_rep, row_bgr, dec_row, mask, encoded, out_px,
+        )
+    }
+}
+
+#[test]
+fn test_band_reprow_dict_and_xsplit_simd_kernels_match_scalar_across_all_tiers() {
+    let mut seed = 0x517C_C1B7_2722_0A95u64;
+    let widths: &[usize] = if cfg!(miri) {
+        &[1, 4, 7, 16, 33]
+    } else {
+        &[
+            1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65,
+        ]
+    };
+    let bh_pad_cases: &[(usize, usize)] = if cfg!(miri) {
+        &[(1, 1), (5, 8), (11, 16)]
+    } else {
+        &[(1, 1), (3, 7), (8, 8), (11, 16), (17, 24), (32, 48)]
+    };
+
+    // Exercise unsigned u16 boundary values including >= 0x8000 (tests signed bias in SSSE3).
+    let mut bounds = [0u16; TILE_H];
+    let special_vals: [u16; 12] = [0, 1, 31, 32, 33, 127, 128, 255, 256, 0x7FFF, 0x8000, 0xFFFF];
+    for (i, slot) in bounds.iter_mut().enumerate() {
+        *slot = if i < special_vals.len() {
+            special_vals[i]
+        } else {
+            (make_lcg_u32(&mut seed) & 0xFFFF) as u16
+        };
+    }
+
+    let dict_bg = [30u8, 34, 42];
+    for (w_idx, &tw) in widths.iter().enumerate() {
+        for &(bh, pad_h) in bh_pad_cases {
+            let stride_px = tw + 3;
+            let mut tmpl = Vec::with_capacity(tw);
+            for x in 0..tw {
+                let v = make_lcg_u32(&mut seed);
+                // Mix columns matching `dict_bg` (zero pad) and differing from `dict_bg`
+                // (exercising non-zero `pad_col_3b_*` when `pad_h > bh`).
+                tmpl.push(if x % 3 == 0 {
+                    Vec4u8(dict_bg[0], dict_bg[1], dict_bg[2], (v >> 24) as u8)
+                } else {
+                    Vec4u8(v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8)
+                });
+            }
+
+            // Build `r0`/`r1` covering identical rows (alpha-only diff), first-col diff,
+            // last-col diff, and middle-span diff.
+            let r0 = tmpl.clone();
+            let mut r1 = tmpl.clone();
+            for px in &mut r1 {
+                px.3 ^= 0xA5;
+            }
+            match w_idx % 4 {
+                0 => {}, // identical RGB, differing alpha -> first_diff == tw, last_diff == 0
+                1 => {
+                    r1[0].0 = r1[0].0.wrapping_add(1);
+                },
+                2 => {
+                    r1[tw - 1].2 = r1[tw - 1].2.wrapping_add(1);
+                },
+                _ => {
+                    r1[tw / 3].1 = r1[tw / 3].1.wrapping_add(7);
+                    r1[(2 * tw) / 3].0 = r1[(2 * tw) / 3].0.wrapping_add(13);
+                },
+            }
+
+            let mut band = vec![Vec4u8(0xDE, 0xAD, 0xBE, 0xEF); bh * stride_px];
+            for k in 0..bh {
+                for x in 0..tw {
+                    let blank_col = (x % 4) == 0;
+                    band[k * stride_px + x] = if blank_col {
+                        let mut p = tmpl[x];
+                        p.3 = ((k * 19 + x * 7) & 0xFF) as u8;
+                        p
+                    } else {
+                        let v = make_lcg_u32(&mut seed);
+                        Vec4u8(v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8)
+                    };
+                }
+            }
+
+            let bound_bh = match (w_idx + bh) % 5 {
+                0 => 1,
+                1 => 63,
+                2 => 64,
+                3 => 129,
+                _ => TILE_H,
+            };
+            let sx = special_vals[(w_idx + pad_h) % special_vals.len()];
+
+            for use_tmpl in [true, false] {
+                for allow_stream in [false, true] {
+                    if allow_stream && !tw.is_multiple_of(16) {
+                        continue;
+                    }
+                    let tmpl_opt = use_tmpl.then_some(tmpl.as_slice());
+                    let ref_out = DictSimdParityCheck {
+                        r0: &r0,
+                        r1: &r1,
+                        band: &band,
+                        stride_px,
+                        tw,
+                        bh,
+                        pad_h,
+                        tmpl: tmpl_opt,
+                        dict_bg,
+                        bounds: &bounds,
+                        bound_bh,
+                        sx,
+                        allow_stream,
+                    }
+                    .call(ScalarKernel);
+
+                    // Verify scalar roundtrip on both row subbg/addbg and _SC band.
+                    for (x, (&actual, &orig)) in ref_out.5.iter().zip(&r0).enumerate().take(tw) {
+                        assert_eq!(
+                            actual,
+                            Vec4u8(orig.0, orig.1, orig.2, 0xFF),
+                            "subbg/addbg roundtrip mismatch tw={tw} x={x}"
+                        );
+                    }
+                    for k in 0..bh {
+                        for x in 0..tw {
+                            let orig = band[k * stride_px + x];
+                            assert_eq!(
+                                ref_out.8[k * tw + x],
+                                Vec4u8(orig.0, orig.1, orig.2, 0xFF),
+                                "dict _SC scalar roundtrip mismatch tw={tw} bh={bh} pad_h={pad_h}"
+                            );
+                        }
+                    }
+
+                    for tier in Tier::supported_tiers() {
+                        let got = tier.dispatch(DictSimdParityCheck {
+                            r0: &r0,
+                            r1: &r1,
+                            band: &band,
+                            stride_px,
+                            tw,
+                            bh,
+                            pad_h,
+                            tmpl: tmpl_opt,
+                            dict_bg,
+                            bounds: &bounds,
+                            bound_bh,
+                            sx,
+                            allow_stream,
+                        });
+                        assert_eq!(got.0, ref_out.0, "first_diff tier={} tw={tw}", tier.label());
+                        assert_eq!(got.1, ref_out.1, "last_diff tier={} tw={tw}", tier.label());
+                        assert_eq!(
+                            got.2,
+                            ref_out.2,
+                            "left_rep tier={} bound_bh={bound_bh} sx={sx}",
+                            tier.label()
+                        );
+                        assert_eq!(
+                            got.3,
+                            ref_out.3,
+                            "right_rep tier={} bound_bh={bound_bh} sx={sx}",
+                            tier.label()
+                        );
+                        assert_eq!(got.4, ref_out.4, "subbg_bgr3 tier={} tw={tw}", tier.label());
+                        assert_eq!(
+                            got.5,
+                            ref_out.5,
+                            "addbg_bgra tier={} tw={tw} stream={allow_stream}",
+                            tier.label()
+                        );
+                        assert_eq!(got.6, ref_out.6, "dict mask tier={} tw={tw}", tier.label());
+                        assert_eq!(
+                            got.7,
+                            ref_out.7,
+                            "dict enc tier={} tw={tw} bh={bh} pad_h={pad_h} use_tmpl={use_tmpl}",
+                            tier.label()
+                        );
+                        assert_eq!(got.8, ref_out.8, "dict dec tier={} tw={tw}", tier.label());
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Pure-safe Miri-friendly roundtrip exercising `BandRepRow` encode + decode +
 /// wire framing across opaque `Xrgb8888`, translucent `Argb8888`, odd strides,
 /// `PAD_TOP_MAX24`, `BigRow` (`h > 48`), all-repeat rows, and zero-repeat
@@ -589,6 +894,7 @@ fn test_band_reprow_uncompressed_roundtrip_and_malformed_wire_miri_safe() {
             };
 
             let payload = LeafPayload::BandRepRow {
+                dict_id: 0,
                 is_rep: plan.to_is_rep_bytes(th),
                 fallback_bg,
                 color: EncodedBytes::Uncompressed(stream),
@@ -596,6 +902,7 @@ fn test_band_reprow_uncompressed_roundtrip_and_malformed_wire_miri_safe() {
             };
 
             let LeafPayload::BandRepRow {
+                dict_id: _,
                 is_rep,
                 fallback_bg,
                 color,
@@ -627,11 +934,12 @@ fn test_band_reprow_uncompressed_roundtrip_and_malformed_wire_miri_safe() {
                 // SAFETY: `dst_img` covers `th` rows of `dst_stride >= tw` pixels.
                 let dst_view = unsafe { dst_img.tile_mut(0, 0, tw, th) };
                 let streamed = if has_alpha {
-                    unfilter_band_reprow_leaf::<true>(
+                    unfilter_band_reprow_leaf_with_dict::<true>(
                         tier,
                         allow_stream,
                         is_rep,
                         *fallback_bg,
+                        None,
                         color,
                         alpha,
                         dst_view,
@@ -639,11 +947,12 @@ fn test_band_reprow_uncompressed_roundtrip_and_malformed_wire_miri_safe() {
                     )
                     .unwrap()
                 } else {
-                    unfilter_band_reprow_leaf::<false>(
+                    unfilter_band_reprow_leaf_with_dict::<false>(
                         tier,
                         allow_stream,
                         is_rep,
                         *fallback_bg,
+                        None,
                         color,
                         alpha,
                         dst_view,
@@ -692,11 +1001,12 @@ fn test_band_reprow_uncompressed_roundtrip_and_malformed_wire_miri_safe() {
     // 1x small band (all 9 rows active -> fallback_bg needed), tw=7 -> mask has 1 unused top bit (0x80).
     let bad_mask_stream = vec![0x80u8]; // bit 7 invalid for tw=7
     assert!(
-        unfilter_band_reprow_leaf::<false>(
+        unfilter_band_reprow_leaf_with_dict::<false>(
             Tier::detect(),
             false,
             &[0u8, 0u8],
             Some([0, 0, 0]),
+            None,
             &EncodedBytes::Uncompressed(bad_mask_stream),
             &AlphaChannel::Omitted,
             // SAFETY: `dst_img` covers 9 rows of stride 7.
@@ -707,10 +1017,11 @@ fn test_band_reprow_uncompressed_roundtrip_and_malformed_wire_miri_safe() {
     );
     // Wrong fallback_bg presence rejected.
     assert!(
-        unfilter_band_reprow_leaf::<false>(
+        unfilter_band_reprow_leaf_with_dict::<false>(
             Tier::detect(),
             false,
             &[0u8, 0u8],
+            None,
             None,
             &EncodedBytes::Uncompressed(vec![0x7Fu8]),
             &AlphaChannel::Omitted,
@@ -722,11 +1033,12 @@ fn test_band_reprow_uncompressed_roundtrip_and_malformed_wire_miri_safe() {
     );
     // Truncated stream (active cols declared in mask, 0 data bytes) rejected.
     assert!(
-        unfilter_band_reprow_leaf::<false>(
+        unfilter_band_reprow_leaf_with_dict::<false>(
             Tier::detect(),
             false,
             &[0u8, 0u8],
             Some([0, 0, 0]),
+            None,
             &EncodedBytes::Uncompressed(vec![0x00u8]),
             &AlphaChannel::Omitted,
             // SAFETY: `dst_img` covers 9 rows of stride 7.
@@ -821,7 +1133,7 @@ impl WithRowKernel for EncodeRawStreamHelper<'_> {
                 [masks_start + small_idx * mask_bytes..masks_start + (small_idx + 1) * mask_bytes];
             // SAFETY: Test image and output buffers satisfy all preconditions.
             let written = unsafe {
-                kernel.encode_sc_band_subtmpl(
+                kernel.encode_sc_band::<false>(
                     self.img.row_ptr(by0),
                     stride_px,
                     tw,
@@ -934,4 +1246,145 @@ fn test_band_reprow_full_zstd_pipeline_and_sel_s8_trigger() {
         "smooth photo tile must stay on AosZstd, got {:?}",
         photo_tiles.tiles[0].payload
     );
+}
+
+#[test]
+fn test_dict_stream_bigrow_only_falls_back_to_stateless_unless_xsplit() {
+    use crate::filtering::band_dict::ZstdDDict;
+    use crate::serialization::framing::BandDictKind;
+    use crate::serialization::framing::BandDictMeta;
+
+    // Under Miri, use 64x52 (`2 * BAND_REPROW_X_SPLIT_MIN_SIDE` by
+    // `BAND_REPROW_BIGROW_MAX_H + 4`) so both `BigRow` and `x_split` run within
+    // CI Miri budgets.
+    let (tw, th) = if cfg!(miri) {
+        (64usize, 52usize)
+    } else {
+        (128usize, 96usize)
+    };
+    let meta = BandDictMeta {
+        dict_bg: [24, 28, 32],
+        dict_pad_h: 14,
+    };
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: tw as u32,
+        h: th as u32,
+    };
+
+    // Case 1: `BigRow`-only unsplit tile (zero repeated rows anywhere on either
+    // half) must return `uses_dict == false` and decode bit-exact as stateless.
+    let mut unsplit = vec![Vec4u8(0, 0, 0, 0xFF); tw * th];
+    for y in 0..th {
+        for x in 0..tw {
+            unsplit[y * tw + x] = Vec4u8(
+                (y * 3 + x) as u8,
+                (y * 5 + x * 2) as u8,
+                (y * 7 + x * 3) as u8,
+                0xFF,
+            );
+        }
+    }
+    let p_unsplit = unsplit.as_ptr();
+    // SAFETY: `unsplit` outlives `bp_unsplit`.
+    let bp_unsplit = unsafe { BufferPointer::new(&p_unsplit, unsplit.len()) };
+    let img_unsplit = ImagePointer::new(bp_unsplit, tw, th, tw);
+    let mut stream_buf = Vec::new();
+    let (rep_u, len_u, uses_dict_u) = encode_band_reprow_dict_stream_with(
+        arch::ScalarKernel,
+        img_unsplit,
+        rect,
+        meta,
+        &mut stream_buf,
+    );
+    assert!(
+        !uses_dict_u,
+        "unsplit BigRow-only tile must fall back to stateless (dict_id = 0)"
+    );
+    let plan_u = BandRepRowPlan::from_rep_words(tw, th, rep_u);
+    assert_eq!(plan_u.n_small, 0);
+    let is_rep_u = BandRepRowPlan::encode_is_rep_words(rep_u, th);
+    let mut dst_u = vec![MaybeUninit::<Vec4u8>::uninit(); tw * th];
+    let mut dec_state = DecompressorWorkerState::new(0).unwrap();
+    let dst_img_u = DisjointImageMut::from_slice(&mut dst_u, tw);
+    // SAFETY: `dst_img_u` covers `tw x th`.
+    let dst_view_u = unsafe { dst_img_u.tile_mut(0, 0, tw, th) };
+    unfilter_band_reprow_leaf_with_dict::<false>(
+        Tier::detect(),
+        false,
+        &is_rep_u,
+        None,
+        None,
+        &EncodedBytes::Uncompressed(stream_buf[..len_u].to_vec()),
+        &AlphaChannel::Omitted,
+        dst_view_u,
+        &mut dec_state,
+    )
+    .unwrap();
+    for i in 0..tw * th {
+        // SAFETY: `unfilter_band_reprow_leaf_with_dict` initialized every pixel.
+        assert_eq!(unsafe { dst_u[i].assume_init() }, unsplit[i]);
+    }
+
+    // Case 2: misaligned 2-pane `BigRow` (left rows repeat on odd `y`, right on
+    // even `y` -> 0 full-width repeated rows, clean `x_split = 64`) must stay in
+    // dict mode (`uses_dict == true`) and roundtrip bit-exact.
+    let mut split = vec![Vec4u8(24, 28, 32, 0xFF); tw * th];
+    for y in 0..th {
+        let l_band = (y % 12) >= 2 && (y % 12) < 9;
+        let r_band = ((y + 6) % 12) >= 2 && ((y + 6) % 12) < 9;
+        for x in 0..tw {
+            let ink = if x < tw / 2 {
+                l_band && (x % 5 == 1 || x % 5 == 2)
+            } else {
+                r_band && (x % 7 == 2 || x % 7 == 3)
+            };
+            if ink {
+                split[y * tw + x] = Vec4u8(
+                    180u8.wrapping_add((x * 3) as u8),
+                    150u8.wrapping_add((y * 5) as u8),
+                    210u8.wrapping_add((x + y) as u8),
+                    0xFF,
+                );
+            }
+        }
+    }
+    let p_split = split.as_ptr();
+    // SAFETY: `split` outlives `bp_split`.
+    let bp_split = unsafe { BufferPointer::new(&p_split, split.len()) };
+    let img_split = ImagePointer::new(bp_split, tw, th, tw);
+    let (rep_s, len_s, uses_dict_s) = encode_band_reprow_dict_stream_with(
+        arch::ScalarKernel,
+        img_split,
+        rect,
+        meta,
+        &mut stream_buf,
+    );
+    assert!(
+        uses_dict_s,
+        "split BigRow tile with misaligned panes must stay in dict mode"
+    );
+    let is_rep_s = BandRepRowPlan::encode_is_rep_words(rep_s, th);
+    let ddict = ZstdDDict::new(&[0u8; 64], BandDictKind::RawContent).unwrap();
+    let mut dst_s = vec![MaybeUninit::<Vec4u8>::uninit(); tw * th];
+    let dst_img_s = DisjointImageMut::from_slice(&mut dst_s, tw);
+    // SAFETY: `dst_img_s` covers `tw x th`.
+    let dst_view_s = unsafe { dst_img_s.tile_mut(0, 0, tw, th) };
+    unfilter_band_reprow_leaf_with_dict::<false>(
+        Tier::detect(),
+        false,
+        &is_rep_s,
+        None,
+        Some((meta, &ddict)),
+        &EncodedBytes::Uncompressed(stream_buf[..len_s].to_vec()),
+        &AlphaChannel::Omitted,
+        dst_view_s,
+        &mut dec_state,
+    )
+    .unwrap();
+    for i in 0..tw * th {
+        // SAFETY: `unfilter_band_reprow_leaf_with_dict` initialized every pixel.
+        assert_eq!(unsafe { dst_s[i].assume_init() }, split[i]);
+    }
 }

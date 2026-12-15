@@ -1341,7 +1341,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         let th = rect.h as usize;
         if tw < MIN_JPEG_DIM || th < MIN_JPEG_DIM {
             return TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
-                tier, img, rect, meta.tile, state,
+                tier, img, rect, meta.tile, None, state,
             ));
         }
         if let Some(leaf) =
@@ -1352,9 +1352,9 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         if tw <= SUBTILE_W && th <= SUBTILE_H {
             return TilePayload::Leaf(if ref_is_text_safe(frame, stride_px, rect) {
                 if HAS_ALPHA && !meta.tile.all_opaque {
-                    filter_non_palette_lossless_leaf::<true>(tier, img, rect, state)
+                    filter_non_palette_lossless_leaf::<true>(tier, img, rect, None, state)
                 } else {
-                    filter_non_palette_lossless_leaf::<false>(tier, img, rect, state)
+                    filter_non_palette_lossless_leaf::<false>(tier, img, rect, None, state)
                 }
             } else if HAS_ALPHA && !meta.tile.all_opaque {
                 encode_jpeg_leaf::<true>(tier, img, false, rect, quality, subsamp, false, state)
@@ -1372,9 +1372,9 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         }
         if text_safe_count == n_quads {
             TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
-                filter_non_palette_lossless_leaf::<true>(tier, img, rect, state)
+                filter_non_palette_lossless_leaf::<true>(tier, img, rect, None, state)
             } else {
-                filter_non_palette_lossless_leaf::<false>(tier, img, rect, state)
+                filter_non_palette_lossless_leaf::<false>(tier, img, rect, None, state)
             })
         } else if text_safe_count == 0 {
             TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
@@ -1390,7 +1390,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                 let payload = if let Some(px) = qmeta.solid_px {
                     LeafPayload::Solid(px)
                 } else if safe[q] {
-                    filter_lossless_leaf::<HAS_ALPHA>(tier, img, qrect, qmeta, state)
+                    filter_lossless_leaf::<HAS_ALPHA>(tier, img, qrect, qmeta, None, state)
                 } else if (qrect.w as usize) < MIN_JPEG_DIM || (qrect.h as usize) < MIN_JPEG_DIM {
                     if HAS_ALPHA && !qmeta.all_opaque {
                         filter_aos_zstd_leaf::<true>(tier, img, qrect, state)
@@ -1553,6 +1553,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     JpegSubsamp::Sub420,
                     false,
                     &m_x,
+                    None,
                     st_got,
                 );
                 let ga = filter_hybrid_tile::<true>(
@@ -1564,6 +1565,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     JpegSubsamp::Sub420,
                     false,
                     &m_a,
+                    None,
                     st_got,
                 );
                 *got_pair.lock().unwrap() = Some((gx, ga));
@@ -2526,8 +2528,13 @@ fn test_split_phase_ab_full_and_incremental_wire_and_pixel_parity() {
                     Some(&srv_split),
                     compressor,
                 );
-                let (hdr0, prep0) =
-                    finalize_full_frame(snap0, ClientId(1), WlSurfaceId(10), Some(&mut srv_split));
+                let (hdr0, prep0) = finalize_full_frame(
+                    snap0,
+                    ClientId(1),
+                    WlSurfaceId(10),
+                    Some(&sh_split),
+                    Some(&mut srv_split),
+                );
                 assert!(!prep0.is_incremental());
                 assert_eq!(prep0.tile_count(), hdr0.tile_rects.len());
                 let (tx0, rx0) = crossbeam_channel::unbounded();
@@ -2636,8 +2643,13 @@ fn test_split_phase_ab_full_and_incremental_wire_and_pixel_parity() {
                     Some(&srv_split),
                     compressor,
                 );
-                let (hdr_w, prep_w) =
-                    finalize_full_frame(snap_w, ClientId(1), WlSurfaceId(11), Some(&mut srv_split));
+                let (hdr_w, prep_w) = finalize_full_frame(
+                    snap_w,
+                    ClientId(1),
+                    WlSurfaceId(11),
+                    Some(&sh_warm),
+                    Some(&mut srv_split),
+                );
                 let (tx_w, rx_w) = crossbeam_channel::unbounded();
                 encode_prepared_frame(prep_w, &mut sh_warm, Some(&mut srv_split), compressor, tx_w);
                 let mut warm_canvas = vec![0u8; byte_len];
@@ -2681,8 +2693,13 @@ fn test_split_phase_ab_full_and_incremental_wire_and_pixel_parity() {
             Some(&srv_1d),
             compressor,
         );
-        let (hdr_1d, prep_1d) =
-            finalize_full_frame(snap_1d, ClientId(1), WlSurfaceId(20), Some(&mut srv_1d));
+        let (hdr_1d, prep_1d) = finalize_full_frame(
+            snap_1d,
+            ClientId(1),
+            WlSurfaceId(20),
+            Some(&sh_1d),
+            Some(&mut srv_1d),
+        );
         let (tx_1d, rx_1d) = crossbeam_channel::unbounded();
         encode_prepared_frame(prep_1d, &mut sh_1d, Some(&mut srv_1d), compressor, tx_1d);
         let mut canvas_1d = vec![0u8; strip.len()];
@@ -2707,8 +2724,13 @@ fn test_split_phase_ab_full_and_incremental_wire_and_pixel_parity() {
             Some(&srv_1d),
             compressor,
         );
-        let (_hdr_disc, prep_disc) =
-            finalize_full_frame(snap_disc, ClientId(1), WlSurfaceId(20), Some(&mut srv_1d));
+        let (_hdr_disc, prep_disc) = finalize_full_frame(
+            snap_disc,
+            ClientId(1),
+            WlSurfaceId(20),
+            Some(&sh_1d),
+            Some(&mut srv_1d),
+        );
         let (tx_disc, rx_disc) = crossbeam_channel::unbounded();
         drop(rx_disc);
         encode_prepared_frame(
@@ -3354,6 +3376,7 @@ fn test_wire_byte_accounting_matches_framed_write_exactly() {
             tile_idx: 6,
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+                dict_id: 0,
                 is_rep: vec![0b0000_0010],
                 fallback_bg: None,
                 color: EncodedBytes::Zstd(vec![0xDD; 11]),
@@ -3364,6 +3387,7 @@ fn test_wire_byte_accounting_matches_framed_write_exactly() {
             tile_idx: 7,
             cache_put: Some(CachePut::main(10)),
             payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+                dict_id: 0,
                 is_rep: vec![0b0000_0000],
                 fallback_bg: Some([10, 20, 30]),
                 color: EncodedBytes::Uncompressed(vec![0xFF]),
@@ -3386,6 +3410,7 @@ fn test_wire_byte_accounting_matches_framed_write_exactly() {
             h: 64,
         }],
         reset_tile_cache: Some(TileCacheConfig::DEFAULT),
+        dict_ops: Vec::new(),
         tile_rects: rects,
     };
 

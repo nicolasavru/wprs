@@ -488,16 +488,209 @@ impl CacheHitRef {
 
 /// Maximum active band height (rows) encoded in column-major skip-column
 /// (`_SC`) order in [`LeafPayload::BandRepRow`]; taller bands fall back to
-/// row-major `SubGreen(BGR)`.
+/// row-major `SubGreen(BGR)` (or 1-level `x_split` in dict mode).
 pub(crate) const BAND_REPROW_BIGROW_MAX_H: usize = 48;
 
-/// Minimum active band height (rows) eligible for `PAD_TOP_MAX24` uniform
-/// bottom-padding in [`LeafPayload::BandRepRow`].
+/// Minimum active band height (rows) eligible for uniform bottom-padding in
+/// [`LeafPayload::BandRepRow`].
 pub(crate) const BAND_REPROW_PAD_MIN_H: usize = 3;
 
-/// Maximum active band height (rows) eligible for `PAD_TOP_MAX24` uniform
-/// bottom-padding in [`LeafPayload::BandRepRow`].
+/// Maximum active band height (rows) eligible for stateless `PAD_TOP_MAX24`
+/// uniform bottom-padding in [`LeafPayload::BandRepRow`].
 pub(crate) const BAND_REPROW_PAD_MAX_H: usize = 24;
+
+/// Maximum dict-scoped uniform column-pad target height (`dict_pad_h`) carried
+/// by [`BandDictMeta`].
+pub const MAX_BAND_DICT_PAD_H: u8 = 48;
+
+/// Minimum width (pixels) of each half when splitting a dict-mode `BigRow`
+/// (`h > 48`) vertically at `sx`.
+pub const BAND_REPROW_X_SPLIT_MIN_SIDE: usize = 32;
+
+/// Maximum uncompressed session band dictionary payload size in bytes
+/// (`256 KiB` content plus up to `8 KiB` finalized Zstd dictionary header).
+pub const MAX_BAND_DICT_RAW_BYTES: usize = 264 * 1024;
+
+/// Maximum number of [`BandDictOp`] items carried in a single
+/// [`RawBufferHeader`].
+pub const MAX_HEADER_BAND_DICT_OPS: usize = 32;
+
+/// Hard upper bound on simultaneously live (active plus retired-but-L2-pinned)
+/// session band dictionaries tracked per connection.
+pub const MAX_CLIENT_LIVE_BAND_DICTS: usize = 32;
+
+const_assert!(MAX_BAND_DICT_PAD_H as usize <= BAND_REPROW_BIGROW_MAX_H);
+
+/// Immutable per-dictionary parameters carried by [`BandDictOp::Define`] and
+/// shared by encoder and decoder for every dict-backed [`LeafPayload::BandRepRow`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct BandDictMeta {
+    /// Dominant background `BGR` color subtracted from template rows, active
+    /// skip-column runs, and unsplit `BigRow` bands.
+    pub dict_bg: [u8; 3],
+    /// Uniform column-pad target height (`0` disables uniform padding;
+    /// otherwise `BAND_REPROW_PAD_MIN_H..=MAX_BAND_DICT_PAD_H`).
+    pub dict_pad_h: u8,
+}
+
+impl BandDictMeta {
+    pub fn validate(self) -> Result<()> {
+        if self.dict_pad_h != 0
+            && !(BAND_REPROW_PAD_MIN_H as u8..=MAX_BAND_DICT_PAD_H).contains(&self.dict_pad_h)
+        {
+            bail!(
+                "Invalid BandDictMeta dict_pad_h {}: expected 0 or {BAND_REPROW_PAD_MIN_H}..={MAX_BAND_DICT_PAD_H}.",
+                self.dict_pad_h
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Dictionary payload encoding carried by [`BandDictOp::Define`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+pub enum BandDictKind {
+    /// Raw content dictionary (`ZSTD_dct_rawContent`).
+    RawContent = 0,
+    /// Finalized Zstd dictionary (`ZDICT_finalizeDictionary` / `ZSTD_dct_fullDict`).
+    FullDict = 1,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+enum BandDictOpTag {
+    DefineRaw = 0,
+    DefineFull = 1,
+    Retire = 2,
+}
+
+/// In-band session band-dictionary lifecycle operation carried on
+/// [`RawBufferHeader`].
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum BandDictOp {
+    Define {
+        dict_id: u32,
+        kind: BandDictKind,
+        meta: BandDictMeta,
+        data: EncodedBytes,
+    },
+    Retire {
+        dict_id: u32,
+    },
+}
+
+impl BandDictOp {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Define {
+                dict_id,
+                meta,
+                data,
+                ..
+            } => {
+                if *dict_id == 0 {
+                    bail!("Invalid BandDictOp::Define dict_id 0 (reserved for stateless mode).");
+                }
+                meta.validate().location(loc!())?;
+                data.validate_range(1, MAX_BAND_DICT_RAW_BYTES)
+                    .location(loc!())
+            },
+            Self::Retire { dict_id } => {
+                if *dict_id == 0 {
+                    bail!("Invalid BandDictOp::Retire dict_id 0.");
+                }
+                Ok(())
+            },
+        }
+    }
+
+    /// Exact serialized wire byte length of this operation inside
+    /// [`RawBufferHeader`].
+    #[inline]
+    pub const fn wire_len(&self) -> u64 {
+        match self {
+            Self::Define { data, .. } => 1 + 4 + 3 + 1 + 1 + 4 + data.len() as u64,
+            Self::Retire { .. } => 1 + 4,
+        }
+    }
+
+    fn write_framed<W: Write>(&self, stream: &mut W) -> Result<()> {
+        self.validate().location(loc!())?;
+        match self {
+            Self::Define {
+                dict_id,
+                kind,
+                meta,
+                data,
+            } => {
+                let tag = match kind {
+                    BandDictKind::RawContent => BandDictOpTag::DefineRaw,
+                    BandDictKind::FullDict => BandDictOpTag::DefineFull,
+                };
+                write_fixed::<9, _>(stream, |cur| {
+                    cur.put_u8(tag.into());
+                    cur.put_u32(*dict_id);
+                    cur.put_slice(&meta.dict_bg);
+                    cur.put_u8(meta.dict_pad_h);
+                })
+                .location(loc!())?;
+                data.write_framed_range(1, MAX_BAND_DICT_RAW_BYTES, stream)
+                    .location(loc!())
+            },
+            Self::Retire { dict_id } => write_fixed::<5, _>(stream, |cur| {
+                cur.put_u8(BandDictOpTag::Retire.into());
+                cur.put_u32(*dict_id);
+            })
+            .location(loc!()),
+        }
+    }
+
+    fn read_framed<R: Read>(stream: &mut R) -> Result<Self> {
+        let tag: BandDictOpTag = read_tag(stream, "BandDictOp").location(loc!())?;
+        match tag {
+            BandDictOpTag::DefineRaw | BandDictOpTag::DefineFull => {
+                let (dict_id, meta) = read_fixed::<8, _, _>(stream, |cur| {
+                    let dict_id = cur.get_u32();
+                    let dict_bg = [cur.get_u8(), cur.get_u8(), cur.get_u8()];
+                    let dict_pad_h = cur.get_u8();
+                    Ok((
+                        dict_id,
+                        BandDictMeta {
+                            dict_bg,
+                            dict_pad_h,
+                        },
+                    ))
+                })
+                .location(loc!())?;
+                if dict_id == 0 {
+                    bail!("Invalid BandDictOp::Define dict_id 0 (reserved for stateless mode).");
+                }
+                meta.validate().location(loc!())?;
+                let data = EncodedBytes::read_framed_range(1, MAX_BAND_DICT_RAW_BYTES, stream)
+                    .location(loc!())?;
+                let kind = match tag {
+                    BandDictOpTag::DefineRaw => BandDictKind::RawContent,
+                    BandDictOpTag::DefineFull => BandDictKind::FullDict,
+                    BandDictOpTag::Retire => unreachable!(),
+                };
+                Ok(Self::Define {
+                    dict_id,
+                    kind,
+                    meta,
+                    data,
+                })
+            },
+            BandDictOpTag::Retire => {
+                let dict_id = u32::framed_read(stream).location(loc!())?;
+                if dict_id == 0 {
+                    bail!("Invalid BandDictOp::Retire dict_id 0.");
+                }
+                Ok(Self::Retire { dict_id })
+            },
+        }
+    }
+}
 
 /// Maximum number of active bands possible in a tile of height `<= TILE_H`
 /// (adjacent bands are separated by at least 2 gap rows: 1 template + 1 repeat).
@@ -540,12 +733,31 @@ const fn valid_row_word_mask(word_idx: usize, th: usize) -> u64 {
     }
 }
 
+#[inline]
+const fn dict_bigrow_stream_bounds(tw: usize, bh: usize, pad_cap: usize) -> (usize, usize) {
+    let unsplit_len = 1 + bh * tw * 3;
+    if tw < BAND_REPROW_X_SPLIT_MIN_SIDE * 2 {
+        return (unsplit_len, unsplit_len);
+    }
+    // A split `BigRow` (`bh > 48`) emits 1-byte `sx` + 2 `sub_is_rep` bitmasks
+    // and at least one template row per half (`tw * 3` bytes total).
+    let min_len = 1 + 2 * bh.div_ceil(8) + tw * 3;
+    let max_bands = bh.div_ceil(3);
+    let max_masks = max_bands * (tw.div_ceil(8) + 1);
+    let max_extra_pad_rows = ((bh + 2) / 5) * pad_cap.saturating_sub(BAND_REPROW_PAD_MIN_H);
+    let max_len = 1 + 2 * bh.div_ceil(8) + max_masks + (bh + max_extra_pad_rows) * tw * 3;
+    (min_len, max_len)
+}
+
 impl BandRepRowPlan {
-    /// Builds a validated band plan directly from `[u64; 4]` row-repeat words.
-    ///
-    /// Caller must ensure `1 <= th <= TILE_H`, `tw >= 1`, `tw * th <= TILE_PIXELS`,
-    /// bit 0 of `rep_words[0]` is `0`, and all bits `>= th` are `0`.
-    pub(crate) fn from_rep_words(tw: usize, th: usize, rep_words: [u64; 4]) -> Self {
+    fn from_rep_words_inner(
+        tw: usize,
+        th: usize,
+        rep_words: [u64; 4],
+        dict_pad_override: Option<u8>,
+        dict_wire_bounds: bool,
+        allow_bigrow_x_split: bool,
+    ) -> Self {
         assert!(tw >= 1 && (1..=TILE_H).contains(&th) && tw * th <= TILE_PIXELS);
         assert!((rep_words[0] & 1) == 0);
 
@@ -595,17 +807,22 @@ impl BandRepRowPlan {
             }
         }
 
-        // `PAD_TOP_MAX24`: align uniform text-line bands (`3..=24` rows) to
-        // the tile's tallest band in `3..=24` rows (0 extra wire bytes).
-        let mut pad_target = 0u16;
-        for b in &bands[..n_bands] {
-            if (BAND_REPROW_PAD_MIN_H as u16..=BAND_REPROW_PAD_MAX_H as u16).contains(&b.h)
-                && b.h > pad_target
-            {
-                pad_target = b.h;
+        let pad_target: u16 = if let Some(dict_pad_h) = dict_pad_override {
+            u16::from(dict_pad_h)
+        } else {
+            // Stateless `PAD_TOP_MAX24`: align uniform text-line bands
+            // (`3..=24` rows) to the tile's tallest band in `3..=24` rows.
+            let mut target = 0u16;
+            for b in &bands[..n_bands] {
+                if (BAND_REPROW_PAD_MIN_H as u16..=BAND_REPROW_PAD_MAX_H as u16).contains(&b.h)
+                    && b.h > target
+                {
+                    target = b.h;
+                }
             }
-        }
-        if pad_target > 0 {
+            target
+        };
+        if pad_target >= BAND_REPROW_PAD_MIN_H as u16 {
             for b in &mut bands[..n_bands] {
                 if b.h >= BAND_REPROW_PAD_MIN_H as u16 && b.h < pad_target {
                     b.pad_h = pad_target;
@@ -613,25 +830,47 @@ impl BandRepRowPlan {
             }
         }
 
+        let mask_bytes = tw.div_ceil(8);
         let mut n_small = 0usize;
         let mut big_rows = 0usize;
-        let mut small_pad_rows = 0usize;
+        let mut min_stream_len = n_tmpl * tw * 3;
+        let mut max_stream_len = min_stream_len;
+        let bigrow_pad_cap = if dict_wire_bounds {
+            usize::from(MAX_BAND_DICT_PAD_H)
+        } else {
+            usize::from(pad_target)
+        };
         for b in &bands[..n_bands] {
             if b.h as usize > BAND_REPROW_BIGROW_MAX_H {
-                big_rows += b.h as usize;
+                let bh = b.h as usize;
+                big_rows += bh;
+                if allow_bigrow_x_split {
+                    let (b_min, b_max) = dict_bigrow_stream_bounds(tw, bh, bigrow_pad_cap);
+                    min_stream_len += b_min;
+                    max_stream_len += b_max;
+                } else {
+                    let raw = bh * tw * 3;
+                    min_stream_len += raw;
+                    max_stream_len += raw;
+                }
             } else {
                 n_small += 1;
-                small_pad_rows += b.pad_h as usize;
+                min_stream_len += mask_bytes;
+                let max_pad_h = if dict_wire_bounds && b.h >= BAND_REPROW_PAD_MIN_H as u16 {
+                    usize::from(MAX_BAND_DICT_PAD_H)
+                } else {
+                    b.pad_h as usize
+                };
+                max_stream_len += mask_bytes + max_pad_h * tw * 3;
             }
         }
 
-        let needs_fallback_bg = n_bands == 1
+        let needs_fallback_bg = dict_pad_override.is_none()
+            && !dict_wire_bounds
+            && n_bands == 1
             && bands[0].y0 == 0
             && bands[0].h as usize == th
             && th <= BAND_REPROW_BIGROW_MAX_H;
-        let mask_bytes = tw.div_ceil(8);
-        let min_stream_len = (n_tmpl + big_rows) * tw * 3 + n_small * mask_bytes;
-        let max_stream_len = min_stream_len + small_pad_rows * tw * 3;
 
         Self {
             rep_words,
@@ -647,9 +886,36 @@ impl BandRepRowPlan {
         }
     }
 
-    /// Validates wire `is_rep` bytes for a `tw x th` tile and constructs its
-    /// [`BandRepRowPlan`].
-    pub(crate) fn from_wire_bytes(tw: usize, th: usize, is_rep: &[u8]) -> Result<Self> {
+    /// Builds a validated stateless (`PAD_TOP_MAX24`) band plan directly from
+    /// `[u64; 4]` row-repeat words.
+    ///
+    /// Caller must ensure `1 <= th <= TILE_H`, `tw >= 1`, `tw * th <= TILE_PIXELS`,
+    /// bit 0 of `rep_words[0]` is `0`, and all bits `>= th` are `0`.
+    pub(crate) fn from_rep_words(tw: usize, th: usize, rep_words: [u64; 4]) -> Self {
+        Self::from_rep_words_inner(tw, th, rep_words, None, false, false)
+    }
+
+    /// Builds a validated dict-mode (`dict_pad_h`) band plan directly from
+    /// `[u64; 4]` row-repeat words.
+    pub(crate) fn from_rep_words_dict(
+        tw: usize,
+        th: usize,
+        rep_words: [u64; 4],
+        dict_pad_h: u8,
+        allow_bigrow_x_split: bool,
+    ) -> Self {
+        assert!(dict_pad_h <= MAX_BAND_DICT_PAD_H);
+        Self::from_rep_words_inner(
+            tw,
+            th,
+            rep_words,
+            Some(dict_pad_h),
+            false,
+            allow_bigrow_x_split,
+        )
+    }
+
+    fn parse_rep_words(tw: usize, th: usize, is_rep: &[u8]) -> Result<[u64; 4]> {
         if tw == 0 || th == 0 || th > TILE_H || tw.saturating_mul(th) > TILE_PIXELS {
             bail!("invalid BandRepRow tile dimensions {tw}x{th}");
         }
@@ -664,26 +930,73 @@ impl BandRepRowPlan {
         }
         let mut raw = [0u8; 32];
         raw[..expected_len].copy_from_slice(is_rep);
-        let rep_words = [
+        Ok([
             u64::from_le_bytes(raw[0..8].try_into().unwrap()),
             u64::from_le_bytes(raw[8..16].try_into().unwrap()),
             u64::from_le_bytes(raw[16..24].try_into().unwrap()),
             u64::from_le_bytes(raw[24..32].try_into().unwrap()),
-        ];
+        ])
+    }
+
+    /// Validates wire `is_rep` bytes for a stateless `tw x th` tile and
+    /// constructs its [`BandRepRowPlan`].
+    pub(crate) fn from_wire_bytes(tw: usize, th: usize, is_rep: &[u8]) -> Result<Self> {
+        let rep_words = Self::parse_rep_words(tw, th, is_rep)?;
         Ok(Self::from_rep_words(tw, th, rep_words))
+    }
+
+    /// Validates wire `is_rep` bytes for a dict-backed `tw x th` tile using
+    /// framing-layer upper bounds (`dict_pad_h <= MAX_BAND_DICT_PAD_H`,
+    /// 1-level `BigRow` `x_split` enabled).
+    pub(crate) fn from_wire_bytes_dict_bounds(tw: usize, th: usize, is_rep: &[u8]) -> Result<Self> {
+        let rep_words = Self::parse_rep_words(tw, th, is_rep)?;
+        Ok(Self::from_rep_words_inner(
+            tw,
+            th,
+            rep_words,
+            Some(MAX_BAND_DICT_PAD_H),
+            true,
+            true,
+        ))
+    }
+
+    /// Validates wire `is_rep` bytes for a dict-backed tile or split `BigRow`
+    /// half with a concrete `dict_pad_h`.
+    pub(crate) fn from_wire_bytes_dict(
+        tw: usize,
+        th: usize,
+        is_rep: &[u8],
+        dict_pad_h: u8,
+        allow_bigrow_x_split: bool,
+    ) -> Result<Self> {
+        let rep_words = Self::parse_rep_words(tw, th, is_rep)?;
+        Ok(Self::from_rep_words_dict(
+            tw,
+            th,
+            rep_words,
+            dict_pad_h,
+            allow_bigrow_x_split,
+        ))
+    }
+
+    /// Serializes raw `[u64; 4]` row-repeat words into the exact
+    /// `th.div_ceil(8)`-byte wire representation.
+    #[inline]
+    pub(crate) fn encode_is_rep_words(rep_words: [u64; 4], th: usize) -> Vec<u8> {
+        let n_bytes = th.div_ceil(8);
+        let mut raw = [0u8; 32];
+        raw[0..8].copy_from_slice(&rep_words[0].to_le_bytes());
+        raw[8..16].copy_from_slice(&rep_words[1].to_le_bytes());
+        raw[16..24].copy_from_slice(&rep_words[2].to_le_bytes());
+        raw[24..32].copy_from_slice(&rep_words[3].to_le_bytes());
+        raw[..n_bytes].to_vec()
     }
 
     /// Serializes `self.rep_words` into the exact `th.div_ceil(8)`-byte wire
     /// representation.
     #[inline]
     pub(crate) fn to_is_rep_bytes(&self, th: usize) -> Vec<u8> {
-        let n_bytes = th.div_ceil(8);
-        let mut raw = [0u8; 32];
-        raw[0..8].copy_from_slice(&self.rep_words[0].to_le_bytes());
-        raw[8..16].copy_from_slice(&self.rep_words[1].to_le_bytes());
-        raw[16..24].copy_from_slice(&self.rep_words[2].to_le_bytes());
-        raw[24..32].copy_from_slice(&self.rep_words[3].to_le_bytes());
-        raw[..n_bytes].to_vec()
+        Self::encode_is_rep_words(self.rep_words, th)
     }
 
     #[inline]
@@ -1053,9 +1366,33 @@ pub struct TileRect {
     pub h: u32,
 }
 
-const TILE_RECT_LEN: usize = 16;
+/// Maximum buffer width or height (pixels) encoded with compact 8-byte
+/// `u16` `(x, y, w - 1, h - 1)` [`TileRect`] entries in [`RawBufferHeader`].
+pub const COMPACT_TILE_RECT_MAX_DIM: u32 = u16::MAX as u32 + 1;
+
+const TILE_RECT_COMPACT_LEN: usize = 8;
+const TILE_RECT_WIDE_LEN: usize = 16;
+pub(crate) const SUBTILE_RECT_WIRE_LEN: usize = 4;
 
 impl TileRect {
+    /// Returns `true` when every in-bounds non-empty `TileRect` in a
+    /// `width x height` frame fits in the compact 8-byte `u16` encoding.
+    #[inline]
+    pub const fn uses_compact_wire(width: u32, height: u32) -> bool {
+        width <= COMPACT_TILE_RECT_MAX_DIM && height <= COMPACT_TILE_RECT_MAX_DIM
+    }
+
+    /// Returns the per-rect wire byte length (`8` compact, `16` wide) for a
+    /// `width x height` frame.
+    #[inline]
+    pub const fn wire_len_for_frame(width: u32, height: u32) -> usize {
+        if Self::uses_compact_wire(width, height) {
+            TILE_RECT_COMPACT_LEN
+        } else {
+            TILE_RECT_WIDE_LEN
+        }
+    }
+
     /// Returns the pixel count if non-empty and within [`TILE_PIXELS`].
     #[inline]
     pub fn checked_pixels(self) -> Result<usize> {
@@ -1115,8 +1452,42 @@ impl TileRect {
         ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1
     }
 
-    fn write_framed<W: Write>(self, stream: &mut W) -> Result<()> {
-        write_fixed::<TILE_RECT_LEN, _>(stream, |cur| {
+    fn write_framed_compact<W: Write>(self, stream: &mut W) -> Result<()> {
+        if self.w == 0 || self.h == 0 {
+            bail!("empty TileRect: {self:?}");
+        }
+        let x = u16::try_from(self.x).context(loc!(), "compact TileRect x exceeds u16::MAX")?;
+        let y = u16::try_from(self.y).context(loc!(), "compact TileRect y exceeds u16::MAX")?;
+        let w_m1 = u16::try_from(self.w - 1).context(
+            loc!(),
+            "compact TileRect w exceeds COMPACT_TILE_RECT_MAX_DIM",
+        )?;
+        let h_m1 = u16::try_from(self.h - 1).context(
+            loc!(),
+            "compact TileRect h exceeds COMPACT_TILE_RECT_MAX_DIM",
+        )?;
+        write_fixed::<TILE_RECT_COMPACT_LEN, _>(stream, |cur| {
+            cur.put_u16(x);
+            cur.put_u16(y);
+            cur.put_u16(w_m1);
+            cur.put_u16(h_m1);
+        })
+    }
+
+    fn read_framed_compact<R: Read>(stream: &mut R) -> Result<(Self, usize)> {
+        let rect = read_fixed::<TILE_RECT_COMPACT_LEN, _, _>(stream, |cur| {
+            let x = u32::from(cur.get_u16());
+            let y = u32::from(cur.get_u16());
+            let w = u32::from(cur.get_u16()) + 1;
+            let h = u32::from(cur.get_u16()) + 1;
+            Ok(Self { x, y, w, h })
+        })?;
+        let pixels = rect.checked_pixels().location(loc!())?;
+        Ok((rect, pixels))
+    }
+
+    fn write_framed_wide<W: Write>(self, stream: &mut W) -> Result<()> {
+        write_fixed::<TILE_RECT_WIDE_LEN, _>(stream, |cur| {
             cur.put_u32(self.x);
             cur.put_u32(self.y);
             cur.put_u32(self.w);
@@ -1124,14 +1495,50 @@ impl TileRect {
         })
     }
 
-    fn read_framed<R: Read>(stream: &mut R) -> Result<(Self, usize)> {
-        let rect = read_fixed::<TILE_RECT_LEN, _, _>(stream, |cur| {
+    fn read_framed_wide<R: Read>(stream: &mut R) -> Result<(Self, usize)> {
+        let rect = read_fixed::<TILE_RECT_WIDE_LEN, _, _>(stream, |cur| {
             Ok(Self {
                 x: cur.get_u32(),
                 y: cur.get_u32(),
                 w: cur.get_u32(),
                 h: cur.get_u32(),
             })
+        })?;
+        let pixels = rect.checked_pixels().location(loc!())?;
+        Ok((rect, pixels))
+    }
+
+    fn write_relative_framed<W: Write>(self, parent: Self, stream: &mut W) -> Result<()> {
+        if self.w == 0 || self.h == 0 || self.x < parent.x || self.y < parent.y {
+            bail!("SubTile {self:?} invalid relative to parent {parent:?}");
+        }
+        let dx = u8::try_from(self.x - parent.x).context(loc!(), "SubTile dx exceeds u8::MAX")?;
+        let dy = u8::try_from(self.y - parent.y).context(loc!(), "SubTile dy exceeds u8::MAX")?;
+        let dw_m1 = u8::try_from(self.w - 1).context(loc!(), "SubTile width exceeds TILE_W")?;
+        let dh_m1 = u8::try_from(self.h - 1).context(loc!(), "SubTile height exceeds TILE_H")?;
+        write_fixed::<SUBTILE_RECT_WIRE_LEN, _>(stream, |cur| {
+            cur.put_u8(dx);
+            cur.put_u8(dy);
+            cur.put_u8(dw_m1);
+            cur.put_u8(dh_m1);
+        })
+    }
+
+    fn read_relative_framed<R: Read>(parent: Self, stream: &mut R) -> Result<(Self, usize)> {
+        let rect = read_fixed::<SUBTILE_RECT_WIRE_LEN, _, _>(stream, |cur| {
+            let dx = u32::from(cur.get_u8());
+            let dy = u32::from(cur.get_u8());
+            let w = u32::from(cur.get_u8()) + 1;
+            let h = u32::from(cur.get_u8()) + 1;
+            let x = parent
+                .x
+                .checked_add(dx)
+                .context(loc!(), "SubTile x overflow")?;
+            let y = parent
+                .y
+                .checked_add(dy)
+                .context(loc!(), "SubTile y overflow")?;
+            Ok(Self { x, y, w, h })
         })?;
         let pixels = rect.checked_pixels().location(loc!())?;
         Ok((rect, pixels))
@@ -1394,6 +1801,9 @@ pub struct RawBufferHeader {
     /// to `cfg` (subject to `wprsc`'s configured local cap) before decoding any
     /// tiles in this frame.
     pub reset_tile_cache: Option<TileCacheConfig>,
+    /// In-band session band-dictionary lifecycle operations applied after any
+    /// `reset_tile_cache` and before decoding tiles in this frame.
+    pub dict_ops: Vec<BandDictOp>,
     pub tile_rects: Vec<TileRect>,
 }
 
@@ -1401,12 +1811,15 @@ const RAW_BUFFER_HEADER_LEN: usize = 42;
 const HEADER_FLAG_INCREMENTAL: u8 = 0x01;
 const HEADER_FLAG_COPY_RECTS: u8 = 0x02;
 const HEADER_FLAG_RESET_TILE_CACHE: u8 = 0x04;
-const HEADER_FLAGS_VALID: u8 =
-    HEADER_FLAG_INCREMENTAL | HEADER_FLAG_COPY_RECTS | HEADER_FLAG_RESET_TILE_CACHE;
+const HEADER_FLAG_BAND_DICT_OPS: u8 = 0x08;
+const HEADER_FLAGS_VALID: u8 = HEADER_FLAG_INCREMENTAL
+    | HEADER_FLAG_COPY_RECTS
+    | HEADER_FLAG_RESET_TILE_CACHE
+    | HEADER_FLAG_BAND_DICT_OPS;
 
 impl RawBufferHeader {
     /// Validates buffer metadata, `CopyRect` invariants, `TileCacheConfig`
-    /// reset bounds, tile count, and per-tile rectangle bounds.
+    /// reset bounds, `BandDictOp` payloads, tile count, and per-tile rectangle bounds.
     pub fn validate(&self) -> Result<()> {
         self.metadata.validate().location(loc!())?;
         let width = self.metadata.width as u32;
@@ -1419,6 +1832,15 @@ impl RawBufferHeader {
         }
         if let Some(cfg) = self.reset_tile_cache {
             cfg.validate().location(loc!())?;
+        }
+        if self.dict_ops.len() > MAX_HEADER_BAND_DICT_OPS {
+            bail!(
+                "dict_ops len {} exceeds MAX_HEADER_BAND_DICT_OPS ({MAX_HEADER_BAND_DICT_OPS})",
+                self.dict_ops.len()
+            );
+        }
+        for op in &self.dict_ops {
+            op.validate().location(loc!())?;
         }
         validate_tile_count(self.tile_rects.len(), width, height).location(loc!())?;
         for &rect in &self.tile_rects {
@@ -1442,6 +1864,9 @@ impl Framed for RawBufferHeader {
         }
         if self.reset_tile_cache.is_some() {
             flags |= HEADER_FLAG_RESET_TILE_CACHE;
+        }
+        if !self.dict_ops.is_empty() {
+            flags |= HEADER_FLAG_BAND_DICT_OPS;
         }
         write_fixed::<RAW_BUFFER_HEADER_LEN, _>(stream, |cur| {
             FrameHeaderPrefix::put(
@@ -1467,8 +1892,22 @@ impl Framed for RawBufferHeader {
             write_fixed::<{ TileCacheConfig::WIRE_LEN }, _>(stream, |cur| cfg.put_to(cur))
                 .location(loc!())?;
         }
+        if !self.dict_ops.is_empty() {
+            (self.dict_ops.len() as u8)
+                .framed_write(stream)
+                .location(loc!())?;
+            for op in &self.dict_ops {
+                op.write_framed(stream).location(loc!())?;
+            }
+        }
+        let compact =
+            TileRect::uses_compact_wire(self.metadata.width as u32, self.metadata.height as u32);
         for &rect in &self.tile_rects {
-            rect.write_framed(stream).location(loc!())?;
+            if compact {
+                rect.write_framed_compact(stream).location(loc!())?;
+            } else {
+                rect.write_framed_wide(stream).location(loc!())?;
+            }
         }
         Ok(())
     }
@@ -1521,9 +1960,27 @@ impl Framed for RawBufferHeader {
         } else {
             None
         };
+        let dict_ops = if (flags & HEADER_FLAG_BAND_DICT_OPS) != 0 {
+            let n_ops = usize::from(u8::framed_read(stream).location(loc!())?);
+            if n_ops == 0 || n_ops > MAX_HEADER_BAND_DICT_OPS {
+                bail!("invalid BandDictOp count {n_ops}: expected 1..={MAX_HEADER_BAND_DICT_OPS}");
+            }
+            let mut ops = Vec::with_capacity(n_ops);
+            for _ in 0..n_ops {
+                ops.push(BandDictOp::read_framed(stream).location(loc!())?);
+            }
+            ops
+        } else {
+            Vec::new()
+        };
+        let compact = TileRect::uses_compact_wire(width_u32, height_u32);
         let mut tile_rects = Vec::with_capacity(n_tiles.min(1024));
         for _ in 0..n_tiles {
-            let (rect, _) = TileRect::read_framed(stream).location(loc!())?;
+            let (rect, _) = if compact {
+                TileRect::read_framed_compact(stream).location(loc!())?
+            } else {
+                TileRect::read_framed_wide(stream).location(loc!())?
+            };
             rect.validate_in_bounds(width_u32, height_u32)
                 .location(loc!())?;
             tile_rects.push(rect);
@@ -1536,6 +1993,7 @@ impl Framed for RawBufferHeader {
             incremental,
             copy_rects,
             reset_tile_cache,
+            dict_ops,
             tile_rects,
         })
     }
@@ -1600,14 +2058,14 @@ pub enum EncodedBytes {
 
 impl EncodedBytes {
     #[inline]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         match self {
             Self::Uncompressed(data) | Self::Zstd(data) => data.len(),
         }
     }
 
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
@@ -1834,11 +2292,13 @@ pub(crate) fn max_jpeg_bytes(pixels: usize) -> usize {
     pixels * 6 + 65_536
 }
 
-/// Returns `true` iff `rect` exceeds `SUBTILE_W x SUBTILE_H` and may be
-/// subdivided into `2..=4` sub-tiles.
+/// Returns `true` iff `rect` fits inside a `TILE_W x TILE_H` tile, exceeds
+/// `SUBTILE_W x SUBTILE_H`, and may be subdivided into `2..=4` sub-tiles.
 #[inline]
 pub(crate) fn is_splittable_rect(rect: TileRect) -> bool {
-    rect.w > SUBTILE_W as u32 || rect.h > SUBTILE_H as u32
+    rect.w <= TILE_W as u32
+        && rect.h <= TILE_H as u32
+        && (rect.w > SUBTILE_W as u32 || rect.h > SUBTILE_H as u32)
 }
 
 /// Validates that `sub_rect` is non-empty, strictly within `parent`, and
@@ -1899,6 +2359,8 @@ enum PayloadTag {
     CacheHit = 9,
     BandRepRowOpaque = 10,
     BandRepRowAlpha = 11,
+    BandRepRowDictOpaque = 12,
+    BandRepRowDictAlpha = 13,
 }
 
 impl PayloadTag {
@@ -1911,7 +2373,13 @@ impl PayloadTag {
                 | Self::AosAlpha
                 | Self::JpegAlpha
                 | Self::BandRepRowAlpha
+                | Self::BandRepRowDictAlpha
         )
+    }
+
+    #[inline]
+    const fn has_band_dict(self) -> bool {
+        matches!(self, Self::BandRepRowDictOpaque | Self::BandRepRowDictAlpha)
     }
 }
 
@@ -1960,6 +2428,9 @@ pub enum LeafPayload {
         alpha: AlphaChannel,
     },
     BandRepRow {
+        /// Session band dictionary ID (`0` = stateless `BRep_PTmplSC_ST`,
+        /// non-zero = dict-backed `BRep_DPTmplSC_DB_XS`).
+        dict_id: u32,
         is_rep: Vec<u8>,
         fallback_bg: Option<[u8; 3]>,
         color: EncodedBytes,
@@ -2000,10 +2471,16 @@ impl LeafPayload {
             } => PayloadTag::JpegOpaque,
             Self::Jpeg { .. } => PayloadTag::JpegAlpha,
             Self::BandRepRow {
+                dict_id: 0,
                 alpha: AlphaChannel::Omitted,
                 ..
             } => PayloadTag::BandRepRowOpaque,
-            Self::BandRepRow { .. } => PayloadTag::BandRepRowAlpha,
+            Self::BandRepRow { dict_id: 0, .. } => PayloadTag::BandRepRowAlpha,
+            Self::BandRepRow {
+                alpha: AlphaChannel::Omitted,
+                ..
+            } => PayloadTag::BandRepRowDictOpaque,
+            Self::BandRepRow { .. } => PayloadTag::BandRepRowDictAlpha,
         }
     }
 
@@ -2024,13 +2501,15 @@ impl LeafPayload {
             } => predictors.len() + color.len() + alpha.payload_len(),
             Self::Jpeg { data, alpha, .. } => 1 + data.len() + alpha.payload_len(),
             Self::BandRepRow {
+                dict_id,
                 is_rep,
                 fallback_bg,
                 color,
                 alpha,
             } => {
-                is_rep.len()
-                    + if fallback_bg.is_some() { 3 } else { 0 }
+                usize::from(*dict_id != 0) * 4
+                    + is_rep.len()
+                    + usize::from(fallback_bg.is_some()) * 3
                     + color.len()
                     + alpha.payload_len()
             },
@@ -2130,21 +2609,35 @@ impl LeafPayload {
                 alpha.validate(pixels, has_alpha).location(loc!())
             },
             Self::BandRepRow {
+                dict_id,
                 is_rep,
                 fallback_bg,
                 color,
                 alpha,
             } => {
-                let plan =
-                    BandRepRowPlan::from_wire_bytes(rect.w as usize, rect.h as usize, is_rep)
-                        .location(loc!())?;
-                if fallback_bg.is_some() != plan.needs_fallback_bg {
-                    bail!(
-                        "BandRepRow fallback_bg presence ({}) disagrees with plan ({})",
-                        fallback_bg.is_some(),
-                        plan.needs_fallback_bg
-                    );
-                }
+                let plan = if *dict_id != 0 {
+                    if fallback_bg.is_some() {
+                        bail!("dict-backed BandRepRow cannot carry fallback_bg");
+                    }
+                    BandRepRowPlan::from_wire_bytes_dict_bounds(
+                        rect.w as usize,
+                        rect.h as usize,
+                        is_rep,
+                    )
+                    .location(loc!())?
+                } else {
+                    let plan =
+                        BandRepRowPlan::from_wire_bytes(rect.w as usize, rect.h as usize, is_rep)
+                            .location(loc!())?;
+                    if fallback_bg.is_some() != plan.needs_fallback_bg {
+                        bail!(
+                            "BandRepRow fallback_bg presence ({}) disagrees with plan ({})",
+                            fallback_bg.is_some(),
+                            plan.needs_fallback_bg
+                        );
+                    }
+                    plan
+                };
                 color
                     .validate_range(plan.min_stream_len, plan.max_stream_len)
                     .location(loc!())?;
@@ -2206,14 +2699,24 @@ impl LeafPayload {
                 }
             },
             Self::BandRepRow {
+                dict_id,
                 is_rep,
                 fallback_bg,
                 color,
                 alpha,
             } => {
-                let plan =
+                let plan = if *dict_id != 0 {
+                    dict_id.framed_write(stream).location(loc!())?;
+                    BandRepRowPlan::from_wire_bytes_dict_bounds(
+                        rect.w as usize,
+                        rect.h as usize,
+                        is_rep,
+                    )
+                    .location(loc!())?
+                } else {
                     BandRepRowPlan::from_wire_bytes(rect.w as usize, rect.h as usize, is_rep)
-                        .location(loc!())?;
+                        .location(loc!())?
+                };
                 stream.write_all(is_rep).location(loc!())?;
                 if let Some(bg) = fallback_bg {
                     stream.write_all(bg).location(loc!())?;
@@ -2318,20 +2821,40 @@ impl LeafPayload {
                     alpha,
                 })
             },
-            PayloadTag::BandRepRowOpaque | PayloadTag::BandRepRowAlpha => {
+            PayloadTag::BandRepRowOpaque
+            | PayloadTag::BandRepRowAlpha
+            | PayloadTag::BandRepRowDictOpaque
+            | PayloadTag::BandRepRowDictAlpha => {
                 let th = rect.h as usize;
                 if th > TILE_H {
                     bail!("BandRepRow tile height {th} exceeds TILE_H ({TILE_H})");
                 }
-                let is_rep = read_exact_vec(stream, th.div_ceil(8)).location(loc!())?;
-                let plan = BandRepRowPlan::from_wire_bytes(rect.w as usize, th, &is_rep)
-                    .location(loc!())?;
-                let fallback_bg = if plan.needs_fallback_bg {
-                    let mut bg = [0u8; 3];
-                    stream.read_exact(&mut bg).location(loc!())?;
-                    Some(bg)
+                let dict_id = if tag.has_band_dict() {
+                    let id = u32::framed_read(stream).location(loc!())?;
+                    if id == 0 {
+                        bail!("invalid BandRepRowDict payload: dict_id must be non-zero");
+                    }
+                    id
                 } else {
-                    None
+                    0
+                };
+                let is_rep = read_exact_vec(stream, th.div_ceil(8)).location(loc!())?;
+                let (plan, fallback_bg) = if dict_id != 0 {
+                    let plan =
+                        BandRepRowPlan::from_wire_bytes_dict_bounds(rect.w as usize, th, &is_rep)
+                            .location(loc!())?;
+                    (plan, None)
+                } else {
+                    let plan = BandRepRowPlan::from_wire_bytes(rect.w as usize, th, &is_rep)
+                        .location(loc!())?;
+                    let bg = if plan.needs_fallback_bg {
+                        let mut bg = [0u8; 3];
+                        stream.read_exact(&mut bg).location(loc!())?;
+                        Some(bg)
+                    } else {
+                        None
+                    };
+                    (plan, bg)
                 };
                 let color = EncodedBytes::read_framed_range(
                     plan.min_stream_len,
@@ -2345,6 +2868,7 @@ impl LeafPayload {
                     AlphaChannel::Omitted
                 };
                 Ok(Self::BandRepRow {
+                    dict_id,
                     is_rep,
                     fallback_bg,
                     color,
@@ -2403,12 +2927,14 @@ impl fmt::Debug for LeafPayload {
                 .field("alpha", alpha)
                 .finish(),
             Self::BandRepRow {
+                dict_id,
                 is_rep,
                 fallback_bg,
                 color,
                 alpha,
             } => f
                 .debug_struct("BandRepRow")
+                .field("dict_id", dict_id)
                 .field("is_rep_bytes", &is_rep.len())
                 .field("fallback_bg", fallback_bg)
                 .field("color", color)
@@ -2419,13 +2945,40 @@ impl fmt::Debug for LeafPayload {
 }
 
 impl TilePayload {
+    /// Returns deduplicated non-zero session band-dictionary IDs referenced by
+    /// this payload (`0..=4` entries; `CacheHit` returns `0`).
+    #[inline]
+    pub(crate) fn referenced_dict_ids(&self) -> ([u32; 4], usize) {
+        let mut ids = [0u32; 4];
+        let mut n = 0usize;
+        match self {
+            Self::Leaf(LeafPayload::BandRepRow { dict_id, .. }) if *dict_id != 0 => {
+                ids[0] = *dict_id;
+                n = 1;
+            },
+            Self::Split(subs) => {
+                for sub in subs {
+                    if let LeafPayload::BandRepRow { dict_id, .. } = sub.payload
+                        && dict_id != 0
+                        && !ids[..n].contains(&dict_id)
+                    {
+                        ids[n] = dict_id;
+                        n += 1;
+                    }
+                }
+            },
+            Self::Leaf(_) | Self::CacheHit(_) => {},
+        }
+        (ids, n)
+    }
+
     fn payload_len(&self) -> usize {
         match self {
             Self::Leaf(leaf) => leaf.payload_len(),
             Self::Split(subs) => {
                 1 + subs
                     .iter()
-                    .map(|s| TILE_RECT_LEN + 1 + s.payload.payload_len())
+                    .map(|s| SUBTILE_RECT_WIRE_LEN + 1 + s.payload.payload_len())
                     .sum::<usize>()
             },
             Self::CacheHit(_) => 3,
@@ -2514,7 +3067,9 @@ impl TilePayload {
                     .location(loc!())?;
                 for sub in sub_tiles {
                     let sub_px = sub.rect.checked_pixels().location(loc!())?;
-                    sub.rect.write_framed(stream).location(loc!())?;
+                    sub.rect
+                        .write_relative_framed(rect, stream)
+                        .location(loc!())?;
                     sub.payload
                         .write_framed(sub.rect, sub_px, has_alpha, stream)
                         .location(loc!())?;
@@ -2579,7 +3134,8 @@ impl TilePayload {
                 let mut sub_tiles = Vec::with_capacity(n_sub);
                 let mut covered_area = 0u64;
                 for _ in 0..n_sub {
-                    let (sub_rect, sub_px) = TileRect::read_framed(stream).location(loc!())?;
+                    let (sub_rect, sub_px) =
+                        TileRect::read_relative_framed(rect, stream).location(loc!())?;
                     validate_sub_rect_step(rect, &sub_tiles, sub_rect).location(loc!())?;
                     let payload = LeafPayload::read_framed(sub_rect, sub_px, has_alpha, stream)
                         .location(loc!())?;

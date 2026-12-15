@@ -29,8 +29,11 @@ use crate::filtering::RowDiffKernel;
 #[cfg(doc)]
 use crate::filtering::RowKernel;
 use crate::filtering::band_reprow::SelS8RowCounts;
-use crate::filtering::band_reprow::decode_sc_band_subtmpl_tail_scalar;
-use crate::filtering::band_reprow::encode_sc_band_subtmpl_tail_scalar;
+use crate::filtering::band_reprow::build_side_rep_words_scalar;
+use crate::filtering::band_reprow::decode_sc_band_tail_scalar;
+use crate::filtering::band_reprow::encode_sc_band_tail_scalar;
+use crate::filtering::band_reprow::row_first_diff_x_rgb_scalar;
+use crate::filtering::band_reprow::row_last_diff_end_rgb_scalar;
 use crate::filtering::band_reprow::rows_eq_rgb_scalar;
 use crate::filtering::band_reprow::scan_sel_s8_row_pair_scalar;
 use crate::filtering::capped_sad_byte;
@@ -45,6 +48,7 @@ use crate::filtering::palette::scan_bimodal_row_scalar;
 use crate::filtering::palette::validate_palette_indices_scalar;
 use crate::filtering::scroll;
 use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
+use crate::serialization::framing::TILE_H;
 use crate::vec4u8::Vec4u8;
 
 #[cfg_attr(
@@ -655,7 +659,65 @@ impl BandRepRowKernel for ScalarKernel {
     }
 
     #[inline(always)]
-    unsafe fn encode_sc_band_subtmpl(
+    unsafe fn row_first_diff_x_rgb(self, a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> u16 {
+        // SAFETY: Caller guarantees `a` and `b` are valid for `tw` reads.
+        unsafe { row_first_diff_x_rgb_scalar(a, b, tw) }
+    }
+
+    #[inline(always)]
+    unsafe fn row_last_diff_end_rgb(self, a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> u16 {
+        // SAFETY: Caller guarantees `a` and `b` are valid for `tw` reads.
+        unsafe { row_last_diff_end_rgb_scalar(a, b, tw) }
+    }
+
+    #[inline(always)]
+    fn build_side_rep_words<const IS_LEFT: bool>(
+        self,
+        bounds: &[u16; TILE_H],
+        bh: usize,
+        sx: u16,
+    ) -> [u64; 4] {
+        build_side_rep_words_scalar::<IS_LEFT>(bounds, bh, sx)
+    }
+
+    #[inline(always)]
+    fn bgra_to_subgreen_bgr3_subbg(
+        self,
+        src: BufferPointer<Vec4u8>,
+        dst_bgr: &mut [u8],
+        sub_sg: [u8; 3],
+    ) {
+        let tw = src.len();
+        assert_eq!(dst_bgr.len(), tw * 3);
+        let dst_bgr = &mut dst_bgr.as_chunks_mut::<3>().0[..tw];
+        for (i, px) in (&src).into_iter().enumerate() {
+            let bgr = &mut dst_bgr[i];
+            bgr[0] = px.0.wrapping_sub(px.1).wrapping_sub(sub_sg[0]);
+            bgr[1] = px.1.wrapping_sub(sub_sg[1]);
+            bgr[2] = px.2.wrapping_sub(px.1).wrapping_sub(sub_sg[2]);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn subgreen_bgr3_addbg_to_bgra<const STREAM: bool>(
+        self,
+        src_bgr: &[u8],
+        add_sg: [u8; 3],
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        let tw = dst.len();
+        assert_eq!(src_bgr.len(), tw * 3);
+        for (i, out) in dst.iter_mut().enumerate() {
+            let s = i * 3;
+            let b_g = src_bgr[s].wrapping_add(add_sg[0]);
+            let g = src_bgr[s + 1].wrapping_add(add_sg[1]);
+            let r_g = src_bgr[s + 2].wrapping_add(add_sg[2]);
+            out.write(Vec4u8(b_g.wrapping_add(g), g, r_g.wrapping_add(g), 0xFF));
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn encode_sc_band<const SUB_BG: bool>(
         self,
         src_base: *const Vec4u8,
         stride_px: usize,
@@ -667,16 +729,16 @@ impl BandRepRowKernel for ScalarKernel {
         mask_out: &mut [u8],
         dst: &mut [u8],
     ) -> usize {
-        // SAFETY: Caller upholds all `encode_sc_band_subtmpl_tail_scalar` invariants.
+        // SAFETY: Caller upholds all `encode_sc_band_tail_scalar` invariants.
         unsafe {
-            encode_sc_band_subtmpl_tail_scalar(
+            encode_sc_band_tail_scalar::<SUB_BG>(
                 src_base, stride_px, tw, bh, pad_h, tmpl_row, solid_rgb, 0, mask_out, dst,
             )
         }
     }
 
     #[inline(always)]
-    unsafe fn decode_sc_band_subtmpl(
+    unsafe fn decode_sc_band<const SUB_BG: bool>(
         self,
         src: &[u8],
         mask_in: &[u8],
@@ -688,9 +750,9 @@ impl BandRepRowKernel for ScalarKernel {
         tmpl_row: Option<*const Vec4u8>,
         solid_rgb: [u8; 3],
     ) -> usize {
-        // SAFETY: Caller upholds all `decode_sc_band_subtmpl_tail_scalar` invariants.
+        // SAFETY: Caller upholds all `decode_sc_band_tail_scalar` invariants.
         unsafe {
-            decode_sc_band_subtmpl_tail_scalar(
+            decode_sc_band_tail_scalar::<SUB_BG>(
                 src, mask_in, dst_base, stride_px, tw, bh, pad_h, tmpl_row, solid_rgb, 0,
             )
         }

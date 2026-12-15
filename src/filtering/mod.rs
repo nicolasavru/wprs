@@ -55,6 +55,7 @@
 //! - Other architectures: portable scalar reference backend (`ScalarKernel`).
 
 pub(crate) mod arch;
+pub(crate) mod band_dict;
 mod band_reprow;
 mod decode;
 mod encode;
@@ -673,12 +674,65 @@ pub(crate) trait BandRepRowKernel: Copy {
     /// `a` and `b` must each be valid for `tw` `Vec4u8` reads.
     unsafe fn rows_eq_rgb(self, a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> bool;
 
+    /// Returns the first column index `x` in `0..tw` where `a[x]` and `b[x]`
+    /// differ in RGB (ignoring byte 3), or `tw as u16` if identical.
+    ///
+    /// # Safety
+    /// `a` and `b` must each be valid for `tw` `Vec4u8` reads (`tw <= u16::MAX as usize`).
+    unsafe fn row_first_diff_x_rgb(self, a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> u16;
+
+    /// Returns `last_x + 1` in `1..=tw` for the last column where `a[last_x]`
+    /// and `b[last_x]` differ in RGB (ignoring byte 3), or `0` if identical.
+    ///
+    /// # Safety
+    /// `a` and `b` must each be valid for `tw` `Vec4u8` reads (`tw <= u16::MAX as usize`).
+    unsafe fn row_last_diff_end_rgb(self, a: *const Vec4u8, b: *const Vec4u8, tw: usize) -> u16;
+
+    /// Builds a `[u64; 4]` row-repeat bitmask over `0..bh` (`bh <= TILE_H`)
+    /// where bit `k` is `1` iff `bounds[k] >= sx` (`IS_LEFT`) or
+    /// `bounds[k] <= sx` (`!IS_LEFT`), with all bits `>= bh` zeroed.
+    fn build_side_rep_words<const IS_LEFT: bool>(
+        self,
+        bounds: &[u16; crate::serialization::framing::TILE_H],
+        bh: usize,
+        sx: u16,
+    ) -> [u64; 4];
+
+    /// Converts opaque BGRA pixels in `src` to packed 3-byte
+    /// `SubGreen(BGR) - sub_sg` in `dst_bgr`.
+    fn bgra_to_subgreen_bgr3_subbg(
+        self,
+        src: BufferPointer<Vec4u8>,
+        dst_bgr: &mut [u8],
+        sub_sg: [u8; 3],
+    );
+
+    /// Converts packed 3-byte `SubGreen(BGR) - add_sg` in `src_bgr` back to
+    /// opaque BGRA (`A = 0xFF`) pixels in `dst`.
+    ///
+    /// # Safety
+    /// When `STREAM` is `true`, `dst.as_mut_ptr()` must be aligned to
+    /// [`RowDiffKernel::STREAM_ALIGN`], and the caller must call
+    /// [`RowDiffKernel::fence_stream`] before any subsequent read of `dst`.
+    unsafe fn subgreen_bgr3_addbg_to_bgra<const STREAM: bool>(
+        self,
+        src_bgr: &[u8],
+        add_sg: [u8; 3],
+        dst: &mut [MaybeUninit<Vec4u8>],
+    );
+
     /// Encodes a small active band (`1 <= bh <= pad_h <= 48`) in column-major
     /// skip-column (`_SC`) order against `tmpl_row` (or `solid_rgb` when
     /// `None`), writing `tw.div_ceil(8)` blank-column mask bytes into
-    /// `mask_out` (with trailing unused bits zeroed) and `SubGreen(px) -
-    /// SubGreen(ref[x])` active columns (zero-padded for `bh..pad_h`) into
-    /// `dst`. Returns exact bytes written to `dst`.
+    /// `mask_out` (with trailing unused bits zeroed) and active columns into
+    /// `dst`.
+    ///
+    /// When `SUB_BG` is `false` (stateless), active columns store
+    /// `SubGreen(px) - SubGreen(ref[x])` with zero-padded bottom rows. When
+    /// `SUB_BG` is `true` (dict mode), `solid_rgb` is `dict_bg`, active columns
+    /// store `SubGreen(px) - SubGreen(dict_bg)`, and bottom pad rows store
+    /// `SubGreen(ref[x]) - SubGreen(dict_bg)` (`pTmpl`). Returns exact bytes
+    /// written to `dst`.
     ///
     /// # Safety
     /// Caller must ensure `1 <= bh <= pad_h <= 48`, `tw >= 1`, `stride_px >= tw`,
@@ -686,7 +740,7 @@ pub(crate) trait BandRepRowKernel: Copy {
     /// `tmpl_row` (when `Some`) valid for `tw` reads,
     /// `mask_out.len() == tw.div_ceil(8)`, and `dst.len() >= tw * pad_h * 3`.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn encode_sc_band_subtmpl(
+    unsafe fn encode_sc_band<const SUB_BG: bool>(
         self,
         src_base: *const Vec4u8,
         stride_px: usize,
@@ -701,7 +755,10 @@ pub(crate) trait BandRepRowKernel: Copy {
 
     /// Decodes a small active band (`1 <= bh <= pad_h <= 48`) from column-major
     /// `_SC` `src` + `mask_in` into `dst_base` (writing opaque `A = 0xFF`
-    /// BGRA pixels). Returns exact bytes consumed from `src`.
+    /// BGRA pixels). When `SUB_BG` is `false`, active columns add
+    /// `SubGreen(ref[x])`; when `SUB_BG` is `true`, active columns add
+    /// `SubGreen(solid_rgb)` (`dict_bg`). Returns exact bytes consumed from
+    /// `src`.
     ///
     /// # Safety
     /// Caller must ensure `1 <= bh <= pad_h <= 48`, `tw >= 1`, `stride_px >= tw`,
@@ -711,7 +768,7 @@ pub(crate) trait BandRepRowKernel: Copy {
     /// (when `Some`) valid for `tw` initialized reads strictly disjoint from
     /// `dst_base[0..bh]`.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn decode_sc_band_subtmpl(
+    unsafe fn decode_sc_band<const SUB_BG: bool>(
         self,
         src: &[u8],
         mask_in: &[u8],

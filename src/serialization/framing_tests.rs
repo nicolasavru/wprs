@@ -260,6 +260,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
                 incremental,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                dict_ops: Vec::new(),
                 tile_rects,
             };
             let mut wire = Vec::new();
@@ -296,6 +297,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         incremental: true,
         copy_rects: Vec::new(),
         reset_tile_cache: None,
+        dict_ops: Vec::new(),
         tile_rects: vec![
             TileRect {
                 x: 0,
@@ -335,6 +337,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         incremental: true,
         copy_rects: Vec::new(),
         reset_tile_cache: None,
+        dict_ops: Vec::new(),
         tile_rects: vec![TileRect {
             x: 8,
             y: 0,
@@ -362,7 +365,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         w: 16,
         h: 8,
     }
-    .write_framed(&mut oob_rect)
+    .write_framed_compact(&mut oob_rect)
     .unwrap();
     assert!(RawBufferHeader::framed_read(&mut oob_rect.as_slice()).is_err());
 
@@ -411,6 +414,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             tile_idx: 0,
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+                dict_id: 0,
                 is_rep: vec![0b0000_0000],
                 fallback_bg: Some([10, 20, 30]),
                 color: EncodedBytes::Uncompressed(vec![0x0F]),
@@ -421,6 +425,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             tile_idx: 0,
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+                dict_id: 0,
                 is_rep: vec![0b0000_0010],
                 fallback_bg: None,
                 color: EncodedBytes::Zstd(vec![1, 2, 3, 4]),
@@ -493,6 +498,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             tile_idx: 0,
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+                dict_id: 0,
                 is_rep: vec![0b0000_0010],
                 fallback_bg: None,
                 color: EncodedBytes::Zstd(vec![1, 2, 3, 4]),
@@ -503,6 +509,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             tile_idx: 0,
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+                dict_id: 0,
                 is_rep: vec![0b0000_0000],
                 fallback_bg: Some([4, 5, 6]),
                 color: EncodedBytes::Uncompressed(vec![0x0F]),
@@ -513,6 +520,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             tile_idx: 0,
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+                dict_id: 0,
                 is_rep: vec![0b0000_0010],
                 fallback_bg: None,
                 color: EncodedBytes::Zstd(vec![1, 2, 3, 4]),
@@ -562,7 +570,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
     1u32.framed_write(&mut bad_idx).unwrap();
     assert!(CompressedTile::read_framed(&rects, true, &mut bad_idx.as_slice()).is_err());
 
-    // Oversized TileRect in `TileRect::read_framed` must fail.
+    // Oversized TileRect in `TileRect::read_framed_wide` and `read_framed_compact` must fail.
     let mut oversized_rect_wire = Vec::new();
     TileRect {
         x: 0,
@@ -570,9 +578,19 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         w: 512,
         h: 512,
     }
-    .write_framed(&mut oversized_rect_wire)
+    .write_framed_wide(&mut oversized_rect_wire)
     .unwrap();
-    assert!(TileRect::read_framed(&mut oversized_rect_wire.as_slice()).is_err());
+    assert!(TileRect::read_framed_wide(&mut oversized_rect_wire.as_slice()).is_err());
+    let mut oversized_compact_wire = Vec::new();
+    TileRect {
+        x: 0,
+        y: 0,
+        w: 512,
+        h: 512,
+    }
+    .write_framed_compact(&mut oversized_compact_wire)
+    .unwrap();
+    assert!(TileRect::read_framed_compact(&mut oversized_compact_wire.as_slice()).is_err());
 
     // Oversized Zstd length (`compress_bound(36) + 1`) with full payload bytes
     // present must fail BEFORE reading or allocating the payload.
@@ -653,6 +671,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
         tile_idx: 0,
         cache_put: None,
         payload: TilePayload::Leaf(LeafPayload::BandRepRow {
+            dict_id: 0,
             is_rep: vec![0x00],
             fallback_bg: None,
             color: EncodedBytes::Uncompressed(vec![0x0F]),
@@ -706,6 +725,7 @@ fn test_streaming_compressed_tiles_and_errors() {
         incremental: true,
         copy_rects: Vec::new(),
         reset_tile_cache: None,
+        dict_ops: Vec::new(),
         tile_rects: vec![rect0, rect1],
     };
     let tile0 = CompressedTile {
@@ -894,6 +914,7 @@ fn test_streaming_compressed_tiles_and_errors() {
         incremental: false,
         copy_rects: Vec::new(),
         reset_tile_cache: None,
+        dict_ops: Vec::new(),
         tile_rects: large_rects.to_vec(),
     };
     let mut expected_hdr_wire = Vec::new();
@@ -1323,7 +1344,9 @@ fn test_jpeg_and_split_framing_and_bounds() {
         .framed_write(&mut nested_wire)
         .unwrap();
     2u8.framed_write(&mut nested_wire).unwrap();
-    tr(0, 256, 128, 128).write_framed(&mut nested_wire).unwrap();
+    tr(0, 256, 128, 128)
+        .write_relative_framed(parent_256x128, &mut nested_wire)
+        .unwrap();
     u8::from(PayloadTag::Split)
         .framed_write(&mut nested_wire)
         .unwrap();
@@ -1375,7 +1398,9 @@ fn test_jpeg_and_split_framing_and_bounds() {
             .unwrap();
         (bad_subs.len() as u8).framed_write(&mut bad_wire).unwrap();
         for sub in &bad_subs {
-            sub.rect.write_framed(&mut bad_wire).unwrap();
+            sub.rect
+                .write_relative_framed(parent_256x128, &mut bad_wire)
+                .unwrap();
             sub.payload
                 .write_framed(
                     sub.rect,
@@ -1568,6 +1593,7 @@ fn test_copy_rect_validation_and_footprint_disjointness() {
             incremental: true,
             copy_rects: crs,
             reset_tile_cache: None,
+            dict_ops: Vec::new(),
             tile_rects: tiles,
         };
         let mut wire = Vec::new();
@@ -1587,6 +1613,7 @@ fn test_copy_rect_validation_and_footprint_disjointness() {
         incremental: false,
         copy_rects: vec![vertical_up],
         reset_tile_cache: None,
+        dict_ops: Vec::new(),
         tile_rects: vec![],
     };
     assert!(bad_non_inc.framed_write(&mut Vec::new()).is_err());
@@ -1646,6 +1673,7 @@ fn test_tile_cache_framing_roundtrip_and_rejections() {
             incremental: true,
             copy_rects: Vec::new(),
             reset_tile_cache: Some(cfg),
+            dict_ops: Vec::new(),
             tile_rects: vec![rect_128],
         };
         let mut wire = Vec::new();
@@ -1668,6 +1696,7 @@ fn test_tile_cache_framing_roundtrip_and_rejections() {
             l2_budget_bytes: 0,
             max_slots: 1,
         }),
+        dict_ops: Vec::new(),
         tile_rects: vec![],
     };
     assert!(bad_hdr.framed_write(&mut Vec::new()).is_err());
@@ -1855,6 +1884,7 @@ fn test_streaming_compressed_tiles_interleave_and_invalid_marker() {
         incremental: true,
         copy_rects: Vec::new(),
         reset_tile_cache: None,
+        dict_ops: Vec::new(),
         tile_rects: Vec::new(),
     };
     let mut expected_hdr = Vec::new();
@@ -1896,6 +1926,7 @@ fn test_streaming_compressed_tiles_interleave_and_invalid_marker() {
         incremental: false,
         copy_rects: Vec::new(),
         reset_tile_cache: None,
+        dict_ops: Vec::new(),
         tile_rects: vec![rect0, rect1],
     };
     let (tx, rx) = crossbeam_channel::unbounded();
@@ -2542,4 +2573,70 @@ fn test_video_frame_framing_roundtrip_and_bounds() {
     bad_frame.dst_width = 256;
     bad_frame.encoded_width = 300;
     assert!(bad_frame.validate().is_err());
+}
+
+#[test]
+fn test_band_dict_payload_and_compact_subtile_rect_rejections() {
+    let rect8 = TileRect {
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 8,
+    };
+    // BandRepRowDict with dict_id == 0 must be rejected on wire read.
+    let mut bad_dict0 = Vec::new();
+    0u32.framed_write(&mut bad_dict0).unwrap();
+    u8::from(PayloadTag::BandRepRowDictOpaque)
+        .framed_write(&mut bad_dict0)
+        .unwrap();
+    0u32.framed_write(&mut bad_dict0).unwrap();
+    bad_dict0.push(0x00);
+    assert!(CompressedTile::read_framed(&[rect8], false, &mut bad_dict0.as_slice()).is_err());
+
+    // Relative SubTile exceeding parent width or dy overflow must be rejected on read and write.
+    let parent = TileRect {
+        x: 128,
+        y: 128,
+        w: 160,
+        h: 160,
+    };
+    let oob_sub = CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::Split(vec![
+            SubTile {
+                rect: TileRect {
+                    x: 128,
+                    y: 128,
+                    w: 160,
+                    h: 80,
+                },
+                payload: LeafPayload::Solid([1, 2, 3, 0xFF]),
+            },
+            SubTile {
+                rect: TileRect {
+                    x: 128,
+                    y: 208,
+                    w: 161,
+                    h: 80,
+                },
+                payload: LeafPayload::Solid([4, 5, 6, 0xFF]),
+            },
+        ]),
+    };
+    assert!(
+        oob_sub
+            .write_framed(parent, false, &mut Vec::new())
+            .is_err()
+    );
+
+    // Corrupt wire relative SubTile with dx=200 (exceeds parent.w=160) rejected on read.
+    let mut bad_rel = Vec::new();
+    0u32.framed_write(&mut bad_rel).unwrap();
+    u8::from(PayloadTag::Split)
+        .framed_write(&mut bad_rel)
+        .unwrap();
+    2u8.framed_write(&mut bad_rel).unwrap();
+    bad_rel.extend_from_slice(&[200, 0, 15, 15]);
+    assert!(CompressedTile::read_framed(&[parent], false, &mut bad_rel.as_slice()).is_err());
 }

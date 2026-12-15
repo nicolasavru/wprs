@@ -60,6 +60,8 @@ use hashbrown::HashTable;
 use hashbrown::hash_table::Entry as TableEntry;
 use tracing::instrument;
 
+use crate::filtering::band_dict::ClientBandDictTable;
+use crate::filtering::band_dict::ServerBandDictTable;
 use crate::filtering::phase_a::BaseScanEntry;
 use crate::filtering::phase_a::SlotDirty;
 use crate::filtering::phase_a::merge_cropped_quad_slots;
@@ -72,6 +74,8 @@ use crate::filtering::tile_hash::TileHashResult;
 use crate::filtering::tile_hash::combine_quad_hashes;
 use crate::filtering::view::TileViewMut;
 use crate::prelude::*;
+use crate::serialization::ClientId;
+use crate::serialization::framing::BandDictOp;
 use crate::serialization::framing::CacheHitRef;
 use crate::serialization::framing::CacheHitRegion;
 use crate::serialization::framing::CachePut;
@@ -86,6 +90,7 @@ use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TileCacheConfig;
 use crate::serialization::framing::TilePayload;
 use crate::serialization::framing::TileRect;
+use crate::serialization::wayland::WlSurfaceId;
 use crate::vec4u8::Vec4u8;
 
 /// Promotion bitmask flags applied during post-Phase-B commit in
@@ -164,7 +169,9 @@ pub(crate) const fn extract_region_lossy_mask(parent_mask: u8, region: CacheHitR
 
 const NONE_SLOT: u32 = u32::MAX;
 const S3FIFO_MAX_FREQ: u8 = 3;
-const PUT_RESULT_BYTES_MASK: u64 = (1u64 << 56) - 1;
+const PUT_RESULT_BYTES_MASK: u64 = (1u64 << 24) - 1;
+const PUT_RESULT_PROMO_SHIFT: u32 = 24;
+const PUT_RESULT_DICT_SHIFT: u32 = 32;
 const FX_MIX_K: u64 = 0x517C_C1B7_2722_0A95;
 
 const FLAG_OCCUPIED: u8 = 1 << 0;
@@ -173,18 +180,29 @@ const SUBSAMP_SHIFT: u8 = 2;
 const SUBSAMP_MASK: u8 = 0b11 << SUBSAMP_SHIFT;
 const SUB_MASK_SHIFT: u8 = 4;
 
-/// Packs `(l2_bytes, promo_mask)` into a single `u64` for lock-free Phase-B
-/// worker reporting.
+/// Packs `(l2_bytes, promo_mask, dict_id)` into a single `u64` for lock-free
+/// Phase-B worker reporting (`l2_bytes < 16 MiB`, `promo_mask: u8`,
+/// `dict_id: u32`).
+#[inline]
+pub const fn pack_put_result_with_dict(l2_bytes: usize, promo_mask: u8, dict_id: u32) -> u64 {
+    assert!(l2_bytes <= PUT_RESULT_BYTES_MASK as usize);
+    ((dict_id as u64) << PUT_RESULT_DICT_SHIFT)
+        | ((promo_mask as u64) << PUT_RESULT_PROMO_SHIFT)
+        | (l2_bytes as u64)
+}
+
+/// Packs `(l2_bytes, promo_mask)` with `dict_id = 0` into a single `u64`.
 #[inline]
 pub const fn pack_put_result(l2_bytes: usize, promo_mask: u8) -> u64 {
-    ((promo_mask as u64) << 56) | ((l2_bytes as u64) & PUT_RESULT_BYTES_MASK)
+    pack_put_result_with_dict(l2_bytes, promo_mask, 0)
 }
 
 #[inline]
-const fn unpack_put_result(packed: u64) -> (usize, u8) {
+const fn unpack_put_result(packed: u64) -> (usize, u8, u32) {
     (
         (packed & PUT_RESULT_BYTES_MASK) as usize,
-        (packed >> 56) as u8,
+        ((packed >> PUT_RESULT_PROMO_SHIFT) & 0xFF) as u8,
+        (packed >> PUT_RESULT_DICT_SHIFT) as u32,
     )
 }
 
@@ -1188,6 +1206,7 @@ pub enum ColdTileOutcome {
         sub_quads: Option<ColdSubQuads>,
         l2_bytes: usize,
         promo_mask: u8,
+        dict_id: u32,
     },
 }
 
@@ -1361,6 +1380,7 @@ impl ColdFillDedup {
 pub struct ServerTileCache {
     config: TileCacheConfig,
     slots: Vec<ServerSlot>,
+    slot_dict_ids: Vec<u32>,
     free_slots: Vec<u32>,
     sub_hashes: Vec<[TileHash; 4]>,
     free_sub_blocks: Vec<u32>,
@@ -1376,6 +1396,7 @@ pub struct ServerTileCache {
     used_bytes: usize,
     occupied_count: usize,
     reset_pending: bool,
+    band_dicts: ServerBandDictTable,
 }
 
 impl Default for ServerTileCache {
@@ -1394,6 +1415,7 @@ impl ServerTileCache {
         Self {
             config: clamped,
             slots: Vec::new(),
+            slot_dict_ids: Vec::new(),
             free_slots: Vec::new(),
             sub_hashes: Vec::new(),
             free_sub_blocks: Vec::new(),
@@ -1409,6 +1431,7 @@ impl ServerTileCache {
             used_bytes: 0,
             occupied_count: 0,
             reset_pending: false,
+            band_dicts: ServerBandDictTable::new(),
         }
     }
 
@@ -1432,10 +1455,35 @@ impl ServerTileCache {
         &self.hash_key
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn band_dicts(&self) -> &ServerBandDictTable {
+        &self.band_dicts
+    }
+
+    #[inline]
+    pub(crate) fn band_dicts_mut(&mut self) -> &mut ServerBandDictTable {
+        &mut self.band_dicts
+    }
+
+    /// Marks `surface`'s owned `BandRepRow` dictionary (if any) for wire
+    /// retirement on the next emitted frame and drops its Ski-Rental state.
+    pub fn retire_surface_band_dict(&mut self, client: ClientId, surface: WlSurfaceId) {
+        self.band_dicts.retire_surface(client, surface);
+    }
+
+    /// Blocks until any in-flight asynchronous `BandRepRow` dictionary build
+    /// finishes so the next frame installs it deterministically (for tests and
+    /// reproducible frame-paced benchmarks).
+    pub fn wait_for_pending_dict_build(&mut self) {
+        self.band_dicts.wait_for_pending_dict_build();
+    }
+
     /// Returns the total heap bytes currently allocated by this directory's
     /// slot arenas, hash tables, FIFO queues, and ghost directory.
     pub fn metadata_bytes(&self) -> usize {
         self.slots.capacity() * std::mem::size_of::<ServerSlot>()
+            + self.slot_dict_ids.capacity() * std::mem::size_of::<u32>()
             + self.free_slots.capacity() * std::mem::size_of::<u32>()
             + self.sub_hashes.capacity() * std::mem::size_of::<[TileHash; 4]>()
             + self.free_sub_blocks.capacity() * std::mem::size_of::<u32>()
@@ -1449,6 +1497,7 @@ impl ServerTileCache {
     fn clear_backing(&mut self, drop_backing: bool) {
         if drop_backing {
             self.slots = Vec::new();
+            self.slot_dict_ids = Vec::new();
             self.free_slots = Vec::new();
             self.sub_hashes = Vec::new();
             self.free_sub_blocks = Vec::new();
@@ -1458,6 +1507,7 @@ impl ServerTileCache {
             self.main_queue = VecDeque::new();
         } else {
             self.slots.clear();
+            self.slot_dict_ids.clear();
             self.free_slots.clear();
             self.sub_hashes.clear();
             self.free_sub_blocks.clear();
@@ -1471,6 +1521,7 @@ impl ServerTileCache {
         self.main_bytes = 0;
         self.used_bytes = 0;
         self.occupied_count = 0;
+        self.band_dicts.clear();
     }
 
     /// Clears all directory and ghost entries (call on disconnect, reconfigure,
@@ -1682,6 +1733,12 @@ impl ServerTileCache {
         if record_ghost {
             self.ghost
                 .insert(seed, slot.ghost_key(), self.config.max_slots as usize);
+        }
+        if let Some(dict_slot) = self.slot_dict_ids.get_mut(idx) {
+            let prev_dict_id = std::mem::replace(dict_slot, 0);
+            if prev_dict_id != 0 {
+                self.band_dicts.dec_l2_ref(prev_dict_id);
+            }
         }
         self.used_bytes -= slot.bytes as usize;
         self.occupied_count -= 1;
@@ -2443,6 +2500,7 @@ impl ServerTileCache {
         plan
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_one_put(
         &mut self,
         put: CachePut,
@@ -2451,6 +2509,7 @@ impl ServerTileCache {
         sub_quads: Option<ColdSubQuads>,
         l2_bytes: usize,
         promo_mask: u8,
+        dict_id: u32,
         has_alpha: bool,
         initial_quality: TileQuality,
     ) {
@@ -2496,6 +2555,13 @@ impl ServerTileCache {
         );
         let primary_key = slot.primary_key();
         self.slots[idx] = slot;
+        if self.slot_dict_ids.len() <= idx {
+            self.slot_dict_ids.resize(idx + 1, 0);
+        }
+        self.slot_dict_ids[idx] = dict_id;
+        if dict_id != 0 {
+            self.band_dicts.inc_l2_ref(dict_id);
+        }
         self.used_bytes += l2_bytes;
         self.occupied_count += 1;
         if put.admit_main {
@@ -2566,7 +2632,7 @@ impl ServerTileCache {
         // Sub-pass 3b: CachePut evictions & admissions in `tile_idx` order.
         for planned in &plan.planned_puts {
             let packed = put_results[planned.tile_idx as usize].load(Ordering::Relaxed);
-            let (l2_bytes, promo_mask) = unpack_put_result(packed);
+            let (l2_bytes, promo_mask, dict_id) = unpack_put_result(packed);
             self.commit_one_put(
                 planned.put,
                 planned.rect,
@@ -2574,6 +2640,7 @@ impl ServerTileCache {
                 planned.sub_quads,
                 l2_bytes,
                 promo_mask,
+                dict_id,
                 has_alpha,
                 initial_quality,
             );
@@ -2633,6 +2700,8 @@ impl ServerTileCache {
         let mut intra_frame_hits = Vec::new();
         if can_reuse_index {
             self.slots = dedup.slots;
+            self.slot_dict_ids.clear();
+            self.slot_dict_ids.resize(self.slots.len(), 0);
             self.sub_hashes = dedup.sub_hashes;
             self.index = dedup.index;
             for &outcome in outcomes {
@@ -2641,9 +2710,18 @@ impl ServerTileCache {
                     ColdTileOutcome::Hit(slot_id) => {
                         intra_frame_hits.push(slot_id);
                     },
-                    ColdTileOutcome::Put { put, l2_bytes, .. } => {
+                    ColdTileOutcome::Put {
+                        put,
+                        l2_bytes,
+                        dict_id,
+                        ..
+                    } => {
                         let slot_id = put.slot_id;
                         self.slots[slot_id as usize].bytes = l2_bytes as u32;
+                        self.slot_dict_ids[slot_id as usize] = dict_id;
+                        if dict_id != 0 {
+                            self.band_dicts.inc_l2_ref(dict_id);
+                        }
                         self.used_bytes += l2_bytes;
                         self.occupied_count += 1;
                         self.small_queue.push_back(slot_id);
@@ -2655,6 +2733,8 @@ impl ServerTileCache {
             let mut slots = dedup.slots;
             slots.clear();
             slots.resize(allocated_slots, ServerSlot::EMPTY);
+            self.slot_dict_ids.clear();
+            self.slot_dict_ids.resize(allocated_slots, 0);
             let mut sub_hashes = dedup.sub_hashes;
             sub_hashes.clear();
             let mut index = dedup.index;
@@ -2676,6 +2756,7 @@ impl ServerTileCache {
                         sub_quads,
                         l2_bytes,
                         promo_mask,
+                        dict_id,
                     } => {
                         self.commit_one_put(
                             put,
@@ -2684,6 +2765,7 @@ impl ServerTileCache {
                             sub_quads,
                             l2_bytes,
                             promo_mask,
+                            dict_id,
                             has_alpha,
                             initial_quality,
                         );
@@ -3236,6 +3318,7 @@ pub struct ClientTileCache {
     l1_gen: u64,
     recycled_256k: Box<[RecycleShard; RECYCLE_SHARDS]>,
     recycled_256k_count: AtomicUsize,
+    band_dicts: ClientBandDictTable,
 }
 
 impl Default for ClientTileCache {
@@ -3272,6 +3355,7 @@ impl ClientTileCache {
             l1_gen: 0,
             recycled_256k: Box::new(std::array::from_fn(|_| RecycleShard::default())),
             recycled_256k_count: AtomicUsize::new(0),
+            band_dicts: ClientBandDictTable::new(),
         }
     }
 
@@ -3325,6 +3409,11 @@ impl ClientTileCache {
     #[inline]
     pub fn l2_table_len(&self) -> usize {
         self.l2_slots.len()
+    }
+
+    #[inline]
+    pub(crate) fn band_dicts(&self) -> &ClientBandDictTable {
+        &self.band_dicts
     }
 
     #[cfg(test)]
@@ -3397,7 +3486,8 @@ impl ClientTileCache {
         let released = self
             .l2_used_bytes
             .saturating_add(self.l1_used_bytes)
-            .saturating_add(recycled_count.saturating_mul(TILE_PIXELS * 4));
+            .saturating_add(recycled_count.saturating_mul(TILE_PIXELS * 4))
+            .saturating_add(self.band_dicts.memory_bytes());
 
         self.l2_slots = Vec::new();
         self.small_queue = VecDeque::new();
@@ -3406,6 +3496,7 @@ impl ClientTileCache {
         self.main_bytes = 0;
         self.l2_used_bytes = 0;
         self.l2_occupied_count = 0;
+        self.band_dicts.clear();
 
         self.l1_entries = Vec::new();
         self.l1_free_list = Vec::new();
@@ -3453,6 +3544,7 @@ impl ClientTileCache {
         self.main_bytes = 0;
         self.l2_used_bytes = 0;
         self.l2_occupied_count = 0;
+        self.band_dicts.clear();
 
         if !cfg.is_enabled() || self.configured_l1_bytes == 0 {
             let had_l1 = self.l1_used_bytes != 0 || *self.recycled_256k_count.get_mut() != 0;
@@ -3506,11 +3598,19 @@ impl ClientTileCache {
         Ok(())
     }
 
-    /// Applies header-level cache control (`reset_tile_cache`) before Step-1
+    /// Applies header-level cache and dictionary control ops
+    /// (`reset_tile_cache`, then ordered `dict_ops`) strictly before Step-1
     /// decoding begins.
-    pub fn apply_header_ops(&mut self, reset_tile_cache: Option<TileCacheConfig>) -> Result<()> {
+    pub fn apply_header_ops(
+        &mut self,
+        reset_tile_cache: Option<TileCacheConfig>,
+        dict_ops: &[BandDictOp],
+    ) -> Result<()> {
         if let Some(cfg) = reset_tile_cache {
             self.reset_in_band(cfg).location(loc!())?;
+        }
+        if !dict_ops.is_empty() {
+            self.band_dicts.apply_ops(dict_ops).location(loc!())?;
         }
         Ok(())
     }
@@ -3953,10 +4053,11 @@ impl ClientTileCache {
         })
     }
 
-    /// Returns disjoint references to `(SyncL1Slots, &[L2Slot])` for parallel
-    /// Step-2 workers without aliasing `l1_entries` and `l2_slots`.
+    /// Returns disjoint references to
+    /// `(SyncL1Slots, &[L2Slot], &ClientBandDictTable)` for parallel Step-2
+    /// workers without aliasing `l1_entries`, `l2_slots`, and `band_dicts`.
     #[inline]
-    pub(crate) fn step2_views(&mut self) -> (SyncL1Slots<'_>, &[L2Slot]) {
+    pub(crate) fn step2_views(&mut self) -> (SyncL1Slots<'_>, &[L2Slot], &ClientBandDictTable) {
         let sync_l1 = SyncL1Slots {
             base: self.l1_entries.as_mut_ptr(),
             len: self.l1_entries.len(),
@@ -3964,7 +4065,7 @@ impl ClientTileCache {
             recycled_256k_count: &self.recycled_256k_count,
             _marker: PhantomData,
         };
-        (sync_l1, &self.l2_slots)
+        (sync_l1, &self.l2_slots, &self.band_dicts)
     }
 
     /// Links every succeeded Step-2 L2->L1 promotion into its [`L2Entry`],
@@ -4003,6 +4104,10 @@ impl ClientTileCache {
         let L2Slot::Occupied(entry) = prev else {
             unreachable!("evict_l2_slot called on non-occupied slot {slot_id}");
         };
+        let (dict_ids, n_dicts) = entry.payload.referenced_dict_ids();
+        for &did in &dict_ids[..n_dicts] {
+            self.band_dicts.dec_l2_ref(did);
+        }
         if entry.l1_idx != NONE_SLOT {
             self.l1_evict_entry(entry.l1_idx);
         }
@@ -4121,6 +4226,10 @@ impl ClientTileCache {
             }
             evicted_any_l1 |= self.evict_l2_for_insert(l2_bytes);
 
+            let (dict_ids, n_dicts) = fp.payload.referenced_dict_ids();
+            for &did in &dict_ids[..n_dicts] {
+                self.band_dicts.inc_l2_ref(did);
+            }
             self.l2_slots[idx] = L2Slot::Occupied(L2Entry {
                 w: fp.rect.w,
                 h: fp.rect.h,

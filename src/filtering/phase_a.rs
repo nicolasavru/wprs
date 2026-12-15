@@ -21,6 +21,7 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::slice;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
@@ -36,6 +37,7 @@ use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
 use crate::filtering::arch::UnsafeWithRowKernel;
+use crate::filtering::band_dict::ServerBandDict;
 use crate::filtering::prefetch;
 use crate::filtering::scroll;
 use crate::filtering::scroll::FrameHints;
@@ -51,6 +53,7 @@ use crate::filtering::view::DisjointImageMut;
 use crate::filtering::view::ImagePointer;
 use crate::prelude::*;
 use crate::serialization::ClientId;
+use crate::serialization::framing::BandDictOp;
 use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::RawBufferHeader;
@@ -4014,10 +4017,15 @@ pub struct FullSnapshot {
 /// reads exclusively from the owned [`ShadowBuffer`] and can execute on a
 /// dedicated worker thread.
 pub struct PreparedFrame {
+    pub(super) client: ClientId,
+    pub(super) surface: WlSurfaceId,
     pub(super) tier: arch::Tier,
     pub(super) metadata: BufferMetadata,
     pub(super) mode: CompressionMode,
     pub(super) optimize_jpeg_coding: bool,
+    pub(super) band_dict: Option<Arc<ServerBandDict>>,
+    pub(super) band_dict_wan: bool,
+    pub(super) miss_pixels: u64,
     pub(super) total_pixels: usize,
     pub(super) incremental: bool,
     pub(super) cache_plan: Option<FrameCachePlan>,
@@ -4053,6 +4061,13 @@ impl PreparedFrame {
     #[inline]
     pub fn set_optimize_jpeg_coding(&mut self, optimize: bool) {
         self.optimize_jpeg_coding = optimize;
+    }
+
+    /// Enables or disables WAN-gated `ZSTD_lazy` RowMF dictionary compression
+    /// (off by default, using LAN `ZSTD_fast`; zero wire-format change).
+    #[inline]
+    pub fn set_band_dict_wan(&mut self, wan: bool) {
+        self.band_dict_wan = wan;
     }
 }
 
@@ -4490,7 +4505,9 @@ pub fn finalize_incremental_frame(
                 },
             }
         }
-        let reset = tile_cache.and_then(ServerTileCache::take_reset_pending);
+        let reset = tile_cache
+            .as_deref_mut()
+            .and_then(ServerTileCache::take_reset_pending);
         (None, dirty_tiles, reset)
     };
 
@@ -4499,6 +4516,35 @@ pub fn finalize_incremental_frame(
         None => uncached_tiles.clone(),
     };
     let n_tiles = tile_rects.len();
+    let (n_encode_tiles, miss_pixels) = match &cache_plan {
+        None => (
+            n_tiles,
+            tile_rects
+                .iter()
+                .map(|r| u64::from(r.w) * u64::from(r.h))
+                .sum::<u64>(),
+        ),
+        Some(plan) => plan
+            .tile_rects
+            .iter()
+            .zip(plan.actions.iter())
+            .filter(|(_, a)| matches!(a, TileCacheAction::Put(_) | TileCacheAction::Uncached))
+            .fold((0usize, 0u64), |(cnt, px), (r, _)| {
+                (cnt + 1, px + u64::from(r.w) * u64::from(r.h))
+            }),
+    };
+    let mut dict_ops: Vec<BandDictOp> = Vec::new();
+    let band_dict = if let Some(cache) = tile_cache {
+        cache.band_dicts_mut().prepare_surface_dict_for_frame(
+            client,
+            surface,
+            miss_pixels,
+            &mut dict_ops,
+        )
+    } else {
+        None
+    };
+
     let header = RawBufferHeader {
         frame_seq: 0,
         client,
@@ -4507,18 +4553,11 @@ pub fn finalize_incremental_frame(
         incremental: true,
         copy_rects: snapshot.copy_rects,
         reset_tile_cache,
+        dict_ops,
         tile_rects,
     };
 
     let affinity = if let Some(owners) = snapshot.phase_a_owners {
-        let n_encode_tiles = match &cache_plan {
-            None => n_tiles,
-            Some(plan) => plan
-                .actions
-                .iter()
-                .filter(|a| matches!(a, TileCacheAction::Put(_) | TileCacheAction::Uncached))
-                .count(),
-        };
         (n_encode_tiles >= PHASE_B_AFFINITY_MIN_ENCODE).then(|| {
             let full_frame_2d =
                 snapshot.bands_is_none && snapshot.metadata.height as u32 >= MIN_2D_BAND_HEIGHT;
@@ -4534,10 +4573,15 @@ pub fn finalize_incremental_frame(
     };
 
     let prepared = PreparedFrame {
+        client,
+        surface,
         tier: snapshot.tier,
         metadata: snapshot.metadata,
         mode: snapshot.mode,
         optimize_jpeg_coding: false,
+        band_dict,
+        band_dict_wan: false,
+        miss_pixels,
         total_pixels: snapshot.total_pixels,
         incremental: true,
         cache_plan,
@@ -4784,6 +4828,7 @@ pub fn finalize_full_frame(
     mut snapshot: FullSnapshot,
     client: ClientId,
     surface: WlSurfaceId,
+    shadow: Option<&ShadowBuffer>,
     mut tile_cache: Option<&mut ServerTileCache>,
 ) -> (RawBufferHeader, PreparedFrame) {
     let has_alpha = snapshot.metadata.format == BufferFormat::Argb8888;
@@ -4837,7 +4882,9 @@ pub fn finalize_full_frame(
                     metas.push(TileEncodeMeta::from_rect(scans[entry_idx].meta));
                 }
             }
-            let reset = tile_cache.and_then(ServerTileCache::take_reset_pending);
+            let reset = tile_cache
+                .as_deref_mut()
+                .and_then(ServerTileCache::take_reset_pending);
             (None, rects, metas, reset)
         };
 
@@ -4846,6 +4893,36 @@ pub fn finalize_full_frame(
         None => uncached_tiles.clone(),
     };
     let n_tiles = tile_rects.len();
+    let (n_encode_tiles, miss_pixels) = match &cache_plan {
+        None => (
+            n_tiles,
+            tile_rects
+                .iter()
+                .map(|r| u64::from(r.w) * u64::from(r.h))
+                .sum::<u64>(),
+        ),
+        Some(plan) => plan
+            .tile_rects
+            .iter()
+            .zip(plan.actions.iter())
+            .filter(|(_, a)| matches!(a, TileCacheAction::Put(_) | TileCacheAction::Uncached))
+            .fold((0usize, 0u64), |(cnt, px), (r, _)| {
+                (cnt + 1, px + u64::from(r.w) * u64::from(r.h))
+            }),
+    };
+    let mut dict_ops: Vec<BandDictOp> = Vec::new();
+    let band_dict = if let Some(cache) = tile_cache {
+        let _ = shadow;
+        cache.band_dicts_mut().prepare_surface_dict_for_frame(
+            client,
+            surface,
+            miss_pixels,
+            &mut dict_ops,
+        )
+    } else {
+        None
+    };
+
     let header = RawBufferHeader {
         frame_seq: 0,
         client,
@@ -4854,18 +4931,11 @@ pub fn finalize_full_frame(
         incremental: false,
         copy_rects: Vec::new(),
         reset_tile_cache,
+        dict_ops,
         tile_rects,
     };
 
     let affinity = if let Some(owners) = snapshot.phase_a_owners {
-        let n_encode_tiles = match &cache_plan {
-            None => n_tiles,
-            Some(plan) => plan
-                .actions
-                .iter()
-                .filter(|a| matches!(a, TileCacheAction::Put(_) | TileCacheAction::Uncached))
-                .count(),
-        };
         (n_encode_tiles >= PHASE_B_AFFINITY_MIN_ENCODE).then(|| {
             let full_frame_2d = snapshot.metadata.height as u32 >= MIN_2D_BAND_HEIGHT;
             let n_tx = (snapshot.metadata.width as usize).div_ceil(TILE_W);
@@ -4881,10 +4951,15 @@ pub fn finalize_full_frame(
     };
 
     let prepared = PreparedFrame {
+        client,
+        surface,
         tier: snapshot.tier,
         metadata: snapshot.metadata,
         mode: snapshot.mode,
         optimize_jpeg_coding: false,
+        band_dict,
+        band_dict_wan: false,
+        miss_pixels,
         total_pixels: snapshot.total_pixels,
         incremental: false,
         cache_plan,
@@ -5007,7 +5082,9 @@ pub fn prepare_shadow_refresh_frame(
         let reset = plan.reset_tile_cache;
         (Some(plan), Vec::new(), reset)
     } else {
-        let reset = tile_cache.and_then(ServerTileCache::take_reset_pending);
+        let reset = tile_cache
+            .as_deref_mut()
+            .and_then(ServerTileCache::take_reset_pending);
         (None, tile_rects, reset)
     };
 
@@ -5015,6 +5092,31 @@ pub fn prepare_shadow_refresh_frame(
         Some(plan) => plan.tile_rects.clone(),
         None => uncached_tiles.clone(),
     };
+    let miss_pixels: u64 = match &cache_plan {
+        None => header_tile_rects
+            .iter()
+            .map(|r| u64::from(r.w) * u64::from(r.h))
+            .sum(),
+        Some(plan) => plan
+            .tile_rects
+            .iter()
+            .zip(plan.actions.iter())
+            .filter(|(_, a)| matches!(a, TileCacheAction::Put(_) | TileCacheAction::Uncached))
+            .map(|(r, _)| u64::from(r.w) * u64::from(r.h))
+            .sum(),
+    };
+    let mut dict_ops: Vec<BandDictOp> = Vec::new();
+    let band_dict = if let Some(cache) = tile_cache {
+        cache.band_dicts_mut().prepare_surface_dict_for_frame(
+            client,
+            surface,
+            miss_pixels,
+            &mut dict_ops,
+        )
+    } else {
+        None
+    };
+
     let header = RawBufferHeader {
         frame_seq: 0,
         client,
@@ -5023,13 +5125,19 @@ pub fn prepare_shadow_refresh_frame(
         incremental: true,
         copy_rects: Vec::new(),
         reset_tile_cache,
+        dict_ops,
         tile_rects: header_tile_rects,
     };
     let prepared = PreparedFrame {
+        client,
+        surface,
         tier,
         metadata,
         mode,
         optimize_jpeg_coding: false,
+        band_dict,
+        band_dict_wan: false,
+        miss_pixels,
         total_pixels,
         incremental: true,
         cache_plan,

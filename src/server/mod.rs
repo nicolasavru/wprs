@@ -72,6 +72,7 @@ use crate::filtering::ShadowBuffer;
 use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
+use crate::serialization::ClientId;
 use crate::serialization::CompressionMode;
 use crate::serialization::Event;
 use crate::serialization::Request;
@@ -1148,6 +1149,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
             .session
             .as_mut()
             .is_some_and(|session| session.remove_surface(surface_state.id).was_deferred);
+        state.retire_surface_band_dict(surface_state.client, surface_state.id);
         state.discard_in_flight_shadow_for(surface_state.id);
         (surface_state.id, was_deferred)
     });
@@ -1197,6 +1199,7 @@ pub(crate) struct InFlightEncode {
     pub(crate) discard_video_encoder: bool,
     pub(crate) clear_degraded_on_return: bool,
     pub(crate) pending_cache_op: Option<PendingTileCacheOp>,
+    pub(crate) pending_dict_retires: Vec<(ClientId, WlSurfaceId)>,
 }
 
 impl InFlightEncode {
@@ -1810,6 +1813,14 @@ impl WprsServerState {
         }
     }
 
+    pub(crate) fn retire_surface_band_dict(&mut self, client: ClientId, surface: WlSurfaceId) {
+        if let Some(tile_cache) = self.tile_cache.as_mut() {
+            tile_cache.retire_surface_band_dict(client, surface);
+        } else if let Some(in_flight) = &mut self.encode_in_flight {
+            in_flight.pending_dict_retires.push((client, surface));
+        }
+    }
+
     #[instrument(
         skip_all,
         fields(surface = done.surface_id.0, generation = done.generation),
@@ -1830,6 +1841,10 @@ impl WprsServerState {
                 PendingTileCacheOp::Clear => tile_cache.clear(),
                 PendingTileCacheOp::ResetForPeer => tile_cache.reset_for_peer(),
                 PendingTileCacheOp::Reconfigure(cfg) => tile_cache.reconfigure(cfg),
+            }
+        } else {
+            for (client, surface) in in_flight.pending_dict_retires {
+                tile_cache.retire_surface_band_dict(client, surface);
             }
         }
         self.tile_cache = Some(tile_cache);

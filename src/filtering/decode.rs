@@ -24,7 +24,6 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use zstd::bulk::Decompressor;
 use zstd::zstd_safe;
 
 use crate::filtering::AosKernel;
@@ -33,7 +32,9 @@ use crate::filtering::RowKernel;
 use crate::filtering::arch;
 use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::filtering::arch::WithRowKernel;
-use crate::filtering::band_reprow::unfilter_band_reprow_leaf;
+use crate::filtering::band_dict::ClientBandDictTable;
+use crate::filtering::band_dict::ZstdDDict;
+use crate::filtering::band_reprow::unfilter_band_reprow_leaf_with_dict;
 use crate::filtering::ensure_len;
 use crate::filtering::palette::decode_palette_tile;
 use crate::filtering::palette::parse_palette_header;
@@ -51,6 +52,8 @@ use crate::filtering::view::DisjointImageMut;
 use crate::filtering::view::TileViewMut;
 use crate::prelude::*;
 use crate::serialization::framing::AlphaChannel;
+use crate::serialization::framing::BandDictMeta;
+use crate::serialization::framing::BandDictOp;
 use crate::serialization::framing::CacheHitRegion;
 use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressedTileStream;
@@ -59,6 +62,7 @@ use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::EncodedBytes;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::MAX_FRAME_TILES;
+use crate::serialization::framing::MAX_HEADER_BAND_DICT_OPS;
 use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TileCacheConfig;
 use crate::serialization::framing::TilePayload;
@@ -69,14 +73,15 @@ use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::sharding_compression::DecompressorWorkerState;
 use crate::sharding_compression::ShardingDecompressor;
+use crate::sharding_compression::WorkerZstdDecompressor;
 use crate::vec4u8::Vec4u8;
 
-fn get_zstd_decompressor<'a>(
-    slot: &'a mut Option<Decompressor<'static>>,
-) -> Result<&'a mut Decompressor<'static>> {
+fn get_zstd_decompressor(
+    slot: &mut Option<WorkerZstdDecompressor>,
+) -> Result<&mut WorkerZstdDecompressor> {
     match slot {
         Some(d) => Ok(d),
-        None => Ok(slot.insert(Decompressor::new().location(loc!())?)),
+        None => Ok(slot.insert(WorkerZstdDecompressor::new().location(loc!())?)),
     }
 }
 
@@ -85,7 +90,7 @@ fn decode_encoded_bytes<'a>(
     encoded: &'a EncodedBytes,
     expected_len: usize,
     scratch: &'a mut [u8],
-    decompressor: &mut Option<Decompressor<'static>>,
+    decompressor: &mut Option<WorkerZstdDecompressor>,
 ) -> Result<&'a [u8]> {
     match encoded {
         EncodedBytes::Uncompressed(data) => {
@@ -116,7 +121,7 @@ pub(super) fn decode_encoded_bytes_range<'a>(
     min_len: usize,
     max_len: usize,
     scratch: &'a mut Vec<u8>,
-    decompressor: &mut Option<Decompressor<'static>>,
+    decompressor: &mut Option<WorkerZstdDecompressor>,
 ) -> Result<&'a [u8]> {
     match encoded {
         EncodedBytes::Uncompressed(data) => {
@@ -151,11 +156,53 @@ pub(super) fn decode_encoded_bytes_range<'a>(
     }
 }
 
+#[inline]
+pub(super) fn decode_encoded_bytes_range_with_ddict<'a>(
+    encoded: &'a EncodedBytes,
+    min_len: usize,
+    max_len: usize,
+    ddict: &ZstdDDict,
+    scratch: &'a mut Vec<u8>,
+    decompressor: &mut Option<WorkerZstdDecompressor>,
+) -> Result<&'a [u8]> {
+    match encoded {
+        EncodedBytes::Uncompressed(data) => {
+            if !(min_len..=max_len).contains(&data.len()) {
+                bail!(
+                    "uncompressed payload len {} outside {min_len}..={max_len}",
+                    data.len()
+                );
+            }
+            Ok(data.as_slice())
+        },
+        EncodedBytes::Zstd(data) => {
+            let Some(frame_size_u64) = zstd_safe::get_frame_content_size(data).ok().flatten()
+            else {
+                bail!("missing or invalid zstd frame content size");
+            };
+            let frame_size = usize::try_from(frame_size_u64)
+                .context(loc!(), "zstd frame content size exceeds usize::MAX")?;
+            if !(min_len..=max_len).contains(&frame_size) {
+                bail!("zstd frame content size {frame_size} outside {min_len}..={max_len}");
+            }
+            ensure_len(scratch, frame_size);
+            let out = &mut scratch[..frame_size];
+            let written = get_zstd_decompressor(decompressor)?
+                .decompress_to_buffer_with_ddict(data, out, ddict)
+                .location(loc!())?;
+            if written != frame_size {
+                bail!("decompressed payload len {written} != frame content size {frame_size}");
+            }
+            Ok(out)
+        },
+    }
+}
+
 pub(super) fn prepare_alpha_decode<'a, const HAS_ALPHA: bool>(
     alpha: &'a AlphaChannel,
     n_px: usize,
     alpha_filt: &'a mut Vec<u8>,
-    decompressor: &mut Option<Decompressor<'static>>,
+    decompressor: &mut Option<WorkerZstdDecompressor>,
 ) -> Result<(Option<u8>, Option<&'a [u8]>)> {
     match alpha {
         AlphaChannel::Omitted => Ok((Some(0xFF), None)),
@@ -832,12 +879,43 @@ pub(crate) fn unfilter_aos_zstd_leaf<const HAS_ALPHA: bool>(
     Ok(stream_rows)
 }
 
+#[derive(Copy, Clone)]
+enum BandDictLookup<'a> {
+    None,
+    /// Step-1 incoming wire tiles: only active (non-retired) dictionaries are valid.
+    ActiveOnly(&'a ClientBandDictTable),
+    /// Step-2 L2 `CacheHit` tiles: active or retired-but-L2-pinned dictionaries are valid.
+    LiveOrPinned(&'a ClientBandDictTable),
+}
+
+impl<'a> BandDictLookup<'a> {
+    #[inline]
+    fn resolve(self, dict_id: u32) -> Result<Option<(BandDictMeta, &'a ZstdDDict)>> {
+        if dict_id == 0 {
+            return Ok(None);
+        }
+        let dict = match self {
+            Self::None => {
+                bail!("Received BandRepRow dict_id {dict_id} without active ClientTileCache.");
+            },
+            Self::ActiveOnly(table) => table.get_active(dict_id).ok_or_else(|| {
+                anyhow!("BandRepRow wire tile references unknown or retired dict_id {dict_id}.")
+            })?,
+            Self::LiveOrPinned(table) => table.get_live(dict_id).ok_or_else(|| {
+                anyhow!("BandRepRow cached tile references missing dict_id {dict_id}.")
+            })?,
+        };
+        Ok(Some((dict.meta(), dict.ddict())))
+    }
+}
+
 #[inline(always)]
 fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
     tier: arch::Tier,
     allow_stream: bool,
     payload: &LeafPayload,
+    band_dicts: BandDictLookup<'_>,
     mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
@@ -920,36 +998,43 @@ fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
             alpha,
         } => unfilter_jpeg_leaf::<HAS_ALPHA>(tier, allow_stream, *quality, data, alpha, dst, state),
         LeafPayload::BandRepRow {
+            dict_id,
             is_rep,
             fallback_bg,
             color,
             alpha,
-        } => unfilter_band_reprow_leaf::<HAS_ALPHA>(
-            tier,
-            allow_stream,
-            is_rep,
-            *fallback_bg,
-            color,
-            alpha,
-            dst,
-            state,
-        ),
+        } => {
+            let dict_ctx = band_dicts.resolve(*dict_id).location(loc!())?;
+            unfilter_band_reprow_leaf_with_dict::<HAS_ALPHA>(
+                tier,
+                allow_stream,
+                is_rep,
+                *fallback_bg,
+                dict_ctx,
+                color,
+                alpha,
+                dst,
+                state,
+            )
+        },
     }
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
     tier: arch::Tier,
     rect: TileRect,
     allow_stream: bool,
     payload: &TilePayload,
+    band_dicts: BandDictLookup<'_>,
     mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
     match payload {
         TilePayload::Leaf(leaf) => {
-            unfilter_leaf::<K, HAS_ALPHA>(kernel, tier, allow_stream, leaf, dst, state)
+            unfilter_leaf::<K, HAS_ALPHA>(kernel, tier, allow_stream, leaf, band_dicts, dst, state)
         },
         TilePayload::Split(sub_tiles) => {
             validate_split_rects(rect, sub_tiles).location(loc!())?;
@@ -966,6 +1051,7 @@ fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
                     tier,
                     allow_stream,
                     &sub.payload,
+                    band_dicts,
                     sub_dst,
                     state,
                 ) {
@@ -1109,6 +1195,7 @@ impl UnsafeWithRowKernel for BlitHitsWorker<'_> {
 struct Step2HitCtx<'a> {
     l1_slots: SyncL1Slots<'a>,
     l2_slots: &'a [L2Slot],
+    band_dicts: &'a ClientBandDictTable,
     frame_puts: &'a [Option<FramePut>],
     l1_ready_hits: &'a [ValidatedCacheHit],
     l1_promote_jobs: &'a [L1PromoteJob],
@@ -1123,6 +1210,7 @@ fn decode_direct_l2_hit<K: RowKernel, const HAS_ALPHA: bool>(
     tier: arch::Tier,
     direct: DirectL2Hit,
     payload: &TilePayload,
+    band_dicts: BandDictLookup<'_>,
     dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
@@ -1133,7 +1221,9 @@ fn decode_direct_l2_hit<K: RowKernel, const HAS_ALPHA: bool>(
             w: dst.width() as u32,
             h: dst.height() as u32,
         };
-        return unfilter_tile::<K, HAS_ALPHA>(kernel, tier, local_rect, true, payload, dst, state);
+        return unfilter_tile::<K, HAS_ALPHA>(
+            kernel, tier, local_rect, true, payload, band_dicts, dst, state,
+        );
     }
 
     // Quadrant hit fast paths when bypassing L1:
@@ -1144,6 +1234,7 @@ fn decode_direct_l2_hit<K: RowKernel, const HAS_ALPHA: bool>(
             tier,
             true,
             &LeafPayload::Solid(*px),
+            band_dicts,
             dst,
             state,
         );
@@ -1158,7 +1249,15 @@ fn decode_direct_l2_hit<K: RowKernel, const HAS_ALPHA: bool>(
             h: dst.height() as u32,
         };
         if let Some(sub) = subs.iter().find(|s| s.rect == q_rect) {
-            return unfilter_leaf::<K, HAS_ALPHA>(kernel, tier, true, &sub.payload, dst, state);
+            return unfilter_leaf::<K, HAS_ALPHA>(
+                kernel,
+                tier,
+                true,
+                &sub.payload,
+                band_dicts,
+                dst,
+                state,
+            );
         }
     }
 
@@ -1185,7 +1284,16 @@ fn decode_direct_l2_hit<K: RowKernel, const HAS_ALPHA: bool>(
             slot_w,
             slot_h,
         );
-        unfilter_tile::<K, HAS_ALPHA>(kernel, tier, slot_rect, false, payload, scratch_dst, state)
+        unfilter_tile::<K, HAS_ALPHA>(
+            kernel,
+            tier,
+            slot_rect,
+            false,
+            payload,
+            band_dicts,
+            scratch_dst,
+            state,
+        )
     };
     let out = match decode_res {
         Ok(_) => {
@@ -1258,6 +1366,7 @@ unsafe fn resolve_hits_worker_with<K: RowKernel, const HAS_ALPHA: bool>(
                 slot_rect,
                 false,
                 &entry.payload,
+                BandDictLookup::LiveOrPinned(ctx.band_dicts),
                 claimed.pixels_spare_view_mut(),
                 state,
             );
@@ -1315,7 +1424,15 @@ unsafe fn resolve_hits_worker_with<K: RowKernel, const HAS_ALPHA: bool>(
                     rect.h as usize,
                 )
             };
-            match decode_direct_l2_hit::<K, HAS_ALPHA>(kernel, tier, direct, payload, dst, state) {
+            match decode_direct_l2_hit::<K, HAS_ALPHA>(
+                kernel,
+                tier,
+                direct,
+                payload,
+                BandDictLookup::LiveOrPinned(ctx.band_dicts),
+                dst,
+                state,
+            ) {
                 Ok(used_stream) => streamed_any |= used_stream,
                 Err(err) => {
                     let mut guard = first_err.lock().unwrap();
@@ -1440,6 +1557,7 @@ unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
     frame: DisjointImageMut<'_, MaybeUninit<Vec4u8>>,
     claimed: &[AtomicBool],
     cache_ctx: Option<&DecodeCacheCtx>,
+    band_dicts: BandDictLookup<'_>,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
     let tile = item?;
@@ -1505,6 +1623,10 @@ unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
                     tile.payload
                         .validate_put(rect, HAS_ALPHA)
                         .location(loc!())?;
+                    let (dict_ids, n_dicts) = tile.payload.referenced_dict_ids();
+                    for &did in &dict_ids[..n_dicts] {
+                        band_dicts.resolve(did).location(loc!())?;
+                    }
                     false
                 } else {
                     // Decode cold `CachePut` directly into `wl_shm` with
@@ -1526,6 +1648,7 @@ unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
                         rect,
                         true,
                         &tile.payload,
+                        band_dicts,
                         dst,
                         state,
                     )
@@ -1562,7 +1685,16 @@ unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
                     rect.h as usize,
                 )
             };
-            unfilter_tile::<K, HAS_ALPHA>(kernel, tier, rect, true, &tile.payload, dst, state)
+            unfilter_tile::<K, HAS_ALPHA>(
+                kernel,
+                tier,
+                rect,
+                true,
+                &tile.payload,
+                band_dicts,
+                dst,
+                state,
+            )
         },
     }
 }
@@ -1581,6 +1713,7 @@ unsafe fn unfilter_tiles_worker_with<'a, K: RowKernel, const HAS_ALPHA: bool, F>
     completed: &AtomicUsize,
     first_err: &Mutex<Option<anyhow::Error>>,
     cache_ctx: Option<&DecodeCacheCtx>,
+    band_dicts: BandDictLookup<'_>,
     next_tile: &F,
     state: &mut DecompressorWorkerState,
 ) where
@@ -1591,7 +1724,7 @@ unsafe fn unfilter_tiles_worker_with<'a, K: RowKernel, const HAS_ALPHA: bool, F>
         // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint.
         let res = unsafe {
             decode_one_tile::<K, HAS_ALPHA>(
-                kernel, tier, item, tile_rects, frame, claimed, cache_ctx, state,
+                kernel, tier, item, tile_rects, frame, claimed, cache_ctx, band_dicts, state,
             )
         };
         match res {
@@ -1621,6 +1754,7 @@ struct UnfilterTilesWorker<'a, 'b, 'f, const HAS_ALPHA: bool, F> {
     completed: &'b AtomicUsize,
     first_err: &'b Mutex<Option<anyhow::Error>>,
     cache_ctx: Option<&'b DecodeCacheCtx>,
+    band_dicts: BandDictLookup<'b>,
     next_tile: &'b F,
     state: &'b mut DecompressorWorkerState,
     _marker: PhantomData<&'a ()>,
@@ -1647,6 +1781,7 @@ where
                 self.completed,
                 self.first_err,
                 self.cache_ctx,
+                self.band_dicts,
                 self.next_tile,
                 self.state,
             );
@@ -1679,7 +1814,7 @@ unsafe fn run_step2_hits(
         .location(loc!())?;
 
     if plan.l1_promote_jobs.is_empty() && plan.direct_l2_hits.is_empty() {
-        let (sync_l1, _) = cache.step2_views();
+        let (sync_l1, _, _) = cache.step2_views();
         let n_hits = plan.l1_ready_hits.len();
         let next_hit = AtomicUsize::new(0);
         decompressor.pool.execute(n_hits, |_| {
@@ -1715,10 +1850,11 @@ unsafe fn run_step2_hits(
             cache,
             promote_jobs: &plan.l1_promote_jobs,
         };
-        let (sync_l1, l2_slots) = promote_guard.cache.step2_views();
+        let (sync_l1, l2_slots, band_dicts) = promote_guard.cache.step2_views();
         let ctx = Step2HitCtx {
             l1_slots: sync_l1,
             l2_slots,
+            band_dicts,
             frame_puts,
             l1_ready_hits: &plan.l1_ready_hits,
             l1_promote_jobs: &plan.l1_promote_jobs,
@@ -1760,7 +1896,7 @@ unsafe fn run_step2_hits(
     }
 
     if !plan.deferred_same_slot_hits.is_empty() {
-        let (sync_l1, _) = cache.step2_views();
+        let (sync_l1, _, _) = cache.step2_views();
         let n_def = plan.deferred_same_slot_hits.len();
         let next_def = AtomicUsize::new(0);
         decompressor.pool.execute(n_def, |_| {
@@ -1831,6 +1967,7 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
     metadata: BufferMetadata,
     output_stride: usize,
     reset_tile_cache: Option<TileCacheConfig>,
+    dict_ops: &[BandDictOp],
     tile_rects: &[TileRect],
     output_buf: Option<&mut [u8]>,
     mut tile_cache: Option<&mut ClientTileCache>,
@@ -1841,9 +1978,11 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
         bail!("Puts-only decode requires ClientTileCache.");
     }
     if let Some(cache) = tile_cache.as_deref_mut() {
-        cache.apply_header_ops(reset_tile_cache).location(loc!())?;
-    } else if reset_tile_cache.is_some() {
-        bail!("Received tile cache header ops without active ClientTileCache.");
+        cache
+            .apply_header_ops(reset_tile_cache, dict_ops)
+            .location(loc!())?;
+    } else if reset_tile_cache.is_some() || !dict_ops.is_empty() {
+        bail!("Received tile cache or band dict header ops without active ClientTileCache.");
     }
 
     let frame = match output_buf {
@@ -1912,6 +2051,10 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
             }
         });
 
+        let band_dicts = tile_cache.as_deref().map_or(BandDictLookup::None, |cache| {
+            BandDictLookup::ActiveOnly(cache.band_dicts())
+        });
+
         decompressor.pool.execute(n_tiles, |state| {
             // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint.
             unsafe {
@@ -1924,6 +2067,7 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
                         completed: &completed,
                         first_err: &first_err,
                         cache_ctx: cache_ctx.as_ref(),
+                        band_dicts,
                         next_tile: &next_tile,
                         state,
                         _marker: PhantomData,
@@ -1937,6 +2081,7 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
                         completed: &completed,
                         first_err: &first_err,
                         cache_ctx: cache_ctx.as_ref(),
+                        band_dicts,
                         next_tile: &next_tile,
                         state,
                         _marker: PhantomData,
@@ -2045,6 +2190,7 @@ unsafe fn unfilter_tiles_parallel<'a>(
     metadata: BufferMetadata,
     output_stride: usize,
     reset_tile_cache: Option<TileCacheConfig>,
+    dict_ops: &[BandDictOp],
     tile_rects: &[TileRect],
     output_buf: Option<&mut [u8]>,
     tile_cache: Option<&mut ClientTileCache>,
@@ -2058,6 +2204,7 @@ unsafe fn unfilter_tiles_parallel<'a>(
             metadata,
             output_stride,
             reset_tile_cache,
+            dict_ops,
             tile_rects,
             output_buf,
             tile_cache,
@@ -2081,6 +2228,15 @@ impl ValidatedTileStream {
         let height = header.metadata.height as u32;
         if let Some(cfg) = header.reset_tile_cache {
             cfg.validate().location(loc!())?;
+        }
+        if header.dict_ops.len() > MAX_HEADER_BAND_DICT_OPS {
+            bail!(
+                "header dict_ops len {} exceeds maximum {MAX_HEADER_BAND_DICT_OPS}",
+                header.dict_ops.len()
+            );
+        }
+        for op in &header.dict_ops {
+            op.validate().location(loc!())?;
         }
         if !header.copy_rects.is_empty() {
             if !header.incremental {
@@ -2138,6 +2294,7 @@ pub fn decompress_and_unfilter_streaming_with_stride(
             header.metadata,
             output_stride,
             header.reset_tile_cache,
+            &header.dict_ops,
             &header.tile_rects,
             Some(output_buf),
             tile_cache,
@@ -2183,6 +2340,7 @@ pub fn decompress_cache_puts_only(
             header.metadata,
             header.metadata.stride as usize,
             header.reset_tile_cache,
+            &header.dict_ops,
             &header.tile_rects,
             None,
             Some(tile_cache),
@@ -2221,6 +2379,7 @@ pub fn decompress_and_unfilter(
             tiles.metadata,
             tiles.metadata.stride as usize,
             None,
+            &[],
             &tiles.tile_rects,
             Some(output_buf),
             None,

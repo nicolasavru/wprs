@@ -6971,6 +6971,7 @@ fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
                     incremental: false,
                     copy_rects: Vec::new(),
                     reset_tile_cache: None,
+                    dict_ops: Vec::new(),
                     tile_rects: vec![TileRect {
                         x: 0,
                         y: 0,
@@ -14875,6 +14876,7 @@ fn test_wprsc_frame_ack_on_raw_buffer() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                dict_ops: Vec::new(),
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -15465,6 +15467,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                dict_ops: Vec::new(),
                 tile_rects: vec![put_rect],
             },
             tiles: rx,
@@ -15506,6 +15509,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                dict_ops: Vec::new(),
                 tile_rects: vec![
                     TileRect {
                         x: 0,
@@ -15558,6 +15562,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                dict_ops: Vec::new(),
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -15600,6 +15605,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: Some(TileCacheConfig::DEFAULT),
+                dict_ops: Vec::new(),
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -15995,6 +16001,7 @@ fn test_wprsc_tight_decoded_damage_full_app_damage_scroll_dedup_and_coalescing()
                     incremental,
                     copy_rects,
                     reset_tile_cache: None,
+                    dict_ops: Vec::new(),
                     tile_rects,
                 },
                 tiles: rx,
@@ -16450,6 +16457,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
                     metadata: meta,
                     incremental: false,
                     reset_tile_cache: None,
+                    dict_ops: Vec::new(),
                     copy_rects: Vec::new(),
                     tile_rects: vec![left_tile, right_tile],
                 },
