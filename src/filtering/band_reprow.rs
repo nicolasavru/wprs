@@ -1009,6 +1009,7 @@ pub(crate) unsafe fn decode_sc_band_tail_cold<const SUB_BG: bool>(
 
 /// Extracts and encodes the optional alpha plane for a `BandRepRow` tile.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn encode_band_reprow_alpha<K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
     img: ImagePointer<'_, Vec4u8>,
@@ -1017,6 +1018,7 @@ fn encode_band_reprow_alpha<K: RowKernel, const HAS_ALPHA: bool>(
     tw: usize,
     th: usize,
     n_px: usize,
+    fast_link: bool,
     state: &mut CompressorWorkerState,
 ) -> AlphaChannel {
     if !HAS_ALPHA {
@@ -1042,7 +1044,7 @@ fn encode_band_reprow_alpha<K: RowKernel, const HAS_ALPHA: bool>(
         alpha_enc.push_row(kernel, ry, cur_alpha, prev_alpha, &mut state.filt_alpha);
         use_a = !use_a;
     }
-    finish_alpha_channel(alpha_enc.const_alpha(), n_px, state)
+    finish_alpha_channel(alpha_enc.const_alpha(), n_px, fast_link, state)
 }
 
 /// Computes the `[u64; 4]` row-repeat bitmask (`ry in 1..th`) for `rect`
@@ -1098,6 +1100,7 @@ pub(crate) fn filter_band_reprow_leaf_with<K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
     img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
+    fast_link: bool,
     state: &mut CompressorWorkerState,
 ) -> LeafPayload {
     let x0 = rect.x as usize;
@@ -1193,8 +1196,10 @@ pub(crate) fn filter_band_reprow_leaf_with<K: RowKernel, const HAS_ALPHA: bool>(
     }
 
     assert!(sp >= plan.min_stream_len && sp <= plan.max_stream_len);
-    let color = state.compress_band_reprow_bgr(sp);
-    let alpha = encode_band_reprow_alpha::<K, HAS_ALPHA>(kernel, img, x0, y0, tw, th, n_px, state);
+    let color = state.compress_band_reprow_bgr(sp, fast_link);
+    let alpha = encode_band_reprow_alpha::<K, HAS_ALPHA>(
+        kernel, img, x0, y0, tw, th, n_px, fast_link, state,
+    );
 
     LeafPayload::BandRepRow {
         dict_id: 0,
@@ -1648,6 +1653,7 @@ pub(crate) fn filter_band_reprow_leaf_dict_with<K: RowKernel, const HAS_ALPHA: b
     dict: &ServerBandDict,
     pool: &[Arc<ServerBandDict>],
     wan_mode: bool,
+    fast_link: bool,
     state: &mut CompressorWorkerState,
 ) -> LeafPayload {
     const POST_PROBE_MIN_BYTES: usize = 1536;
@@ -1687,7 +1693,7 @@ pub(crate) fn filter_band_reprow_leaf_dict_with<K: RowKernel, const HAS_ALPHA: b
                 state.compress_band_reprow_with_dict(sp, chosen.cdict_for_mode(wan_mode)),
             )
         } else {
-            (0, state.compress_band_reprow_bgr(sp))
+            (0, state.compress_band_reprow_bgr(sp, fast_link))
         };
         if attempt == 0 {
             let try_alt = pool.len() > 1
@@ -1713,7 +1719,9 @@ pub(crate) fn filter_band_reprow_leaf_dict_with<K: RowKernel, const HAS_ALPHA: b
         break (prev_dict_id, prev_color);
     };
 
-    let alpha = encode_band_reprow_alpha::<K, HAS_ALPHA>(kernel, img, x0, y0, tw, th, n_px, state);
+    let alpha = encode_band_reprow_alpha::<K, HAS_ALPHA>(
+        kernel, img, x0, y0, tw, th, n_px, fast_link, state,
+    );
 
     LeafPayload::BandRepRow {
         dict_id,
@@ -1727,6 +1735,7 @@ pub(crate) fn filter_band_reprow_leaf_dict_with<K: RowKernel, const HAS_ALPHA: b
 struct FilterBandRepRowLeaf<'a, 'b, const HAS_ALPHA: bool> {
     img: ImagePointer<'b, Vec4u8>,
     rect: TileRect,
+    fast_link: bool,
     state: &'a mut CompressorWorkerState,
 }
 
@@ -1735,7 +1744,13 @@ impl<const HAS_ALPHA: bool> WithRowKernel for FilterBandRepRowLeaf<'_, '_, HAS_A
 
     #[inline(always)]
     fn call<K: RowKernel>(self, kernel: K) -> LeafPayload {
-        filter_band_reprow_leaf_with::<K, HAS_ALPHA>(kernel, self.img, self.rect, self.state)
+        filter_band_reprow_leaf_with::<K, HAS_ALPHA>(
+            kernel,
+            self.img,
+            self.rect,
+            self.fast_link,
+            self.state,
+        )
     }
 }
 
@@ -1744,9 +1759,15 @@ pub(super) fn filter_band_reprow_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
     img: ImagePointer<'_, Vec4u8>,
     rect: TileRect,
+    fast_link: bool,
     state: &mut CompressorWorkerState,
 ) -> LeafPayload {
-    tier.dispatch_out_of_line(FilterBandRepRowLeaf::<HAS_ALPHA> { img, rect, state })
+    tier.dispatch_out_of_line(FilterBandRepRowLeaf::<HAS_ALPHA> {
+        img,
+        rect,
+        fast_link,
+        state,
+    })
 }
 
 struct FilterBandRepRowDictLeaf<'a, 'b, 'c, const HAS_ALPHA: bool> {
@@ -1755,6 +1776,7 @@ struct FilterBandRepRowDictLeaf<'a, 'b, 'c, const HAS_ALPHA: bool> {
     dict: &'c ServerBandDict,
     pool: &'c [Arc<ServerBandDict>],
     wan_mode: bool,
+    fast_link: bool,
     state: &'a mut CompressorWorkerState,
 }
 
@@ -1770,12 +1792,14 @@ impl<const HAS_ALPHA: bool> WithRowKernel for FilterBandRepRowDictLeaf<'_, '_, '
             self.dict,
             self.pool,
             self.wan_mode,
+            self.fast_link,
             self.state,
         )
     }
 }
 
 /// Dispatches [`filter_band_reprow_leaf_dict_with`] out-of-line on `tier`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn filter_band_reprow_leaf_dict<const HAS_ALPHA: bool>(
     tier: arch::Tier,
     img: ImagePointer<'_, Vec4u8>,
@@ -1783,6 +1807,7 @@ pub(super) fn filter_band_reprow_leaf_dict<const HAS_ALPHA: bool>(
     dict: &ServerBandDict,
     pool: &[Arc<ServerBandDict>],
     wan_mode: bool,
+    fast_link: bool,
     state: &mut CompressorWorkerState,
 ) -> LeafPayload {
     tier.dispatch_out_of_line(FilterBandRepRowDictLeaf::<HAS_ALPHA> {
@@ -1791,6 +1816,7 @@ pub(super) fn filter_band_reprow_leaf_dict<const HAS_ALPHA: bool>(
         dict,
         pool,
         wan_mode,
+        fast_link,
         state,
     })
 }

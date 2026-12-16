@@ -4025,6 +4025,7 @@ pub struct PreparedFrame {
     pub(super) band_dict: Option<PreparedBandDicts>,
     pub(super) band_dict_wan: bool,
     pub(super) strip_rans: bool,
+    pub(super) fast_link: bool,
     pub(super) miss_pixels: u64,
     pub(super) total_pixels: usize,
     pub(super) incremental: bool,
@@ -4082,6 +4083,16 @@ impl PreparedFrame {
     #[inline]
     pub fn set_strip_rans(&mut self, enable: bool) {
         self.strip_rans = enable;
+    }
+
+    /// Enables or disables high-bandwidth `FastLink` encoding (`>= 10 Gbps` or
+    /// `vsock://`: negative-level uncompressed-literal Zstd on LZ tiles and
+    /// literal-only 4-way Huffman `AosZstd` bypassing `StripRans` on photo /
+    /// continuous-tone tiles; off by default, zero wire-format or decoder
+    /// change).
+    #[inline]
+    pub fn set_fast_link(&mut self, fast_link: bool) {
+        self.fast_link = fast_link;
     }
 }
 
@@ -4603,6 +4614,7 @@ pub fn finalize_incremental_frame(
         band_dict,
         band_dict_wan: false,
         strip_rans: false,
+        fast_link: false,
         miss_pixels,
         total_pixels: snapshot.total_pixels,
         incremental: true,
@@ -4992,6 +5004,7 @@ pub fn finalize_full_frame(
         band_dict,
         band_dict_wan: false,
         strip_rans: false,
+        fast_link: false,
         miss_pixels,
         total_pixels: snapshot.total_pixels,
         incremental: false,
@@ -5176,6 +5189,7 @@ pub fn prepare_shadow_refresh_frame(
         band_dict,
         band_dict_wan: false,
         strip_rans: false,
+        fast_link: false,
         miss_pixels,
         total_pixels,
         incremental: true,

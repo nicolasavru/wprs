@@ -1268,34 +1268,75 @@ pub(crate) const LITERAL_ONLY_ZSTD_PAD_BYTES: usize = 8;
 /// `cannotProduce_uncompressedBlock`.
 const LITERAL_ONLY_SINGLE_BLOCK_MAX: usize = 128 * 1024 - 16;
 
-/// Per-worker Zstd compressor owning a primary stateless `ZSTD_CCtx` (level-1
-/// for palette/alpha/dormant-shadow/stateless `BandRepRow`, level `-2` with
-/// Huffman literals for 3-byte AoS BGR tiles, and zero-LZ77 literal-only 4-way
-/// Huffman framing via `ZSTD_compressSequencesAndLiterals`) plus a lazily
-/// allocated dedicated `ZSTD_CCtx` for dictionary-backed `BandRepRow` tiles.
-///
-/// Keeping dictionary compression on a separate lazily-allocated `ZSTD_CCtx`
-/// costs 0 bytes on non-dict sessions while preventing `Aos`/`Palette` <->
-/// `CDict` parameter and `hashLog` flips from triggering `ZSTD_cwksp_clean_tables`
-/// workspace resets on mixed frames. All paths emit standard RFC 8878 Zstd
-/// frames decoded verbatim by `ZSTD_decompressDCtx` / `ZSTD_decompress_usingDDict`.
-pub(crate) struct WorkerZstdCompressor {
-    cctx: *mut zstd_sys::ZSTD_CCtx,
-    #[cfg(not(miri))]
-    dict_cctx: Option<*mut zstd_sys::ZSTD_CCtx>,
-    literal_only_enabled: bool,
-    aos_fast_active: bool,
+/// High-bandwidth (`FastLink`) negative Zstd compression level paired with
+/// `ZSTD_lcm_uncompressed` (`NoHuf`) and `MinMatch(7)`.
+pub(crate) const FAST_LINK_ZSTD_LEVEL: i32 = -5;
+
+/// `ZSTD_c_literalCompressionMode` (`ZSTD_c_experimentalParam5`) enum values
+/// from bundled `zstd.h`.
+const ZSTD_LCM_AUTO: c_int = 0;
+const ZSTD_LCM_HUFFMAN: c_int = 1;
+const ZSTD_LCM_UNCOMPRESSED: c_int = 2;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ZstdTileMode {
+    Standard,
+    FastLinkNoHuf,
 }
 
-// SAFETY: Both `self.cctx` and the optional `self.dict_cctx` own independent
-// compression state and live exclusively inside a single worker thread slot
-// (never shared concurrently).
+/// RAII guard freeing a newly allocated `ZSTD_CCtx` if parameter setup fails
+/// before ownership transfers into [`WorkerZstdCompressor`].
+struct CCtxGuard(*mut zstd_sys::ZSTD_CCtx);
+
+impl Drop for CCtxGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `ZSTD_createCCtx` and has not
+            // yet been transferred out of this guard.
+            unsafe { zstd_sys::ZSTD_freeCCtx(self.0) };
+        }
+    }
+}
+
+/// Per-worker Zstd compressor owning a primary stateless `ZSTD_CCtx` (level-1
+/// for palette/alpha/dormant-shadow/stateless `BandRepRow`, or negative-level
+/// uncompressed-literal `NoHuf` mode for high-bandwidth `FastLink` tiles), a
+/// lazily allocated dedicated `ZSTD_CCtx` for 3-byte AoS BGR tiles (level `-2`
+/// with Huffman literals and zero-LZ77 literal-only 4-way Huffman framing via
+/// `ZSTD_compressSequencesAndLiterals`), and a lazily allocated dedicated
+/// `ZSTD_CCtx` for dictionary-backed `BandRepRow` tiles.
+///
+/// Keeping `AosFast` and `CDict` compression on separate lazily-allocated
+/// `ZSTD_CCtx` instances costs 0 bytes on sessions that never use them while
+/// preventing `Palette`/`BandRepRow` (level 1, `hashLog = 14`) <-> `AosZstd`
+/// (level `-2`, `hashLog = 13`) <-> `CDict` parameter flips from triggering
+/// `ZSTD_cwksp_clean_tables` workspace resets on mixed frames. All paths emit
+/// standard RFC 8878 Zstd frames decoded verbatim by `ZSTD_decompressDCtx` /
+/// `ZSTD_decompress_usingDDict`.
+pub(crate) struct WorkerZstdCompressor {
+    cctx: *mut zstd_sys::ZSTD_CCtx,
+    aos_fast_cctx: Option<*mut zstd_sys::ZSTD_CCtx>,
+    #[cfg(not(miri))]
+    dict_cctx: Option<*mut zstd_sys::ZSTD_CCtx>,
+    default_level: i32,
+    literal_only_enabled: bool,
+    mode: ZstdTileMode,
+}
+
+// SAFETY: `self.cctx`, the optional `self.aos_fast_cctx`, and the optional
+// `self.dict_cctx` each own independent compression state and live exclusively
+// inside a single worker thread slot (never shared concurrently).
 unsafe impl Send for WorkerZstdCompressor {}
 
 impl Drop for WorkerZstdCompressor {
     fn drop(&mut self) {
         // SAFETY: `self.cctx` was allocated by `ZSTD_createCCtx` and is freed once.
         unsafe { zstd_sys::ZSTD_freeCCtx(self.cctx) };
+        if let Some(aos_cctx) = self.aos_fast_cctx {
+            // SAFETY: `aos_cctx` was allocated by `ZSTD_createCCtx` in
+            // `get_or_init_aos_fast_cctx` and is freed once.
+            unsafe { zstd_sys::ZSTD_freeCCtx(aos_cctx) };
+        }
         #[cfg(not(miri))]
         if let Some(dict_cctx) = self.dict_cctx {
             // SAFETY: `dict_cctx` was allocated by `ZSTD_createCCtx` in
@@ -1306,6 +1347,15 @@ impl Drop for WorkerZstdCompressor {
 }
 
 impl WorkerZstdCompressor {
+    fn create_cctx_raw(label: &str) -> Result<CCtxGuard> {
+        // SAFETY: `ZSTD_createCCtx` takes no arguments and returns NULL on OOM.
+        let cctx = unsafe { zstd_sys::ZSTD_createCCtx() };
+        if cctx.is_null() {
+            bail!("zstd: ZSTD_createCCtx failed for {label}");
+        }
+        Ok(CCtxGuard(cctx))
+    }
+
     fn set_param_on(
         cctx: *mut zstd_sys::ZSTD_CCtx,
         param: zstd_sys::ZSTD_cParameter,
@@ -1325,46 +1375,93 @@ impl WorkerZstdCompressor {
     }
 
     fn new(compression_level: i32) -> Result<Self> {
-        // SAFETY: `ZSTD_createCCtx` takes no arguments and returns NULL on OOM.
-        let cctx = unsafe { zstd_sys::ZSTD_createCCtx() };
-        if cctx.is_null() {
-            bail!("zstd: ZSTD_createCCtx failed");
-        }
+        let mut guard = Self::create_cctx_raw("cctx")?;
         let literal_only_enabled = compression_level == 1;
-        let mut this = Self {
-            cctx,
-            #[cfg(not(miri))]
-            dict_cctx: None,
-            literal_only_enabled,
-            aos_fast_active: false,
-        };
-        this.set_param(
+        Self::set_param_on(
+            guard.0,
             zstd_sys::ZSTD_cParameter::ZSTD_c_compressionLevel,
             compression_level as c_int,
         )?;
         if literal_only_enabled {
             // Raising minMatch from Zstd L1's default 6 to 7 avoids short hash
             // collisions on peaked image residuals, improving both ratio and speed.
-            this.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_minMatch, 7)?;
-            // Enable explicit Huffman literal coding (`ZSTD_c_literalCompressionMode =
-            // ZSTD_lcm_huffman`) so 3-byte AoS BGR tiles can switch to level -2
-            // (`stepSize = 3`, half-size hash table) without disabling Huffman.
-            // Palette, alpha, and dormant-shadow payloads remain on level 1.
-            this.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5, 1)?;
-            // Configure external-sequence parameters on the statically linked
-            // `zstd-sys` CCtx for zero-LZ77 literal-only 4-way Huffman framing:
-            // `ZSTD_c_stableInBuffer = 1` (skip 256 KiB streaming inBuff)
-            this.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam9, 1)?;
-            // `ZSTD_c_stableOutBuffer = 1` (skip 128 KiB streaming outBuff)
-            this.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam10, 1)?;
-            // `ZSTD_c_blockDelimiters = ZSTD_sf_explicitBlockDelimiters`
-            this.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam11, 1)?;
-            // `ZSTD_c_validateSequences = 0`
-            this.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam12, 0)?;
-            // `ZSTD_c_repcodeResolution = ZSTD_ps_disable`
-            this.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam19, 2)?;
+            Self::set_param_on(guard.0, zstd_sys::ZSTD_cParameter::ZSTD_c_minMatch, 7)?;
+            // Pin explicit Huffman literal coding (`ZSTD_c_literalCompressionMode =
+            // ZSTD_lcm_huffman`) on level-1 payloads (`Palette`, `BandRepRow`,
+            // alpha, dormant shadow).
+            Self::set_param_on(
+                guard.0,
+                zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5,
+                ZSTD_LCM_HUFFMAN,
+            )?;
         }
-        Ok(this)
+        let cctx = guard.0;
+        guard.0 = ptr::null_mut();
+        Ok(Self {
+            cctx,
+            aos_fast_cctx: None,
+            #[cfg(not(miri))]
+            dict_cctx: None,
+            default_level: compression_level,
+            literal_only_enabled,
+            mode: ZstdTileMode::Standard,
+        })
+    }
+
+    fn get_or_init_aos_fast_cctx(&mut self) -> Result<*mut zstd_sys::ZSTD_CCtx> {
+        if let Some(aos_cctx) = self.aos_fast_cctx {
+            return Ok(aos_cctx);
+        }
+        let mut guard = Self::create_cctx_raw("aos_fast_cctx")?;
+        // Dedicated level `-2` (`stepSize = 3`, `hashLog = 13`) context with
+        // explicit Huffman literals and `MinMatch(7)` for 3-byte AoS BGR tiles,
+        // plus external-sequence parameters for zero-LZ77 literal-only 4-way
+        // Huffman framing (`ZSTD_compressSequencesAndLiterals`).
+        Self::set_param_on(
+            guard.0,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_compressionLevel,
+            -2,
+        )?;
+        Self::set_param_on(guard.0, zstd_sys::ZSTD_cParameter::ZSTD_c_minMatch, 7)?;
+        Self::set_param_on(
+            guard.0,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5,
+            ZSTD_LCM_HUFFMAN,
+        )?;
+        // `ZSTD_c_stableInBuffer = 1` (skip 256 KiB streaming inBuff)
+        Self::set_param_on(
+            guard.0,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam9,
+            1,
+        )?;
+        // `ZSTD_c_stableOutBuffer = 1` (skip 128 KiB streaming outBuff)
+        Self::set_param_on(
+            guard.0,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam10,
+            1,
+        )?;
+        // `ZSTD_c_blockDelimiters = ZSTD_sf_explicitBlockDelimiters`
+        Self::set_param_on(
+            guard.0,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam11,
+            1,
+        )?;
+        // `ZSTD_c_validateSequences = 0`
+        Self::set_param_on(
+            guard.0,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam12,
+            0,
+        )?;
+        // `ZSTD_c_repcodeResolution = ZSTD_ps_disable`
+        Self::set_param_on(
+            guard.0,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam19,
+            2,
+        )?;
+        let ptr = guard.0;
+        guard.0 = ptr::null_mut();
+        self.aos_fast_cctx = Some(ptr);
+        Ok(ptr)
     }
 
     #[cfg(not(miri))]
@@ -1372,21 +1469,7 @@ impl WorkerZstdCompressor {
         if let Some(dict_cctx) = self.dict_cctx {
             return Ok(dict_cctx);
         }
-        // SAFETY: `ZSTD_createCCtx` takes no arguments and returns NULL on OOM.
-        let cctx = unsafe { zstd_sys::ZSTD_createCCtx() };
-        if cctx.is_null() {
-            bail!("zstd: ZSTD_createCCtx failed for dict_cctx");
-        }
-        struct CCtxGuard(*mut zstd_sys::ZSTD_CCtx);
-        impl Drop for CCtxGuard {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    // SAFETY: `self.0` was allocated by `ZSTD_createCCtx` and not yet stored.
-                    unsafe { zstd_sys::ZSTD_freeCCtx(self.0) };
-                }
-            }
-        }
-        let mut guard = CCtxGuard(cctx);
+        let mut guard = Self::create_cctx_raw("dict_cctx")?;
         Self::set_param_on(
             guard.0,
             zstd_sys::ZSTD_cParameter::ZSTD_c_windowLog,
@@ -1403,7 +1486,7 @@ impl WorkerZstdCompressor {
         Self::set_param_on(
             guard.0,
             zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5,
-            1,
+            ZSTD_LCM_HUFFMAN,
         )?;
         let ptr = guard.0;
         guard.0 = ptr::null_mut();
@@ -1412,14 +1495,39 @@ impl WorkerZstdCompressor {
     }
 
     #[inline]
-    fn set_aos_fast(&mut self, aos_fast: bool) {
-        if !self.literal_only_enabled || self.aos_fast_active == aos_fast {
-            return;
+    fn set_tile_mode(&mut self, target: ZstdTileMode) -> Result<()> {
+        if self.mode == target {
+            return Ok(());
         }
-        let level = if aos_fast { -2 } else { 1 };
-        self.set_param(zstd_sys::ZSTD_cParameter::ZSTD_c_compressionLevel, level)
-            .expect("bundled zstd accepts level -2 and 1");
-        self.aos_fast_active = aos_fast;
+        let default_lcm = if self.literal_only_enabled {
+            ZSTD_LCM_HUFFMAN
+        } else {
+            ZSTD_LCM_AUTO
+        };
+        match target {
+            ZstdTileMode::Standard => {
+                self.set_param(
+                    zstd_sys::ZSTD_cParameter::ZSTD_c_compressionLevel,
+                    self.default_level as c_int,
+                )?;
+                self.set_param(
+                    zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5,
+                    default_lcm,
+                )?;
+            },
+            ZstdTileMode::FastLinkNoHuf => {
+                self.set_param(
+                    zstd_sys::ZSTD_cParameter::ZSTD_c_compressionLevel,
+                    FAST_LINK_ZSTD_LEVEL as c_int,
+                )?;
+                self.set_param(
+                    zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5,
+                    ZSTD_LCM_UNCOMPRESSED,
+                )?;
+            },
+        }
+        self.mode = target;
+        Ok(())
     }
 
     #[inline]
@@ -1432,18 +1540,50 @@ impl WorkerZstdCompressor {
     /// palette, alpha, `BandRepRow`, and dormant shadow stay on level 1),
     /// advancing `dst.len()` by the written byte count.
     pub(crate) fn compress_to_buffer(&mut self, src: &[u8], dst: &mut Vec<u8>) -> Result<usize> {
-        self.set_aos_fast(false);
-        self.compress_to_buffer_raw(src, dst)
+        self.set_tile_mode(ZstdTileMode::Standard)
+            .expect("bundled zstd accepts Standard parameters");
+        // SAFETY: `self.cctx` is a valid live `ZSTD_CCtx` owned exclusively by `self`.
+        unsafe { Self::compress_to_buffer_on(self.cctx, src, dst) }
     }
 
-    fn compress_to_buffer_raw(&mut self, src: &[u8], dst: &mut Vec<u8>) -> Result<usize> {
+    /// Compresses `src` into `dst`'s spare capacity via `ZSTD_compress2` in
+    /// high-bandwidth `FastLink` mode (`FAST_LINK_ZSTD_LEVEL` with
+    /// `ZSTD_lcm_uncompressed`), advancing `dst.len()` by the written byte count.
+    pub(crate) fn compress_to_buffer_fast_link(
+        &mut self,
+        src: &[u8],
+        dst: &mut Vec<u8>,
+    ) -> Result<usize> {
+        self.set_tile_mode(ZstdTileMode::FastLinkNoHuf)
+            .expect("bundled zstd accepts FastLinkNoHuf parameters");
+        // SAFETY: `self.cctx` is a valid live `ZSTD_CCtx` owned exclusively by `self`.
+        unsafe { Self::compress_to_buffer_on(self.cctx, src, dst) }
+    }
+
+    /// Compresses `src` into `dst`'s spare capacity via `ZSTD_compress2` on
+    /// this worker's lazily allocated level `-2` `aos_fast_cctx` (leaving
+    /// `self.cctx` untouched so `Standard` <-> `AosFast` switches never trigger
+    /// `ZSTD_cwksp_clean_tables` resets).
+    fn compress_aos_fast_to_buffer(&mut self, src: &[u8], dst: &mut Vec<u8>) -> Result<usize> {
+        let aos_cctx = self.get_or_init_aos_fast_cctx()?;
+        // SAFETY: `aos_cctx` is a valid live `ZSTD_CCtx` owned exclusively by `self`.
+        unsafe { Self::compress_to_buffer_on(aos_cctx, src, dst) }
+    }
+
+    /// # Safety
+    /// Caller must ensure `cctx` is a valid, exclusively borrowed `ZSTD_CCtx`.
+    unsafe fn compress_to_buffer_on(
+        cctx: *mut zstd_sys::ZSTD_CCtx,
+        src: &[u8],
+        dst: &mut Vec<u8>,
+    ) -> Result<usize> {
         let start = dst.len();
         let spare = dst.capacity() - start;
-        // SAFETY: `self.cctx` is valid, `src` is readable for `src.len()`, and
-        // `dst.as_mut_ptr().add(start)` is writable for `spare` bytes.
+        // SAFETY: Caller guarantees `cctx` is valid; `src` is readable for
+        // `src.len()`, and `dst.as_mut_ptr().add(start)` is writable for `spare` bytes.
         let rc = unsafe {
             zstd_sys::ZSTD_compress2(
-                self.cctx,
+                cctx,
                 dst.as_mut_ptr().add(start).cast::<c_void>(),
                 spare,
                 src.as_ptr().cast::<c_void>(),
@@ -1455,7 +1595,7 @@ impl WorkerZstdCompressor {
             // SAFETY: Abandon failed frame so subsequent calls start clean.
             unsafe {
                 zstd_sys::ZSTD_CCtx_reset(
-                    self.cctx,
+                    cctx,
                     zstd_sys::ZSTD_ResetDirective::ZSTD_reset_session_only,
                 );
             }
@@ -1539,17 +1679,15 @@ impl WorkerZstdCompressor {
     }
 
     /// Compresses `padded_src[..src_len]` as 1 or 2 literal-only Huffman Zstd
-    /// blocks (`Nb_Sequences = 0`). Returns `None` if libzstd reports an error
-    /// so the caller can fall back to standard Zstd compression.
+    /// blocks (`Nb_Sequences = 0`) on `aos_fast_cctx`. Returns `None` if
+    /// libzstd reports an error so the caller can fall back to standard Zstd
+    /// compression.
     fn compress_literal_only(
         &mut self,
         padded_src: &[u8],
         src_len: usize,
         zstd_scratch: &mut Vec<u8>,
     ) -> Option<EncodedBytes> {
-        debug_assert!(self.literal_only_enabled);
-        debug_assert!(src_len <= 2 * LITERAL_ONLY_SINGLE_BLOCK_MAX);
-        debug_assert!(padded_src.len() >= src_len + LITERAL_ONLY_ZSTD_PAD_BYTES);
         if !self.literal_only_enabled
             || src_len == 0
             || src_len > 2 * LITERAL_ONLY_SINGLE_BLOCK_MAX
@@ -1557,6 +1695,7 @@ impl WorkerZstdCompressor {
         {
             return None;
         }
+        let aos_cctx = self.get_or_init_aos_fast_cctx().ok()?;
 
         let mut seqs = [zstd_sys::ZSTD_Sequence {
             offset: 0,
@@ -1580,13 +1719,13 @@ impl WorkerZstdCompressor {
         zstd_scratch.clear();
         zstd_scratch.reserve(bound);
         let cap = zstd_scratch.capacity();
-        // SAFETY: `self.cctx` is valid, `seqs[..n_seqs]` are valid explicit
+        // SAFETY: `aos_cctx` is valid, `seqs[..n_seqs]` are valid explicit
         // block delimiters whose `litLength` sums to `src_len`, `padded_src`
         // has `padded_src.len() >= src_len + 8` initialized readable bytes,
         // and `zstd_scratch` has `cap >= bound` writable bytes.
         let n = unsafe {
             zstd_sys::ZSTD_compressSequencesAndLiterals(
-                self.cctx,
+                aos_cctx,
                 zstd_scratch.as_mut_ptr().cast::<c_void>(),
                 cap,
                 seqs.as_ptr(),
@@ -1599,12 +1738,12 @@ impl WorkerZstdCompressor {
         };
         // `ZSTD_compressSequencesAndLiterals` leaves `cctx->streamStage = zcss_load`
         // on return; reset session state unconditionally (both success and error
-        // paths) so subsequent `ZSTD_CCtx_setParameter` / `ZSTD_CCtx_refCDict`
-        // calls never fail with `ZSTD_error_stage_wrong`.
-        // SAFETY: `self.cctx` is a valid live `ZSTD_CCtx`.
+        // paths) so subsequent `ZSTD_compress2` calls on `aos_cctx` never fail
+        // with `ZSTD_error_stage_wrong`.
+        // SAFETY: `aos_cctx` is a valid live `ZSTD_CCtx`.
         unsafe {
             zstd_sys::ZSTD_CCtx_reset(
-                self.cctx,
+                aos_cctx,
                 zstd_sys::ZSTD_ResetDirective::ZSTD_reset_session_only,
             );
         }
@@ -1707,7 +1846,6 @@ impl CompressorWorkerState {
         if len <= MIN_SIZE_TO_COMPRESS {
             return EncodedBytes::Uncompressed(self.filt_bgr[..len].to_vec());
         }
-        self.compressor.set_aos_fast(true);
         if literal_only
             && self.compressor.literal_only_enabled()
             && let Some(encoded) = self.compressor.compress_literal_only(
@@ -1722,10 +1860,15 @@ impl CompressorWorkerState {
         let bound = zstd_safe::compress_bound(len);
         self.zstd_scratch.clear();
         self.zstd_scratch.reserve(bound);
-        let n = self
-            .compressor
-            .compress_to_buffer_raw(data, &mut self.zstd_scratch)
-            .expect("dst reserved to compress_bound");
+        let n = if self.compressor.literal_only_enabled() {
+            self.compressor
+                .compress_aos_fast_to_buffer(data, &mut self.zstd_scratch)
+                .expect("dst reserved to compress_bound")
+        } else {
+            self.compressor
+                .compress_to_buffer(data, &mut self.zstd_scratch)
+                .expect("dst reserved to compress_bound")
+        };
         if n < len {
             EncodedBytes::Zstd(self.zstd_scratch[..n].to_vec())
         } else {
@@ -1733,14 +1876,28 @@ impl CompressorWorkerState {
         }
     }
 
-    /// Compresses `self.filt_bgr[..len]` for `LeafPayload::BandRepRow` using
-    /// the standard level-1 compressor (`L1 + Huffman + MinMatch(7)` at default
-    /// level 1).
-    pub(crate) fn compress_band_reprow_bgr(&mut self, len: usize) -> EncodedBytes {
-        compress_bytes(
+    /// Compresses `self.filt_bgr[..len]` for `LeafPayload::AosZstd` on a
+    /// high-bandwidth `FastLink` connection using negative-level
+    /// uncompressed-literal (`NoHuf`) Zstd, falling back to uncompressed on
+    /// tiny or incompressible tiles.
+    pub(crate) fn compress_aos_bgr_fast_link(&mut self, len: usize) -> EncodedBytes {
+        compress_bytes_with_mode(
             &mut self.compressor,
             &mut self.zstd_scratch,
             &self.filt_bgr[..len],
+            true,
+        )
+    }
+
+    /// Compresses `self.filt_bgr[..len]` for `LeafPayload::BandRepRow` using
+    /// either the standard level-1 compressor (`L1 + Huffman + MinMatch(7)` at
+    /// default level 1) or high-bandwidth `FastLink` (`NoHuf`) mode.
+    pub(crate) fn compress_band_reprow_bgr(&mut self, len: usize, fast_link: bool) -> EncodedBytes {
+        compress_bytes_with_mode(
+            &mut self.compressor,
+            &mut self.zstd_scratch,
+            &self.filt_bgr[..len],
+            fast_link,
         )
     }
 
@@ -1886,23 +2043,36 @@ impl CompressorWorkerState {
 /// compresses ~4.4x in ~4.4 us at level 1, ~730 Mbps breakeven).
 pub(crate) const MIN_SIZE_TO_COMPRESS: usize = 512;
 
-pub(crate) fn compress_bytes(
+pub(crate) fn compress_bytes_with_mode(
     compressor: &mut WorkerZstdCompressor,
     zstd_scratch: &mut Vec<u8>,
     data: &[u8],
+    fast_link: bool,
 ) -> EncodedBytes {
     if data.len() > MIN_SIZE_TO_COMPRESS {
         let bound = zstd_safe::compress_bound(data.len());
         zstd_scratch.clear();
         zstd_scratch.reserve(bound);
-        let n = compressor
-            .compress_to_buffer(data, zstd_scratch)
-            .expect("dst reserved to compress_bound");
+        let n = if fast_link {
+            compressor.compress_to_buffer_fast_link(data, zstd_scratch)
+        } else {
+            compressor.compress_to_buffer(data, zstd_scratch)
+        }
+        .expect("dst reserved to compress_bound");
         if n < data.len() {
             return EncodedBytes::Zstd(zstd_scratch[..n].to_vec());
         }
     }
     EncodedBytes::Uncompressed(data.to_vec())
+}
+
+#[cfg(test)]
+pub(crate) fn compress_bytes(
+    compressor: &mut WorkerZstdCompressor,
+    zstd_scratch: &mut Vec<u8>,
+    data: &[u8],
+) -> EncodedBytes {
+    compress_bytes_with_mode(compressor, zstd_scratch, data, false)
 }
 
 /// Per-worker `ZSTD_DCtx` supporting both stateless decompression

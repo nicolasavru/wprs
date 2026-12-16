@@ -26,8 +26,11 @@ use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::TileRect;
 use crate::server::link_estimator::DegradedQuads;
+use crate::server::link_estimator::FAST_LINK_ENTER_BPS;
+use crate::server::link_estimator::FAST_LINK_EXIT_BPS;
 use crate::server::link_estimator::FrameDeliverySample;
 use crate::server::link_estimator::LinkEstimator;
+use crate::server::link_estimator::LinkSpeedTier;
 use crate::server::link_estimator::MIN_RTT_WINDOW;
 use crate::server::link_estimator::STRIP_RANS_MAX_BPS;
 
@@ -653,7 +656,8 @@ fn test_should_use_strip_rans_gating() {
     let hybrid = CompressionMode::hybrid_default();
 
     // Cold/unmeasured links (`estimated_bps == None`) disable `StripRans`.
-    let mut est = LinkEstimator::new(cfg, CompressionMode::Lossless, 8, 60, 3);
+    let mut est = LinkEstimator::new(cfg.clone(), CompressionMode::Lossless, 8, 60, 3);
+    assert_eq!(est.link_speed_tier(), LinkSpeedTier::Lan);
     assert!(!est.should_use_strip_rans(CompressionMode::Lossless));
     assert!(!est.should_use_strip_rans(hybrid));
 
@@ -670,6 +674,18 @@ fn test_should_use_strip_rans_gating() {
             .estimated_bps
             .is_some_and(|bps| bps < STRIP_RANS_MAX_BPS)
     );
+    assert_eq!(est.link_speed_tier(), LinkSpeedTier::Lan);
+    assert!(est.should_use_strip_rans(CompressionMode::Lossless));
+    assert!(!est.should_use_strip_rans(hybrid));
+
+    // Forced `FastLink` disables `StripRans` even when measured throughput is
+    // `< 500 Mbps`, and clearing it re-enables `StripRans` for `Lossless`.
+    est.set_force_fast_link(true);
+    assert_eq!(est.link_speed_tier(), LinkSpeedTier::FastLink);
+    assert!(!est.should_use_strip_rans(CompressionMode::Lossless));
+    assert!(!est.should_use_strip_rans(hybrid));
+    est.set_force_fast_link(false);
+    assert_eq!(est.link_speed_tier(), LinkSpeedTier::Lan);
     assert!(est.should_use_strip_rans(CompressionMode::Lossless));
     assert!(!est.should_use_strip_rans(hybrid));
 
@@ -689,17 +705,12 @@ fn test_should_use_strip_rans_gating() {
             .estimated_bps
             .is_some_and(|bps| bps >= STRIP_RANS_MAX_BPS)
     );
+    assert_eq!(est.link_speed_tier(), LinkSpeedTier::Lan);
     assert!(!est.should_use_strip_rans(CompressionMode::Lossless));
     assert!(!est.should_use_strip_rans(hybrid));
 
     // Exact boundary check: `500 Mbps` (`100_000 B / 1600 us`) stays disabled.
-    let mut boundary = LinkEstimator::new(
-        AdaptiveHybridConfig::default(),
-        CompressionMode::Lossless,
-        8,
-        60,
-        3,
-    );
+    let mut boundary = LinkEstimator::new(cfg, CompressionMode::Lossless, 8, 60, 3);
     boundary.record_delivery(FrameDeliverySample {
         sent_at: t0,
         ack_at: t0 + Duration::from_micros(1_600),
@@ -711,4 +722,213 @@ fn test_should_use_strip_rans_gating() {
         Some(STRIP_RANS_MAX_BPS)
     );
     assert!(!boundary.should_use_strip_rans(CompressionMode::Lossless));
+    assert!(!boundary.should_use_strip_rans(hybrid));
+}
+
+#[test]
+fn test_fast_link_entry_hysteresis_dropback_and_lossless() {
+    let t0 = Instant::now();
+    let cfg = AdaptiveHybridConfig::default();
+    let hybrid = CompressionMode::hybrid_default();
+
+    for mode in [CompressionMode::Lossless, hybrid] {
+        let mut est = LinkEstimator::new(cfg.clone(), mode, 8, 60, 3);
+        assert!(!est.should_use_fast_link());
+        assert_eq!(est.link_speed_tier(), LinkSpeedTier::Lan);
+        assert!(!est.should_use_strip_rans(CompressionMode::Lossless));
+        assert!(!est.should_use_strip_rans(hybrid));
+
+        // Two >= 10 Gbps samples are not enough (requires 3 consecutive).
+        for i in 0..2u64 {
+            let sent = t0 + Duration::from_millis(i * 16);
+            est.record_delivery(FrameDeliverySample {
+                sent_at: sent,
+                ack_at: sent + Duration::from_micros(50),
+                wire_bytes: 200_000, // 32 Gbps
+                in_flight_before_ack: 1,
+            });
+            assert!(!est.should_use_fast_link(), "mode={mode:?} sample={i}");
+        }
+
+        // Third consecutive >= 10 Gbps sample engages `FastLink`.
+        let sent2 = t0 + Duration::from_millis(32);
+        est.record_delivery(FrameDeliverySample {
+            sent_at: sent2,
+            ack_at: sent2 + Duration::from_micros(50),
+            wire_bytes: 200_000,
+            in_flight_before_ack: 1,
+        });
+        assert!(est.should_use_fast_link(), "mode={mode:?}");
+        assert_eq!(est.link_speed_tier(), LinkSpeedTier::FastLink);
+        assert!(est.status(0, 0).fast_link);
+        assert!(!est.should_use_strip_rans(CompressionMode::Lossless));
+        assert!(!est.should_use_strip_rans(hybrid));
+
+        // Drive estimated_bps into the 8..10 Gbps hysteresis deadband: must hold FastLink.
+        let mut now = sent2 + Duration::from_millis(16);
+        let mut hit_deadband = false;
+        for _ in 0..8 {
+            est.record_delivery(FrameDeliverySample {
+                sent_at: now,
+                ack_at: now + Duration::from_micros(200),
+                wire_bytes: 225_000, // 9 Gbps
+                in_flight_before_ack: 1,
+            });
+            now += Duration::from_millis(16);
+            let bps = est.status(0, 0).estimated_bps.unwrap();
+            if (FAST_LINK_EXIT_BPS..FAST_LINK_ENTER_BPS).contains(&bps) {
+                hit_deadband = true;
+                assert!(
+                    est.should_use_fast_link(),
+                    "must hold FastLink inside deadband (bps={bps})"
+                );
+            }
+        }
+        assert!(hit_deadband, "expected EWMA to enter 8..10 Gbps deadband");
+
+        // Drop below 8 Gbps -> must exit FastLink to Lan.
+        for _ in 0..8 {
+            est.record_delivery(FrameDeliverySample {
+                sent_at: now,
+                ack_at: now + Duration::from_micros(500),
+                wire_bytes: 100_000, // 1.6 Gbps
+                in_flight_before_ack: 1,
+            });
+            now += Duration::from_millis(16);
+        }
+        assert!(!est.should_use_fast_link(), "mode={mode:?}");
+        assert_eq!(est.link_speed_tier(), LinkSpeedTier::Lan);
+        assert!(!est.should_use_strip_rans(CompressionMode::Lossless));
+        assert!(!est.should_use_strip_rans(hybrid));
+
+        // Drop below 150 Mbps -> transitions to Wan (and enables `StripRans`
+        // for `Lossless` only).
+        for _ in 0..16 {
+            est.record_delivery(FrameDeliverySample {
+                sent_at: now,
+                ack_at: now + Duration::from_millis(20),
+                wire_bytes: 100_000, // 40 Mbps
+                in_flight_before_ack: 1,
+            });
+            now += Duration::from_millis(40);
+        }
+        assert_eq!(est.link_speed_tier(), LinkSpeedTier::Wan);
+        assert!(est.should_use_strip_rans(CompressionMode::Lossless));
+        assert!(!est.should_use_strip_rans(hybrid));
+    }
+
+    // Immediate drop-back on >= 5 ms queuing delay and on backpressure saturation.
+    let mut est = LinkEstimator::new(cfg, CompressionMode::Lossless, 8, 60, 3);
+    for i in 0..3u64 {
+        let sent = t0 + Duration::from_millis(i * 16);
+        est.record_delivery(FrameDeliverySample {
+            sent_at: sent,
+            ack_at: sent + Duration::from_micros(50),
+            wire_bytes: 200_000,
+            in_flight_before_ack: 1,
+        });
+    }
+    assert!(est.should_use_fast_link());
+
+    // Queue delay spike >= 5 ms drops back immediately.
+    let spike = t0 + Duration::from_millis(64);
+    est.record_delivery(FrameDeliverySample {
+        sent_at: spike,
+        ack_at: spike + Duration::from_millis(6),
+        wire_bytes: 200_000,
+        in_flight_before_ack: 1,
+    });
+    assert!(!est.should_use_fast_link());
+
+    // Re-enter once EWMA recovers >= 10 Gbps for 3 consecutive clean fast samples,
+    // then verify backpressure saturation drops back immediately.
+    for i in 0..4u64 {
+        let sent = spike + Duration::from_millis((i + 1) * 16);
+        est.record_delivery(FrameDeliverySample {
+            sent_at: sent,
+            ack_at: sent + Duration::from_micros(50),
+            wire_bytes: 200_000,
+            in_flight_before_ack: 1,
+        });
+    }
+    assert!(est.should_use_fast_link());
+    est.on_backpressure_saturation(spike + Duration::from_millis(96), Duration::from_millis(6));
+    assert!(!est.should_use_fast_link());
+}
+
+#[test]
+fn test_force_fast_link_immediate_entry_congestion_dropback_and_recovery() {
+    let t0 = Instant::now();
+    let hybrid = CompressionMode::hybrid_default();
+    let mut est = LinkEstimator::new(
+        AdaptiveHybridConfig::default(),
+        CompressionMode::Lossless,
+        8,
+        60,
+        3,
+    );
+
+    est.set_force_fast_link(true);
+    assert!(est.should_use_fast_link());
+    assert_eq!(est.link_speed_tier(), LinkSpeedTier::FastLink);
+    assert!(!est.should_use_strip_rans(CompressionMode::Lossless));
+    assert!(!est.should_use_strip_rans(hybrid));
+
+    // Small decode-bound frames on vsock/localhost with zero queuing delay keep
+    // `FastLink` active and keep `StripRans` disabled even though raw RTT yields
+    // `< 500 Mbps`.
+    for i in 0..3u64 {
+        let sent = t0 + Duration::from_millis(i * 16);
+        est.record_delivery(FrameDeliverySample {
+            sent_at: sent,
+            ack_at: sent + Duration::from_millis(2),
+            wire_bytes: 100_000, // 400 Mbps raw RTT, but zero queue delay
+            in_flight_before_ack: 1,
+        });
+        assert!(est.should_use_fast_link());
+        assert!(!est.should_use_strip_rans(CompressionMode::Lossless));
+        assert!(!est.should_use_strip_rans(hybrid));
+    }
+
+    // Sustained queuing delay (>= 5 ms above min_rtt) drops back immediately,
+    // allowing `< 500 Mbps` `Lossless` frames to enable `StripRans`.
+    let q_t = t0 + Duration::from_millis(64);
+    est.record_delivery(FrameDeliverySample {
+        sent_at: q_t,
+        ack_at: q_t + Duration::from_millis(8),
+        wire_bytes: 100_000,
+        in_flight_before_ack: 1,
+    });
+    assert!(!est.should_use_fast_link());
+    assert!(est.should_use_strip_rans(CompressionMode::Lossless));
+    assert!(!est.should_use_strip_rans(hybrid));
+
+    // Recovers after 3 consecutive uncongested samples.
+    for i in 0..2u64 {
+        let sent = q_t + Duration::from_millis((i + 1) * 16);
+        est.record_delivery(FrameDeliverySample {
+            sent_at: sent,
+            ack_at: sent + Duration::from_millis(2),
+            wire_bytes: 100_000,
+            in_flight_before_ack: 1,
+        });
+        assert!(!est.should_use_fast_link());
+    }
+    let rec_t = q_t + Duration::from_millis(48);
+    est.record_delivery(FrameDeliverySample {
+        sent_at: rec_t,
+        ack_at: rec_t + Duration::from_millis(2),
+        wire_bytes: 100_000,
+        in_flight_before_ack: 1,
+    });
+    assert!(est.should_use_fast_link());
+    assert!(!est.should_use_strip_rans(CompressionMode::Lossless));
+    assert!(!est.should_use_strip_rans(hybrid));
+
+    // Clearing force_fast_link exits immediately when measured BPS < 10 Gbps,
+    // and re-enables `StripRans` for `Lossless` because measured BPS < 500 Mbps.
+    est.set_force_fast_link(false);
+    assert!(!est.should_use_fast_link());
+    assert!(est.should_use_strip_rans(CompressionMode::Lossless));
+    assert!(!est.should_use_strip_rans(hybrid));
 }

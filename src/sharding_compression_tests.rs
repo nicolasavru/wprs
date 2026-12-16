@@ -689,42 +689,49 @@ fn test_compress_aos_bgr_level_neg2_and_class_switching() {
     };
     ref_neg2.truncate(ref_neg2_n);
 
-    // Interleave AoS LZ77 (L-2), AoS literal-only, and Palette/Alpha (L1) on one CCtx.
+    // Interleave AoS LZ77 (L-2 on dedicated `aos_fast_cctx`), AoS literal-only,
+    // and Palette/Alpha (L1 on `cctx`) without toggling `cctx` mode.
     let mut state = CompressorWorkerState::new(0, 1).unwrap();
     assert!(state.compressor.literal_only_enabled);
-    assert!(!state.compressor.aos_fast_active);
+    assert_eq!(state.compressor.mode, ZstdTileMode::Standard);
+    assert!(state.compressor.aos_fast_cctx.is_none());
 
     state.filt_bgr[..max_len].copy_from_slice(&aos_buf);
     let EncodedBytes::Zstd(aos_first) = state.compress_aos_bgr(max_len, false) else {
         panic!("expected Zstd for AoS BGR");
     };
-    assert!(state.compressor.aos_fast_active);
+    let aos_cctx = state
+        .compressor
+        .aos_fast_cctx
+        .expect("AoS BGR compression lazily initializes aos_fast_cctx");
+    assert_eq!(state.compressor.mode, ZstdTileMode::Standard);
     assert_eq!(aos_first, ref_neg2);
     assert_eq!(
         zstd::bulk::decompress(&aos_first, max_len).unwrap(),
         aos_buf
     );
 
-    // Switching back to Palette/Alpha restores level 1 bit-for-bit.
+    // Palette/Alpha stays on level 1 bit-for-bit without resetting `cctx`.
     let EncodedBytes::Zstd(pal_mid) =
         compress_bytes(&mut state.compressor, &mut state.zstd_scratch, &pal_buf)
     else {
         panic!("expected Zstd for palette");
     };
-    assert!(!state.compressor.aos_fast_active);
+    assert_eq!(state.compressor.mode, ZstdTileMode::Standard);
     assert_eq!(pal_mid, ref_l1_pal);
     assert_eq!(
         zstd::bulk::decompress(&pal_mid, pal_buf.len()).unwrap(),
         pal_buf
     );
 
-    // Literal-only AoS keeps CCtx on level -2 (saving 32 KiB workspace) and roundtrips.
+    // Literal-only AoS runs on `aos_fast_cctx` (smaller level -2 workspace) and roundtrips.
     let EncodedBytes::Zstd(lit_only) = state.compress_aos_bgr(max_len, true) else {
         panic!("expected Zstd for literal-only AoS");
     };
-    assert!(state.compressor.aos_fast_active);
+    assert_eq!(state.compressor.mode, ZstdTileMode::Standard);
     assert_eq!(zstd::bulk::decompress(&lit_only, max_len).unwrap(), aos_buf);
-    let worker_cctx_sz = unsafe { zstd_sys::ZSTD_sizeof_CCtx(state.compressor.cctx) };
+    // SAFETY: `aos_cctx` is a live `ZSTD_CCtx` owned by `state`.
+    let aos_cctx_sz = unsafe { zstd_sys::ZSTD_sizeof_CCtx(aos_cctx) };
     let l1_cctx_sz = {
         let mut l1_only = WorkerZstdCompressor::new(1).unwrap();
         let mut sc = Vec::with_capacity(zstd_safe::compress_bound(max_len));
@@ -732,18 +739,17 @@ fn test_compress_aos_bgr_level_neg2_and_class_switching() {
         unsafe { zstd_sys::ZSTD_sizeof_CCtx(l1_only.cctx) }
     };
     assert!(
-        worker_cctx_sz < l1_cctx_sz,
-        "expected AoS level -2 CCtx ({worker_cctx_sz} B) < vanilla L1 CCtx ({l1_cctx_sz} B)"
+        aos_cctx_sz < l1_cctx_sz,
+        "expected AoS level -2 CCtx ({aos_cctx_sz} B) < vanilla L1 CCtx ({l1_cctx_sz} B)"
     );
 
-    // Alternating directly between `compress_literal_only` (L-2) and Palette/Alpha
-    // (L1, toggling `ZSTD_CCtx_setParameter(ZSTD_c_compressionLevel, ...)` and
-    // non-level parameters) must succeed without `ZSTD_error_stage_wrong`.
+    // Alternating directly between `compress_literal_only` (L-2), Palette/Alpha
+    // (L1), and AoS LZ77 (L-2) must succeed without `ZSTD_error_stage_wrong`.
     for _ in 0..2 {
         let EncodedBytes::Zstd(lit_alt) = state.compress_aos_bgr(max_len, true) else {
             panic!("expected Zstd for literal-only AoS alternation");
         };
-        assert!(state.compressor.aos_fast_active);
+        assert_eq!(state.compressor.mode, ZstdTileMode::Standard);
         assert_eq!(zstd::bulk::decompress(&lit_alt, max_len).unwrap(), aos_buf);
 
         let EncodedBytes::Zstd(pal_after_lit) =
@@ -751,17 +757,17 @@ fn test_compress_aos_bgr_level_neg2_and_class_switching() {
         else {
             panic!("expected Zstd for palette immediately after literal-only");
         };
-        assert!(!state.compressor.aos_fast_active);
+        assert_eq!(state.compressor.mode, ZstdTileMode::Standard);
         assert_eq!(pal_after_lit, ref_l1_pal);
 
         let EncodedBytes::Zstd(aos_after_pal) = state.compress_aos_bgr(max_len, false) else {
             panic!("expected Zstd for AoS BGR after palette");
         };
-        assert!(state.compressor.aos_fast_active);
+        assert_eq!(state.compressor.mode, ZstdTileMode::Standard);
         assert_eq!(aos_after_pal, ref_neg2);
     }
 
-    // Non-level-1 user compression levels are preserved verbatim.
+    // Non-level-1 user compression levels are preserved verbatim without allocating `aos_fast_cctx`.
     let mut state_l3 = CompressorWorkerState::new(0, 3).unwrap();
     assert!(!state_l3.compressor.literal_only_enabled);
     let mut ref_l3 = zstd::bulk::Compressor::new(3).unwrap();
@@ -773,6 +779,7 @@ fn test_compress_aos_bgr_level_neg2_and_class_switching() {
     let EncodedBytes::Zstd(aos_l3) = state_l3.compress_aos_bgr(max_len, false) else {
         panic!("expected Zstd for L3 AoS");
     };
+    assert!(state_l3.compressor.aos_fast_cctx.is_none());
     assert_eq!(aos_l3, ref_scratch[..ref_l3_n]);
 }
 
@@ -1762,4 +1769,220 @@ fn test_default_worker_count_constructs_pools() {
     let decomp = ShardingDecompressor::new(n).unwrap();
     assert_eq!(comp.parallelism(), n.get());
     assert_eq!(decomp.parallelism(), n.get());
+}
+
+#[test]
+#[cfg(not(miri))]
+fn test_worker_zstd_fast_link_cctx_state_restoration() {
+    use crate::serialization::framing::BandDictKind;
+
+    let mut state = CompressorWorkerState::new(0, 1).unwrap();
+    let get_cctx_param =
+        |cctx: *mut zstd_sys::ZSTD_CCtx, param: zstd_sys::ZSTD_cParameter| -> c_int {
+            let mut val: c_int = -999;
+            // SAFETY: `cctx` is a valid live `ZSTD_CCtx` and `&mut val` is writable.
+            let rc = unsafe { zstd_sys::ZSTD_CCtx_getParameter(cctx, param, &mut val) };
+            // SAFETY: `ZSTD_isError` inspects a libzstd status code.
+            assert_eq!(unsafe { zstd_sys::ZSTD_isError(rc) }, 0);
+            val
+        };
+
+    // Synthetic structured payload that compresses well under all modes.
+    let payload: Vec<u8> = (0..16_384usize)
+        .map(|i| ((i / 17) ^ ((i % 29) * 3)) as u8)
+        .collect();
+    state.filt_bgr[..payload.len()].copy_from_slice(&payload);
+    state.filt_bgr[payload.len()..payload.len() + LITERAL_ONLY_ZSTD_PAD_BYTES].fill(0);
+
+    let verify_stateless_roundtrip = |enc: EncodedBytes, expected: &[u8]| {
+        let EncodedBytes::Zstd(z) = enc else {
+            panic!("expected Zstd payload");
+        };
+        let mut decomp = WorkerZstdDecompressor::new().unwrap();
+        let mut out = vec![0u8; expected.len()];
+        let n = decomp.decompress_to_buffer(&z, &mut out).unwrap();
+        assert_eq!(&out[..n], expected);
+    };
+
+    // 1. FastLinkNoHuf sets FAST_LINK_ZSTD_LEVEL and ZSTD_LCM_UNCOMPRESSED.
+    let enc_fl = state.compress_aos_bgr_fast_link(payload.len());
+    assert_eq!(
+        get_cctx_param(
+            state.compressor.cctx,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_compressionLevel
+        ),
+        FAST_LINK_ZSTD_LEVEL
+    );
+    assert_eq!(
+        get_cctx_param(
+            state.compressor.cctx,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5
+        ),
+        ZSTD_LCM_UNCOMPRESSED
+    );
+    verify_stateless_roundtrip(enc_fl, &payload);
+
+    // 2. Standard mode immediately restores level 1 and ZSTD_LCM_HUFFMAN.
+    let enc_std = state.compress_band_reprow_bgr(payload.len(), false);
+    assert_eq!(
+        get_cctx_param(
+            state.compressor.cctx,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_compressionLevel
+        ),
+        1
+    );
+    assert_eq!(
+        get_cctx_param(
+            state.compressor.cctx,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5
+        ),
+        ZSTD_LCM_HUFFMAN
+    );
+    verify_stateless_roundtrip(enc_std, &payload);
+
+    // 3. FastLinkNoHuf -> AosFast lazily initializes dedicated `aos_fast_cctx`
+    //    at level -2 and ZSTD_LCM_HUFFMAN while keeping `self.cctx` untouched
+    //    (avoiding `ZSTD_cwksp_clean_tables` workspace resets on mixed frames).
+    assert!(state.compressor.aos_fast_cctx.is_none());
+    let _ = state.compress_aos_bgr_fast_link(payload.len());
+    let enc_aos = state.compress_aos_bgr(payload.len(), false);
+    let aos_cctx = state
+        .compressor
+        .aos_fast_cctx
+        .expect("AoS BGR compression at level 1 lazily initializes aos_fast_cctx");
+    assert_eq!(
+        get_cctx_param(aos_cctx, zstd_sys::ZSTD_cParameter::ZSTD_c_compressionLevel),
+        -2
+    );
+    assert_eq!(
+        get_cctx_param(
+            aos_cctx,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5
+        ),
+        ZSTD_LCM_HUFFMAN
+    );
+    assert_eq!(
+        get_cctx_param(
+            state.compressor.cctx,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_compressionLevel
+        ),
+        FAST_LINK_ZSTD_LEVEL
+    );
+    assert_eq!(
+        get_cctx_param(
+            state.compressor.cctx,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5
+        ),
+        ZSTD_LCM_UNCOMPRESSED
+    );
+    verify_stateless_roundtrip(enc_aos, &payload);
+
+    // 4. FastLinkNoHuf -> LitOnly uses `aos_fast_cctx` with Huffman literals
+    //    while keeping `self.cctx` untouched, and decodes cleanly.
+    let _ = state.compress_aos_bgr_fast_link(payload.len());
+    let enc_lit = state.compress_aos_bgr(payload.len(), true);
+    assert_eq!(
+        get_cctx_param(
+            aos_cctx,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5
+        ),
+        ZSTD_LCM_HUFFMAN
+    );
+    assert_eq!(
+        get_cctx_param(
+            state.compressor.cctx,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5
+        ),
+        ZSTD_LCM_UNCOMPRESSED
+    );
+    verify_stateless_roundtrip(enc_lit, &payload);
+
+    // 5. FastLinkNoHuf -> Dict -> FastLinkNoHuf uses the lazily allocated
+    //    dedicated `dict_cctx` with Huffman coding while keeping `self.cctx`
+    //    untouched (no workspace resets or windowLog clobber).
+    assert!(state.compressor.dict_cctx.is_none());
+    let raw_dict: Vec<u8> = (0..8192usize)
+        .map(|i| ((i / 17) ^ ((i % 29) * 3)) as u8)
+        .collect();
+    let cdict = ZstdCDict::new_lan(&raw_dict, BandDictKind::RawContent).unwrap();
+    let ddict = ZstdDDict::new(&raw_dict, BandDictKind::RawContent).unwrap();
+
+    let _ = state.compress_aos_bgr_fast_link(payload.len());
+    let enc_dict = state.compress_band_reprow_with_dict(payload.len(), &cdict);
+    let dict_cctx = state
+        .compressor
+        .dict_cctx
+        .expect("CDict compression lazily initializes dict_cctx");
+    assert_eq!(
+        get_cctx_param(
+            dict_cctx,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5
+        ),
+        ZSTD_LCM_HUFFMAN
+    );
+    assert_eq!(
+        get_cctx_param(dict_cctx, zstd_sys::ZSTD_cParameter::ZSTD_c_windowLog),
+        crate::filtering::band_dict::BAND_DICT_WINDOW_LOG as c_int
+    );
+    assert_eq!(
+        get_cctx_param(
+            state.compressor.cctx,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_windowLog
+        ),
+        0
+    );
+    assert_eq!(
+        get_cctx_param(
+            state.compressor.cctx,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5
+        ),
+        ZSTD_LCM_UNCOMPRESSED
+    );
+    let EncodedBytes::Zstd(z_dict) = enc_dict else {
+        panic!("expected Zstd payload from CDict");
+    };
+    let mut decomp = WorkerZstdDecompressor::new().unwrap();
+    let mut out = vec![0u8; payload.len()];
+    let n = decomp
+        .decompress_to_buffer_with_ddict(&z_dict, &mut out, &ddict)
+        .unwrap();
+    assert_eq!(&out[..n], payload.as_slice());
+
+    let enc_fl_after = state.compress_band_reprow_bgr(payload.len(), true);
+    assert_eq!(
+        get_cctx_param(
+            state.compressor.cctx,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_windowLog
+        ),
+        0
+    );
+    assert_eq!(
+        get_cctx_param(
+            state.compressor.cctx,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5
+        ),
+        ZSTD_LCM_UNCOMPRESSED
+    );
+    verify_stateless_roundtrip(enc_fl_after, &payload);
+
+    // 6. Non-default compression level restores default_level and ZSTD_LCM_AUTO.
+    let mut state_l3 = CompressorWorkerState::new(1, 3).unwrap();
+    state_l3.filt_bgr[..payload.len()].copy_from_slice(&payload);
+    let _ = state_l3.compress_aos_bgr_fast_link(payload.len());
+    let enc_l3 = state_l3.compress_band_reprow_bgr(payload.len(), false);
+    assert_eq!(
+        get_cctx_param(
+            state_l3.compressor.cctx,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_compressionLevel
+        ),
+        3
+    );
+    assert_eq!(
+        get_cctx_param(
+            state_l3.compressor.cctx,
+            zstd_sys::ZSTD_cParameter::ZSTD_c_experimentalParam5
+        ),
+        ZSTD_LCM_AUTO
+    );
+    verify_stateless_roundtrip(enc_l3, &payload);
 }
