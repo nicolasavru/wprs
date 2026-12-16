@@ -49,8 +49,9 @@ pub const MIN_JPEG_QUALITY: u8 = 1;
 /// Maximum allowed JPEG quality for [`CompressionMode::Hybrid`].
 pub const MAX_JPEG_QUALITY: u8 = 100;
 
-/// Default JPEG quality for [`CompressionMode::Hybrid`].
-pub const DEFAULT_JPEG_QUALITY: u8 = 90;
+/// Default JPEG quality for [`CompressionMode::Hybrid`] (`Q91` paired with
+/// static `0.59` AC zero-bias matches `Q90` wire bytes at higher PSNR/SSIM).
+pub const DEFAULT_JPEG_QUALITY: u8 = 91;
 
 #[inline]
 fn validate_jpeg_quality(quality: u8) -> Result<()> {

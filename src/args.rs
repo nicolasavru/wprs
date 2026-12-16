@@ -733,7 +733,7 @@ pub fn compression_mode() -> impl Parser<Option<CompressionKind>> {
 pub fn jpeg_quality() -> impl Parser<Option<JpegQuality>> {
     bpaf::long("jpeg-quality")
         .argument::<String>("QUALITY")
-        .help("JPEG quality (1..=100, default 90) used in hybrid compression mode.")
+        .help("JPEG quality (1..=100, default 91) used in hybrid compression mode.")
         .parse(|s| JpegQuality::from_str(&s))
         .optional()
 }
@@ -777,7 +777,7 @@ impl HybridQualityTier {
 }
 
 /// Default step-down quality ladder anchored below Tier 0 (client's negotiated
-/// `CompressionMode::Hybrid`, default `Q90 4:4:4`).
+/// `CompressionMode::Hybrid`, default `Q91 4:4:4`).
 pub fn default_adaptive_hybrid_tiers() -> Vec<HybridQualityTier> {
     vec![
         HybridQualityTier {
