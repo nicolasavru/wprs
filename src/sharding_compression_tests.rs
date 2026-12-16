@@ -880,6 +880,7 @@ fn test_jpeg_abbreviated_headers_and_sof0_markers() {
                     90,
                     subsamp,
                     optimize_coding,
+                    JpegQuantMode::ZeroBias,
                 )
             }
             .unwrap();
@@ -1017,6 +1018,7 @@ fn test_jpeg_roundtrip_qualities_subsamp_odd_dims_and_strided() {
                         quality,
                         subsamp,
                         false,
+                        JpegQuantMode::ZeroBias,
                     )
                 }
                 .unwrap();
@@ -1131,6 +1133,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
                 90,
                 JpegSubsamp::Sub444,
                 false,
+                JpegQuantMode::ZeroBias,
                 &mut tiny,
             )
         }
@@ -1156,6 +1159,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
                     bad_q,
                     JpegSubsamp::Sub444,
                     false,
+                    JpegQuantMode::ZeroBias,
                     &mut ok_buf,
                 )
             }
@@ -1173,6 +1177,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
                 90,
                 JpegSubsamp::Sub444,
                 false,
+                JpegQuantMode::ZeroBias,
                 &mut ok_buf,
             )
         }
@@ -1191,6 +1196,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
             90,
             JpegSubsamp::Sub444,
             false,
+            JpegQuantMode::ZeroBias,
             &mut ok_buf,
         )
     }
@@ -1206,6 +1212,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
             90,
             JpegSubsamp::Sub444,
             false,
+            JpegQuantMode::ZeroBias,
             &mut ref_buf,
         )
     }
@@ -1436,6 +1443,7 @@ fn test_jpeg_optimize_coding_smaller_and_bit_exact_pixels() {
                     quality,
                     subsamp,
                     false,
+                    JpegQuantMode::ZeroBias,
                     &mut std_buf,
                 )
             }
@@ -1450,6 +1458,7 @@ fn test_jpeg_optimize_coding_smaller_and_bit_exact_pixels() {
                     quality,
                     subsamp,
                     true,
+                    JpegQuantMode::ZeroBias,
                     &mut opt_buf,
                 )
             }
@@ -1501,6 +1510,7 @@ fn test_jpeg_optimize_coding_smaller_and_bit_exact_pixels() {
                     quality,
                     subsamp,
                     false,
+                    JpegQuantMode::ZeroBias,
                     &mut std_again,
                 )
             }
@@ -1536,7 +1546,17 @@ fn test_jpeg_optimize_coding_smaller_and_bit_exact_pixels() {
     ] {
         // SAFETY: `src` owns `w * h * 4` initialized bytes.
         let reuse_len = unsafe {
-            comp.compress_bgrx_into(src.as_ptr(), w, w * 4, h, q, subsamp, opt, &mut reuse_buf)
+            comp.compress_bgrx_into(
+                src.as_ptr(),
+                w,
+                w * 4,
+                h,
+                q,
+                subsamp,
+                opt,
+                JpegQuantMode::ZeroBias,
+                &mut reuse_buf,
+            )
         }
         .unwrap();
         let mut fresh_comp = RawJpegCompressor::new().unwrap();
@@ -1550,6 +1570,7 @@ fn test_jpeg_optimize_coding_smaller_and_bit_exact_pixels() {
                 q,
                 subsamp,
                 opt,
+                JpegQuantMode::ZeroBias,
                 &mut fresh_buf,
             )
         }
@@ -1662,6 +1683,7 @@ fn test_abbreviated_jpeg_decompressor_rejects_bad_sos_and_subsampling() {
             90,
             JpegSubsamp::Sub444,
             false,
+            JpegQuantMode::ZeroBias,
             &mut valid_buf,
         )
     }
@@ -1720,7 +1742,17 @@ fn test_abbreviated_jpeg_decompressor_rejects_bad_sos_and_subsampling() {
         let mut buf = vec![0u8; cap];
         // SAFETY: `src` owns `w * h * 4` initialized bytes and is immutable during compression.
         let n = unsafe {
-            comp.compress_bgrx_into(src.as_ptr(), w, w * 4, h, 85, subsamp, false, &mut buf)
+            comp.compress_bgrx_into(
+                src.as_ptr(),
+                w,
+                w * 4,
+                h,
+                85,
+                subsamp,
+                false,
+                JpegQuantMode::ZeroBias,
+                &mut buf,
+            )
         }
         .unwrap();
         decomp
@@ -1985,4 +2017,266 @@ fn test_worker_zstd_fast_link_cctx_state_restoration() {
         ZSTD_LCM_AUTO
     );
     verify_stateless_roundtrip(enc_l3, &payload);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_jpeg_trellis_fast_roundtrip_abbreviated_and_smaller_wire() {
+    let mut comp = RawJpegCompressor::new().unwrap();
+    let mut decomp = DecompressorWorkerState::new(0).unwrap();
+
+    for (w, h) in [(17usize, 19usize), (128, 128), (256, 256)] {
+        let mut src = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                let wave = ((x * 7 + y * 13) ^ (x.wrapping_mul(y) >> 3)) & 0xFF;
+                src[off] = (x * 2 + (wave / 3)) as u8;
+                src[off + 1] = (y * 2 + (wave / 2)) as u8;
+                src[off + 2] = ((x + y) + wave) as u8;
+                src[off + 3] = 0xFF;
+            }
+        }
+        for (quality, subsamp, opt_huf) in [
+            (91u8, JpegSubsamp::Sub444, true),
+            (85, JpegSubsamp::Sub420, true),
+            (70, JpegSubsamp::Sub420, true),
+            (85, JpegSubsamp::Sub422, false),
+            (100, JpegSubsamp::Sub444, true),
+        ] {
+            let cap = jpeg_compressed_buf_len(w, h, subsamp).unwrap();
+            let mut dz_buf = vec![0u8; cap];
+            let mut trel_buf = vec![0u8; cap];
+            // SAFETY: `src` owns `w * h * 4` initialized bytes and is immutable during compression.
+            let dz_len = unsafe {
+                comp.compress_bgrx_into(
+                    src.as_ptr(),
+                    w,
+                    w * 4,
+                    h,
+                    quality,
+                    subsamp,
+                    opt_huf,
+                    JpegQuantMode::ZeroBias,
+                    &mut dz_buf,
+                )
+            }
+            .unwrap();
+            // SAFETY: `src` owns `w * h * 4` initialized bytes and is immutable during compression.
+            let trel_len = unsafe {
+                comp.compress_bgrx_into(
+                    src.as_ptr(),
+                    w,
+                    w * 4,
+                    h,
+                    quality,
+                    subsamp,
+                    opt_huf,
+                    JpegQuantMode::TrellisFast,
+                    &mut trel_buf,
+                )
+            }
+            .unwrap();
+
+            // Verify abbreviated marker discipline on `TrelFast` output (no JFIF, no DQT).
+            let mut pos = 2usize;
+            let mut dqt_count = 0usize;
+            let mut jfif_count = 0usize;
+            let mut dht_count = 0usize;
+            while pos + 2 <= trel_len {
+                assert_eq!(trel_buf[pos], 0xFF);
+                while pos < trel_len && trel_buf[pos] == 0xFF {
+                    pos += 1;
+                }
+                let marker = trel_buf[pos];
+                pos += 1;
+                if marker == 0xDA || marker == 0xD9 {
+                    break;
+                }
+                let seg_len = u16::from_be_bytes([trel_buf[pos], trel_buf[pos + 1]]) as usize;
+                pos += seg_len;
+                match marker {
+                    0xE0 => jfif_count += 1,
+                    0xDB => dqt_count += 1,
+                    0xC4 => dht_count += 1,
+                    _ => {},
+                }
+            }
+            assert_eq!(jfif_count, 0);
+            assert_eq!(dqt_count, 0);
+            if opt_huf {
+                assert!(dht_count >= 1);
+            } else {
+                assert_eq!(dht_count, 0);
+            }
+
+            // On textured 256x256 tiles at Q91 4:4:4 and Q85 4:2:0, TrelFast
+            // produces a distinct smaller or better-RD stream than ZeroBias.
+            if w == 256 && quality < 100 && opt_huf {
+                assert_ne!(
+                    &trel_buf[..trel_len],
+                    &dz_buf[..dz_len],
+                    "{w}x{h} Q{quality} {subsamp:?}: TrelFast must differ from ZeroBias"
+                );
+                if quality >= 85 {
+                    assert!(
+                        trel_len < dz_len,
+                        "{w}x{h} Q{quality} {subsamp:?}: expected TrelFast ({trel_len} B) < ZeroBias ({dz_len} B)"
+                    );
+                }
+            }
+
+            decomp
+                .decompress_jpeg_to_scratch(&dz_buf[..dz_len], quality, w, h)
+                .unwrap();
+            let mut dz_sse = 0u64;
+            for (s_px, d_px) in src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(decomp.jpeg_pixels[..w * h * 4].as_chunks::<4>().0)
+            {
+                for ch in 0..3 {
+                    let d = i64::from(s_px[ch]) - i64::from(d_px[ch]);
+                    dz_sse += (d * d) as u64;
+                }
+            }
+            let dz_psnr = if dz_sse == 0 {
+                99.0
+            } else {
+                10.0 * ((255.0 * 255.0) / (dz_sse as f64 / ((w * h * 3) as f64))).log10()
+            };
+
+            decomp
+                .decompress_jpeg_to_scratch(&trel_buf[..trel_len], quality, w, h)
+                .unwrap();
+            let decoded = &decomp.jpeg_pixels[..w * h * 4];
+            let mut sse = 0u64;
+            for (s_px, d_px) in src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(decoded.as_chunks::<4>().0)
+            {
+                assert_eq!(d_px[3], 0xFF);
+                for ch in 0..3 {
+                    let d = i64::from(s_px[ch]) - i64::from(d_px[ch]);
+                    sse += (d * d) as u64;
+                }
+            }
+            if w >= 128 && quality >= 85 {
+                let mse = sse as f64 / ((w * h * 3) as f64);
+                let psnr = if mse == 0.0 {
+                    99.0
+                } else {
+                    10.0 * ((255.0 * 255.0) / mse).log10()
+                };
+                if quality == 100 {
+                    assert!(
+                        psnr >= 48.0,
+                        "{w}x{h} Q100 {subsamp:?}: TrelFast PSNR {psnr:.2} < 48.0"
+                    );
+                } else {
+                    assert!(
+                        psnr >= dz_psnr - 1.5,
+                        "{w}x{h} Q{quality} {subsamp:?}: TrelFast PSNR {psnr:.2} dropped >1.5 dB below ZeroBias {dz_psnr:.2}"
+                    );
+                }
+            }
+
+            // Reusing handle after TrelFast must match a fresh compressor byte-for-byte.
+            let mut fresh = RawJpegCompressor::new().unwrap();
+            let mut fresh_buf = vec![0u8; cap];
+            // SAFETY: `src` owns `w * h * 4` initialized bytes.
+            let fresh_len = unsafe {
+                fresh.compress_bgrx_into(
+                    src.as_ptr(),
+                    w,
+                    w * 4,
+                    h,
+                    quality,
+                    subsamp,
+                    opt_huf,
+                    JpegQuantMode::TrellisFast,
+                    &mut fresh_buf,
+                )
+            }
+            .unwrap();
+            assert_eq!(&trel_buf[..trel_len], &fresh_buf[..fresh_len]);
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_jpeg_extreme_color_and_checkerboard_clamping() {
+    let mut comp = RawJpegCompressor::new().unwrap();
+    let mut decomp = DecompressorWorkerState::new(0).unwrap();
+    let w = 64usize;
+    let h = 64usize;
+    let cap = jpeg_compressed_buf_len(w, h, JpegSubsamp::Sub444).unwrap();
+    let mut out = vec![0u8; cap];
+
+    let patterns: &[(&str, [u8; 4], [u8; 4])] = &[
+        ("pure_black", [0, 0, 0, 0xFF], [0, 0, 0, 0xFF]),
+        ("pure_white", [255, 255, 255, 0xFF], [255, 255, 255, 0xFF]),
+        ("pure_blue", [255, 0, 0, 0xFF], [255, 0, 0, 0xFF]),
+        ("pure_red", [0, 0, 255, 0xFF], [0, 0, 255, 0xFF]),
+        ("bw_checker", [0, 0, 0, 0xFF], [255, 255, 255, 0xFF]),
+        ("rb_checker", [255, 0, 0, 0xFF], [0, 0, 255, 0xFF]),
+    ];
+
+    for &(name, p0, p1) in patterns {
+        let mut src = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let px = if ((x ^ y) & 1) == 0 { p0 } else { p1 };
+                let off = (y * w + x) * 4;
+                src[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        for quality in [85u8, 91, 100] {
+            for subsamp in [JpegSubsamp::Sub444, JpegSubsamp::Sub420] {
+                for quant_mode in [JpegQuantMode::ZeroBias, JpegQuantMode::TrellisFast] {
+                    // SAFETY: `src` owns `w * h * 4` initialized bytes.
+                    let len = unsafe {
+                        comp.compress_bgrx_into(
+                            src.as_ptr(),
+                            w,
+                            w * 4,
+                            h,
+                            quality,
+                            subsamp,
+                            quant_mode == JpegQuantMode::TrellisFast,
+                            quant_mode,
+                            &mut out,
+                        )
+                    }
+                    .unwrap_or_else(|e| {
+                        panic!("{name} Q{quality} {subsamp:?} {quant_mode:?}: {e}")
+                    });
+                    decomp
+                        .decompress_jpeg_to_scratch(&out[..len], quality, w, h)
+                        .unwrap_or_else(|e| {
+                            panic!("decode {name} Q{quality} {subsamp:?} {quant_mode:?}: {e}")
+                        });
+                    if name == "pure_black" {
+                        for px in decomp.jpeg_pixels[..w * h * 4].as_chunks::<4>().0 {
+                            assert!(
+                                px[0] <= 1 && px[1] <= 1 && px[2] <= 1 && px[3] == 0xFF,
+                                "pure_black Q{quality} {subsamp:?} {quant_mode:?} decoded {px:?}"
+                            );
+                        }
+                    } else if name == "pure_white" {
+                        for px in decomp.jpeg_pixels[..w * h * 4].as_chunks::<4>().0 {
+                            assert!(
+                                px[0] >= 254 && px[1] >= 254 && px[2] >= 254 && px[3] == 0xFF,
+                                "pure_white Q{quality} {subsamp:?} {quant_mode:?} decoded {px:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

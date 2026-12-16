@@ -85,13 +85,13 @@ fn test_inactive_for_lossless_and_disabled_config() {
 fn test_tier_ladder_clamping_and_deduplication() {
     let cfg = AdaptiveHybridConfig::default();
 
-    // Default Hybrid (Q90 4:4:4): Tier 0 -> (Q85 4:2:0) -> (Q70 4:2:0).
+    // Default Hybrid (Q91 4:4:4): Tier 0 -> (Q85 4:2:0) -> (Q70 4:2:0).
     let est_default = LinkEstimator::new(cfg.clone(), CompressionMode::hybrid_default(), 8, 60, 3);
     assert_eq!(est_default.status(0, 0).tier_count, 3);
     assert_eq!(
         est_default.current_encode_params().mode,
         CompressionMode::Hybrid {
-            quality: 90,
+            quality: 91,
             subsamp: JpegSubsamp::Sub444,
         }
     );

@@ -1207,7 +1207,7 @@ fn test_compression_mode_and_jpeg_subsamp() {
     assert_eq!(
         CompressionMode::hybrid_default(),
         CompressionMode::Hybrid {
-            quality: 90,
+            quality: 91,
             subsamp: JpegSubsamp::Sub444,
         }
     );

@@ -944,6 +944,17 @@ fn compute_jpegli_yc135_tables(quality: u8) -> ([c_uint; 64], [c_uint; 64]) {
 // binaries and integration tests without pulling the `turbojpeg` wrapper crate.
 extern crate turbojpeg_sys as _;
 
+/// Quantization mode for `wprs_jpeg_compress_bgrx`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(i32)]
+pub(crate) enum JpegQuantMode {
+    /// Static AC zero-bias (`0.59`, DC untouched) for LAN / high-FPS links.
+    ZeroBias = 0,
+    /// Single-pass Viterbi trellis (`TrelFast`: SSE on `4:2:0`, JND `0.06` on
+    /// `4:4:4`/`4:2:2`) for WAN-gated `optimize_coding` links.
+    TrellisFast = 1,
+}
+
 #[repr(C)]
 struct WprsJpegCompressor {
     _private: [u8; 0],
@@ -968,6 +979,7 @@ unsafe extern "C" {
         y_h_samp: c_int,
         y_v_samp: c_int,
         optimize_coding: c_int,
+        quant_mode: c_int,
         y_table: *const c_uint,
         c_table: *const c_uint,
         dst_buf: *mut u8,
@@ -1034,9 +1046,9 @@ impl RawJpegCompressor {
     /// written.
     ///
     /// When `optimize_coding` is `true`, libjpeg-turbo runs a two-pass Huffman
-    /// scan to emit custom optimal Huffman tables (smaller wire bytes,
-    /// bit-exact identical decoded pixels, higher encode CPU; gated to WAN
-    /// links by the adaptive Hybrid controller).
+    /// scan to emit custom optimal Huffman tables (gated to WAN links by the
+    /// adaptive Hybrid controller). `quant_mode` selects either static AC
+    /// zero-bias (`0.59`) or single-pass `TrelFast` trellis quantization.
     ///
     /// # Safety
     /// `src` must point to `height` readable, initialized rows of `width * 4`
@@ -1051,6 +1063,7 @@ impl RawJpegCompressor {
         quality: u8,
         subsamp: JpegSubsamp,
         optimize_coding: bool,
+        quant_mode: JpegQuantMode,
         dst: &mut [u8],
     ) -> Result<usize> {
         if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
@@ -1093,8 +1106,8 @@ impl RawJpegCompressor {
         // `pitch`, not concurrently mutated); `self.y_table` and `self.c_table`
         // each hold 64 initialized `c_uint` entries; `dst` and `err_buf` are
         // exclusively borrowed writable buffers (`c_char` has align 1 and size 1);
-        // `out_len` is a valid stack `usize`; and `optimize_coding` is a plain
-        // `0`/`1` `c_int` flag.
+        // `out_len` is a valid stack `usize`; `optimize_coding` is a plain
+        // `0`/`1` `c_int` flag; and `quant_mode as c_int` matches the C enum.
         let rc = unsafe {
             wprs_jpeg_compress_bgrx(
                 self.handle,
@@ -1105,6 +1118,7 @@ impl RawJpegCompressor {
                 y_h_samp,
                 y_v_samp,
                 c_int::from(optimize_coding),
+                quant_mode as c_int,
                 self.y_table.as_ptr(),
                 self.c_table.as_ptr(),
                 dst.as_mut_ptr(),
@@ -1955,6 +1969,7 @@ impl CompressorWorkerState {
         quality: u8,
         subsamp: JpegSubsamp,
         optimize_coding: bool,
+        quant_mode: JpegQuantMode,
     ) -> Result<Vec<u8>> {
         if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
             bail!(
@@ -1994,6 +2009,7 @@ impl CompressorWorkerState {
                 quality,
                 subsamp,
                 optimize_coding,
+                quant_mode,
                 &mut self.jpeg_out[..needed],
             )
         }
@@ -2010,6 +2026,7 @@ impl CompressorWorkerState {
         quality: u8,
         subsamp: JpegSubsamp,
         optimize_coding: bool,
+        quant_mode: JpegQuantMode,
     ) -> Result<Vec<u8>> {
         let row_bytes = width
             .checked_mul(4)
@@ -2034,6 +2051,7 @@ impl CompressorWorkerState {
                 quality,
                 subsamp,
                 optimize_coding,
+                quant_mode,
             )
         }
     }

@@ -109,6 +109,7 @@ use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::CompressorWorkerState;
+use crate::sharding_compression::JpegQuantMode;
 use crate::sharding_compression::MIN_SIZE_TO_COMPRESS;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::WorkerZstdCompressor;
@@ -1140,6 +1141,11 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
     let n_px = img.assert_rect_in_bounds(rect);
     assert!(n_px > 0 && n_px <= TILE_PIXELS);
 
+    let quant_mode = if optimize_coding {
+        JpegQuantMode::TrellisFast
+    } else {
+        JpegQuantMode::ZeroBias
+    };
     let (data, const_alpha) = if img_is_owned_shadow {
         let stride_px = img.stride();
         // SAFETY: `img` points to owned `shadow` memory with `rect` initialized
@@ -1158,6 +1164,7 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
                     quality,
                     subsamp,
                     optimize_coding,
+                    quant_mode,
                 )
                 .expect("turbojpeg compression failed for valid tile")
         };
@@ -1199,7 +1206,7 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
             row_ptr.copy_to_nonoverlapping(dst_row);
         }
         let data = state
-            .compress_jpeg_from_scratch(tw, th, quality, subsamp, optimize_coding)
+            .compress_jpeg_from_scratch(tw, th, quality, subsamp, optimize_coding, quant_mode)
             .expect("turbojpeg compression failed for valid tile");
         let const_alpha = if HAS_ALPHA {
             assert!(tw > 0 && th > 0 && n_px <= TILE_PIXELS);

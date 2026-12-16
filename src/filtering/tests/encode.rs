@@ -1968,6 +1968,7 @@ fn test_turbojpeg_bgra_sets_alpha_0xff_strided_and_edges() {
                         85,
                         JpegSubsamp::Sub420,
                         false,
+                        crate::sharding_compression::JpegQuantMode::ZeroBias,
                     )
                     .unwrap()
             };
@@ -1985,7 +1986,14 @@ fn test_turbojpeg_bgra_sets_alpha_0xff_strided_and_edges() {
             state.jpeg_pixels.resize(packed.len(), 0);
             state.jpeg_pixels[..packed.len()].copy_from_slice(&packed);
             let out = state
-                .compress_jpeg_from_scratch(tw, th, 85, JpegSubsamp::Sub420, false)
+                .compress_jpeg_from_scratch(
+                    tw,
+                    th,
+                    85,
+                    JpegSubsamp::Sub420,
+                    false,
+                    crate::sharding_compression::JpegQuantMode::ZeroBias,
+                )
                 .unwrap();
             *jpeg_packed_slot.lock().unwrap() = out;
         });
