@@ -635,6 +635,7 @@ fn test_session_cdict_roundtrip_lan_wan_raw_finalized_alpha_xsplit_and_lifecycle
                                     &srv_dict,
                                     &[],
                                     wan_mode,
+                                    false,
                                     st,
                                 )
                             } else {
@@ -645,6 +646,7 @@ fn test_session_cdict_roundtrip_lan_wan_raw_finalized_alpha_xsplit_and_lifecycle
                                     &srv_dict,
                                     &[],
                                     wan_mode,
+                                    false,
                                     st,
                                 )
                             };
@@ -2088,9 +2090,9 @@ fn test_dedicated_dict_cctx_stateless_isolation() {
                 assert_eq!(&out[..n], &sample_brep[..]);
             }
 
-            // 4. Stateless BandRepRow (L1)
+            // 4. Stateless BandRepRow (alternating L1 and FastLink L-5 NoHuf)
             st.filt_bgr[..sample_brep.len()].copy_from_slice(&sample_brep);
-            let enc_st = st.compress_band_reprow_bgr(sample_brep.len());
+            let enc_st = st.compress_band_reprow_bgr(sample_brep.len(), wan);
             if let EncodedBytes::Zstd(z) = &enc_st {
                 let n = dec.decompress_to_buffer(z, &mut out).unwrap();
                 assert_eq!(&out[..n], &sample_brep[..]);

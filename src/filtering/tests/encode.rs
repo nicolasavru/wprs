@@ -23,6 +23,7 @@ use super::assert_canvas_matches_frame;
 use super::assert_decodes_at_both_alignments;
 use super::fill_smooth_photo;
 use super::fill_ui_text;
+use super::make_textured_document;
 use super::rect_psnr_rgb;
 use super::test_roundtrip_2d;
 use super::test_vec;
@@ -1341,25 +1342,38 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         let th = rect.h as usize;
         if tw < MIN_JPEG_DIM || th < MIN_JPEG_DIM {
             return TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
-                tier, img, rect, meta.tile, None, false, state,
+                tier, img, rect, meta.tile, None, false, false, state,
             ));
         }
-        if let Some(leaf) =
-            try_encode_palette_leaf::<HAS_ALPHA>(tier, img, rect, meta.tile.all_opaque, state)
-        {
+        if let Some(leaf) = try_encode_palette_leaf::<HAS_ALPHA>(
+            tier,
+            img,
+            rect,
+            meta.tile.all_opaque,
+            false,
+            state,
+        ) {
             return TilePayload::Leaf(leaf);
         }
         if tw <= SUBTILE_W && th <= SUBTILE_H {
             return TilePayload::Leaf(if ref_is_text_safe(frame, stride_px, rect) {
                 if HAS_ALPHA && !meta.tile.all_opaque {
-                    filter_non_palette_lossless_leaf::<true>(tier, img, rect, None, false, state)
+                    filter_non_palette_lossless_leaf::<true>(
+                        tier, img, rect, None, false, false, state,
+                    )
                 } else {
-                    filter_non_palette_lossless_leaf::<false>(tier, img, rect, None, false, state)
+                    filter_non_palette_lossless_leaf::<false>(
+                        tier, img, rect, None, false, false, state,
+                    )
                 }
             } else if HAS_ALPHA && !meta.tile.all_opaque {
-                encode_jpeg_leaf::<true>(tier, img, false, rect, quality, subsamp, false, state)
+                encode_jpeg_leaf::<true>(
+                    tier, img, false, rect, quality, subsamp, false, false, state,
+                )
             } else {
-                encode_jpeg_leaf::<false>(tier, img, false, rect, quality, subsamp, false, state)
+                encode_jpeg_leaf::<false>(
+                    tier, img, false, rect, quality, subsamp, false, false, state,
+                )
             });
         }
         let (quads, n_quads) = tile_quadrants(rect);
@@ -1372,15 +1386,21 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         }
         if text_safe_count == n_quads {
             TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
-                filter_non_palette_lossless_leaf::<true>(tier, img, rect, None, false, state)
+                filter_non_palette_lossless_leaf::<true>(tier, img, rect, None, false, false, state)
             } else {
-                filter_non_palette_lossless_leaf::<false>(tier, img, rect, None, false, state)
+                filter_non_palette_lossless_leaf::<false>(
+                    tier, img, rect, None, false, false, state,
+                )
             })
         } else if text_safe_count == 0 {
             TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
-                encode_jpeg_leaf::<true>(tier, img, false, rect, quality, subsamp, false, state)
+                encode_jpeg_leaf::<true>(
+                    tier, img, false, rect, quality, subsamp, false, false, state,
+                )
             } else {
-                encode_jpeg_leaf::<false>(tier, img, false, rect, quality, subsamp, false, state)
+                encode_jpeg_leaf::<false>(
+                    tier, img, false, rect, quality, subsamp, false, false, state,
+                )
             })
         } else {
             let mut sub_tiles = Vec::with_capacity(n_quads);
@@ -1390,7 +1410,9 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                 let payload = if let Some(px) = qmeta.solid_px {
                     LeafPayload::Solid(px)
                 } else if safe[q] {
-                    filter_lossless_leaf::<HAS_ALPHA>(tier, img, qrect, qmeta, None, false, state)
+                    filter_lossless_leaf::<HAS_ALPHA>(
+                        tier, img, qrect, qmeta, None, false, false, state,
+                    )
                 } else if (qrect.w as usize) < MIN_JPEG_DIM || (qrect.h as usize) < MIN_JPEG_DIM {
                     if HAS_ALPHA && !qmeta.all_opaque {
                         filter_aos_zstd_leaf::<true>(tier, img, qrect, state)
@@ -1399,11 +1421,11 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     }
                 } else if HAS_ALPHA && !qmeta.all_opaque {
                     encode_jpeg_leaf::<true>(
-                        tier, img, false, qrect, quality, subsamp, false, state,
+                        tier, img, false, qrect, quality, subsamp, false, false, state,
                     )
                 } else {
                     encode_jpeg_leaf::<false>(
-                        tier, img, false, qrect, quality, subsamp, false, state,
+                        tier, img, false, qrect, quality, subsamp, false, false, state,
                     )
                 };
                 sub_tiles.push(SubTile {
@@ -1552,6 +1574,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     85,
                     JpegSubsamp::Sub420,
                     false,
+                    false,
                     &m_x,
                     None,
                     st_got,
@@ -1563,6 +1586,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     rect,
                     85,
                     JpegSubsamp::Sub420,
+                    false,
                     false,
                     &m_a,
                     None,
@@ -3042,6 +3066,7 @@ fn test_fused_alpha_aos_and_jpeg_bit_exact_parity() {
                             85,
                             JpegSubsamp::Sub420,
                             false,
+                            false,
                             state,
                         ) else {
                             panic!("expected Jpeg");
@@ -3175,6 +3200,7 @@ fn test_fused_alpha_aos_and_jpeg_bit_exact_parity() {
                             rect,
                             85,
                             JpegSubsamp::Sub420,
+                            false,
                             false,
                             state,
                         ) else {
@@ -3607,4 +3633,294 @@ fn test_hybrid_l2_cache_hit_across_adaptive_quality_shifts() {
     );
     assert!(matches!(tiles3[0].payload, TilePayload::CacheHit(_)));
     assert_eq!(out3, out1);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_fast_link_lossless_and_hybrid_roundtrip_and_bypasses_strip_rans() {
+    use crate::serialization::framing::CompressedTileStream;
+
+    // 512x256 frame with a smooth noisy photo tile on the left (`x in 0..256`)
+    // and sharp textured UI/text content on the right (`x in 256..512`).
+    let width = 512usize;
+    let height = 256usize;
+    let stride = width * 4;
+    let make_mixed = |format: BufferFormat| -> Vec<u8> {
+        let mut frame = make_textured_document(width, height, stride, format);
+        let mut prng = 0x517C_C1B7_2722_0A95u64;
+        for y in 0..height {
+            for x in 0..256usize {
+                prng = prng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let noise = ((prng >> 56) as i16 % 9) - 4;
+                let off = y * stride + x * 4;
+                frame[off] = ((x as i16 + noise).clamp(0, 255)) as u8;
+                frame[off + 1] = (((y as i16 + x as i16) / 2 + noise).clamp(0, 255)) as u8;
+                frame[off + 2] = ((255 - y as i16 + noise).clamp(0, 255)) as u8;
+                frame[off + 3] = if format == BufferFormat::Xrgb8888 {
+                    0xFF
+                } else {
+                    ((x ^ y) & 0xFF) as u8
+                };
+            }
+        }
+        frame
+    };
+
+    let mut comp = ShardingCompressor::new(NonZeroUsize::new(2).unwrap(), 1).unwrap();
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
+
+    for format in [BufferFormat::Xrgb8888, BufferFormat::Argb8888] {
+        let src = make_mixed(format);
+        let meta = BufferMetadata {
+            width: width as i32,
+            height: height as i32,
+            stride: stride as i32,
+            format,
+        };
+
+        // Default LAN (`strip_rans = false, fast_link = false`) skips
+        // `StripRans` and emits `AosZstd`.
+        let mut lan_shadow = ShadowBuffer::default();
+        let lan_snap = snapshot_full_frame(
+            BufferPointer::from_slice(&src),
+            meta,
+            CompressionMode::Lossless,
+            &mut lan_shadow,
+            None,
+            &mut comp,
+        );
+        let (lan_header, lan_prepared) = finalize_full_frame(
+            lan_snap,
+            ClientId(1),
+            WlSurfaceId(10),
+            Some(&lan_shadow),
+            None,
+        );
+        let (ltx, lrx) = crossbeam_channel::unbounded();
+        encode_prepared_frame(lan_prepared, &mut lan_shadow, None, &mut comp, ltx);
+        let lan_tiles: Vec<CompressedTile> = lrx.try_iter().collect();
+        let lan_photo = lan_tiles
+            .iter()
+            .find(|t| lan_header.tile_rects[t.tile_idx as usize].x == 0)
+            .expect("missing LAN photo tile");
+        assert!(
+            matches!(
+                lan_photo.payload,
+                TilePayload::Leaf(LeafPayload::AosZstd { .. })
+            ),
+            "expected default LAN photo tile to use AosZstd, got {:?}",
+            lan_photo.payload
+        );
+
+        // WAN Lossless (`strip_rans = true, fast_link = false`) uses
+        // `StripRans` on the photo tile.
+        let mut base_shadow = ShadowBuffer::default();
+        let base_snap = snapshot_full_frame(
+            BufferPointer::from_slice(&src),
+            meta,
+            CompressionMode::Lossless,
+            &mut base_shadow,
+            None,
+            &mut comp,
+        );
+        let (base_header, mut base_prepared) = finalize_full_frame(
+            base_snap,
+            ClientId(1),
+            WlSurfaceId(10),
+            Some(&base_shadow),
+            None,
+        );
+        base_prepared.set_strip_rans(true);
+        let (btx, brx) = crossbeam_channel::unbounded();
+        encode_prepared_frame(base_prepared, &mut base_shadow, None, &mut comp, btx);
+        let base_tiles: Vec<CompressedTile> = brx.try_iter().collect();
+        let base_photo = base_tiles
+            .iter()
+            .find(|t| base_header.tile_rects[t.tile_idx as usize].x == 0)
+            .expect("missing baseline photo tile");
+        assert!(
+            matches!(
+                base_photo.payload,
+                TilePayload::Leaf(LeafPayload::StripRans { .. })
+            ),
+            "expected WAN Lossless photo tile to use StripRans, got {:?}",
+            base_photo.payload
+        );
+
+        // Lossless FastLink: defense-in-depth bypasses `StripRans` even when
+        // `set_strip_rans(true)` is also set, emitting `LeafPayload::AosZstd`
+        // (LitOnly 4-way Huffman) while LZ tiles use `NoHuf` Zstd; the entire
+        // frame decodes bit-exact via the untouched standard decoder.
+        let mut shadow = ShadowBuffer::default();
+        let snap = snapshot_full_frame(
+            BufferPointer::from_slice(&src),
+            meta,
+            CompressionMode::Lossless,
+            &mut shadow,
+            None,
+            &mut comp,
+        );
+        let (header, mut prepared) =
+            finalize_full_frame(snap, ClientId(1), WlSurfaceId(1), Some(&shadow), None);
+        prepared.set_strip_rans(true);
+        prepared.set_fast_link(true);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        encode_prepared_frame(prepared, &mut shadow, None, &mut comp, tx);
+        let tiles: Vec<CompressedTile> = rx.try_iter().collect();
+        assert!(
+            tiles
+                .iter()
+                .all(|t| !matches!(t.payload, TilePayload::Leaf(LeafPayload::StripRans { .. }))),
+            "FastLink must bypass StripRans"
+        );
+        let photo_tile = tiles
+            .iter()
+            .find(|t| header.tile_rects[t.tile_idx as usize].x == 0)
+            .expect("missing photo tile");
+        assert!(
+            matches!(
+                photo_tile.payload,
+                TilePayload::Leaf(LeafPayload::AosZstd { .. })
+            ),
+            "expected AosZstd on FastLink photo tile, got {:?}",
+            photo_tile.payload
+        );
+
+        let (dtx, drx) = crossbeam_channel::unbounded();
+        for tile in tiles {
+            dtx.send(Ok(tile)).unwrap();
+        }
+        drop(dtx);
+        let validated = ValidatedTileStream::new(CompressedTileStream { header, tiles: drx })
+            .expect("valid stream");
+        let mut decoded = vec![0u8; src.len()];
+        decompress_and_unfilter_streaming(validated, &mut decomp, &mut decoded, None).unwrap();
+        if format == BufferFormat::Xrgb8888 {
+            for (got, exp) in decoded
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(src.as_chunks::<4>().0)
+            {
+                assert_eq!(&got[..3], &exp[..3]);
+                assert_eq!(got[3], 0xFF);
+            }
+        } else {
+            assert_eq!(decoded, src);
+        }
+
+        // Hybrid FastLink: round-trips cleanly and keeps the right-hand
+        // TextSafe tile bit-exact.
+        let mut h_shadow = ShadowBuffer::default();
+        let h_snap = snapshot_full_frame(
+            BufferPointer::from_slice(&src),
+            meta,
+            CompressionMode::hybrid_default(),
+            &mut h_shadow,
+            None,
+            &mut comp,
+        );
+        let (h_header, mut h_prepared) =
+            finalize_full_frame(h_snap, ClientId(1), WlSurfaceId(2), Some(&h_shadow), None);
+        h_prepared.set_fast_link(true);
+        let (htx, hrx) = crossbeam_channel::unbounded();
+        encode_prepared_frame(h_prepared, &mut h_shadow, None, &mut comp, htx);
+        let (hdtx, hdrx) = crossbeam_channel::unbounded();
+        for tile in hrx.try_iter() {
+            hdtx.send(Ok(tile)).unwrap();
+        }
+        drop(hdtx);
+        let h_val = ValidatedTileStream::new(CompressedTileStream {
+            header: h_header,
+            tiles: hdrx,
+        })
+        .expect("valid hybrid stream");
+        let mut h_decoded = vec![0u8; src.len()];
+        decompress_and_unfilter_streaming(h_val, &mut decomp, &mut h_decoded, None).unwrap();
+        for y in 0..height {
+            for x in 256..width {
+                let off = y * stride + x * 4;
+                assert_eq!(&h_decoded[off..off + 3], &src[off..off + 3]);
+                if format == BufferFormat::Argb8888 {
+                    assert_eq!(h_decoded[off + 3], src[off + 3]);
+                }
+            }
+        }
+    }
+
+    // Incompressible white noise under FastLink falls back cleanly to
+    // `EncodedBytes::Uncompressed` and decodes bit-exact via untouched decoder
+    // (both `256x256` `BandRepRow` and `20x20` `< SEL_S8_MIN_PIXELS` `AosZstd`).
+    let mut prng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut noise = vec![0u8; 256 * 256 * 4];
+    for px in noise.as_chunks_mut::<4>().0 {
+        prng = prng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = prng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let b = z.to_le_bytes();
+        px[0] = b[0];
+        px[1] = b[1];
+        px[2] = b[2];
+        px[3] = 0xFF;
+    }
+    for (surf_id, dim) in [(3u64, 256usize), (4u64, 20usize)] {
+        let len = dim * dim * 4;
+        let meta = BufferMetadata {
+            width: dim as i32,
+            height: dim as i32,
+            stride: (dim * 4) as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+        let mut n_shadow = ShadowBuffer::default();
+        let n_snap = snapshot_full_frame(
+            BufferPointer::from_slice(&noise[..len]),
+            meta,
+            CompressionMode::Lossless,
+            &mut n_shadow,
+            None,
+            &mut comp,
+        );
+        let (n_header, mut n_prepared) = finalize_full_frame(
+            n_snap,
+            ClientId(1),
+            WlSurfaceId(surf_id),
+            Some(&n_shadow),
+            None,
+        );
+        n_prepared.set_fast_link(true);
+        let (ntx, nrx) = crossbeam_channel::unbounded();
+        encode_prepared_frame(n_prepared, &mut n_shadow, None, &mut comp, ntx);
+        let n_tiles: Vec<CompressedTile> = nrx.try_iter().collect();
+        assert!(
+            matches!(
+                n_tiles[0].payload,
+                TilePayload::Leaf(
+                    LeafPayload::AosZstd {
+                        color: EncodedBytes::Uncompressed(_),
+                        ..
+                    } | LeafPayload::BandRepRow {
+                        color: EncodedBytes::Uncompressed(_),
+                        ..
+                    }
+                )
+            ),
+            "expected Uncompressed fallback for dim={dim}, got {:?}",
+            n_tiles[0].payload
+        );
+        let (ndtx, ndrx) = crossbeam_channel::unbounded();
+        for tile in n_tiles {
+            ndtx.send(Ok(tile)).unwrap();
+        }
+        drop(ndtx);
+        let n_val = ValidatedTileStream::new(CompressedTileStream {
+            header: n_header,
+            tiles: ndrx,
+        })
+        .unwrap();
+        let mut n_decoded = vec![0u8; len];
+        decompress_and_unfilter_streaming(n_val, &mut decomp, &mut n_decoded, None).unwrap();
+        assert_eq!(n_decoded, noise[..len]);
+    }
 }

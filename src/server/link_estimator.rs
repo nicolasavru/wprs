@@ -50,9 +50,10 @@ const MIN_COLD_RTT_THROUGHPUT_BYTES: u64 = 65_536;
 /// sub-microsecond or synthetic zero-duration samples stay bounded.
 const MIN_DELIVERY_DURATION: Duration = Duration::from_micros(50);
 
-/// Ceiling on estimated throughput (10 Gbps) so ultra-fast localhost samples
-/// stay well above LAN/WAN thresholds without pinning log-space EWMA decay.
-const MAX_ESTIMATED_BPS: u64 = 10_000_000_000;
+/// Ceiling on estimated throughput (40 Gbps) so high-bandwidth links
+/// (`10..=40 Gbps`, `vsock://`, localhost) cross [`FAST_LINK_ENTER_BPS`]
+/// cleanly without pinning log-space EWMA decay.
+const MAX_ESTIMATED_BPS: u64 = 40_000_000_000;
 
 /// Estimated-link-bandwidth ceiling (80 Mbps) below which session `BandRepRow`
 /// dictionaries switch from LAN `fast` (`h15 mm7`) to WAN `lazy` RowMF.
@@ -61,6 +62,38 @@ pub const BAND_DICT_WAN_MAX_BPS: u64 = 80_000_000;
 /// Estimated-link-bandwidth ceiling (500 Mbps) below which lossless frames
 /// enable `StripRans-Esc32` for photo and continuous-tone tiles.
 pub const STRIP_RANS_MAX_BPS: u64 = 500_000_000;
+
+/// Estimated-link-bandwidth threshold (10 Gbps) at or above which
+/// [`LinkEstimator`] enters [`LinkSpeedTier::FastLink`] after
+/// `FAST_LINK_ENTER_CONFIRM_SAMPLES` consecutive uncongested samples.
+pub const FAST_LINK_ENTER_BPS: u64 = 10_000_000_000;
+
+/// Estimated-link-bandwidth hysteresis exit threshold (8 Gbps) below which
+/// [`LinkEstimator`] leaves [`LinkSpeedTier::FastLink`].
+pub const FAST_LINK_EXIT_BPS: u64 = 8_000_000_000;
+
+/// Consecutive clean samples required to enter (or recover after congestion)
+/// [`LinkSpeedTier::FastLink`].
+const FAST_LINK_ENTER_CONFIRM_SAMPLES: u32 = 3;
+
+/// Queuing-delay or backpressure-age ceiling above which
+/// [`LinkSpeedTier::FastLink`] drops back immediately to standard compression.
+const FAST_LINK_MAX_QUEUE_DELAY: Duration = Duration::from_millis(5);
+
+/// Coarse link-bandwidth tier selected by [`LinkEstimator`] for encoder policy.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum LinkSpeedTier {
+    /// `< 150 Mbps` WAN link (`ZSTD_lazy` RowMF dictionaries; optional two-pass
+    /// JPEG coding in `Hybrid` mode).
+    Wan,
+    /// Standard LAN (`150 Mbps..10 Gbps`): default lossless / hybrid encoding.
+    Lan,
+    /// High-bandwidth (`>= 10 Gbps` or `vsock://`) link: negative-level
+    /// uncompressed-literal (`NoHuf`) Zstd on LZ tiles and fast literal-only
+    /// 4-way Huffman `AosZstd` (bypassing `StripRans`) on photo /
+    /// continuous-tone tiles.
+    FastLink,
+}
 
 /// Returns the lower-chroma-quality subsampling between `requested` and `cap`.
 #[inline]
@@ -138,6 +171,7 @@ pub struct AdaptiveHybridStatus {
     pub tier_idx: usize,
     pub tier_count: usize,
     pub optimize_jpeg_coding: bool,
+    pub fast_link: bool,
     pub min_rtt: Option<Duration>,
     pub last_rtt: Option<Duration>,
     pub last_queue_delay: Duration,
@@ -208,6 +242,9 @@ pub struct LinkEstimator {
     tier_idx: usize,
     optimize_jpeg_coding: bool,
     optimize_coding_streak: u32,
+    force_fast_link: bool,
+    fast_link_active: bool,
+    fast_link_streak: u32,
     min_rtt: MinRttFilter,
     last_rtt: Option<Duration>,
     last_queue_delay: Duration,
@@ -242,6 +279,9 @@ impl LinkEstimator {
             tier_idx: 0,
             optimize_jpeg_coding: false,
             optimize_coding_streak: 0,
+            force_fast_link: false,
+            fast_link_active: false,
+            fast_link_streak: 0,
             min_rtt: MinRttFilter::default(),
             last_rtt: None,
             last_queue_delay: Duration::ZERO,
@@ -442,21 +482,112 @@ impl LinkEstimator {
     }
 
     /// Returns whether `StripRans-Esc32` should be enabled for `mode` on the
-    /// current link (`Lossless` mode with measured throughput `< 500 Mbps`).
+    /// current link (`Lossless` mode, not [`LinkSpeedTier::FastLink`], and
+    /// measured throughput `< 500 Mbps`).
     ///
-    /// Returns `false` for `Hybrid` mode, cold/unmeasured links (`estimated_bps
-    /// == None`), and links at or above [`STRIP_RANS_MAX_BPS`].
+    /// Returns `false` for `Hybrid` mode, [`LinkSpeedTier::FastLink`]
+    /// (including forced `FastLink`), cold/unmeasured links (`estimated_bps ==
+    /// None`), and links at or above [`STRIP_RANS_MAX_BPS`].
     #[inline]
     pub fn should_use_strip_rans(&self, mode: CompressionMode) -> bool {
         matches!(mode, CompressionMode::Lossless)
+            && self.link_speed_tier() != LinkSpeedTier::FastLink
             && self
                 .estimated_bps
                 .is_some_and(|bps| bps < STRIP_RANS_MAX_BPS)
     }
 
+    /// Forces or clears high-bandwidth [`LinkSpeedTier::FastLink`] mode for
+    /// transports known to be ultra-high-bandwidth (such as `vsock://`).
+    ///
+    /// Enabling `force` enters `FastLink` immediately without warmup frames,
+    /// while still dropping back automatically if RTT queuing delay or
+    /// backpressure saturation exceeds `FAST_LINK_MAX_QUEUE_DELAY`.
+    pub fn set_force_fast_link(&mut self, force: bool) {
+        self.force_fast_link = force;
+        self.fast_link_streak = 0;
+        if force {
+            self.fast_link_active = true;
+        } else if self
+            .estimated_bps
+            .is_none_or(|bps| bps < FAST_LINK_ENTER_BPS)
+        {
+            self.fast_link_active = false;
+        }
+    }
+
+    /// Returns whether high-bandwidth [`LinkSpeedTier::FastLink`] encoding is
+    /// currently active.
+    #[inline]
+    pub fn should_use_fast_link(&self) -> bool {
+        self.fast_link_active
+    }
+
+    /// Returns the active [`LinkSpeedTier`] for encoder policy selection.
+    #[inline]
+    pub fn link_speed_tier(&self) -> LinkSpeedTier {
+        if self.fast_link_active {
+            LinkSpeedTier::FastLink
+        } else if self.should_use_wan_band_dict() {
+            LinkSpeedTier::Wan
+        } else {
+            LinkSpeedTier::Lan
+        }
+    }
+
+    /// Updates [`Self::fast_link_active`] after each completed frame delivery.
+    ///
+    /// Applies in both `Hybrid` and `Lossless` modes so high-bandwidth links
+    /// enter `FastLink` with hysteresis (`>= 10 Gbps` enter / `< 8 Gbps` exit)
+    /// and drop back immediately when RTT queuing delay or saturation spikes.
+    fn update_fast_link_on_sample(&mut self, sample: FrameDeliverySample, queue_delay: Duration) {
+        let congested = queue_delay >= FAST_LINK_MAX_QUEUE_DELAY
+            || (sample.in_flight_before_ack >= self.max_in_flight
+                && queue_delay >= Duration::from_millis(1));
+        if congested {
+            self.fast_link_active = false;
+            self.fast_link_streak = 0;
+            return;
+        }
+        if self.force_fast_link {
+            if !self.fast_link_active {
+                if sample.in_flight_before_ack < self.max_in_flight {
+                    self.fast_link_streak = self.fast_link_streak.saturating_add(1);
+                    if self.fast_link_streak >= FAST_LINK_ENTER_CONFIRM_SAMPLES {
+                        self.fast_link_active = true;
+                        self.fast_link_streak = 0;
+                    }
+                } else {
+                    self.fast_link_streak = 0;
+                }
+            }
+            return;
+        }
+        let Some(bps) = self.estimated_bps else {
+            self.fast_link_active = false;
+            self.fast_link_streak = 0;
+            return;
+        };
+        if self.fast_link_active {
+            self.fast_link_streak = 0;
+            if bps < FAST_LINK_EXIT_BPS {
+                self.fast_link_active = false;
+            }
+        } else if bps >= FAST_LINK_ENTER_BPS && sample.in_flight_before_ack < self.max_in_flight {
+            self.fast_link_streak = self.fast_link_streak.saturating_add(1);
+            if self.fast_link_streak >= FAST_LINK_ENTER_CONFIRM_SAMPLES {
+                self.fast_link_active = true;
+                self.fast_link_streak = 0;
+            }
+        } else {
+            self.fast_link_streak = 0;
+        }
+    }
+
     /// Returns the estimator-driven in-flight wire-byte budget (`~32 ms` of
-    /// estimated wire bandwidth), or `None` before a throughput sample has been
-    /// observed so callers fall back to `MAX_IN_FLIGHT_FRAMES` alone.
+    /// estimated wire bandwidth, capped at `40 MB`), or `None` before a
+    /// throughput sample has been observed so callers fall back to
+    /// `MAX_IN_FLIGHT_FRAMES` alone.
     ///
     /// Applies in both `Hybrid` and `Lossless` modes because `estimated_bps` is
     /// updated on every eligible delivery sample regardless of compression mode.
@@ -464,9 +595,10 @@ impl LinkEstimator {
     pub fn in_flight_wire_byte_budget(&self) -> Option<u64> {
         const TARGET_IN_FLIGHT_QUEUE_MS: u64 = 32;
         const MIN_IN_FLIGHT_WIRE_BYTES: u64 = 4_096;
+        const MAX_IN_FLIGHT_WIRE_BYTES: u64 = 40_000_000;
         let bps = self.estimated_bps?;
         let bytes = (u128::from(bps) * u128::from(TARGET_IN_FLIGHT_QUEUE_MS)) / 8_000;
-        Some((bytes as u64).max(MIN_IN_FLIGHT_WIRE_BYTES))
+        Some((bytes as u64).clamp(MIN_IN_FLIGHT_WIRE_BYTES, MAX_IN_FLIGHT_WIRE_BYTES))
     }
 
     /// Returns the active effective target framerate in Hz.
@@ -637,6 +769,7 @@ impl LinkEstimator {
 
         self.update_throughput_ewma(sample, rtt, min_rtt);
         self.last_ack_at = Some(now);
+        self.update_fast_link_on_sample(sample, queue_delay);
 
         if !self.is_active() {
             return;
@@ -715,6 +848,10 @@ impl LinkEstimator {
     /// in-flight credits (frame count or wire-byte budget) were exhausted and
     /// the oldest unacknowledged frame has waited `oldest_in_flight_age`.
     pub fn on_backpressure_saturation(&mut self, now: Instant, oldest_in_flight_age: Duration) {
+        if oldest_in_flight_age >= FAST_LINK_MAX_QUEUE_DELAY {
+            self.fast_link_active = false;
+            self.fast_link_streak = 0;
+        }
         if !self.is_active() {
             return;
         }
@@ -753,6 +890,7 @@ impl LinkEstimator {
             tier_idx: params.tier_idx,
             tier_count: self.tiers.len().max(1),
             optimize_jpeg_coding: params.optimize_jpeg_coding,
+            fast_link: self.fast_link_active,
             min_rtt: self.min_rtt.min_rtt(),
             last_rtt: self.last_rtt,
             last_queue_delay: self.last_queue_delay,

@@ -101,6 +101,7 @@ use crate::server::encode_worker::EncodeJob;
 use crate::server::encode_worker::EncodeJobKind;
 use crate::server::fallback_fractional_scale;
 use crate::server::link_estimator::DegradedQuads;
+use crate::server::link_estimator::LinkSpeedTier;
 use crate::server::proto_conv::FromSmithay;
 use crate::server::proto_conv::IntoSmithay;
 use crate::server::proto_conv::SurfaceStateExt;
@@ -585,8 +586,10 @@ impl WprsServerState {
     ) {
         prepared.set_optimize_jpeg_coding(optimize_jpeg_coding);
         let link_estimator = &self.session_ref().link_estimator;
-        prepared.set_band_dict_wan(link_estimator.should_use_wan_band_dict());
+        let link_tier = link_estimator.link_speed_tier();
+        prepared.set_band_dict_wan(link_tier == LinkSpeedTier::Wan);
         prepared.set_strip_rans(link_estimator.should_use_strip_rans(prepared.mode()));
+        prepared.set_fast_link(link_tier == LinkSpeedTier::FastLink);
         let surface_id = header.surface;
         let sent_at = Instant::now();
         let (conn_id, frame_seq) = {
