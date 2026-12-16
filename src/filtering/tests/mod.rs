@@ -1392,6 +1392,126 @@ pub(super) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
     // `ScalarKernel` bit-for-bit across all widths, channel boundaries,
     // alpha variations, and SIMD chunk seams.
     verify_bimodal_kernel_matches_scalar(kernel, tier_name);
+
+    // 2x2 chroma-bleed row-pair detector must match `ScalarKernel`
+    // bit-for-bit across all widths, exact u/v thresholds, alpha variations,
+    // odd trailing pixels, and SIMD chunk / overlapped-tail seams.
+    verify_chroma_bleed_kernel_matches_scalar(kernel, tier_name);
+}
+
+#[inline(always)]
+fn verify_chroma_bleed_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str) {
+    let check_pair = |label: &str, r0: &[Vec4u8], r1: &[Vec4u8]| {
+        let tw = r0.len();
+        assert_eq!(r1.len(), tw);
+        // SAFETY: `r0` and `r1` each have `tw` initialized pixels.
+        let got = unsafe { kernel.has_chroma_bleed_2x2_row_pair(r0.as_ptr(), r1.as_ptr(), tw) };
+        // SAFETY: `r0` and `r1` each have `tw` initialized pixels.
+        let exp =
+            unsafe { ScalarKernel.has_chroma_bleed_2x2_row_pair(r0.as_ptr(), r1.as_ptr(), tw) };
+        assert_eq!(
+            got, exp,
+            "[{tier_name}] has_chroma_bleed_2x2_row_pair mismatch on {label} (tw={tw})"
+        );
+    };
+
+    let base = Vec4u8(128, 128, 128, 0xFF);
+    let u_below = Vec4u8(241, 128, 127, 0x11); // u = 340 (< 341), v = -116
+    let u_hit = Vec4u8(242, 128, 129, 0x22); // u = 341 (>= 341), v = -111
+    let v_below = Vec4u8(127, 128, 217, 0x33); // v = 268 (< 269), u = -92
+    let v_hit = Vec4u8(129, 128, 218, 0x44); // v = 269 (>= 269), u = -87
+
+    let widths: &[usize] = if cfg!(miri) {
+        &[0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 18, 33, 69]
+    } else {
+        &[
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15, 16, 17, 18, 24, 31, 32, 33, 48, 63, 64, 65,
+            69, 128, 133, 255, 256,
+        ]
+    };
+
+    for &tw in widths {
+        let mut r0 = vec![base; tw];
+        let mut r1 = vec![base; tw];
+        // Alpha-only extreme variations must never trigger.
+        for x in 0..tw {
+            r0[x].3 = if (x & 1) == 0 { 0x00 } else { 0xFF };
+            r1[x].3 = if (x & 1) == 0 { 0xFF } else { 0x00 };
+        }
+        check_pair("alpha_only", &r0, &r1);
+
+        // Trailing odd pixel outside aligned `2x2` blocks must be ignored.
+        if (tw & 1) == 1 {
+            r0[tw - 1] = Vec4u8(255, 0, 0, 0xFF);
+            r1[tw - 1] = Vec4u8(0, 255, 0, 0xFF);
+            check_pair("odd_tail_ignored", &r0, &r1);
+            r0[tw - 1] = base;
+            r1[tw - 1] = base;
+        }
+
+        // Exact threshold boundaries at start, middle, and final `2x2` block.
+        let w2 = tw & !1;
+        if w2 >= 2 {
+            let positions = [0usize, (w2 / 2) & !1, w2 - 2];
+            for &bx in &positions {
+                for (lbl, px, corner) in [
+                    ("u_below_tl", u_below, 0),
+                    ("u_hit_tr", u_hit, 1),
+                    ("v_below_bl", v_below, 2),
+                    ("v_hit_br", v_hit, 3),
+                ] {
+                    match corner {
+                        0 => r0[bx] = px,
+                        1 => r0[bx + 1] = px,
+                        2 => r1[bx] = px,
+                        _ => r1[bx + 1] = px,
+                    }
+                    check_pair(lbl, &r0, &r1);
+                    r0[bx] = base;
+                    r0[bx + 1] = base;
+                    r1[bx] = base;
+                    r1[bx + 1] = base;
+                }
+            }
+        }
+    }
+
+    // Pseudo-random multi-width fuzzing across all SIMD chunk and tail boundaries.
+    let mut rng = 0xC40A_B1EE_D261_0001u64;
+    let fuzz_widths: &[usize] = if cfg!(miri) {
+        &[2, 5, 9, 17, 35, 69]
+    } else {
+        &[2, 3, 4, 6, 7, 8, 10, 15, 16, 18, 31, 32, 33, 69, 133, 256]
+    };
+    for &tw in fuzz_widths {
+        let mut r0 = Vec::with_capacity(tw);
+        let mut r1 = Vec::with_capacity(tw);
+        for _ in 0..tw {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            // Low-chroma jitter that occasionally spikes near the threshold.
+            let b0 = 100u8.wrapping_add(((rng >> 56) % 60) as u8);
+            let g0 = 110u8.wrapping_add(((rng >> 48) % 60) as u8);
+            let r0c = 105u8.wrapping_add(((rng >> 40) % 60) as u8);
+            let a0 = (rng >> 32) as u8;
+            r0.push(Vec4u8(b0, g0, r0c, a0));
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let b1 = 100u8.wrapping_add(((rng >> 56) % 60) as u8);
+            let g1 = 110u8.wrapping_add(((rng >> 48) % 60) as u8);
+            let r1c = 105u8.wrapping_add(((rng >> 40) % 60) as u8);
+            let a1 = (rng >> 32) as u8;
+            r1.push(Vec4u8(b1, g1, r1c, a1));
+        }
+        check_pair("fuzz_mild", &r0, &r1);
+        if tw >= 2 {
+            // Inject a spike in the last aligned `2x2` block to exercise tail exit.
+            r1[(tw & !1) - 1] = Vec4u8(250, 20, 20, 0xFF);
+            check_pair("fuzz_tail_hit", &r0, &r1);
+        }
+    }
 }
 
 #[inline(always)]
@@ -2672,4 +2792,90 @@ fn test_cross_tier_encode_decode_and_shadow_diff_parity() {
             }
         }
     });
+}
+
+#[test]
+fn test_chroma_bleed_2x2_all_tiers_miri_safe() {
+    struct CheckPair<'a> {
+        r0: &'a [Vec4u8],
+        r1: &'a [Vec4u8],
+    }
+    impl crate::filtering::arch::WithRowKernel for CheckPair<'_> {
+        type Output = bool;
+        fn call<K: RowKernel>(self, kernel: K) -> bool {
+            // SAFETY: `r0` and `r1` have equal length `tw` of initialized pixels.
+            unsafe {
+                kernel.has_chroma_bleed_2x2_row_pair(
+                    self.r0.as_ptr(),
+                    self.r1.as_ptr(),
+                    self.r0.len(),
+                )
+            }
+        }
+    }
+
+    let base = Vec4u8(128, 128, 128, 0xFF);
+    let u_below = Vec4u8(241, 128, 127, 0xFF); // u_rng = 340
+    let u_hit = Vec4u8(242, 128, 129, 0xFF); // u_rng = 341
+    let v_below = Vec4u8(127, 128, 217, 0xFF); // v_rng = 268
+    let v_hit = Vec4u8(129, 128, 218, 0xFF); // v_rng = 269
+    // Anti-correlated red↔cyan edge: `|bg_rng|=80, |rg_rng|=70` but `v_rng=290 >= 269`.
+    let cyan = Vec4u8(180, 128, 80, 0xFF);
+    let red = Vec4u8(100, 128, 150, 0xFF);
+
+    let tiers = arch::Tier::supported_tiers();
+    let widths: &[usize] = if cfg!(miri) {
+        &[1, 2, 7, 17, 69, 133]
+    } else {
+        &[0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 33, 69, 133, 256]
+    };
+    for &tier in &tiers {
+        for &tw in widths {
+            let mut r0 = vec![base; tw];
+            let mut r1 = vec![base; tw];
+            assert!(!tier.dispatch_out_of_line(CheckPair { r0: &r0, r1: &r1 }));
+
+            let w2 = tw & !1;
+            if w2 >= 2 {
+                let last = w2 - 2;
+                r0[last + 1] = u_below;
+                assert!(!tier.dispatch_out_of_line(CheckPair { r0: &r0, r1: &r1 }));
+                r0[last + 1] = u_hit;
+                assert!(tier.dispatch_out_of_line(CheckPair { r0: &r0, r1: &r1 }));
+                r0[last + 1] = base;
+
+                r1[last] = v_below;
+                assert!(!tier.dispatch_out_of_line(CheckPair { r0: &r0, r1: &r1 }));
+                r1[last] = v_hit;
+                assert!(tier.dispatch_out_of_line(CheckPair { r0: &r0, r1: &r1 }));
+                r1[last] = base;
+
+                r0[0] = cyan;
+                r1[1] = red;
+                assert!(tier.dispatch_out_of_line(CheckPair { r0: &r0, r1: &r1 }));
+            }
+        }
+
+        // Strided 2D scan with odd width + odd height (`69x19` inside stride `80`).
+        let stride = 80usize;
+        let tw = 69usize;
+        let th = 19usize;
+        let mut buf = vec![base; stride * th];
+        // Odd bottom row (`ry = 18`) and odd rightmost col (`x = 68`) are outside
+        // `2x2` blocks and must not trigger.
+        buf[18 * stride + 4] = Vec4u8(255, 0, 0, 0xFF);
+        buf[2 * stride + 68] = Vec4u8(0, 0, 255, 0xFF);
+        // SAFETY: `buf` has `stride * th` initialized pixels (`stride >= tw`).
+        assert!(!unsafe {
+            crate::filtering::palette::has_chroma_bleed_2x2_raw(tier, buf.as_ptr(), stride, tw, th)
+        });
+
+        // Placing a threshold hit in the final aligned `2x2` block (`ry=16..18, x=66..68`)
+        // must trigger.
+        buf[17 * stride + 67] = v_hit;
+        // SAFETY: `buf` has `stride * th` initialized pixels (`stride >= tw`).
+        assert!(unsafe {
+            crate::filtering::palette::has_chroma_bleed_2x2_raw(tier, buf.as_ptr(), stride, tw, th)
+        });
+    }
 }

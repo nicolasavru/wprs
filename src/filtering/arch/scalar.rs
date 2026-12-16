@@ -44,6 +44,7 @@ use crate::filtering::palette::decode_palette_1bpp_scalar;
 use crate::filtering::palette::decode_palette_2bpp_scalar;
 use crate::filtering::palette::decode_palette_4bpp_scalar;
 use crate::filtering::palette::decode_palette_8bpp_scalar;
+use crate::filtering::palette::has_chroma_bleed_2x2_row_pair_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
 use crate::filtering::palette::validate_palette_indices_scalar;
@@ -651,6 +652,17 @@ impl PaletteKernel for ScalarKernel {
     unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
         // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
         unsafe { scan_bimodal_row_scalar(row_ptr, tw) }
+    }
+
+    #[inline(always)]
+    unsafe fn has_chroma_bleed_2x2_row_pair(
+        self,
+        r0: *const Vec4u8,
+        r1: *const Vec4u8,
+        tw: usize,
+    ) -> bool {
+        // SAFETY: Caller guarantees `r0` and `r1` are each valid for `tw` reads.
+        unsafe { has_chroma_bleed_2x2_row_pair_scalar(r0, r1, tw) }
     }
 }
 

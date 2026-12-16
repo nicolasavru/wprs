@@ -651,6 +651,21 @@ pub(crate) trait PaletteKernel: Copy {
     /// # Safety
     /// `row_ptr` must be valid for `tw` `Vec4u8` reads (`tw >= 2`).
     unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize);
+
+    /// Returns `true` iff any `2x2`-aligned pixel block across the adjacent
+    /// row pair `r0[..tw & !1]` and `r1[..tw & !1]` exceeds the chroma-bleed
+    /// thresholds (`u = 3*(B-G) - (R-G) >= CHROMA_BLEED_U_THRESH` or
+    /// `v = 3*(R-G) - (B-G) >= CHROMA_BLEED_V_THRESH`), ignoring byte 3
+    /// (alpha / padding).
+    ///
+    /// # Safety
+    /// `r0` and `r1` must each be valid for `tw` `Vec4u8` reads.
+    unsafe fn has_chroma_bleed_2x2_row_pair(
+        self,
+        r0: *const Vec4u8,
+        r1: *const Vec4u8,
+        tw: usize,
+    ) -> bool;
 }
 
 /// Architecture-specific row and column-band SIMD kernels for

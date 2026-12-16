@@ -78,6 +78,7 @@ use std::arch::aarch64::vget_low_u8;
 use std::arch::aarch64::vget_low_u32;
 use std::arch::aarch64::vgetq_lane_u64;
 use std::arch::aarch64::vld1_u8;
+use std::arch::aarch64::vld1q_s16;
 use std::arch::aarch64::vld1q_u8;
 use std::arch::aarch64::vld1q_u16;
 use std::arch::aarch64::vld1q_u32;
@@ -113,6 +114,7 @@ use std::arch::aarch64::vreinterpretq_u8_u32;
 use std::arch::aarch64::vreinterpretq_u16_s16;
 use std::arch::aarch64::vreinterpretq_u16_u8;
 use std::arch::aarch64::vreinterpretq_u32_u8;
+use std::arch::aarch64::vreinterpretq_u32_u16;
 use std::arch::aarch64::vreinterpretq_u32_u64;
 use std::arch::aarch64::vreinterpretq_u64_u32;
 use std::arch::aarch64::vshlq_n_s16;
@@ -142,7 +144,9 @@ use std::arch::aarch64::vtrn2q_u32;
 use std::arch::aarch64::vtrn2q_u64;
 use std::arch::aarch64::vtstq_u8;
 use std::arch::aarch64::vtstq_u32;
+use std::arch::aarch64::vuzp1q_s16;
 use std::arch::aarch64::vuzp1q_u32;
+use std::arch::aarch64::vuzp2q_s16;
 use std::arch::aarch64::vuzp2q_u32;
 use std::arch::aarch64::vzip1q_u8;
 use std::arch::aarch64::vzip1q_u16;
@@ -177,12 +181,15 @@ use crate::filtering::band_reprow::valid_row_mask;
 use crate::filtering::capped_sad_byte;
 use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
 use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
+use crate::filtering::palette::CHROMA_BLEED_U_THRESH;
+use crate::filtering::palette::CHROMA_BLEED_V_THRESH;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
 use crate::filtering::palette::PaletteLut4;
 use crate::filtering::palette::decode_palette_1bpp_scalar;
 use crate::filtering::palette::decode_palette_2bpp_scalar;
 use crate::filtering::palette::decode_palette_4bpp_scalar;
 use crate::filtering::palette::decode_palette_8bpp_scalar;
+use crate::filtering::palette::has_chroma_bleed_2x2_row_pair_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
 use crate::filtering::strip_rans::BANDS;
@@ -1443,6 +1450,73 @@ impl PaletteKernel for Kernel {
             }
 
             (smooth, sharp, runs)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn has_chroma_bleed_2x2_row_pair(
+        self,
+        r0: *const Vec4u8,
+        r1: *const Vec4u8,
+        tw: usize,
+    ) -> bool {
+        let w2 = tw & !1;
+        if w2 < 8 {
+            // SAFETY: Caller guarantees `r0` and `r1` are each valid for `tw >= w2` reads.
+            return unsafe { has_chroma_bleed_2x2_row_pair_scalar(r0, r1, w2) };
+        }
+        // SAFETY: NEON is mandatory on AArch64; `w2 >= 8` guarantees every
+        // 8-pixel (`32 B`) `vld4_u8` load at `x` (`x + 8 <= w2`) or `w2 - 8`
+        // stays strictly inside `[0..w2)`. Because `w2` is even, `w2 - 8` is
+        // even and stays aligned to the `2x2` block grid.
+        unsafe {
+            const TH: [i16; 8] = [
+                CHROMA_BLEED_U_THRESH - 1,
+                CHROMA_BLEED_U_THRESH - 1,
+                CHROMA_BLEED_U_THRESH - 1,
+                CHROMA_BLEED_U_THRESH - 1,
+                CHROMA_BLEED_V_THRESH - 1,
+                CHROMA_BLEED_V_THRESH - 1,
+                CHROMA_BLEED_V_THRESH - 1,
+                CHROMA_BLEED_V_THRESH - 1,
+            ];
+            let vth = vld1q_s16(TH.as_ptr());
+            let check_8px = |p0: *const Vec4u8, p1: *const Vec4u8| -> bool {
+                let s0 = vld4_u8(p0.cast::<u8>());
+                let s1 = vld4_u8(p1.cast::<u8>());
+                let g0 = vreinterpretq_s16_u16(vmovl_u8(s0.1));
+                let bg0 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(s0.0)), g0);
+                let rg0 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(s0.2)), g0);
+                let u0 = vsubq_s16(vaddq_s16(vaddq_s16(bg0, bg0), bg0), rg0);
+                let v0 = vsubq_s16(vaddq_s16(vaddq_s16(rg0, rg0), rg0), bg0);
+
+                let g1 = vreinterpretq_s16_u16(vmovl_u8(s1.1));
+                let bg1 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(s1.0)), g1);
+                let rg1 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(s1.2)), g1);
+                let u1 = vsubq_s16(vaddq_s16(vaddq_s16(bg1, bg1), bg1), rg1);
+                let v1 = vsubq_s16(vaddq_s16(vaddq_s16(rg1, rg1), rg1), bg1);
+
+                let umin = vminq_s16(u0, u1);
+                let umax = vmaxq_s16(u0, u1);
+                let vmin = vminq_s16(v0, v1);
+                let vmax = vmaxq_s16(v0, v1);
+                let bmin = vminq_s16(vuzp1q_s16(umin, vmin), vuzp2q_s16(umin, vmin));
+                let bmax = vmaxq_s16(vuzp1q_s16(umax, vmax), vuzp2q_s16(umax, vmax));
+                let gt = vcgtq_s16(vsubq_s16(bmax, bmin), vth);
+                vmaxvq_u32(vreinterpretq_u32_u16(gt)) != 0
+            };
+
+            let mut x = 0usize;
+            while x + 8 <= w2 {
+                if check_8px(r0.add(x), r1.add(x)) {
+                    return true;
+                }
+                x += 8;
+            }
+            if x < w2 {
+                return check_8px(r0.add(w2 - 8), r1.add(w2 - 8));
+            }
+            false
         }
     }
 }

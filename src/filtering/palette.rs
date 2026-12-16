@@ -27,6 +27,7 @@ use crate::filtering::PaletteKernel;
 use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
+use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::filtering::arch::WithRowKernel;
 use crate::filtering::view::ImagePointer;
 use crate::filtering::view::TileViewMut;
@@ -139,6 +140,16 @@ const BIMODAL_MIN_ROW_EDGE_RUNS: usize = 6;
 /// Minimum rows reaching [`BIMODAL_MIN_ROW_EDGE_RUNS`] required to classify a
 /// `Photo` quadrant as bimodal gradient-backed text.
 const BIMODAL_MIN_TEXT_ROWS: usize = 6;
+
+/// Minimum `2x2` range on `u = 3*(B - G) - (R - G)` (`4*(B - Y_approx)`,
+/// matching `Cb` range `>= 48`) that triggers `4:4:4` promotion in `4:2:0`
+/// Hybrid JPEG mode.
+pub(crate) const CHROMA_BLEED_U_THRESH: i16 = 341;
+
+/// Minimum `2x2` range on `v = 3*(R - G) - (B - G)` (`4*(R - Y_approx)`,
+/// matching `Cr` range `>= 48`) that triggers `4:4:4` promotion in `4:2:0`
+/// Hybrid JPEG mode.
+pub(crate) const CHROMA_BLEED_V_THRESH: i16 = 269;
 
 /// Loads one 4-byte `Vec4u8` pixel at `row_ptr.add(x)` as a little-endian
 /// `u32` (`[b, g, r, a]`) in a single unaligned 32-bit load, preventing LLVM
@@ -297,6 +308,143 @@ pub(super) fn is_bimodal_text_safe(
     rect: TileRect,
 ) -> bool {
     tier.dispatch_out_of_line(IsBimodalTextSafe { img, rect })
+}
+
+/// Portable scalar reference for [`PaletteKernel::has_chroma_bleed_2x2_row_pair`]:
+/// returns `true` iff any aligned `2x2` pixel block in `r0[..tw & !1]` /
+/// `r1[..tw & !1]` has `u = 3*(B-G) - (R-G)` range `>= CHROMA_BLEED_U_THRESH`
+/// or `v = 3*(R-G) - (B-G)` range `>= CHROMA_BLEED_V_THRESH`, ignoring byte 3.
+///
+/// # Safety
+/// `r0` and `r1` must each be valid for `tw` `Vec4u8` reads.
+#[inline(always)]
+pub(crate) unsafe fn has_chroma_bleed_2x2_row_pair_scalar(
+    r0: *const Vec4u8,
+    r1: *const Vec4u8,
+    tw: usize,
+) -> bool {
+    let w2 = tw & !1;
+    let mut x = 0usize;
+    while x < w2 {
+        // SAFETY: `x + 1 < w2 <= tw` and caller guarantees `r0`/`r1` valid for `tw` reads.
+        let p00 = unsafe { load_pixel_le(r0, x) };
+        // SAFETY: `x + 1 < w2 <= tw` and caller guarantees `r0`/`r1` valid for `tw` reads.
+        let p01 = unsafe { load_pixel_le(r0, x + 1) };
+        // SAFETY: `x + 1 < w2 <= tw` and caller guarantees `r0`/`r1` valid for `tw` reads.
+        let p10 = unsafe { load_pixel_le(r1, x) };
+        // SAFETY: `x + 1 < w2 <= tw` and caller guarantees `r0`/`r1` valid for `tw` reads.
+        let p11 = unsafe { load_pixel_le(r1, x + 1) };
+        let mut u_min = i16::MAX;
+        let mut u_max = i16::MIN;
+        let mut v_min = i16::MAX;
+        let mut v_max = i16::MIN;
+        for px in [p00, p01, p10, p11] {
+            let b = i16::from(px as u8);
+            let g = i16::from((px >> 8) as u8);
+            let r = i16::from((px >> 16) as u8);
+            let bg = b - g;
+            let rg = r - g;
+            let u = 3 * bg - rg;
+            let v = 3 * rg - bg;
+            u_min = u_min.min(u);
+            u_max = u_max.max(u);
+            v_min = v_min.min(v);
+            v_max = v_max.max(v);
+        }
+        if (u_max - u_min) >= CHROMA_BLEED_U_THRESH || (v_max - v_min) >= CHROMA_BLEED_V_THRESH {
+            return true;
+        }
+        x += 2;
+    }
+    false
+}
+
+/// Scans a raw strided BGRA/BGRX rectangle for any `2x2` aligned chroma-bleed
+/// edge (`u` range `>= CHROMA_BLEED_U_THRESH` or `v` range `>=
+/// CHROMA_BLEED_V_THRESH`), exiting on the first triggering row pair.
+///
+/// # Safety
+/// `src` must point into a single live allocation such that for every
+/// `ry in 0..th`, `src.add(ry * stride_px)` is valid for `tw` initialized
+/// `Vec4u8` reads (`stride_px >= tw`, no concurrent mutation during the call).
+#[inline(always)]
+pub(crate) unsafe fn has_chroma_bleed_2x2_raw_with<K: PaletteKernel>(
+    kernel: K,
+    src: *const Vec4u8,
+    stride_px: usize,
+    tw: usize,
+    th: usize,
+) -> bool {
+    let h2 = th & !1;
+    if tw < 2 || h2 == 0 {
+        return false;
+    }
+    assert!(stride_px >= tw);
+    let pf_rows = stride_px > tw && stride_px * 4 >= super::prefetch::MIN_PAGE_STRIDE_BYTES;
+    let mut ry = 0usize;
+    while ry < h2 {
+        // SAFETY: `ry + 1 < h2 <= th` and caller guarantees every row `0..th`
+        // at `src.add(row * stride_px)` is valid for `tw` `Vec4u8` reads.
+        let r0 = unsafe { src.add(ry * stride_px) };
+        // SAFETY: `ry + 1 < h2 <= th` by loop condition.
+        let r1 = unsafe { r0.add(stride_px) };
+        if pf_rows && ry + 4 < h2 {
+            // SAFETY: `ry + 4 < h2 <= th`, so rows `ry + 4` and `ry + 5` are
+            // valid for `tw` `Vec4u8` reads (`tw * 4` bytes).
+            unsafe {
+                let pf0 = r0.add(4 * stride_px);
+                super::prefetch::row_t0(pf0.cast::<u8>(), tw * 4);
+                super::prefetch::row_t0(pf0.add(stride_px).cast::<u8>(), tw * 4);
+            }
+        }
+        // SAFETY: `r0` and `r1` are each valid for `tw` `Vec4u8` reads.
+        if unsafe { kernel.has_chroma_bleed_2x2_row_pair(r0, r1, tw) } {
+            return true;
+        }
+        ry += 2;
+    }
+    false
+}
+
+struct HasChromaBleed2x2Raw {
+    src: *const Vec4u8,
+    stride_px: usize,
+    tw: usize,
+    th: usize,
+}
+
+impl UnsafeWithRowKernel for HasChromaBleed2x2Raw {
+    type Output = bool;
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) -> bool {
+        // SAFETY: Caller of `has_chroma_bleed_2x2_raw` upholds
+        // `has_chroma_bleed_2x2_raw_with` preconditions.
+        unsafe { has_chroma_bleed_2x2_raw_with(kernel, self.src, self.stride_px, self.tw, self.th) }
+    }
+}
+
+/// Dispatches [`has_chroma_bleed_2x2_raw_with`] out-of-line on `tier`.
+///
+/// # Safety
+/// Caller must uphold [`has_chroma_bleed_2x2_raw_with`] invariants.
+#[inline]
+pub(super) unsafe fn has_chroma_bleed_2x2_raw(
+    tier: arch::Tier,
+    src: *const Vec4u8,
+    stride_px: usize,
+    tw: usize,
+    th: usize,
+) -> bool {
+    // SAFETY: Caller upholds `has_chroma_bleed_2x2_raw_with` invariants.
+    unsafe {
+        tier.dispatch_unsafe_out_of_line(HasChromaBleed2x2Raw {
+            src,
+            stride_px,
+            tw,
+            th,
+        })
+    }
 }
 
 /// 2-slot Misra-Gries frequency summary maintaining `n0 == 0 <=> c0 == 0`,
