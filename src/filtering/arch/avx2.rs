@@ -129,6 +129,7 @@ use std::arch::x86_64::_mm256_setr_epi32;
 use std::arch::x86_64::_mm256_setr_epi64x;
 use std::arch::x86_64::_mm256_setzero_si256;
 use std::arch::x86_64::_mm256_shuffle_epi8;
+use std::arch::x86_64::_mm256_shuffle_epi32;
 use std::arch::x86_64::_mm256_slli_epi16;
 use std::arch::x86_64::_mm256_slli_epi32;
 use std::arch::x86_64::_mm256_slli_si256;
@@ -182,12 +183,15 @@ use crate::filtering::band_reprow::valid_row_mask;
 use crate::filtering::capped_sad_byte;
 use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
 use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
+use crate::filtering::palette::CHROMA_BLEED_U_THRESH;
+use crate::filtering::palette::CHROMA_BLEED_V_THRESH;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
 use crate::filtering::palette::PaletteLut4;
 use crate::filtering::palette::decode_palette_1bpp_scalar;
 use crate::filtering::palette::decode_palette_2bpp_scalar;
 use crate::filtering::palette::decode_palette_4bpp_scalar;
 use crate::filtering::palette::decode_palette_8bpp_scalar;
+use crate::filtering::palette::has_chroma_bleed_2x2_row_pair_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
 use crate::filtering::phase_a::ActiveRowBandCtx;
@@ -2452,6 +2456,87 @@ unsafe fn scan_bimodal_row_impl(row_ptr: *const Vec4u8, tw: usize) -> (usize, us
 
 #[target_feature(enable = "avx2")]
 #[inline]
+unsafe fn has_chroma_bleed_2x2_row_pair_impl(
+    r0: *const Vec4u8,
+    r1: *const Vec4u8,
+    tw: usize,
+) -> bool {
+    let w2 = tw & !1;
+    if w2 < 8 {
+        // SAFETY: Caller guarantees `r0` and `r1` are each valid for `tw >= w2` reads.
+        return unsafe { has_chroma_bleed_2x2_row_pair_scalar(r0, r1, w2) };
+    }
+    // SAFETY: Caller guarantees AVX2 and `r0`/`r1` valid for `tw >= w2 >= 8`
+    // reads; every 8-pixel (`32 B`) load at `x` (`x + 8 <= w2`) or `w2 - 8`
+    // stays strictly inside `[0..w2)`. Because `w2` is even, `w2 - 8` is even
+    // and stays aligned to the `2x2` block grid.
+    unsafe {
+        let m_br = _mm256_set1_epi32(0x00FF_00FF);
+        let shuf_g = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+            1, -1, 1, -1, 5, -1, 5, -1, 9, -1, 9, -1, 13, -1, 13, -1,
+        ));
+        let shuf_swap16 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+            2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        ));
+        let vth = _mm256_set1_epi32(
+            (i32::from(CHROMA_BLEED_V_THRESH - 1) << 16) | i32::from(CHROMA_BLEED_U_THRESH - 1),
+        );
+        let check_8px = |p0: __m256i, p1: __m256i| -> __m256i {
+            let c0 = _mm256_sub_epi16(_mm256_and_si256(p0, m_br), _mm256_shuffle_epi8(p0, shuf_g));
+            let c1 = _mm256_sub_epi16(_mm256_and_si256(p1, m_br), _mm256_shuffle_epi8(p1, shuf_g));
+            let uv0 = _mm256_sub_epi16(
+                _mm256_add_epi16(_mm256_add_epi16(c0, c0), c0),
+                _mm256_shuffle_epi8(c0, shuf_swap16),
+            );
+            let uv1 = _mm256_sub_epi16(
+                _mm256_add_epi16(_mm256_add_epi16(c1, c1), c1),
+                _mm256_shuffle_epi8(c1, shuf_swap16),
+            );
+            let vmin = _mm256_min_epi16(uv0, uv1);
+            let vmax = _mm256_max_epi16(uv0, uv1);
+            let bmin = _mm256_min_epi16(vmin, _mm256_shuffle_epi32::<0xB1>(vmin));
+            let bmax = _mm256_max_epi16(vmax, _mm256_shuffle_epi32::<0xB1>(vmax));
+            _mm256_cmpgt_epi16(_mm256_sub_epi16(bmax, bmin), vth)
+        };
+
+        let mut x = 0usize;
+        while x + 16 <= w2 {
+            let gt0 = check_8px(
+                _mm256_loadu_si256(r0.add(x).cast::<__m256i>()),
+                _mm256_loadu_si256(r1.add(x).cast::<__m256i>()),
+            );
+            let gt1 = check_8px(
+                _mm256_loadu_si256(r0.add(x + 8).cast::<__m256i>()),
+                _mm256_loadu_si256(r1.add(x + 8).cast::<__m256i>()),
+            );
+            if _mm256_movemask_epi8(_mm256_or_si256(gt0, gt1)) != 0 {
+                return true;
+            }
+            x += 16;
+        }
+        if x + 8 <= w2 {
+            let gt = check_8px(
+                _mm256_loadu_si256(r0.add(x).cast::<__m256i>()),
+                _mm256_loadu_si256(r1.add(x).cast::<__m256i>()),
+            );
+            if _mm256_movemask_epi8(gt) != 0 {
+                return true;
+            }
+            x += 8;
+        }
+        if x < w2 {
+            let gt = check_8px(
+                _mm256_loadu_si256(r0.add(w2 - 8).cast::<__m256i>()),
+                _mm256_loadu_si256(r1.add(w2 - 8).cast::<__m256i>()),
+            );
+            return _mm256_movemask_epi8(gt) != 0;
+        }
+        false
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
 unsafe fn decode_palette_8bpp_row_impl<const STREAM: bool>(
     lut: &[u32; MAX_PALETTE_COLORS],
     packed_row: &[u8],
@@ -2565,6 +2650,17 @@ impl PaletteKernel for Kernel {
     unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
         // SAFETY: `self` witnesses `avx2` support; caller guarantees `row_ptr` is valid for `tw >= 2`.
         unsafe { scan_bimodal_row_impl(row_ptr, tw) }
+    }
+
+    #[inline(always)]
+    unsafe fn has_chroma_bleed_2x2_row_pair(
+        self,
+        r0: *const Vec4u8,
+        r1: *const Vec4u8,
+        tw: usize,
+    ) -> bool {
+        // SAFETY: `self` witnesses `avx2` support; caller guarantees `r0` and `r1` are valid for `tw`.
+        unsafe { has_chroma_bleed_2x2_row_pair_impl(r0, r1, tw) }
     }
 }
 

@@ -50,6 +50,7 @@ use std::arch::x86_64::_mm_packus_epi32;
 use std::arch::x86_64::_mm_set1_epi8;
 use std::arch::x86_64::_mm_set1_epi16;
 use std::arch::x86_64::_mm_set1_epi32;
+use std::arch::x86_64::_mm_setr_epi8;
 use std::arch::x86_64::_mm_setzero_si128;
 use std::arch::x86_64::_mm_shuffle_epi8;
 use std::arch::x86_64::_mm_slli_epi16;
@@ -163,7 +164,9 @@ use std::arch::x86_64::_mm512_maskz_loadu_epi8;
 use std::arch::x86_64::_mm512_maskz_loadu_epi32;
 use std::arch::x86_64::_mm512_maskz_permutexvar_epi8;
 use std::arch::x86_64::_mm512_maskz_sub_epi8;
+use std::arch::x86_64::_mm512_max_epi16;
 use std::arch::x86_64::_mm512_max_epu8;
+use std::arch::x86_64::_mm512_min_epi16;
 use std::arch::x86_64::_mm512_min_epu8;
 use std::arch::x86_64::_mm512_mul_epu32;
 use std::arch::x86_64::_mm512_permutex2var_epi8;
@@ -178,6 +181,7 @@ use std::arch::x86_64::_mm512_set1_epi32;
 use std::arch::x86_64::_mm512_setr_epi64;
 use std::arch::x86_64::_mm512_setzero_si512;
 use std::arch::x86_64::_mm512_shuffle_epi8;
+use std::arch::x86_64::_mm512_shuffle_epi32;
 use std::arch::x86_64::_mm512_slli_epi16;
 use std::arch::x86_64::_mm512_srli_epi16;
 use std::arch::x86_64::_mm512_srli_epi64;
@@ -215,12 +219,15 @@ use crate::filtering::band_reprow::subgreen_fwd_rgb;
 use crate::filtering::band_reprow::valid_row_mask;
 use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
 use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
+use crate::filtering::palette::CHROMA_BLEED_U_THRESH;
+use crate::filtering::palette::CHROMA_BLEED_V_THRESH;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
 use crate::filtering::palette::PaletteLut4;
 use crate::filtering::palette::decode_palette_1bpp_scalar;
 use crate::filtering::palette::decode_palette_2bpp_scalar;
 use crate::filtering::palette::decode_palette_4bpp_scalar;
 use crate::filtering::palette::decode_palette_8bpp_scalar;
+use crate::filtering::palette::has_chroma_bleed_2x2_row_pair_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
 use crate::filtering::phase_a::ActiveRowBandCtx;
@@ -2318,6 +2325,73 @@ unsafe fn scan_bimodal_row_impl(row_ptr: *const Vec4u8, tw: usize) -> (usize, us
 
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
+unsafe fn has_chroma_bleed_2x2_row_pair_impl(
+    r0: *const Vec4u8,
+    r1: *const Vec4u8,
+    tw: usize,
+) -> bool {
+    let w2 = tw & !1;
+    if w2 < 16 {
+        // SAFETY: Caller guarantees `r0` and `r1` are each valid for `tw >= w2` reads.
+        return unsafe { has_chroma_bleed_2x2_row_pair_scalar(r0, r1, w2) };
+    }
+    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI and `r0`/`r1` valid for
+    // `tw >= w2 >= 16` reads; every 16-pixel (`64 B`) load at `x` (`x + 16 <= w2`)
+    // or `w2 - 16` stays strictly inside `[0..w2)`. Because `w2` is even,
+    // `w2 - 16` is even and stays aligned to the `2x2` block grid.
+    unsafe {
+        let m_br = _mm512_set1_epi32(0x00FF_00FF);
+        let shuf_g = _mm512_broadcast_i32x4(_mm_setr_epi8(
+            1, -1, 1, -1, 5, -1, 5, -1, 9, -1, 9, -1, 13, -1, 13, -1,
+        ));
+        let shuf_swap16 = _mm512_broadcast_i32x4(_mm_setr_epi8(
+            2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        ));
+        let vth = _mm512_set1_epi32(
+            (i32::from(CHROMA_BLEED_V_THRESH - 1) << 16) | i32::from(CHROMA_BLEED_U_THRESH - 1),
+        );
+        let check_16px = |p0: __m512i, p1: __m512i| -> u32 {
+            let c0 = _mm512_sub_epi16(_mm512_and_si512(p0, m_br), _mm512_shuffle_epi8(p0, shuf_g));
+            let c1 = _mm512_sub_epi16(_mm512_and_si512(p1, m_br), _mm512_shuffle_epi8(p1, shuf_g));
+            let uv0 = _mm512_sub_epi16(
+                _mm512_add_epi16(_mm512_add_epi16(c0, c0), c0),
+                _mm512_shuffle_epi8(c0, shuf_swap16),
+            );
+            let uv1 = _mm512_sub_epi16(
+                _mm512_add_epi16(_mm512_add_epi16(c1, c1), c1),
+                _mm512_shuffle_epi8(c1, shuf_swap16),
+            );
+            let vmin = _mm512_min_epi16(uv0, uv1);
+            let vmax = _mm512_max_epi16(uv0, uv1);
+            let bmin = _mm512_min_epi16(vmin, _mm512_shuffle_epi32::<0xB1>(vmin));
+            let bmax = _mm512_max_epi16(vmax, _mm512_shuffle_epi32::<0xB1>(vmax));
+            _mm512_cmpgt_epi16_mask(_mm512_sub_epi16(bmax, bmin), vth)
+        };
+
+        let mut x = 0usize;
+        while x + 16 <= w2 {
+            let mask = check_16px(
+                _mm512_loadu_si512(r0.add(x).cast::<__m512i>()),
+                _mm512_loadu_si512(r1.add(x).cast::<__m512i>()),
+            );
+            if mask != 0 {
+                return true;
+            }
+            x += 16;
+        }
+        if x < w2 {
+            let mask = check_16px(
+                _mm512_loadu_si512(r0.add(w2 - 16).cast::<__m512i>()),
+                _mm512_loadu_si512(r1.add(w2 - 16).cast::<__m512i>()),
+            );
+            return mask != 0;
+        }
+        false
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
 unsafe fn decode_palette_8bpp_row_impl<const STREAM: bool>(
     lut: &[u32; MAX_PALETTE_COLORS],
     packed_row: &[u8],
@@ -2446,6 +2520,18 @@ impl PaletteKernel for Kernel {
         // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support;
         // caller guarantees `row_ptr` is valid for `tw >= 2`.
         unsafe { scan_bimodal_row_impl(row_ptr, tw) }
+    }
+
+    #[inline(always)]
+    unsafe fn has_chroma_bleed_2x2_row_pair(
+        self,
+        r0: *const Vec4u8,
+        r1: *const Vec4u8,
+        tw: usize,
+    ) -> bool {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support;
+        // caller guarantees `r0` and `r1` are valid for `tw`.
+        unsafe { has_chroma_bleed_2x2_row_pair_impl(r0, r1, tw) }
     }
 }
 

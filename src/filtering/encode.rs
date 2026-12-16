@@ -1148,6 +1148,20 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
     };
     let (data, const_alpha) = if img_is_owned_shadow {
         let stride_px = img.stride();
+        let effective_subsamp = if subsamp == JpegSubsamp::Sub420 {
+            // SAFETY: `img` points to owned `shadow` memory with `rect` initialized
+            // and exclusively owned by this worker (or globally immutable post-Phase-A),
+            // `x0 + tw <= img.width() <= stride_px` and `y0 + th <= img.height()`.
+            if unsafe {
+                palette::has_chroma_bleed_2x2_raw(tier, img.row_ptr(y0).add(x0), stride_px, tw, th)
+            } {
+                JpegSubsamp::Sub444
+            } else {
+                subsamp
+            }
+        } else {
+            subsamp
+        };
         // SAFETY: `img` points to owned `shadow` memory with `rect` initialized
         // and exclusively owned by this worker (or globally immutable post-Phase-A),
         // `x0 + tw <= img.width() <= stride_px` and `y0 + th <= img.height()`, and
@@ -1162,7 +1176,7 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
                     stride_px * 4,
                     th,
                     quality,
-                    subsamp,
+                    effective_subsamp,
                     optimize_coding,
                     quant_mode,
                 )
@@ -1205,8 +1219,27 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
                 bytemuck::cast_slice_mut(&mut state.jpeg_pixels[ry * tw * 4..(ry + 1) * tw * 4]);
             row_ptr.copy_to_nonoverlapping(dst_row);
         }
+        let effective_subsamp = if subsamp == JpegSubsamp::Sub420 {
+            let jpeg_px: &[Vec4u8] = bytemuck::cast_slice(&state.jpeg_pixels[..n_px * 4]);
+            // SAFETY: `jpeg_px` is a live Rust slice of `tw * th` initialized
+            // `Vec4u8` elements in `state.jpeg_pixels` with contiguous stride `tw`.
+            if unsafe { palette::has_chroma_bleed_2x2_raw(tier, jpeg_px.as_ptr(), tw, tw, th) } {
+                JpegSubsamp::Sub444
+            } else {
+                subsamp
+            }
+        } else {
+            subsamp
+        };
         let data = state
-            .compress_jpeg_from_scratch(tw, th, quality, subsamp, optimize_coding, quant_mode)
+            .compress_jpeg_from_scratch(
+                tw,
+                th,
+                quality,
+                effective_subsamp,
+                optimize_coding,
+                quant_mode,
+            )
             .expect("turbojpeg compression failed for valid tile");
         let const_alpha = if HAS_ALPHA {
             assert!(tw > 0 && th > 0 && n_px <= TILE_PIXELS);

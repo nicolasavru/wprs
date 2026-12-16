@@ -3932,3 +3932,180 @@ fn test_fast_link_lossless_and_hybrid_roundtrip_and_bypasses_strip_rans() {
         assert_eq!(n_decoded, noise[..len]);
     }
 }
+
+/// Extracts the Y-component `(h_samp << 4) | v_samp` byte from a baseline SOF0
+/// marker (`0xFF 0xC0`), returning `0x11` for 4:4:4 and `0x22` for 4:2:0.
+fn jpeg_sof0_y_samp(jpeg: &[u8]) -> u8 {
+    let mut i = 2usize;
+    while i + 4 <= jpeg.len() {
+        assert_eq!(jpeg[i], 0xFF, "expected JPEG marker at offset {i}");
+        let marker = jpeg[i + 1];
+        if marker == 0xC0 {
+            // SOF0 layout: [FF, C0, len_hi, len_lo, prec, h_hi, h_lo, w_hi, w_lo, n_comp, id0, hv0, ...]
+            return jpeg[i + 11];
+        }
+        let seg_len = usize::from(u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]));
+        i += 2 + seg_len;
+    }
+    panic!("SOF0 marker not found in JPEG stream");
+}
+
+#[test]
+fn test_hybrid_420_chroma_bleed_promotes_to_444_and_slashes_max_error() {
+    let tier = arch::Tier::detect();
+    let tw = 64usize;
+    let th = 64usize;
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: tw as u32,
+        h: th as u32,
+    };
+
+    // 1. Saturated red-on-cyan sharp 1px stripes (severe 4:2:0 chroma bleed).
+    let mut bleed_tile = vec![0u8; tw * th * 4];
+    for y in 0..th {
+        for x in 0..tw {
+            let off = (y * tw + x) * 4;
+            let stripe = ((x + y * 3) & 3) == 0;
+            if stripe {
+                bleed_tile[off] = 20;
+                bleed_tile[off + 1] = 30;
+                bleed_tile[off + 2] = 240;
+            } else {
+                bleed_tile[off] = 230;
+                bleed_tile[off + 1] = 200;
+                bleed_tile[off + 2] = 20;
+            }
+            bleed_tile[off + 3] = 0xFF;
+        }
+    }
+
+    // 2. Smooth low-chroma gradient (no chroma bleed -> must remain 4:2:0).
+    let mut smooth_tile = vec![0u8; tw * th * 4];
+    for y in 0..th {
+        for x in 0..tw {
+            let off = (y * tw + x) * 4;
+            let luma = (40 + x * 2 + y) as u8;
+            smooth_tile[off] = luma.saturating_sub(8);
+            smooth_tile[off + 1] = luma;
+            smooth_tile[off + 2] = luma.saturating_add(6);
+            smooth_tile[off + 3] = 0xFF;
+        }
+    }
+
+    let mut comp = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+    let mut decomp = crate::sharding_compression::DecompressorWorkerState::new(0).unwrap();
+
+    for (label, pixels, expected_sof0) in [
+        ("chroma_bleed", &bleed_tile, 0x11u8),
+        ("smooth_low_chroma", &smooth_tile, 0x22u8),
+    ] {
+        let px_vec: &[Vec4u8] = bytemuck::cast_slice(pixels);
+        let out_slot = std::sync::Mutex::new(None);
+        comp.pool.execute(1, |state| {
+            let p = px_vec.as_ptr();
+            // SAFETY: `px_vec` lives for the duration of `execute` and has `tw * th` pixels.
+            let bp = unsafe { BufferPointer::new(&p, px_vec.len()) };
+            let img = ImagePointer::new(bp, tw, th, tw);
+            let LeafPayload::Jpeg { data: owned, .. } = encode_jpeg_leaf::<false>(
+                tier,
+                img,
+                true,
+                rect,
+                85,
+                JpegSubsamp::Sub420,
+                false,
+                false,
+                state,
+            ) else {
+                panic!("expected Jpeg leaf for {label}");
+            };
+            let LeafPayload::Jpeg { data: bounced, .. } = encode_jpeg_leaf::<false>(
+                tier,
+                img,
+                false,
+                rect,
+                85,
+                JpegSubsamp::Sub420,
+                false,
+                false,
+                state,
+            ) else {
+                panic!("expected Jpeg leaf for {label}");
+            };
+            let raw_420 = if expected_sof0 == 0x11 {
+                // SAFETY: `pixels` holds `tw * th * 4` contiguous bytes.
+                unsafe {
+                    state
+                        .compress_jpeg_strided_raw(
+                            pixels.as_ptr(),
+                            tw,
+                            tw * 4,
+                            th,
+                            85,
+                            JpegSubsamp::Sub420,
+                            false,
+                            crate::sharding_compression::JpegQuantMode::ZeroBias,
+                        )
+                        .unwrap()
+                }
+            } else {
+                Vec::new()
+            };
+            *out_slot.lock().unwrap() = Some((owned, bounced, raw_420));
+        });
+        let (d_owned, d_bounced, raw_420) = out_slot.into_inner().unwrap().unwrap();
+        assert_eq!(
+            d_owned, d_bounced,
+            "owned-shadow and bounced wl_shm paths must match for {label}"
+        );
+        assert_eq!(
+            jpeg_sof0_y_samp(&d_owned),
+            expected_sof0,
+            "unexpected SOF0 subsampling for {label}"
+        );
+
+        decomp
+            .decompress_jpeg_to_scratch(&d_owned, 85, tw, th)
+            .unwrap();
+        let max_err_promoted = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(decomp.jpeg_pixels[..tw * th * 4].as_chunks::<4>().0.iter())
+            .flat_map(|(a, b)| {
+                [
+                    a[0].abs_diff(b[0]),
+                    a[1].abs_diff(b[1]),
+                    a[2].abs_diff(b[2]),
+                ]
+            })
+            .max()
+            .unwrap();
+
+        if expected_sof0 == 0x11 {
+            decomp
+                .decompress_jpeg_to_scratch(&raw_420, 85, tw, th)
+                .unwrap();
+            let max_err_420 = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(decomp.jpeg_pixels[..tw * th * 4].as_chunks::<4>().0.iter())
+                .flat_map(|(a, b)| {
+                    [
+                        a[0].abs_diff(b[0]),
+                        a[1].abs_diff(b[1]),
+                        a[2].abs_diff(b[2]),
+                    ]
+                })
+                .max()
+                .unwrap();
+            assert!(
+                max_err_promoted * 2 < max_err_420,
+                "expected 4:4:4 promotion to slash MaxE: promoted={max_err_promoted} vs 420={max_err_420}"
+            );
+        }
+    }
+}
