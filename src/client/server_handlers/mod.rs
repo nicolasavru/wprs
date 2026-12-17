@@ -190,6 +190,7 @@ impl WprsClientState {
             for &surface_id in &surface_ids {
                 self.input.pointer_coalescer.clear_for_surface(surface_id);
             }
+            let mut removed_session_keys = Vec::new();
             for surface_id in surface_ids {
                 if let Some(surface) = remote_client.surfaces.get_mut(&surface_id) {
                     surface.clear_host_alpha_modifier();
@@ -199,9 +200,13 @@ impl WprsClientState {
                     if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
                         toplevel.apply_parent_update(None, None);
                         toplevel.clear_host_dialog();
+                        if let Some(name) = toplevel.remove_host_toplevel_session() {
+                            removed_session_keys.push(name);
+                        }
                     }
                 }
             }
+            self.remove_host_session_toplevel_keys(&removed_session_keys);
             subsurface::detach_all_subsurfaces(&mut remote_client.surfaces);
             let mut popups: Vec<(usize, WlSurfaceId)> = remote_client
                 .surfaces
@@ -241,6 +246,7 @@ impl WprsClientState {
             );
             self.teardown_all_remote_surfaces_ordered();
         }
+        self.ensure_host_session_for_capabilities(caps.remote_host_id);
 
         let can_resume = caps.tile_cache_resumed
             && !self.tile_cache_dirty
@@ -289,6 +295,8 @@ impl WprsClientState {
         let live_children = mem::take(&mut self.preserved_live_children);
         self.record_initial_sync_complete();
         if self.preserved_surfaces.is_empty() {
+            self.reconcile_host_session_after_initial_sync();
+            let _ = self.conn.flush();
             return Ok(());
         }
 
@@ -386,6 +394,7 @@ impl WprsClientState {
         self.remote_display
             .clients
             .retain(|_, client| !client.surfaces.is_empty());
+        self.reconcile_host_session_after_initial_sync();
         let _ = self.conn.flush();
         Ok(())
     }

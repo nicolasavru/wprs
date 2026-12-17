@@ -395,6 +395,7 @@ impl WprsClientState {
         .location(loc!())?;
         subsurface::reorder_subsurfaces(surface_id, &surface_state, surfaces).location(loc!())?;
 
+        let mut registered_session_key = None;
         match &surface_state.role {
             Some(wayland::Role::Cursor(_)) => {},
             Some(wayland::Role::SubSurface(_)) => RemoteSubSurface::apply(
@@ -410,7 +411,8 @@ impl WprsClientState {
             )
             .location(loc!())?,
             Some(wayland::Role::XdgToplevel(_)) => {
-                let _ = RemoteXdgToplevel::apply(
+                let (_, session_key) = RemoteXdgToplevel::apply(
+                    client.id,
                     surface_state,
                     surface_id,
                     desired_toplevel_parent,
@@ -422,11 +424,14 @@ impl WprsClientState {
                     self.globals.toplevel_tag_manager(),
                     self.globals.xdg_dialog_manager(),
                     &self.globals.shm_state,
+                    self.current_server_instance_id,
+                    self.host_session.as_mut(),
                     &self.qh,
                     &self.title_prefix,
                     was_preserved,
                 )
                 .location(loc!())?;
+                registered_session_key = session_key;
             },
             Some(wayland::Role::XdgPopup(_)) => RemoteXdgPopup::apply(
                 surface_state,
@@ -548,6 +553,22 @@ impl WprsClientState {
         if let Some((timer_gen, deadline, now)) = playout_timer_to_arm {
             self.arm_playout_timer(client_id, surface_id, timer_gen, deadline, now);
         }
+        if let Some(session_key) = registered_session_key {
+            self.record_host_session_surface_key(session_key);
+        } else if was_preserved && had_toplevel_role_before {
+            let needs_session_rebind = self.host_session.is_some()
+                && self
+                    .remote_display
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.surfaces.get(&surface_id))
+                    .and_then(|s| s.role.as_ref())
+                    .and_then(Role::as_xdg_toplevel)
+                    .is_some_and(|toplevel| toplevel.host_toplevel_session().is_none());
+            if needs_session_rebind {
+                self.rebind_preserved_toplevel_surface_session(client_id, surface_id);
+            }
+        }
         if let Some(paused) = withheld_transition {
             self.send_surface_paused(surface_id, paused);
         }
@@ -627,6 +648,17 @@ impl WprsClientState {
         self.selection
             .clear_pending_toplevel_drag_attach_for(surface);
         self.clear_toplevel_children_of_surface(surface);
+        let removed_session_key = self
+            .remote_display
+            .clients
+            .get_mut(&surface.client)
+            .and_then(|client| client.surfaces.get_mut(&surface.surface))
+            .and_then(|surface| surface.role.as_mut())
+            .and_then(Role::as_xdg_toplevel_mut)
+            .and_then(RemoteXdgToplevel::remove_host_toplevel_session);
+        if let Some(name) = removed_session_key {
+            self.remove_host_session_toplevel_keys(&[name]);
+        }
         self.object_bimap.remove_by_left(&surface);
         if let Some(client) = self.remote_display.clients.get_mut(&surface.client) {
             subsurface::destroy_surface(surface.surface, &mut client.surfaces);

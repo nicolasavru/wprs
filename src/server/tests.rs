@@ -206,6 +206,7 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
         true,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
 
@@ -299,6 +300,7 @@ fn test_set_compression_mode_and_connect_reset() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
 
@@ -1120,6 +1122,7 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
 
@@ -1602,6 +1605,7 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (conn_id, _rx) = state.serializer.connect_test_client();
@@ -1823,6 +1827,7 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
@@ -1965,6 +1970,7 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (conn_id, _rx) = state.serializer.connect_test_client();
@@ -2346,6 +2352,7 @@ fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (conn_id, _rx) = state.serializer.connect_test_client();
@@ -3237,6 +3244,7 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
 
@@ -3277,6 +3285,7 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (test_cid, test_rx) = test_state.serializer.connect_test_client();
@@ -3418,6 +3427,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     state.session = Some(ClientSession::new(
@@ -3580,6 +3590,7 @@ fn test_server_negotiates_supported_video_codecs_across_reconnects() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
 
@@ -3674,6 +3685,7 @@ fn test_server_emits_systemd_status_on_connect_disconnect_and_stall() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let notifier = SystemdNotifier::try_new(notify_path.as_os_str(), None).unwrap();
@@ -3750,6 +3762,7 @@ fn test_server_instance_id_stable_and_initial_sync_complete_after_deferred_surfa
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let instance_id = state.instance_id();
@@ -3766,6 +3779,7 @@ fn test_server_instance_id_stable_and_initial_sync_complete_after_deferred_surfa
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     assert_ne!(state_other.instance_id(), [0u8; 16]);
@@ -3962,6 +3976,7 @@ fn test_r1_paused_or_locked_deferred_initial_sync_emits_metadata_commit_and_comp
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
 
@@ -4171,6 +4186,7 @@ fn test_r2_initial_sync_deferred_until_output_sync_complete_preserves_mode_lock_
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
 
@@ -4356,6 +4372,7 @@ fn test_r4_session_lock_releases_held_keys_buttons_clears_focus_and_guards_input
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
     let (conn1, _rx1) = state.serializer.connect_test_client();
@@ -4521,6 +4538,7 @@ fn test_r15_end_session_sends_detached_fallback_configures_only_on_genuine_detac
         false,
         Duration::from_millis(16),
         false,
+        None,
     )
     .unwrap();
 
@@ -4629,4 +4647,62 @@ fn test_r15_end_session_sends_detached_fallback_configures_only_on_genuine_detac
         conn,
     ));
     let _ = display.dispatch_clients(&mut state);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_server_remote_host_id_persists_across_restarts_and_capabilities() {
+    use crate::serialization::Capabilities;
+
+    let state_dir = std::env::temp_dir().join(format!(
+        "wprs_remote_host_id_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    let _ = std::fs::remove_dir_all(&state_dir);
+
+    let spawn_and_capture = |dir: &std::path::Path| -> ([u8; 16], [u8; 16], Capabilities) {
+        let mut serializer: Serializer<Request, Event> = Serializer::new_test_server();
+        let (conn_id, rx) = serializer.connect_test_client();
+        let display: Display<WprsServerState> = Display::new().unwrap();
+        let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+        let mut state = WprsServerState::new(
+            display.handle(),
+            event_loop.handle(),
+            serializer,
+            false,
+            Duration::from_millis(16),
+            false,
+            Some(dir.to_path_buf()),
+        )
+        .unwrap();
+        state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
+        let mut caps = None;
+        while let Ok(msg) = rx.try_recv() {
+            if let SendType::Object(Request::Capabilities(c)) = msg {
+                caps = Some(c);
+            }
+        }
+        (
+            state.remote_host_id(),
+            state.instance_id(),
+            caps.expect("Connect must emit Capabilities"),
+        )
+    };
+
+    let (host_id_1, inst_id_1, caps_1) = spawn_and_capture(&state_dir);
+    let (host_id_2, inst_id_2, caps_2) = spawn_and_capture(&state_dir);
+
+    assert_ne!(host_id_1, [0u8; 16]);
+    assert_eq!(host_id_1, host_id_2);
+    assert_ne!(inst_id_1, inst_id_2);
+    assert_eq!(caps_1.remote_host_id, host_id_1);
+    assert_eq!(caps_1.server_instance_id, inst_id_1);
+    assert_eq!(caps_2.remote_host_id, host_id_2);
+    assert_eq!(caps_2.server_instance_id, inst_id_2);
+
+    let _ = std::fs::remove_dir_all(&state_dir);
 }

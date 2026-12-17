@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -178,6 +179,8 @@ use crate::serialization::wayland::normalize_alpha_multiplier;
 use crate::serialization::wayland::normalize_blur_region;
 use crate::sharding_compression::ShardingDecompressor;
 use crate::sharding_compression::default_worker_count;
+use crate::state_dir;
+use crate::state_dir::DebouncedStateWriter;
 use crate::time::BootTime;
 
 mod alpha_modifier;
@@ -209,6 +212,7 @@ mod text_input;
 mod toplevel_tag;
 mod touch;
 pub(crate) mod xdg_dialog;
+mod xdg_session;
 mod xdg_shell;
 mod xdg_toplevel_drag;
 
@@ -280,6 +284,21 @@ use touch::HostTouch;
 use touch::TouchTracker;
 use xdg_dialog::HostXdgDialog;
 use xdg_dialog::HostXdgWmDialog;
+use xdg_session::HostSessionKey;
+pub use xdg_session::HostSessionProtocol;
+use xdg_session::HostSessionProxyRef;
+use xdg_session::HostSessionStore;
+use xdg_session::HostSessionWriteBatch;
+use xdg_session::HostToplevelSessionProxyRef;
+use xdg_session::HostXdgSession;
+use xdg_session::HostXdgSessionManager;
+use xdg_session::HostXdgToplevelSession;
+use xdg_session::HostXdgToplevelSessionData;
+use xdg_session::format_surface_session_key;
+use xdg_session::is_surface_session_key;
+use xdg_session::is_valid_session_string;
+use xdg_session::normalize_desktop_env;
+use xdg_session::unix_epoch_secs_now;
 use xdg_shell::RemoteXdgPopup;
 use xdg_shell::RemoteXdgToplevel;
 use xdg_toplevel_drag::HostDndDragSlot;
@@ -351,6 +370,8 @@ pub struct ClientOptions {
     pub compression_mode: CompressionMode,
     pub tile_cache_l1_bytes: usize,
     pub tile_cache_l2: TileCacheConfig,
+    pub state_dir: Option<PathBuf>,
+    pub desktop_env: String,
 }
 
 impl Default for ClientOptions {
@@ -360,6 +381,8 @@ impl Default for ClientOptions {
             compression_mode: CompressionMode::default(),
             tile_cache_l1_bytes: DEFAULT_TILE_CACHE_L1_BYTES,
             tile_cache_l2: TileCacheConfig::DEFAULT,
+            state_dir: None,
+            desktop_env: String::new(),
         }
     }
 }
@@ -592,6 +615,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) toplevel_icon_manager: Option<HostToplevelIconManager>,
     pub(crate) toplevel_tag_manager: Option<HostToplevelTagManager>,
     pub(crate) xdg_dialog_manager: Option<HostXdgWmDialog>,
+    pub(crate) xdg_session_manager: Option<HostXdgSessionManager>,
     pub(crate) xdg_toplevel_drag_manager: Option<HostXdgToplevelDragManager>,
     pub(crate) xdg_activation: Option<HostXdgActivation>,
     pub(crate) cursor_shape_manager: Option<CursorShapeManager>,
@@ -652,6 +676,7 @@ impl WaylandGlobals {
             toplevel_icon_manager: HostToplevelIconManager::bind(globals, qh),
             toplevel_tag_manager: HostToplevelTagManager::bind(globals, qh),
             xdg_dialog_manager,
+            xdg_session_manager: HostXdgSessionManager::bind(globals, qh),
             xdg_toplevel_drag_manager: HostXdgToplevelDragManager::bind(globals, qh),
             xdg_activation: HostXdgActivation::bind(globals, qh),
             cursor_shape_manager: CursorShapeManager::bind(globals, qh)
@@ -1638,6 +1663,7 @@ fn teardown_non_preserved_surfaces_ordered(
     remote_display: &mut RemoteDisplay,
     object_bimap: &mut ObjectBimap,
     preserved: &HashSet<ClientSurface>,
+    mut host_session: Option<&mut HostXdgSession>,
 ) {
     // Clear `xdg_toplevel.set_parent` on any toplevel being destroyed and on
     // any preserved toplevel whose parent is being destroyed.
@@ -1685,6 +1711,11 @@ fn teardown_non_preserved_surfaces_ordered(
             surface.clear_staged_playout();
             surface.clear_host_background_effect();
             if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
+                if let Some(name) = toplevel.clear_host_toplevel_session()
+                    && let Some(session) = host_session.as_deref_mut()
+                {
+                    session.release_active_name(&name);
+                }
                 toplevel.clear_host_dialog();
             }
         }
@@ -1822,6 +1853,11 @@ pub struct WprsClientState {
     keyboard_shortcuts_inhibit:
         ClientKeyboardShortcutsInhibitState<SctkObjectId, HostKeyboardShortcutsInhibitor>,
     tablet: ClientTabletState,
+    // Declared ahead of `globals` (and also cleared explicitly in `Drop` after
+    // all per-toplevel `xdg_toplevel_session_v1` handles) so
+    // `xdg_session_v1.destroy()` always precedes
+    // `xdg_session_manager_v1.destroy()`.
+    host_session: Option<HostXdgSession>,
     globals: WaylandGlobals,
     input: InputState,
     selection: SelectionState,
@@ -1841,6 +1877,13 @@ pub struct WprsClientState {
     pub(crate) transport_closed: bool,
     pub(crate) last_disconnect_reason: Option<DisconnectReason>,
     pub(crate) transport_driver: Option<ClientTransportDriver>,
+    state_dir: Option<PathBuf>,
+    desktop_env: String,
+    host_session_store: HostSessionStore,
+    host_session_writer: DebouncedStateWriter<HostSessionWriteBatch>,
+    pending_reconcile_after_session_ready: bool,
+    current_remote_host_id: Option<[u8; 16]>,
+    host_session_replaced_count: u64,
     pub(crate) current_server_instance_id: Option<[u8; 16]>,
     pub(crate) preserved_server_instance_id: Option<[u8; 16]>,
     pub(crate) preserved_surfaces: HashSet<ClientSurface>,
@@ -1901,6 +1944,20 @@ impl WprsClientState {
         let decode_pipeline =
             DecodePipeline::new(pool, decompressor, tile_cache).location(loc!())?;
         let initially_connected = serializer.other_end_connected();
+        let desktop_env = normalize_desktop_env(&options.desktop_env);
+        let host_session_store = HostSessionStore::load_from_dir(options.state_dir.as_deref());
+        let host_session_writer_dir = options.state_dir.clone();
+        let host_session_writer = DebouncedStateWriter::new(
+            "wprsc-session-io",
+            state_dir::STATE_WRITE_DEBOUNCE,
+            |dst: &mut HostSessionWriteBatch, src: HostSessionWriteBatch| {
+                dst.extend(src);
+            },
+            move |batch: HostSessionWriteBatch| match host_session_writer_dir.as_deref() {
+                Some(dir) => HostSessionStore::save_merged_entries_to_dir(dir, &batch),
+                None => Ok(()),
+            },
+        );
 
         let mut state = Self {
             qh,
@@ -1911,6 +1968,7 @@ impl WprsClientState {
             idle_notify: ClientIdleNotifyState::new(),
             keyboard_shortcuts_inhibit: ClientKeyboardShortcutsInhibitState::new(),
             tablet: ClientTabletState::new(),
+            host_session: None,
             globals,
             input: InputState::new(),
             selection: SelectionState::new(),
@@ -1931,6 +1989,13 @@ impl WprsClientState {
             transport_closed: !initially_connected,
             last_disconnect_reason: None,
             transport_driver: None,
+            state_dir: options.state_dir,
+            desktop_env,
+            host_session_store,
+            host_session_writer,
+            pending_reconcile_after_session_ready: false,
+            current_remote_host_id: None,
+            host_session_replaced_count: 0,
             current_server_instance_id: None,
             preserved_server_instance_id: None,
             preserved_surfaces: HashSet::new(),
@@ -2073,6 +2138,7 @@ impl WprsClientState {
         self.clear_all_host_alpha_modifiers();
         self.clear_all_host_tearing_controls();
         self.clear_all_host_background_effects();
+        self.clear_all_host_xdg_toplevel_sessions();
         self.clear_all_host_xdg_dialogs();
         clear_remote_display_ordered(&mut self.remote_display, &mut self.object_bimap);
         let _ = self.conn.flush();
@@ -4070,6 +4136,387 @@ impl WprsClientState {
         self.globals.xdg_toplevel_drag_manager = None;
     }
 
+    pub fn has_xdg_session_manager(&self) -> bool {
+        self.globals.xdg_session_manager.is_some()
+    }
+
+    pub fn host_session_manager_protocol(&self) -> Option<HostSessionProtocol> {
+        self.globals
+            .xdg_session_manager
+            .as_ref()
+            .map(HostXdgSessionManager::protocol)
+    }
+
+    pub fn has_active_host_session(&self) -> bool {
+        self.host_session.is_some()
+    }
+
+    pub fn host_session_protocol(&self) -> Option<HostSessionProtocol> {
+        self.host_session.as_ref().map(HostXdgSession::protocol)
+    }
+
+    pub fn host_session_id(&self) -> Option<&str> {
+        self.host_session
+            .as_ref()
+            .and_then(HostXdgSession::session_id)
+    }
+
+    pub fn host_session_replaced_count(&self) -> u64 {
+        self.host_session_replaced_count
+    }
+
+    pub fn flush_host_session_store(&mut self) {
+        self.host_session_writer.flush_now();
+    }
+
+    pub fn restored_toplevel_count(&self) -> usize {
+        self.remote_display
+            .clients
+            .values()
+            .flat_map(|client| client.surfaces.values())
+            .filter(|surface| {
+                matches!(
+                    &surface.role,
+                    Some(Role::XdgToplevel(toplevel)) if toplevel.session_restored
+                )
+            })
+            .count()
+    }
+
+    fn on_host_session_save_timer(&mut self, timer_gen: u64) {
+        self.host_session_writer.on_debounce_timer(timer_gen);
+    }
+
+    fn schedule_host_session_save(&mut self, key: &HostSessionKey, now_epoch_secs: u64) {
+        if self.state_dir.is_none() {
+            return;
+        }
+        let Some(entry) = self.host_session_store.get(key).cloned() else {
+            return;
+        };
+        let mut batch = HostSessionWriteBatch::new();
+        batch.insert(key.clone(), (entry, now_epoch_secs));
+        self.host_session_writer
+            .schedule(&self.lh, batch, Self::on_host_session_save_timer);
+    }
+
+    fn clear_all_host_xdg_toplevel_sessions(&mut self) {
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role
+                    && let Some(name) = toplevel.clear_host_toplevel_session()
+                    && let Some(session) = self.host_session.as_mut()
+                {
+                    session.release_active_name(&name);
+                }
+            }
+        }
+    }
+
+    fn close_host_session(&mut self) {
+        self.pending_reconcile_after_session_ready = false;
+        self.clear_all_host_xdg_toplevel_sessions();
+        self.host_session = None;
+        let _ = self.conn.flush();
+    }
+
+    pub(crate) fn ensure_host_session_for_capabilities(&mut self, remote_host_id: [u8; 16]) {
+        self.current_remote_host_id = (remote_host_id != [0u8; 16]).then_some(remote_host_id);
+        let Some(remote_host_id) = self.current_remote_host_id else {
+            if self.host_session.is_some() {
+                self.close_host_session();
+            }
+            return;
+        };
+        let key = HostSessionKey::new(remote_host_id, &self.desktop_env);
+        if self
+            .host_session
+            .as_ref()
+            .is_some_and(|session| session.key() == &key)
+        {
+            return;
+        }
+        if self.host_session.is_some() {
+            self.close_host_session();
+        }
+        let Some(manager) = self.globals.xdg_session_manager.as_ref() else {
+            return;
+        };
+        self.pending_reconcile_after_session_ready = false;
+        let persisted_session_id = self.host_session_store.session_id(&key).map(str::to_owned);
+        self.host_session = Some(manager.open_session(key, persisted_session_id, &self.qh));
+        let _ = self.conn.flush();
+    }
+
+    pub(crate) fn on_host_session_created(
+        &mut self,
+        proxy: HostSessionProxyRef<'_>,
+        session_id: String,
+    ) {
+        if !is_valid_session_string(&session_id) {
+            warn!("Ignoring invalid empty or oversized host session_id.");
+            return;
+        }
+        let Some(session) = self
+            .host_session
+            .as_mut()
+            .filter(|session| session.matches_proxy(proxy))
+        else {
+            return;
+        };
+        if !session.on_created(session_id.clone()) {
+            debug!("Ignoring duplicate created event on active host session.");
+            return;
+        }
+        let key = session.key().clone();
+        let active_surf_keys = session.active_surface_keys();
+        let now = unix_epoch_secs_now();
+        self.host_session_store
+            .record_created(key.clone(), session_id, active_surf_keys, now);
+        self.schedule_host_session_save(&key, now);
+        if self.pending_reconcile_after_session_ready {
+            self.reconcile_host_session_after_initial_sync();
+        }
+    }
+
+    pub(crate) fn on_host_session_restored(&mut self, proxy: HostSessionProxyRef<'_>) {
+        let Some(session) = self
+            .host_session
+            .as_mut()
+            .filter(|session| session.matches_proxy(proxy))
+        else {
+            return;
+        };
+        if !session.on_restored() {
+            debug!("Ignoring duplicate restored event on active host session.");
+            return;
+        }
+        let Some(session_id) = session.session_id().map(str::to_owned) else {
+            warn!("Host session emitted restored without a session_id.");
+            return;
+        };
+        let key = session.key().clone();
+        let active_surf_keys = session.active_surface_keys();
+        let now = unix_epoch_secs_now();
+        self.host_session_store
+            .record_restored(&key, &session_id, &active_surf_keys, now);
+        self.schedule_host_session_save(&key, now);
+        if self.pending_reconcile_after_session_ready {
+            self.reconcile_host_session_after_initial_sync();
+        }
+    }
+
+    pub(crate) fn on_host_session_replaced(&mut self, proxy: HostSessionProxyRef<'_>) {
+        if !self
+            .host_session
+            .as_ref()
+            .is_some_and(|session| session.matches_proxy(proxy))
+        {
+            return;
+        }
+        self.host_session_replaced_count = self.host_session_replaced_count.saturating_add(1);
+        info!("Host session was replaced by another client; closing inert session handles.");
+        self.close_host_session();
+    }
+
+    pub(crate) fn on_host_toplevel_session_restored(
+        &mut self,
+        proxy: HostToplevelSessionProxyRef<'_>,
+        data: HostXdgToplevelSessionData,
+    ) {
+        let Some(toplevel) = self
+            .remote_display
+            .clients
+            .get_mut(&data.client_id)
+            .and_then(|client| client.surfaces.get_mut(&data.surface_id))
+            .and_then(|surface| surface.role.as_mut())
+            .and_then(Role::as_xdg_toplevel_mut)
+        else {
+            return;
+        };
+        if toplevel
+            .host_toplevel_session()
+            .is_some_and(|session| session.matches_proxy(proxy))
+        {
+            toplevel.session_restored = true;
+        }
+    }
+
+    pub(crate) fn rebind_preserved_toplevel_surface_session(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    ) {
+        let Some(inst_id) = self.current_server_instance_id else {
+            return;
+        };
+        let Some(session) = self.host_session.as_mut() else {
+            return;
+        };
+        let Some(toplevel) = self
+            .remote_display
+            .clients
+            .get_mut(&client_id)
+            .and_then(|client| client.surfaces.get_mut(&surface_id))
+            .and_then(|surface| surface.role.as_mut())
+            .and_then(Role::as_xdg_toplevel_mut)
+        else {
+            return;
+        };
+        if toplevel.host_toplevel_session().is_some() {
+            return;
+        }
+        let key = format_surface_session_key(inst_id, surface_id);
+        let udata = HostXdgToplevelSessionData {
+            client_id,
+            surface_id,
+        };
+        // Already-configured/mapped host toplevels must bind via `add_toplevel`
+        // (`restore_toplevel` raises `already_mapped` after initial commit).
+        let ts = if toplevel.configured {
+            session.add_toplevel(
+                toplevel.local_window.xdg_toplevel(),
+                key.clone(),
+                udata,
+                &self.qh,
+            )
+        } else {
+            session.restore_toplevel(
+                toplevel.local_window.xdg_toplevel(),
+                key.clone(),
+                udata,
+                &self.qh,
+            )
+        };
+        if let Some(ts) = ts {
+            toplevel.set_host_toplevel_session(ts);
+            self.record_host_session_surface_key(key);
+            let _ = self.conn.flush();
+        }
+    }
+
+    pub(crate) fn record_host_session_surface_key(&mut self, surf_key: String) {
+        let Some(key) = self
+            .host_session
+            .as_ref()
+            .map(|session| session.key().clone())
+        else {
+            return;
+        };
+        let now = unix_epoch_secs_now();
+        if self
+            .host_session_store
+            .insert_tracked_surface_key(&key, surf_key, now)
+        {
+            self.schedule_host_session_save(&key, now);
+        }
+    }
+
+    pub(crate) fn remove_host_session_toplevel_keys(&mut self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let Some(session) = self.host_session.as_mut() else {
+            return;
+        };
+        let key = session.key().clone();
+        let mut store_modified = false;
+        for name in names {
+            session.remove_toplevel(name);
+            if self
+                .host_session_store
+                .remove_tracked_surface_key(&key, name)
+            {
+                store_modified = true;
+            }
+        }
+        if store_modified {
+            self.schedule_host_session_save(&key, unix_epoch_secs_now());
+        }
+        let _ = self.conn.flush();
+    }
+
+    pub(crate) fn reconcile_host_session_after_initial_sync(&mut self) {
+        let Some(session) = self.host_session.as_ref() else {
+            self.pending_reconcile_after_session_ready = false;
+            return;
+        };
+        if session.is_pending() {
+            self.pending_reconcile_after_session_ready = true;
+            return;
+        }
+        self.pending_reconcile_after_session_ready = false;
+        let key = session.key().clone();
+        let live_surf_keys: HashSet<String> = self
+            .remote_display
+            .clients
+            .values()
+            .flat_map(|client| client.surfaces.values())
+            .filter_map(|surface| match &surface.role {
+                Some(Role::XdgToplevel(toplevel)) => toplevel
+                    .host_toplevel_session()
+                    .map(HostXdgToplevelSession::name)
+                    .filter(|name| is_surface_session_key(name))
+                    .map(str::to_owned),
+                _ => None,
+            })
+            .collect();
+        let now = unix_epoch_secs_now();
+        let (stale, modified) =
+            self.host_session_store
+                .reconcile_surface_keys(&key, &live_surf_keys, now);
+        if !stale.is_empty()
+            && let Some(session) = self.host_session.as_mut()
+        {
+            for name in &stale {
+                session.remove_toplevel(name);
+            }
+            let _ = self.conn.flush();
+        }
+        if modified {
+            self.schedule_host_session_save(&key, now);
+        }
+    }
+
+    #[instrument(skip(self, qh), level = "debug")]
+    pub(crate) fn on_xdg_session_manager_global_added(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        name: u32,
+        protocol: HostSessionProtocol,
+    ) {
+        if let Some(existing) = self.globals.xdg_session_manager.as_ref()
+            && (existing.protocol() == HostSessionProtocol::Xdg
+                || protocol == HostSessionProtocol::Xx
+                || self.host_session.is_some())
+        {
+            return;
+        }
+        let Some(manager) =
+            HostXdgSessionManager::bind_runtime(&self.globals.registry_state, qh, name, protocol)
+        else {
+            return;
+        };
+        self.globals.xdg_session_manager = Some(manager);
+        if let Some(remote_host_id) = self.current_remote_host_id {
+            self.ensure_host_session_for_capabilities(remote_host_id);
+        }
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(crate) fn on_xdg_session_manager_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .xdg_session_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        self.close_host_session();
+        self.globals.xdg_session_manager = None;
+    }
+
     fn reset_all_host_text_inputs_for_disconnect(&mut self) {
         for seat_obj in &mut self.input.seat_objects {
             if let Some(host_ti) = seat_obj.text_input.as_mut() {
@@ -4227,6 +4674,7 @@ impl WprsClientState {
             .current_server_instance_id
             .or(self.preserved_server_instance_id);
         self.current_server_instance_id = None;
+        self.current_remote_host_id = None;
         let preserve_windows =
             should_preserve_windows_on_disconnect(auto_reconnect, &reason, preserve_instance_id);
 
@@ -4288,11 +4736,15 @@ impl WprsClientState {
 
         if preserved.is_empty() {
             self.teardown_all_remote_surfaces_ordered();
+            if !should_retry_disconnect(auto_reconnect, &reason) && self.host_session.is_some() {
+                self.close_host_session();
+            }
         } else {
             teardown_non_preserved_surfaces_ordered(
                 &mut self.remote_display,
                 &mut self.object_bimap,
                 &preserved,
+                self.host_session.as_mut(),
             );
             self.input.retain_host_focus_in(&preserved);
 
@@ -4362,12 +4814,16 @@ impl Drop for WprsClientState {
         self.clear_all_host_keyboard_shortcuts_inhibitors();
         self.clear_all_host_tablet_seats();
         // Destroy host `wp_alpha_modifier_surface_v1`,
-        // `ext_background_effect_surface_v1`, and `xdg_dialog_v1` proxies
-        // strictly before `globals` destroys manager globals and before
-        // `remote_display` destroys host `xdg_toplevel`s and `wl_surface`s.
+        // `ext_background_effect_surface_v1`, `xdg_toplevel_session_v1`,
+        // `xdg_session_v1`, and `xdg_dialog_v1` proxies strictly before
+        // `globals` destroys manager globals and before `remote_display`
+        // destroys host `xdg_toplevel`s and `wl_surface`s.
         self.clear_all_host_alpha_modifiers();
         self.clear_all_host_tearing_controls();
         self.clear_all_host_background_effects();
+        self.host_session_writer.flush_now();
+        self.clear_all_host_xdg_toplevel_sessions();
+        self.host_session = None;
         self.clear_all_host_xdg_dialogs();
         // Tear down any active host drag source and `xdg_toplevel_drag_v1`
         // strictly before `globals` (`xdg_toplevel_drag_manager_v1.destroy()`),
