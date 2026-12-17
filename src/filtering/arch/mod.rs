@@ -616,6 +616,7 @@ macro_rules! impl_finish_active_row_band_aes {
                 dirty_slots: &ctx.dirty_slots[start_qx..],
                 slot_scans: ctx.slot_scans,
                 cache_non_empty: ctx.cache_non_empty,
+                thin_hshift: None,
             };
             // SAFETY: Shifted `rem_ctx` covers `[x_start, ctx.src.width()) x [ctx.y0, ctx.y1)`
             // exclusively owned by this worker.
@@ -680,6 +681,9 @@ macro_rules! impl_finish_active_row_band_aes {
             let (full_meta_lo, full_meta_hi) = leaf_meta(SUBTILE_W as u32, ch as u32);
             let full_data_bits = (32u64 + (SUBTILE_W as u64 * 4) * (ch as u64)) * 8;
             let mut mismatches = 0usize;
+            let mut thin_probed = false;
+            let mut prefetched_qx = usize::MAX;
+            let mut prefetched_hash = [0u8; 16];
 
             // Screen one `<= 128x128` quadrant at a time (`64 KiB` L2-hot working
             // set, 8 `AEGIS-128L` state XMMs + `alpha_mask` with zero XMM spills
@@ -689,7 +693,9 @@ macro_rules! impl_finish_active_row_band_aes {
             for qx in 0..n_qx {
                 let x0 = qx * SUBTILE_W;
                 let cw = (width - x0).min(SUBTILE_W);
-                let q_hash = if cw == SUBTILE_W {
+                let q_hash = if qx == prefetched_qx {
+                    prefetched_hash
+                } else if cw == SUBTILE_W {
                     let mut s = x86_aes::init_state(key, full_meta_lo, full_meta_hi);
                     // SAFETY: Validated `last_end <= ctx.data.len()` above.
                     let mut row_ptr = unsafe { src_base.add(y0 * stride + x0 * 4) };
@@ -731,6 +737,26 @@ macro_rules! impl_finish_active_row_band_aes {
                 };
 
                 if q_hash != prev_hashes[qx] {
+                    if !thin_probed && ctx.thin_hshift.is_some() && qx + 1 < n_qx {
+                        thin_probed = true;
+                        // SAFETY: Rows `[y0, y1)` and `prev_hashes` are exclusively owned,
+                        // and `qx + 1 < n_qx`.
+                        if unsafe {
+                            crate::filtering::phase_a::probe_thin_hshift_on_first_mismatch::<
+                                HAS_ALPHA,
+                            >(
+                                ctx,
+                                scans,
+                                qx,
+                                prev_hashes,
+                                &mut prefetched_qx,
+                                &mut prefetched_hash,
+                            )
+                        } && q_hash == prev_hashes[qx]
+                        {
+                            continue;
+                        }
+                    }
                     // SAFETY: Quadrant `qx` over `[y0, y1)` is exclusively owned.
                     let dirty = unsafe {
                         diff_and_update_single_quad_impl::<HAS_ALPHA>(
@@ -844,6 +870,9 @@ macro_rules! impl_finish_active_row_band_vaes {
             let (full_meta_lo, full_meta_hi) = leaf_meta(SUBTILE_W as u32, ch as u32);
             let full_data_bits = (64u64 + (SUBTILE_W as u64 * 4) * (ch as u64)) * 8;
             let mut mismatches = 0usize;
+            let mut thin_probed = false;
+            let mut prefetched_qx = usize::MAX;
+            let mut prefetched_hash = [0u8; 16];
 
             // Screen one `<= 128x128` quadrant at a time using 256-bit VAES
             // `AEGIS-128X2` (`8` × `64 B` steps per `512 B` row, 8 state YMMs +
@@ -852,7 +881,9 @@ macro_rules! impl_finish_active_row_band_vaes {
             for qx in 0..n_qx {
                 let x0 = qx * SUBTILE_W;
                 let cw = (width - x0).min(SUBTILE_W);
-                let q_hash = if cw == SUBTILE_W {
+                let q_hash = if qx == prefetched_qx {
+                    prefetched_hash
+                } else if cw == SUBTILE_W {
                     let mut s = x86_vaes256::init_state(key, full_meta_lo, full_meta_hi);
                     // SAFETY: Validated `last_end <= ctx.data.len()` above.
                     let mut row_ptr = unsafe { src_base.add(y0 * stride + x0 * 4) };
@@ -886,6 +917,26 @@ macro_rules! impl_finish_active_row_band_vaes {
                 };
 
                 if q_hash != prev_hashes[qx] {
+                    if !thin_probed && ctx.thin_hshift.is_some() && qx + 1 < n_qx {
+                        thin_probed = true;
+                        // SAFETY: Rows `[y0, y1)` and `prev_hashes` are exclusively owned,
+                        // and `qx + 1 < n_qx`.
+                        if unsafe {
+                            crate::filtering::phase_a::probe_thin_hshift_on_first_mismatch::<
+                                HAS_ALPHA,
+                            >(
+                                ctx,
+                                scans,
+                                qx,
+                                prev_hashes,
+                                &mut prefetched_qx,
+                                &mut prefetched_hash,
+                            )
+                        } && q_hash == prev_hashes[qx]
+                        {
+                            continue;
+                        }
+                    }
                     // SAFETY: Quadrant `qx` over `[y0, y1)` is exclusively owned.
                     let dirty = unsafe {
                         diff_and_update_single_quad_impl::<HAS_ALPHA>(

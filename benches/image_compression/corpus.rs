@@ -1047,3 +1047,104 @@ pub fn paint_typed_glyph_step(
         [0xF0, 0xF0, 0xF0],
     );
 }
+
+/// Applies one mid-line typing step (insert for `dx > 0`, backspace/delete for
+/// `dx < 0`) to a clean un-careted `line_buf` backing `[line_y, line_y + line_h)`
+/// of `frame`, copies the updated line into `frame`, draws the advancing I-beam
+/// caret, and updates the bottom status-bar column digit.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_midline_typing_step(
+    frame: &mut [u8],
+    line_buf: &mut [u8],
+    w: usize,
+    h: usize,
+    cursor_x: usize,
+    line_x1: usize,
+    line_y: usize,
+    line_h: usize,
+    dx: isize,
+    step: usize,
+) {
+    let stride = w * 4;
+    let shift = dx.unsigned_abs();
+    assert!(line_x1 <= w && line_y + line_h <= h && cursor_x + shift < line_x1);
+    let bg_off = (line_x1 - 1) * 4;
+    let bg = [
+        line_buf[bg_off],
+        line_buf[bg_off + 1],
+        line_buf[bg_off + 2],
+        0xFF,
+    ];
+    let bg_luma = (u16::from(bg[0]) + u16::from(bg[1]) * 2 + u16::from(bg[2])) / 4;
+    let fg = if bg_luma < 128 {
+        [0xE4, 0xE0, 0xD8]
+    } else {
+        [0x28, 0x26, 0x24]
+    };
+
+    let new_caret_x = if dx > 0 {
+        let copy_w = line_x1 - cursor_x - shift;
+        for ry in 0..line_h {
+            let row = ry * stride;
+            let src = row + cursor_x * 4;
+            line_buf.copy_within(src..src + copy_w * 4, row + (cursor_x + shift) * 4);
+            for rx in 0..shift {
+                let off = row + (cursor_x + rx) * 4;
+                line_buf[off..off + 4].copy_from_slice(&bg);
+            }
+        }
+        paint_glyph_10x14(
+            line_buf,
+            stride,
+            w,
+            line_h,
+            cursor_x,
+            2,
+            0x5000 + (step as u64) * 19,
+            fg,
+        );
+        cursor_x + shift
+    } else {
+        let dst_x = cursor_x.saturating_sub(shift);
+        let copy_w = line_x1 - cursor_x;
+        for ry in 0..line_h {
+            let row = ry * stride;
+            let src = row + cursor_x * 4;
+            line_buf.copy_within(src..src + copy_w * 4, row + dst_x * 4);
+            for rx in (dst_x + copy_w)..line_x1 {
+                let off = row + rx * 4;
+                line_buf[off..off + 4].copy_from_slice(&bg);
+            }
+        }
+        dst_x
+    };
+
+    for ry in 0..line_h {
+        let src_row = ry * stride;
+        let dst_row = (line_y + ry) * stride;
+        frame[dst_row..dst_row + stride].copy_from_slice(&line_buf[src_row..src_row + stride]);
+        for x in new_caret_x..(new_caret_x + 2).min(w) {
+            let off = dst_row + x * 4;
+            frame[off..off + 4].copy_from_slice(&[0xF8, 0xE8, 0x80, 0xFF]);
+        }
+    }
+
+    let status_y = h.saturating_sub(20);
+    for y in status_y..(status_y + 16).min(h) {
+        let row_off = y * stride;
+        for x in 320..344usize.min(w) {
+            let off = row_off + x * 4;
+            frame[off..off + 4].copy_from_slice(&[0x6A, 0x3D, 0x20, 0xFF]);
+        }
+    }
+    paint_glyph_10x14(
+        frame,
+        stride,
+        w,
+        h,
+        322,
+        status_y,
+        0x4800 + step as u64,
+        [0xF0, 0xF0, 0xF0],
+    );
+}

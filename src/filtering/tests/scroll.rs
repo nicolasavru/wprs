@@ -1230,3 +1230,617 @@ fn test_scroll_parallel_blit_cross_tier_parity() {
         }
     }
 }
+
+/// Applies a mid-line horizontal text shift (`dx > 0` insert, `dx < 0` delete)
+/// on rows `[line_y, line_y + line_h)` over columns `[cursor_x, line_x1)` and
+/// paints a distinct newly-typed glyph column at `cursor_x` (on insert) or
+/// clears the vacated right column (on delete).
+fn apply_midline_shift(
+    prev: &[u8],
+    stride: usize,
+    cursor_x: usize,
+    line_x1: usize,
+    line_y: usize,
+    line_h: usize,
+    dx: isize,
+    step: usize,
+    has_alpha: bool,
+) -> Vec<u8> {
+    let mut curr = prev.to_vec();
+    let shift = dx.unsigned_abs();
+    assert!(line_x1 > cursor_x + shift);
+    let copy_w = line_x1 - cursor_x - shift;
+    let bg = [0x24u8, 0x1F, 0x1D, if has_alpha { 0xF0 } else { 0xFF }];
+    let fg = [
+        0xE4u8.wrapping_sub((step as u8) * 17),
+        0xD0u8.wrapping_add((step as u8) * 9),
+        0x90u8,
+        if has_alpha { 0xE8 } else { 0xFF },
+    ];
+    for ry in 0..line_h {
+        let row = (line_y + ry) * stride;
+        if dx > 0 {
+            let src_start = row + cursor_x * 4;
+            let dst_start = row + (cursor_x + shift) * 4;
+            curr.copy_within(src_start..src_start + copy_w * 4, dst_start);
+            for rx in 0..shift {
+                let off = row + (cursor_x + rx) * 4;
+                let ink = ((rx + ry + step) & 3) == 1 && ry >= 2 && ry + 2 < line_h;
+                curr[off..off + 4].copy_from_slice(if ink { &fg } else { &bg });
+            }
+        } else {
+            let src_start = row + (cursor_x + shift) * 4;
+            let dst_start = row + cursor_x * 4;
+            curr.copy_within(src_start..src_start + copy_w * 4, dst_start);
+            for rx in 0..shift {
+                let off = row + (line_x1 - shift + rx) * 4;
+                curr[off..off + 4].copy_from_slice(&bg);
+            }
+        }
+    }
+    curr
+}
+
+#[test]
+fn test_thin_hshift_intraline_copy_rect_roundtrip_and_false_positives_miri_safe() {
+    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::Ordering;
+
+    use crate::filtering::phase_a::PhaseAQuadHashes;
+    use crate::filtering::phase_a::PhaseASchedule;
+    use crate::filtering::phase_a::ScanSubBand;
+    use crate::filtering::phase_a::ShadowQuadHashes;
+    use crate::filtering::phase_a::SlotDirty;
+    use crate::filtering::phase_a::ThinHShiftCollector;
+    use crate::filtering::phase_a::WorkBucket;
+    use crate::filtering::phase_a::diff_and_update_worker;
+    use crate::filtering::tile_cache::SlotScans;
+    use crate::filtering::tile_hash;
+    use crate::filtering::view::DisjointImageMut;
+    use crate::filtering::view::ImagePointer;
+    use crate::serialization::framing::MAX_COPY_RECTS;
+    use crate::serialization::framing::SUBTILE_W;
+    use crate::serialization::framing::TileRect;
+    use crate::vec4u8::Vec4u8;
+
+    // Compact odd-tail geometry under Miri (`< 30s` even on `a64` Tree Borrows)
+    // exercising padded stride (`stride > w * 4`), 2 horizontal quadrants
+    // (`181 = 128 + 53`, covering AVX-512 16-px lanes + 5-px masked tail), both
+    // `Xrgb8888` and `Argb8888`, thin partial bands, screened Phase-A worker
+    // execution across supported SIMD tiers, and zero false positives on
+    // non-shifting line highlights.
+    let (w, h, line_y, line_h, cursor_x, line_x1) = if cfg!(miri) {
+        (181usize, 6usize, 1usize, 4usize, 12usize, 176usize)
+    } else {
+        (1024usize, 320usize, 8usize, 18usize, 40usize, 1004usize)
+    };
+    let stride = w * 4 + 12;
+    let stride_px = stride / 4;
+    let byte_len = h * stride;
+
+    for format in [BufferFormat::Xrgb8888, BufferFormat::Argb8888] {
+        let has_alpha = format == BufferFormat::Argb8888;
+        let meta = BufferMetadata {
+            width: w as i32,
+            height: h as i32,
+            stride: stride as i32,
+            format,
+        };
+        let doc = make_textured_doc(w, h, 0x2205_0001 ^ u64::from(has_alpha), has_alpha);
+        let mut base = vec![0u8; byte_len];
+        for y in 0..h {
+            base[y * stride..y * stride + w * 4].copy_from_slice(&doc[y * w * 4..(y + 1) * w * 4]);
+        }
+
+        // 1. Direct thin partial-damage band detection (insert `+11`, delete `-11`).
+        let thin_band = [RowBand {
+            y0: line_y as u32,
+            y1: (line_y + line_h) as u32,
+        }];
+        let thin_dxs: &[isize] = if cfg!(miri) {
+            if has_alpha { &[-11] } else { &[11] }
+        } else {
+            &[11, -11]
+        };
+        for &dx in thin_dxs {
+            let next = apply_midline_shift(
+                &base, stride, cursor_x, line_x1, line_y, line_h, dx, 0, has_alpha,
+            );
+            let p = next.as_ptr();
+            // SAFETY: `next` stays live for `detect_copy_rects`.
+            let bp = unsafe { BufferPointer::new(&p, byte_len) };
+            let crs = detect_copy_rects(bp, &base, meta, Some(&thin_band));
+            assert_eq!(
+                crs.len(),
+                1,
+                "expected 1 thin CopyRect for dx={dx}, got {crs:?}"
+            );
+            assert_eq!((crs[0].dx(), crs[0].dy()), (dx as i64, 0));
+            assert!(crs[0].w >= 128 && crs[0].h as usize <= 48);
+            verify_copy_rects_match_pixels(
+                &base, &next, stride, w as u32, h as u32, &crs, has_alpha,
+            );
+        }
+
+        // 2. Pure-Rust Phase-A screened worker roundtrip across supported SIMD
+        //    tiers (Miri-safe: exercises `ThinHShiftCollector`, `BandView`,
+        //    `probe_thin_hshift_on_first_mismatch`, `prev_hashes` re-sync,
+        //    `apply_copy_rects_in_place`, and zero false positives).
+        let n_qx = w.div_ceil(SUBTILE_W);
+        let band_h = h.min(crate::serialization::framing::SUBTILE_H);
+        let band_bytes = band_h * stride;
+        let sub_bands = [ScanSubBand::RowBand2D {
+            y0: 0,
+            y1: band_h as u32,
+            slot_base: 0,
+        }];
+        let tiers = arch::Tier::supported_tiers();
+        let test_tiers = if cfg!(miri) {
+            &tiers[tiers.len() - 1..]
+        } else {
+            tiers.as_slice()
+        };
+        let key = tile_hash::TileHashKey::from_seed(0x2205_BEEF);
+        for &tier in test_tiers {
+            let mut shadow = base[..band_bytes].to_vec();
+            let mut canvas = base[..band_bytes].to_vec();
+            let mut qh = ShadowQuadHashes::default();
+            qh.prepare_for(w, band_h, stride, has_alpha, &key);
+            {
+                let sync = qh.sync_view();
+                let bp = BufferPointer::from_slice(&base[..band_bytes]);
+                for qx in 0..n_qx {
+                    let x0 = qx * SUBTILE_W;
+                    let cw = (w - x0).min(SUBTILE_W);
+                    let qrect = TileRect {
+                        x: x0 as u32,
+                        y: 0,
+                        w: cw as u32,
+                        h: band_h as u32,
+                    };
+                    let hval = if has_alpha {
+                        tile_hash::hash_rect_only_from_ptr::<true>(&key, bp, stride, qrect)
+                    } else {
+                        tile_hash::hash_rect_only_from_ptr::<false>(&key, bp, stride, qrect)
+                    };
+                    // SAFETY: Single-threaded test holds exclusive access to `(0, qx)`.
+                    unsafe { sync.write_hash(0, qx, hval) };
+                }
+            }
+            qh.mark_all_valid();
+
+            let run_step = |cur: &[u8],
+                            shadow: &mut [u8],
+                            canvas: &mut [u8],
+                            qh: &mut ShadowQuadHashes|
+             -> Vec<CopyRect> {
+                let dirty_slots: Vec<AtomicU32> = (0..n_qx)
+                    .map(|_| AtomicU32::new(SlotDirty::CLEAN_RAW))
+                    .collect();
+                let slot_scans = SlotScans::new(n_qx, key);
+                let collector = ThinHShiftCollector::new(MAX_COPY_RECTS);
+                let phase_a_qh = PhaseAQuadHashes {
+                    sync: qh.sync_view(),
+                    height: band_h,
+                    dense_dirty_bands: 0,
+                    full_cand_bands: 0,
+                    thin_hshift: Some(&collector),
+                };
+                let bucket = WorkBucket::new(0, sub_bands.len());
+                let schedule = PhaseASchedule::single(&bucket, None);
+                let data = BufferPointer::from_slice(&cur[..band_bytes]);
+                let src_img = ImagePointer::new(data.cast::<Vec4u8>(), w, band_h, stride_px);
+                let shadow_rows = DisjointImageMut::from_slice(shadow, stride);
+                // SAFETY: Single-threaded test; `sub_bands` covers `[0, band_h)` in bounds.
+                unsafe {
+                    diff_and_update_worker(
+                        tier,
+                        has_alpha,
+                        data,
+                        src_img,
+                        shadow_rows,
+                        n_qx,
+                        &sub_bands,
+                        &dirty_slots,
+                        Some(&slot_scans),
+                        false,
+                        Some(&phase_a_qh),
+                        &schedule,
+                        0,
+                    );
+                }
+                let crs = collector.into_coalesced();
+                if !crs.is_empty() {
+                    apply_copy_rects_in_place(canvas, stride, &crs);
+                }
+                for (qx, slot) in dirty_slots.iter().enumerate() {
+                    let st = SlotDirty::decode(slot.load(Ordering::Relaxed));
+                    let x0 = qx * SUBTILE_W;
+                    let cw = (w - x0).min(SUBTILE_W);
+                    let qrect = TileRect {
+                        x: x0 as u32,
+                        y: 0,
+                        w: cw as u32,
+                        h: band_h as u32,
+                    };
+                    let copy_rect = match st {
+                        SlotDirty::Clean => None,
+                        SlotDirty::Full => Some(qrect),
+                        SlotDirty::Cropped {
+                            min_x,
+                            max_x,
+                            min_y,
+                            max_y,
+                            ..
+                        } => Some(SlotDirty::cropped_rect(qrect, min_x, max_x, min_y, max_y)),
+                    };
+                    if let Some(r) = copy_rect {
+                        for ry in r.y as usize..(r.y + r.h) as usize {
+                            let off = ry * stride + r.x as usize * 4;
+                            let bytes = r.w as usize * 4;
+                            canvas[off..off + bytes].copy_from_slice(&shadow[off..off + bytes]);
+                        }
+                    }
+                }
+                for y in 0..band_h {
+                    for x in 0..w {
+                        let off = y * stride + x * 4;
+                        if has_alpha {
+                            assert_eq!(&shadow[off..off + 4], &cur[off..off + 4]);
+                            assert_eq!(&canvas[off..off + 4], &cur[off..off + 4]);
+                        } else {
+                            assert_eq!(&shadow[off..off + 3], &cur[off..off + 3]);
+                            assert_eq!(&canvas[off..off + 3], &cur[off..off + 3]);
+                        }
+                    }
+                }
+                crs
+            };
+
+            let mut cur = base.clone();
+            let steps = if cfg!(miri) && has_alpha { 1 } else { 2 };
+            for step in 0..steps {
+                cur = apply_midline_shift(
+                    &cur,
+                    stride,
+                    cursor_x + step * 11,
+                    line_x1,
+                    line_y,
+                    line_h,
+                    11,
+                    step,
+                    has_alpha,
+                );
+                let crs = run_step(&cur, &mut shadow, &mut canvas, &mut qh);
+                assert_eq!(
+                    crs.len(),
+                    1,
+                    "tier={tier:?} step={step} ({format:?}): expected 1 CopyRect, got {crs:?}"
+                );
+                assert_eq!((crs[0].dx(), crs[0].dy()), (11, 0));
+            }
+
+            if !cfg!(miri) || !has_alpha {
+                let mut highlighted = cur;
+                for ry in 0..line_h {
+                    let row = (line_y + ry) * stride;
+                    for x in cursor_x..line_x1 {
+                        let off = row + x * 4;
+                        highlighted[off] = highlighted[off].saturating_add(24);
+                        highlighted[off + 1] = highlighted[off + 1].saturating_add(18);
+                        highlighted[off + 2] = highlighted[off + 2].saturating_add(12);
+                    }
+                }
+                let crs_hl = run_step(&highlighted, &mut shadow, &mut canvas, &mut qh);
+                assert!(
+                    crs_hl.is_empty(),
+                    "tier={tier:?} ({format:?}): false-positive CopyRect on highlight: {crs_hl:?}"
+                );
+            }
+        }
+
+        // 3. Full end-to-end zstd wire roundtrip on native builds (skipped under
+        //    Miri because libzstd uses C FFI).
+        #[cfg(not(miri))]
+        {
+            use crate::filtering::ClientTileCache;
+            use crate::filtering::ServerTileCache;
+            use crate::filtering::ShadowBuffer;
+            use crate::filtering::decompress_and_unfilter_streaming_with_stride;
+            use crate::filtering::encode::filter_and_compress_incremental_streaming_impl;
+            use crate::filtering::filter_and_compress_full_streaming;
+            use crate::filtering::padded_shm_stride;
+            use crate::serialization::ClientId;
+            use crate::serialization::framing::CompressedTile;
+            use crate::serialization::framing::CompressedTileStream;
+            use crate::serialization::framing::CompressionMode;
+            use crate::serialization::framing::TileCacheConfig;
+            use crate::serialization::wayland::WlSurfaceId;
+            use crate::sharding_compression::ShardingCompressor;
+
+            let mut comp = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+            let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+            let mut shadow = ShadowBuffer::new();
+            let mut server_cache = ServerTileCache::with_config(TileCacheConfig::DEFAULT);
+            let mut client_cache = ClientTileCache::new();
+            let padded = padded_shm_stride(meta) as usize;
+            let mut canvas = vec![0u8; h * padded];
+
+            let decode_stream =
+                |stream: crate::serialization::framing::StreamingCompressedTiles,
+                 decomp: &mut ShardingDecompressor,
+                 canvas: &mut [u8],
+                 client_cache: &mut ClientTileCache| {
+                    let header = stream.header;
+                    let tiles: Vec<CompressedTile> = stream.tiles.into_iter().collect();
+                    let (tx, rx) = crossbeam_channel::bounded(tiles.len().max(1));
+                    for t in tiles {
+                        tx.send(Ok(t)).unwrap();
+                    }
+                    drop(tx);
+                    let validated =
+                        ValidatedTileStream::new(CompressedTileStream { header, tiles: rx })
+                            .unwrap();
+                    let crs = validated.copy_rects();
+                    if !crs.is_empty() {
+                        apply_copy_rects_in_place_parallel(canvas, padded, crs, decomp);
+                    }
+                    decompress_and_unfilter_streaming_with_stride(
+                        validated,
+                        decomp,
+                        canvas,
+                        padded,
+                        Some(client_cache),
+                    )
+                    .unwrap();
+                };
+
+            let check_canvas = |expected: &[u8], canvas: &[u8]| {
+                for y in 0..h {
+                    for x in 0..w {
+                        let e = &expected[y * stride + x * 4..y * stride + x * 4 + 4];
+                        let g = &canvas[y * padded + x * 4..y * padded + x * 4 + 4];
+                        if has_alpha {
+                            assert_eq!(g, e, "pixel mismatch at ({x}, {y})");
+                        } else {
+                            assert_eq!(&g[..3], &e[..3], "rgb mismatch at ({x}, {y})");
+                        }
+                    }
+                }
+            };
+
+            let mut stream0 = None;
+            filter_and_compress_full_streaming(
+                BufferPointer::from_slice(&base),
+                ClientId(1),
+                WlSurfaceId(1),
+                meta,
+                CompressionMode::Lossless,
+                Some(&mut shadow),
+                Some(&mut server_cache),
+                &mut comp,
+                |s| stream0 = Some(s),
+            );
+            decode_stream(
+                stream0.unwrap(),
+                &mut decomp,
+                &mut canvas,
+                &mut client_cache,
+            );
+            check_canvas(&base, &canvas);
+
+            let mut cur = base.clone();
+            for step in 0..2usize {
+                let cx = cursor_x + step * 11;
+                cur = apply_midline_shift(
+                    &cur, stride, cx, line_x1, line_y, line_h, 11, step, has_alpha,
+                );
+                let mut stream = None;
+                let res = filter_and_compress_incremental_streaming_impl(
+                    arch::Tier::detect(),
+                    BufferPointer::from_slice(&cur),
+                    ClientId(1),
+                    WlSurfaceId(1),
+                    meta,
+                    CompressionMode::Lossless,
+                    None,
+                    &mut shadow,
+                    None,
+                    FrameHints::default(),
+                    Some(&mut server_cache),
+                    &mut comp,
+                    true,
+                    |s| stream = Some(s),
+                );
+                assert_eq!(
+                    res.copy_rects.len(),
+                    1,
+                    "step {step} ({format:?}): expected 1 intra-line CopyRect, got {:?}",
+                    res.copy_rects
+                );
+                assert_eq!((res.copy_rects[0].dx(), res.copy_rects[0].dy()), (11, 0));
+                decode_stream(stream.unwrap(), &mut decomp, &mut canvas, &mut client_cache);
+                check_canvas(&cur, &canvas);
+            }
+
+            let mut highlighted = cur.clone();
+            for ry in 0..line_h {
+                let row = (line_y + ry) * stride;
+                for x in cursor_x..line_x1 {
+                    let off = row + x * 4;
+                    highlighted[off] = highlighted[off].saturating_add(24);
+                    highlighted[off + 1] = highlighted[off + 1].saturating_add(18);
+                    highlighted[off + 2] = highlighted[off + 2].saturating_add(12);
+                }
+            }
+            let mut stream_hl = None;
+            let res_hl = filter_and_compress_incremental_streaming_impl(
+                arch::Tier::detect(),
+                BufferPointer::from_slice(&highlighted),
+                ClientId(1),
+                WlSurfaceId(1),
+                meta,
+                CompressionMode::Lossless,
+                None,
+                &mut shadow,
+                None,
+                FrameHints::default(),
+                Some(&mut server_cache),
+                &mut comp,
+                true,
+                |s| stream_hl = Some(s),
+            );
+            assert!(
+                res_hl.copy_rects.is_empty(),
+                "false-positive CopyRect on line highlight ({format:?}): {:?}",
+                res_hl.copy_rects
+            );
+            decode_stream(
+                stream_hl.unwrap(),
+                &mut decomp,
+                &mut canvas,
+                &mut client_cache,
+            );
+            check_canvas(&highlighted, &canvas);
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_thin_hshift_boundary_coalesce_and_tier0_hit() {
+    use crate::filtering::ClientTileCache;
+    use crate::filtering::ServerTileCache;
+    use crate::filtering::ShadowBuffer;
+    use crate::filtering::decompress_and_unfilter_streaming_with_stride;
+    use crate::filtering::encode::filter_and_compress_incremental_streaming_impl;
+    use crate::filtering::filter_and_compress_full_streaming;
+    use crate::filtering::padded_shm_stride;
+    use crate::serialization::ClientId;
+    use crate::serialization::framing::CompressedTile;
+    use crate::serialization::framing::CompressedTileStream;
+    use crate::serialization::framing::CompressionMode;
+    use crate::serialization::framing::TileCacheConfig;
+    use crate::serialization::wayland::WlSurfaceId;
+    use crate::sharding_compression::ShardingCompressor;
+
+    let (w, h) = (1536usize, 512usize);
+    let stride = w * 4;
+    let meta = BufferMetadata {
+        width: w as i32,
+        height: h as i32,
+        stride: stride as i32,
+        format: BufferFormat::Xrgb8888,
+    };
+    let base = make_textured_doc(w, h, 0x2205_9999, false);
+    let mut comp = ShardingCompressor::new(NonZeroUsize::new(4).unwrap(), 1).unwrap();
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
+    let padded = padded_shm_stride(meta) as usize;
+
+    // Test both:
+    // - `line_y = 118, line_h = 22` straddling the `y = 128` RowBand2D seam
+    //   (coalesced from 2 band detections into 1 CopyRect), and
+    // - `line_y = 330, line_h = 22` covering Tier-0 row `y = 339` (`48 + 3 * 97`).
+    for (label, line_y, dx) in [
+        ("band_seam_insert", 118usize, 14isize),
+        ("tier0_hit_delete", 330, -16),
+    ] {
+        let mut shadow = ShadowBuffer::new();
+        let mut server_cache = ServerTileCache::with_config(TileCacheConfig::DEFAULT);
+        let mut client_cache = ClientTileCache::new();
+        let mut canvas = vec![0u8; h * padded];
+
+        let mut s0 = None;
+        filter_and_compress_full_streaming(
+            BufferPointer::from_slice(&base),
+            ClientId(1),
+            WlSurfaceId(1),
+            meta,
+            CompressionMode::Lossless,
+            Some(&mut shadow),
+            Some(&mut server_cache),
+            &mut comp,
+            |s| s0 = Some(s),
+        );
+        let st0 = s0.unwrap();
+        let tiles0: Vec<CompressedTile> = st0.tiles.into_iter().collect();
+        let (tx0, rx0) = crossbeam_channel::bounded(tiles0.len().max(1));
+        for t in tiles0 {
+            tx0.send(Ok(t)).unwrap();
+        }
+        drop(tx0);
+        decompress_and_unfilter_streaming_with_stride(
+            ValidatedTileStream::new(CompressedTileStream {
+                header: st0.header,
+                tiles: rx0,
+            })
+            .unwrap(),
+            &mut decomp,
+            &mut canvas,
+            padded,
+            Some(&mut client_cache),
+        )
+        .unwrap();
+
+        let next = apply_midline_shift(&base, stride, 160, 1200, line_y, 22, dx, 0, false);
+        let mut s1 = None;
+        let res = filter_and_compress_incremental_streaming_impl(
+            arch::Tier::detect(),
+            BufferPointer::from_slice(&next),
+            ClientId(1),
+            WlSurfaceId(1),
+            meta,
+            CompressionMode::Lossless,
+            None,
+            &mut shadow,
+            None,
+            FrameHints::default(),
+            Some(&mut server_cache),
+            &mut comp,
+            true,
+            |s| s1 = Some(s),
+        );
+        assert!(
+            !res.copy_rects.is_empty(),
+            "{label}: expected CopyRect, got none"
+        );
+        assert_eq!(res.copy_rects[0].dx(), dx as i64, "{label}");
+        assert_eq!(res.copy_rects[0].dy(), 0, "{label}");
+
+        let st1 = s1.unwrap();
+        let tiles1: Vec<CompressedTile> = st1.tiles.into_iter().collect();
+        let (tx1, rx1) = crossbeam_channel::bounded(tiles1.len().max(1));
+        for t in tiles1 {
+            tx1.send(Ok(t)).unwrap();
+        }
+        drop(tx1);
+        let validated = ValidatedTileStream::new(CompressedTileStream {
+            header: st1.header,
+            tiles: rx1,
+        })
+        .unwrap();
+        apply_copy_rects_in_place_parallel(
+            &mut canvas,
+            padded,
+            validated.copy_rects(),
+            &mut decomp,
+        );
+        decompress_and_unfilter_streaming_with_stride(
+            validated,
+            &mut decomp,
+            &mut canvas,
+            padded,
+            Some(&mut client_cache),
+        )
+        .unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(
+                    &canvas[y * padded + x * 4..y * padded + x * 4 + 3],
+                    &next[y * stride + x * 4..y * stride + x * 4 + 3],
+                    "{label}: mismatch at ({x}, {y})"
+                );
+            }
+        }
+    }
+}

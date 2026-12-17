@@ -47,6 +47,7 @@ use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::MAX_COPY_RECTS;
 use crate::serialization::framing::RowBand;
 use crate::serialization::framing::SUBTILE_H;
+use crate::serialization::framing::SUBTILE_W;
 use crate::serialization::framing::TileRect;
 use crate::serialization::framing::validate_copy_rects;
 use crate::serialization::wayland::BufferFormat;
@@ -2783,6 +2784,736 @@ fn detect_stages_2_and_3(
     }
 }
 
+/// Maximum height (rows) for 1D horizontal intra-line [`CopyRect`] shifts.
+pub(crate) const THIN_HSHIFT_MAX_H: usize = 48;
+
+/// Minimum copied width (pixels) for 1D horizontal intra-line [`CopyRect`] shifts.
+pub(crate) const THIN_HSHIFT_MIN_W: usize = 128;
+
+/// Maximum horizontal shift magnitude (`dx in [-32, +32] \ {0}`) for intra-line shifts.
+const THIN_HSHIFT_MAX_DX: i32 = 32;
+
+/// Band-local frame view whose `prev_band` slice covers strictly rows
+/// `[band_y0, band_y1)`, allowing parallel Phase-A band workers to inspect
+/// disjoint shadow rows without aliasing other workers' bands.
+#[derive(Copy, Clone)]
+struct BandView<'a> {
+    curr: ImagePointer<'a, Vec4u8>,
+    prev_band: &'a [Vec4u8],
+    band_y0: usize,
+    band_y1: usize,
+    alpha_mask: u32,
+}
+
+impl<'a> BandView<'a> {
+    #[inline(always)]
+    fn new(
+        curr: ImagePointer<'a, Vec4u8>,
+        prev_band: &'a [Vec4u8],
+        band_y0: usize,
+        band_y1: usize,
+        has_alpha: bool,
+    ) -> Self {
+        assert!(band_y0 <= band_y1 && band_y1 <= curr.height());
+        let band_h = band_y1 - band_y0;
+        if band_h > 0 {
+            let required = (band_h - 1) * curr.stride() + curr.width();
+            assert!(
+                required <= prev_band.len(),
+                "BandView prev_band len ({}) smaller than band extent ({required}).",
+                prev_band.len()
+            );
+        }
+        Self {
+            curr,
+            prev_band,
+            band_y0,
+            band_y1,
+            alpha_mask: if has_alpha { u32::MAX } else { 0x00FF_FFFF },
+        }
+    }
+
+    #[inline(always)]
+    fn from_frame(view: FrameView<'a>, band_y0: usize, band_y1: usize) -> Self {
+        let stride = view.curr.stride();
+        let start = band_y0 * stride;
+        let end = if band_y1 > band_y0 {
+            (band_y1 - 1) * stride + view.width()
+        } else {
+            start
+        };
+        Self::new(
+            view.curr,
+            &view.prev[start..end],
+            band_y0,
+            band_y1,
+            view.alpha_mask == u32::MAX,
+        )
+    }
+
+    #[inline(always)]
+    fn width(&self) -> usize {
+        self.curr.width()
+    }
+
+    #[inline(always)]
+    fn key(&self, px: Vec4u8) -> u32 {
+        u32::from_le_bytes([px.0, px.1, px.2, px.3]) & self.alpha_mask
+    }
+
+    #[inline(always)]
+    fn curr_px(&self, y: usize, x: usize) -> u32 {
+        self.key(self.curr.read(y, x))
+    }
+
+    #[inline(always)]
+    fn prev_row(&self, y: usize) -> &'a [Vec4u8] {
+        assert!(
+            y >= self.band_y0 && y < self.band_y1,
+            "BandView::prev_row out of band bounds."
+        );
+        let off = (y - self.band_y0) * self.curr.stride();
+        // SAFETY: `BandView::new` validated `(band_h - 1) * stride + width <= prev_band.len()`.
+        unsafe {
+            std::hint::assert_unchecked(off <= self.prev_band.len());
+            std::hint::assert_unchecked(self.curr.width() <= self.prev_band.len() - off);
+        }
+        &self.prev_band[off..off + self.curr.width()]
+    }
+
+    #[inline(always)]
+    fn prev_px(&self, y: usize, x: usize) -> u32 {
+        self.key(self.prev_row(y)[x])
+    }
+
+    #[inline(always)]
+    fn tally_h_px(
+        &self,
+        y: usize,
+        prow: &[Vec4u8],
+        dst_x: usize,
+        src_x: usize,
+        moved: &mut usize,
+        bad: &mut usize,
+    ) {
+        let c = self.curr_px(y, dst_x);
+        if c == self.key(prow[src_x]) {
+            if c != self.key(prow[dst_x]) {
+                *moved += 1;
+            }
+        } else {
+            *bad += 1;
+        }
+    }
+
+    /// Samples up to 8 evenly spaced 2-pixel pairs across `[x0, x1)` on row `y`
+    /// to detect changed rows inside a quadrant in ~3 ns/row.
+    #[inline(always)]
+    fn row_diff_coarse(&self, y: usize, x0: usize, x1: usize) -> bool {
+        let prow = self.prev_row(y);
+        let span = x1.saturating_sub(x0);
+        if span == 0 {
+            return false;
+        }
+        let mut x = x0;
+        while x < x1 {
+            if self.curr_px(y, x) != self.key(prow[x]) {
+                return true;
+            }
+            if x + 1 < x1 && self.curr_px(y, x + 1) != self.key(prow[x + 1]) {
+                return true;
+            }
+            x += 16;
+        }
+        false
+    }
+}
+
+/// Evaluates a dense 2D verification grid (`<= 32x16`) over a thin horizontal
+/// [`CopyRect`], returning `Some(n_match)` when shifted pixel savings clearly
+/// outweigh the 25-byte `CopyRect` header.
+#[inline(never)]
+fn verify_thin_hshift(view: BandView<'_>, cr: CopyRect) -> Option<usize> {
+    let (cw, ch) = (cr.w as usize, cr.h as usize);
+    let nx = cw.min(32);
+    let ny = ch.min(16);
+    let total = nx * ny;
+    let (mut matched, mut changed, mut win, mut reg) = (0usize, 0usize, 0usize, 0usize);
+    let (mut first, mut two) = (None, false);
+    for gy in 0..ny {
+        let y = cr.dst_y as usize + ((gy * 2 + 1) * ch) / (ny * 2);
+        let prow = view.prev_row(y);
+        for gx in 0..nx {
+            let dx_off = ((gx * 2 + 1) * cw) / (nx * 2);
+            let dst_x = cr.dst_x as usize + dx_off;
+            let src_x = cr.src_x as usize + dx_off;
+            let c = view.curr_px(y, dst_x);
+            let ps = view.key(prow[src_x]);
+            let p0 = view.key(prow[dst_x]);
+            let is_ch = c != p0;
+            changed += usize::from(is_ch);
+            if c == ps {
+                matched += 1;
+                two |= *first.get_or_insert(c) != c;
+                win += usize::from(is_ch);
+            } else if !is_ch {
+                reg += 1;
+            }
+        }
+    }
+    (two && changed > 0
+        && win >= 6
+        && win > reg * 3
+        && win * 100 >= changed * 80
+        && matched * 100 >= total * 85)
+        .then_some(matched)
+}
+
+/// Expands and verifies a candidate thin 1D horizontal shift `dx` (`dy == 0`,
+/// `1 <= |dx| <= 32`, `w >= 128`, `1 <= h <= 48`) inside `view`, keeping
+/// `dst_x >= min_dst_x` and avoiding `excluded`.
+#[inline(never)]
+fn expand_thin_hshift_dx(
+    view: BandView<'_>,
+    seed_x: usize,
+    seed_y: usize,
+    dx: i32,
+    min_dst_x: usize,
+    excluded: &ExcludedRects,
+) -> Option<CopyRect> {
+    const X_THIN_BLOCK: usize = 8;
+    const MAX_SAMPLE_ROWS: usize = 9;
+
+    let width = view.width();
+    let sx_abs = dx.unsigned_abs() as usize;
+    if sx_abs == 0 || sx_abs >= width {
+        return None;
+    }
+    let valid_x0 = min_dst_x.max(if dx > 0 { sx_abs } else { 0 });
+    let valid_x1 = if dx < 0 { width - sx_abs } else { width };
+    let valid_w = valid_x1.saturating_sub(valid_x0);
+    if valid_w < THIN_HSHIFT_MIN_W {
+        return None;
+    }
+    let has_excl = !excluded.is_empty();
+
+    let fill_even = |start: usize, span: usize, out: &mut [usize]| {
+        let n = out.len();
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = start + ((i * 2 + 1) * span) / (n * 2);
+        }
+    };
+
+    // Step 1: initial vertical extent around `seed_y` across a local 128-px span.
+    let loc_x0 = seed_x.saturating_sub(64).clamp(valid_x0, valid_x1 - 1);
+    let loc_x1 = (loc_x0 + 128).min(valid_x1);
+    let loc_x0 = loc_x1.saturating_sub(128).max(valid_x0);
+    let n_loc_cols = (loc_x1 - loc_x0).min(16);
+    let mut loc_cols = [0usize; 16];
+    fill_even(loc_x0, loc_x1 - loc_x0, &mut loc_cols[..n_loc_cols]);
+    let loc_cols = &loc_cols[..n_loc_cols];
+
+    let score_row_cols = |y: usize, cols: &[usize]| -> (usize, usize, bool) {
+        let prow = view.prev_row(y);
+        let (mut m, mut b) = (0usize, 0usize);
+        for &dst_x in cols {
+            let src_x = (dst_x as isize - dx as isize) as usize;
+            if excluded.contains_pair(has_excl, dst_x, y, src_x, y) {
+                return (0, cols.len(), true);
+            }
+            view.tally_h_px(y, prow, dst_x, src_x, &mut m, &mut b);
+        }
+        (m, b, false)
+    };
+
+    let (mut init_y0, mut init_y1) = (seed_y, seed_y + 1);
+    let mut gap = 0usize;
+    let mut y = seed_y;
+    while y > view.band_y0 && init_y1 - y < THIN_HSHIFT_MAX_H {
+        y -= 1;
+        let (m, b, excl) = score_row_cols(y, loc_cols);
+        if excl || b * 4 > n_loc_cols {
+            break;
+        }
+        if m > 0 && b * 8 <= n_loc_cols {
+            init_y0 = y;
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap > 4 {
+                break;
+            }
+        }
+    }
+    gap = 0;
+    y = seed_y + 1;
+    while y < view.band_y1 && y - init_y0 < THIN_HSHIFT_MAX_H {
+        let (m, b, excl) = score_row_cols(y, loc_cols);
+        if excl || b * 4 > n_loc_cols {
+            break;
+        }
+        if m > 0 && b * 8 <= n_loc_cols {
+            init_y1 = y + 1;
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap > 4 {
+                break;
+            }
+        }
+        y += 1;
+    }
+
+    // Step 2: horizontal extent across `[valid_x0, valid_x1)` via 8-px blocks + Kadane.
+    let n_rows = (init_y1 - init_y0).min(MAX_SAMPLE_ROWS);
+    let mut sample_rows = [0usize; MAX_SAMPLE_ROWS];
+    fill_even(init_y0, init_y1 - init_y0, &mut sample_rows[..n_rows]);
+    let sample_rows = &sample_rows[..n_rows];
+
+    let n_blocks = valid_w.div_ceil(X_THIN_BLOCK);
+    let mut stack_mb = [(0u16, 0u16); STACK_SCORE_CAP];
+    let mut heap_mb = Vec::new();
+    let b_mb = scratch_slice(&mut stack_mb, &mut heap_mb, n_blocks, (0, 0));
+    for &ry in sample_rows {
+        let prow = view.prev_row(ry);
+        for (bx, mb) in b_mb.iter_mut().enumerate() {
+            if mb.1 == u16::MAX {
+                continue;
+            }
+            let bx_start = valid_x0 + bx * X_THIN_BLOCK;
+            let bw = (valid_x1 - bx_start).min(X_THIN_BLOCK);
+            let (mut m, mut b, mut excl) = (0usize, 0usize, false);
+            for dst_x in [bx_start + bw / 4, bx_start + (3 * bw) / 4] {
+                let src_x = (dst_x as isize - dx as isize) as usize;
+                if excluded.contains_pair(has_excl, dst_x, ry, src_x, ry) {
+                    excl = true;
+                    break;
+                }
+                view.tally_h_px(ry, prow, dst_x, src_x, &mut m, &mut b);
+            }
+            if excl {
+                mb.1 = u16::MAX;
+            } else {
+                mb.0 += m as u16;
+                mb.1 += b as u16;
+            }
+        }
+    }
+    let mut stack_scores = [0i32; STACK_SCORE_CAP];
+    let mut heap_scores = Vec::new();
+    let block_scores = scratch_slice(&mut stack_scores, &mut heap_scores, n_blocks, 0);
+    for (score, &(m, b)) in block_scores.iter_mut().zip(b_mb.iter()) {
+        *score = if b == u16::MAX {
+            -5
+        } else {
+            shift_score(m as usize, b as usize, n_rows * 2, 5)
+        };
+    }
+
+    let (bx0, bx1) = kadane_best_range(block_scores)?;
+    let (mut dst_x0, mut dst_x1) = refine_span_edges(
+        valid_x0 + bx0 * X_THIN_BLOCK,
+        (valid_x0 + bx1 * X_THIN_BLOCK).min(valid_x1),
+        valid_x0,
+        valid_x1,
+        X_THIN_BLOCK,
+        16,
+        |dst_x| {
+            let src_x = (dst_x as isize - dx as isize) as usize;
+            let (mut m, mut b) = (0usize, 0usize);
+            for &ry in sample_rows {
+                if excluded.contains_pair(has_excl, dst_x, ry, src_x, ry) {
+                    return (true, false);
+                }
+                let prow = view.prev_row(ry);
+                view.tally_h_px(ry, prow, dst_x, src_x, &mut m, &mut b);
+            }
+            (b * 4 > n_rows, m > 0 && b * 8 <= n_rows)
+        },
+    );
+    if dst_x1.saturating_sub(dst_x0) < THIN_HSHIFT_MIN_W {
+        return None;
+    }
+
+    // Step 3: re-refine vertical extent across 32 columns spread over `[dst_x0, dst_x1)`
+    // so ascenders/descenders anywhere on the line are captured, and reject shifts
+    // taller than `THIN_HSHIFT_MAX_H`.
+    const FULL_Y_COLS: usize = 32;
+    let mut y_cols = [0usize; FULL_Y_COLS];
+    fill_even(dst_x0, dst_x1 - dst_x0, &mut y_cols);
+
+    let (mut dst_y0, mut dst_y1) = (init_y0, init_y1);
+    let mut y_gap = 0usize;
+    let mut cy = init_y0;
+    while cy > view.band_y0 {
+        cy -= 1;
+        let (m, b, excl) = score_row_cols(cy, &y_cols);
+        if excl || b * 4 > FULL_Y_COLS {
+            break;
+        }
+        if m > 0 && b * 8 <= FULL_Y_COLS {
+            if dst_y1 - cy > THIN_HSHIFT_MAX_H {
+                return None;
+            }
+            dst_y0 = cy;
+            y_gap = 0;
+        } else {
+            y_gap += 1;
+            if y_gap > 4 {
+                break;
+            }
+        }
+    }
+    y_gap = 0;
+    cy = init_y1;
+    while cy < view.band_y1 {
+        let (m, b, excl) = score_row_cols(cy, &y_cols);
+        if excl || b * 4 > FULL_Y_COLS {
+            break;
+        }
+        if m > 0 && b * 8 <= FULL_Y_COLS {
+            if cy + 1 - dst_y0 > THIN_HSHIFT_MAX_H {
+                return None;
+            }
+            dst_y1 = cy + 1;
+            y_gap = 0;
+        } else {
+            y_gap += 1;
+            if y_gap > 4 {
+                break;
+            }
+        }
+        cy += 1;
+    }
+
+    // Step 4: trim leading/trailing unchanged columns across `[dst_y0, dst_y1)`.
+    while dst_x0 + THIN_HSHIFT_MIN_W <= dst_x1 {
+        let unchanged =
+            (dst_y0..dst_y1).all(|ry| view.curr_px(ry, dst_x0) == view.prev_px(ry, dst_x0));
+        if unchanged {
+            dst_x0 += 1;
+        } else {
+            break;
+        }
+    }
+    while dst_x1.saturating_sub(dst_x0) >= THIN_HSHIFT_MIN_W {
+        let x = dst_x1 - 1;
+        let unchanged = (dst_y0..dst_y1).all(|ry| view.curr_px(ry, x) == view.prev_px(ry, x));
+        if unchanged {
+            dst_x1 -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let (cw, ch) = (dst_x1.saturating_sub(dst_x0), dst_y1.saturating_sub(dst_y0));
+    if cw < THIN_HSHIFT_MIN_W || ch == 0 || ch > THIN_HSHIFT_MAX_H {
+        return None;
+    }
+    let cr = CopyRect {
+        src_x: (dst_x0 as isize - dx as isize) as u32,
+        src_y: dst_y0 as u32,
+        dst_x: dst_x0 as u32,
+        dst_y: dst_y0 as u32,
+        w: cw as u32,
+        h: ch as u32,
+    };
+    if excluded.overlaps(cr.footprint()) {
+        return None;
+    }
+    verify_thin_hshift(view, cr).map(|_| cr)
+}
+
+/// Probes up to 3 rows inside `[seed_x0, seed_x1)` for a non-uniform changed
+/// 4-pixel seed matching `dx in [-32, +32] \ {0}` and returns the largest
+/// verified thin horizontal [`CopyRect`].
+#[inline(never)]
+fn probe_thin_hshift_in_view(
+    view: BandView<'_>,
+    probe_rows: &[usize],
+    seed_x0: usize,
+    seed_x1: usize,
+    min_dst_x: usize,
+    excluded: &ExcludedRects,
+) -> Option<CopyRect> {
+    let width = view.width();
+    if width < THIN_HSHIFT_MIN_W || seed_x1.saturating_sub(seed_x0) < 4 {
+        return None;
+    }
+    let mut cands = [(0i32, 0usize, 0usize); 2];
+    let mut n_cands = 0usize;
+
+    for &ry in probe_rows {
+        let prow = view.prev_row(ry);
+        let mut sx = seed_x0;
+        let mut seeds_tried = 0usize;
+        while sx + 4 <= seed_x1 && seeds_tried < 3 && n_cands < cands.len() {
+            let c0 = view.curr_px(ry, sx);
+            let c1 = view.curr_px(ry, sx + 1);
+            let c2 = view.curr_px(ry, sx + 2);
+            let c3 = view.curr_px(ry, sx + 3);
+            if ((c1 ^ c0) | (c2 ^ c0) | (c3 ^ c0)) == 0
+                || (c0 == view.key(prow[sx])
+                    && c1 == view.key(prow[sx + 1])
+                    && c2 == view.key(prow[sx + 2])
+                    && c3 == view.key(prow[sx + 3]))
+            {
+                sx += 4;
+                continue;
+            }
+            let cpx = [c0, c1, c2, c3];
+            seeds_tried += 1;
+
+            let before = n_cands;
+            'dx_search: for step in 1..=THIN_HSHIFT_MAX_DX {
+                for dx in [step, -step] {
+                    if cands[..n_cands].iter().any(|&(d, _, _)| d == dx) {
+                        continue;
+                    }
+                    let px = sx as isize - dx as isize;
+                    if px < 0 || (px as usize) + 4 > width {
+                        continue;
+                    }
+                    let px_u = px as usize;
+                    if view.key(prow[px_u]) != cpx[0]
+                        || view.key(prow[px_u + 1]) != cpx[1]
+                        || view.key(prow[px_u + 2]) != cpx[2]
+                        || view.key(prow[px_u + 3]) != cpx[3]
+                    {
+                        continue;
+                    }
+                    // Quick horizontal confirmation on 6 neighbor points before full expansion.
+                    let (mut tested, mut matched, mut changed) = (0usize, 0usize, 0usize);
+                    for ox in [-32isize, -16, 16, 32, 48, 64] {
+                        let cx = sx as isize + ox;
+                        let src_x = cx - dx as isize;
+                        if cx >= 0
+                            && (cx as usize) < width
+                            && src_x >= 0
+                            && (src_x as usize) < width
+                        {
+                            let (cx_u, src_u) = (cx as usize, src_x as usize);
+                            let c = view.curr_px(ry, cx_u);
+                            tested += 1;
+                            if c == view.key(prow[src_u]) {
+                                matched += 1;
+                                changed += usize::from(c != view.key(prow[cx_u]));
+                            }
+                        }
+                    }
+                    if tested >= 2 && matched * 4 >= tested * 3 && changed >= 1 {
+                        cands[n_cands] = (dx, sx, ry);
+                        n_cands += 1;
+                        if n_cands == cands.len() {
+                            break 'dx_search;
+                        }
+                    }
+                }
+            }
+            if n_cands > before {
+                break;
+            }
+            // Skip past a newly inserted glyph/caret (~12-32 px) to reach the shifted suffix.
+            sx += 48;
+        }
+        if n_cands == cands.len() {
+            break;
+        }
+    }
+
+    let mut best: Option<CopyRect> = None;
+    for &(dx, sx, sy) in &cands[..n_cands] {
+        if let Some(cr) = expand_thin_hshift_dx(view, sx, sy, dx, min_dst_x, excluded)
+            && best.is_none_or(|b| cr.area() > b.area())
+        {
+            best = Some(cr);
+        }
+    }
+    best
+}
+
+/// Detects a thin horizontal intra-line [`CopyRect`] inside a thin partial-damage
+/// row band (`1 <= band_y1 - band_y0 <= 48`, `width >= 128`).
+#[inline(never)]
+fn detect_thin_hshift_in_thin_band(
+    view: FrameView<'_>,
+    band_y0: usize,
+    band_y1: usize,
+    out: &mut Vec<CopyRect>,
+) {
+    let band_h = band_y1.saturating_sub(band_y0);
+    if band_h == 0 || band_h > THIN_HSHIFT_MAX_H || view.width() < THIN_HSHIFT_MIN_W {
+        return;
+    }
+    let bview = BandView::from_frame(view, band_y0, band_y1);
+    let mut probe_rows = [0usize; 3];
+    let n_probe = if band_h == 1 {
+        probe_rows[0] = band_y0;
+        1
+    } else if band_h <= 3 {
+        probe_rows[0] = band_y0;
+        probe_rows[1] = band_y1 - 1;
+        2
+    } else {
+        probe_rows[0] = band_y0 + band_h / 2;
+        probe_rows[1] = band_y0 + band_h / 4;
+        probe_rows[2] = band_y0 + (3 * band_h) / 4;
+        3
+    };
+    let excluded = ExcludedRects::from_copy_rects(out);
+    if let Some(cr) =
+        probe_thin_hshift_in_view(bview, &probe_rows[..n_probe], 0, view.width(), 0, &excluded)
+    {
+        out.push(cr);
+    }
+}
+
+/// Fallback invoked at the end of [`detect_copy_rects_after_tier0_with`] ONLY
+/// when Stages 1–3 emitted zero [`CopyRect`]s and at most 2 isolated Tier-0
+/// probe rows changed (catching thin intra-line horizontal shifts that happened
+/// to fall on a Tier-0 probe row).
+#[inline(never)]
+fn detect_thin_hshift_after_tier0(
+    view: FrameView<'_>,
+    band_y0: usize,
+    band_y1: usize,
+    grid: &Tier0Grid,
+    out: &mut Vec<CopyRect>,
+    excluded: &ExcludedRects,
+) {
+    let n_rows = grid.n_rows as usize;
+    let mut hit_ri = [0usize; 2];
+    let mut n_hits = 0usize;
+    for (ri, &mask) in grid.row_changed_mask.iter().enumerate().take(n_rows) {
+        if mask != 0 {
+            if n_hits == hit_ri.len() {
+                return;
+            }
+            hit_ri[n_hits] = ri;
+            n_hits += 1;
+        }
+    }
+    if n_hits == 0 {
+        return;
+    }
+    let width = view.width();
+    for &ri in &hit_ri[..n_hits] {
+        let ry = grid.row_y(ri);
+        let row_cm = grid.row_changed_mask[ri];
+        let first_si = row_cm.trailing_zeros() as usize;
+        let sx_center = strip_x(first_si);
+        let win_y0 = ry.saturating_sub(THIN_HSHIFT_MAX_H).max(band_y0);
+        let win_y1 = (ry + THIN_HSHIFT_MAX_H + 1).min(band_y1);
+        let seed_x0 = sx_center.saturating_sub(64);
+        let seed_x1 = (sx_center + STRIP_W + 64).min(width);
+        let bview = BandView::from_frame(view, win_y0, win_y1);
+        if let Some(cr) = probe_thin_hshift_in_view(bview, &[ry], seed_x0, seed_x1, 0, excluded) {
+            out.push(cr);
+            return;
+        }
+    }
+}
+
+/// Detects a thin 1D horizontal intra-line [`CopyRect`] inside a `<= 128`-row
+/// Phase-A screened band once two adjacent quadrants (`qx` and `qx + 1`) both
+/// hash-mismatched.
+///
+/// Reads `prev_band` strictly within `[band_y0, band_y1)` so parallel workers
+/// operating on disjoint bands never alias, and enforces `dst_x >= qx * 128`
+/// so already-screened clean quadrants `0..qx` are never modified.
+#[inline(never)]
+pub(crate) fn detect_thin_hshift_in_row_band(
+    curr: ImagePointer<'_, Vec4u8>,
+    prev_band: &[Vec4u8],
+    band_y0: usize,
+    band_y1: usize,
+    has_alpha: bool,
+    qx: usize,
+) -> Option<CopyRect> {
+    let width = curr.width();
+    let x0 = qx * SUBTILE_W;
+    let x1 = (qx + 1) * SUBTILE_W;
+    if width < THIN_HSHIFT_MIN_W || x1 >= width || band_y0 >= band_y1 {
+        return None;
+    }
+    let x2 = (x1 + SUBTILE_W).min(width);
+    let view = BandView::new(curr, prev_band, band_y0, band_y1, has_alpha);
+
+    // Locate the first contiguous dirty vertical run via coarse 16-px probes
+    // inside `qx + 1` (falling back to `qx` if `qx + 1` missed coarse lanes).
+    let find_run = |sx0: usize, sx1: usize| -> Option<(usize, usize)> {
+        let mut run_y0 = None;
+        let mut run_y1 = 0usize;
+        let mut clean_gap = 0usize;
+        for y in band_y0..band_y1 {
+            if view.row_diff_coarse(y, sx0, sx1) {
+                if let Some(start) = run_y0 {
+                    if y + 1 - start > THIN_HSHIFT_MAX_H {
+                        return None;
+                    }
+                    run_y1 = y + 1;
+                    clean_gap = 0;
+                } else {
+                    run_y0 = Some(y);
+                    run_y1 = y + 1;
+                    clean_gap = 0;
+                }
+            } else if run_y0.is_some() {
+                clean_gap += 1;
+                if clean_gap >= 3 {
+                    break;
+                }
+            }
+        }
+        run_y0.map(|s| (s, run_y1))
+    };
+
+    let (seed_x0, seed_x1, run_y0, run_y1) = if let Some((ry0, ry1)) = find_run(x1, x2) {
+        (x1, x2, ry0, ry1)
+    } else if let Some((ry0, ry1)) = find_run(x0, x1) {
+        (x0, x1, ry0, ry1)
+    } else {
+        return None;
+    };
+    let run_h = run_y1 - run_y0;
+    if run_h == 0 || run_h > THIN_HSHIFT_MAX_H {
+        return None;
+    }
+    // Reject tall multi-region redraws (e.g. tab switch with a top chrome bar
+    // plus a changed page body below a clean gap inside the same 128-row band).
+    let mut check_y = run_y0 + THIN_HSHIFT_MAX_H + 8;
+    while check_y < band_y1 {
+        if view.row_diff_coarse(check_y, seed_x0, seed_x1) {
+            return None;
+        }
+        check_y += 24;
+    }
+
+    let mut probe_rows = [0usize; 3];
+    let n_probe = if run_h == 1 {
+        probe_rows[0] = run_y0;
+        1
+    } else if run_h <= 3 {
+        probe_rows[0] = run_y0;
+        probe_rows[1] = run_y1 - 1;
+        2
+    } else {
+        probe_rows[0] = run_y0 + run_h / 2;
+        probe_rows[1] = run_y0 + run_h / 4;
+        probe_rows[2] = run_y0 + (3 * run_h) / 4;
+        3
+    };
+    let excluded = ExcludedRects::from_copy_rects(&[]);
+    probe_thin_hshift_in_view(
+        view,
+        &probe_rows[..n_probe],
+        seed_x0,
+        seed_x1,
+        x0,
+        &excluded,
+    )
+}
+
 /// Out-of-line multi-stage detector invoked ONLY after Tier 0 detects at least
 /// one changed probe strip in `[band_y0, band_y1)`.
 #[inline(always)]
@@ -2803,6 +3534,9 @@ pub(super) fn detect_copy_rects_after_tier0_with<K: RowDiffKernel, const HAS_ALP
         stage1_vertical::<K, HAS_ALPHA>(kernel, view, band_y0, band_y1, grid, out, &mut excluded);
     if !dominant {
         detect_stages_2_and_3(view, band_y0, band_y1, grid, hints, out, &mut excluded);
+    }
+    if out.is_empty() {
+        detect_thin_hshift_after_tier0(view, band_y0, band_y1, grid, out, &excluded);
     }
 }
 
@@ -3265,8 +3999,8 @@ pub(super) fn detect_copy_rects_outcome_with_last_hints_and_tier(
     let (width, height) = (metadata.width as usize, metadata.height as usize);
     if curr.len() < byte_len
         || prev_shadow.len() < byte_len
-        || width < MIN_COPY_DIM as usize
-        || height < MIN_COPY_DIM as usize
+        || width < THIN_HSHIFT_MIN_W
+        || height == 0
     {
         return CopyRectDetectOutcome::default();
     }
@@ -3300,7 +4034,17 @@ pub(super) fn detect_copy_rects_outcome_with_last_hints_and_tier(
     if !fast_done {
         for band in active_bands {
             let (y0, y1) = (band.y0 as usize, band.y1 as usize);
-            if y0 >= y1 || y1 > height || y1 - y0 < MIN_COPY_DIM as usize {
+            if y0 >= y1 || y1 > height {
+                continue;
+            }
+            let band_h = y1 - y0;
+            if band_h < MIN_COPY_DIM as usize || width < MIN_COPY_DIM as usize {
+                if band_h <= THIN_HSHIFT_MAX_H && width >= THIN_HSHIFT_MIN_W {
+                    detect_thin_hshift_in_thin_band(view, y0, y1, &mut copy_rects);
+                }
+                if copy_rects.len() >= MAX_COPY_RECTS {
+                    break;
+                }
                 continue;
             }
             let masks = if has_alpha {
