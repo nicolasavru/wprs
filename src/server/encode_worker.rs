@@ -197,10 +197,11 @@ fn run_encode_job(
             content_type,
             copy_rects,
             clear_rects,
-            prepared,
+            mut prepared,
             tiles_tx,
         } => {
             let is_incremental = prepared.is_incremental();
+            let dither_suppressed_rects = prepared.take_dither_suppressed_rects();
             #[cfg(feature = "av1")]
             let is_hybrid_frame = tier0_mode.is_some();
             #[cfg(feature = "av1")]
@@ -248,6 +249,11 @@ fn run_encode_job(
                         .degraded_quads
                         .apply_tile_mask(width, height, rect, 0);
                 }
+            }
+            for rect in dither_suppressed_rects {
+                job.synced
+                    .degraded_quads
+                    .mark_dither_suppressed(width, height, rect);
             }
 
             let wire_bytes = header_wire_bytes.saturating_add(stats.tiles_wire_bytes);

@@ -916,6 +916,7 @@ pub struct DegradedQuads {
     n_qy: usize,
     words: Vec<u64>,
     count: usize,
+    has_dither_suppressed: bool,
 }
 
 impl DegradedQuads {
@@ -930,9 +931,28 @@ impl DegradedQuads {
     }
 
     #[inline]
+    pub fn has_dither_suppressed(&self) -> bool {
+        self.has_dither_suppressed
+    }
+
+    #[inline]
     pub fn clear(&mut self) {
         self.count = 0;
         self.words.clear();
+        self.has_dither_suppressed = false;
+    }
+
+    /// Marks every `128x128` quadrant overlapping `rect` as degraded due to
+    /// Hybrid-only `±1..2` LSB dither suppression inside a tolerant `CopyRect`
+    /// so idle sharp refresh syncs exact pixels from the live committed buffer.
+    pub fn mark_dither_suppressed(&mut self, width: u32, height: u32, rect: TileRect) {
+        if rect.w == 0 || rect.h == 0 || width == 0 || height == 0 {
+            return;
+        }
+        self.mark_intersecting_quads(width, height, rect);
+        if self.count > 0 {
+            self.has_dither_suppressed = true;
+        }
     }
 
     fn ensure_dims(&mut self, width: u32, height: u32) {
@@ -947,6 +967,7 @@ impl DegradedQuads {
             self.count = 0;
             self.words.clear();
             self.words.resize(needed_words, 0);
+            self.has_dither_suppressed = false;
         } else if self.words.len() < needed_words {
             self.words.resize(needed_words, 0);
         }
@@ -1034,6 +1055,7 @@ impl DegradedQuads {
         }
         if self.count == 0 {
             self.words.clear();
+            self.has_dither_suppressed = false;
         }
     }
 
@@ -1104,6 +1126,7 @@ impl DegradedQuads {
         }
         if self.count == 0 {
             self.words.clear();
+            self.has_dither_suppressed = false;
         }
     }
 

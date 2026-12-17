@@ -148,6 +148,70 @@ impl ShadowQuadHashes {
         }
     }
 
+    /// Recomputes cached hashes for every `128x128` quadrant overlapping `rect`
+    /// inside currently valid bands, preserving `band_valid` for unchanged
+    /// sibling columns (e.g. a narrow scrolling sidebar inside a 4K frame).
+    pub(super) fn resync_rect(
+        &mut self,
+        key: &tile_hash::TileHashKey,
+        raw_pixels: &[u8],
+        rect: TileRect,
+    ) {
+        if self.n_qy == 0 || self.height == 0 || rect.w == 0 || rect.h == 0 {
+            return;
+        }
+        assert!(
+            raw_pixels.len() >= (self.height - 1) * self.stride + self.width * 4,
+            "shadow slice shorter than matched QuadHashes extent"
+        );
+        let qx0 = (rect.x as usize) / SUBTILE_W;
+        let qx1 = ((rect.x + rect.w) as usize)
+            .div_ceil(SUBTILE_W)
+            .min(self.n_qx);
+        let qy0 = (rect.y as usize) / SUBTILE_H;
+        let qy1 = ((rect.y + rect.h) as usize)
+            .div_ceil(SUBTILE_H)
+            .min(self.n_qy);
+        for qy in qy0..qy1 {
+            if self.band_valid[qy] == 0 {
+                continue;
+            }
+            let y0 = qy * SUBTILE_H;
+            let ch = (self.height - y0).min(SUBTILE_H);
+            let row_base = qy * self.stride_quads;
+            for qx in qx0..qx1 {
+                let x0 = qx * SUBTILE_W;
+                let cw = (self.width - x0).min(SUBTILE_W);
+                let qrect = TileRect {
+                    x: x0 as u32,
+                    y: y0 as u32,
+                    w: cw as u32,
+                    h: ch as u32,
+                };
+                // SAFETY: `raw_pixels` extent is asserted above and `qrect` is
+                // strictly within `self.width x self.height`.
+                let scan = unsafe {
+                    if self.has_alpha {
+                        tile_hash::hash_rect_from_shadow::<true>(
+                            key,
+                            raw_pixels.as_ptr(),
+                            self.stride,
+                            qrect,
+                        )
+                    } else {
+                        tile_hash::hash_rect_from_shadow::<false>(
+                            key,
+                            raw_pixels.as_ptr(),
+                            self.stride,
+                            qrect,
+                        )
+                    }
+                };
+                self.hashes[row_base + qx] = scan.hash;
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn matches(
         &self,
@@ -257,7 +321,7 @@ impl SyncQuadHashes<'_> {
     /// # Panics
     /// Panics if `qy >= self.n_qy`.
     #[inline]
-    unsafe fn band_valid(&self, qy: usize) -> bool {
+    pub(super) unsafe fn band_valid(&self, qy: usize) -> bool {
         assert!(qy < self.n_qy);
         // SAFETY: Bounds checked above; caller guarantees exclusive access to band `qy`.
         unsafe { self.band_valid_base.add(qy).read() != 0 }
@@ -284,7 +348,7 @@ impl SyncQuadHashes<'_> {
     /// Panics if `qy >= self.n_qy`.
     #[inline]
     #[allow(clippy::mut_from_ref)]
-    unsafe fn band_hashes_mut(&self, qy: usize) -> &mut [tile_hash::TileHash] {
+    pub(super) unsafe fn band_hashes_mut(&self, qy: usize) -> &mut [tile_hash::TileHash] {
         assert!(qy < self.n_qy);
         // SAFETY: Bounds checked above; caller guarantees exclusive access to
         // disjoint band `qy` of length `self.n_qx <= self.stride_quads`.
@@ -2597,6 +2661,7 @@ unsafe fn confirm_full_overwrite_band<const HAS_ALPHA: bool>(
     if n_strips < 4 {
         return false;
     }
+    let step_x = scroll::strip_step_x(width);
     let min_changed = if was_valid {
         (n_strips * 4).div_ceil(5)
     } else {
@@ -2615,7 +2680,7 @@ unsafe fn confirm_full_overwrite_band<const HAS_ALPHA: bool>(
         let row_off = y * ctx.stride + scroll::STRIP_START_X * 4;
         // SAFETY: `ch >= 32` implies `ry < ch`, so `y < ctx.y1`;
         // `scroll::strip_count`'s safety-usable invariant guarantees
-        // `STRIP_START_X + (n_strips - 1) * STRIP_STEP_X + STRIP_W <= width`,
+        // `STRIP_START_X + (n_strips - 1) * strip_step_x(width) + STRIP_W <= width`,
         // and caller guarantees `ctx.data` is readable through
         // `(ctx.y1 - 1) * ctx.stride + width * 4`.
         let row_curr = unsafe { ctx.data.ptr().add(row_off) };
@@ -2627,7 +2692,7 @@ unsafe fn confirm_full_overwrite_band<const HAS_ALPHA: bool>(
         };
         let mut changed = 0usize;
         for si in 0..n_strips {
-            let off_b = si * scroll::STRIP_STEP_X * 4;
+            let off_b = si * step_x * 4;
             let mut diff = 0u64;
             for k in 0..(scroll::STRIP_W / 2) {
                 // SAFETY: `STRIP_W == 16` pixels (`64` bytes = `8 * 8` bytes),
@@ -4173,6 +4238,308 @@ fn update_motion_bypass(tracker: &mut MotionBypassTracker, plan: &FrameCachePlan
     }
 }
 
+#[inline(always)]
+fn px_exact<const HAS_ALPHA: bool>(c: Vec4u8, sh: Vec4u8) -> bool {
+    c.0 == sh.0 && c.1 == sh.1 && c.2 == sh.2 && (!HAS_ALPHA || c.3 == sh.3)
+}
+
+#[inline(always)]
+fn px_within_tol<const HAS_ALPHA: bool>(c: Vec4u8, sh: Vec4u8, tol: u8) -> bool {
+    c.0.abs_diff(sh.0) <= tol
+        && c.1.abs_diff(sh.1) <= tol
+        && c.2.abs_diff(sh.2) <= tol
+        && (!HAS_ALPHA || c.3 == sh.3)
+}
+
+/// Diffs a single quadrant row (`src.len() == sh.len() <= SUBTILE_W`) completely
+/// covered by a tolerant `CopyRect`, keeping `sh` unchanged on exact or
+/// `<= tol` RGB mismatches and updating `sh` + returning `(min_x, max_x)` for
+/// dirty pixels outside tolerance.
+#[inline]
+fn diff_quad_row_tol_all<const HAS_ALPHA: bool>(
+    src: &[Vec4u8],
+    sh: &mut [Vec4u8],
+    tol: u8,
+    suppressed: &mut bool,
+) -> (u8, u8) {
+    let mut any_diff = false;
+    let mut any_dirty = false;
+    for (&c, &s) in src.iter().zip(sh.iter()) {
+        let exact = px_exact::<HAS_ALPHA>(c, s);
+        let within = px_within_tol::<HAS_ALPHA>(c, s, tol);
+        any_diff |= !exact;
+        any_dirty |= !within;
+    }
+    if any_diff && !any_dirty {
+        *suppressed = true;
+        return (u8::MAX, 0);
+    }
+    if !any_dirty {
+        return (u8::MAX, 0);
+    }
+    let (mut row_min, mut row_max) = (u8::MAX, 0u8);
+    for (lx, (&c, s)) in src.iter().zip(sh.iter_mut()).enumerate() {
+        let exact = px_exact::<HAS_ALPHA>(c, *s);
+        if exact {
+            continue;
+        }
+        if px_within_tol::<HAS_ALPHA>(c, *s, tol) {
+            *suppressed = true;
+        } else {
+            *s = c;
+            row_min = row_min.min(lx as u8);
+            row_max = row_max.max((lx + 1) as u8);
+        }
+    }
+    (row_min, row_max)
+}
+
+/// Hybrid-only Phase-A diff worker for frames with tolerant `CopyRect`s
+/// (`dither_tol_mask != 0`). Suppresses per-channel RGB differences `<= tol`
+/// (with exact alpha when `HAS_ALPHA`) strictly inside `tol_rects` while keeping
+/// `shadow == prev_shifted` so server and client stay bit-aligned and marking
+/// every suppressed slot in `suppressed_slots` for idle lossless settle.
+///
+/// # Safety
+/// Caller must guarantee `sub_bands` cover strictly in-bounds, pairwise-disjoint
+/// row ranges in `shadow` and `src_img`, with `shadow` already containing
+/// `prev_shifted` from `apply_copy_rects_in_place_pool`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn diff_and_update_dither_tol_worker_with<const HAS_ALPHA: bool>(
+    src_img: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
+    n_qx: usize,
+    sub_bands: &[ScanSubBand],
+    tol_rects: &[TileRect],
+    tol: u8,
+    dirty_slots: &[AtomicU32],
+    suppressed_slots: &[AtomicBool],
+    slot_scans: Option<&SlotScans>,
+    cache_non_empty: bool,
+    next_idx: &AtomicUsize,
+) {
+    let width = src_img.width();
+    let stride = shadow.stride();
+    let n_sub = sub_bands.len();
+    loop {
+        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+        if idx >= n_sub {
+            break;
+        }
+        match sub_bands[idx] {
+            ScanSubBand::Strip1D { rect, slot_idx } => {
+                let x0 = rect.x as usize;
+                let x1 = x0 + rect.w as usize;
+                let y0 = rect.y as usize;
+                let y1 = y0 + rect.h as usize;
+                let mut dirty = false;
+                let mut suppressed = false;
+                for y in y0..y1 {
+                    let y_u32 = y as u32;
+                    let mut row_tol = [(0usize, 0usize); MAX_COPY_RECTS];
+                    let mut n_tol = 0usize;
+                    for r in tol_rects {
+                        if y_u32 >= r.y && y_u32 < r.y + r.h {
+                            let tx0 = (r.x as usize).max(x0);
+                            let tx1 = ((r.x + r.w) as usize).min(x1);
+                            if tx0 < tx1 {
+                                row_tol[n_tol] = (tx0, tx1);
+                                n_tol += 1;
+                            }
+                        }
+                    }
+                    // SAFETY: Disjoint strip `rect` is exclusively owned and in-bounds
+                    // in `shadow`, and `Vec4u8` is `repr(C, packed)` (align 1).
+                    let sh_row = unsafe {
+                        slice::from_raw_parts_mut(
+                            shadow.row_ptr(y, x0 * 4).cast::<Vec4u8>(),
+                            rect.w as usize,
+                        )
+                    };
+                    for (lx, sh_slot) in sh_row.iter_mut().enumerate() {
+                        let x = x0 + lx;
+                        let c = src_img.read(y, x);
+                        let sh = *sh_slot;
+                        if px_exact::<HAS_ALPHA>(c, sh) {
+                            continue;
+                        }
+                        let in_tol = n_tol > 0
+                            && row_tol[..n_tol]
+                                .iter()
+                                .any(|&(tx0, tx1)| x >= tx0 && x < tx1);
+                        if in_tol && px_within_tol::<HAS_ALPHA>(c, sh, tol) {
+                            suppressed = true;
+                        } else {
+                            *sh_slot = c;
+                            dirty = true;
+                        }
+                    }
+                }
+                if suppressed {
+                    suppressed_slots[slot_idx].store(true, Ordering::Relaxed);
+                }
+                if dirty {
+                    dirty_slots[slot_idx].store(SlotDirty::FULL_RAW, Ordering::Relaxed);
+                    if let Some(scans) = slot_scans {
+                        // SAFETY: `rect` is finalized in `shadow` and exclusively owned.
+                        let scan = unsafe {
+                            tile_hash::hash_rect_from_shadow::<HAS_ALPHA>(
+                                scans.key(),
+                                shadow.as_ptr(),
+                                stride,
+                                rect,
+                            )
+                        };
+                        // SAFETY: `slot_idx` is exclusively owned by this worker.
+                        unsafe { scans.write(slot_idx, scan) };
+                    }
+                }
+            },
+            ScanSubBand::RowBand2D { y0, y1, slot_base } => {
+                let y0 = y0 as usize;
+                let y1 = y1 as usize;
+                let ch = y1 - y0;
+                for qx in 0..n_qx {
+                    let x0 = qx * SUBTILE_W;
+                    let cw = (width - x0).min(SUBTILE_W);
+                    let x1 = x0 + cw;
+                    let slot_idx = slot_base + qx;
+                    let qrect = TileRect {
+                        x: x0 as u32,
+                        y: y0 as u32,
+                        w: cw as u32,
+                        h: ch as u32,
+                    };
+                    let mut bbox = QuadBbox::CLEAN;
+                    let mut suppressed = false;
+                    let mut src_buf = [Vec4u8(0, 0, 0, 0); SUBTILE_W];
+                    for ry in 0..ch {
+                        let y = y0 + ry;
+                        let y_u32 = y as u32;
+                        let mut row_tol = [(0usize, 0usize); MAX_COPY_RECTS];
+                        let mut n_tol = 0usize;
+                        for r in tol_rects {
+                            if y_u32 >= r.y && y_u32 < r.y + r.h {
+                                let tx0 = (r.x as usize).max(x0);
+                                let tx1 = ((r.x + r.w) as usize).min(x1);
+                                if tx0 < tx1 {
+                                    row_tol[n_tol] = (tx0, tx1);
+                                    n_tol += 1;
+                                }
+                            }
+                        }
+                        let src_row = &mut src_buf[..cw];
+                        src_img.sub_row(y, x0, cw).copy_to_nonoverlapping(src_row);
+                        // SAFETY: Disjoint `RowBand2D` `[y0, y1)` is exclusively owned and
+                        // in-bounds in `shadow`, and `Vec4u8` is `repr(C, packed)` (align 1).
+                        let sh_row = unsafe {
+                            slice::from_raw_parts_mut(
+                                shadow.row_ptr(y, x0 * 4).cast::<Vec4u8>(),
+                                cw,
+                            )
+                        };
+                        let (row_min, row_max) = if n_tol == 1 && row_tol[0] == (x0, x1) {
+                            diff_quad_row_tol_all::<HAS_ALPHA>(
+                                src_row,
+                                sh_row,
+                                tol,
+                                &mut suppressed,
+                            )
+                        } else if n_tol == 0 {
+                            let (mut rmin, mut rmax) = (u8::MAX, 0u8);
+                            for (lx, (&c, s)) in src_row.iter().zip(sh_row.iter_mut()).enumerate() {
+                                if !px_exact::<HAS_ALPHA>(c, *s) {
+                                    *s = c;
+                                    rmin = rmin.min(lx as u8);
+                                    rmax = rmax.max((lx + 1) as u8);
+                                }
+                            }
+                            (rmin, rmax)
+                        } else {
+                            let (mut rmin, mut rmax) = (u8::MAX, 0u8);
+                            for (lx, (&c, s)) in src_row.iter().zip(sh_row.iter_mut()).enumerate() {
+                                if px_exact::<HAS_ALPHA>(c, *s) {
+                                    continue;
+                                }
+                                let x = x0 + lx;
+                                let in_tol = row_tol[..n_tol]
+                                    .iter()
+                                    .any(|&(tx0, tx1)| x >= tx0 && x < tx1);
+                                if in_tol && px_within_tol::<HAS_ALPHA>(c, *s, tol) {
+                                    suppressed = true;
+                                } else {
+                                    *s = c;
+                                    rmin = rmin.min(lx as u8);
+                                    rmax = rmax.max((lx + 1) as u8);
+                                }
+                            }
+                            (rmin, rmax)
+                        };
+                        if row_min < row_max {
+                            bbox.min_x = bbox.min_x.min(row_min);
+                            bbox.max_x = bbox.max_x.max(row_max);
+                            bbox.min_y = bbox.min_y.min(ry as u8);
+                            bbox.max_y = bbox.max_y.max((ry + 1) as u8);
+                        }
+                    }
+                    if suppressed {
+                        suppressed_slots[slot_idx].store(true, Ordering::Relaxed);
+                    }
+                    if !bbox.is_dirty() {
+                        continue;
+                    }
+                    let max_crop_area = (cw * ch * CROP_MAX_AREA_PCT) / 100;
+                    let crop_area =
+                        usize::from(bbox.max_x - bbox.min_x) * usize::from(bbox.max_y - bbox.min_y);
+                    if crop_area > max_crop_area {
+                        dirty_slots[slot_idx].store(SlotDirty::FULL_RAW, Ordering::Relaxed);
+                        if let Some(scans) = slot_scans {
+                            // SAFETY: `qrect` is finalized in `shadow` and exclusively owned.
+                            let scan = unsafe {
+                                tile_hash::hash_rect_from_shadow::<HAS_ALPHA>(
+                                    scans.key(),
+                                    shadow.as_ptr(),
+                                    stride,
+                                    qrect,
+                                )
+                            };
+                            // SAFETY: `slot_idx` is exclusively owned by this worker.
+                            unsafe { scans.write(slot_idx, scan) };
+                        }
+                    } else {
+                        let has_quad_hash =
+                            cache_non_empty && crop_area >= CROP_CACHE_LOOKUP_MIN_PIXELS;
+                        if has_quad_hash && let Some(scans) = slot_scans {
+                            // SAFETY: `qrect` is finalized in `shadow` and exclusively owned.
+                            let scan = unsafe {
+                                tile_hash::hash_rect_from_shadow::<HAS_ALPHA>(
+                                    scans.key(),
+                                    shadow.as_ptr(),
+                                    stride,
+                                    qrect,
+                                )
+                            };
+                            // SAFETY: `slot_idx` is exclusively owned by this worker.
+                            unsafe { scans.write(slot_idx, scan) };
+                        }
+                        dirty_slots[slot_idx].store(
+                            SlotDirty::encode_cropped(
+                                bbox.min_x,
+                                bbox.max_x,
+                                bbox.min_y,
+                                bbox.max_y,
+                                has_quad_hash,
+                            ),
+                            Ordering::Relaxed,
+                        );
+                    }
+                }
+            },
+        }
+    }
+}
+
 /// Result of Phase-A incremental `wl_shm` -> [`ShadowBuffer`] diffing
 /// performed inside `with_buffer_contents` without mutating [`ServerTileCache`]
 /// or emitting any wire data.
@@ -4187,6 +4554,7 @@ pub struct IncrementalSnapshot {
     dirty_slots: Vec<AtomicU32>,
     slot_scans: Option<SlotScans>,
     copy_rects: Vec<CopyRect>,
+    dither_suppressed_rects: Vec<TileRect>,
     phase_a_owners: Option<PhaseAOwners>,
     p: usize,
 }
@@ -4238,6 +4606,7 @@ pub struct PreparedFrame {
     pub(super) cache_plan: Option<FrameCachePlan>,
     pub(super) uncached_tiles: Vec<TileRect>,
     pub(super) uncached_metas: Vec<TileEncodeMeta>,
+    pub(super) dither_suppressed_rects: Vec<TileRect>,
     pub(super) affinity: Option<PhaseBAffinity>,
 }
 
@@ -4255,6 +4624,13 @@ impl PreparedFrame {
             Some(plan) => &plan.tile_rects,
             None => &self.uncached_tiles,
         }
+    }
+
+    /// Quadrants/strips whose `±1..2` LSB dither was suppressed inside verified
+    /// tolerant `CopyRect`s in `Hybrid` mode (always empty in `Lossless`).
+    #[inline]
+    pub fn take_dither_suppressed_rects(&mut self) -> Vec<TileRect> {
+        std::mem::take(&mut self.dither_suppressed_rects)
     }
 
     /// Whether this frame is an incremental update (`true`) or full frame (`false`).
@@ -4352,6 +4728,7 @@ pub(crate) fn snapshot_incremental_frame_impl(
         shadow.decompress_cold(compressor);
     }
 
+    let allow_dither_tol = matches!(mode, CompressionMode::Hybrid { .. });
     let copy_outcome = scroll::detect_copy_rects_outcome_with_last_and_hints(
         data,
         &shadow.raw_pixels()[..byte_len],
@@ -4359,8 +4736,16 @@ pub(crate) fn snapshot_incremental_frame_impl(
         bands,
         last_copy_rects.as_deref(),
         hints,
+        allow_dither_tol,
     );
     let mut copy_rects = copy_outcome.copy_rects;
+    let dither_tol_mask = copy_outcome.dither_tol_mask;
+    if dither_tol_mask != 0 {
+        assert!(
+            allow_dither_tol,
+            "dither tolerance mask must be zero outside Hybrid mode."
+        );
+    }
 
     let width = metadata.width as usize;
     let height = metadata.height as usize;
@@ -4377,14 +4762,22 @@ pub(crate) fn snapshot_incremental_frame_impl(
     let aos = data.cast::<Vec4u8>();
     let src_img = ImagePointer::new(aos, width, height, stride_px);
 
-    let fused_vert = match copy_rects.as_slice() {
-        [sr] if sr.is_pure_vertical() && scroll_sub_band_range_if_2d(&sub_bands, *sr).is_some() => {
-            Some(*sr)
-        },
-        _ => None,
+    let fused_vert = if dither_tol_mask == 0 {
+        match copy_rects.as_slice() {
+            [sr] if sr.is_pure_vertical()
+                && sr.w as usize * 2 >= width
+                && scroll_sub_band_range_if_2d(&sub_bands, *sr).is_some() =>
+            {
+                Some(*sr)
+            },
+            _ => None,
+        }
+    } else {
+        None
     };
     let p = compressor.pool.parallelism();
-    let use_affinity = fused_vert.is_none() && p > 1 && p <= MAX_AFFINITY_WORKERS;
+    let use_affinity =
+        dither_tol_mask == 0 && fused_vert.is_none() && p > 1 && p <= MAX_AFFINITY_WORKERS;
     let stack_owners = [const { AtomicU8::new(0) }; MAX_STACK_OWNERS];
     let heap_owners;
     let phase_a_owners: Option<&[AtomicU8]> = if use_affinity {
@@ -4397,7 +4790,95 @@ pub(crate) fn snapshot_incremental_frame_impl(
     } else {
         None
     };
-    if let Some(sr) = fused_vert {
+    let mut dither_suppressed_rects = Vec::new();
+    if dither_tol_mask != 0 {
+        scroll::apply_copy_rects_in_place_pool(
+            &mut shadow.raw_pixels_mut()[..byte_len],
+            stride,
+            &copy_rects,
+            &mut compressor.pool,
+            tier,
+            false,
+        );
+        shadow.quad_hashes.invalidate_all();
+        let mut tol_rects = [TileRect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        }; MAX_COPY_RECTS];
+        let mut n_tol_rects = 0usize;
+        for (i, cr) in copy_rects.iter().enumerate() {
+            if ((dither_tol_mask >> i) & 1) != 0 {
+                tol_rects[n_tol_rects] = cr.dst_rect();
+                n_tol_rects += 1;
+            }
+        }
+        let tol_rects = &tol_rects[..n_tol_rects];
+        let suppressed_slots: Vec<AtomicBool> =
+            (0..total_slots).map(|_| AtomicBool::new(false)).collect();
+        let next_idx = AtomicUsize::new(0);
+        let shadow_rows =
+            DisjointImageMut::from_slice(&mut shadow.raw_pixels_mut()[..byte_len], stride);
+        compressor.pool.execute(n_sub, |_| {
+            // SAFETY: `sub_bands` cover strictly disjoint regions in `shadow`.
+            unsafe {
+                if has_alpha {
+                    diff_and_update_dither_tol_worker_with::<true>(
+                        src_img,
+                        shadow_rows,
+                        n_qx,
+                        &sub_bands,
+                        tol_rects,
+                        scroll::HYBRID_DITHER_TOL,
+                        &dirty_slots,
+                        &suppressed_slots,
+                        slot_scans.as_ref(),
+                        cache_non_empty,
+                        &next_idx,
+                    );
+                } else {
+                    diff_and_update_dither_tol_worker_with::<false>(
+                        src_img,
+                        shadow_rows,
+                        n_qx,
+                        &sub_bands,
+                        tol_rects,
+                        scroll::HYBRID_DITHER_TOL,
+                        &dirty_slots,
+                        &suppressed_slots,
+                        slot_scans.as_ref(),
+                        cache_non_empty,
+                        &next_idx,
+                    );
+                }
+            }
+        });
+        for sb in &sub_bands {
+            match *sb {
+                ScanSubBand::Strip1D { rect, slot_idx } => {
+                    if suppressed_slots[slot_idx].load(Ordering::Relaxed) {
+                        dither_suppressed_rects.push(rect);
+                    }
+                },
+                ScanSubBand::RowBand2D { y0, y1, slot_base } => {
+                    let ch = y1 - y0;
+                    for qx in 0..n_qx {
+                        if suppressed_slots[slot_base + qx].load(Ordering::Relaxed) {
+                            let x0 = qx * SUBTILE_W;
+                            let cw = (width - x0).min(SUBTILE_W);
+                            dither_suppressed_rects.push(TileRect {
+                                x: x0 as u32,
+                                y: y0,
+                                w: cw as u32,
+                                h: ch,
+                            });
+                        }
+                    }
+                },
+            }
+        }
+    } else if let Some(sr) = fused_vert {
         let shadow_rows =
             DisjointImageMut::from_slice(&mut shadow.raw_pixels_mut()[..byte_len], stride);
         let (sb_start, sb_end) = scroll_sub_band_range_if_2d(&sub_bands, sr).unwrap();
@@ -4486,7 +4967,15 @@ pub(crate) fn snapshot_incremental_frame_impl(
             && quad_hashes.matches(width, height, stride, has_alpha, cache.hash_key())
         {
             for cr in &copy_rects {
-                quad_hashes.invalidate_y_range(cr.dst_y as usize, (cr.dst_y + cr.h) as usize);
+                if cr.w as usize * 4 < width {
+                    quad_hashes.resync_rect(
+                        cache.hash_key(),
+                        &raw_pixels[..byte_len],
+                        cr.dst_rect(),
+                    );
+                } else {
+                    quad_hashes.invalidate_y_range(cr.dst_y as usize, (cr.dst_y + cr.h) as usize);
+                }
             }
             for sb in &sub_bands {
                 match *sb {
@@ -4592,6 +5081,7 @@ pub(crate) fn snapshot_incremental_frame_impl(
         dirty_slots,
         slot_scans,
         copy_rects,
+        dither_suppressed_rects,
         phase_a_owners: phase_a_owners.map(PhaseAOwners::from_atomics),
         p,
     })
@@ -4845,6 +5335,7 @@ pub fn finalize_incremental_frame(
         cache_plan,
         uncached_tiles,
         uncached_metas: Vec::new(),
+        dither_suppressed_rects: snapshot.dither_suppressed_rects,
         affinity,
     };
     (header, prepared)
@@ -5235,9 +5726,54 @@ pub fn finalize_full_frame(
         cache_plan,
         uncached_tiles,
         uncached_metas,
+        dither_suppressed_rects: Vec::new(),
         affinity,
     };
     (header, prepared)
+}
+
+/// Copies exact pixels for `rects` from `data` (`wl_shm` backing) into an
+/// existing [`ShadowBuffer`] and invalidates overlapping cached quadrant hashes.
+///
+/// Used by `Hybrid` idle sharp refresh to settle quadrants whose `±1..2` LSB
+/// dither was suppressed inside a tolerant [`CopyRect`] back to exact pixels.
+pub fn sync_shadow_rects_from_buffer(
+    shadow: &mut ShadowBuffer,
+    metadata: BufferMetadata,
+    data: BufferPointer<u8>,
+    rects: &[TileRect],
+    compressor: &mut ShardingCompressor,
+) {
+    let Some(byte_len) = metadata.validate().ok().and_then(|p| p.checked_mul(4)) else {
+        return;
+    };
+    if rects.is_empty() || data.len() < byte_len {
+        return;
+    }
+    shadow.ensure_raw(compressor);
+    if shadow.raw_pixels().len() < byte_len {
+        return;
+    }
+    let width = metadata.width as u32;
+    let height = metadata.height as u32;
+    let stride = metadata.stride as usize;
+    let (raw_pixels, quad_hashes) = shadow.raw_pixels_and_quad_hashes_mut();
+    let shadow_rows = DisjointImageMut::from_slice(&mut raw_pixels[..byte_len], stride);
+    for &rect in rects {
+        if rect.w == 0
+            || rect.h == 0
+            || rect.x.saturating_add(rect.w) > width
+            || rect.y.saturating_add(rect.h) > height
+        {
+            continue;
+        }
+        // SAFETY: `rect` is validated in-bounds for `data` (`>= byte_len`) and
+        // `shadow_rows`, and this loop runs single-threaded on exclusively owned `shadow`.
+        unsafe {
+            copy_rect_to_shadow(data, shadow_rows.as_uninit(), rect);
+        }
+        quad_hashes.invalidate_y_range(rect.y as usize, (rect.y + rect.h) as usize);
+    }
 }
 
 /// Builds an incremental [`RawBufferHeader`] and [`PreparedFrame`] directly
@@ -5420,6 +5956,7 @@ pub fn prepare_shadow_refresh_frame(
         cache_plan,
         uncached_tiles,
         uncached_metas: Vec::new(),
+        dither_suppressed_rects: Vec::new(),
         affinity: None,
     };
     (header, prepared)

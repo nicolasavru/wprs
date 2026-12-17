@@ -1547,7 +1547,7 @@ impl TileRect {
 
 /// Maximum number of disjoint 2D [`CopyRect`] blits carried by a single
 /// incremental frame.
-pub const MAX_COPY_RECTS: usize = 4;
+pub const MAX_COPY_RECTS: usize = 8;
 
 /// 2D pixel-copy blit region replayed before decoding incremental tiles.
 ///

@@ -1148,3 +1148,59 @@ pub fn paint_midline_typing_step(
         [0xF0, 0xF0, 0xF0],
     );
 }
+
+/// Composites a stationary translucent dark frosted-glass rectangle `[x0, x1) x [y0, y1)`
+/// (`alpha_num / 256` blend toward `tint_bgr`) onto `frame`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_translucent_rect(
+    frame: &mut [u8],
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    tint_bgr: [u8; 3],
+    alpha_num: u16,
+) {
+    let stride = w * 4;
+    let inv = 256u16 - alpha_num;
+    let x1 = x1.min(w);
+    let y1 = y1.min(h);
+    for y in y0..y1 {
+        let row = y * stride;
+        for x in x0..x1 {
+            let o = row + x * 4;
+            for c in 0..3usize {
+                frame[o + c] = ((u16::from(frame[o + c]) * inv
+                    + u16::from(tint_bgr[c]) * alpha_num)
+                    >> 8) as u8;
+            }
+        }
+    }
+}
+
+/// Applies deterministic `±1` LSB GPU dither to ~30% of RGB channels in `frame`
+/// (simulating 10-bit->8-bit / color-managed display dithering that breaks
+/// exact 16-px strip hashing while keeping pixels within `±1` LSB).
+pub fn apply_lsb_dither(frame: &mut [u8], w: usize, h: usize, seed: u64) {
+    let stride = w * 4;
+    for y in 0..h {
+        let row = y * stride;
+        for x in 0..w {
+            let mut z = (x as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add((y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                .wrapping_add(seed);
+            z = (z ^ (z >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            let o = row + x * 4;
+            for c in 0..3usize {
+                let bits = (z >> (c * 8 + 16)) & 0xFF;
+                if bits < 77 {
+                    let delta: i16 = if (bits & 1) == 0 { 1 } else { -1 };
+                    frame[o + c] = (i16::from(frame[o + c]) + delta).clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
+}

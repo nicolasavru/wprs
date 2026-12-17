@@ -1844,3 +1844,862 @@ fn test_thin_hshift_boundary_coalesce_and_tier0_hit() {
         }
     }
 }
+
+/// Deterministic `±1` LSB dither applied to ~30% of RGB channels (leaving alpha
+/// exact), breaking 100% of 16-px exact strip hashes while keeping pixels
+/// within `±1` LSB of the shifted source.
+fn apply_dither_lsb1(buf: &mut [u8], w: usize, h: usize, stride: usize, seed: u64) {
+    for y in 0..h {
+        let row = y * stride;
+        for x in 0..w {
+            let mut z = (x as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add((y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                .wrapping_add(seed);
+            z = (z ^ (z >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            let off = row + x * 4;
+            for c in 0..3usize {
+                let bits = (z >> (c * 8 + 16)) & 0xFF;
+                if bits < 77 {
+                    let delta: i16 = if (bits & 1) == 0 { 1 } else { -1 };
+                    let v = i16::from(buf[off + c]) + delta;
+                    buf[off + c] = v.clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_stage4_narrow_pane_hud_diagonal_and_hybrid_dither() {
+    use crate::filtering::scroll::detect_copy_rects_outcome_with_last_hints_and_tier;
+    use crate::serialization::framing::TileRect;
+    use crate::server::link_estimator::DegradedQuads;
+
+    let tiers = arch::Tier::supported_tiers();
+    let tier = *tiers.last().unwrap();
+
+    // 1. Narrow vertical pane (`149x260`, padded stride, `< 256` wide -> rejected
+    //    before `MIN_NARROW_COPY_DIM = 128`, detected cleanly now).
+    {
+        let (w, h, dy) = (149usize, 260usize, 24usize);
+        let stride = w * 4 + 12;
+        let doc = make_textured_doc(w, h + 40, 0x685A_0001, false);
+        let mut prev = vec![0u8; h * stride];
+        let mut curr = vec![0u8; h * stride];
+        blit_doc_sub(&mut prev, stride, &doc, w, (0, 0), (w, h), (0, 0));
+        blit_doc_sub(&mut curr, stride, &doc, w, (0, 0), (w, h), (0, dy));
+        let meta = BufferMetadata {
+            width: w as i32,
+            height: h as i32,
+            stride: stride as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+        let out = detect_copy_rects_outcome_with_last_hints_and_tier(
+            BufferPointer::from_slice(&curr),
+            &prev,
+            meta,
+            None,
+            None,
+            FrameHints::default(),
+            false,
+            tier,
+        );
+        assert_eq!(out.copy_rects.len(), 1, "narrow pane: {:?}", out.copy_rects);
+        assert_eq!(
+            (out.copy_rects[0].dx(), out.copy_rects[0].dy()),
+            (0, -(dy as i64))
+        );
+        assert_eq!(out.dither_tol_mask, 0);
+        verify_copy_rects_match_pixels(
+            &prev,
+            &curr,
+            stride,
+            w as u32,
+            h as u32,
+            &out.copy_rects,
+            false,
+        );
+    }
+
+    // 2. Stage-4a translucent HUD scroll (occluding exact Stage-1 strip columns
+    //    while leaving >80% of the pane exact) + Hybrid-only `±1` LSB dither
+    //    tolerance vs strict Lossless (`allow_dither_tol == false`).
+    {
+        let (w, h) = (640usize, 480usize);
+        let stride = w * 4 + 8;
+        let doc = make_textured_doc(w, h + 48, 0x685A_0002, false);
+        let mut prev = vec![0u8; h * stride];
+        let mut curr = vec![0u8; h * stride];
+        blit_doc_sub(&mut prev, stride, &doc, w, (0, 0), (w, h), (0, 0));
+        blit_doc_sub(&mut curr, stride, &doc, w, (0, 0), (w, h), (0, 20));
+        // Paint a stationary translucent tint directly over the exact Tier-0
+        // strip positions (`64..80` and `192..208`) on `curr` so Stage 1 exact
+        // strip hashing misses completely, while >85% of pixels remain exact.
+        for y in 0..h {
+            for sx in [64usize, 192] {
+                if sx + 16 <= w {
+                    for x in sx..sx + 16 {
+                        let o = y * stride + x * 4;
+                        curr[o] = ((u16::from(curr[o]) * 3 + 40) / 4) as u8;
+                        curr[o + 1] = ((u16::from(curr[o + 1]) * 3 + 40) / 4) as u8;
+                        curr[o + 2] = ((u16::from(curr[o + 2]) * 3 + 40) / 4) as u8;
+                    }
+                }
+            }
+        }
+        let meta = BufferMetadata {
+            width: w as i32,
+            height: h as i32,
+            stride: stride as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+        let hud_out = detect_copy_rects_outcome_with_last_hints_and_tier(
+            BufferPointer::from_slice(&curr),
+            &prev,
+            meta,
+            None,
+            None,
+            FrameHints::default(),
+            false,
+            tier,
+        );
+        assert_eq!(
+            hud_out.copy_rects.len(),
+            1,
+            "HUD scroll: {:?}",
+            hud_out.copy_rects
+        );
+        assert_eq!(
+            (hud_out.copy_rects[0].dx(), hud_out.copy_rects[0].dy()),
+            (0, -20)
+        );
+        assert_eq!(hud_out.dither_tol_mask, 0);
+
+        // Now test `±1` LSB dithered scroll: Lossless (`allow_dither_tol=false`)
+        // must NOT emit a tolerant CopyRect; Hybrid (`allow_dither_tol=true`)
+        // MUST emit one with `dither_tol_mask == 1` and track via `DegradedQuads`.
+        let mut dither_curr = vec![0u8; h * stride];
+        blit_doc_sub(&mut dither_curr, stride, &doc, w, (0, 0), (w, h), (0, 20));
+        apply_dither_lsb1(&mut dither_curr, w, h, stride, 0x685A_D17E);
+        let ll_out = detect_copy_rects_outcome_with_last_hints_and_tier(
+            BufferPointer::from_slice(&dither_curr),
+            &prev,
+            meta,
+            None,
+            None,
+            FrameHints::default(),
+            false,
+            tier,
+        );
+        assert!(
+            ll_out.copy_rects.is_empty() && ll_out.dither_tol_mask == 0,
+            "Lossless must never emit tolerant CopyRect: {ll_out:?}"
+        );
+        let hyb_out = detect_copy_rects_outcome_with_last_hints_and_tier(
+            BufferPointer::from_slice(&dither_curr),
+            &prev,
+            meta,
+            None,
+            None,
+            FrameHints::default(),
+            true,
+            tier,
+        );
+        assert_eq!(hyb_out.copy_rects.len(), 1, "Hybrid dither: {hyb_out:?}");
+        assert_eq!(
+            (hyb_out.copy_rects[0].dx(), hyb_out.copy_rects[0].dy()),
+            (0, -20)
+        );
+        assert_eq!(hyb_out.dither_tol_mask, 1);
+    }
+
+    {
+        let mut dq = DegradedQuads::default();
+        assert!(!dq.has_dither_suppressed());
+        dq.mark_dither_suppressed(
+            640,
+            480,
+            TileRect {
+                x: 0,
+                y: 0,
+                w: 128,
+                h: 128,
+            },
+        );
+        assert!(dq.has_dither_suppressed());
+        assert!(!dq.is_empty());
+        dq.apply_tile_mask(
+            640,
+            480,
+            TileRect {
+                x: 0,
+                y: 0,
+                w: 128,
+                h: 128,
+            },
+            0,
+        );
+        assert!(dq.is_empty());
+        assert!(!dq.has_dither_suppressed());
+    }
+
+    // 3. Stage-4b hint-less 2D diagonal pan (`hints == FrameHints::default()`).
+    if !cfg!(miri) {
+        let (w, h) = (640usize, 480usize);
+        let stride = w * 4 + 16;
+        let doc = make_textured_doc(w + 64, h + 64, 0x685A_0003, false);
+        let mut prev = vec![0u8; h * stride];
+        let mut curr = vec![0u8; h * stride];
+        blit_doc_sub(&mut prev, stride, &doc, w + 64, (0, 0), (w, h), (32, 32));
+        blit_doc_sub(&mut curr, stride, &doc, w + 64, (0, 0), (w, h), (51, 45));
+        let meta = BufferMetadata {
+            width: w as i32,
+            height: h as i32,
+            stride: stride as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+        let out = detect_copy_rects_outcome_with_last_hints_and_tier(
+            BufferPointer::from_slice(&curr),
+            &prev,
+            meta,
+            None,
+            None,
+            FrameHints::default(),
+            false,
+            tier,
+        );
+        assert_eq!(
+            out.copy_rects.len(),
+            1,
+            "hint-less 2D pan: {:?}",
+            out.copy_rects
+        );
+        assert_eq!((out.copy_rects[0].dx(), out.copy_rects[0].dy()), (-19, -13));
+        assert_eq!(out.dither_tol_mask, 0);
+        verify_copy_rects_match_pixels(
+            &prev,
+            &curr,
+            stride,
+            w as u32,
+            h as u32,
+            &out.copy_rects,
+            false,
+        );
+
+        // 4. Flat-margin dither extension: textured code on left half + flat
+        //    dark background on right half, scrolled with `±1` LSB dither; the
+        //    tolerant CopyRect must extend across the flat right margin so noise
+        //    tiles do not leak.
+        let mut margin_doc = vec![0u8; w * (h + 48) * 4];
+        for px in margin_doc.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[30, 30, 34, 0xFF]);
+        }
+        let left_doc = make_textured_doc(w / 2, h + 48, 0x685A_0004, false);
+        blit_doc_sub(
+            &mut margin_doc,
+            w * 4,
+            &left_doc,
+            w / 2,
+            (0, 0),
+            (w / 2, h + 48),
+            (0, 0),
+        );
+        let mut mprev = vec![0u8; h * stride];
+        let mut mcurr = vec![0u8; h * stride];
+        blit_doc_sub(&mut mprev, stride, &margin_doc, w, (0, 0), (w, h), (0, 0));
+        blit_doc_sub(&mut mcurr, stride, &margin_doc, w, (0, 0), (w, h), (0, 24));
+        apply_dither_lsb1(&mut mcurr, w, h, stride, 0x685A_D17F);
+        let mout = detect_copy_rects_outcome_with_last_hints_and_tier(
+            BufferPointer::from_slice(&mcurr),
+            &mprev,
+            meta,
+            None,
+            None,
+            FrameHints::default(),
+            true,
+            tier,
+        );
+        assert_eq!(mout.copy_rects.len(), 1, "margin dither: {mout:?}");
+        assert_eq!(
+            mout.copy_rects[0].w as usize, w,
+            "right margin not extended"
+        );
+        assert_eq!(mout.copy_rects[0].h as usize, h - 24);
+        assert_eq!(mout.dither_tol_mask, 1);
+    }
+}
+
+#[test]
+fn test_dither_tol_worker_miri_safe() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use crate::filtering::phase_a::ScanSubBand;
+    use crate::filtering::phase_a::diff_and_update_dither_tol_worker_with;
+    use crate::filtering::view::DisjointImageMut;
+    use crate::filtering::view::ImagePointer;
+    use crate::serialization::framing::TileRect;
+    use crate::vec4u8::Vec4u8;
+
+    // 149 px = 1 full 128-px quadrant + 21-px odd tail (exercises AVX-512 16-px
+    // + masked tail + padded stride) with RowBand2D (full/partial/outside
+    // `tol_rects`) and Strip1D.
+    let (w, h) = (149usize, 12usize);
+    let stride = w * 4 + 12;
+    let stride_px = stride / 4;
+    let len = h * stride;
+    let tol_rects = [TileRect {
+        x: 0,
+        y: 0,
+        w: 136,
+        h: 12,
+    }];
+    let sub_bands = [
+        ScanSubBand::RowBand2D {
+            y0: 0,
+            y1: 8,
+            slot_base: 0,
+        },
+        ScanSubBand::Strip1D {
+            rect: TileRect {
+                x: 0,
+                y: 8,
+                w: w as u32,
+                h: 4,
+            },
+            slot_idx: 2,
+        },
+    ];
+    for has_alpha in [false, true] {
+        let mut shadow = vec![0x80u8; len];
+        let mut src = shadow.clone();
+        // Inside full-covered quad (x=17, y=2): +2 RGB dither -> suppressed.
+        let o_sup = 2 * stride + 17 * 4;
+        src[o_sup] = 0x82;
+        src[o_sup + 1] = 0x7E;
+        src[o_sup + 2] = 0x81;
+        // Inside partial-covered tail quad (x=130, y=2): +1 RGB + alpha delta.
+        let o_alpha = 2 * stride + 130 * 4;
+        src[o_alpha] = 0x81;
+        src[o_alpha + 3] = 0x81;
+        // Outside `tol_rects` in tail quad (x=140, y=5): +1 RGB -> must stay dirty.
+        let o_out = 5 * stride + 140 * 4;
+        src[o_out] = 0x81;
+        // Strip1D (x=10, y=10): -2 RGB -> suppressed.
+        let o_strip = 10 * stride + 10 * 4;
+        src[o_strip + 1] = 0x7E;
+
+        let bp = BufferPointer::from_slice(&src).cast::<Vec4u8>();
+        let src_img = ImagePointer::new(bp, w, h, stride_px);
+        let dirty_slots = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+        let suppressed_slots = [
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+        ];
+        let next_idx = AtomicUsize::new(0);
+        let sh_rows = DisjointImageMut::from_slice(&mut shadow, stride);
+        // SAFETY: `sub_bands` are in-bounds and pairwise disjoint in `shadow`.
+        unsafe {
+            if has_alpha {
+                diff_and_update_dither_tol_worker_with::<true>(
+                    src_img,
+                    sh_rows,
+                    2,
+                    &sub_bands,
+                    &tol_rects,
+                    2,
+                    &dirty_slots,
+                    &suppressed_slots,
+                    None,
+                    false,
+                    &next_idx,
+                );
+            } else {
+                diff_and_update_dither_tol_worker_with::<false>(
+                    src_img,
+                    sh_rows,
+                    2,
+                    &sub_bands,
+                    &tol_rects,
+                    2,
+                    &dirty_slots,
+                    &suppressed_slots,
+                    None,
+                    false,
+                    &next_idx,
+                );
+            }
+        }
+        // Quad 0: suppressed only, shadow untouched (stays `prev_shifted`).
+        assert_eq!(dirty_slots[0].load(Ordering::Relaxed), 0);
+        assert!(suppressed_slots[0].load(Ordering::Relaxed));
+        assert_eq!(&shadow[o_sup..o_sup + 3], &[0x80, 0x80, 0x80]);
+        // Quad 1: outside pixel dirty; alpha pixel suppressed only when `!has_alpha`.
+        assert_ne!(dirty_slots[1].load(Ordering::Relaxed), 0);
+        assert_eq!(suppressed_slots[1].load(Ordering::Relaxed), !has_alpha);
+        assert_eq!(shadow[o_out], 0x81);
+        assert_eq!(shadow[o_alpha], if has_alpha { 0x81 } else { 0x80 });
+        assert_eq!(shadow[o_alpha + 3], if has_alpha { 0x81 } else { 0x80 });
+        // Strip1D: suppressed only, shadow untouched.
+        assert_eq!(dirty_slots[2].load(Ordering::Relaxed), 0);
+        assert!(suppressed_slots[2].load(Ordering::Relaxed));
+        assert_eq!(shadow[o_strip + 1], 0x80);
+    }
+}
+
+#[test]
+fn test_stage4_resync_rect_and_eight_copy_rects_miri_safe() {
+    use crate::filtering::phase_a::ShadowQuadHashes;
+    use crate::filtering::tile_hash;
+    use crate::serialization::framing::MAX_COPY_RECTS;
+    use crate::serialization::framing::TileRect;
+    use crate::server::link_estimator::DegradedQuads;
+
+    // 1. `ShadowQuadHashes::resync_rect` preserves `band_valid` and sibling
+    //    quadrant hashes while updating overlapped quadrants with padded stride
+    //    and skipping invalidated bands.
+    let (w, h) = (261usize, 12usize);
+    let stride = w * 4 + 12;
+    let mut shadow: Vec<u8> = (0..h * stride)
+        .map(|i| ((i * 37 + (i >> 4) * 19 + 3) & 0xFF) as u8)
+        .collect();
+    let key = tile_hash::TileHashKey::from_seed(0x685A_BEEF);
+    let sentinel = [0xA5u8; 16];
+    for has_alpha in [false, true] {
+        let mut qh = ShadowQuadHashes::default();
+        qh.prepare_for(w, h, stride, has_alpha, &key);
+        qh.mark_all_valid();
+        {
+            let sync = qh.sync_view();
+            for qx in 0..3usize {
+                // SAFETY: Single-threaded test holds exclusive access to `(0, qx)`.
+                unsafe { sync.write_hash(0, qx, sentinel) };
+            }
+        }
+        // Mutate quadrant 0 only and resync a narrow slice overlapping only qx = 0.
+        shadow[stride + 12] ^= 0x5A;
+        shadow[stride + 15] ^= 0x3C;
+        qh.resync_rect(
+            &key,
+            &shadow,
+            TileRect {
+                x: 4,
+                y: 0,
+                w: 60,
+                h: h as u32,
+            },
+        );
+        let q0 = TileRect {
+            x: 0,
+            y: 0,
+            w: 128,
+            h: h as u32,
+        };
+        let bp = BufferPointer::from_slice(&shadow);
+        let expected_q0 = if has_alpha {
+            tile_hash::hash_rect_only_from_ptr::<true>(&key, bp, stride, q0)
+        } else {
+            tile_hash::hash_rect_only_from_ptr::<false>(&key, bp, stride, q0)
+        };
+        {
+            let sync = qh.sync_view();
+            // SAFETY: Single-threaded test holds exclusive access to band 0.
+            assert!(unsafe { sync.band_valid(0) });
+            // SAFETY: Single-threaded test holds exclusive access to band 0.
+            let hashes = unsafe { sync.band_hashes_mut(0) };
+            assert_eq!(hashes[0], expected_q0);
+            assert_eq!(hashes[1], sentinel);
+            assert_eq!(hashes[2], sentinel);
+        }
+        // Invalidated bands must not be re-hashed or marked valid.
+        qh.invalidate_y_range(0, h);
+        qh.resync_rect(
+            &key,
+            &shadow,
+            TileRect {
+                x: 128,
+                y: 0,
+                w: 133,
+                h: h as u32,
+            },
+        );
+        let sync = qh.sync_view();
+        // SAFETY: Single-threaded test holds exclusive access to band 0.
+        assert!(!unsafe { sync.band_valid(0) });
+        // SAFETY: Single-threaded test holds exclusive access to band 0.
+        let hashes = unsafe { sync.band_hashes_mut(0) };
+        assert_eq!(hashes[1], sentinel);
+        assert_eq!(hashes[2], sentinel);
+    }
+
+    // 2. `MAX_COPY_RECTS = 8` disjoint narrow blits replay accurately with padded stride.
+    let (cw, ch) = (133usize, 16usize);
+    let cstride = cw * 4 + 12;
+    let base: Vec<u8> = (0..ch * cstride)
+        .map(|i| ((i * 31 + (i >> 3) * 11 + 5) & 0xFF) as u8)
+        .collect();
+    let rects: Vec<CopyRect> = (0..MAX_COPY_RECTS as u32)
+        .map(|i| CopyRect {
+            src_x: i * 16 + 1,
+            src_y: if (i & 1) == 0 { 4 } else { 0 },
+            dst_x: i * 16 + 1,
+            dst_y: if (i & 1) == 0 { 0 } else { 4 },
+            w: 13,
+            h: 10,
+        })
+        .collect();
+    validate_copy_rects(&rects, cw as u32, ch as u32).unwrap();
+    let mut got = base.clone();
+    apply_copy_rects_in_place(&mut got, cstride, &rects);
+    let mut exp = base.clone();
+    for &cr in &rects {
+        for r in 0..cr.h as usize {
+            let s = (cr.src_y as usize + r) * cstride + cr.src_x as usize * 4;
+            let d = (cr.dst_y as usize + r) * cstride + cr.dst_x as usize * 4;
+            exp[d..d + cr.w as usize * 4].copy_from_slice(&base[s..s + cr.w as usize * 4]);
+        }
+    }
+    assert_eq!(got, exp);
+
+    // 3. `DegradedQuads` dither-suppressed flag tracks and clears with count.
+    let mut dq = DegradedQuads::default();
+    assert!(!dq.has_dither_suppressed());
+    dq.mark_dither_suppressed(
+        640,
+        480,
+        TileRect {
+            x: 0,
+            y: 0,
+            w: 128,
+            h: 128,
+        },
+    );
+    assert!(dq.has_dither_suppressed());
+    dq.apply_tile_mask(
+        640,
+        480,
+        TileRect {
+            x: 0,
+            y: 0,
+            w: 128,
+            h: 128,
+        },
+        0,
+    );
+    assert!(dq.is_empty());
+    assert!(!dq.has_dither_suppressed());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_stage4_hybrid_dither_multiframe_no_drift_and_lossless_parity() {
+    use crate::filtering::ClientTileCache;
+    use crate::filtering::ServerTileCache;
+    use crate::filtering::ShadowBuffer;
+    use crate::filtering::decompress_and_unfilter_streaming_with_stride;
+    use crate::filtering::encode::encode_prepared_frame;
+    use crate::filtering::filter_and_compress_full_streaming;
+    use crate::filtering::finalize_incremental_frame;
+    use crate::filtering::padded_shm_stride;
+    use crate::filtering::prepare_shadow_refresh_frame;
+    use crate::filtering::snapshot_incremental_frame;
+    use crate::filtering::sync_shadow_rects_from_buffer;
+    use crate::serialization::ClientId;
+    use crate::serialization::framing::CompressedTile;
+    use crate::serialization::framing::CompressedTileStream;
+    use crate::serialization::framing::CompressionMode;
+    use crate::serialization::framing::JpegSubsamp;
+    use crate::serialization::framing::TileCacheConfig;
+    use crate::serialization::wayland::WlSurfaceId;
+    use crate::server::link_estimator::DegradedQuads;
+    use crate::sharding_compression::ShardingCompressor;
+
+    let (w, h) = (768usize, 512usize);
+    let stride = w * 4;
+    let meta = BufferMetadata {
+        width: w as i32,
+        height: h as i32,
+        stride: stride as i32,
+        format: BufferFormat::Xrgb8888,
+    };
+    let padded = padded_shm_stride(meta) as usize;
+    let doc = make_textured_doc(w, h + 256, 0x685A_7777, false);
+    let make_frame = |step: usize| -> Vec<u8> {
+        let mut f = vec![0u8; h * stride];
+        blit_doc_sub(&mut f, stride, &doc, w, (0, 0), (w, h), (0, step * 24));
+        if step > 0 {
+            apply_dither_lsb1(&mut f, w, h, stride, 0x685A_1000 + step as u64);
+        }
+        f
+    };
+
+    let frames: Vec<Vec<u8>> = (0..=5usize).map(make_frame).collect();
+    let mut comp = ShardingCompressor::new(NonZeroUsize::new(2).unwrap(), 1).unwrap();
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
+
+    // 1. Hybrid mode: 5 consecutive dithered scroll frames must emit tolerant
+    //    CopyRects, keep `shadow == canvas` bit-identical, bound error to `<= 2`
+    //    LSB across all 5 frames (zero multi-frame drift), and settle exact
+    //    pixels via `sync_shadow_rects_from_buffer` + `prepare_shadow_refresh_frame`.
+    let hybrid_mode = CompressionMode::Hybrid {
+        quality: 90,
+        subsamp: JpegSubsamp::Sub444,
+    };
+    let mut shadow = ShadowBuffer::new();
+    let mut last_cr = LastCopyRects::EMPTY;
+    let mut server_cache = ServerTileCache::with_config(TileCacheConfig::DEFAULT);
+    let mut client_cache = ClientTileCache::new();
+    let mut canvas = vec![0u8; h * padded];
+    let mut degraded = DegradedQuads::default();
+
+    let decode_into = |header: crate::serialization::framing::RawBufferHeader,
+                       tiles: Vec<CompressedTile>,
+                       decomp: &mut ShardingDecompressor,
+                       canvas: &mut [u8],
+                       client_cache: &mut ClientTileCache| {
+        let (tx, rx) = crossbeam_channel::bounded(tiles.len().max(1));
+        for t in tiles {
+            tx.send(Ok(t)).unwrap();
+        }
+        drop(tx);
+        let validated =
+            ValidatedTileStream::new(CompressedTileStream { header, tiles: rx }).unwrap();
+        let crs = validated.copy_rects();
+        if !crs.is_empty() {
+            apply_copy_rects_in_place_parallel(canvas, padded, crs, decomp);
+        }
+        decompress_and_unfilter_streaming_with_stride(
+            validated,
+            decomp,
+            canvas,
+            padded,
+            Some(client_cache),
+        )
+        .unwrap();
+    };
+
+    let mut s0 = None;
+    filter_and_compress_full_streaming(
+        BufferPointer::from_slice(&frames[0]),
+        ClientId(1),
+        WlSurfaceId(1),
+        meta,
+        CompressionMode::Lossless,
+        Some(&mut shadow),
+        Some(&mut server_cache),
+        &mut comp,
+        |s| s0 = Some(s),
+    );
+    let st0 = s0.unwrap();
+    let tiles0: Vec<CompressedTile> = st0.tiles.into_iter().collect();
+    decode_into(
+        st0.header,
+        tiles0,
+        &mut decomp,
+        &mut canvas,
+        &mut client_cache,
+    );
+
+    for (step, frame) in frames.iter().enumerate().skip(1) {
+        let snap = match snapshot_incremental_frame(
+            BufferPointer::from_slice(frame),
+            meta,
+            hybrid_mode,
+            None,
+            &mut shadow,
+            Some(&mut last_cr),
+            FrameHints::default(),
+            Some(&server_cache),
+            &mut comp,
+        ) {
+            crate::filtering::IncrementalSnapshotOutcome::Changed(s) => s,
+            crate::filtering::IncrementalSnapshotOutcome::Unchanged => {
+                panic!("step {step}: expected Changed")
+            },
+        };
+        let (header, mut prepared) = finalize_incremental_frame(
+            snap,
+            ClientId(1),
+            WlSurfaceId(1),
+            &mut shadow,
+            Some(&mut server_cache),
+        );
+        assert_eq!(
+            header.copy_rects.len(),
+            1,
+            "step {step}: expected tolerant CopyRect"
+        );
+        assert_eq!(
+            (header.copy_rects[0].dx(), header.copy_rects[0].dy()),
+            (0, -24)
+        );
+        let suppressed = prepared.take_dither_suppressed_rects();
+        assert!(
+            !suppressed.is_empty(),
+            "step {step}: expected dither_suppressed_rects"
+        );
+        degraded.apply_copy_rects(w as u32, h as u32, &header.copy_rects);
+        for r in suppressed {
+            degraded.mark_dither_suppressed(w as u32, h as u32, r);
+        }
+
+        let (tx, rx) = crossbeam_channel::bounded(prepared.tile_count().max(1));
+        encode_prepared_frame(
+            prepared,
+            &mut shadow,
+            Some(&mut server_cache),
+            &mut comp,
+            tx,
+        );
+        let tiles: Vec<CompressedTile> = rx.into_iter().collect();
+        decode_into(header, tiles, &mut decomp, &mut canvas, &mut client_cache);
+
+        // Verify strict `shadow == canvas` alignment across the entire
+        // lossless-origin dither-suppressed region `[0, h - step * 24)`, and
+        // bounded `<= 2` LSB error vs exact source `frame` across `[0, h - 24)`
+        // (zero multi-frame drift across 5 consecutive dithered scroll steps).
+        let sh_raw = shadow.raw_pixels();
+        let lossless_origin_y1 = h.saturating_sub(step * 24);
+        for y in 0..h - 24 {
+            for x in 0..w {
+                let s_off = y * stride + x * 4;
+                let c_off = y * padded + x * 4;
+                if y < lossless_origin_y1 {
+                    assert_eq!(
+                        &canvas[c_off..c_off + 3],
+                        &sh_raw[s_off..s_off + 3],
+                        "step {step}: client diverged from shadow at ({x}, {y})"
+                    );
+                }
+                for ch in 0..3 {
+                    assert!(
+                        sh_raw[s_off + ch].abs_diff(frame[s_off + ch]) <= 2,
+                        "step {step}: dither drift > 2 LSB at ({x}, {y}) ch={ch}: sh={} cur={}",
+                        sh_raw[s_off + ch],
+                        frame[s_off + ch]
+                    );
+                }
+            }
+        }
+    }
+
+    // Idle settle from live committed buffer `frames[5]` must restore exact pixels!
+    assert!(degraded.has_dither_suppressed());
+    let refresh_rects = degraded.collect_refresh_rects(w as u32, h as u32);
+    assert!(!refresh_rects.is_empty());
+    sync_shadow_rects_from_buffer(
+        &mut shadow,
+        meta,
+        BufferPointer::from_slice(&frames[5]),
+        &refresh_rects,
+        &mut comp,
+    );
+    let (r_hdr, r_prep) = prepare_shadow_refresh_frame(
+        &mut shadow,
+        ClientId(1),
+        WlSurfaceId(1),
+        meta,
+        CompressionMode::Lossless,
+        refresh_rects,
+        Some(&mut server_cache),
+        &mut comp,
+    );
+    let (tx, rx) = crossbeam_channel::bounded(r_prep.tile_count().max(1));
+    encode_prepared_frame(r_prep, &mut shadow, Some(&mut server_cache), &mut comp, tx);
+    let r_tiles: Vec<CompressedTile> = rx.into_iter().collect();
+    decode_into(r_hdr, r_tiles, &mut decomp, &mut canvas, &mut client_cache);
+    for y in 0..h - 24 {
+        for x in 0..w {
+            let s_off = y * stride + x * 4;
+            let c_off = y * padded + x * 4;
+            assert_eq!(
+                &canvas[c_off..c_off + 3],
+                &frames[5][s_off..s_off + 3],
+                "idle settle failed to restore exact pixel at ({x}, {y})"
+            );
+        }
+    }
+
+    // 2. Lossless mode on the exact same dithered frame MUST stay 100% bit-exact
+    //    (`0` dither_suppressed_rects, `0` pixel diffs).
+    let mut ll_shadow = ShadowBuffer::new();
+    let mut ll_server_cache = ServerTileCache::with_config(TileCacheConfig::DEFAULT);
+    let mut ll_client_cache = ClientTileCache::new();
+    let mut ll_canvas = vec![0u8; h * padded];
+    let mut ls0 = None;
+    filter_and_compress_full_streaming(
+        BufferPointer::from_slice(&frames[0]),
+        ClientId(1),
+        WlSurfaceId(1),
+        meta,
+        CompressionMode::Lossless,
+        Some(&mut ll_shadow),
+        Some(&mut ll_server_cache),
+        &mut comp,
+        |s| ls0 = Some(s),
+    );
+    let lst0 = ls0.unwrap();
+    let ltiles0: Vec<CompressedTile> = lst0.tiles.into_iter().collect();
+    decode_into(
+        lst0.header,
+        ltiles0,
+        &mut decomp,
+        &mut ll_canvas,
+        &mut ll_client_cache,
+    );
+
+    let lsnap = match snapshot_incremental_frame(
+        BufferPointer::from_slice(&frames[1]),
+        meta,
+        CompressionMode::Lossless,
+        None,
+        &mut ll_shadow,
+        None,
+        FrameHints::default(),
+        Some(&ll_server_cache),
+        &mut comp,
+    ) {
+        crate::filtering::IncrementalSnapshotOutcome::Changed(s) => s,
+        crate::filtering::IncrementalSnapshotOutcome::Unchanged => panic!("expected Changed"),
+    };
+    let (lhdr, mut lprep) = finalize_incremental_frame(
+        lsnap,
+        ClientId(1),
+        WlSurfaceId(1),
+        &mut ll_shadow,
+        Some(&mut ll_server_cache),
+    );
+    assert!(lprep.take_dither_suppressed_rects().is_empty());
+    let (ltx, lrx) = crossbeam_channel::bounded(lprep.tile_count().max(1));
+    encode_prepared_frame(
+        lprep,
+        &mut ll_shadow,
+        Some(&mut ll_server_cache),
+        &mut comp,
+        ltx,
+    );
+    let ltiles: Vec<CompressedTile> = lrx.into_iter().collect();
+    decode_into(
+        lhdr,
+        ltiles,
+        &mut decomp,
+        &mut ll_canvas,
+        &mut ll_client_cache,
+    );
+    for y in 0..h {
+        for x in 0..w {
+            let s_off = y * stride + x * 4;
+            let c_off = y * padded + x * 4;
+            assert_eq!(
+                &ll_canvas[c_off..c_off + 3],
+                &frames[1][s_off..s_off + 3],
+                "Lossless mode drifted at ({x}, {y})"
+            );
+        }
+    }
+}

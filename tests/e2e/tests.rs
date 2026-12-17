@@ -13432,10 +13432,22 @@ fn e2e_tight_host_damage_buffer_on_full_app_damage_and_scroll() {
         })
     };
     assert!(
-        covers_point(40, 40) && covers_point(55, 55) && covers_point(256, 496),
+        covers_point(40, 40) && covers_point(55, 55) && covers_point(264, 496),
         "Scroll damage must still cover both scrolled viewport and newly revealed rows: {:?}",
         snap4.buffer_damage,
     );
+    for y in 0..h_px {
+        for x in 0..w {
+            let off = (y * w + x) * 4;
+            if frame4[off..off + 4] != frame3[off..off + 4] {
+                assert!(
+                    covers_point(x as i32, y as i32),
+                    "Changed pixel ({x}, {y}) was omitted from buffer_damage: {:?}",
+                    snap4.buffer_damage,
+                );
+            }
+        }
+    }
 }
 
 fn make_opaque_video_frame(width: usize, height: usize, frame_idx: usize) -> Vec<u8> {
