@@ -240,9 +240,18 @@ fn test_connection_slot_session_gating() {
 #[test]
 fn test_frame_ack_and_heartbeat_wire_roundtrip() {
     let requests = [
-        Request::HeartbeatAck { seq: 0 },
-        Request::HeartbeatAck { seq: 42 },
-        Request::HeartbeatAck { seq: u64::MAX },
+        Request::HeartbeatAck {
+            seq: 0,
+            uplink_congested: false,
+        },
+        Request::HeartbeatAck {
+            seq: 42,
+            uplink_congested: true,
+        },
+        Request::HeartbeatAck {
+            seq: u64::MAX,
+            uplink_congested: false,
+        },
     ];
     for req in &requests {
         let req_bytes = rkyv::to_bytes::<RancorError>(req).unwrap();
@@ -360,7 +369,58 @@ fn test_request_and_event_priority_classification() {
         surface: wayland::WlSurfaceId(2),
     };
     assert_eq!(
-        Request::HeartbeatAck { seq: 1 }.priority(),
+        Request::HeartbeatAck {
+            seq: 1,
+            uplink_congested: false,
+        }
+        .priority(),
+        OutboundPriority::High
+    );
+    assert_eq!(
+        Request::Toplevel(xdg_shell::ToplevelRequest {
+            surface: client_surface,
+            payload: xdg_shell::ToplevelRequestPayload::Move(xdg_shell::Move { serial: 1 }),
+        })
+        .priority(),
+        OutboundPriority::High
+    );
+    assert_eq!(
+        Request::Toplevel(xdg_shell::ToplevelRequest {
+            surface: client_surface,
+            payload: xdg_shell::ToplevelRequestPayload::Resize(xdg_shell::Resize {
+                serial: 1,
+                edge: 10,
+            }),
+        })
+        .priority(),
+        OutboundPriority::High
+    );
+    assert_eq!(
+        Request::Toplevel(xdg_shell::ToplevelRequest {
+            surface: client_surface,
+            payload: xdg_shell::ToplevelRequestPayload::ShowWindowMenu {
+                serial: 1,
+                location: (0, 0).into(),
+            },
+        })
+        .priority(),
+        OutboundPriority::High
+    );
+    assert_eq!(
+        Request::TextInput(wayland::TextInputRequest::Deactivate {
+            id: wayland::TextInputId(1),
+        })
+        .priority(),
+        OutboundPriority::High
+    );
+    assert_eq!(
+        Request::TextInput(wayland::TextInputRequest::Commit {
+            id: wayland::TextInputId(1),
+            surface: client_surface,
+            commit_serial: 1,
+            action: wayland::TextInputCommitAction::Disable,
+        })
+        .priority(),
         OutboundPriority::High
     );
     assert_eq!(
@@ -723,7 +783,10 @@ fn test_live_write_read_loop_tile_boundary_interleaving() {
         wayland::TransferId(55),
         wayland::DataToTransfer::final_chunk(b"bulk-after-frame".to_vec()),
     ));
-    let high_hb = Request::HeartbeatAck { seq: 77 };
+    let high_hb = Request::HeartbeatAck {
+        seq: 77,
+        uplink_congested: false,
+    };
     let high_cursor = Request::CursorImage(wayland::CursorImage {
         serial: None,
         seq: 1,
@@ -815,7 +878,10 @@ fn test_live_write_read_loop_strict_surface_fifo_ordering() {
         payload: xdg_shell::ToplevelRequestPayload::SetMaximized,
     });
     let client_disc = Request::ClientDisconnected(client);
-    let high_ack = Request::HeartbeatAck { seq: 99 };
+    let high_ack = Request::HeartbeatAck {
+        seq: 99,
+        uplink_congested: false,
+    };
 
     let rect = framing::TileRect {
         x: 0,
@@ -1151,12 +1217,18 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
 
         // Uncontended single objects flush immediately without waiting for
         // a follow-up message.
-        let single1 = Request::HeartbeatAck { seq: 101 };
+        let single1 = Request::HeartbeatAck {
+            seq: 101,
+            uplink_congested: false,
+        };
         assert!(tx.send(single1.priority(), SendType::Object(single1.clone())));
         assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == single1));
         assert_eq!(write_calls.load(Ordering::Relaxed), 3);
 
-        let single2 = Request::HeartbeatAck { seq: 102 };
+        let single2 = Request::HeartbeatAck {
+            seq: 102,
+            uplink_congested: false,
+        };
         assert!(tx.send(single2.priority(), SendType::Object(single2.clone())));
         assert!(matches!(read_rx.recv().unwrap().1, RecvType::Object(r) if r == single2));
         assert_eq!(write_calls.load(Ordering::Relaxed), 4);
@@ -1534,8 +1606,14 @@ fn test_pointer_motion_coalescing_rules() {
 
     // 5. Request never coalesces.
     let (rtx, rrx) = priority_channel::<SendType<Request>>();
-    let hb1 = Request::HeartbeatAck { seq: 1 };
-    let hb2 = Request::HeartbeatAck { seq: 1 };
+    let hb1 = Request::HeartbeatAck {
+        seq: 1,
+        uplink_congested: false,
+    };
+    let hb2 = Request::HeartbeatAck {
+        seq: 1,
+        uplink_congested: false,
+    };
     assert!(rtx.send(hb1.priority(), SendType::Object(hb1.clone())));
     assert!(rtx.send(hb2.priority(), SendType::Object(hb2.clone())));
     assert!(matches!(rrx.try_recv(), Ok(SendType::Object(r)) if r == hb1));
@@ -1997,7 +2075,10 @@ fn test_video_frame_wire_roundtrip_and_high_priority_preemption() {
 
     // While the off-thread encoder has not yet delivered the VideoFrame, a
     // High-priority HeartbeatAck must preempt and arrive immediately.
-    let high_hb = Request::HeartbeatAck { seq: 555 };
+    let high_hb = Request::HeartbeatAck {
+        seq: 555,
+        uplink_congested: false,
+    };
     assert!(tx.send(high_hb.priority(), SendType::Object(high_hb.clone())));
     let (_, msg_high) = read_rx.recv().unwrap();
     assert!(matches!(msg_high, RecvType::Object(req) if req == high_hb));
@@ -2172,7 +2253,10 @@ fn test_wan_pacing_wakes_on_high_priority_and_lan_records_zero_delay() {
         };
         // Wait for the first 20 KiB tile so write_loop is sleeping on the WAN pacer.
         assert!(stream.tiles.recv().unwrap().is_ok());
-        let high_hb = Request::HeartbeatAck { seq: 888 };
+        let high_hb = Request::HeartbeatAck {
+            seq: 888,
+            uplink_congested: false,
+        };
         let sent_high = Instant::now();
         assert!(tx.send(high_hb.priority(), SendType::Object(high_hb.clone())));
         let (_, msg_high) = read_rx.recv().unwrap();

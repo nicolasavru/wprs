@@ -2027,6 +2027,7 @@ fn test_stage4_narrow_pane_hud_diagonal_and_hybrid_dither() {
                 w: 128,
                 h: 128,
             },
+            0,
         );
         assert!(dq.has_dither_suppressed());
         assert!(!dq.is_empty());
@@ -2039,6 +2040,7 @@ fn test_stage4_narrow_pane_hud_diagonal_and_hybrid_dither() {
                 w: 128,
                 h: 128,
             },
+            0,
             0,
         );
         assert!(dq.is_empty());
@@ -2378,6 +2380,7 @@ fn test_stage4_resync_rect_and_eight_copy_rects_miri_safe() {
             w: 128,
             h: 128,
         },
+        0,
     );
     assert!(dq.has_dither_suppressed());
     dq.apply_tile_mask(
@@ -2389,6 +2392,7 @@ fn test_stage4_resync_rect_and_eight_copy_rects_miri_safe() {
             w: 128,
             h: 128,
         },
+        0,
         0,
     );
     assert!(dq.is_empty());
@@ -2545,7 +2549,7 @@ fn test_stage4_hybrid_dither_multiframe_no_drift_and_lossless_parity() {
         );
         degraded.apply_copy_rects(w as u32, h as u32, &header.copy_rects);
         for r in suppressed {
-            degraded.mark_dither_suppressed(w as u32, h as u32, r);
+            degraded.mark_dither_suppressed(w as u32, h as u32, r, 0);
         }
 
         let (tx, rx) = crossbeam_channel::bounded(prepared.tile_count().max(1));

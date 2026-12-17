@@ -35,7 +35,9 @@ use crate::client::RemoteSurface;
 use crate::client::Role;
 use crate::client::WprsClientState;
 use crate::client::subsurface;
+use crate::constants::WAN_CONSTRAINED_MIN_RTT;
 use crate::fallible_entry::FallibleEntryExt;
+use crate::pipe_pump::WAN_DATA_TRANSFER_CHUNK_BYTES;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
 use crate::serialization::ClientId;
@@ -47,13 +49,20 @@ use crate::serialization::VideoFrame;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::load_recv_timestamp_us;
 use crate::serialization::monotonic_clock_us;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
+use crate::serialization::wayland::DATA_TRANSFER_CHUNK_BYTES;
 use crate::serialization::wayland::DataRequest;
 use crate::serialization::wayland::SelectionMessage;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
+use crate::serialization::wayland::SurfaceRequest;
+use crate::serialization::wayland::SurfaceRequestPayload;
+use crate::serialization::wayland::TextInputRequest;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::serialization::xdg_shell::ToplevelRequest;
+use crate::serialization::xdg_shell::ToplevelRequestPayload;
 
 impl WprsClientState {
     fn request_buffer_resync(&mut self, client_id: ClientId, surface_id: WlSurfaceId) {
@@ -246,25 +255,145 @@ impl WprsClientState {
         Ok(())
     }
 
-    fn is_immediate_request(request: &RecvType<Request>) -> bool {
-        matches!(
-            request,
+    fn on_heartbeat_ack(&mut self, seq: u64, uplink_congested: bool) {
+        let _ = self.heartbeat.on_heartbeat_ack(seq, Instant::now());
+        self.uplink_congested = uplink_congested;
+        let is_wan = uplink_congested
+            || self
+                .heartbeat
+                .last_measured_rtt()
+                .is_some_and(|rtt| rtt >= WAN_CONSTRAINED_MIN_RTT);
+        let chunk_bytes = if is_wan {
+            WAN_DATA_TRANSFER_CHUNK_BYTES
+        } else {
+            DATA_TRANSFER_CHUNK_BYTES
+        };
+        self.pipe_pump.set_max_chunk_bytes(chunk_bytes);
+    }
+
+    fn remote_surface(&self, target: ClientSurface) -> Option<&RemoteSurface> {
+        self.remote_display
+            .clients
+            .get(&target.client)
+            .and_then(|c| c.surfaces.get(&target.surface))
+    }
+
+    fn has_pending_ordered_surface_destroy(&self, target: ClientSurface) -> bool {
+        self.decode_pipeline
+            .has_pending_ordered_matching(|pending| {
+                matches!(
+                    pending,
+                    RecvType::Object(Request::Surface(SurfaceRequest {
+                        surface,
+                        payload: SurfaceRequestPayload::Destroyed,
+                    })) if *surface == target
+                ) || matches!(
+                    pending,
+                    RecvType::Object(Request::ClientDisconnected(cid)) if *cid == target.client
+                )
+            })
+    }
+
+    pub(crate) fn is_immediate_request(&self, request: &RecvType<Request>) -> bool {
+        match request {
             RecvType::Object(
                 Request::HeartbeatAck { .. }
-                    | Request::CursorImage(CursorImage {
-                        status: CursorImageStatus::Hidden | CursorImageStatus::Named(_),
-                        ..
-                    })
-                    | Request::Selection(SelectionMessage::Data { .. })
-                    | Request::Data(DataRequest::TransferData(..))
-            )
-        )
+                | Request::CursorImage(CursorImage {
+                    status: CursorImageStatus::Hidden | CursorImageStatus::Named(_),
+                    ..
+                })
+                | Request::Selection(SelectionMessage::Data { .. })
+                | Request::Data(DataRequest::TransferData(..)),
+            ) => true,
+            RecvType::Object(Request::CursorImage(CursorImage {
+                status: CursorImageStatus::Surface { client_surface, .. },
+                ..
+            })) => {
+                let target = *client_surface;
+                let ready = self
+                    .remote_surface(target)
+                    .is_some_and(|s| s.has_committed_buffer && !s.decoding);
+                ready
+                    && !self
+                        .decode_pipeline
+                        .has_pending_ordered_matching(|pending| match pending {
+                            RecvType::RawBuffer(stream) => {
+                                stream.header.client == target.client
+                                    && stream.header.surface == target.surface
+                            },
+                            RecvType::VideoFrame(frame) => {
+                                frame.client == target.client && frame.surface == target.surface
+                            },
+                            RecvType::Object(Request::Surface(req)) => req.surface == target,
+                            RecvType::Object(Request::ClientDisconnected(cid)) => {
+                                *cid == target.client
+                            },
+                            _ => false,
+                        })
+            },
+            RecvType::Object(Request::Toplevel(ToplevelRequest {
+                surface,
+                payload:
+                    ToplevelRequestPayload::Move(_)
+                    | ToplevelRequestPayload::Resize(_)
+                    | ToplevelRequestPayload::ShowWindowMenu { .. },
+            })) => {
+                let target = *surface;
+                let configured = self.remote_surface(target).is_some_and(
+                    |s| matches!(s.role.as_ref(), Some(Role::XdgToplevel(t)) if t.configured),
+                );
+                configured
+                    && !self
+                        .decode_pipeline
+                        .has_pending_ordered_matching(|pending| {
+                            matches!(
+                                pending,
+                                RecvType::Object(
+                                    Request::Surface(SurfaceRequest {
+                                        surface,
+                                        payload: SurfaceRequestPayload::Destroyed,
+                                    })
+                                    | Request::Toplevel(ToplevelRequest {
+                                        surface,
+                                        payload: ToplevelRequestPayload::Destroyed,
+                                    }),
+                                ) if *surface == target
+                            ) || matches!(
+                                pending,
+                                RecvType::Object(Request::ClientDisconnected(cid))
+                                    if *cid == target.client
+                            )
+                        })
+            },
+            RecvType::Object(Request::TextInput(TextInputRequest::Commit { surface, .. })) => {
+                let target = *surface;
+                self.remote_surface(target).is_some()
+                    && !self.has_pending_ordered_surface_destroy(target)
+                    && !self
+                        .decode_pipeline
+                        .has_pending_ordered_matching(|pending| {
+                            matches!(pending, RecvType::Object(Request::TextInput(_)))
+                        })
+            },
+            RecvType::Object(Request::TextInput(TextInputRequest::Deactivate { .. })) => !self
+                .decode_pipeline
+                .has_pending_ordered_matching(|pending| {
+                    matches!(
+                        pending,
+                        RecvType::Object(Request::TextInput(_) | Request::ClientDisconnected(_))
+                    )
+                }),
+            _ => false,
+        }
     }
 
     fn dispatch_immediate_request(&mut self, request: RecvType<Request>) -> Result<()> {
         match request {
-            RecvType::Object(Request::HeartbeatAck { seq }) => {
-                self.heartbeat.on_heartbeat_ack(seq, Instant::now());
+            RecvType::Object(Request::HeartbeatAck {
+                seq,
+                uplink_congested,
+            }) => {
+                self.on_heartbeat_ack(seq, uplink_congested);
                 Ok(())
             },
             RecvType::Object(Request::CursorImage(cursor_image)) => {
@@ -272,6 +401,8 @@ impl WprsClientState {
             },
             RecvType::Object(Request::Selection(selection)) => self.handle_selection(selection),
             RecvType::Object(Request::Data(data)) => self.handle_data(data),
+            RecvType::Object(Request::Toplevel(toplevel)) => self.handle_toplevel(toplevel),
+            RecvType::Object(Request::TextInput(text_input)) => self.handle_text_input(text_input),
             other => unreachable!("non-immediate request routed to immediate handler: {other:?}"),
         }
     }
@@ -315,8 +446,11 @@ impl WprsClientState {
                 self.handle_client_disconnected(client)
             },
             RecvType::Object(Request::Capabilities(caps)) => self.handle_capabilities(caps),
-            RecvType::Object(Request::HeartbeatAck { seq }) => {
-                self.heartbeat.on_heartbeat_ack(seq, Instant::now());
+            RecvType::Object(Request::HeartbeatAck {
+                seq,
+                uplink_congested,
+            }) => {
+                self.on_heartbeat_ack(seq, uplink_congested);
                 Ok(())
             },
             RecvType::RawBuffer(buffer) => self.dispatch_raw_buffer(buffer),
@@ -412,7 +546,7 @@ impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
     pub fn handle_request(&mut self, request: RecvType<Request>) {
         self.record_server_activity();
-        if Self::is_immediate_request(&request) {
+        if self.is_immediate_request(&request) {
             self.dispatch_immediate_request(request)
                 .log_and_ignore(loc!());
             return;

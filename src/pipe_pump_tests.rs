@@ -479,3 +479,86 @@ fn test_pipe_pump_byte_cap_idle_timeout_epipe_and_cancel_on_drop() {
     let mut got_drop = Vec::new();
     assert_eq!(File::from(r_drop).read_to_end(&mut got_drop).unwrap(), 0);
 }
+
+#[test]
+fn test_chunk_reader_state_wan_16k_cap_and_mid_transfer_shrink() {
+    assert_eq!(WAN_DATA_TRANSFER_CHUNK_BYTES, 16 * 1024);
+    assert_eq!(DATA_TRANSFER_CHUNK_BYTES, 64 * 1024);
+    // Keep the exact 1:4 WAN:LAN ratio and 2.5x / 1.25x payload sizes while
+    // staying well under the per-test Miri budget.
+    #[cfg(miri)]
+    let (wan_cap, lan_cap, part1_len, part2_len) = (128usize, 512usize, 320usize, 160usize);
+    #[cfg(not(miri))]
+    let (wan_cap, lan_cap, part1_len, part2_len) = (
+        WAN_DATA_TRANSFER_CHUNK_BYTES,
+        DATA_TRANSFER_CHUNK_BYTES,
+        40 * 1024,
+        20 * 1024,
+    );
+
+    let reassemble = |chunks: Vec<DataToTransfer>| -> Vec<u8> {
+        let mut out = Vec::with_capacity(chunks.iter().map(|c| c.data.len()).sum());
+        for chunk in chunks {
+            out.extend_from_slice(&chunk.data);
+        }
+        out
+    };
+
+    // 1. Steady WAN cap splits a 2.5-chunk payload into 1 + 1 + 0.5 chunks.
+    let payload: Vec<u8> = (0..part1_len).map(|i| (i % 251) as u8).collect();
+    let mut reader = ScriptedReader {
+        steps: VecDeque::from([Ok(payload.clone())]),
+    };
+    let mut state = ChunkReaderState::default();
+    let mut chunks = Vec::new();
+    assert_eq!(
+        state.step_with_chunk_bytes(&mut reader, 1024 * 1024, 8, wan_cap, &mut |c| {
+            chunks.push(c);
+            true
+        }),
+        ReadStep::Done
+    );
+    let sizes: Vec<usize> = chunks.iter().map(|c| c.data.len()).collect();
+    assert_eq!(sizes, vec![wan_cap, wan_cap, part1_len - 2 * wan_cap]);
+    assert_eq!(reassemble(chunks), payload);
+
+    // 2. Mid-transfer shrink from LAN to WAN cap after 2.5 WAN chunks are
+    //    already buffered emits without losing or reordering bytes.
+    let tail: Vec<u8> = (0..part2_len).map(|i| ((i * 7) % 251) as u8).collect();
+    let mut expected = payload.clone();
+    expected.extend_from_slice(&tail);
+    let mut reader = ScriptedReader {
+        steps: VecDeque::from([
+            Ok(payload),
+            Err(io::Error::new(ErrorKind::WouldBlock, "eagain")),
+            Ok(tail),
+        ]),
+    };
+    let mut state = ChunkReaderState::default();
+    let mut chunks = Vec::new();
+    assert_eq!(
+        state.step_with_chunk_bytes(&mut reader, 1024 * 1024, 8, lan_cap, &mut |c| {
+            chunks.push(c);
+            true
+        }),
+        ReadStep::Continue {
+            made_progress: true
+        }
+    );
+    assert!(chunks.is_empty());
+    loop {
+        let step = state.step_with_chunk_bytes(&mut reader, 1024 * 1024, 2, wan_cap, &mut |c| {
+            chunks.push(c);
+            true
+        });
+        if step == ReadStep::Done {
+            break;
+        }
+    }
+    assert!(
+        chunks.iter().all(|c| c.data.len() <= wan_cap),
+        "expected every chunk <= {wan_cap} bytes after shrink, got {:?}",
+        chunks.iter().map(|c| c.data.len()).collect::<Vec<_>>()
+    );
+    assert_eq!(reassemble(chunks), expected);
+}

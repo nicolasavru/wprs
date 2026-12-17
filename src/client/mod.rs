@@ -1290,6 +1290,7 @@ pub(crate) struct ClientHeartbeatState {
     oldest_unacked_sent_at: Option<Instant>,
     pending_ping: Option<(u64, Instant)>,
     last_rtt_us: Option<u32>,
+    measured_rtt: Option<Duration>,
     input_stalled_logged: bool,
 }
 
@@ -1302,21 +1303,27 @@ impl ClientHeartbeatState {
             oldest_unacked_sent_at: None,
             pending_ping: None,
             last_rtt_us: None,
+            measured_rtt: None,
             input_stalled_logged: false,
         }
     }
 
-    pub(crate) fn on_heartbeat_ack(&mut self, seq: u64, now: Instant) {
+    pub(crate) fn on_heartbeat_ack(&mut self, seq: u64, now: Instant) -> Option<Duration> {
         if let Some((pending_seq, sent_at)) = self.pending_ping
             && pending_seq == seq
         {
-            let rtt_us = now
-                .saturating_duration_since(sent_at)
-                .as_micros()
-                .min(u128::from(u32::MAX)) as u32;
+            let rtt = now.saturating_duration_since(sent_at);
+            let rtt_us = rtt.as_micros().min(u128::from(u32::MAX)) as u32;
             self.last_rtt_us = Some(rtt_us.max(1));
+            self.measured_rtt = Some(rtt);
             self.pending_ping = None;
+            return Some(rtt);
         }
+        None
+    }
+
+    pub(crate) fn last_measured_rtt(&self) -> Option<Duration> {
+        self.measured_rtt
     }
 
     pub(crate) fn on_server_activity(&mut self) {
@@ -1385,6 +1392,7 @@ pub struct WprsClientState {
 
     title_prefix: String,
     pub(crate) heartbeat: ClientHeartbeatState,
+    pub(crate) uplink_congested: bool,
     timed_out: bool,
     session_locked: bool,
 
@@ -1454,6 +1462,7 @@ impl WprsClientState {
                 constants::STALE_INPUT_THRESHOLD,
                 constants::STALL_TIMEOUT,
             ),
+            uplink_congested: false,
             timed_out: false,
             session_locked: false,
             decode_pipeline,

@@ -7495,15 +7495,23 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
             SendType::Object(_) | SendType::VideoFrame(_) => None,
         })
         .collect();
-    assert_eq!(sync_seqs.len(), constants::MAX_IN_FLIGHT_FRAMES);
+    // All synced toplevels are unfocused while detached; with multiple mapped
+    // toplevels, `Background` reserves 1 credit slot for interactive/cursor
+    // commits (`bg_cap = MAX_IN_FLIGHT_FRAMES - 1`).
+    let bg_cap = constants::MAX_IN_FLIGHT_FRAMES.saturating_sub(1).max(1);
+    let expected_deferred = (constants::MAX_IN_FLIGHT_FRAMES + 2) - bg_cap;
+    assert_eq!(sync_seqs.len(), bg_cap);
     assert_eq!(
         h.state.session_ref().frame_backpressure.in_flight_count(),
-        constants::MAX_IN_FLIGHT_FRAMES
+        bg_cap
     );
-    assert_eq!(h.state.session_ref().frame_backpressure.deferred_len(), 2);
+    assert_eq!(
+        h.state.session_ref().frame_backpressure.deferred_len(),
+        expected_deferred
+    );
 
-    // Acking two synced frames flushes the remaining 2 deferred toplevels.
-    for _ in 0..2 {
+    // Acking synced frames flushes the remaining deferred toplevels one by one.
+    for _ in 0..expected_deferred {
         h.ack_frame(sync_seqs.remove(0));
         let flushed_rbs: Vec<u64> = h
             .drain_messages()
@@ -7609,7 +7617,11 @@ fn test_wl_surface_frame_pacing_deferred_detached_and_disconnect_wire() {
     //    so apps never freeze on detach. Refill any extra BDP-scaled credits
     //    opened by `ack_frame(seq0)`'s simulated RTT before testing deferral.
     let mut filler_idx = 0u8;
-    while h.state.session_ref().has_frame_credit() {
+    while h
+        .state
+        .session_ref()
+        .has_frame_credit_for(crate::server::SurfacePriorityClass::Interactive, false)
+    {
         commit_frame(
             &mut h,
             &mut file,
@@ -8721,7 +8733,10 @@ fn test_wprsd_async_encode_keeps_calloop_responsive_to_input_heartbeat_and_ack()
     assert!(
         matches!(
             first_msg,
-            SendType::Object(Request::HeartbeatAck { seq: 77 })
+            SendType::Object(Request::HeartbeatAck {
+                seq: 77,
+                uplink_congested: false
+            })
         ),
         "expected High-priority HeartbeatAck immediately, got {first_msg:?}"
     );
@@ -9625,9 +9640,14 @@ fn test_idle_refresh_gated_until_frame_ack_and_reanchored_on_ack() {
             .has_in_flight_for_surface(sid)
     );
 
-    // 1. `HybridSharp`: mark degraded quads with an expired `last_active` while
-    //    `seq1` is still un-ACKed -> idle refresh must NOT fire or arm a timer.
-    let stale_ts = Instant::now() - Duration::from_secs(1);
+    // 1. `HybridSharp`: mark degraded quads with a fresh tick while `seq1` is
+    //    still un-ACKed -> idle refresh must NOT fire or arm a timer.
+    let now = Instant::now();
+    let stale_ts = now - Duration::from_secs(1);
+    let connected_at = h.state.session_ref().connected_at;
+    let fresh_tick = crate::server::link_estimator::degraded_epoch_tick(
+        now.saturating_duration_since(connected_at),
+    );
     {
         let synced = h
             .state
@@ -9646,17 +9666,18 @@ fn test_idle_refresh_gated_until_frame_ack_and_reanchored_on_ack() {
                 h: 128,
             },
             LOSSY_MASK_FULL,
+            fresh_tick,
         );
         synced.last_active = stale_ts;
     }
-    h.state.maybe_schedule_or_run_idle_refresh(Instant::now());
+    h.state.maybe_schedule_or_run_idle_refresh(now);
     assert_eq!(h.state.session_ref().idle_refresh_frames, 0);
     assert!(h.state.encode_in_flight.is_none());
     assert!(h.state.idle_refresh_timer_deadline.is_none());
 
-    // `FrameAck` clears in-flight status and re-anchors `synced.last_active` to
-    // `now`, so `HybridSharp` must NOT fire synchronously even though delivery
-    // exceeded `idle_refresh_delay_ms`.
+    // `FrameAck` clears in-flight status; because the quad's per-quadrant epoch
+    // is `fresh_tick` (not yet aged by `idle_refresh_delay_ms`), `HybridSharp`
+    // arms the timer instead of firing synchronously.
     h.ack_frame(seq1);
     assert!(
         !h.state
@@ -9668,9 +9689,9 @@ fn test_idle_refresh_gated_until_frame_ack_and_reanchored_on_ack() {
     assert!(h.state.encode_in_flight.is_none());
     assert!(h.state.idle_refresh_timer_deadline.is_some());
 
-    // Once `idle_refresh_delay_ms` elapses after `FrameAck`, `HybridSharp` fires.
+    // Once `idle_refresh_delay_ms` elapses past `fresh_tick`, `HybridSharp` fires.
     h.state
-        .maybe_schedule_or_run_idle_refresh(Instant::now() + Duration::from_secs(1));
+        .maybe_schedule_or_run_idle_refresh(now + Duration::from_secs(1));
     assert_eq!(h.state.session_ref().idle_refresh_frames, 1);
     assert!(h.state.encode_in_flight.is_some());
     h.drain_pending_encode();
@@ -9683,8 +9704,9 @@ fn test_idle_refresh_gated_until_frame_ack_and_reanchored_on_ack() {
     let seq2 = seq2.expect("expected HybridSharp idle refresh RawBuffer");
     assert_eq!(h.state.total_degraded_quad_count(), 0);
 
-    // 2. `VideoLossless`: keep `seq2` un-ACKed while putting the tracker into
-    //    active AV1 mode with an expired `last_video_frame_at`.
+    // 2. `VideoLossless`: keep `seq2` (a non-video-touching frame) un-ACKed
+    //    while putting the tracker into active AV1 mode with an expired
+    //    `last_video_frame_at`.
     #[cfg(feature = "av1")]
     {
         let link = LinkSnapshot::default();
@@ -9732,18 +9754,10 @@ fn test_idle_refresh_gated_until_frame_ack_and_reanchored_on_ack() {
         assert!(h.state.encode_in_flight.is_none());
         assert!(h.state.idle_refresh_timer_deadline.is_none());
 
-        // `FrameAck` re-anchors `last_video_frame_at` via `note_frame_acked`:
-        // must stay in video mode synchronously and arm the post-ACK timer.
-        h.ack_frame(seq2);
-        assert_eq!(h.state.video_idle_lossless_refreshes(), 0);
-        assert!(h.state.is_surface_in_video_mode(sid));
-        assert!(h.state.encode_in_flight.is_none());
-        assert!(h.state.idle_refresh_timer_deadline.is_some());
-
-        // Once `exit_idle_ms` elapses after `FrameAck`, `VideoLossless` fires,
-        // exits video mode, and dispatches the lossless refresh.
-        h.state
-            .maybe_schedule_or_run_idle_refresh(Instant::now() + Duration::from_secs(1));
+        // `seq2` did not touch any video region (`touches_video_region == false`),
+        // so its `FrameAck` does NOT re-anchor `last_video_frame_at`; instead,
+        // `VideoLossless` fires immediately once `seq2` drains.
+        h.ack_frame_async(seq2);
         assert_eq!(h.state.video_idle_lossless_refreshes(), 1);
         assert!(!h.state.is_surface_in_video_mode(sid));
         assert!(h.state.encode_in_flight.is_some());

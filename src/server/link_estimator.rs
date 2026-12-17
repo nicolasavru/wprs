@@ -83,6 +83,21 @@ const MAX_BDP_IN_FLIGHT_FRAMES: usize = 12;
 /// `16 KiB` slice pacing activates (at `1.25x` estimated bandwidth).
 pub const WAN_PACING_MAX_BPS: u64 = 100_000_000;
 
+/// Bandwidth ceiling (40 Mbps) classifying a link as WAN-constrained for
+/// progressive idle-sharpening budgets and `16 KiB` outbound `Bulk` transfer
+/// chunks (alongside [`crate::constants::WAN_CONSTRAINED_MIN_RTT`]).
+pub const WAN_CONSTRAINED_MAX_BPS: u64 = 40_000_000;
+pub use crate::constants::WAN_CONSTRAINED_MIN_RTT;
+
+/// Coarse tick duration (`50 ms`) for per-quadrant `DegradedQuads` epochs
+/// (`u16` wraps every `~54.6 min`).
+pub(crate) const DEGRADED_EPOCH_TICK_MS: u64 = 50;
+
+#[inline]
+pub(crate) fn degraded_epoch_tick(elapsed: Duration) -> u16 {
+    (elapsed.as_millis() / u128::from(DEGRADED_EPOCH_TICK_MS)) as u16
+}
+
 /// Minimum pacing rate (2 Mbps) when WAN slice pacing is active so very slow
 /// links remain responsive without stalling the writer thread.
 const MIN_WAN_PACING_BPS: u64 = 2_000_000;
@@ -1228,6 +1243,22 @@ impl LinkEstimator {
         self.owd_tracker.uplink_congested
     }
 
+    /// Returns whether the link is WAN-constrained (`< 40 Mbps` or
+    /// `min_rtt >= 10 ms`, excluding `FastLink`), gating progressive idle
+    /// refresh batching and `16 KiB` outbound `Bulk` chunk caps.
+    #[inline]
+    pub fn is_wan_constrained(&self) -> bool {
+        if self.fast_link_active {
+            return false;
+        }
+        self.estimated_bps
+            .is_some_and(|bps| bps < WAN_CONSTRAINED_MAX_BPS)
+            || self
+                .min_rtt
+                .min_rtt()
+                .is_some_and(|rtt| rtt >= WAN_CONSTRAINED_MIN_RTT)
+    }
+
     /// Returns the active effective target framerate in Hz.
     #[inline]
     pub fn target_framerate_hz(&self) -> u32 {
@@ -1798,9 +1829,24 @@ impl LinkEstimator {
     }
 }
 
+#[inline]
+fn tick_is_older(a: u16, b: u16) -> bool {
+    (b.wrapping_sub(a) as i16) > 0
+}
+
+#[inline]
+fn quad_rect(qx: usize, qy: usize, width: u32, height: u32) -> TileRect {
+    let x = (qx * SUBTILE_W) as u32;
+    let y = (qy * SUBTILE_H) as u32;
+    let w = width.saturating_sub(x).min(SUBTILE_W as u32);
+    let h = height.saturating_sub(y).min(SUBTILE_H as u32);
+    TileRect { x, y, w, h }
+}
+
 /// Compact per-surface bitset tracking `128x128` quadrants that currently
-/// contain sub-Tier-0 JPEG pixels and therefore need selective idle sharp
-/// refresh.
+/// contain sub-Tier-0 JPEG pixels (or Hybrid dither-suppressed pixels), along
+/// with a coarse `50 ms` per-quadrant epoch for starvation-free progressive
+/// idle sharp refresh.
 ///
 /// Allocates zero heap memory while empty (`count == 0`).
 #[derive(Debug, Clone, Default)]
@@ -1810,8 +1856,10 @@ pub struct DegradedQuads {
     n_qx: usize,
     n_qy: usize,
     words: Vec<u64>,
+    epochs: Vec<u16>,
     count: usize,
-    has_dither_suppressed: bool,
+    dither_words: Vec<u64>,
+    dither_count: usize,
 }
 
 impl DegradedQuads {
@@ -1827,33 +1875,80 @@ impl DegradedQuads {
 
     #[inline]
     pub fn has_dither_suppressed(&self) -> bool {
-        self.has_dither_suppressed
+        self.dither_count > 0
+    }
+
+    /// Returns whether any `128x128` quadrant overlapping `rects` holds Hybrid
+    /// dither-suppressed pixels requiring an exact `wl_shm` lossless settle.
+    pub fn has_dither_suppressed_in(&self, rects: &[TileRect]) -> bool {
+        if self.dither_count == 0 || self.width == 0 || self.height == 0 {
+            return false;
+        }
+        for rect in rects {
+            if rect.w == 0 || rect.h == 0 {
+                continue;
+            }
+            let qx0 = rect.x as usize / SUBTILE_W;
+            let qx1 = ((rect.x + rect.w) as usize)
+                .div_ceil(SUBTILE_W)
+                .min(self.n_qx);
+            let qy0 = rect.y as usize / SUBTILE_H;
+            let qy1 = ((rect.y + rect.h) as usize)
+                .div_ceil(SUBTILE_H)
+                .min(self.n_qy);
+            for qy in qy0..qy1 {
+                for qx in qx0..qx1 {
+                    if self.get_dither_bit(qx, qy) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     #[inline]
     pub fn clear(&mut self) {
         self.count = 0;
         self.words.clear();
-        self.has_dither_suppressed = false;
+        self.epochs.clear();
+        self.dither_count = 0;
+        self.dither_words.clear();
     }
 
-    /// Marks every `128x128` quadrant overlapping `rect` as degraded due to
-    /// Hybrid-only `±1..2` LSB dither suppression inside a tolerant `CopyRect`
-    /// so idle sharp refresh syncs exact pixels from the live committed buffer.
-    pub fn mark_dither_suppressed(&mut self, width: u32, height: u32, rect: TileRect) {
+    /// Marks every `128x128` quadrant overlapping `rect` as degraded at `tick`
+    /// due to Hybrid-only `±1..2` LSB dither suppression inside a tolerant
+    /// `CopyRect` so idle sharp refresh syncs exact pixels from the live
+    /// committed buffer.
+    pub fn mark_dither_suppressed(&mut self, width: u32, height: u32, rect: TileRect, tick: u16) {
         if rect.w == 0 || rect.h == 0 || width == 0 || height == 0 {
             return;
         }
-        self.mark_intersecting_quads(width, height, rect);
-        if self.count > 0 {
-            self.has_dither_suppressed = true;
+        self.ensure_dims(width, height);
+        if self.dither_words.len() < self.words.len() {
+            self.dither_words.resize(self.words.len(), 0);
+        }
+        let qx0 = rect.x as usize / SUBTILE_W;
+        let qx1 = ((rect.x + rect.w) as usize)
+            .div_ceil(SUBTILE_W)
+            .min(self.n_qx);
+        let qy0 = rect.y as usize / SUBTILE_H;
+        let qy1 = ((rect.y + rect.h) as usize)
+            .div_ceil(SUBTILE_H)
+            .min(self.n_qy);
+        for qy in qy0..qy1 {
+            for qx in qx0..qx1 {
+                self.set_bit(qx, qy, tick);
+                self.set_dither_bit(qx, qy);
+            }
         }
     }
 
     fn ensure_dims(&mut self, width: u32, height: u32) {
         let n_qx = (width as usize).div_ceil(SUBTILE_W);
         let n_qy = (height as usize).div_ceil(SUBTILE_H);
-        let needed_words = (n_qx * n_qy).div_ceil(64);
+        let n_quads = n_qx * n_qy;
+        let needed_words = n_quads.div_ceil(64);
         if self.width != width || self.height != height {
             self.width = width;
             self.height = height;
@@ -1862,9 +1957,17 @@ impl DegradedQuads {
             self.count = 0;
             self.words.clear();
             self.words.resize(needed_words, 0);
-            self.has_dither_suppressed = false;
-        } else if self.words.len() < needed_words {
-            self.words.resize(needed_words, 0);
+            self.epochs.clear();
+            self.epochs.resize(n_quads, 0);
+            self.dither_count = 0;
+            self.dither_words.clear();
+        } else {
+            if self.words.len() < needed_words {
+                self.words.resize(needed_words, 0);
+            }
+            if self.epochs.len() < n_quads {
+                self.epochs.resize(n_quads, 0);
+            }
         }
     }
 
@@ -1877,13 +1980,49 @@ impl DegradedQuads {
     }
 
     #[inline]
-    fn set_bit(&mut self, qx: usize, qy: usize) {
+    fn get_dither_bit(&self, qx: usize, qy: usize) -> bool {
+        let idx = qy * self.n_qx + qx;
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        self.dither_words.get(word).is_some_and(|&w| (w & bit) != 0)
+    }
+
+    #[inline]
+    fn set_bit(&mut self, qx: usize, qy: usize, tick: u16) {
         let idx = qy * self.n_qx + qx;
         let word = idx >> 6;
         let bit = 1u64 << (idx & 63);
         if (self.words[word] & bit) == 0 {
             self.words[word] |= bit;
             self.count += 1;
+        }
+        self.epochs[idx] = tick;
+    }
+
+    #[inline]
+    fn set_dither_bit(&mut self, qx: usize, qy: usize) {
+        let idx = qy * self.n_qx + qx;
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        if (self.dither_words[word] & bit) == 0 {
+            self.dither_words[word] |= bit;
+            self.dither_count += 1;
+        }
+    }
+
+    #[inline]
+    fn clear_dither_bit(&mut self, qx: usize, qy: usize) {
+        if self.dither_count == 0 {
+            return;
+        }
+        let idx = qy * self.n_qx + qx;
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        if let Some(slot) = self.dither_words.get_mut(word)
+            && (*slot & bit) != 0
+        {
+            *slot &= !bit;
+            self.dither_count -= 1;
         }
     }
 
@@ -1896,9 +2035,22 @@ impl DegradedQuads {
             self.words[word] &= !bit;
             self.count -= 1;
         }
+        self.clear_dither_bit(qx, qy);
     }
 
-    fn mark_intersecting_quads(&mut self, width: u32, height: u32, rect: TileRect) {
+    #[inline]
+    fn release_empty_storage(&mut self) {
+        if self.count == 0 {
+            self.words.clear();
+            self.epochs.clear();
+            self.dither_count = 0;
+            self.dither_words.clear();
+        } else if self.dither_count == 0 {
+            self.dither_words.clear();
+        }
+    }
+
+    fn mark_intersecting_quads(&mut self, width: u32, height: u32, rect: TileRect, tick: u16) {
         if rect.w == 0 || rect.h == 0 || width == 0 || height == 0 {
             return;
         }
@@ -1913,8 +2065,12 @@ impl DegradedQuads {
             .min(self.n_qy);
         for qy in qy0..qy1 {
             for qx in qx0..qx1 {
-                self.set_bit(qx, qy);
+                self.set_bit(qx, qy, tick);
+                self.clear_dither_bit(qx, qy);
             }
+        }
+        if self.dither_count == 0 {
+            self.dither_words.clear();
         }
     }
 
@@ -1948,14 +2104,11 @@ impl DegradedQuads {
                 }
             }
         }
-        if self.count == 0 {
-            self.words.clear();
-            self.has_dither_suppressed = false;
-        }
+        self.release_empty_storage();
     }
 
-    /// Propagates degraded quadrant marks across `copy_rects` before the frame's
-    /// dirty tile masks are applied.
+    /// Propagates degraded quadrant marks, epochs, and dither-suppressed flags
+    /// across `copy_rects` before the frame's dirty tile masks are applied.
     pub fn apply_copy_rects(&mut self, width: u32, height: u32, copy_rects: &[CopyRect]) {
         if self.count == 0 || copy_rects.is_empty() {
             return;
@@ -1965,10 +2118,22 @@ impl DegradedQuads {
             return;
         }
         let old_words = self.words.clone();
+        let old_epochs = self.epochs.clone();
+        let old_dither_words = self.dither_words.clone();
+        let had_dither = self.dither_count > 0;
         let n_qx = self.n_qx;
         let old_get = |qx: usize, qy: usize| -> bool {
             let idx = qy * n_qx + qx;
             (old_words[idx >> 6] & (1u64 << (idx & 63))) != 0
+        };
+        let old_dither = |qx: usize, qy: usize| -> bool {
+            if !had_dither {
+                return false;
+            }
+            let idx = qy * n_qx + qx;
+            old_dither_words
+                .get(idx >> 6)
+                .is_some_and(|&w| (w & (1u64 << (idx & 63))) != 0)
         };
 
         for cr in copy_rects {
@@ -2001,33 +2166,57 @@ impl DegradedQuads {
                     let sqx0 = src_x0 as usize / SUBTILE_W;
                     let sqx1 = (src_x1 as usize).div_ceil(SUBTILE_W).min(self.n_qx);
 
-                    let mut src_has_degraded = false;
-                    'src_scan: for sqy in sqy0..sqy1 {
+                    let mut newest_epoch: Option<u16> = None;
+                    let mut src_has_dither = false;
+                    for sqy in sqy0..sqy1 {
                         for sqx in sqx0..sqx1 {
                             if old_get(sqx, sqy) {
-                                src_has_degraded = true;
-                                break 'src_scan;
+                                let ep = old_epochs[sqy * n_qx + sqx];
+                                newest_epoch = Some(match newest_epoch {
+                                    Some(prev) if !tick_is_older(prev, ep) => prev,
+                                    _ => ep,
+                                });
+                                if old_dither(sqx, sqy) {
+                                    src_has_dither = true;
+                                }
                             }
                         }
                     }
 
-                    if src_has_degraded {
-                        self.set_bit(qx, qy);
-                    } else if dx0 <= quad_x0 && dx1 >= quad_x1 && dy0 <= quad_y0 && dy1 >= quad_y1 {
+                    let fully_covered =
+                        dx0 <= quad_x0 && dx1 >= quad_x1 && dy0 <= quad_y0 && dy1 >= quad_y1;
+                    if let Some(ep) = newest_epoch {
+                        if fully_covered {
+                            self.clear_dither_bit(qx, qy);
+                        }
+                        self.set_bit(qx, qy, ep);
+                        if src_has_dither {
+                            if self.dither_words.len() < self.words.len() {
+                                self.dither_words.resize(self.words.len(), 0);
+                            }
+                            self.set_dither_bit(qx, qy);
+                        } else if fully_covered {
+                            self.clear_dither_bit(qx, qy);
+                        }
+                    } else if fully_covered {
                         self.clear_bit(qx, qy);
                     }
                 }
             }
         }
-        if self.count == 0 {
-            self.words.clear();
-            self.has_dither_suppressed = false;
-        }
+        self.release_empty_storage();
     }
 
-    /// Updates degraded quadrant marks for a single encoded tile `rect` using
-    /// its Phase-B `LOSSY_MASK_*` bitmask (`0` = sharp/lossless).
-    pub fn apply_tile_mask(&mut self, width: u32, height: u32, rect: TileRect, mask: u8) {
+    /// Updates degraded quadrant marks for a single encoded tile `rect` at
+    /// `tick` using its Phase-B `LOSSY_MASK_*` bitmask (`0` = sharp/lossless).
+    pub fn apply_tile_mask(
+        &mut self,
+        width: u32,
+        height: u32,
+        rect: TileRect,
+        mask: u8,
+        tick: u16,
+    ) {
         if mask == 0 {
             self.clear_covered_quads(width, height, rect);
         } else if (mask & LOSSY_MASK_SPLIT) != 0 {
@@ -2035,14 +2224,125 @@ impl DegradedQuads {
             for qrect in quads.into_iter().take(n_quads) {
                 let region = quadrant_region(rect, qrect);
                 if (mask & (1u8 << (region as u8))) != 0 {
-                    self.mark_intersecting_quads(width, height, qrect);
+                    self.mark_intersecting_quads(width, height, qrect, tick);
                 } else {
                     self.clear_covered_quads(width, height, qrect);
                 }
             }
         } else if (mask & LOSSY_MASK_FULL) != 0 {
-            self.mark_intersecting_quads(width, height, rect);
+            self.mark_intersecting_quads(width, height, rect, tick);
         }
+    }
+
+    #[inline]
+    fn delay_to_epoch_ticks(delay: Duration) -> u64 {
+        delay
+            .as_millis()
+            .div_ceil(u128::from(DEGRADED_EPOCH_TICK_MS))
+            .min(i16::MAX as u128) as u64
+    }
+
+    /// Returns the earliest instant at which at least one degraded quadrant
+    /// will have aged by `delay` relative to `connected_at` and `now`.
+    pub(crate) fn earliest_due_at(
+        &self,
+        connected_at: Instant,
+        now: Instant,
+        delay: Duration,
+    ) -> Option<Instant> {
+        if self.count == 0 {
+            return None;
+        }
+        let elapsed_ms = now.saturating_duration_since(connected_at).as_millis() as u64;
+        let now_tick_total = elapsed_ms / DEGRADED_EPOCH_TICK_MS;
+        let now_tick = now_tick_total as u16;
+        let mut max_age_ticks = 0u64;
+        for (word_idx, &word) in self.words.iter().enumerate() {
+            let mut rem = word;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let idx = (word_idx << 6) + bit;
+                let age = now_tick.wrapping_sub(self.epochs[idx]) as i16;
+                if age > 0 {
+                    max_age_ticks = max_age_ticks.max(age as u64);
+                }
+            }
+        }
+        let delay_ticks = Self::delay_to_epoch_ticks(delay);
+        if max_age_ticks >= delay_ticks {
+            Some(now)
+        } else {
+            let due_ms = now_tick_total
+                .saturating_add(delay_ticks - max_age_ticks)
+                .saturating_mul(DEGRADED_EPOCH_TICK_MS);
+            Some(connected_at + Duration::from_millis(due_ms))
+        }
+    }
+
+    /// Collects disjoint in-bounds [`TileRect`]s covering degraded quadrants
+    /// that have aged by at least `delay` at `now_tick`, prioritized nearest to
+    /// `focus_px` (breaking ties in raster order) and capped to `max_quads`
+    /// when progressive WAN batching is enabled.
+    pub fn collect_eligible_refresh_rects(
+        &self,
+        width: u32,
+        height: u32,
+        now_tick: u16,
+        delay: Duration,
+        focus_px: Option<(f64, f64)>,
+        max_quads: Option<usize>,
+    ) -> Vec<TileRect> {
+        if self.count == 0 || self.width != width || self.height != height {
+            return Vec::new();
+        }
+        let delay_ticks = Self::delay_to_epoch_ticks(delay) as i16;
+        let mut eligible: Vec<(usize, usize)> = Vec::new();
+        for qy in 0..self.n_qy {
+            for qx in 0..self.n_qx {
+                if !self.get_bit(qx, qy) {
+                    continue;
+                }
+                let age = now_tick.wrapping_sub(self.epochs[qy * self.n_qx + qx]) as i16;
+                if age >= delay_ticks {
+                    eligible.push((qx, qy));
+                }
+            }
+        }
+        if eligible.is_empty() {
+            return Vec::new();
+        }
+        if let Some((fx, fy)) = focus_px
+            && fx.is_finite()
+            && fy.is_finite()
+        {
+            eligible.sort_unstable_by(|&(ax, ay), &(bx, by)| {
+                let ra = quad_rect(ax, ay, width, height);
+                let rb = quad_rect(bx, by, width, height);
+                let da_x = f64::from(ra.x) + f64::from(ra.w) * 0.5 - fx;
+                let da_y = f64::from(ra.y) + f64::from(ra.h) * 0.5 - fy;
+                let db_x = f64::from(rb.x) + f64::from(rb.w) * 0.5 - fx;
+                let db_y = f64::from(rb.y) + f64::from(rb.h) * 0.5 - fy;
+                (da_x * da_x + da_y * da_y)
+                    .total_cmp(&(db_x * db_x + db_y * db_y))
+                    .then_with(|| ay.cmp(&by))
+                    .then_with(|| ax.cmp(&bx))
+            });
+        }
+        if let Some(cap) = max_quads {
+            eligible.truncate(cap);
+            return eligible
+                .into_iter()
+                .map(|(qx, qy)| quad_rect(qx, qy, width, height))
+                .collect();
+        }
+        if eligible.len() == self.count && focus_px.is_none() {
+            return self.collect_refresh_rects(width, height);
+        }
+        eligible
+            .into_iter()
+            .map(|(qx, qy)| quad_rect(qx, qy, width, height))
+            .collect()
     }
 
     /// Collects disjoint in-bounds [`TileRect`]s covering ONLY degraded

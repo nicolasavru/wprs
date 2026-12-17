@@ -557,7 +557,13 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
                     if !sent_hb_ack {
                         sent_hb_ack = true;
                         reader_tx
-                            .send((1, RecvType::Object(Request::HeartbeatAck { seq })))
+                            .send((
+                                1,
+                                RecvType::Object(Request::HeartbeatAck {
+                                    seq,
+                                    uplink_congested: false,
+                                }),
+                            ))
                             .unwrap();
                     }
                 },
@@ -1652,4 +1658,125 @@ fn test_drop_wprs_client_state_drops_queued_raw_buffer_before_joining_worker() {
 
     drop(h.client);
     unblock_thread.join().unwrap();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_is_immediate_request_bypasses_decode_hol_safely() {
+    use crate::serialization::framing::RawBufferHeader;
+    use crate::serialization::framing::TileRect;
+    use crate::serialization::wayland::BufferFormat;
+    use crate::serialization::wayland::BufferMetadata;
+    use crate::serialization::wayland::TextInputCommitAction;
+    use crate::serialization::wayland::TextInputId;
+    use crate::serialization::wayland::TextInputRequest;
+    use crate::serialization::xdg_shell::Move;
+    use crate::serialization::xdg_shell::ToplevelRequest;
+    use crate::serialization::xdg_shell::ToplevelRequestPayload;
+
+    let mut h = ClientDndHarness::new();
+    let client_id = ClientId(10);
+    let win_id = WlSurfaceId(100);
+    let cursor_id = WlSurfaceId(101);
+    let win_cs = ClientSurface {
+        client: client_id,
+        surface: win_id,
+    };
+    let cursor_cs = ClientSurface {
+        client: client_id,
+        surface: cursor_id,
+    };
+    let _win = h.create_remote_surface(10, 100);
+    let _cursor = h.create_remote_surface(10, 101);
+
+    // Block decode pipeline on `win_id`.
+    let meta = BufferMetadata {
+        width: 16,
+        height: 16,
+        stride: 64,
+        format: BufferFormat::Xrgb8888,
+    };
+    let (tx1, rx1) = crossbeam_channel::unbounded();
+    h.client
+        .handle_request(RecvType::RawBuffer(CompressedTileStream {
+            header: RawBufferHeader {
+                frame_seq: 1,
+                client: client_id,
+                surface: win_id,
+                metadata: meta,
+                incremental: false,
+                copy_rects: Vec::new(),
+                reset_tile_cache: None,
+                dict_ops: Vec::new(),
+                tile_rects: vec![TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 16,
+                    h: 16,
+                }],
+            },
+            tiles: rx1,
+        }));
+    assert!(h.client.decode_pipeline.is_in_flight());
+
+    let cursor_req = RecvType::Object(Request::CursorImage(CursorImage {
+        serial: None,
+        seq: 1,
+        status: CursorImageStatus::Surface {
+            client_surface: cursor_cs,
+            hotspot: (0, 0).into(),
+        },
+    }));
+    // Unbuffered cursor cannot bypass; buffered idle cursor bypasses immediately.
+    assert!(!h.client.is_immediate_request(&cursor_req));
+    h.client
+        .remote_display
+        .clients
+        .get_mut(&client_id)
+        .unwrap()
+        .surfaces
+        .get_mut(&cursor_id)
+        .unwrap()
+        .has_committed_buffer = true;
+    assert!(h.client.is_immediate_request(&cursor_req));
+
+    // Unconfigured surface cannot bypass Toplevel::Move; TextInput::Commit bypasses
+    // until a pending TextInput or Surface::Destroyed is queued ahead of it.
+    let move_req = RecvType::Object(Request::Toplevel(ToplevelRequest {
+        surface: win_cs,
+        payload: ToplevelRequestPayload::Move(Move { serial: 7 }),
+    }));
+    assert!(!h.client.is_immediate_request(&move_req));
+
+    let ti_commit = RecvType::Object(Request::TextInput(TextInputRequest::Commit {
+        id: TextInputId(1),
+        surface: win_cs,
+        commit_serial: 1,
+        action: TextInputCommitAction::Disable,
+    }));
+    assert!(h.client.is_immediate_request(&ti_commit));
+
+    let ti_deactivate = RecvType::Object(Request::TextInput(TextInputRequest::Deactivate {
+        id: TextInputId(1),
+    }));
+    assert!(h.client.is_immediate_request(&ti_deactivate));
+
+    // Queueing `Surface::Destroyed` for `cursor_cs` and `win_cs` blocks bypass.
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: cursor_cs,
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    assert!(!h.client.is_immediate_request(&cursor_req));
+
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: win_cs,
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    assert!(!h.client.is_immediate_request(&ti_commit));
+    assert!(h.client.is_immediate_request(&ti_deactivate));
+
+    drop(tx1);
+    drop(h.client);
 }

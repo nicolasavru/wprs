@@ -72,6 +72,7 @@ use crate::filtering::ServerTileCache;
 use crate::filtering::ShadowBuffer;
 use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
+use crate::pipe_pump::WAN_DATA_TRANSFER_CHUNK_BYTES;
 use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::CompressionMode;
@@ -83,6 +84,7 @@ use crate::serialization::TileCacheConfig;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::DATA_TRANSFER_CHUNK_BYTES;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::PointerGestureKind;
 use crate::serialization::wayland::SurfaceRequest;
@@ -311,6 +313,7 @@ const MAX_AWAITING_WIRE_BYTES: usize = 16;
 struct InFlightFrame {
     surface_id: WlSurfaceId,
     sent_at: Instant,
+    touches_video_region: bool,
     encoded: Option<(u64, Instant)>,
 }
 
@@ -380,6 +383,7 @@ pub(crate) enum AckOutcome {
     Acked {
         surface_id: WlSurfaceId,
         sample: Option<FrameDeliverySample>,
+        touches_video_region: bool,
     },
 }
 
@@ -387,14 +391,37 @@ pub(crate) enum AckOutcome {
 /// picks before starvation prevention promotes it ahead of newer surfaces.
 const MAX_DEFERRED_SKIPS: u32 = 4;
 
-/// Priority metadata used to choose the next deferred surface to encode.
+/// Scheduling tier for outbound surface frame commits under backpressure.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) enum SurfacePriorityClass {
+    Cursor = 0,
+    Interactive = 1,
+    Background = 2,
+}
+
+/// Priority metadata used to choose the next deferred surface to encode via
+/// tiered Smith's Rule (`c * mu`, i.e. minimizing `estimated_wire_bytes / c`).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) struct DeferredPriority {
-    /// Whether the surface belongs to the currently keyboard-focused
-    /// window/subsurface tree.
-    pub(crate) is_focused_tree: bool,
-    /// Estimated pending buffer-space damage pixel area.
-    pub(crate) damage_area_px: u64,
+    pub(crate) class: SurfacePriorityClass,
+    /// `0` for the most recently used interactive input root (keyboard or
+    /// pointer), `1` for the secondary interactive root or non-interactive.
+    pub(crate) input_recency_rank: u8,
+    /// Estimated encoded wire bytes (`>= 1`) for the pending frame.
+    pub(crate) estimated_wire_bytes: u64,
+}
+
+impl DeferredPriority {
+    /// Inverse Smith's Rule weight (`estimated_wire_bytes / c`), assigning `2x`
+    /// delay-cost weight (`c = 2`) to the freshest interactive input root.
+    #[inline]
+    pub(crate) fn smith_cost(self) -> u64 {
+        if self.class == SurfacePriorityClass::Interactive && self.input_recency_rank > 0 {
+            self.estimated_wire_bytes.saturating_mul(2)
+        } else {
+            self.estimated_wire_bytes
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -433,24 +460,56 @@ impl FrameBackpressure {
         self.max_in_flight = max_in_flight.max(1);
     }
 
-    /// Returns whether another frame may be dispatched under both the
-    /// `max_in_flight` frame-count limit and optional estimator-driven
-    /// `max_in_flight_wire_bytes` budget.
+    /// Returns whether another frame of `class` may be dispatched under both
+    /// `max_in_flight` and optional estimator-driven `max_in_flight_wire_bytes`.
     ///
-    /// Always grants credit when `in_flight` is empty (provided
-    /// `max_in_flight > 0`) so a single large frame exceeding the wire-byte
-    /// budget can never deadlock the connection.
-    pub(crate) fn has_credit(&self, max_in_flight_wire_bytes: Option<u64>) -> bool {
-        if self.in_flight.len() >= self.max_in_flight {
+    /// `Cursor` surfaces reserve one extra slot above `max_in_flight` and
+    /// bypass the wire-byte budget so large frames never stall cursor motion.
+    /// When multiple mapped toplevels exist, `Background` surfaces leave one
+    /// frame slot and half the wire-byte budget reserved as headroom for
+    /// interactive surfaces.
+    pub(crate) fn has_credit_for(
+        &self,
+        class: SurfacePriorityClass,
+        max_in_flight_wire_bytes: Option<u64>,
+        has_multiple_mapped_surfaces: bool,
+    ) -> bool {
+        if self.max_in_flight == 0 {
             return false;
         }
-        if self.in_flight.is_empty() {
-            return true;
+        let len = self.in_flight.len();
+        match class {
+            SurfacePriorityClass::Cursor => len <= self.max_in_flight,
+            SurfacePriorityClass::Interactive => {
+                len < self.max_in_flight
+                    && (len == 0
+                        || max_in_flight_wire_bytes
+                            .is_none_or(|budget| self.in_flight_wire_bytes() < budget))
+            },
+            SurfacePriorityClass::Background => {
+                let (frame_cap, byte_budget) = if has_multiple_mapped_surfaces {
+                    (
+                        self.max_in_flight.saturating_sub(1).max(1),
+                        max_in_flight_wire_bytes.map(|budget| (budget / 2).max(1)),
+                    )
+                } else {
+                    (self.max_in_flight, max_in_flight_wire_bytes)
+                };
+                len < frame_cap
+                    && (len == 0
+                        || byte_budget.is_none_or(|budget| self.in_flight_wire_bytes() < budget))
+            },
         }
-        match max_in_flight_wire_bytes {
-            Some(budget) => self.in_flight_wire_bytes() < budget,
-            None => true,
-        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn has_credit(&self, max_in_flight_wire_bytes: Option<u64>) -> bool {
+        self.has_credit_for(
+            SurfacePriorityClass::Interactive,
+            max_in_flight_wire_bytes,
+            false,
+        )
     }
 
     pub(crate) fn in_flight_count(&self) -> usize {
@@ -477,7 +536,12 @@ impl FrameBackpressure {
             .max()
     }
 
-    pub(crate) fn allocate_seq(&mut self, surface_id: WlSurfaceId, sent_at: Instant) -> u64 {
+    pub(crate) fn allocate_seq(
+        &mut self,
+        surface_id: WlSurfaceId,
+        sent_at: Instant,
+        touches_video_region: bool,
+    ) -> u64 {
         self.next_frame_seq += 1;
         let seq = self.next_frame_seq;
         self.in_flight.insert(
@@ -485,6 +549,7 @@ impl FrameBackpressure {
             InFlightFrame {
                 surface_id,
                 sent_at,
+                touches_video_region,
                 encoded: None,
             },
         );
@@ -565,6 +630,7 @@ impl FrameBackpressure {
         AckOutcome::Acked {
             surface_id: frame.surface_id,
             sample,
+            touches_video_region: frame.touches_video_region,
         }
     }
 
@@ -591,39 +657,75 @@ impl FrameBackpressure {
         }
     }
 
-    /// Returns whether selecting the next deferred surface needs priority
-    /// inspection (more than one queued entry and the oldest entry has not
-    /// reached the starvation-prevention skip cap).
-    pub(crate) fn needs_priority_pop(&self) -> bool {
-        self.deferred_queue.len() > 1 && self.deferred_queue[0].skipped < MAX_DEFERRED_SKIPS
-    }
-
-    /// Pops the next deferred surface using focused-first, smallest-damage,
-    /// FIFO arrival ordering with bounded-skip starvation prevention.
-    pub(crate) fn pop_deferred_prioritized(
+    /// Pops the next credit-eligible deferred surface using `Cursor >`
+    /// starvation-promoted eligible entry `>` `(class, smith_cost,
+    /// input_recency_rank, arrival_idx)` ordering.
+    ///
+    /// Only other credit-eligible entries ahead of the chosen entry have their
+    /// `skipped` counter incremented so an ineligible background surface
+    /// waiting on headroom cannot accumulate skips against interactive frames.
+    pub(crate) fn pop_deferred_for_credit(
         &mut self,
+        max_in_flight_wire_bytes: Option<u64>,
+        has_multiple_mapped_surfaces: bool,
         mut priority: impl FnMut(WlSurfaceId) -> DeferredPriority,
     ) -> Option<WlSurfaceId> {
-        if !self.needs_priority_pop() {
-            let entry = self.deferred_queue.pop_front()?;
+        if self.deferred_queue.is_empty() {
+            return None;
+        }
+        if self.deferred_queue.len() == 1 {
+            let prio = priority(self.deferred_queue[0].surface_id);
+            if !self.has_credit_for(
+                prio.class,
+                max_in_flight_wire_bytes,
+                has_multiple_mapped_surfaces,
+            ) {
+                return None;
+            }
+            let entry = self.deferred_queue.pop_front().expect("len is 1");
             let removed = self.deferred_set.remove(&entry.surface_id);
             assert!(removed, "deferred_queue and deferred_set diverged");
             return Some(entry.surface_id);
         }
 
-        let chosen_idx = self
-            .deferred_queue
-            .iter()
-            .enumerate()
-            .min_by_key(|&(idx, entry)| {
-                let prio = priority(entry.surface_id);
-                (u8::from(!prio.is_focused_tree), prio.damage_area_px, idx)
-            })
-            .map(|(idx, _)| idx)
-            .expect("deferred_queue is non-empty");
+        let mut cursor_idx: Option<usize> = None;
+        let mut starved_idx: Option<usize> = None;
+        let mut best: Option<(usize, DeferredPriority)> = None;
+        let mut eligible_indices: Vec<usize> = Vec::with_capacity(self.deferred_queue.len());
 
-        for entry in self.deferred_queue.iter_mut().take(chosen_idx) {
-            entry.skipped = entry.skipped.saturating_add(1);
+        for (idx, entry) in self.deferred_queue.iter().enumerate() {
+            let prio = priority(entry.surface_id);
+            if !self.has_credit_for(
+                prio.class,
+                max_in_flight_wire_bytes,
+                has_multiple_mapped_surfaces,
+            ) {
+                continue;
+            }
+            eligible_indices.push(idx);
+            if prio.class == SurfacePriorityClass::Cursor {
+                cursor_idx = Some(idx);
+                break;
+            }
+            if entry.skipped >= MAX_DEFERRED_SKIPS && starved_idx.is_none() {
+                starved_idx = Some(idx);
+            }
+            let key = (prio.class, prio.smith_cost(), prio.input_recency_rank, idx);
+            if best.is_none_or(|(b_idx, bp)| {
+                key < (bp.class, bp.smith_cost(), bp.input_recency_rank, b_idx)
+            }) {
+                best = Some((idx, prio));
+            }
+        }
+
+        let chosen_idx = cursor_idx
+            .or(starved_idx)
+            .or_else(|| best.map(|(i, _)| i))?;
+        for &idx in &eligible_indices {
+            if idx < chosen_idx {
+                self.deferred_queue[idx].skipped =
+                    self.deferred_queue[idx].skipped.saturating_add(1);
+            }
         }
         let entry = self
             .deferred_queue
@@ -755,6 +857,9 @@ pub(crate) struct SessionSurfaceState {
     /// minimized (`SurfaceEventPayload::Paused(true)`), so `wprsd` skips
     /// encoding buffers and withholds frame callbacks until resumed.
     pub(crate) paused: bool,
+    /// EWMA of encoded wire bytes per dirty pixel for Smith's Rule deferred
+    /// scheduling (`0.7 * prev + 0.3 * sample`); omitted from `is_empty()`.
+    pub(crate) bytes_per_dirty_px: Option<f64>,
     /// Per-surface AV1 video-mode classification, ABR, and auto-downscale state.
     #[cfg(feature = "av1")]
     pub(crate) video_tracker: VideoModeTracker,
@@ -807,6 +912,7 @@ pub(crate) struct ActivePointerGesture {
 /// `wprsc` reconnects.
 pub(crate) struct ClientSession {
     pub(crate) conn_id: u64,
+    pub(crate) connected_at: Instant,
     pub(crate) surfaces: HashMap<WlSurfaceId, SessionSurfaceState>,
     pub(crate) sync_tree: SyncTreeTracker,
     pub(crate) frame_backpressure: FrameBackpressure,
@@ -817,6 +923,8 @@ pub(crate) struct ClientSession {
     pub(crate) video_idle_lossless_refreshes: u64,
     pub(crate) heartbeat: ServerHeartbeatState,
     pub(crate) last_pointer_pos: Option<(WlSurfaceId, (f64, f64))>,
+    pub(crate) last_keyboard_input_at: Option<Instant>,
+    pub(crate) last_pointer_input_at: Option<Instant>,
     /// Host `wl_pointer.enter` serial for the currently focused pointer
     /// surface in this session, forwarded on `CursorImage` updates.
     pub(crate) last_pointer_enter_serial: Option<u32>,
@@ -848,6 +956,7 @@ impl ClientSession {
     ) -> Self {
         Self {
             conn_id,
+            connected_at,
             surfaces: HashMap::new(),
             sync_tree: SyncTreeTracker::default(),
             frame_backpressure: FrameBackpressure::new(constants::MAX_IN_FLIGHT_FRAMES),
@@ -864,6 +973,8 @@ impl ClientSession {
             video_idle_lossless_refreshes: 0,
             heartbeat: ServerHeartbeatState::new(constants::STALL_TIMEOUT, connected_at),
             last_pointer_pos: None,
+            last_keyboard_input_at: None,
+            last_pointer_input_at: None,
             last_pointer_enter_serial: None,
             active_pointer_gesture: None,
             touch: ServerTouchState::default(),
@@ -877,9 +988,16 @@ impl ClientSession {
     }
 
     #[inline]
-    pub(crate) fn has_frame_credit(&self) -> bool {
-        self.frame_backpressure
-            .has_credit(self.link_estimator.in_flight_wire_byte_budget())
+    pub(crate) fn has_frame_credit_for(
+        &self,
+        class: SurfacePriorityClass,
+        has_multiple_mapped_surfaces: bool,
+    ) -> bool {
+        self.frame_backpressure.has_credit_for(
+            class,
+            self.link_estimator.in_flight_wire_byte_budget(),
+            has_multiple_mapped_surfaces,
+        )
     }
 
     pub(crate) fn clear_all_degraded_quads(&mut self) {
@@ -1542,14 +1660,23 @@ impl WprsServerState {
     }
 
     pub(crate) fn sync_link_limits(&mut self) {
-        let pacing_bps = if let Some(session) = self.session.as_mut() {
+        let (pacing_bps, is_wan) = if let Some(session) = self.session.as_mut() {
             let max_in_flight = session.link_estimator.max_in_flight_frames();
             session.frame_backpressure.set_max_in_flight(max_in_flight);
-            session.link_estimator.pacing_bps()
+            (
+                session.link_estimator.pacing_bps(),
+                session.link_estimator.is_wan_constrained(),
+            )
         } else {
-            0
+            (0, false)
         };
         self.serializer.set_pacing_bps(pacing_bps);
+        let chunk_bytes = if is_wan {
+            WAN_DATA_TRANSFER_CHUNK_BYTES
+        } else {
+            DATA_TRANSFER_CHUNK_BYTES
+        };
+        self.pipe_pump.set_max_chunk_bytes(chunk_bytes);
     }
 
     pub(crate) fn refresh_target_framerate(&mut self) {
@@ -1753,10 +1880,11 @@ impl WprsServerState {
     }
 
     pub(crate) fn notify_backpressure_defer(&mut self, now: Instant) {
+        let has_multi = self.has_multiple_mapped_surfaces();
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        if !session.has_frame_credit()
+        if !session.has_frame_credit_for(SurfacePriorityClass::Interactive, has_multi)
             && let Some(oldest_age) = session.frame_backpressure.oldest_in_flight_age(now)
         {
             session
@@ -1817,12 +1945,16 @@ impl WprsServerState {
     }
 
     #[inline]
-    pub(crate) fn can_start_encode(&self) -> bool {
+    pub(crate) fn has_multiple_mapped_surfaces(&self) -> bool {
+        self.toplevel_surfaces.len() > 1
+    }
+
+    #[inline]
+    pub(crate) fn can_start_encode_for(&self, class: SurfacePriorityClass) -> bool {
         self.encode_in_flight.is_none()
-            && self
-                .session
-                .as_ref()
-                .is_some_and(ClientSession::has_frame_credit)
+            && self.session.as_ref().is_some_and(|session| {
+                session.has_frame_credit_for(class, self.has_multiple_mapped_surfaces())
+            })
     }
 
     /// Returns the logical negotiated [`TileCacheConfig`], even while
@@ -1973,6 +2105,18 @@ impl WprsServerState {
                 done.synced.last_active = now;
             }
             session.set_synced_buffer(done.surface_id, done.synced);
+            if !video_failed
+                && done.dirty_pixels > 0
+                && done.wire_bytes > 0
+                && let Some(surface_state) = session.surfaces.get_mut(&done.surface_id)
+            {
+                let sample = done.wire_bytes as f64 / done.dirty_pixels as f64;
+                surface_state.bytes_per_dirty_px = Some(
+                    surface_state
+                        .bytes_per_dirty_px
+                        .map_or(sample, |prev| 0.7 * prev + 0.3 * sample),
+                );
+            }
         }
 
         #[cfg(feature = "av1")]

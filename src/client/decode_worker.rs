@@ -590,6 +590,13 @@ impl DecodePipeline {
         u16::try_from(count).unwrap_or(u16::MAX)
     }
 
+    pub(crate) fn has_pending_ordered_matching(
+        &self,
+        predicate: impl Fn(&RecvType<Request>) -> bool,
+    ) -> bool {
+        self.pending_ordered_requests.iter().any(predicate)
+    }
+
     /// Queues `request` behind an in-flight decode, or returns `Some(request)`
     /// when the pipeline is idle so the caller can dispatch it immediately.
     pub(crate) fn enqueue_if_in_flight(
