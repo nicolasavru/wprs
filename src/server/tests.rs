@@ -27,6 +27,7 @@ use smithay_client_toolkit::reexports::client::EventQueue;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::WEnum as ClientWEnum;
+use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer as ClientWlBuffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_callback::WlCallback;
 use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_keyboard;
@@ -37,7 +38,15 @@ use smithay_client_toolkit::reexports::client::protocol::wl_registry;
 use smithay_client_toolkit::reexports::client::protocol::wl_registry::WlRegistry;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat as ClientWlSeat;
+use smithay_client_toolkit::reexports::client::protocol::wl_shm::WlShm as ClientWlShm;
+use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool as ClientWlShmPool;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup::XdgPopup as ClientXdgPopup;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::XdgPositioner as ClientXdgPositioner;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface as client_xdg_surface;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface::XdgSurface as ClientXdgSurface;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::XdgToplevel as ClientXdgToplevel;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase as ClientXdgWmBase;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape as ClientCursorShape;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
@@ -206,10 +215,20 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
     // Connecting installs a fresh ClientSession and emits Capabilities.
     let (c1, rx1) = state.serializer.connect_test_client();
     state.handle_event(c1, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        c1,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     assert!(state.is_connected());
     assert!(matches!(
         rx1.try_recv().unwrap(),
         SendType::Object(Request::Capabilities(_))
+    ));
+    assert!(matches!(
+        rx1.try_recv().unwrap(),
+        SendType::Object(Request::InitialSyncComplete)
     ));
 
     let serial = {
@@ -225,10 +244,20 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
     // Reconnect tears down the previous session atomically before creating a new one.
     let (c2, rx2) = state.serializer.connect_test_client();
     state.handle_event(c2, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        c2,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     assert!(state.is_connected());
     assert!(matches!(
         rx2.try_recv().unwrap(),
         SendType::Object(Request::Capabilities(_))
+    ));
+    assert!(matches!(
+        rx2.try_recv().unwrap(),
+        SendType::Object(Request::InitialSyncComplete)
     ));
     let session = state.session_mut();
     assert_eq!(session.conn_id, c2);
@@ -277,6 +306,12 @@ fn test_set_compression_mode_and_connect_reset() {
     // Hybrid mode and negotiates custom/clamped/disabled tile cache configs.
     let (conn1, _rx1) = state.serializer.connect_test_client();
     state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn1,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     assert_eq!(
         state.session_ref().compression_mode,
         CompressionMode::Lossless
@@ -330,6 +365,12 @@ fn test_set_compression_mode_and_connect_reset() {
     // Lossless and tile_cache to DISABLED until Client 2 negotiates its own config.
     let (conn2, _rx2) = state.serializer.connect_test_client();
     state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn2,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     assert_eq!(
         state.session_ref().compression_mode,
         CompressionMode::Lossless
@@ -436,6 +477,8 @@ struct RelativeMotionWireEvent {
 #[derive(Default)]
 struct TestWaylandApp {
     compositor: Option<WlCompositor>,
+    shm: Option<ClientWlShm>,
+    xdg_wm_base: Option<ClientXdgWmBase>,
     seat: Option<ClientWlSeat>,
     keyboard: Option<ClientWlKeyboard>,
     pointer: Option<ClientWlPointer>,
@@ -450,6 +493,7 @@ struct TestWaylandApp {
     gesture_events: Vec<GestureWireEvent>,
     relative_motion_events: Vec<RelativeMotionWireEvent>,
     fractional_scales: HashMap<u32, Vec<u32>>,
+    xdg_surface_configures: Vec<u32>,
 }
 
 impl ClientDispatch<WlRegistry, ()> for TestWaylandApp {
@@ -471,6 +515,14 @@ impl ClientDispatch<WlRegistry, ()> for TestWaylandApp {
                 "wl_compositor" => {
                     state.compositor =
                         Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
+                },
+                "wl_shm" => {
+                    state.shm =
+                        Some(registry.bind::<ClientWlShm, _, _>(name, version.min(1), qh, ()));
+                },
+                "xdg_wm_base" => {
+                    state.xdg_wm_base =
+                        Some(registry.bind::<ClientXdgWmBase, _, _>(name, version.min(5), qh, ()));
                 },
                 "wl_seat" => {
                     state.seat =
@@ -530,6 +582,106 @@ impl ClientDispatch<ClientWlSurface, ()> for TestWaylandApp {
         _state: &mut Self,
         _proxy: &ClientWlSurface,
         _event: <ClientWlSurface as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ClientWlShm, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientWlShm,
+        _event: <ClientWlShm as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ClientWlShmPool, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientWlShmPool,
+        _event: <ClientWlShmPool as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ClientWlBuffer, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientWlBuffer,
+        _event: <ClientWlBuffer as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ClientXdgWmBase, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientXdgWmBase,
+        _event: <ClientXdgWmBase as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ClientXdgSurface, ()> for TestWaylandApp {
+    fn event(
+        state: &mut Self,
+        proxy: &ClientXdgSurface,
+        event: client_xdg_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let client_xdg_surface::Event::Configure { serial } = event {
+            state.xdg_surface_configures.push(proxy.id().protocol_id());
+            proxy.ack_configure(serial);
+        }
+    }
+}
+
+impl ClientDispatch<ClientXdgPositioner, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientXdgPositioner,
+        _event: <ClientXdgPositioner as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ClientXdgPopup, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientXdgPopup,
+        _event: <ClientXdgPopup as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ClientXdgToplevel, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientXdgToplevel,
+        _event: <ClientXdgToplevel as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
@@ -1454,6 +1606,12 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     .unwrap();
     let (conn_id, _rx) = state.serializer.connect_test_client();
     state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     let client_state = Arc::new(ClientState::new(state.serializer.writer()));
@@ -1603,6 +1761,12 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
 
     let (conn_id2, _rx2) = state.serializer.connect_test_client();
     state.handle_event(conn_id2, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn_id2,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     assert_eq!(
         state
             .active_session()
@@ -1663,6 +1827,12 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
     state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     let client_state = Arc::new(ClientState::new(state.serializer.writer()));
@@ -1753,6 +1923,12 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
     state.end_session();
     let (conn_id2, rx2) = state.serializer.connect_test_client();
     state.handle_event(conn_id2, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn_id2,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     let reconnect_cursors = drain_cursors(&rx2);
     assert_eq!(reconnect_cursors.len(), 1);
     assert_eq!(reconnect_cursors[0].serial, None);
@@ -1793,6 +1969,12 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
     .unwrap();
     let (conn_id, _rx) = state.serializer.connect_test_client();
     state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
@@ -2168,6 +2350,12 @@ fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
     .unwrap();
     let (conn_id, _rx) = state.serializer.connect_test_client();
     state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
 
     // Connect two independent remote Wayland apps to verify client focus isolation.
     let (server_sock_a, client_sock_a) = UnixStream::pair().unwrap();
@@ -3093,6 +3281,12 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
     .unwrap();
     let (test_cid, test_rx) = test_state.serializer.connect_test_client();
     test_state.handle_event(test_cid, RecvType::Connected(ClientAttachInfo::default()));
+    test_state.handle_event(
+        test_cid,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     while test_rx.try_recv().is_ok() {}
     test_state.handle_event(
         test_cid,
@@ -3398,6 +3592,12 @@ fn test_server_negotiates_supported_video_codecs_across_reconnects() {
             ..ClientAttachInfo::default()
         }),
     );
+    state.handle_event(
+        conn1,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     let mut caps1 = None;
     while let Ok(msg) = rx1.try_recv() {
         if let SendType::Object(Request::Capabilities(c)) = msg {
@@ -3417,6 +3617,12 @@ fn test_server_negotiates_supported_video_codecs_across_reconnects() {
 
     let (conn2, rx2) = state.serializer.connect_test_client();
     state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn2,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     let mut caps2 = None;
     while let Ok(msg) = rx2.try_recv() {
         if let SendType::Object(Request::Capabilities(c)) = msg {
@@ -3475,6 +3681,12 @@ fn test_server_emits_systemd_status_on_connect_disconnect_and_stall() {
 
     // Connect emits attached status without a spurious detached message.
     state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn1,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     assert_eq!(
         recv_status(),
         format!("STATUS={}", systemd::STATUS_ATTACHED)
@@ -3491,6 +3703,12 @@ fn test_server_emits_systemd_status_on_connect_disconnect_and_stall() {
     // Stall timeout also emits detached status.
     let (conn2, _rx2) = state.serializer.connect_test_client();
     state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn2,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     assert_eq!(
         recv_status(),
         format!("STATUS={}", systemd::STATUS_ATTACHED)
@@ -3507,4 +3725,908 @@ fn test_server_emits_systemd_status_on_connect_disconnect_and_stall() {
 
     drop(receiver);
     _ = std::fs::remove_file(&notify_path);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_server_instance_id_stable_and_initial_sync_complete_after_deferred_surfaces() {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    use nix::sys::memfd::MFdFlags;
+    use nix::sys::memfd::memfd_create;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+
+    let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let mut event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    let instance_id = state.instance_id();
+    assert_ne!(instance_id, [0u8; 16]);
+
+    // A second WprsServerState instance mints a distinct process-lifetime ID.
+    let ser_other: Serializer<Request, Event> = Serializer::new_test_server();
+    let display_other: Display<WprsServerState> = Display::new().unwrap();
+    let loop_other: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let state_other = WprsServerState::new(
+        display_other.handle(),
+        loop_other.handle(),
+        ser_other,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    assert_ne!(state_other.instance_id(), [0u8; 16]);
+    assert_ne!(state_other.instance_id(), instance_id);
+
+    // Connect a Wayland app and map two buffered toplevel surfaces so surface #2
+    // is deferred behind surface #1's Phase-B encode during `handle_connect`.
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer())),
+        )
+        .unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut queue: EventQueue<TestWaylandApp> = conn.new_event_queue();
+    let qh = queue.handle();
+    let reg = conn.display().get_registry(&qh, ());
+    let mut app = TestWaylandApp::default();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let compositor = app.compositor.clone().unwrap();
+    let wm_base = app.xdg_wm_base.clone().unwrap();
+    let shm = app.shm.clone().unwrap();
+
+    let make_buf = |byte: u8| {
+        let fd = memfd_create("wprs-init-sync-test", MFdFlags::MFD_CLOEXEC).unwrap();
+        let mut file = std::fs::File::from(fd);
+        file.write_all(&vec![byte; 16 * 16 * 4]).unwrap();
+        let pool = shm.create_pool(file.as_fd(), 16 * 16 * 4, &qh, ());
+        let buf = pool.create_buffer(0, 16, 16, 16 * 4, wl_shm::Format::Xrgb8888, &qh, ());
+        (file, pool, buf)
+    };
+
+    let s1 = compositor.create_surface(&qh, ());
+    let xs1 = wm_base.get_xdg_surface(&s1, &qh, ());
+    let tl1 = xs1.get_toplevel(&qh, ());
+    s1.commit();
+
+    let s2 = compositor.create_surface(&qh, ());
+    let xs2 = wm_base.get_xdg_surface(&s2, &qh, ());
+    let tl2 = xs2.get_toplevel(&qh, ());
+    s2.commit();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let (f1, p1, b1) = make_buf(0x41);
+    s1.attach(Some(&b1), 0, 0);
+    s1.commit();
+
+    let (f2, p2, b2) = make_buf(0x42);
+    s2.attach(Some(&b2), 0, 0);
+    s2.commit();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let wid1 = server_surface_id(&state, &s1);
+    let wid2 = server_surface_id(&state, &s2);
+
+    // Connect client #1 -> Capabilities carries exact `instance_id`; surface #2
+    // is deferred while surface #1 encodes, so `InitialSyncComplete` must NOT
+    // be emitted before surface #2 commits!
+    let (conn1, rx1) = state.serializer.connect_test_client();
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn1,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
+
+    let mut initial_msgs = Vec::new();
+    while let Ok(msg) = rx1.try_recv() {
+        initial_msgs.push(msg);
+    }
+    let caps1 = initial_msgs
+        .iter()
+        .find_map(|m| match m {
+            SendType::Object(Request::Capabilities(c)) => Some(c.clone()),
+            _ => None,
+        })
+        .expect("Capabilities must be sent on connect");
+    assert_eq!(caps1.server_instance_id, instance_id);
+    assert!(
+        !initial_msgs
+            .iter()
+            .any(|m| matches!(m, SendType::Object(Request::InitialSyncComplete))),
+        "InitialSyncComplete must wait until deferred surface #2 commits: {initial_msgs:?}",
+    );
+
+    // Drain surface #1's encode and ack its frame so surface #2 flushes and
+    // `InitialSyncComplete` arrives strictly AFTER surface #2's Commit.
+    state.drain_pending_encode(&mut event_loop);
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::FrameAck {
+            seq: 1,
+            queue_depth: 0,
+            decode_us: 0,
+            client_recv_us: 0,
+            cache_state_digest: 0,
+        }),
+    );
+    state.drain_pending_encode(&mut event_loop);
+
+    let mut all_msgs = initial_msgs;
+    while let Ok(msg) = rx1.try_recv() {
+        all_msgs.push(msg);
+    }
+    let mut committed = Vec::new();
+    let mut sync_complete_idx = None;
+    for (idx, msg) in all_msgs.iter().enumerate() {
+        match msg {
+            SendType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(_),
+            })) => committed.push((idx, surface.surface)),
+            SendType::Object(Request::InitialSyncComplete) => {
+                assert!(
+                    sync_complete_idx.is_none(),
+                    "InitialSyncComplete must be emitted at most once per session",
+                );
+                sync_complete_idx = Some(idx);
+            },
+            _ => {},
+        }
+    }
+    let sync_idx = sync_complete_idx.expect("InitialSyncComplete must be emitted after flush");
+    let wid1_idx = committed
+        .iter()
+        .find_map(|&(idx, sid)| (sid == wid1).then_some(idx))
+        .expect("surface #1 must commit");
+    let wid2_idx = committed
+        .iter()
+        .find_map(|&(idx, sid)| (sid == wid2).then_some(idx))
+        .expect("surface #2 must commit");
+    assert!(wid1_idx < sync_idx);
+    assert!(wid2_idx < sync_idx);
+
+    // Rotate tile-cache config and reconnect -> `instance_id` MUST remain identical.
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DEFAULT)),
+    );
+    state.handle_event(conn1, RecvType::Disconnected);
+    let (conn2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn2,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
+    let mut caps2 = None;
+    while let Ok(msg) = rx2.try_recv() {
+        if let SendType::Object(Request::Capabilities(c)) = msg {
+            caps2 = Some(c);
+        }
+    }
+    let caps2 = caps2.expect("Reconnect must emit Capabilities");
+    assert_eq!(caps2.server_instance_id, instance_id);
+    assert_eq!(state.instance_id(), instance_id);
+    state.drain_pending_encode(&mut event_loop);
+    drop((
+        f1, p1, b1, f2, p2, b2, tl1, xs1, s1, tl2, xs2, s2, compositor, wm_base, shm, reg, app, qh,
+        queue, conn,
+    ));
+    let _ = display.dispatch_clients(&mut state);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_r1_paused_or_locked_deferred_initial_sync_emits_metadata_commit_and_completes() {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    use nix::sys::memfd::MFdFlags;
+    use nix::sys::memfd::memfd_create;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+
+    use crate::serialization::wayland::OutputEvent;
+    use crate::serialization::wayland::SurfaceEvent;
+    use crate::serialization::wayland::SurfaceEventPayload;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+
+    let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let mut event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer())),
+        )
+        .unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut queue: EventQueue<TestWaylandApp> = conn.new_event_queue();
+    let qh = queue.handle();
+    let reg = conn.display().get_registry(&qh, ());
+    let mut app = TestWaylandApp::default();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let compositor = app.compositor.clone().unwrap();
+    let wm_base = app.xdg_wm_base.clone().unwrap();
+    let shm = app.shm.clone().unwrap();
+    let make_buf = |byte: u8| {
+        let fd = memfd_create("wprs-r1-test", MFdFlags::MFD_CLOEXEC).unwrap();
+        let mut file = std::fs::File::from(fd);
+        file.write_all(&vec![byte; 16 * 16 * 4]).unwrap();
+        let pool = shm.create_pool(file.as_fd(), 16 * 16 * 4, &qh, ());
+        let buf = pool.create_buffer(0, 16, 16, 16 * 4, wl_shm::Format::Xrgb8888, &qh, ());
+        (file, pool, buf)
+    };
+
+    let s1 = compositor.create_surface(&qh, ());
+    let xs1 = wm_base.get_xdg_surface(&s1, &qh, ());
+    let tl1 = xs1.get_toplevel(&qh, ());
+    s1.commit();
+
+    let s2 = compositor.create_surface(&qh, ());
+    let xs2 = wm_base.get_xdg_surface(&s2, &qh, ());
+    let tl2 = xs2.get_toplevel(&qh, ());
+    s2.commit();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let (f1, p1, b1) = make_buf(0x21);
+    s1.attach(Some(&b1), 0, 0);
+    s1.commit();
+    let (f2, p2, b2) = make_buf(0x22);
+    s2.attach(Some(&b2), 0, 0);
+    s2.commit();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let wid1 = server_surface_id(&state, &s1);
+    let wid2 = server_surface_id(&state, &s2);
+
+    // Case A: Connect and start initial sync -> one surface starts encoding and
+    // the second is deferred. Pause the deferred surface before encode drains ->
+    // it must emit a bufferless metadata-only Commit, stay dirty for unpause,
+    // and let `InitialSyncComplete` complete WITHOUT unpausing.
+    let (conn1, rx1) = state.serializer.connect_test_client();
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+    let deferred_sid = if state.session_ref().is_initial_sync_deferred(wid2) {
+        wid2
+    } else {
+        assert!(state.session_ref().is_initial_sync_deferred(wid1));
+        wid1
+    };
+
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: deferred_sid,
+            payload: SurfaceEventPayload::Paused(true),
+        })),
+    );
+    state.drain_pending_encode(&mut event_loop);
+
+    let mut msgs = Vec::new();
+    while let Ok(msg) = rx1.try_recv() {
+        msgs.push(msg);
+    }
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            SendType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            })) if surface.surface == deferred_sid && st.buffer.is_none()
+        )),
+        "Paused deferred initial-sync surface must emit metadata-only Commit: {msgs:?}",
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, SendType::Object(Request::InitialSyncComplete))),
+        "InitialSyncComplete must complete without unpausing paused deferred surface: {msgs:?}",
+    );
+    assert!(
+        state.session_ref().is_surface_paused(deferred_sid),
+        "Paused surface must remain paused after metadata-only initial sync",
+    );
+
+    // Unpausing later flushes the deferred surface's actual pixels.
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::FrameAck {
+            seq: 1,
+            queue_depth: 0,
+            decode_us: 0,
+            client_recv_us: 0,
+            cache_state_digest: 0,
+        }),
+    );
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: deferred_sid,
+            payload: SurfaceEventPayload::Paused(false),
+        })),
+    );
+    state.drain_pending_encode(&mut event_loop);
+    let mut resume_msgs = Vec::new();
+    while let Ok(msg) = rx1.try_recv() {
+        resume_msgs.push(msg);
+    }
+    assert!(
+        resume_msgs.iter().any(|m| matches!(
+            m,
+            SendType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            })) if surface.surface == deferred_sid && st.buffer.is_some()
+        )),
+        "Unpausing deferred surface must flush its buffered frame: {resume_msgs:?}",
+    );
+
+    // Case B: Unmapping a paused surface while still in WaitingDeferred clears
+    // it cleanly in `resume_surface_if_unpaused`'s `else` branch.
+    state.handle_event(conn1, RecvType::Disconnected);
+    let (conn2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(conn2, RecvType::Object(Event::SessionLocked(true)));
+    state.handle_event(
+        conn2,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+    let mut locked_msgs = Vec::new();
+    while let Ok(msg) = rx2.try_recv() {
+        locked_msgs.push(msg);
+    }
+    assert!(
+        !locked_msgs
+            .iter()
+            .any(|m| matches!(m, SendType::RawBuffer(_))),
+        "Locked reconnect must not transmit RawBuffer frames: {locked_msgs:?}",
+    );
+    assert!(
+        locked_msgs
+            .iter()
+            .any(|m| matches!(m, SendType::Object(Request::InitialSyncComplete))),
+        "Locked reconnect must emit InitialSyncComplete immediately after metadata commits",
+    );
+
+    // Simulate a surface unmapped while paused with a pending deferred entry:
+    // `resume_surface_if_unpaused` must complete it cleanly.
+    s2.attach(None, 0, 0);
+    s2.commit();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    state.handle_event(conn2, RecvType::Object(Event::SessionLocked(false)));
+    state.drain_pending_encode(&mut event_loop);
+    drop((
+        f1, p1, b1, f2, p2, b2, tl1, xs1, s1, tl2, xs2, s2, compositor, wm_base, shm, reg, app, qh,
+        queue, conn,
+    ));
+    let _ = display.dispatch_clients(&mut state);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_r2_initial_sync_deferred_until_output_sync_complete_preserves_mode_lock_and_fullscreen() {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    use nix::sys::memfd::MFdFlags;
+    use nix::sys::memfd::memfd_create;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+
+    use crate::serialization::CompressionMode;
+    use crate::serialization::wayland::Mode as SerMode;
+    use crate::serialization::wayland::OutputEvent;
+    use crate::serialization::wayland::OutputInfo;
+    use crate::serialization::wayland::Role;
+    use crate::serialization::wayland::Subpixel as SerSubpixel;
+    use crate::serialization::wayland::SurfaceRequest;
+    use crate::serialization::wayland::SurfaceRequestPayload;
+    use crate::serialization::wayland::Transform as SerTransform;
+    use crate::serialization::xdg_shell::FullscreenState;
+
+    let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let mut event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+
+    let make_output = |id: u32| OutputInfo {
+        id,
+        model: format!("M{id}"),
+        make: "Test".to_string(),
+        location: (0, 0).into(),
+        physical_size: (500, 300).into(),
+        subpixel: SerSubpixel::Unknown,
+        transform: SerTransform::Normal,
+        scale_factor: 1,
+        mode: SerMode {
+            dimensions: (1920, 1080).into(),
+            refresh_rate: 60_000,
+            current: true,
+            preferred: true,
+        },
+        name: Some(format!("DP-{id}")),
+        description: Some(format!("Monitor {id}")),
+        logical_position: Some((0, 0).into()),
+        logical_size: Some((1920, 1080).into()),
+    };
+
+    // Map a buffered fullscreen toplevel while detached, then pin its target
+    // fullscreen output to Monitor 2 before connecting a client.
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer())),
+        )
+        .unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut queue: EventQueue<TestWaylandApp> = conn.new_event_queue();
+    let qh = queue.handle();
+    let reg = conn.display().get_registry(&qh, ());
+    let mut app = TestWaylandApp::default();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let compositor = app.compositor.clone().unwrap();
+    let wm_base = app.xdg_wm_base.clone().unwrap();
+    let shm = app.shm.clone().unwrap();
+    let s1 = compositor.create_surface(&qh, ());
+    let xs1 = wm_base.get_xdg_surface(&s1, &qh, ());
+    let tl1 = xs1.get_toplevel(&qh, ());
+    tl1.set_fullscreen(None);
+    s1.commit();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    let fd = memfd_create("wprs-r2-test", MFdFlags::MFD_CLOEXEC).unwrap();
+    let mut file = std::fs::File::from(fd);
+    file.write_all(&vec![0x55; 16 * 16 * 4]).unwrap();
+    let pool = shm.create_pool(file.as_fd(), 16 * 16 * 4, &qh, ());
+    let buf = pool.create_buffer(0, 16, 16, 16 * 4, wl_shm::Format::Xrgb8888, &qh, ());
+    s1.attach(Some(&buf), 0, 0);
+    s1.commit();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let wid1 = server_surface_id(&state, &s1);
+    // Pin fullscreen target output to Monitor 2 directly in tracked state.
+    state.for_each_mapped_surface(|_, _, tracked| {
+        if tracked.state.id == wid1
+            && let Some(Role::XdgToplevel(tl)) = &mut tracked.state.role
+        {
+            tl.fullscreen = Some(FullscreenState::Set(Some(2)));
+        }
+    });
+
+    // Reconnect: before OutputEvent::SyncComplete, ONLY Capabilities may be sent!
+    let (conn1, rx1) = state.serializer.connect_test_client();
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
+    let mut pre_sync = Vec::new();
+    while let Ok(msg) = rx1.try_recv() {
+        pre_sync.push(msg);
+    }
+    assert_eq!(pre_sync.len(), 1);
+    assert!(matches!(
+        pre_sync[0],
+        SendType::Object(Request::Capabilities(_))
+    ));
+
+    // Send Hybrid mode + Monitor 2 BEFORE OutputEvent::SyncComplete.
+    let hybrid = CompressionMode::Hybrid {
+        quality: 80,
+        subsamp: crate::serialization::framing::JpegSubsamp::Sub420,
+    };
+    state.handle_event(conn1, RecvType::Object(Event::SetCompressionMode(hybrid)));
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::Output(OutputEvent::New(make_output(2)))),
+    );
+    assert!(
+        rx1.try_recv().is_err(),
+        "No surface sync before SyncComplete"
+    );
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+    state.drain_pending_encode(&mut event_loop);
+
+    let mut post_sync = Vec::new();
+    while let Ok(msg) = rx1.try_recv() {
+        post_sync.push(msg);
+    }
+    assert_eq!(state.session_ref().compression_mode, hybrid);
+    assert!(
+        post_sync.iter().any(|m| matches!(
+            m,
+            SendType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            })) if surface.surface == wid1
+                && matches!(
+                    &st.role,
+                    Some(Role::XdgToplevel(tl))
+                        if tl.fullscreen == Some(FullscreenState::Set(Some(2)))
+                )
+        )),
+        "Fullscreen output_id=Some(2) must be preserved without jumping to None: {post_sync:?}",
+    );
+    assert!(
+        post_sync
+            .iter()
+            .any(|m| matches!(m, SendType::Object(Request::InitialSyncComplete))),
+    );
+
+    // Reconnect again WITHOUT Monitor 2 advertised -> stale output_id must be
+    // cleared to None before initial sync emits.
+    state.handle_event(conn1, RecvType::Disconnected);
+    let (conn2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn2,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+    state.drain_pending_encode(&mut event_loop);
+    let mut missing_out_msgs = Vec::new();
+    while let Ok(msg) = rx2.try_recv() {
+        missing_out_msgs.push(msg);
+    }
+    assert!(
+        missing_out_msgs.iter().any(|m| matches!(
+            m,
+            SendType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            })) if surface.surface == wid1
+                && matches!(
+                    &st.role,
+                    Some(Role::XdgToplevel(tl))
+                        if tl.fullscreen == Some(FullscreenState::Set(None))
+                )
+        )),
+        "Missing monitor must clear fullscreen output_id to None at SyncComplete: {missing_out_msgs:?}",
+    );
+    drop((
+        buf, pool, file, tl1, xs1, s1, compositor, wm_base, shm, reg, app, qh, queue, conn,
+    ));
+    let _ = display.dispatch_clients(&mut state);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_r4_session_lock_releases_held_keys_buttons_clears_focus_and_guards_input() {
+    use crate::serialization::wayland::KeyInner;
+    use crate::serialization::wayland::KeyState;
+    use crate::serialization::wayland::KeyboardEvent;
+    use crate::serialization::wayland::OutputEvent;
+    use crate::serialization::wayland::PointerEvent;
+    use crate::serialization::wayland::PointerEventKind;
+    use crate::serialization::wayland::RepeatInfo;
+
+    let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+    let (conn1, _rx1) = state.serializer.connect_test_client();
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer())),
+        )
+        .unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut queue: EventQueue<TestWaylandApp> = conn.new_event_queue();
+    let qh = queue.handle();
+    let reg = conn.display().get_registry(&qh, ());
+    let mut app = TestWaylandApp::default();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let compositor = app.compositor.clone().unwrap();
+    let surf = compositor.create_surface(&qh, ());
+    surf.commit();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    let sid = server_surface_id(&state, &surf);
+    let pid = surf.id().protocol_id();
+
+    // Focus keyboard & pointer and hold key 30 ('A') and BTN_LEFT (0x110).
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Enter {
+            serial: 1,
+            surface_id: sid,
+            keycodes: Vec::new(),
+            keysyms: Vec::new(),
+        })),
+    );
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            serial: 2,
+            raw_code: 30,
+            state: KeyState::Pressed,
+        }))),
+    );
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerFrame(vec![
+            PointerEvent {
+                surface_id: sid,
+                position: (10.0, 12.0).into(),
+                kind: PointerEventKind::Enter { serial: 3 },
+            },
+            PointerEvent {
+                surface_id: sid,
+                position: (10.0, 12.0).into(),
+                kind: PointerEventKind::Press {
+                    button: 0x110,
+                    serial: 4,
+                },
+            },
+        ])),
+    );
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    app.kbd_events.clear();
+    app.pointer_leaves.clear();
+    app.pointer_button_releases.clear();
+
+    // Lock session WITHOUT Key(Released) or Leave -> must release held input and clear focus.
+    state.handle_event(conn1, RecvType::Object(Event::SessionLocked(true)));
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    assert!(
+        app.kbd_events
+            .contains(&KbdWireEvent::Leave { surface_id: pid }),
+        "SessionLocked(true) must leave focused keyboard surface: {:?}",
+        app.kbd_events,
+    );
+    assert_eq!(app.pointer_button_releases, vec![0x110]);
+    assert_eq!(app.pointer_leaves, vec![pid]);
+    assert!(state.session_ref().pressed_keys.is_empty());
+    assert!(state.session_ref().pressed_buttons.is_empty());
+    let kbd = state.seat.get_keyboard().unwrap();
+    let ptr = state.seat.get_pointer().unwrap();
+    assert!(kbd.pressed_keys().is_empty());
+    assert!(kbd.current_focus().is_none());
+    assert!(ptr.current_focus().is_none());
+
+    // Injected key & pointer events while locked must be dropped, while RepeatInfo still applies.
+    app.kbd_events.clear();
+    app.pointer_enter_serials.clear();
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Enter {
+            serial: 10,
+            surface_id: sid,
+            keycodes: Vec::new(),
+            keysyms: Vec::new(),
+        })),
+    );
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            serial: 11,
+            raw_code: 30,
+            state: KeyState::Pressed,
+        }))),
+    );
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+            surface_id: sid,
+            position: (5.0, 5.0).into(),
+            kind: PointerEventKind::Enter { serial: 12 },
+        }])),
+    );
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::RepeatInfo(
+            RepeatInfo::Repeat {
+                rate: NonZeroU32::new(33).unwrap(),
+                delay: 250,
+            },
+        ))),
+    );
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert!(state.session_ref().pressed_keys.is_empty());
+    assert!(kbd.current_focus().is_none());
+    assert!(ptr.current_focus().is_none());
+    assert!(
+        app.kbd_events.iter().all(|ev| matches!(
+            ev,
+            KbdWireEvent::RepeatInfo {
+                rate: 33,
+                delay: 250
+            }
+        )),
+        "Only RepeatInfo/Keymap may pass while locked: {:?}",
+        app.kbd_events,
+    );
+    assert!(app.pointer_enter_serials.is_empty());
+    drop((surf, compositor, reg, app, qh, queue, conn));
+    let _ = display.dispatch_clients(&mut state);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_r15_end_session_sends_detached_fallback_configures_only_on_genuine_detach() {
+    use crate::serialization::wayland::OutputEvent;
+
+    let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    )
+    .unwrap();
+
+    let (conn1, _rx1) = state.serializer.connect_test_client();
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::Output(OutputEvent::SyncComplete)),
+    );
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer())),
+        )
+        .unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut queue: EventQueue<TestWaylandApp> = conn.new_event_queue();
+    let qh = queue.handle();
+    let reg = conn.display().get_registry(&qh, ());
+    let mut app = TestWaylandApp::default();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let compositor = app.compositor.clone().unwrap();
+    let wm_base = app.xdg_wm_base.clone().unwrap();
+
+    // Commit an xdg_toplevel and an xdg_popup while connected (no host configure arrives).
+    let tl_surf = compositor.create_surface(&qh, ());
+    let tl_xdg = wm_base.get_xdg_surface(&tl_surf, &qh, ());
+    let tl = tl_xdg.get_toplevel(&qh, ());
+    tl_surf.commit();
+
+    let pos = wm_base.create_positioner(&qh, ());
+    pos.set_size(120, 80);
+    pos.set_anchor_rect(0, 0, 10, 10);
+    let pop_surf = compositor.create_surface(&qh, ());
+    let pop_xdg = wm_base.get_xdg_surface(&pop_surf, &qh, ());
+    let pop = pop_xdg.get_popup(Some(&tl_xdg), &pos, &qh, ());
+    pop_surf.commit();
+
+    // Also create an UNCOMMITTED toplevel that must NOT receive a fallback configure.
+    let uncommitted_surf = compositor.create_surface(&qh, ());
+    let uncommitted_xdg = wm_base.get_xdg_surface(&uncommitted_surf, &qh, ());
+    let uncommitted_tl = uncommitted_xdg.get_toplevel(&qh, ());
+
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert!(
+        app.xdg_surface_configures.is_empty(),
+        "Connected session must wait for host configure",
+    );
+
+    // 1. Displacement handover (`notify_detached == false`) must NOT send
+    //    detached fallback configures.
+    let (conn2, _rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert!(
+        app.xdg_surface_configures.is_empty(),
+        "Displacement handover must not emit detached fallback configures: {:?}",
+        app.xdg_surface_configures,
+    );
+
+    // 2. Genuine detach (`notify_detached == true`) MUST send fallback configures
+    //    to BOTH the committed unconfigured toplevel and popup, and NOT the
+    //    uncommitted toplevel.
+    state.handle_event(conn2, RecvType::Disconnected);
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert!(
+        app.xdg_surface_configures
+            .contains(&tl_xdg.id().protocol_id()),
+        "Committed unconfigured toplevel must receive detached configure: {:?}",
+        app.xdg_surface_configures,
+    );
+    assert!(
+        app.xdg_surface_configures
+            .contains(&pop_xdg.id().protocol_id()),
+        "Committed unconfigured popup must receive detached configure: {:?}",
+        app.xdg_surface_configures,
+    );
+    assert!(
+        !app.xdg_surface_configures
+            .contains(&uncommitted_xdg.id().protocol_id()),
+        "Uncommitted toplevel must not receive detached configure: {:?}",
+        app.xdg_surface_configures,
+    );
+    drop((
+        uncommitted_tl,
+        uncommitted_xdg,
+        uncommitted_surf,
+        pop,
+        pop_xdg,
+        pop_surf,
+        pos,
+        tl,
+        tl_xdg,
+        tl_surf,
+        compositor,
+        wm_base,
+        reg,
+        app,
+        qh,
+        queue,
+        conn,
+    ));
+    let _ = display.dispatch_clients(&mut state);
 }

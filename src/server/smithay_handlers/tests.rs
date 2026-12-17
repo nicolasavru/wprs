@@ -592,6 +592,12 @@ fn test_move_and_resize_serial_lookup_is_nondestructive() {
         conn_id,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
     );
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
 
     let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
     let writer = state.serializer.writer();
@@ -847,6 +853,12 @@ fn test_subsurface_reparent_and_detach_wire() {
         conn_id,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
     );
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
@@ -1078,6 +1090,12 @@ fn test_subsurface_reparent_and_detach_wire() {
         conn_id2,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
     );
+    state.handle_event(
+        conn_id2,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     let sync_reqs = drain_requests_from(&rx2);
     assert!(sync_reqs.iter().any(|r| matches!(
         r,
@@ -1255,6 +1273,12 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
     state.handle_event(
         conn_id,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
     );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -1582,6 +1606,12 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
         conn_id2,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
     );
+    state.handle_event(
+        conn_id2,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     let sync_reqs = drain_requests_from(&rx2);
     assert!(sync_reqs.iter().any(|r| matches!(
         r,
@@ -1807,6 +1837,12 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
     state.handle_event(
         conn_id,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
     );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -2466,6 +2502,12 @@ fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire(
                 conn_id,
                 RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
             );
+            state.handle_event(
+                conn_id,
+                crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+                    crate::serialization::wayland::OutputEvent::SyncComplete,
+                )),
+            );
             (conn_id, rx)
         } else {
             (0, crate::serialization::PriorityReceiver::empty())
@@ -2897,6 +2939,12 @@ fn test_toplevel_configure_forwards_suggested_bounds_wire() {
         conn_id,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
     );
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
@@ -3202,6 +3250,12 @@ fn test_xdg_output_forwards_multi_monitor_and_fractional_layout() {
     state.handle_event(
         conn_id,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
     );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -3539,6 +3593,12 @@ fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire()
             state.handle_event(
                 conn_id,
                 RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+            );
+            state.handle_event(
+                conn_id,
+                crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+                    crate::serialization::wayland::OutputEvent::SyncComplete,
+                )),
             );
             (conn_id, rx)
         } else {
@@ -4021,6 +4081,12 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
         conn_id,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
     );
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     while rx.try_recv().is_ok() {}
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -4198,6 +4264,12 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
     state.handle_event(
         conn_id,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
     );
     let sync_reqs = drain_requests_from(&rx2);
     for sid in [popup1_sid, popup2_sid] {
@@ -4433,6 +4505,12 @@ fn test_subsurface_parent_z_order_and_nested_subsurfaces_wire() {
         conn_id,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
     );
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     while rx.try_recv().is_ok() {}
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -4600,6 +4678,12 @@ fn test_subsurface_parent_z_order_and_nested_subsurfaces_wire() {
     state.handle_event(
         conn_id2,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
+    state.handle_event(
+        conn_id2,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
     );
     let sync_reqs = drain_requests_from(&rx2);
     assert_eq!(last_z_order(&sync_reqs, p_id), expected_p_order);
@@ -4812,6 +4896,12 @@ fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire
         conn_id,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
     );
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     while rx.try_recv().is_ok() {}
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -4939,6 +5029,12 @@ fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire
     state.handle_event(
         conn_id2,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
+    state.handle_event(
+        conn_id2,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
     );
     drain_requests_from(&rx2);
     toplevel.show_window_menu(&seat, server_button_serial, 30, 40);
@@ -5101,6 +5197,12 @@ fn test_buffer_delta_forwarded_once_and_not_replayed_wire() {
     state.handle_event(
         conn_id,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
     );
     while rx.try_recv().is_ok() {}
 
@@ -5439,6 +5541,12 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
         conn_id,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
     );
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
     while rx.try_recv().is_ok() {}
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -5629,6 +5737,12 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
     state.handle_event(
         conn_id2,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
+    state.handle_event(
+        conn_id2,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
     );
     let sync_reqs = drain_requests_from(&rx2);
     assert!(sync_reqs.iter().any(|r| matches!(
@@ -5839,6 +5953,12 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
         conn_id,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
     );
+    state.handle_event(
+        conn_id,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
+    );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     dh.insert_client(
@@ -6021,6 +6141,12 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
     state.handle_event(
         conn_id2,
         RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
+    state.handle_event(
+        conn_id2,
+        crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+            crate::serialization::wayland::OutputEvent::SyncComplete,
+        )),
     );
     let resync_msgs = drain_messages_from(&rx2);
     assert!(
@@ -6404,6 +6530,12 @@ impl AlphaWireHarness {
                     ..crate::serialization::ClientAttachInfo::default()
                 }),
             );
+            state.handle_event(
+                conn_id,
+                crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+                    crate::serialization::wayland::OutputEvent::SyncComplete,
+                )),
+            );
             (conn_id, rx)
         } else {
             (0, crate::serialization::PriorityReceiver::empty())
@@ -6601,6 +6733,12 @@ impl AlphaWireHarness {
             crate::serialization::RecvType::Connected(
                 crate::serialization::ClientAttachInfo::default(),
             ),
+        );
+        self.state.handle_event(
+            conn_id,
+            crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+                crate::serialization::wayland::OutputEvent::SyncComplete,
+            )),
         );
     }
 

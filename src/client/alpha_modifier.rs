@@ -33,6 +33,17 @@ use crate::serialization::wayland::normalize_alpha_multiplier;
 #[path = "alpha_modifier_tests.rs"]
 mod tests;
 
+/// Temporary host opacity scale applied via `wp_alpha_modifier_v1` while a
+/// preserved window is detached and reconnecting to `wprsd`.
+pub(crate) const RECONNECTING_DIM_ALPHA: f64 = 0.75;
+
+/// Computes the temporary `wp_alpha_modifier_v1` multiplier for a preserved
+/// surface while `wprsc` is detached and reconnecting.
+pub(crate) fn dimmed_reconnecting_alpha_multiplier(desired: Option<u32>) -> u32 {
+    let base = normalize_alpha_multiplier(desired).unwrap_or(u32::MAX);
+    ((f64::from(base) * RECONNECTING_DIM_ALPHA).round() as u64).min(u64::from(u32::MAX)) as u32
+}
+
 /// Host `wp_alpha_modifier_surface_v1` action required to transition a surface
 /// from its currently applied multiplier to a newly committed multiplier.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]

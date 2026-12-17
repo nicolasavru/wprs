@@ -1033,6 +1033,7 @@ fn test_wprsc_tile_cache_resume_token_preservation_and_dirty_invalidation() {
     h.client
         .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
             xwayland: false,
+            server_instance_id: [0u8; 16],
             tile_cache_session_id: session_id,
             tile_cache_resumed: false,
             ..Capabilities::default()
@@ -1109,6 +1110,7 @@ fn test_wprsc_tile_cache_resume_token_preservation_and_dirty_invalidation() {
     h.client
         .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
             xwayland: false,
+            server_instance_id: [0u8; 16],
             tile_cache_session_id: session_id,
             tile_cache_resumed: true,
             ..Capabilities::default()
@@ -1206,6 +1208,7 @@ fn test_wprsc_tile_cache_resume_token_preservation_and_dirty_invalidation() {
     h.client
         .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
             xwayland: false,
+            server_instance_id: [0u8; 16],
             tile_cache_session_id: sid2,
             tile_cache_resumed: false,
             ..Capabilities::default()
@@ -1405,4 +1408,751 @@ fn test_wprsc_capabilities_resumed_with_mismatched_local_state_requests_resync()
     assert_eq!(tok.session_id, session_b);
     assert_eq!(tok.last_applied_seq, 1);
     assert_ne!(tok.state_digest, 0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_suppression() {
+    use crate::client::alpha_modifier::dimmed_reconnecting_alpha_multiplier;
+    use crate::serialization::wayland::CursorImage;
+    use crate::serialization::wayland::CursorImageStatus;
+
+    let mut h = new_full_extensions_harness();
+    h.client.title_prefix = "[remote] ".to_string();
+
+    let instance_a = [0x11u8; 16];
+    let instance_b = [0x22u8; 16];
+    let client_id = ClientId(1);
+    let t1 = WlSurfaceId(10);
+    let s1 = WlSurfaceId(11);
+    let t2 = WlSurfaceId(12);
+    let t3_unconfigured = WlSurfaceId(13);
+    let p1 = WlSurfaceId(14);
+    let c1 = WlSurfaceId(15);
+    let t1_cs = ClientSurface {
+        client: client_id,
+        surface: t1,
+    };
+
+    h.client
+        .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
+            xwayland: true,
+            server_instance_id: instance_a,
+            ..Default::default()
+        })));
+
+    // 1. Create configured toplevel T1 (custom alpha 0x8000_0000) + child
+    //    subsurface S1, configured child toplevel T2 (default alpha),
+    //    unconfigured toplevel T3, popup P1, and cursor surface C1.
+    let mut t1_state = make_client_surface_state(
+        client_id,
+        t1,
+        Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+            title: Some("Alpha".to_string()),
+            ..Default::default()
+        })),
+    );
+    t1_state.alpha_multiplier = Some(0x8000_0000);
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: t1,
+            },
+            payload: SurfaceRequestPayload::Commit(t1_state.clone()),
+        })));
+
+    let s1_state = make_client_surface_state(
+        client_id,
+        s1,
+        Some(wayland::Role::SubSurface(SubSurfaceState {
+            parent: t1,
+            location: (4, 8).into(),
+            sync: false,
+        })),
+    );
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: s1,
+            },
+            payload: SurfaceRequestPayload::Commit(s1_state.clone()),
+        })));
+
+    t1_state.z_ordered_children = vec![
+        SubsurfacePosition {
+            id: t1,
+            position: (0, 0).into(),
+        },
+        SubsurfacePosition {
+            id: s1,
+            position: (4, 8).into(),
+        },
+    ];
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: t1,
+            },
+            payload: SurfaceRequestPayload::Commit(t1_state.clone()),
+        })));
+
+    let t2_state = make_client_surface_state(
+        client_id,
+        t2,
+        Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+            title: Some("Beta".to_string()),
+            parent: Some(t1_cs),
+            ..Default::default()
+        })),
+    );
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: t2,
+            },
+            payload: SurfaceRequestPayload::Commit(t2_state),
+        })));
+
+    let t3_state = make_client_surface_state(
+        client_id,
+        t3_unconfigured,
+        Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+            title: Some("Ghost".to_string()),
+            ..Default::default()
+        })),
+    );
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: t3_unconfigured,
+            },
+            payload: SurfaceRequestPayload::Commit(t3_state),
+        })));
+
+    let positioner = xdg_shell::XdgPositioner {
+        width: 80,
+        height: 40,
+        anchor_rect: Rectangle::new(0, 0, 10, 10),
+        anchor_edges: 5,
+        gravity: 8,
+        constraint_adjustment: 0,
+        offset: (0, 0).into(),
+        reactive: false,
+        parent_size: None,
+        parent_configure: None,
+    };
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: p1,
+            },
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                p1,
+                Some(wayland::Role::XdgPopup(xdg_shell::XdgPopupState {
+                    parent_surface_id: t1,
+                    positioner,
+                    grab_serial: None,
+                    reposition_token: None,
+                })),
+            )),
+        })));
+
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: c1,
+            },
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                c1,
+                Some(wayland::Role::Cursor((0, 0).into())),
+            )),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+            serial: None,
+            seq: 1,
+            status: CursorImageStatus::Surface {
+                client_surface: ClientSurface {
+                    client: client_id,
+                    surface: c1,
+                },
+                hotspot: (0, 0).into(),
+            },
+        })));
+
+    // Mark ONLY T1 and T2 configured; T3 stays unconfigured.
+    for id in [t1, t2] {
+        h.client
+            .remote_display
+            .client(&client_id)
+            .surfaces
+            .get_mut(&id)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .as_xdg_toplevel_mut()
+            .unwrap()
+            .configured = true;
+    }
+    h.sync();
+
+    let t1_host_id = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&t1)
+        .unwrap()
+        .wl_surface()
+        .id();
+    let s1_host_id = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&s1)
+        .unwrap()
+        .wl_surface()
+        .id();
+    let t2_host_id = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&t2)
+        .unwrap()
+        .wl_surface()
+        .id();
+    let t1_proto = t1_host_id.protocol_id();
+    let t2_proto = t2_host_id.protocol_id();
+    let host_t1_surface = h
+        .host
+        .surfaces
+        .iter()
+        .find(|s| s.id().protocol_id() == t1_proto)
+        .unwrap()
+        .clone();
+
+    h.host.toplevel_titles.clear();
+    h.host.am_lifecycle.clear();
+
+    // 2. Retryable disconnect with auto_reconnect=true preserves ONLY
+    //    configured T1, S1, T2 and immediately destroys T3, P1, C1.
+    assert_eq!(
+        h.client
+            .reset_for_disconnect_with_auto_reconnect(DisconnectReason::StallTimeout, true),
+        DisconnectReason::StallTimeout,
+    );
+    h.sync();
+
+    assert_eq!(h.client.preserved_surface_count(), 3);
+    let live_ids: Vec<WlSurfaceId> = {
+        let mut ids: Vec<_> = h
+            .client
+            .remote_display
+            .clients
+            .get(&client_id)
+            .unwrap()
+            .surfaces
+            .keys()
+            .copied()
+            .collect();
+        ids.sort_unstable_by_key(|id| id.0);
+        ids
+    };
+    assert_eq!(live_ids, vec![t1, s1, t2]);
+    assert_eq!(
+        h.client
+            .remote_display
+            .clients
+            .get(&client_id)
+            .unwrap()
+            .surfaces
+            .get(&t1)
+            .unwrap()
+            .wl_surface()
+            .id(),
+        t1_host_id,
+    );
+    assert_eq!(
+        h.client
+            .remote_display
+            .clients
+            .get(&client_id)
+            .unwrap()
+            .surfaces
+            .get(&s1)
+            .unwrap()
+            .wl_surface()
+            .id(),
+        s1_host_id,
+    );
+    assert_eq!(
+        h.client
+            .remote_display
+            .clients
+            .get(&client_id)
+            .unwrap()
+            .surfaces
+            .get(&t2)
+            .unwrap()
+            .wl_surface()
+            .id(),
+        t2_host_id,
+    );
+    assert!(
+        h.host
+            .toplevel_titles
+            .contains(&(t1_proto, "[reconnecting] [remote] Alpha".to_string(),))
+    );
+    assert!(
+        h.host
+            .toplevel_titles
+            .contains(&(t2_proto, "[reconnecting] [remote] Beta".to_string(),))
+    );
+    assert!(
+        h.host
+            .am_lifecycle
+            .contains(&HostAlphaModifierLifecycleReq::SetMultiplier {
+                surface_id: t1_proto,
+                factor: dimmed_reconnecting_alpha_multiplier(Some(0x8000_0000)),
+            })
+    );
+    assert!(
+        h.host
+            .am_lifecycle
+            .contains(&HostAlphaModifierLifecycleReq::SetMultiplier {
+                surface_id: t2_proto,
+                factor: dimmed_reconnecting_alpha_multiplier(None),
+            })
+    );
+
+    // 3. Reconnect with SAME server_instance_id -> preserved surfaces stay
+    //    mapped; input targeted at still-unrebound T1 is suppressed until T1
+    //    re-binds!
+    let (ser2, rx2) = Serializer::new_test_client();
+    h.client.on_transport_reconnected(ser2);
+    let _ = drain_receiver(&rx2);
+    h.client
+        .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
+            xwayland: true,
+            server_instance_id: instance_a,
+            ..Default::default()
+        })));
+    assert_eq!(h.client.preserved_surface_count(), 3);
+    assert!(h.client.is_surface_detached(client_id, t1));
+
+    if let Some(kbd) = h.host.keyboard.as_ref() {
+        kbd.enter(101, &host_t1_surface, Vec::new());
+        kbd.key(
+            102,
+            10,
+            30,
+            smithay::reexports::wayland_server::protocol::wl_keyboard::KeyState::Pressed,
+        );
+        kbd.key(
+            103,
+            11,
+            30,
+            smithay::reexports::wayland_server::protocol::wl_keyboard::KeyState::Released,
+        );
+    }
+    if let Some(ptr) = h.host.pointer.as_ref() {
+        ptr.enter(104, &host_t1_surface, 10.0, 10.0);
+        ptr.motion(12, 15.0, 20.0);
+        ptr.frame();
+    }
+    if let Some(swipe) = h.host.pg_swipes.first() {
+        swipe.begin(105, 13, &host_t1_surface, 3);
+        swipe.update(14, 5.0, 5.0);
+        swipe.end(106, 15, 0);
+    }
+    if let Some(touch) = h.host.touch_proxies.first() {
+        touch.down(107, 16, &host_t1_surface, 0, 5.0, 5.0);
+        touch.frame();
+        touch.up(108, 17, 0);
+        touch.frame();
+    }
+    h.sync();
+    let leaked_events = drain_receiver(&rx2);
+    assert!(
+        leaked_events.is_empty(),
+        "No input events may leak to an un-rebound preserved surface: {leaked_events:?}",
+    );
+
+    // 4. Rebind ONLY T1 (title unchanged!), verify title & alpha restore.
+    h.host.toplevel_titles.clear();
+    h.host.am_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: t1,
+            },
+            payload: SurfaceRequestPayload::Commit(t1_state.clone()),
+        })));
+    h.sync();
+    assert_eq!(h.client.preserved_surface_count(), 2);
+    assert!(!h.client.is_surface_detached(client_id, t1));
+    assert!(
+        h.host
+            .toplevel_titles
+            .contains(&(t1_proto, "[remote] Alpha".to_string(),))
+    );
+    assert!(
+        h.host
+            .am_lifecycle
+            .contains(&HostAlphaModifierLifecycleReq::SetMultiplier {
+                surface_id: t1_proto,
+                factor: 0x8000_0000,
+            })
+    );
+
+    // 5. Multi-flap: second retryable disconnect BEFORE InitialSyncComplete
+    //    preserves ALL 3 live surfaces again (both re-bound T1 and still-
+    //    preserved S1/T2) under the same server_instance_id!
+    h.host.toplevel_titles.clear();
+    assert_eq!(
+        h.client
+            .reset_for_disconnect_with_auto_reconnect(DisconnectReason::PeerClosed, true),
+        DisconnectReason::PeerClosed,
+    );
+    h.sync();
+    assert_eq!(h.client.preserved_surface_count(), 3);
+    assert!(
+        h.host
+            .toplevel_titles
+            .contains(&(t1_proto, "[reconnecting] [remote] Alpha".to_string(),))
+    );
+
+    // 6. Reconnect #2 with SAME server_instance_id: commit T1 & S1, omit T2,
+    //    then send InitialSyncComplete -> T2 is pruned, T1 & S1 stay alive!
+    let (ser3, _rx3) = Serializer::new_test_client();
+    h.client.on_transport_reconnected(ser3);
+    h.client
+        .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
+            xwayland: true,
+            server_instance_id: instance_a,
+            ..Default::default()
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: t1,
+            },
+            payload: SurfaceRequestPayload::Commit(t1_state),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: s1,
+            },
+            payload: SurfaceRequestPayload::Commit(s1_state),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::InitialSyncComplete));
+    h.sync();
+    assert_eq!(h.client.preserved_surface_count(), 0);
+    assert_eq!(h.client.initial_sync_completed_sessions(), 1);
+    let surviving = &h
+        .client
+        .remote_display
+        .clients
+        .get(&client_id)
+        .unwrap()
+        .surfaces;
+    assert!(surviving.contains_key(&t1));
+    assert!(surviving.contains_key(&s1));
+    assert!(!surviving.contains_key(&t2));
+    assert_eq!(surviving.get(&t1).unwrap().wl_surface().id(), t1_host_id);
+    assert_eq!(surviving.get(&s1).unwrap().wl_surface().id(), s1_host_id);
+
+    // 7. Server restart: preserve T1 & S1 on disconnect, then Capabilities
+    //    with DIFFERENT server_instance_id tears them down immediately!
+    assert_eq!(
+        h.client
+            .reset_for_disconnect_with_auto_reconnect(DisconnectReason::StallTimeout, true),
+        DisconnectReason::StallTimeout,
+    );
+    assert_eq!(h.client.preserved_surface_count(), 2);
+    let (ser4, _rx4) = Serializer::new_test_client();
+    h.client.on_transport_reconnected(ser4);
+    h.client
+        .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
+            xwayland: true,
+            server_instance_id: instance_b,
+            ..Default::default()
+        })));
+    h.sync();
+    assert_eq!(h.client.preserved_surface_count(), 0);
+    assert!(h.client.remote_display.clients.is_empty());
+    assert!(h.client.object_bimap.is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_r1_r3_r4_poll_withheld_skips_detached_and_unlock_replays_host_focus_and_clears_held_input()
+{
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use crate::serialization::wayland::KeyboardEvent;
+    use crate::serialization::wayland::PointerEventKind;
+    use crate::serialization::wayland::SurfaceEvent;
+    use crate::serialization::wayland::SurfaceEventPayload;
+
+    let mut h = new_full_extensions_harness();
+    let instance_a = [0x33u8; 16];
+    let client_id = ClientId(1);
+    let t1 = WlSurfaceId(101);
+    let t2 = WlSurfaceId(102);
+
+    h.client
+        .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
+            xwayland: false,
+            server_instance_id: instance_a,
+            ..Default::default()
+        })));
+
+    let make_tl = |sid: WlSurfaceId, title: &str| {
+        make_client_surface_state(
+            client_id,
+            sid,
+            Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+                title: Some(title.to_string()),
+                ..Default::default()
+            })),
+        )
+    };
+    let t1_state = make_tl(t1, "Win1");
+    let t2_state = make_tl(t2, "Win2");
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: t1,
+            },
+            payload: SurfaceRequestPayload::Commit(t1_state.clone()),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: t2,
+            },
+            payload: SurfaceRequestPayload::Commit(t2_state),
+        })));
+    // Mark both toplevels configured so they preserve cleanly on disconnect.
+    for id in [t1, t2] {
+        h.client
+            .remote_display
+            .client(&client_id)
+            .surfaces
+            .get_mut(&id)
+            .unwrap()
+            .role
+            .as_mut()
+            .unwrap()
+            .as_xdg_toplevel_mut()
+            .unwrap()
+            .configured = true;
+    }
+    h.sync();
+    let t1_proto = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&t1)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    let t2_proto = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&t2)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    let host_t1 = h
+        .host
+        .surfaces
+        .iter()
+        .find(|s| s.id().protocol_id() == t1_proto)
+        .unwrap()
+        .clone();
+    let host_t2 = h
+        .host
+        .surfaces
+        .iter()
+        .find(|s| s.id().protocol_id() == t2_proto)
+        .unwrap()
+        .clone();
+    let _ = h.drain_events();
+
+    // Deliver a host keymap so SCTK dispatches `KeyboardHandler::enter`.
+    let xkb_ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let keymap = xkb::Keymap::new_from_names(
+        &xkb_ctx,
+        "",
+        "",
+        "us",
+        "",
+        None,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .expect("compile us keymap");
+    let keymap_str = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+    let keymap_fd = memfd_create(c"r3-test-keymap", MFdFlags::MFD_CLOEXEC).unwrap();
+    let mut keymap_file = File::from(keymap_fd);
+    keymap_file.write_all(keymap_str.as_bytes()).unwrap();
+    keymap_file.write_all(&[0]).unwrap();
+    keymap_file.seek(SeekFrom::Start(0)).unwrap();
+    let keymap_len = (keymap_str.len() + 1) as u32;
+    let kbd = h.host.keyboard.clone().unwrap();
+    let ptr = h.host.pointer.clone().unwrap();
+    kbd.keymap(KeymapFormat::XkbV1, keymap_file.as_fd(), keymap_len);
+    h.sync();
+    let _ = h.drain_events();
+
+    // R4: Locking clears sent_pressed_keys / sent_pressed_buttons / pressed_buttons.
+    h.client.input.sent_pressed_keys.insert(30);
+    h.client.input.sent_pressed_buttons.insert(0x110);
+    h.client.input.pressed_buttons.insert(0x110);
+    h.client.set_session_locked(true);
+    assert!(h.client.input.sent_pressed_keys.is_empty());
+    assert!(h.client.input.sent_pressed_buttons.is_empty());
+    assert!(h.client.input.pressed_buttons.is_empty());
+    let _ = h.drain_events();
+
+    // R3 (Path 3A): Host delivers wl_keyboard.enter(T1) and wl_pointer.enter(T2)
+    // while session_locked == true -> suppressed while locked, replayed on unlock!
+    kbd.enter(50, &host_t1, Vec::new());
+    ptr.enter(51, &host_t2, 12.5, 34.0);
+    ptr.frame();
+    h.sync();
+    assert!(
+        h.drain_events().is_empty(),
+        "Focus enter while locked must be suppressed until unlock",
+    );
+
+    h.client.set_session_locked(false);
+    let unlock_events = h.drain_events();
+    assert!(
+        unlock_events.iter().any(|ev| matches!(
+            ev,
+            Event::KeyboardEvent(KeyboardEvent::Enter {
+                surface_id,
+                serial: 50,
+                ..
+            }) if *surface_id == t1
+        )),
+        "Unlock must replay host keyboard focus for T1: {unlock_events:?}",
+    );
+    assert!(
+        unlock_events.iter().any(|ev| matches!(
+            ev,
+            Event::PointerFrame(frame)
+                if frame.iter().any(|p| p.surface_id == t2
+                    && matches!(p.kind, PointerEventKind::Enter { serial: 51 }))
+        )),
+        "Unlock must replay host pointer focus for T2: {unlock_events:?}",
+    );
+
+    // R1 + R3 (Path 3B): Preserve windows on disconnect while locked; poll_withheld_frames
+    // must skip preserved/detached surfaces, and unlocking after rebind replays focus
+    // (while still-detached T2 does NOT replay on unlock).
+    h.client.set_session_locked(true);
+    let _ = h.drain_events();
+    assert_eq!(
+        h.client
+            .reset_for_disconnect_with_auto_reconnect(DisconnectReason::StallTimeout, true),
+        DisconnectReason::StallTimeout,
+    );
+    assert_eq!(h.client.preserved_surface_count(), 2);
+
+    let (ser2, rx2) = Serializer::new_test_client();
+    h.client.on_transport_reconnected(ser2);
+    let replayed = drain_receiver(&rx2);
+    assert!(
+        replayed
+            .iter()
+            .any(|ev| matches!(ev, Event::Output(OutputEvent::SyncComplete))),
+        "Reconnect initial state must emit OutputEvent::SyncComplete: {replayed:?}",
+    );
+
+    // Arm a withheld frame timer on preserved T1 and advance past threshold ->
+    // poll_withheld_frames must skip T1 while it is still detached!
+    let now = Instant::now();
+    h.client
+        .remote_display
+        .clients
+        .get_mut(&client_id)
+        .unwrap()
+        .surfaces
+        .get_mut(&t1)
+        .unwrap()
+        .pause_tracker
+        .on_frame_requested(now);
+    h.client.poll_withheld_frames(now + Duration::from_secs(5));
+    let withheld_events = drain_receiver(&rx2);
+    assert!(
+        !withheld_events.iter().any(|ev| matches!(
+            ev,
+            Event::Surface(SurfaceEvent {
+                surface_id,
+                payload: SurfaceEventPayload::Paused(true),
+            }) if *surface_id == t1
+        )),
+        "poll_withheld_frames must skip detached preserved surface T1: {withheld_events:?}",
+    );
+
+    // Rebind ONLY T1 while locked (leaving T2 still preserved/detached), then unlock.
+    h.client
+        .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
+            xwayland: false,
+            server_instance_id: instance_a,
+            ..Default::default()
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: t1,
+            },
+            payload: SurfaceRequestPayload::Commit(t1_state),
+        })));
+    let _ = drain_receiver(&rx2);
+    h.client.set_session_locked(false);
+    let post_rebind_unlock = drain_receiver(&rx2);
+    assert!(
+        post_rebind_unlock.iter().any(|ev| matches!(
+            ev,
+            Event::KeyboardEvent(KeyboardEvent::Enter { surface_id, .. }) if *surface_id == t1
+        )),
+        "Unlock after rebind must replay host keyboard focus on rebound T1: {post_rebind_unlock:?}",
+    );
+    assert!(
+        !post_rebind_unlock.iter().any(|ev| matches!(
+            ev,
+            Event::PointerFrame(frame) if frame.iter().any(|p| p.surface_id == t2)
+        )),
+        "Unlock must NOT replay host pointer focus for still-detached T2: {post_rebind_unlock:?}",
+    );
 }

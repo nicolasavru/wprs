@@ -224,6 +224,12 @@ impl IconTestHarness {
                 conn_id,
                 RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
             );
+            state.handle_event(
+                conn_id,
+                crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+                    crate::serialization::wayland::OutputEvent::SyncComplete,
+                )),
+            );
             (conn_id, rx)
         } else {
             (0, PriorityReceiver::empty())
@@ -268,6 +274,12 @@ impl IconTestHarness {
         self.state.handle_event(
             conn_id,
             RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+        );
+        self.state.handle_event(
+            conn_id,
+            crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+                crate::serialization::wayland::OutputEvent::SyncComplete,
+            )),
         );
         self.state.drain_pending_encode(&mut self.event_loop);
         self.display.flush_clients().unwrap();

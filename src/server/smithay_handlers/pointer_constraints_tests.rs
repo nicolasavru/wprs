@@ -727,6 +727,12 @@ impl PcWireHarness {
                 conn_id,
                 RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
             );
+            state.handle_event(
+                conn_id,
+                crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+                    crate::serialization::wayland::OutputEvent::SyncComplete,
+                )),
+            );
             (conn_id, rx)
         } else {
             (0, PriorityReceiver::empty())
@@ -770,6 +776,12 @@ impl PcWireHarness {
         self.state.handle_event(
             conn_id,
             RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+        );
+        self.state.handle_event(
+            conn_id,
+            crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+                crate::serialization::wayland::OutputEvent::SyncComplete,
+            )),
         );
     }
 

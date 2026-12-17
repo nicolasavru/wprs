@@ -262,7 +262,7 @@ impl WprsServerState {
             .and_then(|(output, _)| output.client_outputs(&client).next())
     }
 
-    pub(super) fn send_detached_toplevel_configure(&self, toplevel: &ToplevelSurface) {
+    pub(crate) fn send_detached_toplevel_configure(&self, toplevel: &ToplevelSurface) {
         let (decoration_mode, maximized, fullscreen) =
             compositor::with_states(toplevel.wl_surface(), |surface_data| {
                 surface_data
@@ -493,6 +493,7 @@ impl XdgShellHandler for WprsServerState {
                 if removed.was_deferred {
                     self.flush_ready_deferred_sync_ancestors();
                 }
+                self.maybe_emit_initial_sync_complete();
             }
         }
     }
@@ -574,6 +575,7 @@ impl XdgShellHandler for WprsServerState {
                 if removed.was_deferred {
                     self.flush_ready_deferred_sync_ancestors();
                 }
+                self.maybe_emit_initial_sync_complete();
             }
         };
     }

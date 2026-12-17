@@ -457,7 +457,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
             return Err(err);
         },
     };
-    let connected = state.is_connected();
+    let connected = state.is_connected() && state.session_ref().initial_sync_dispatched;
     if let Some(session) = state.session.as_mut() {
         session.sync_tree.record_commit(
             surface,
@@ -479,6 +479,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     {
         state.flush_ready_deferred_sync_ancestors();
     }
+    state.maybe_emit_initial_sync_complete();
     state.commit_pointer_constraints(surface_id);
     // When no `wprsc` is connected to supply a host configure, answer the
     // initial (or post-unmap remap) xdg-shell commit directly so applications
@@ -1857,6 +1858,7 @@ fn commit_single_pixel_buffer(
             .frame_backpressure
             .remove_deferred(surface_id);
         tracked.has_committed = true;
+        tracked.last_commit_unmapped_xdg = false;
         tracked.dirty = true;
         state.hold_frame_callbacks(surface, surface_id, frame_callbacks, frame_ready_at);
         return SinglePixelCommitOutcome::Deferred;
@@ -1904,7 +1906,7 @@ pub(crate) fn commit_impl(
         .0
         .lock()
         .unwrap();
-    let connected = state.is_connected();
+    let connected = state.is_connected() && state.session_ref().initial_sync_dispatched;
     let surface_id = tracked.state.id;
     let was_committed = state
         .active_session()
@@ -2218,6 +2220,7 @@ pub(crate) fn commit_impl(
                     surface_attributes.damage.clear();
                     tracked.set_committed_wl_buffer(Some(buffer));
                     tracked.has_committed = true;
+                    tracked.last_commit_unmapped_xdg = false;
                     tracked.dirty = true;
                     if !is_paused {
                         state.session_mut().frame_backpressure.defer(surface_id);
@@ -2332,6 +2335,7 @@ pub(crate) fn commit_impl(
                         surface_attributes.damage.clear();
                     }
                     tracked.has_committed = true;
+                    tracked.last_commit_unmapped_xdg = false;
                     tracked.dirty = true;
                     state.hold_frame_callbacks(
                         surface,
@@ -2361,6 +2365,7 @@ pub(crate) fn commit_impl(
             Some(Role::XdgToplevel(_) | Role::XdgPopup(_))
         );
     tracked.has_committed = true;
+    tracked.last_commit_unmapped_xdg = unmapped_xdg_surface;
 
     let Some(prev_without_buffer) = prev_without_buffer else {
         if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {

@@ -35,6 +35,8 @@ use smithay_client_toolkit::primary_selection::device::PrimarySelectionDeviceHan
 use smithay_client_toolkit::primary_selection::selection::PrimarySelectionSourceHandler;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
+use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+use smithay_client_toolkit::reexports::client::protocol::wl_callback::WlCallback;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataDevice;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource;
@@ -139,6 +141,7 @@ use crate::client::HostTouch;
 use crate::client::HostXdgToplevelDragManager;
 use crate::client::HostXdgWmDialog;
 use crate::client::IconShmBufferData;
+use crate::client::InitialOutputSyncData;
 use crate::client::RemoteClient;
 use crate::client::Role;
 use crate::client::SinglePixelBufferData;
@@ -190,14 +193,17 @@ use crate::serialization::xdg_shell::ToplevelEvent;
 use crate::time::BootTime;
 
 impl WprsClientState {
-    fn send_surface_outputs(&self, surface: &WlSurface) {
+    pub(crate) fn send_surface_outputs(&self, surface: &WlSurface) {
         let Some(&ClientSurface {
-            client: _,
+            client: client_id,
             surface: surface_id,
         }) = self.object_bimap.get_by_right(&surface.id())
         else {
             return;
         };
+        if self.is_surface_detached(client_id, surface_id) {
+            return;
+        }
         let outputs = surface.data::<SurfaceData<()>>().map(SurfaceData::outputs);
 
         if let Some(outputs) = outputs {
@@ -269,18 +275,22 @@ impl CompositorHandler for WprsClientState {
         else {
             return;
         };
+        let is_detached = self.is_surface_detached(client_id, surface_id);
         let Some(client) = self.remote_display.clients.get_mut(&client_id) else {
             return;
         };
 
-        let committed_sync_children =
+        let committed_sync_children = if !is_detached {
             match subsurface::commit_dirty_sync_children(surface_id, &mut client.surfaces) {
                 Ok(committed) => committed,
                 Err(err) => {
                     Err::<(), _>(err).log_and_ignore(loc!());
                     false
                 },
-            };
+            }
+        } else {
+            false
+        };
 
         let Ok(surface) = client.surface(&surface_id) else {
             return;
@@ -288,6 +298,9 @@ impl CompositorHandler for WprsClientState {
 
         surface.frame_callback_completed = true;
         let pause_transition = surface.pause_tracker.on_frame_done();
+        if is_detached {
+            return;
+        }
         match &surface.role {
             Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
             _ if surface.has_dirty_buffer() || committed_sync_children => {
@@ -361,12 +374,25 @@ impl WindowHandler for WprsClientState {
     #[instrument(skip_all, level = "debug")]
     fn request_close(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, window: &Window) {
         let Some(&ClientSurface {
-            client: _,
+            client: client_id,
             surface: surface_id,
         }) = self.object_bimap.get_by_right(&window.wl_surface().id())
         else {
             return;
         };
+        if self.is_surface_detached(client_id, surface_id) {
+            if let Some(toplevel) = self
+                .remote_display
+                .clients
+                .get_mut(&client_id)
+                .and_then(|client| client.surfaces.get_mut(&surface_id))
+                .and_then(|surface| surface.role.as_mut())
+                .and_then(Role::as_xdg_toplevel_mut)
+            {
+                toplevel.pending_close = true;
+            }
+            return;
+        }
 
         self.serializer
             .writer()
@@ -391,6 +417,7 @@ impl WindowHandler for WprsClientState {
         else {
             return;
         };
+        let is_detached = self.is_surface_detached(client_id, surface_id);
 
         let Some(client) = self.remote_display.clients.get_mut(&client_id) else {
             return;
@@ -400,18 +427,22 @@ impl WindowHandler for WprsClientState {
         };
         let is_suspended = configure.state.contains(CsdWindowState::SUSPENDED);
         let is_resizing = configure.is_resizing();
+        let wire_configure = ToplevelConfigure::from_sctk_configure(&surface_id, configure);
         let Some(toplevel) = surface.role.as_mut().and_then(Role::as_xdg_toplevel_mut) else {
             return;
         };
         let now = Instant::now();
+        toplevel.last_host_configure = Some(wire_configure);
+        toplevel.last_host_suspended = is_suspended;
+        if is_detached {
+            return;
+        }
         let was_configured = std::mem::replace(&mut toplevel.configured, true);
         let was_pending = toplevel.resize_pacer.pending_deadline().is_some();
-        let configure_to_send = toplevel.resize_pacer.on_configure(
-            ToplevelConfigure::from_sctk_configure(&surface_id, configure),
-            is_resizing,
-            !was_configured,
-            now,
-        );
+        let configure_to_send =
+            toplevel
+                .resize_pacer
+                .on_configure(wire_configure, is_resizing, !was_configured, now);
         let arm_timer = (!was_pending)
             .then(|| toplevel.resize_pacer.pending_deadline())
             .flatten();
@@ -682,16 +713,14 @@ impl KeyboardHandler for WprsClientState {
         raw: &[u32],
         keysyms: &[Keysym],
     ) {
-        let Some(&ClientSurface {
-            client: _,
-            surface: surface_id,
-        }) = self.object_bimap.get_by_right(&surface.id())
-        else {
+        let Some(&target) = self.object_bimap.get_by_right(&surface.id()) else {
             // Ignore host enter events for surfaces already removed from
             // `object_bimap` (e.g., racing with destruction or reconnect).
             return;
         };
-        if self.is_session_locked() {
+        let surface_id = target.surface;
+        self.input.host_keyboard_focus = Some((target, serial));
+        if self.is_session_locked() || self.is_surface_detached(target.client, surface_id) {
             self.input.sent_pressed_keys.clear();
             return;
         }
@@ -725,7 +754,14 @@ impl KeyboardHandler for WprsClientState {
         surface: &WlSurface,
         serial: u32,
     ) {
+        let target = self.object_bimap.get_by_right(&surface.id()).copied();
+        self.input.host_keyboard_focus = None;
         self.input.sent_pressed_keys.clear();
+        if self.transport_closed
+            || target.is_some_and(|cs| self.is_surface_detached(cs.client, cs.surface))
+        {
+            return;
+        }
         self.serializer
             .writer()
             .send(SendType::Object(Event::KeyboardEvent(
@@ -748,7 +784,7 @@ impl KeyboardHandler for WprsClientState {
         event: KeyEvent,
     ) {
         let now = Instant::now();
-        if self.is_input_suppressed(BootTime::now()) {
+        if self.is_input_suppressed(BootTime::now()) || self.is_keyboard_focus_detached() {
             return;
         }
         self.flush_pending_pointer_events(now);
@@ -783,7 +819,7 @@ impl KeyboardHandler for WprsClientState {
         event: KeyEvent,
     ) {
         let now = Instant::now();
-        if self.is_input_suppressed(BootTime::now()) {
+        if self.is_input_suppressed(BootTime::now()) || self.is_keyboard_focus_detached() {
             return;
         }
         self.flush_pending_pointer_events(now);
@@ -816,6 +852,9 @@ impl KeyboardHandler for WprsClientState {
         event: KeyEvent,
     ) {
         let was_sent = self.input.sent_pressed_keys.remove(&event.raw_code);
+        if self.transport_closed || self.is_keyboard_focus_detached() {
+            return;
+        }
         let now = Instant::now();
         let suppressed = self.is_input_suppressed(BootTime::now());
         if suppressed && !was_sent {
@@ -848,6 +887,9 @@ impl KeyboardHandler for WprsClientState {
     ) {
         let repeat_info = SerRepeatInfo::from_sctk(info);
         self.input.last_repeat_info = Some(repeat_info);
+        if self.transport_closed {
+            return;
+        }
         self.serializer
             .writer()
             .send(SendType::Object(Event::KeyboardEvent(
@@ -865,6 +907,9 @@ impl KeyboardHandler for WprsClientState {
     ) {
         let keymap_str = keymap.as_string();
         self.input.last_keymap = Some(keymap_str.clone());
+        if self.transport_closed {
+            return;
+        }
         self.serializer
             .writer()
             .send(SendType::Object(Event::KeyboardEvent(
@@ -888,6 +933,9 @@ impl KeyboardHandler for WprsClientState {
         }
         let raw_modifiers = SerRawModifiers::from_sctk(raw_modifiers);
         self.input.last_modifiers = Some((serial, raw_modifiers, variant));
+        if self.transport_closed || self.is_keyboard_focus_detached() {
+            return;
+        }
         self.serializer
             .writer()
             .send(SendType::Object(Event::KeyboardEvent(
@@ -938,15 +986,35 @@ impl PointerHandler for WprsClientState {
                 .object_bimap
                 .get_by_right(&event.surface.id())
                 .map(|cs| (cs.client, cs.surface));
+            let surface_detached = target.is_some_and(|(client_id, surface_id)| {
+                self.is_surface_detached(client_id, surface_id)
+            });
+            let event_suppress = suppressed || surface_detached;
             match event.kind {
-                PointerEventKind::Enter { .. } => {
-                    focus_update = Some(target);
+                PointerEventKind::Enter { serial } => {
+                    self.input.host_pointer_focus = target.map(|(client, surface)| {
+                        (
+                            ClientSurface { client, surface },
+                            event.position.into(),
+                            serial,
+                        )
+                    });
+                    focus_update = Some(if event_suppress { None } else { target });
                 },
                 PointerEventKind::Leave { .. } => {
+                    self.input.host_pointer_focus = None;
                     focus_update = Some(None);
                 },
-                PointerEventKind::Motion { .. } if target.is_some() => {
-                    focus_update = Some(target);
+                PointerEventKind::Motion { .. } => {
+                    if let Some((client, surface)) = target
+                        && let Some((focused, pos, _)) = &mut self.input.host_pointer_focus
+                        && *focused == (ClientSurface { client, surface })
+                    {
+                        *pos = event.position.into();
+                    }
+                    if !event_suppress && target.is_some() {
+                        focus_update = Some(target);
+                    }
                 },
                 _ => {},
             }
@@ -964,46 +1032,48 @@ impl PointerHandler for WprsClientState {
             let forward = match event.kind {
                 PointerEventKind::Enter { serial } => {
                     self.input.last_enter_serial = Some(serial);
-                    if self.input.current_cursor_surface != Some(target_cs) {
-                        let cached = self
-                            .input
-                            .last_cursor_by_surface
-                            .get(&target_cs)
-                            .copied()
-                            .filter(|status| match status {
-                                CursorImageStatus::Surface { client_surface, .. } => self
-                                    .remote_display
-                                    .clients
-                                    .get(&client_surface.client)
-                                    .and_then(|c| c.surfaces.get(&client_surface.surface))
-                                    .is_some_and(|s| s.has_committed_buffer),
-                                CursorImageStatus::Named(_) | CursorImageStatus::Hidden => true,
-                            });
-                        if let Some(status) = cached {
-                            self.input.current_cursor_image = Some(CursorImage {
-                                serial: Some(serial),
-                                seq: self.input.last_cursor_seq,
-                                status,
-                            });
-                            self.input.current_cursor_surface = Some(target_cs);
-                        } else if let Some(img) = self.input.current_cursor_image.as_mut()
-                            && matches!(
-                                img.status,
-                                CursorImageStatus::Hidden | CursorImageStatus::Named(_)
-                            )
-                            && match img.status {
-                                CursorImageStatus::Hidden => true,
-                                CursorImageStatus::Named(shape) => is_resize_edge_cursor(shape),
-                                CursorImageStatus::Surface { .. } => false,
+                    if !surface_detached {
+                        if self.input.current_cursor_surface != Some(target_cs) {
+                            let cached = self
+                                .input
+                                .last_cursor_by_surface
+                                .get(&target_cs)
+                                .copied()
+                                .filter(|status| match status {
+                                    CursorImageStatus::Surface { client_surface, .. } => self
+                                        .remote_display
+                                        .clients
+                                        .get(&client_surface.client)
+                                        .and_then(|c| c.surfaces.get(&client_surface.surface))
+                                        .is_some_and(|s| s.has_committed_buffer),
+                                    CursorImageStatus::Named(_) | CursorImageStatus::Hidden => true,
+                                });
+                            if let Some(status) = cached {
+                                self.input.current_cursor_image = Some(CursorImage {
+                                    serial: Some(serial),
+                                    seq: self.input.last_cursor_seq,
+                                    status,
+                                });
+                                self.input.current_cursor_surface = Some(target_cs);
+                            } else if let Some(img) = self.input.current_cursor_image.as_mut()
+                                && matches!(
+                                    img.status,
+                                    CursorImageStatus::Hidden | CursorImageStatus::Named(_)
+                                )
+                                && match img.status {
+                                    CursorImageStatus::Hidden => true,
+                                    CursorImageStatus::Named(shape) => is_resize_edge_cursor(shape),
+                                    CursorImageStatus::Surface { .. } => false,
+                                }
+                            {
+                                img.status = CursorImageStatus::Named(CursorShape::Default);
+                                self.input.current_cursor_surface = Some(target_cs);
                             }
-                        {
-                            img.status = CursorImageStatus::Named(CursorShape::Default);
-                            self.input.current_cursor_surface = Some(target_cs);
                         }
+                        self.apply_current_cursor_image(Some(pointer))
+                            .log_and_ignore(loc!());
                     }
-                    self.apply_current_cursor_image(Some(pointer))
-                        .log_and_ignore(loc!());
-                    !suppressed
+                    !event_suppress
                 },
                 PointerEventKind::Leave { .. } => {
                     self.cancel_pointer_gestures_for_surface_id(surface_id);
@@ -1014,11 +1084,11 @@ impl PointerHandler for WprsClientState {
                     if !has_enter {
                         self.input.sent_pressed_buttons.clear();
                     }
-                    !suppressed || had_sent_buttons
+                    !surface_detached && (!suppressed || had_sent_buttons)
                 },
                 PointerEventKind::Press { button, serial, .. } => {
                     self.input.pressed_buttons.insert(button);
-                    if suppressed {
+                    if event_suppress {
                         false
                     } else {
                         self.input.last_implicit_grab_serial = Some(serial);
@@ -1034,7 +1104,8 @@ impl PointerHandler for WprsClientState {
                     // release events. Seeing the final release while
                     // `dnd_source` is undropped means the host denied
                     // `start_drag` (e.g., button released in flight).
-                    if self.input.pressed_buttons.is_empty()
+                    if !self.transport_closed
+                        && self.input.pressed_buttons.is_empty()
                         && !self.input.touch.has_active_slots()
                         && let Some(source_id) = self.selection.take_undropped_dnd_source()
                     {
@@ -1043,9 +1114,9 @@ impl PointerHandler for WprsClientState {
                         )));
                     }
                     let was_sent = self.input.sent_pressed_buttons.remove(&button);
-                    !suppressed || was_sent
+                    !surface_detached && (!suppressed || was_sent)
                 },
-                _ => !suppressed,
+                _ => !event_suppress,
             };
             if forward {
                 serialized_events.push(wayland::PointerEvent::from_sctk_event(&surface_id, event));
@@ -1088,12 +1159,20 @@ impl PointerHandler for WprsClientState {
 
         let pointer_id = pointer.id();
         let locked = self.is_session_locked();
+        let transport_closed = self.transport_closed;
+        let pointer_focus_detached = self
+            .input
+            .host_pointer_for_mut(&pointer_id)
+            .and_then(|hp| hp.entered_surface())
+            .is_some_and(|(client_id, surface_id)| self.is_surface_detached(client_id, surface_id));
         if let Some((pending_constraints, pending_relative)) =
             self.input.host_pointer_for_mut(&pointer_id).map(|hp| {
                 let constraints = hp.take_pending_constraint_events();
-                let relative = hp.on_pointer_frame(focus_update, suppressed);
+                let relative =
+                    hp.on_pointer_frame(focus_update, suppressed || pointer_focus_detached);
                 (constraints, relative)
             })
+            && !transport_closed
         {
             for constraint_event in pending_constraints {
                 if !locked || matches!(constraint_event, PointerConstraintEvent::Inactive { .. }) {
@@ -1124,7 +1203,9 @@ impl DataDeviceHandler for WprsClientState {
         _y: f64,
         _wl_surface: &WlSurface,
     ) {
-        if let Some((old_offer_id, _)) = self.selection.active_dnd_offer.take() {
+        if let Some((old_offer_id, _)) = self.selection.active_dnd_offer.take()
+            && !self.transport_closed
+        {
             self.serializer.writer().send(SendType::Object(Event::Data(
                 DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave {
                     offer_id: old_offer_id,
@@ -1134,7 +1215,7 @@ impl DataDeviceHandler for WprsClientState {
         // SCTK destroys any previous `drag_offer` when handling `Event::Enter`.
         self.selection.dropped_dnd_offers.clear();
 
-        if self.is_session_locked() {
+        if self.transport_closed || self.is_session_locked() {
             return;
         }
 
@@ -1148,12 +1229,15 @@ impl DataDeviceHandler for WprsClientState {
         );
         let mime_types = drag_offer.with_mime_types(<[String]>::to_vec);
         let Some(&ClientSurface {
-            client: _,
+            client: client_id,
             surface: surface_id,
         }) = self.object_bimap.get_by_right(&drag_offer.surface.id())
         else {
             return;
         };
+        if self.is_surface_detached(client_id, surface_id) {
+            return;
+        }
         let offer_id = self.selection.next_dnd_offer_id;
         self.selection.next_dnd_offer_id += 1;
         self.selection.active_dnd_offer = Some((offer_id, drag_offer.clone()));
@@ -1175,7 +1259,9 @@ impl DataDeviceHandler for WprsClientState {
     #[instrument(skip_all, level = "debug")]
     fn leave(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _data_device: &WlDataDevice) {
         debug!("data offer left");
-        if let Some((offer_id, _)) = self.selection.active_dnd_offer.take() {
+        if let Some((offer_id, _)) = self.selection.active_dnd_offer.take()
+            && !self.transport_closed
+        {
             self.serializer.writer().send(SendType::Object(Event::Data(
                 DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave { offer_id }),
             )));
@@ -1191,7 +1277,7 @@ impl DataDeviceHandler for WprsClientState {
         x: f64,
         y: f64,
     ) {
-        if self.is_session_locked() {
+        if self.transport_closed || self.is_session_locked() {
             return;
         }
         let Some((offer_id, _)) = &self.selection.active_dnd_offer else {
@@ -1249,10 +1335,12 @@ impl DataDeviceHandler for WprsClientState {
         let Some((offer_id, mut offer)) = self.selection.active_dnd_offer.take() else {
             return;
         };
-        if self.is_session_locked() {
-            self.serializer.writer().send(SendType::Object(Event::Data(
-                DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave { offer_id }),
-            )));
+        if self.transport_closed || self.is_session_locked() {
+            if !self.transport_closed {
+                self.serializer.writer().send(SendType::Object(Event::Data(
+                    DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave { offer_id }),
+                )));
+            }
             return;
         }
         if let Some(updated) = self
@@ -1282,7 +1370,7 @@ impl DataOfferHandler for WprsClientState {
         offer: &mut DragOffer,
         actions: DndAction,
     ) {
-        if self.is_session_locked() {
+        if self.transport_closed || self.is_session_locked() {
             return;
         }
         if let Some(offer_id) = self.selection.dnd_offer_id_for(offer) {
@@ -1303,7 +1391,7 @@ impl DataOfferHandler for WprsClientState {
         offer: &mut DragOffer,
         actions: DndAction,
     ) {
-        if self.is_session_locked() {
+        if self.transport_closed || self.is_session_locked() {
             return;
         }
         if let Some(offer_id) = self.selection.dnd_offer_id_for(offer) {
@@ -1326,7 +1414,7 @@ impl DataSourceHandler for WprsClientState {
         source: &WlDataSource,
         mime: Option<String>,
     ) {
-        if self.is_session_locked() {
+        if self.transport_closed || self.is_session_locked() {
             return;
         }
         if let Some(source_id) = self.selection.dnd_source_id_for(source) {
@@ -1350,7 +1438,7 @@ impl DataSourceHandler for WprsClientState {
         mime: String,
         write_pipe: WritePipe,
     ) {
-        if self.is_session_locked() {
+        if self.transport_closed || self.is_session_locked() {
             return;
         }
         let Some(source_id) = self.selection.dnd_source_id_for(source) else {
@@ -1661,6 +1749,7 @@ impl Dispatch<WpFractionalScaleV1, FractionalScaleData> for WprsClientState {
             );
             return;
         }
+        let is_detached = state.is_surface_detached(data.client_id, data.surface_id);
         let Some(client) = state.remote_display.clients.get_mut(&data.client_id) else {
             return;
         };
@@ -1673,6 +1762,7 @@ impl Dispatch<WpFractionalScaleV1, FractionalScaleData> for WprsClientState {
         if let Some(scale120) = remote_surface
             .fractional_scale_tracker
             .on_preferred_scale(scale)
+            && !is_detached
         {
             state
                 .serializer
@@ -1768,6 +1858,29 @@ impl Dispatch<XdgActivationTokenV1, ActivationTokenData> for WprsClientState {
                 request_id: data.request_id,
                 token,
             }));
+    }
+}
+
+impl Dispatch<WlCallback, InitialOutputSyncData> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        _proxy: &WlCallback,
+        event: wl_callback::Event,
+        _data: &InitialOutputSyncData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if !matches!(event, wl_callback::Event::Done { .. }) {
+            return;
+        }
+        if !state.transport_closed && !state.initial_output_sync_sent {
+            state.initial_output_sync_sent = true;
+            state
+                .serializer
+                .writer()
+                .send(SendType::Object(Event::Output(OutputEvent::SyncComplete)));
+        }
     }
 }
 

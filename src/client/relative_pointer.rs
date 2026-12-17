@@ -76,6 +76,10 @@ impl RelativePointerFrameState {
         self.entered_surface
     }
 
+    pub(crate) fn set_entered_surface(&mut self, target: (ClientId, WlSurfaceId)) {
+        self.entered_surface = Some(target);
+    }
+
     #[cfg(test)]
     pub(crate) fn pending_len(&self) -> usize {
         self.pending_frame_events.len()
@@ -408,7 +412,17 @@ impl Dispatch<ZwpRelativePointerV1, RelativePointerProxyData> for WprsClientStat
         };
 
         let now = Instant::now();
-        let suppressed = state.is_input_suppressed(BootTime::now());
+        let mut suppressed = state.is_input_suppressed(BootTime::now());
+        if !suppressed
+            && let Some(entered) = state
+                .input
+                .host_pointer_for_mut(&data.pointer_id)
+                .filter(|hp| hp.relative_pointer().is_some_and(|rp| rp.matches(proxy)))
+                .and_then(|hp| hp.entered_surface())
+            && state.is_surface_detached(entered.0, entered.1)
+        {
+            suppressed = true;
+        }
         if suppressed {
             state.clear_pending_pointer_events();
         }

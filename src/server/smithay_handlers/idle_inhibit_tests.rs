@@ -306,6 +306,12 @@ impl IiWireHarness {
                 conn_id,
                 RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
             );
+            state.handle_event(
+                conn_id,
+                crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+                    crate::serialization::wayland::OutputEvent::SyncComplete,
+                )),
+            );
             (conn_id, rx)
         } else {
             (0, crate::serialization::PriorityReceiver::empty())
@@ -382,6 +388,12 @@ impl IiWireHarness {
             crate::serialization::RecvType::Connected(
                 crate::serialization::ClientAttachInfo::default(),
             ),
+        );
+        self.state.handle_event(
+            conn_id,
+            crate::serialization::RecvType::Object(crate::serialization::Event::Output(
+                crate::serialization::wayland::OutputEvent::SyncComplete,
+            )),
         );
     }
 
