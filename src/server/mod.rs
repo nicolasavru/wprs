@@ -813,11 +813,13 @@ fn release_freed_heap_memory() {
 pub(crate) struct PendingPointerHint {
     pub(crate) focus_logical: Option<(f64, f64)>,
     pub(crate) delta_logical: (f64, f64),
+    pub(crate) has_axis_scroll: bool,
+    pub(crate) axis_focus_logical: Option<(f64, f64)>,
 }
 
 impl PendingPointerHint {
     #[inline]
-    pub(crate) fn record(&mut self, focus: (f64, f64), dx: f64, dy: f64) {
+    pub(crate) fn record_drag(&mut self, focus: (f64, f64), dx: f64, dy: f64) {
         if focus.0.is_finite() && focus.1.is_finite() {
             self.focus_logical = Some(focus);
         }
@@ -826,6 +828,15 @@ impl PendingPointerHint {
         }
         if dy.is_finite() {
             self.delta_logical.1 += dy;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_axis(&mut self, focus: (f64, f64), dx: f64, dy: f64) {
+        self.record_drag(focus, dx, dy);
+        self.has_axis_scroll = true;
+        if focus.0.is_finite() && focus.1.is_finite() {
+            self.axis_focus_logical = Some(focus);
         }
     }
 }
@@ -1107,7 +1118,7 @@ impl ClientSession {
         .unwrap_or((None, None))
     }
 
-    pub(crate) fn record_pointer_hint(
+    pub(crate) fn record_pointer_drag_hint(
         &mut self,
         surface_id: WlSurfaceId,
         focus: (f64, f64),
@@ -1119,7 +1130,22 @@ impl ClientSession {
             .or_default()
             .pending_pointer_hint
             .get_or_insert_default()
-            .record(focus, dx, dy);
+            .record_drag(focus, dx, dy);
+    }
+
+    pub(crate) fn record_pointer_axis_hint(
+        &mut self,
+        surface_id: WlSurfaceId,
+        focus: (f64, f64),
+        dx: f64,
+        dy: f64,
+    ) {
+        self.surfaces
+            .entry(surface_id)
+            .or_default()
+            .pending_pointer_hint
+            .get_or_insert_default()
+            .record_axis(focus, dx, dy);
     }
 
     pub(crate) fn set_synced_buffer(

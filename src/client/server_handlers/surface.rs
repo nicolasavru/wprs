@@ -96,7 +96,7 @@ impl WprsClientState {
         let client = self.remote_display.client(&client_id);
         let surfaces = &mut client.surfaces;
 
-        let frame_callback_completed = {
+        {
             let remote_surface = surfaces
                 .entry(surface_id)
                 .or_insert_with_result(|| {
@@ -183,9 +183,7 @@ impl WprsClientState {
                     .merge_commit(app_damage, had_new_buffer);
             }
             remote_surface.add_buffer_delta(surface_state.buffer_delta.take());
-
-            remote_surface.frame_callback_completed
-        };
+        }
 
         subsurface::populate_subsurfaces(
             client.id,
@@ -201,7 +199,6 @@ impl WprsClientState {
         .location(loc!())?;
         subsurface::reorder_subsurfaces(surface_id, &surface_state, surfaces).location(loc!())?;
 
-        let mut toplevel_icon_updated = false;
         match &surface_state.role {
             Some(wayland::Role::Cursor(_)) => {},
             Some(wayland::Role::SubSurface(_)) => RemoteSubSurface::apply(
@@ -217,7 +214,7 @@ impl WprsClientState {
             )
             .location(loc!())?,
             Some(wayland::Role::XdgToplevel(_)) => {
-                toplevel_icon_updated = RemoteXdgToplevel::apply(
+                let _ = RemoteXdgToplevel::apply(
                     surface_state,
                     surface_id,
                     desired_toplevel_parent,
@@ -270,26 +267,23 @@ impl WprsClientState {
             }
         }
 
-        if frame_callback_completed {
-            subsurface::commit_sync_children(surface_id, surfaces).location(loc!())?;
-            let remote_surface = surfaces.get_mut(&surface_id).location(loc!())?;
-            match &remote_surface.role {
-                Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
-                Some(Role::XdgToplevel(toplevel)) if !toplevel.configured => {
-                    toplevel.commit();
-                },
-                Some(Role::XdgPopup(popup)) if !popup.configured => {
-                    popup.commit();
-                },
-                _ => remote_surface
-                    .draw_buffer_send_frame(&self.qh)
-                    .location(loc!())?,
-            }
-        } else if toplevel_icon_updated
-            && let Some(remote_surface) = surfaces.get_mut(&surface_id)
-            && !remote_surface.has_dirty_buffer()
-        {
-            remote_surface.commit();
+        // Decouple `wl_surface.commit` from `frame_callback_completed` so new
+        // remote frames are published immediately (mailbox semantics) while
+        // `draw_buffer_impl` keeps at most one `wl_surface.frame` callback
+        // in flight for pause detection.
+        subsurface::commit_sync_children(surface_id, surfaces).location(loc!())?;
+        let remote_surface = surfaces.get_mut(&surface_id).location(loc!())?;
+        match &remote_surface.role {
+            Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
+            Some(Role::XdgToplevel(toplevel)) if !toplevel.configured => {
+                toplevel.commit();
+            },
+            Some(Role::XdgPopup(popup)) if !popup.configured => {
+                popup.commit();
+            },
+            _ => remote_surface
+                .draw_buffer_send_frame(&self.qh)
+                .location(loc!())?,
         }
 
         let is_buffered_cursor = surfaces
@@ -369,6 +363,9 @@ impl WprsClientState {
         self.on_touch_surface_destroyed(surface.client, surface.surface);
         self.on_tablet_surface_destroyed(surface.client, surface.surface);
         self.clear_relative_pointer_focus_for_surface(surface.client, surface.surface);
+        self.input
+            .pointer_coalescer
+            .clear_for_surface(surface.surface);
         self.remove_pointer_constraints_for_surface(surface.client, surface.surface);
         self.on_text_input_surface_destroyed(surface.client, surface.surface);
         self.remove_idle_inhibitor_for_surface(surface.client, surface.surface);

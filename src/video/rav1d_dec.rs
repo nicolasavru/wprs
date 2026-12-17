@@ -42,6 +42,16 @@ pub struct Av1Decoder {
     upscale_scratch: Vec<u8>,
 }
 
+/// Validated 8-bit `I420` picture returned by
+/// [`Av1Decoder::decode_picture_checked`], ready to be converted into BGRA
+/// once the destination swapchain slot is acquired.
+pub struct DecodedAv1Picture {
+    pic: Picture,
+    encoded_w: u32,
+    encoded_h: u32,
+    color_space: VideoColorSpace,
+}
+
 impl Av1Decoder {
     fn create_decoder(n_threads: u32) -> Result<Decoder> {
         let mut settings = Settings::new();
@@ -131,35 +141,61 @@ impl Av1Decoder {
         picture.context(loc!(), "rav1d did not yield a decoded picture")
     }
 
-    /// Decodes one AV1 temporal unit into a strided BGRA destination buffer
-    /// (`alpha = 0xFF`), directly converting native-resolution frames or
-    /// bilinearly upscaling when `(expected_encoded_w, expected_encoded_h) != (display_w, display_h)`.
-    #[instrument(
-        skip_all,
-        fields(
-            encoded_w = expected_encoded_w,
-            encoded_h = expected_encoded_h,
-            display_w,
-            display_h,
-            payload_len = payload.len(),
-        ),
-        level = "debug"
-    )]
-    #[allow(clippy::too_many_arguments)]
-    pub fn decode_to_bgra(
+    /// Decodes and validates one AV1 temporal unit without touching any
+    /// destination BGRA buffer, so callers can keep their previous swapchain
+    /// slot untouched on bitstream/decode errors.
+    pub fn decode_picture_checked(
         &mut self,
         payload: Vec<u8>,
         expected_encoded_w: u32,
         expected_encoded_h: u32,
         color_space: VideoColorSpace,
+    ) -> Result<DecodedAv1Picture> {
+        if payload.is_empty() {
+            bail!("Empty AV1 frame payload.");
+        }
+        let pic = self.decode_picture(payload).location(loc!())?;
+        if pic.width() != expected_encoded_w || pic.height() != expected_encoded_h {
+            bail!(
+                "Decoded AV1 dimensions {}x{} do not match header {}x{}.",
+                pic.width(),
+                pic.height(),
+                expected_encoded_w,
+                expected_encoded_h
+            );
+        }
+        if pic.bit_depth() != 8 || pic.pixel_layout() != PixelLayout::I420 {
+            bail!(
+                "Unsupported AV1 picture format: bit_depth={}, layout={:?} (expected 8-bit I420).",
+                pic.bit_depth(),
+                pic.pixel_layout()
+            );
+        }
+        Ok(DecodedAv1Picture {
+            pic,
+            encoded_w: expected_encoded_w,
+            encoded_h: expected_encoded_h,
+            color_space,
+        })
+    }
+
+    /// Converts a validated [`DecodedAv1Picture`] into a strided BGRA
+    /// destination buffer (`alpha = 0xFF`), directly converting
+    /// native-resolution frames or bilinearly upscaling when dimensions differ.
+    pub fn write_bgra(
+        &mut self,
+        decoded: DecodedAv1Picture,
         dst_bgra: &mut [u8],
         dst_stride: usize,
         display_w: u32,
         display_h: u32,
     ) -> Result<()> {
-        if payload.is_empty() {
-            bail!("Empty AV1 frame payload.");
-        }
+        let DecodedAv1Picture {
+            pic,
+            encoded_w: expected_encoded_w,
+            encoded_h: expected_encoded_h,
+            color_space,
+        } = decoded;
         if display_w == 0 || display_h == 0 {
             bail!("Invalid destination dimensions: {display_w}x{display_h}.");
         }
@@ -181,24 +217,6 @@ impl Av1Decoder {
         }
         let dst_stride_u32 =
             u32::try_from(dst_stride).context(loc!(), "Destination BGRA stride exceeds u32")?;
-
-        let pic = self.decode_picture(payload).location(loc!())?;
-        if pic.width() != expected_encoded_w || pic.height() != expected_encoded_h {
-            bail!(
-                "Decoded AV1 dimensions {}x{} do not match header {}x{}.",
-                pic.width(),
-                pic.height(),
-                expected_encoded_w,
-                expected_encoded_h
-            );
-        }
-        if pic.bit_depth() != 8 || pic.pixel_layout() != PixelLayout::I420 {
-            bail!(
-                "Unsupported AV1 picture format: bit_depth={}, layout={:?} (expected 8-bit I420).",
-                pic.bit_depth(),
-                pic.pixel_layout()
-            );
-        }
 
         let planar = YuvPlanarImage {
             y_plane: pic.plane(PlanarImageComponent::Y),
@@ -250,5 +268,40 @@ impl Av1Decoder {
             );
         }
         Ok(())
+    }
+
+    /// Decodes one AV1 temporal unit into a strided BGRA destination buffer
+    /// (`alpha = 0xFF`), directly converting native-resolution frames or
+    /// bilinearly upscaling when `(expected_encoded_w, expected_encoded_h) != (display_w, display_h)`.
+    #[instrument(
+        skip_all,
+        fields(
+            encoded_w = expected_encoded_w,
+            encoded_h = expected_encoded_h,
+            display_w,
+            display_h,
+            payload_len = payload.len(),
+        ),
+        level = "debug"
+    )]
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_to_bgra(
+        &mut self,
+        payload: Vec<u8>,
+        expected_encoded_w: u32,
+        expected_encoded_h: u32,
+        color_space: VideoColorSpace,
+        dst_bgra: &mut [u8],
+        dst_stride: usize,
+        display_w: u32,
+        display_h: u32,
+    ) -> Result<()> {
+        let decoded = self.decode_picture_checked(
+            payload,
+            expected_encoded_w,
+            expected_encoded_h,
+            color_space,
+        )?;
+        self.write_bgra(decoded, dst_bgra, dst_stride, display_w, display_h)
     }
 }

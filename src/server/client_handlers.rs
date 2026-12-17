@@ -521,7 +521,7 @@ impl WprsServerState {
                             let dx = cur.0 - px;
                             let dy = cur.1 - py;
                             if dx != 0.0 || dy != 0.0 {
-                                session.record_pointer_hint(event.surface_id, cur, dx, dy);
+                                session.record_pointer_drag_hint(event.surface_id, cur, dx, dy);
                             }
                         }
                         session.last_pointer_pos = Some((event.surface_id, cur));
@@ -593,7 +593,7 @@ impl WprsServerState {
                     if dx != 0.0 || dy != 0.0 {
                         let session = self.session_mut();
                         session.last_pointer_input_at = Some(Instant::now());
-                        session.record_pointer_hint(
+                        session.record_pointer_axis_hint(
                             event.surface_id,
                             (event.position.x, event.position.y),
                             dx,
@@ -3177,6 +3177,22 @@ impl WprsServerState {
                 // diverged across subsequent frames.
                 self.invalidate_surface_shadow(surface_event.surface_id);
                 self.reset_tile_cache_for_peer();
+                return Ok(());
+            },
+            SurfaceEventPayload::VideoKeyframeRequested => {
+                #[cfg(feature = "av1")]
+                if let Some(surface_state) = self
+                    .session_mut()
+                    .surfaces
+                    .get_mut(&surface_event.surface_id)
+                {
+                    surface_state.video_tracker.request_keyframe();
+                }
+                #[cfg(not(feature = "av1"))]
+                debug!(
+                    surface = surface_event.surface_id.0,
+                    "Ignoring VideoKeyframeRequested because this build lacks the `av1` feature."
+                );
                 return Ok(());
             },
             SurfaceEventPayload::PreferredFractionalScale(scale120) => {

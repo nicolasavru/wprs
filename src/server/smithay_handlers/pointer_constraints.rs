@@ -116,6 +116,14 @@ impl<R> PointerConstraintRegistry<R> {
         self.by_surface.contains_key(&surface_id)
     }
 
+    #[cfg(feature = "av1")]
+    pub(crate) fn has_active_constraint(&self, surface_id: WlSurfaceId) -> bool {
+        self.by_surface
+            .get(&surface_id)
+            .and_then(|id| self.by_id.get(id))
+            .is_some_and(|entry| entry.active)
+    }
+
     fn allocate_id(&mut self) -> PointerConstraintId {
         let id = self.next_id;
         self.next_id = self
@@ -497,6 +505,11 @@ impl PointerConstraintsManagerState {
 
     pub fn live_count(&self) -> usize {
         self.registry.len()
+    }
+
+    #[cfg(feature = "av1")]
+    pub(crate) fn has_active_constraint(&self, surface_id: WlSurfaceId) -> bool {
+        self.registry.has_active_constraint(surface_id)
     }
 }
 

@@ -16,6 +16,7 @@
 
 mod activation;
 mod cursor;
+pub(crate) use cursor::is_resize_edge_cursor;
 mod data;
 mod idle_inhibit;
 mod idle_notify;
@@ -30,6 +31,7 @@ mod xdg_shell;
 
 use std::time::Instant;
 
+use crate::client::DecodeError;
 use crate::client::DecodeResult;
 use crate::client::RemoteSurface;
 use crate::client::Role;
@@ -54,6 +56,8 @@ use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
 use crate::serialization::wayland::DATA_TRANSFER_CHUNK_BYTES;
 use crate::serialization::wayland::DataRequest;
+use crate::serialization::wayland::PointerConstraintId;
+use crate::serialization::wayland::PointerConstraintRequest;
 use crate::serialization::wayland::SelectionMessage;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
@@ -82,6 +86,16 @@ impl WprsClientState {
             })));
     }
 
+    #[cfg(feature = "av1")]
+    fn request_video_keyframe(&self, surface_id: WlSurfaceId) {
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::Surface(SurfaceEvent {
+                surface_id,
+                payload: SurfaceEventPayload::VideoKeyframeRequested,
+            })));
+    }
+
     #[instrument(skip(self), level = "debug")]
     fn handle_client_disconnected(&mut self, client: ClientId) -> Result<()> {
         self.decode_pipeline
@@ -103,6 +117,9 @@ impl WprsClientState {
             let mut surface_ids: Vec<WlSurfaceId> =
                 remote_client.surfaces.keys().copied().collect();
             surface_ids.sort_unstable_by_key(|id| id.0);
+            for &surface_id in &surface_ids {
+                self.input.pointer_coalescer.clear_for_surface(surface_id);
+            }
             for surface_id in surface_ids {
                 if let Some(surface) = remote_client.surfaces.get_mut(&surface_id) {
                     surface.clear_host_alpha_modifier();
@@ -383,6 +400,52 @@ impl WprsClientState {
                         RecvType::Object(Request::TextInput(_) | Request::ClientDisconnected(_))
                     )
                 }),
+            RecvType::Object(Request::PointerConstraint(req)) => {
+                let constraint_id = |r: &PointerConstraintRequest| -> PointerConstraintId {
+                    match *r {
+                        PointerConstraintRequest::Create { id, .. }
+                        | PointerConstraintRequest::SetRegion { id, .. }
+                        | PointerConstraintRequest::SetCursorPositionHint { id, .. }
+                        | PointerConstraintRequest::Destroy { id } => id,
+                    }
+                };
+                let target_id = constraint_id(req);
+                let create_surface = match *req {
+                    PointerConstraintRequest::Create { surface, .. } => {
+                        if self.remote_surface(surface).is_none()
+                            || self.has_pending_ordered_surface_destroy(surface)
+                        {
+                            return false;
+                        }
+                        Some(surface)
+                    },
+                    PointerConstraintRequest::SetRegion { .. }
+                    | PointerConstraintRequest::SetCursorPositionHint { .. }
+                    | PointerConstraintRequest::Destroy { .. } => None,
+                };
+                !self
+                    .decode_pipeline
+                    .has_pending_ordered_matching(|pending| match pending {
+                        RecvType::Object(Request::PointerConstraint(pending_req)) => {
+                            constraint_id(pending_req) == target_id
+                                || matches!(
+                                    (create_surface, pending_req),
+                                    (
+                                        Some(surf),
+                                        PointerConstraintRequest::Create { surface, .. },
+                                    ) if *surface == surf
+                                )
+                        },
+                        RecvType::Object(Request::ClientDisconnected(cid)) => {
+                            create_surface.is_none_or(|surf| *cid == surf.client)
+                        },
+                        _ => false,
+                    })
+            },
+            RecvType::Object(Request::PointerWarp(warp)) => {
+                self.remote_surface(warp.surface).is_some()
+                    && !self.has_pending_ordered_surface_destroy(warp.surface)
+            },
             _ => false,
         }
     }
@@ -403,6 +466,10 @@ impl WprsClientState {
             RecvType::Object(Request::Data(data)) => self.handle_data(data),
             RecvType::Object(Request::Toplevel(toplevel)) => self.handle_toplevel(toplevel),
             RecvType::Object(Request::TextInput(text_input)) => self.handle_text_input(text_input),
+            RecvType::Object(Request::PointerConstraint(constraint)) => {
+                self.handle_pointer_constraint(constraint)
+            },
+            RecvType::Object(Request::PointerWarp(warp)) => self.handle_pointer_warp(warp),
             other => unreachable!("non-immediate request routed to immediate handler: {other:?}"),
         }
     }
@@ -485,7 +552,7 @@ impl WprsClientState {
             outcome,
         } = result;
 
-        let apply_res: Result<()> = match outcome {
+        let apply_res: std::result::Result<(), DecodeError> = match outcome {
             Ok(decoded) => (|| -> Result<()> {
                 let client = self.remote_display.client(&client_id);
                 let remote_surface = client
@@ -513,7 +580,8 @@ impl WprsClientState {
                 }
                 remote_surface.buffer = Some(decoded.buffer);
                 Ok(())
-            })(),
+            })()
+            .map_err(DecodeError::Resync),
             Err(err) => {
                 if let Some(client) = self.remote_display.clients.get_mut(&client_id)
                     && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
@@ -524,12 +592,32 @@ impl WprsClientState {
             },
         };
 
-        if let Err(err) = apply_res {
-            Err::<(), _>(err).log_and_ignore(loc!());
-            // Request resync before acknowledging the credit so any deferred
-            // flush triggered by `FrameAck` sends a full frame instead of an
-            // incremental delta against corrupt state.
-            self.request_buffer_resync(client_id, surface_id);
+        match apply_res {
+            Ok(()) => {},
+            Err(DecodeError::Resync(err)) => {
+                Err::<(), _>(err).log_and_ignore(loc!());
+                // Request resync before acknowledging the credit so any deferred
+                // flush triggered by `FrameAck` sends a full frame instead of an
+                // incremental delta against corrupt state.
+                self.request_buffer_resync(client_id, surface_id);
+            },
+            #[cfg(feature = "av1")]
+            Err(DecodeError::VideoKeyframe {
+                err,
+                restored_buffer,
+            }) => {
+                Err::<(), _>(err).log_and_ignore(loc!());
+                if let Some(buf) = restored_buffer
+                    && let Some(client) = self.remote_display.clients.get_mut(&client_id)
+                    && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
+                {
+                    remote_surface.buffer = Some(*buf);
+                }
+                // Request an AV1 keyframe (PLI) before acknowledging credit
+                // without clearing `ClientTileCache` or dropping the preserved
+                // surface buffer.
+                self.request_video_keyframe(surface_id);
+            },
         }
         self.serializer
             .writer()

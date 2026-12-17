@@ -1939,6 +1939,10 @@ pub fn fractional_scale_to_f64(scale120: u32) -> Option<f64> {
 pub enum SurfaceEventPayload {
     OutputsChanged(Vec<Output>),
     BufferResyncRequested,
+    /// Picture Loss Indication (PLI): requests the next AV1 frame for this
+    /// surface be encoded as a keyframe without resetting `ClientTileCache` or
+    /// dropping the surface's shadow buffer.
+    VideoKeyframeRequested,
     PreferredFractionalScale(u32),
     Paused(bool),
 }

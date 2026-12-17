@@ -371,7 +371,8 @@ fn commit_sync_children_impl(
     surface_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
     parent_is_sync: bool,
-) -> Result<()> {
+    only_dirty: bool,
+) -> Result<bool> {
     let remote_surface = surfaces.get_mut(&surface_id).location(loc!())?;
     let surface_is_sync = remote_surface
         .role
@@ -381,8 +382,10 @@ fn commit_sync_children_impl(
         .location(loc!())?
         .sync;
     let is_sync = parent_is_sync | surface_is_sync;
-    if is_sync {
+    let mut committed = false;
+    if is_sync && (!only_dirty || remote_surface.has_dirty_buffer()) {
         remote_surface.draw_buffer()?;
+        committed = true;
     }
 
     let children = surfaces
@@ -391,9 +394,10 @@ fn commit_sync_children_impl(
         .z_ordered_children
         .clone();
     for child in children.into_iter().filter(|c| c.id != surface_id) {
-        commit_sync_children_impl(child.id, surfaces, is_sync).location(loc!())?;
+        committed |=
+            commit_sync_children_impl(child.id, surfaces, is_sync, only_dirty).location(loc!())?;
     }
-    Ok(())
+    Ok(committed)
 }
 
 /// Computes a deterministic bottom-up `wl_surface.commit()` order for surfaces
@@ -445,12 +449,13 @@ where
     ordered.into_iter().map(|(_, id)| id).collect()
 }
 
-pub(crate) fn commit_sync_children(
+fn walk_sync_children(
     surface_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
-) -> Result<()> {
+    only_dirty: bool,
+) -> Result<bool> {
     let Some(surface) = surfaces.get(&surface_id) else {
-        return Ok(());
+        return Ok(false);
     };
 
     // If the current surface is a sync subsurface, then don't process its
@@ -459,14 +464,30 @@ pub(crate) fn commit_sync_children(
     if let Some(Role::SubSurface(subsurface)) = &surface.role
         && subsurface.sync
     {
-        return Ok(());
+        return Ok(false);
     }
 
+    let mut committed = false;
     let children = surface.z_ordered_children.clone();
     for child in children.into_iter().filter(|c| c.id != surface_id) {
-        commit_sync_children_impl(child.id, surfaces, false)?;
+        committed |= commit_sync_children_impl(child.id, surfaces, false, only_dirty)?;
     }
+    Ok(committed)
+}
+
+pub(crate) fn commit_sync_children(
+    surface_id: WlSurfaceId,
+    surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
+) -> Result<()> {
+    let _ = walk_sync_children(surface_id, surfaces, false)?;
     Ok(())
+}
+
+pub(crate) fn commit_dirty_sync_children(
+    surface_id: WlSurfaceId,
+    surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
+) -> Result<bool> {
+    walk_sync_children(surface_id, surfaces, true)
 }
 
 pub(crate) fn reorder_subsurfaces(

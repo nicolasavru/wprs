@@ -704,6 +704,32 @@ fn test_drag_resize_pacer_coalesces_flushes_times_out_and_resets() {
         pacer.on_commit(Some(&buf_r1), t_unblock + Duration::from_millis(20)),
         None,
     );
+    assert_eq!(pacer.pending_deadline(), None);
+
+    // 9. Generation-guarded `pending_deadline` / `flush_if_timed_out` settle timer.
+    let t_timer = t_unblock + Duration::from_millis(30);
+    assert_eq!(pacer.on_configure(c1, true, false, t_timer), Some(c1));
+    assert_eq!(pacer.pending_deadline(), None);
+    assert_eq!(
+        pacer.on_configure(c2, true, false, t_timer + Duration::from_millis(10)),
+        None,
+    );
+    let (gen1, dl1) = pacer.pending_deadline().expect("pending deadline expected");
+    assert_eq!(dl1, t_timer + RESIZE_IN_FLIGHT_TIMEOUT);
+    // Coalescing `c3` over `c2` preserves the armed generation and deadline.
+    assert_eq!(
+        pacer.on_configure(c3, true, false, t_timer + Duration::from_millis(20)),
+        None,
+    );
+    assert_eq!(pacer.pending_deadline(), Some((gen1, dl1)));
+    assert_eq!(
+        pacer.flush_if_timed_out(gen1, dl1 - Duration::from_millis(1)),
+        None,
+    );
+    assert_eq!(pacer.flush_if_timed_out(gen1.wrapping_add(1), dl1), None);
+    assert_eq!(pacer.flush_if_timed_out(gen1, dl1), Some(c3));
+    assert_eq!(pacer.pending_deadline(), None);
+    assert_eq!(pacer.flush_if_timed_out(gen1, dl1), None);
 
     // 9. Initial configure with `is_resizing == true` still sends immediately and arms pacing.
     let t_remap = t_unblock + Duration::from_millis(30);

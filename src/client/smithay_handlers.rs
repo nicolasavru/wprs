@@ -140,11 +140,14 @@ use crate::client::RemoteClient;
 use crate::client::Role;
 use crate::client::SinglePixelBufferData;
 use crate::client::WprsClientState;
+use crate::client::pointer_coalescer::PointerCoalesceContext;
 use crate::client::proto_conv::FromSctk;
 use crate::client::proto_conv::PointerEventExt;
 use crate::client::proto_conv::PopupConfigureExt;
 use crate::client::proto_conv::ToplevelConfigureExt;
+use crate::client::server_handlers::is_resize_edge_cursor;
 use crate::client::subsurface;
+use crate::constants::WAN_CONSTRAINED_MIN_RTT;
 use crate::prelude::*;
 use crate::selection;
 use crate::selection::HostSelectionBackend;
@@ -153,6 +156,9 @@ use crate::serialization::Event;
 use crate::serialization::SendType;
 use crate::serialization::wayland;
 use crate::serialization::wayland::ClientSurface;
+use crate::serialization::wayland::CursorImage;
+use crate::serialization::wayland::CursorImageStatus;
+use crate::serialization::wayland::CursorShape;
 use crate::serialization::wayland::DataDestinationEvent;
 use crate::serialization::wayland::DataEvent;
 use crate::serialization::wayland::DataSourceEvent;
@@ -263,7 +269,14 @@ impl CompositorHandler for WprsClientState {
             return;
         };
 
-        subsurface::commit_sync_children(surface_id, &mut client.surfaces).log_and_ignore(loc!());
+        let committed_sync_children =
+            match subsurface::commit_dirty_sync_children(surface_id, &mut client.surfaces) {
+                Ok(committed) => committed,
+                Err(err) => {
+                    Err::<(), _>(err).log_and_ignore(loc!());
+                    false
+                },
+            };
 
         let Ok(surface) = client.surface(&surface_id) else {
             return;
@@ -273,9 +286,10 @@ impl CompositorHandler for WprsClientState {
         let pause_transition = surface.pause_tracker.on_frame_done();
         match &surface.role {
             Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
-            _ => {
+            _ if surface.has_dirty_buffer() || committed_sync_children => {
                 surface.draw_buffer_send_frame(qh).log_and_ignore(loc!());
             },
+            _ => {},
         }
         if let Some(paused) = pause_transition {
             self.send_surface_paused(surface_id, paused);
@@ -385,13 +399,18 @@ impl WindowHandler for WprsClientState {
         let Some(toplevel) = surface.role.as_mut().and_then(Role::as_xdg_toplevel_mut) else {
             return;
         };
+        let now = Instant::now();
         let was_configured = std::mem::replace(&mut toplevel.configured, true);
+        let was_pending = toplevel.resize_pacer.pending_deadline().is_some();
         let configure_to_send = toplevel.resize_pacer.on_configure(
             ToplevelConfigure::from_sctk_configure(&surface_id, configure),
             is_resizing,
             !was_configured,
-            Instant::now(),
+            now,
         );
+        let arm_timer = (!was_pending)
+            .then(|| toplevel.resize_pacer.pending_deadline())
+            .flatten();
         let pause_transition = surface.pause_tracker.on_suspended(is_suspended);
         if !was_configured {
             commit_children_and_draw(client, surface_id, qh);
@@ -410,6 +429,8 @@ impl WindowHandler for WprsClientState {
                 .send(SendType::Object(Event::Toplevel(ToplevelEvent::Configure(
                     configure,
                 ))));
+        } else if let Some((generation, deadline)) = arm_timer {
+            self.arm_resize_pacer_timer(client_id, surface_id, generation, deadline, now);
         }
         if pause_transition == Some(false) {
             self.send_surface_paused(surface_id, false);
@@ -716,9 +737,11 @@ impl KeyboardHandler for WprsClientState {
         serial: u32,
         event: KeyEvent,
     ) {
-        if self.is_input_suppressed(Instant::now()) {
+        let now = Instant::now();
+        if self.is_input_suppressed(now) {
             return;
         }
+        self.flush_pending_pointer_events(now);
         self.input.last_implicit_grab_serial = Some(serial);
         self.input.sent_pressed_keys.insert(event.raw_code);
         if args::get_log_priv_data() {
@@ -749,9 +772,11 @@ impl KeyboardHandler for WprsClientState {
         serial: u32,
         event: KeyEvent,
     ) {
-        if self.is_input_suppressed(Instant::now()) {
+        let now = Instant::now();
+        if self.is_input_suppressed(now) {
             return;
         }
+        self.flush_pending_pointer_events(now);
         if args::get_log_priv_data() {
             Span::current().record("event", field::debug(&event));
         }
@@ -781,8 +806,13 @@ impl KeyboardHandler for WprsClientState {
         event: KeyEvent,
     ) {
         let was_sent = self.input.sent_pressed_keys.remove(&event.raw_code);
-        if self.is_input_suppressed(Instant::now()) && !was_sent {
+        let now = Instant::now();
+        let suppressed = self.is_input_suppressed(now);
+        if suppressed && !was_sent {
             return;
+        }
+        if !suppressed {
+            self.flush_pending_pointer_events(now);
         }
         if args::get_log_priv_data() {
             Span::current().record("event", field::debug(&event));
@@ -863,12 +893,29 @@ impl PointerHandler for WprsClientState {
         pointer: &WlPointer,
         events: &[PointerEvent],
     ) {
-        let suppressed = self.is_input_suppressed(Instant::now());
+        let now = Instant::now();
+        let suppressed = self.is_input_suppressed(now);
+        if suppressed {
+            self.clear_pending_pointer_events();
+        }
+        let has_barrier_event = events.iter().any(|event| {
+            matches!(
+                event.kind,
+                PointerEventKind::Enter { .. }
+                    | PointerEventKind::Leave { .. }
+                    | PointerEventKind::Press { .. }
+                    | PointerEventKind::Release { .. }
+            )
+        });
+        if has_barrier_event && !suppressed {
+            self.flush_pending_pointer_events(now);
+        }
         let has_enter = events
             .iter()
             .any(|event| matches!(event.kind, PointerEventKind::Enter { .. }));
         let mut focus_update: Option<Option<(ClientId, WlSurfaceId)>> = None;
         let mut serialized_events = Vec::with_capacity(events.len());
+        let mut primary_target: Option<ClientSurface> = None;
         for event in events {
             let target = self
                 .object_bimap
@@ -886,13 +933,57 @@ impl PointerHandler for WprsClientState {
                 },
                 _ => {},
             }
-            let Some((_, surface_id)) = target else {
+            let Some((client_id, surface_id)) = target else {
                 continue;
             };
+            let target_cs = ClientSurface {
+                client: client_id,
+                surface: surface_id,
+            };
+            if primary_target.is_none() {
+                primary_target = Some(target_cs);
+            }
 
             let forward = match event.kind {
                 PointerEventKind::Enter { serial } => {
                     self.input.last_enter_serial = Some(serial);
+                    if self.input.current_cursor_surface != Some(target_cs) {
+                        let cached = self
+                            .input
+                            .last_cursor_by_surface
+                            .get(&target_cs)
+                            .copied()
+                            .filter(|status| match status {
+                                CursorImageStatus::Surface { client_surface, .. } => self
+                                    .remote_display
+                                    .clients
+                                    .get(&client_surface.client)
+                                    .and_then(|c| c.surfaces.get(&client_surface.surface))
+                                    .is_some_and(|s| s.has_committed_buffer),
+                                CursorImageStatus::Named(_) | CursorImageStatus::Hidden => true,
+                            });
+                        if let Some(status) = cached {
+                            self.input.current_cursor_image = Some(CursorImage {
+                                serial: Some(serial),
+                                seq: self.input.last_cursor_seq,
+                                status,
+                            });
+                            self.input.current_cursor_surface = Some(target_cs);
+                        } else if let Some(img) = self.input.current_cursor_image.as_mut()
+                            && matches!(
+                                img.status,
+                                CursorImageStatus::Hidden | CursorImageStatus::Named(_)
+                            )
+                            && match img.status {
+                                CursorImageStatus::Hidden => true,
+                                CursorImageStatus::Named(shape) => is_resize_edge_cursor(shape),
+                                CursorImageStatus::Surface { .. } => false,
+                            }
+                        {
+                            img.status = CursorImageStatus::Named(CursorShape::Default);
+                            self.input.current_cursor_surface = Some(target_cs);
+                        }
+                    }
                     self.apply_current_cursor_image(Some(pointer))
                         .log_and_ignore(loc!());
                     !suppressed
@@ -945,9 +1036,37 @@ impl PointerHandler for WprsClientState {
         }
 
         if !serialized_events.is_empty() {
-            self.serializer
-                .writer()
-                .send(SendType::Object(Event::PointerFrame(serialized_events)));
+            if suppressed {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Event::PointerFrame(serialized_events)));
+            } else {
+                let is_wan = self.uplink_congested
+                    || self
+                        .heartbeat
+                        .last_measured_rtt()
+                        .is_some_and(|rtt| rtt >= WAN_CONSTRAINED_MIN_RTT);
+                let pointer_constrained = primary_target
+                    .is_some_and(|cs| self.input.pointer_constraints.has_active_constraint(cs));
+                let ctx = PointerCoalesceContext {
+                    is_dragging: !self.input.pressed_buttons.is_empty(),
+                    is_wan,
+                    uplink_congested: self.uplink_congested,
+                    pointer_constrained,
+                };
+                let out = self
+                    .input
+                    .pointer_coalescer
+                    .push(serialized_events, ctx, now);
+                for frame in out.send_now {
+                    self.serializer
+                        .writer()
+                        .send(SendType::Object(Event::PointerFrame(frame)));
+                }
+                if let Some(deadline) = out.flush_at {
+                    self.arm_pointer_flush_timer(deadline, now);
+                }
+            }
         }
 
         let pointer_id = pointer.id();

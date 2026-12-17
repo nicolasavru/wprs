@@ -28,6 +28,8 @@ use bimap::BiMap;
 use enum_as_inner::EnumAsInner;
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::calloop::channel::Channel;
+use smithay::reexports::calloop::timer::TimeoutAction;
+use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
@@ -176,6 +178,7 @@ mod decode_worker;
 mod idle_inhibit;
 mod idle_notify;
 mod keyboard_shortcuts_inhibit;
+mod pointer_coalescer;
 mod pointer_constraints;
 mod pointer_gestures;
 mod pointer_warp;
@@ -210,6 +213,7 @@ use data_control::HostDataControlDevice;
 use data_control::HostDataControlManager;
 use data_control::HostDataControlOffer;
 use data_control::HostDataControlSource;
+use decode_worker::DecodeError;
 use decode_worker::DecodePipeline;
 pub use decode_worker::DecodeResult;
 use idle_inhibit::ClientIdleInhibitState;
@@ -221,6 +225,7 @@ use idle_notify::HostIdleNotifier;
 use keyboard_shortcuts_inhibit::ClientKeyboardShortcutsInhibitState;
 use keyboard_shortcuts_inhibit::HostKeyboardShortcutsInhibitManager;
 use keyboard_shortcuts_inhibit::HostKeyboardShortcutsInhibitor;
+use pointer_coalescer::PointerCoalescer;
 use pointer_constraints::ClientPointerConstraintState;
 use pointer_constraints::HostPointerConstraint;
 use pointer_constraints::HostPointerConstraintsManager;
@@ -882,7 +887,8 @@ impl HostPointer {
         &mut self,
         event: PointerRelativeMotionEvent,
         suppressed: bool,
-    ) -> Option<PointerRelativeMotionEvent> {
+        now: Instant,
+    ) -> (Option<PointerRelativeMotionEvent>, Option<Instant>) {
         let latest_enter = self.latest_enter_serial();
         let latest_button = self.latest_button_serial();
         self.relative_motion_state.on_relative_motion(
@@ -890,7 +896,26 @@ impl HostPointer {
             latest_enter,
             latest_button,
             suppressed,
+            now,
         )
+    }
+
+    pub(crate) fn flush_pending_relative_motion(
+        &mut self,
+        now: Instant,
+    ) -> Option<PointerRelativeMotionEvent> {
+        self.relative_motion_state.flush_pending_batch(now)
+    }
+
+    pub(crate) fn flush_pending_relative_motion_if_due(
+        &mut self,
+        now: Instant,
+    ) -> Option<PointerRelativeMotionEvent> {
+        self.relative_motion_state.flush_pending_batch_if_due(now)
+    }
+
+    pub(crate) fn pending_relative_motion_deadline(&self) -> Option<Instant> {
+        self.relative_motion_state.pending_batch_deadline()
     }
 
     pub(crate) fn on_pointer_frame(
@@ -980,9 +1005,12 @@ pub(crate) struct InputState {
     pub(crate) sent_pressed_buttons: HashSet<u32>,
     pub(crate) pointer_gestures: PointerGestureTracker<SctkObjectId>,
     pub(crate) pointer_constraints: ClientPointerConstraintState<SctkObjectId>,
+    pub(crate) pointer_coalescer: PointerCoalescer,
     pub(crate) touch: TouchTracker<SctkObjectId>,
     pub(crate) touch_capability_advertised: bool,
     pub(crate) current_cursor_image: Option<CursorImage>,
+    pub(crate) current_cursor_surface: Option<ClientSurface>,
+    pub(crate) last_cursor_by_surface: HashMap<ClientSurface, CursorImageStatus>,
     pub(crate) last_cursor_seq: u64,
 }
 
@@ -1066,6 +1094,20 @@ impl InputState {
                     if client_surface.client == client_id
             )
         });
+        if self
+            .current_cursor_surface
+            .is_some_and(|cs| cs.client == client_id)
+        {
+            self.current_cursor_surface = None;
+        }
+        self.last_cursor_by_surface.retain(|cs, status| {
+            cs.client != client_id
+                && !matches!(
+                    status,
+                    CursorImageStatus::Surface { client_surface, .. }
+                        if client_surface.client == client_id
+                )
+        });
     }
 
     pub(crate) fn clear_cursor_for_surface(
@@ -1073,12 +1115,24 @@ impl InputState {
         client_id: ClientId,
         surface_id: WlSurfaceId,
     ) {
+        let target = ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        };
         self.current_cursor_image.take_if(|img| {
             matches!(
                 &img.status,
-                CursorImageStatus::Surface { client_surface, .. }
-                    if client_surface.client == client_id
-                        && client_surface.surface == surface_id
+                CursorImageStatus::Surface { client_surface, .. } if *client_surface == target
+            )
+        });
+        if self.current_cursor_surface == Some(target) {
+            self.current_cursor_surface = None;
+        }
+        self.last_cursor_by_surface.remove(&target);
+        self.last_cursor_by_surface.retain(|_, status| {
+            !matches!(
+                status,
+                CursorImageStatus::Surface { client_surface, .. } if *client_surface == target
             )
         });
     }
@@ -1368,6 +1422,7 @@ impl ClientHeartbeatState {
 pub struct WprsClientState {
     qh: QueueHandle<Self>,
     conn: Connection,
+    lh: LoopHandle<'static, Self>,
     pub capabilities: Arc<CapabilitiesLatch>,
 
     // Declared ahead of `globals`, `input`, and `remote_display` (and also
@@ -1393,6 +1448,8 @@ pub struct WprsClientState {
     title_prefix: String,
     pub(crate) heartbeat: ClientHeartbeatState,
     pub(crate) uplink_congested: bool,
+    pointer_flush_timer_deadline: Option<Instant>,
+    pointer_flush_timer_gen: u64,
     timed_out: bool,
     session_locked: bool,
 
@@ -1445,6 +1502,7 @@ impl WprsClientState {
         let mut state = Self {
             qh,
             conn,
+            lh: lh.clone(),
             capabilities: Arc::default(),
             idle_inhibit: ClientIdleInhibitState::new(),
             idle_notify: ClientIdleNotifyState::new(),
@@ -1463,6 +1521,8 @@ impl WprsClientState {
                 constants::STALL_TIMEOUT,
             ),
             uplink_congested: false,
+            pointer_flush_timer_deadline: None,
+            pointer_flush_timer_gen: 0,
             timed_out: false,
             session_locked: false,
             decode_pipeline,
@@ -1573,7 +1633,7 @@ impl WprsClientState {
             self.cancel_all_pointer_gestures();
             self.cancel_all_touches();
             self.cancel_all_tablet_focus();
-            self.clear_pending_relative_motion();
+            self.clear_pending_pointer_events();
             self.deactivate_pointer_constraints_for_lock();
             self.on_text_input_session_locked();
             self.clear_all_host_idle_inhibitors();
@@ -1644,7 +1704,7 @@ impl WprsClientState {
                     self.cancel_all_pointer_gestures();
                     self.cancel_all_touches();
                     self.cancel_all_tablet_focus();
-                    self.clear_pending_relative_motion();
+                    self.clear_pending_pointer_events();
                 }
                 self.serializer
                     .writer()
@@ -1679,6 +1739,120 @@ impl WprsClientState {
                 host_pointer.clear_pending_relative_motion();
             }
         }
+    }
+
+    pub(crate) fn clear_pending_pointer_events(&mut self) {
+        self.input.pointer_coalescer.clear();
+        self.clear_pending_relative_motion();
+        self.pointer_flush_timer_deadline = None;
+        self.pointer_flush_timer_gen = self.pointer_flush_timer_gen.wrapping_add(1);
+    }
+
+    pub(crate) fn flush_pending_pointer_events(&mut self, now: Instant) {
+        if let Some(events) = self.input.pointer_coalescer.flush_all(now) {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Event::PointerFrame(events)));
+        }
+        let mut rel_events = Vec::new();
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_mut()
+                && let Some(ev) = host_pointer.flush_pending_relative_motion(now)
+            {
+                rel_events.push(ev);
+            }
+        }
+        for ev in rel_events {
+            self.send_pointer_relative_motion(ev);
+        }
+        self.pointer_flush_timer_deadline = None;
+    }
+
+    pub(crate) fn flush_due_pointer_events(&mut self, now: Instant) {
+        if let Some(events) = self.input.pointer_coalescer.flush_if_due(now) {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Event::PointerFrame(events)));
+        }
+        let mut rel_events = Vec::new();
+        let mut next_deadline = self.input.pointer_coalescer.pending_deadline();
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_mut() {
+                if let Some(ev) = host_pointer.flush_pending_relative_motion_if_due(now) {
+                    rel_events.push(ev);
+                }
+                if let Some(dl) = host_pointer.pending_relative_motion_deadline() {
+                    next_deadline = Some(next_deadline.map_or(dl, |cur| cur.min(dl)));
+                }
+            }
+        }
+        for ev in rel_events {
+            self.send_pointer_relative_motion(ev);
+        }
+        self.pointer_flush_timer_deadline = None;
+        if let Some(deadline) = next_deadline {
+            self.arm_pointer_flush_timer(deadline, now);
+        }
+    }
+
+    pub(crate) fn arm_pointer_flush_timer(&mut self, deadline: Instant, now: Instant) {
+        if self
+            .pointer_flush_timer_deadline
+            .is_some_and(|existing| existing <= deadline)
+        {
+            return;
+        }
+        self.pointer_flush_timer_gen = self.pointer_flush_timer_gen.wrapping_add(1);
+        let expected_gen = self.pointer_flush_timer_gen;
+        self.pointer_flush_timer_deadline = Some(deadline);
+        let wait = deadline.saturating_duration_since(now);
+        self.lh
+            .insert_source(Timer::from_duration(wait), move |_, _, state| {
+                if state.pointer_flush_timer_gen == expected_gen {
+                    state.pointer_flush_timer_deadline = None;
+                    let fired_at = Instant::now();
+                    if state.is_input_suppressed(fired_at) {
+                        state.clear_pending_pointer_events();
+                    } else {
+                        state.flush_due_pointer_events(fired_at);
+                    }
+                }
+                TimeoutAction::Drop
+            })
+            .expect("pointer flush timer registration should never fail");
+    }
+
+    pub(crate) fn arm_resize_pacer_timer(
+        &self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+        generation: u64,
+        deadline: Instant,
+        now: Instant,
+    ) {
+        let wait = deadline.saturating_duration_since(now);
+        self.lh
+            .insert_source(Timer::from_duration(wait), move |_, _, state| {
+                let fired_at = Instant::now();
+                let next = state
+                    .remote_display
+                    .clients
+                    .get_mut(&client_id)
+                    .and_then(|c| c.surfaces.get_mut(&surface_id))
+                    .and_then(|s| s.role.as_mut())
+                    .and_then(Role::as_xdg_toplevel_mut)
+                    .and_then(|tl| tl.resize_pacer.flush_if_timed_out(generation, fired_at));
+                if let Some(configure) = next {
+                    state
+                        .serializer
+                        .writer()
+                        .send(SendType::Object(Event::Toplevel(
+                            crate::serialization::xdg_shell::ToplevelEvent::Configure(configure),
+                        )));
+                }
+                TimeoutAction::Drop
+            })
+            .expect("resize pacer timer registration should never fail");
     }
 
     /// Ensures `seat` has an entry in `self.input.seat_objects` with its
@@ -1958,10 +2132,11 @@ impl WprsClientState {
         true
     }
 
-    pub(crate) fn send_pointer_gesture_events(&self, events: Vec<PointerGestureEvent>) {
+    pub(crate) fn send_pointer_gesture_events(&mut self, events: Vec<PointerGestureEvent>) {
         if events.is_empty() {
             return;
         }
+        self.flush_pending_pointer_events(Instant::now());
         let writer = self.serializer.writer();
         for event in events {
             writer.send(SendType::Object(Event::PointerGesture(event)));
@@ -1990,7 +2165,8 @@ impl WprsClientState {
         self.send_pointer_gesture_events(events);
     }
 
-    pub(crate) fn send_touch_event(&self, event: TouchEvent) {
+    pub(crate) fn send_touch_event(&mut self, event: TouchEvent) {
+        self.flush_pending_pointer_events(Instant::now());
         self.serializer
             .writer()
             .send(SendType::Object(Event::Touch(event)));
@@ -2187,7 +2363,8 @@ impl WprsClientState {
         self.globals.relative_pointer_manager = None;
     }
 
-    pub(crate) fn send_pointer_constraint_event(&self, event: PointerConstraintEvent) {
+    pub(crate) fn send_pointer_constraint_event(&mut self, event: PointerConstraintEvent) {
+        self.flush_pending_pointer_events(Instant::now());
         self.serializer
             .writer()
             .send(SendType::Object(Event::PointerConstraint(event)));
@@ -4322,7 +4499,10 @@ impl RemoteSurface {
             self.has_committed_buffer = true;
         }
         self.flush_pending_window_geometry();
-        if attached && let Some(qh) = frame_qh {
+        if attached
+            && self.frame_callback_completed
+            && let Some(qh) = frame_qh
+        {
             self.frame(qh);
             self.frame_callback_completed = false;
             self.pause_tracker.on_frame_requested(Instant::now());
