@@ -4399,6 +4399,45 @@ impl ServerBandDictTable {
             self.entries.remove(&dict_id);
         }
     }
+
+    /// Restores one L2 pin on `dict_id` while rolling back a `ServerTileCache`
+    /// WAL eviction. If `dict_id` was already retired and its last L2 pin was
+    /// dropped during the rolled-back frame, re-inserts the retired stub entry
+    /// so refcount tracking stays in exact lockstep with `ClientBandDictTable`.
+    #[inline]
+    pub(crate) fn restore_l2_ref(&mut self, dict_id: u32) {
+        match self.entries.get_mut(&dict_id) {
+            Some(entry) => {
+                entry.l2_refs = entry
+                    .l2_refs
+                    .checked_add(1)
+                    .expect("ServerBandDictTable l2_refs overflow");
+            },
+            None => {
+                self.entries.insert(
+                    dict_id,
+                    ServerDictEntry {
+                        dict: None,
+                        active: false,
+                        l2_refs: 1,
+                        last_used_seq: 0,
+                        owners: Vec::new(),
+                    },
+                );
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_for_test(&self) -> Vec<(u32, bool, u32)> {
+        let mut entries: Vec<(u32, bool, u32)> = self
+            .entries
+            .iter()
+            .map(|(&id, e)| (id, e.active, e.l2_refs))
+            .collect();
+        entries.sort_unstable_by_key(|&(id, _, _)| id);
+        entries
+    }
 }
 
 #[derive(Debug)]

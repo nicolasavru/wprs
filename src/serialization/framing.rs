@@ -1805,6 +1805,10 @@ pub struct RawBufferHeader {
     /// In-band session band-dictionary lifecycle operations applied after any
     /// `reset_tile_cache` and before decoding tiles in this frame.
     pub dict_ops: Vec<BandDictOp>,
+    /// Monotonic tile-cache sequence number assigned by `wprsd` to each frame
+    /// that participates in the active RAM tile-cache session (`0` when the
+    /// tile cache is disabled or untracked).
+    pub cache_seq: u64,
     pub tile_rects: Vec<TileRect>,
 }
 
@@ -1813,10 +1817,12 @@ const HEADER_FLAG_INCREMENTAL: u8 = 0x01;
 const HEADER_FLAG_COPY_RECTS: u8 = 0x02;
 const HEADER_FLAG_RESET_TILE_CACHE: u8 = 0x04;
 const HEADER_FLAG_BAND_DICT_OPS: u8 = 0x08;
+const HEADER_FLAG_CACHE_SEQ: u8 = 0x10;
 const HEADER_FLAGS_VALID: u8 = HEADER_FLAG_INCREMENTAL
     | HEADER_FLAG_COPY_RECTS
     | HEADER_FLAG_RESET_TILE_CACHE
-    | HEADER_FLAG_BAND_DICT_OPS;
+    | HEADER_FLAG_BAND_DICT_OPS
+    | HEADER_FLAG_CACHE_SEQ;
 
 impl RawBufferHeader {
     /// Validates buffer metadata, `CopyRect` invariants, `TileCacheConfig`
@@ -1869,6 +1875,9 @@ impl Framed for RawBufferHeader {
         if !self.dict_ops.is_empty() {
             flags |= HEADER_FLAG_BAND_DICT_OPS;
         }
+        if self.cache_seq != 0 {
+            flags |= HEADER_FLAG_CACHE_SEQ;
+        }
         write_fixed::<RAW_BUFFER_HEADER_LEN, _>(stream, |cur| {
             FrameHeaderPrefix::put(
                 self.frame_seq,
@@ -1900,6 +1909,9 @@ impl Framed for RawBufferHeader {
             for op in &self.dict_ops {
                 op.write_framed(stream).location(loc!())?;
             }
+        }
+        if self.cache_seq != 0 {
+            write_fixed::<8, _>(stream, |cur| cur.put_u64(self.cache_seq)).location(loc!())?;
         }
         let compact =
             TileRect::uses_compact_wire(self.metadata.width as u32, self.metadata.height as u32);
@@ -1974,6 +1986,15 @@ impl Framed for RawBufferHeader {
         } else {
             Vec::new()
         };
+        let cache_seq = if (flags & HEADER_FLAG_CACHE_SEQ) != 0 {
+            let seq = read_fixed::<8, _, _>(stream, |cur| Ok(cur.get_u64())).location(loc!())?;
+            if seq == 0 {
+                bail!("invalid RawBufferHeader cache_seq: 0 with HEADER_FLAG_CACHE_SEQ set");
+            }
+            seq
+        } else {
+            0
+        };
         let compact = TileRect::uses_compact_wire(width_u32, height_u32);
         let mut tile_rects = Vec::with_capacity(n_tiles.min(1024));
         for _ in 0..n_tiles {
@@ -1995,6 +2016,7 @@ impl Framed for RawBufferHeader {
             copy_rects,
             reset_tile_cache,
             dict_ops,
+            cache_seq,
             tile_rects,
         })
     }

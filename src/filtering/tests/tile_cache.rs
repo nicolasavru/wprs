@@ -1321,6 +1321,7 @@ fn test_tile_cache_with_copy_rect_and_malformed_decode_rejections() {
             copy_rects: Vec::new(),
             reset_tile_cache: reset,
             dict_ops: Vec::new(),
+            cache_seq: 0,
             tile_rects: rects,
         };
 
@@ -2140,6 +2141,7 @@ fn test_s3fifo_step2_l1_zero_and_deferred_hits_miri_safe() {
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
                 dict_ops: Vec::new(),
+                cache_seq: 0,
                 tile_rects,
             },
             tiles: rx,
@@ -3216,6 +3218,7 @@ fn test_uninit_shadow_full_frame_and_puts_only_soundness() {
                     copy_rects: Vec::new(),
                     reset_tile_cache: None,
                     dict_ops: Vec::new(),
+                    cache_seq: 0,
                     tile_rects: vec![r64],
                 },
                 tiles: rx,
@@ -4651,6 +4654,7 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
                 dict_ops: Vec::new(),
+                cache_seq: 0,
                 tile_rects: rects,
             },
             tiles: rx,

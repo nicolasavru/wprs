@@ -702,6 +702,16 @@ impl WprsServerState {
             )
         };
         header.frame_seq = frame_seq;
+        let cache_seq = if prepared.has_tile_cache_plan() {
+            let seq = self.allocate_tile_cache_seq();
+            self.session_mut().frame_cache_seqs.insert(frame_seq, seq);
+            seq
+        } else {
+            0
+        };
+        header.cache_seq = cache_seq;
+        prepared.set_cache_seq(cache_seq);
+        let cache_session_id = self.tile_cache_session_id;
         let header_wire_bytes = filtering::header_wire_bytes(&header);
         let is_hybrid = matches!(tier0_mode, CompressionMode::Hybrid { .. });
         let track_lossy = is_hybrid && tier_idx > 0;
@@ -771,12 +781,14 @@ impl WprsServerState {
             conn_id,
             surface_id,
             generation,
+            cache_session_id,
             discard_shadow: false,
             #[cfg(feature = "av1")]
             discard_video_encoder: false,
             clear_degraded_on_return: false,
             pending_cache_op: None,
             pending_dict_retires: Vec::new(),
+            pending_cache_acks: Vec::new(),
         });
         self.encode_pipeline
             .enqueue(EncodeJob {
@@ -867,6 +879,15 @@ impl WprsServerState {
                     .frame_backpressure
                     .allocate_seq(surface_id, sent_at, false);
                 out_header.frame_seq = out_seq;
+                let out_cache_seq = if out_prepared.has_tile_cache_plan() {
+                    let seq = self.allocate_tile_cache_seq();
+                    self.session_mut().frame_cache_seqs.insert(out_seq, seq);
+                    seq
+                } else {
+                    0
+                };
+                out_header.cache_seq = out_cache_seq;
+                out_prepared.set_cache_seq(out_cache_seq);
                 let header_wire_bytes = filtering::header_wire_bytes(&out_header);
                 let is_hybrid = matches!(tier0_mode, CompressionMode::Hybrid { .. });
                 let track_lossy = is_hybrid && tier_idx > 0;
@@ -910,17 +931,20 @@ impl WprsServerState {
         let max_encoder_threads = (self.video_mode.max_encoder_threads as usize)
             .min(self.worker_count)
             .max(1);
+        let cache_session_id = self.tile_cache_session_id;
         #[cfg(test)]
         let test_hook = self.next_encode_hook.take();
         self.encode_in_flight = Some(InFlightEncode {
             conn_id,
             surface_id,
             generation,
+            cache_session_id,
             discard_shadow: false,
             discard_video_encoder: false,
             clear_degraded_on_return: false,
             pending_cache_op: None,
             pending_dict_retires: Vec::new(),
+            pending_cache_acks: Vec::new(),
         });
         self.encode_pipeline
             .enqueue(EncodeJob {

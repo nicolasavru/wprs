@@ -95,6 +95,25 @@ pub(crate) enum DecodeError {
     },
 }
 
+/// How a decoded frame affected `wprsc`'s connection-wide L2 tile cache state.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum TileCacheDecodeOutcome {
+    /// Frame did not interact with the L2 tile cache (e.g. cache disabled or
+    /// AV1 video frame).
+    Unchanged,
+    /// Frame cleanly applied to the L2 tile cache at `seq`. `reset_applied` is
+    /// `true` when the header carried an in-band `reset_tile_cache`, and
+    /// `state_digest` is the post-commit XOR digest of `ClientTileCache`.
+    Applied {
+        seq: u64,
+        reset_applied: bool,
+        state_digest: u64,
+    },
+    /// Frame failed after potentially mutating or missing an L2 tile-cache
+    /// update; cache must not be resumed until a clean reset or clear occurs.
+    Dirty,
+}
+
 /// Completed frame-decode outcome returned from the `"wprsc-decode"` worker to
 /// `wprsc`'s main `calloop` thread.
 pub struct DecodeResult {
@@ -105,6 +124,7 @@ pub struct DecodeResult {
     pub(crate) decode_us: u32,
     pub(crate) client_recv_us: u32,
     pub(crate) outcome: std::result::Result<DecodedFrame, DecodeError>,
+    pub(crate) cache_outcome: TileCacheDecodeOutcome,
 }
 
 enum DecodeCommand {
@@ -140,6 +160,7 @@ enum DecodeCommand {
         client_id: ClientId,
     },
     ClearTileCache,
+    ClearVideoDecoders,
     #[cfg(test)]
     Inspect(Box<dyn FnOnce(&mut ShmSlotPool, &mut filtering::ClientTileCache) + Send>),
 }
@@ -162,9 +183,6 @@ fn decode_frame(
     decompressor: &mut ShardingDecompressor,
     tile_cache: &mut filtering::ClientTileCache,
 ) -> Result<DecodedFrame> {
-    if let Some(cfg) = buffer_stream.header.reset_tile_cache {
-        tile_cache.reset_in_band(cfg).location(loc!())?;
-    }
     let validated = ValidatedTileStream::new(buffer_stream).location(loc!())?;
     let metadata = validated.metadata();
 
@@ -705,6 +723,8 @@ fn decode_worker_loop(
                     surface_id,
                     &buffer_stream.header,
                 );
+                let cache_seq = buffer_stream.header.cache_seq;
+                let had_reset = buffer_stream.header.reset_tile_cache.is_some();
                 let decode_start_us = monotonic_clock_us();
                 let outcome = decode_frame(
                     buffer_stream,
@@ -720,6 +740,26 @@ fn decode_worker_loop(
                     .and_then(load_recv_timestamp_us)
                     .unwrap_or(decode_start_us);
                 let decode_us = modular_diff_us(decode_done_us, client_recv_us);
+                let cache_outcome = match &outcome {
+                    Ok(_) => {
+                        if cache_seq != 0 || had_reset {
+                            TileCacheDecodeOutcome::Applied {
+                                seq: cache_seq,
+                                reset_applied: had_reset,
+                                state_digest: tile_cache.state_digest(),
+                            }
+                        } else {
+                            TileCacheDecodeOutcome::Unchanged
+                        }
+                    },
+                    Err(_) => {
+                        if cache_seq != 0 || had_reset || tile_cache.active_l2().is_enabled() {
+                            TileCacheDecodeOutcome::Dirty
+                        } else {
+                            TileCacheDecodeOutcome::Unchanged
+                        }
+                    },
+                };
                 if result_tx
                     .send(DecodeResult {
                         session_gen,
@@ -729,6 +769,7 @@ fn decode_worker_loop(
                         decode_us,
                         client_recv_us,
                         outcome,
+                        cache_outcome,
                     })
                     .is_err()
                 {
@@ -776,6 +817,7 @@ fn decode_worker_loop(
                         decode_us,
                         client_recv_us,
                         outcome,
+                        cache_outcome: TileCacheDecodeOutcome::Unchanged,
                     })
                     .is_err()
                 {
@@ -793,6 +835,9 @@ fn decode_worker_loop(
             },
             DecodeCommand::ClearTileCache => {
                 tile_cache.clear_and_trim();
+                video_decoders.clear();
+            },
+            DecodeCommand::ClearVideoDecoders => {
                 video_decoders.clear();
             },
             #[cfg(test)]
@@ -890,16 +935,21 @@ impl DecodePipeline {
 
     /// Advances the session generation on transport disconnect so any stale
     /// in-flight `DecodeResult` from the dropped session is discarded cleanly
-    /// while queuing a worker-side tile-cache and video-decoder reset strictly
-    /// ahead of any future session's decodes.
-    pub(crate) fn reset_session(&mut self) -> Result<()> {
+    /// while queuing either a video-decoder-only clear (preserving the warm
+    /// RAM tile cache for `#96` reconnect resume) or a full tile-cache +
+    /// video-decoder clear strictly ahead of any future session's decodes.
+    pub(crate) fn reset_session(&mut self, preserve_tile_cache: bool) -> Result<()> {
         self.pending_ordered_requests.clear();
         self.session_gen = self
             .session_gen
             .checked_add(1)
             .expect("DecodePipeline session generation overflowed u64");
         self.in_flight = false;
-        self.clear_tile_cache()
+        if preserve_tile_cache {
+            self.clear_video_decoders()
+        } else {
+            self.clear_tile_cache()
+        }
     }
 
     /// Marks the current session's in-flight decode completed, returning
@@ -1040,6 +1090,19 @@ impl DecodePipeline {
             .as_ref()
             .context(loc!(), "decode worker command channel closed")?
             .send(DecodeCommand::ClearTileCache)
+            .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
+            .location(loc!())
+    }
+
+    pub(crate) fn clear_video_decoders(&self) -> Result<()> {
+        assert!(
+            !self.in_flight,
+            "Cannot clear video decoders while a decode is in flight.",
+        );
+        self.cmd_tx
+            .as_ref()
+            .context(loc!(), "decode worker command channel closed")?
+            .send(DecodeCommand::ClearVideoDecoders)
             .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
             .location(loc!())
     }

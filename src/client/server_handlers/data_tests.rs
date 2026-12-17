@@ -6975,6 +6975,7 @@ fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
                     copy_rects: Vec::new(),
                     reset_tile_cache: None,
                     dict_ops: Vec::new(),
+                    cache_seq: 0,
                     tile_rects: vec![TileRect {
                         x: 0,
                         y: 0,
@@ -14938,6 +14939,7 @@ fn test_wprsc_frame_ack_on_raw_buffer() {
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
                 dict_ops: Vec::new(),
+                cache_seq: 0,
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -14972,8 +14974,6 @@ fn test_wprsc_frame_ack_on_raw_buffer() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_wprsc_heartbeat_stale_input_suppression_and_timeout_wire() {
-    use std::time::Instant;
-
     use smithay_client_toolkit::seat::keyboard::KeyEvent;
     use smithay_client_toolkit::seat::keyboard::KeyboardHandler;
     use smithay_client_toolkit::seat::keyboard::Keysym;
@@ -15042,7 +15042,7 @@ fn test_wprsc_heartbeat_stale_input_suppression_and_timeout_wire() {
     // 2. Send a heartbeat stamped `STALE_INPUT_THRESHOLD + 1s` in the past so
     //    input is immediately considered stalled without sleeping.
     let stalled_sent_at =
-        Instant::now() - constants::STALE_INPUT_THRESHOLD - Duration::from_secs(1);
+        crate::time::BootTime::now() - constants::STALE_INPUT_THRESHOLD - Duration::from_secs(1);
     assert_eq!(
         h.client.handle_heartbeat_tick(stalled_sent_at),
         HeartbeatTickAction::Continue
@@ -15127,7 +15127,7 @@ fn test_wprsc_heartbeat_stale_input_suppression_and_timeout_wire() {
 
     // 5. Unacked heartbeat past `STALL_TIMEOUT` returns `TimedOut`, sets
     //    `timed_out()`, and disconnects the serializer cleanly.
-    let t_start = Instant::now();
+    let t_start = crate::time::BootTime::now();
     assert_eq!(
         h.client.handle_heartbeat_tick(t_start),
         HeartbeatTickAction::Continue
@@ -15559,6 +15559,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
                 dict_ops: Vec::new(),
+                cache_seq: 0,
                 tile_rects: vec![put_rect],
             },
             tiles: rx,
@@ -15601,6 +15602,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
                 dict_ops: Vec::new(),
+                cache_seq: 0,
                 tile_rects: vec![
                     TileRect {
                         x: 0,
@@ -15657,6 +15659,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
                 dict_ops: Vec::new(),
+                cache_seq: 0,
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -15700,6 +15703,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
                 copy_rects: Vec::new(),
                 reset_tile_cache: Some(TileCacheConfig::DEFAULT),
                 dict_ops: Vec::new(),
+                cache_seq: 0,
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -16111,6 +16115,7 @@ fn test_wprsc_tight_decoded_damage_full_app_damage_scroll_dedup_and_coalescing()
                     copy_rects,
                     reset_tile_cache: None,
                     dict_ops: Vec::new(),
+                    cache_seq: 0,
                     tile_rects,
                 },
                 tiles: rx,
@@ -16575,6 +16580,7 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
                     incremental: false,
                     reset_tile_cache: None,
                     dict_ops: Vec::new(),
+                    cache_seq: 0,
                     copy_rects: Vec::new(),
                     tile_rects: vec![left_tile, right_tile],
                 },

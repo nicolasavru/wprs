@@ -3106,7 +3106,10 @@ fn test_split_phase_ab_full_and_incremental_wire_and_pixel_parity() {
         assert_eq!(canvas_1d, strip);
         assert!(srv_1d.occupied_slots() > 0);
 
-        // Disconnected `tiles_rx` resets server tile cache cleanly.
+        // Disconnected `tiles_rx` aborts the uncommitted frame cleanly without
+        // wiping the already-committed server tile cache state.
+        let prev_occupied = srv_1d.occupied_slots();
+        let prev_digest = srv_1d.state_digest();
         let snap_disc = snapshot_full_frame(
             bps,
             meta_1d,
@@ -3131,7 +3134,8 @@ fn test_split_phase_ab_full_and_incremental_wire_and_pixel_parity() {
             compressor,
             tx_disc,
         );
-        assert_eq!(srv_1d.occupied_slots(), 0);
+        assert_eq!(srv_1d.occupied_slots(), prev_occupied);
+        assert_eq!(srv_1d.state_digest(), prev_digest);
     });
 }
 
@@ -3810,6 +3814,7 @@ fn test_wire_byte_accounting_matches_framed_write_exactly() {
         }],
         reset_tile_cache: Some(TileCacheConfig::DEFAULT),
         dict_ops: Vec::new(),
+        cache_seq: 7,
         tile_rects: rects,
     };
 

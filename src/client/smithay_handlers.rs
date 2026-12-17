@@ -187,6 +187,7 @@ use crate::serialization::xdg_shell::PopupEvent;
 use crate::serialization::xdg_shell::ToplevelClose;
 use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::ToplevelEvent;
+use crate::time::BootTime;
 
 impl WprsClientState {
     fn send_surface_outputs(&self, surface: &WlSurface) {
@@ -695,7 +696,7 @@ impl KeyboardHandler for WprsClientState {
             return;
         }
 
-        let (keycodes, keysyms) = if self.is_input_suppressed(Instant::now()) {
+        let (keycodes, keysyms) = if self.is_input_stalled(BootTime::now()) {
             self.input.sent_pressed_keys.clear();
             (Vec::new(), Vec::new())
         } else {
@@ -747,7 +748,7 @@ impl KeyboardHandler for WprsClientState {
         event: KeyEvent,
     ) {
         let now = Instant::now();
-        if self.is_input_suppressed(now) {
+        if self.is_input_suppressed(BootTime::now()) {
             return;
         }
         self.flush_pending_pointer_events(now);
@@ -782,7 +783,7 @@ impl KeyboardHandler for WprsClientState {
         event: KeyEvent,
     ) {
         let now = Instant::now();
-        if self.is_input_suppressed(now) {
+        if self.is_input_suppressed(BootTime::now()) {
             return;
         }
         self.flush_pending_pointer_events(now);
@@ -816,7 +817,7 @@ impl KeyboardHandler for WprsClientState {
     ) {
         let was_sent = self.input.sent_pressed_keys.remove(&event.raw_code);
         let now = Instant::now();
-        let suppressed = self.is_input_suppressed(now);
+        let suppressed = self.is_input_suppressed(BootTime::now());
         if suppressed && !was_sent {
             return;
         }
@@ -909,8 +910,9 @@ impl PointerHandler for WprsClientState {
         events: &[PointerEvent],
     ) {
         let now = Instant::now();
-        let suppressed = self.is_input_suppressed(now);
+        let suppressed = self.is_input_suppressed(BootTime::now());
         if suppressed {
+            self.cancel_all_pointer_gestures();
             self.clear_pending_pointer_events();
         }
         let has_barrier_event = events.iter().any(|event| {

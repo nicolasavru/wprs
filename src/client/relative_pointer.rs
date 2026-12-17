@@ -37,6 +37,7 @@ use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::wayland::PointerRelativeMotionEvent;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::time::BootTime;
 
 /// Upper bound on `zwp_relative_pointer_v1.relative_motion` events buffered
 /// while waiting for an in-progress `wl_pointer` enter/button frame to close.
@@ -407,7 +408,7 @@ impl Dispatch<ZwpRelativePointerV1, RelativePointerProxyData> for WprsClientStat
         };
 
         let now = Instant::now();
-        let suppressed = state.is_input_suppressed(now);
+        let suppressed = state.is_input_suppressed(BootTime::now());
         if suppressed {
             state.clear_pending_pointer_events();
         }

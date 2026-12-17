@@ -588,7 +588,10 @@ fn test_move_and_resize_serial_lookup_is_nondestructive() {
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(
+        conn_id,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
 
     let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
     let writer = state.serializer.writer();
@@ -840,7 +843,10 @@ fn test_subsurface_reparent_and_detach_wire() {
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(
+        conn_id,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
@@ -1068,7 +1074,10 @@ fn test_subsurface_reparent_and_detach_wire() {
     // Reconnect: `sync_surface_tree` must send live `parent == p3_id` and
     // live `z_ordered_children` without deadlocking `PrivateSurfaceData`.
     let (conn_id2, rx2) = state.serializer.connect_test_client();
-    state.handle_event(conn_id2, RecvType::Connected);
+    state.handle_event(
+        conn_id2,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
     let sync_reqs = drain_requests_from(&rx2);
     assert!(sync_reqs.iter().any(|r| matches!(
         r,
@@ -1243,7 +1252,10 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(
+        conn_id,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
@@ -1566,7 +1578,10 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
     let uncommitted_id = server_surface_id(&state, &uncommitted_surf);
 
     let (conn_id2, rx2) = state.serializer.connect_test_client();
-    state.handle_event(conn_id2, RecvType::Connected);
+    state.handle_event(
+        conn_id2,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
     let sync_reqs = drain_requests_from(&rx2);
     assert!(sync_reqs.iter().any(|r| matches!(
         r,
@@ -1789,7 +1804,10 @@ fn test_skip_zombie_roleless_commit_and_nonreactive_popup_configure_wire() {
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(
+        conn_id,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
@@ -2444,7 +2462,10 @@ fn test_connected_and_detached_toplevel_deferred_and_decoration_configures_wire(
         .unwrap();
         let (conn_id, rx) = if connected {
             let (conn_id, rx) = state.serializer.connect_test_client();
-            state.handle_event(conn_id, RecvType::Connected);
+            state.handle_event(
+                conn_id,
+                RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+            );
             (conn_id, rx)
         } else {
             (0, crate::serialization::PriorityReceiver::empty())
@@ -2872,7 +2893,10 @@ fn test_toplevel_configure_forwards_suggested_bounds_wire() {
     )
     .unwrap();
     let (conn_id, _rx) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(
+        conn_id,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
@@ -3175,7 +3199,10 @@ fn test_xdg_output_forwards_multi_monitor_and_fractional_layout() {
     )
     .unwrap();
     let (conn_id, _rx) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(
+        conn_id,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
@@ -3509,7 +3536,10 @@ fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire()
         .unwrap();
         let (conn_id, rx) = if connected {
             let (conn_id, rx) = state.serializer.connect_test_client();
-            state.handle_event(conn_id, RecvType::Connected);
+            state.handle_event(
+                conn_id,
+                RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+            );
             (conn_id, rx)
         } else {
             (0, crate::serialization::PriorityReceiver::empty())
@@ -3987,7 +4017,10 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(
+        conn_id,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
     while rx.try_recv().is_ok() {}
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -4162,7 +4195,10 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
     // 4. Reconnect clears `serial_map` and never replays stale `grab_serial`
     //    on synced popups OR new popups using a pre-reconnect serial.
     let (conn_id, rx2) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(
+        conn_id,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
     let sync_reqs = drain_requests_from(&rx2);
     for sid in [popup1_sid, popup2_sid] {
         let synced = sync_reqs
@@ -4393,7 +4429,10 @@ fn test_subsurface_parent_z_order_and_nested_subsurfaces_wire() {
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(
+        conn_id,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
     while rx.try_recv().is_ok() {}
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -4558,7 +4597,10 @@ fn test_subsurface_parent_z_order_and_nested_subsurfaces_wire() {
     // 4. Reconnect `sync_surface_tree` preserves exact stacking order for
     //    both parent and nested child without mixing grandchildren.
     let (conn_id2, rx2) = state.serializer.connect_test_client();
-    state.handle_event(conn_id2, RecvType::Connected);
+    state.handle_event(
+        conn_id2,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
     let sync_reqs = drain_requests_from(&rx2);
     assert_eq!(last_z_order(&sync_reqs, p_id), expected_p_order);
     assert_eq!(
@@ -4766,7 +4808,10 @@ fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(
+        conn_id,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
     while rx.try_recv().is_ok() {}
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -4891,7 +4936,10 @@ fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire
 
     // 4. Stale serial from prior session is ignored after reconnect.
     let (conn_id2, rx2) = state.serializer.connect_test_client();
-    state.handle_event(conn_id2, RecvType::Connected);
+    state.handle_event(
+        conn_id2,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
     drain_requests_from(&rx2);
     toplevel.show_window_menu(&seat, server_button_serial, 30, 40);
     roundtrip(&mut display, &mut state, &conn, &mut eq, &mut cd);
@@ -5050,7 +5098,10 @@ fn test_buffer_delta_forwarded_once_and_not_replayed_wire() {
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(
+        conn_id,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
     while rx.try_recv().is_ok() {}
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -5384,7 +5435,10 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
     )
     .unwrap();
     let (conn_id, rx) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(
+        conn_id,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
     while rx.try_recv().is_ok() {}
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -5572,7 +5626,10 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
     // 4. Reconnect clears stale `output_id` in `FullscreenState::Set` so the
     //    new session does not bind to an unrelated output ID.
     let (conn_id2, rx2) = state.serializer.connect_test_client();
-    state.handle_event(conn_id2, RecvType::Connected);
+    state.handle_event(
+        conn_id2,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
     let sync_reqs = drain_requests_from(&rx2);
     assert!(sync_reqs.iter().any(|r| matches!(
         r,
@@ -5778,7 +5835,10 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
         display.flush_clients().unwrap();
     };
     let (conn_id, rx) = state.serializer.connect_test_client();
-    state.handle_event(conn_id, RecvType::Connected);
+    state.handle_event(
+        conn_id,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     dh.insert_client(
@@ -5958,7 +6018,10 @@ fn test_single_pixel_buffer_release_transitions_and_reconnect_wire() {
     drain_messages();
 
     let (conn_id2, rx2) = state.serializer.connect_test_client();
-    state.handle_event(conn_id2, RecvType::Connected);
+    state.handle_event(
+        conn_id2,
+        RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+    );
     let resync_msgs = drain_messages_from(&rx2);
     assert!(
         !resync_msgs
@@ -6334,7 +6397,13 @@ impl AlphaWireHarness {
         .unwrap();
         let (conn_id, rx) = if connected {
             let (conn_id, rx) = state.serializer.connect_test_client();
-            state.handle_event(conn_id, crate::serialization::RecvType::Connected);
+            state.handle_event(
+                conn_id,
+                crate::serialization::RecvType::Connected(crate::serialization::ClientAttachInfo {
+                    supported_video_codecs: crate::video::supported_video_codecs(),
+                    ..crate::serialization::ClientAttachInfo::default()
+                }),
+            );
             (conn_id, rx)
         } else {
             (0, crate::serialization::PriorityReceiver::empty())
@@ -6432,7 +6501,7 @@ impl AlphaWireHarness {
             .collect()
     }
 
-    fn ack_frame_async(&mut self, seq: u64) {
+    fn ack_frame_with_digest_async(&mut self, seq: u64, cache_state_digest: u64) {
         self.state.handle_event(
             self.conn_id,
             crate::serialization::RecvType::Object(crate::serialization::Event::FrameAck {
@@ -6440,8 +6509,25 @@ impl AlphaWireHarness {
                 queue_depth: 0,
                 decode_us: 0,
                 client_recv_us: 0,
+                cache_state_digest,
             }),
         );
+    }
+
+    fn ack_frame_async(&mut self, seq: u64) {
+        let cache_state_digest = self
+            .state
+            .session
+            .as_ref()
+            .and_then(|s| s.frame_cache_seqs.get(&seq).copied())
+            .and_then(|cache_seq| {
+                self.state
+                    .tile_cache
+                    .as_ref()
+                    .and_then(|tc| tc.expected_digest_at(cache_seq))
+            })
+            .unwrap_or(0);
+        self.ack_frame_with_digest_async(seq, cache_state_digest);
     }
 
     fn ack_frame(&mut self, seq: u64) {
@@ -6510,8 +6596,12 @@ impl AlphaWireHarness {
         let (conn_id, rx) = self.state.serializer.connect_test_client();
         self.conn_id = conn_id;
         self.rx = rx;
-        self.state
-            .handle_event(conn_id, crate::serialization::RecvType::Connected);
+        self.state.handle_event(
+            conn_id,
+            crate::serialization::RecvType::Connected(
+                crate::serialization::ClientAttachInfo::default(),
+            ),
+        );
     }
 
     fn connect_wprsc(&mut self) {
@@ -9561,12 +9651,6 @@ fn test_idle_refresh_gated_until_frame_ack_and_reanchored_on_ack() {
         conn_id,
         RecvType::Object(Event::SetCompressionMode(CompressionMode::hybrid_default())),
     );
-    h.state.handle_event(
-        conn_id,
-        RecvType::Object(Event::SetSupportedVideoCodecs(
-            crate::video::supported_video_codecs(),
-        )),
-    );
     h.state
         .set_adaptive_hybrid_config(AdaptiveHybridConfig {
             enabled: true,
@@ -9775,4 +9859,142 @@ fn test_idle_refresh_gated_until_frame_ack_and_reanchored_on_ack() {
 
     #[cfg(not(feature = "av1"))]
     h.ack_frame(seq2);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_frame_ack_cache_state_digest_mismatch_triggers_cold_reset() {
+    use std::io::Seek;
+    use std::io::Write;
+    use std::num::NonZeroUsize;
+
+    use crate::filtering;
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::TileCacheConfig;
+
+    let mut h = AlphaWireHarness::new(true);
+    let conn_id = h.conn_id;
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DEFAULT)),
+    );
+
+    let (width, height) = (128usize, 128usize);
+    let stride = width * 4;
+    let (surf, _pool, buf, mut file, mut pixels) =
+        make_async_test_shm_surface("ack_digest_mismatch", width, height, &mut h);
+    for (i, px) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px[0] = ((i * 7 + 13) & 0xFF) as u8;
+        px[1] = ((i * 11 + 29) & 0xFF) as u8;
+        px[2] = ((i * 13 + 47) & 0xFF) as u8;
+        px[3] = 0xFF;
+    }
+    file.rewind().unwrap();
+    file.write_all(&pixels).unwrap();
+
+    let mut decomp =
+        crate::sharding_compression::ShardingDecompressor::new(NonZeroUsize::new(1).unwrap())
+            .unwrap();
+    let mut cli_cache = filtering::ClientTileCache::new();
+    let mut canvas = vec![0u8; pixels.len()];
+
+    // Frame 1: cold populate -> matching FrameAck digest keeps cache warm.
+    surf.attach(Some(&buf), 0, 0);
+    surf.damage_buffer(0, 0, width as i32, height as i32);
+    surf.commit();
+    h.roundtrip();
+
+    let mut hdr1 = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, _) =
+                decode_wire_raw_buffer(rb, &mut canvas, stride, &mut decomp, &mut cli_cache);
+            hdr1 = Some(hdr);
+        }
+    }
+    let hdr1 = hdr1.expect("Frame 1 RawBuffer missing");
+    assert_eq!(canvas, pixels);
+    assert!(hdr1.cache_seq > 0);
+    let digest1 = cli_cache.state_digest();
+    assert_ne!(digest1, 0);
+    assert_eq!(
+        h.state.tile_cache.as_ref().unwrap().state_digest(),
+        digest1,
+        "server and client XOR state_digest must match after Frame 1",
+    );
+
+    h.ack_frame_with_digest_async(hdr1.frame_seq, digest1);
+    assert!(
+        !h.state.tile_cache.as_ref().unwrap().is_reset_pending(),
+        "matching FrameAck digest must not trigger cold reset",
+    );
+    assert!(h.state.tile_cache.as_ref().unwrap().occupied_slots() > 0);
+
+    // Frame 2: modify pixels -> server commits seq 2 -> mismatched FrameAck
+    // digest must immediately reset ServerTileCache and mark reset_pending.
+    for (i, px) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px[0] ^= ((i * 19 + 5) & 0xFF) as u8;
+        px[1] ^= ((i * 23 + 11) & 0xFF) as u8;
+        px[2] ^= ((i * 29 + 17) & 0xFF) as u8;
+    }
+    file.rewind().unwrap();
+    file.write_all(&pixels).unwrap();
+    surf.attach(Some(&buf), 0, 0);
+    surf.damage_buffer(0, 0, width as i32, height as i32);
+    surf.commit();
+    h.roundtrip();
+
+    let mut hdr2 = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, _) =
+                decode_wire_raw_buffer(rb, &mut canvas, stride, &mut decomp, &mut cli_cache);
+            hdr2 = Some(hdr);
+        }
+    }
+    let hdr2 = hdr2.expect("Frame 2 RawBuffer missing");
+    assert_eq!(canvas, pixels);
+    assert_eq!(hdr2.cache_seq, hdr1.cache_seq + 1);
+    let digest2 = cli_cache.state_digest();
+    assert_eq!(h.state.tile_cache.as_ref().unwrap().state_digest(), digest2);
+
+    h.ack_frame_with_digest_async(hdr2.frame_seq, digest2 ^ 0xDEAD_BEEF);
+    {
+        let tc = h.state.tile_cache.as_ref().unwrap();
+        assert!(
+            tc.is_reset_pending(),
+            "mismatched FrameAck digest must trigger reset_tile_cache_for_peer",
+        );
+        assert_eq!(tc.occupied_slots(), 0);
+        assert_eq!(tc.state_digest(), 0);
+        assert_eq!(tc.committed_seq(), 0);
+    }
+
+    // Frame 3: carries in-band `reset_tile_cache: Some(DEFAULT)` and restores lockstep.
+    pixels[0] ^= 0xFF;
+    file.rewind().unwrap();
+    file.write_all(&pixels).unwrap();
+    surf.attach(Some(&buf), 0, 0);
+    surf.damage_buffer(0, 0, width as i32, height as i32);
+    surf.commit();
+    h.roundtrip();
+
+    let mut hdr3 = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            let (hdr, _) =
+                decode_wire_raw_buffer(rb, &mut canvas, stride, &mut decomp, &mut cli_cache);
+            hdr3 = Some(hdr);
+        }
+    }
+    let hdr3 = hdr3.expect("Frame 3 RawBuffer missing");
+    assert_eq!(hdr3.reset_tile_cache, Some(TileCacheConfig::DEFAULT));
+    assert_eq!(canvas, pixels);
+    assert_eq!(
+        h.state.tile_cache.as_ref().unwrap().state_digest(),
+        cli_cache.state_digest(),
+    );
+    h.ack_frame_with_digest_async(hdr3.frame_seq, cli_cache.state_digest());
+    assert!(!h.state.tile_cache.as_ref().unwrap().is_reset_pending());
 }

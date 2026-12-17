@@ -67,6 +67,14 @@ use crate::filtering::phase_a::SlotDirty;
 use crate::filtering::phase_a::merge_cropped_quad_slots;
 use crate::filtering::phase_a::quad_grid_slot;
 use crate::filtering::phase_a::tile_quadrants;
+use crate::filtering::tile_cache_wal::ServerTileCacheWal;
+use crate::filtering::tile_cache_wal::WAL_NONE_INDEX;
+use crate::filtering::tile_cache_wal::WalFrame;
+use crate::filtering::tile_cache_wal::WalFrameKind;
+use crate::filtering::tile_cache_wal::WalRecorder;
+use crate::filtering::tile_cache_wal::WalUndoOp;
+use crate::filtering::tile_cache_wal::slot_digest_term;
+use crate::filtering::tile_cache_wal::slot_digest_term_delta;
 use crate::filtering::tile_hash::RectScanMeta;
 use crate::filtering::tile_hash::TileHash;
 use crate::filtering::tile_hash::TileHashKey;
@@ -86,7 +94,9 @@ use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::MAX_TILE_CACHE_L1_BYTES;
 use crate::serialization::framing::SUBTILE_H;
 use crate::serialization::framing::SUBTILE_W;
+use crate::serialization::framing::TILE_H;
 use crate::serialization::framing::TILE_PIXELS;
+use crate::serialization::framing::TILE_W;
 use crate::serialization::framing::TileCacheConfig;
 use crate::serialization::framing::TilePayload;
 use crate::serialization::framing::TileRect;
@@ -225,6 +235,8 @@ const FLAG_HAS_ALPHA: u8 = 1 << 1;
 const SUBSAMP_SHIFT: u8 = 2;
 const SUBSAMP_MASK: u8 = 0b11 << SUBSAMP_SHIFT;
 const SUB_MASK_SHIFT: u8 = 4;
+const FLAG_IN_MAIN: u8 = 1 << 7;
+const _: () = assert!((FLAG_IN_MAIN & PROMOTE_ALL) == 0);
 
 /// Packs `(l2_bytes, promo_mask, dict_id)` into a single `u64` for lock-free
 /// Phase-B worker reporting (`l2_bytes < 16 MiB`, `promo_mask: u8`,
@@ -393,7 +405,7 @@ struct CacheKey {
 /// Quality-independent content key tracked in `wprsd`'s S3-FIFO `Ghost` ring
 /// so evicted `Small` tiles re-enter `Main` even across Hybrid/Lossless shifts.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
-struct GhostKey {
+pub(super) struct GhostKey {
     hash: TileHash,
     w: u32,
     h: u32,
@@ -548,8 +560,8 @@ fn hash_frame_dedup_key(seed: u64, hash: TileHash, w: u32, h: u32) -> u64 {
 /// splittable `> 128`px tiles live in a separate flat `sub_hashes` arena
 /// indexed by `sub_base`. Dimensions are stored as `w - 1` / `h - 1` so every
 /// valid tile up to `65536x1` (`TILE_PIXELS`) fits losslessly in `u16`.
-#[derive(Debug, Copy, Clone)]
-struct ServerSlot {
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(super) struct ServerSlot {
     primary_hash: TileHash,
     bytes: u32,
     sub_base: u32,
@@ -636,6 +648,25 @@ impl ServerSlot {
     #[inline(always)]
     const fn sub_mask(self) -> u8 {
         self.meta_flags >> SUB_MASK_SHIFT
+    }
+
+    #[inline(always)]
+    const fn is_in_main(self) -> bool {
+        (self.lossless_mask & FLAG_IN_MAIN) != 0
+    }
+
+    #[inline(always)]
+    fn set_in_main(&mut self, in_main: bool) {
+        if in_main {
+            self.lossless_mask |= FLAG_IN_MAIN;
+        } else {
+            self.lossless_mask &= !FLAG_IN_MAIN;
+        }
+    }
+
+    #[inline(always)]
+    const fn lossless_bits(self) -> u8 {
+        self.lossless_mask & PROMOTE_ALL
     }
 
     #[inline(always)]
@@ -781,12 +812,13 @@ fn index_slot_sub_quads(
     slots: &[ServerSlot],
     sub_hashes: &[[TileHash; 4]],
     slot_id: u32,
-) {
+) -> u8 {
     let slot = slots[slot_id as usize];
     let mut mask = slot.sub_mask();
     if mask == 0 {
-        return;
+        return 0;
     }
+    let mut inserted_mask = 0u8;
     let sub_base = slot.sub_base as usize;
     let slot_w = slot.width();
     let slot_h = slot.height();
@@ -810,13 +842,15 @@ fn index_slot_sub_quads(
             |&p| hash_packed_entry(seed, slots, sub_hashes, p),
         ) {
             vac.insert(pack_hit_ref(CacheHitRef { slot_id, region }));
+            inserted_mask |= 1u8 << r_idx;
         }
     }
+    inserted_mask
 }
 
 /// Compact 32-byte intrusive FIFO slot inside [`GhostDir`], storing each
 /// [`GhostKey`] once without duplicating keys across a queue and a map.
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 struct GhostSlot {
     hash: TileHash,
     prev: u32,
@@ -988,7 +1022,30 @@ impl GhostDir {
         self.tail = idx;
     }
 
-    fn insert(&mut self, seed: u64, key: GhostKey, cap: usize) {
+    #[inline]
+    fn link_between(&mut self, idx: u32, prev: u32, next: u32) {
+        let i = idx as usize;
+        self.slots[i].prev = prev;
+        self.slots[i].next = next;
+        if prev != NONE_SLOT {
+            self.slots[prev as usize].next = idx;
+        } else {
+            self.head = idx;
+        }
+        if next != NONE_SLOT {
+            self.slots[next as usize].prev = idx;
+        } else {
+            self.tail = idx;
+        }
+    }
+
+    #[inline]
+    fn push_front(&mut self, idx: u32) {
+        let old_head = self.head;
+        self.link_between(idx, NONE_SLOT, old_head);
+    }
+
+    fn insert(&mut self, seed: u64, key: GhostKey, cap: usize, wal: Option<&mut WalRecorder>) {
         if cap == 0 {
             return;
         }
@@ -998,8 +1055,13 @@ impl GhostDir {
             .find(h, |&idx| self.slots[idx as usize].matches(&key))
         {
             if self.tail != idx {
+                let old_prev = self.slots[idx as usize].prev;
+                let old_next = self.slots[idx as usize].next;
                 self.unlink(idx);
                 self.push_back(idx);
+                if let Some(wal) = wal {
+                    wal.record_ghost_moved_to_tail(idx, old_prev, old_next);
+                }
             }
             return;
         }
@@ -1013,12 +1075,21 @@ impl GhostDir {
             if let Ok(occ) = self.table.find_entry(old_h, |&i| i == old_idx) {
                 occ.remove();
             }
+            if let Some(wal) = wal {
+                wal.record_ghost_replaced_head(old_idx, old_key);
+            }
             old_idx
         } else if let Some(free_idx) = self.free.pop() {
+            if let Some(wal) = wal {
+                wal.record_ghost_inserted_from_free(free_idx);
+            }
             free_idx
         } else {
             let new_idx = self.slots.len() as u32;
             self.slots.push(GhostSlot::EMPTY);
+            if let Some(wal) = wal {
+                wal.record_ghost_inserted_pushed(new_idx);
+            }
             new_idx
         };
 
@@ -1029,7 +1100,7 @@ impl GhostDir {
             .insert_unique(h, idx, |&i| hash_ghost_key(seed, &slots[i as usize].key()));
     }
 
-    fn remove(&mut self, seed: u64, key: &GhostKey) {
+    fn remove(&mut self, seed: u64, key: &GhostKey, wal: Option<&mut WalRecorder>) {
         if self.table.is_empty() {
             return;
         }
@@ -1039,10 +1110,91 @@ impl GhostDir {
             .find_entry(h, |&idx| self.slots[idx as usize].matches(key))
         {
             let (idx, _) = occ.remove();
+            let old_key = self.slots[idx as usize].key();
+            let old_prev = self.slots[idx as usize].prev;
+            let old_next = self.slots[idx as usize].next;
             self.unlink(idx);
             self.slots[idx as usize] = GhostSlot::EMPTY;
             self.free.push(idx);
+            if let Some(wal) = wal {
+                wal.record_ghost_removed(idx, old_key, old_prev, old_next);
+            }
         }
+    }
+
+    fn undo_moved_to_tail(&mut self, idx: u32, old_prev: u32, old_next: u32) {
+        assert_eq!(self.tail, idx);
+        self.unlink(idx);
+        self.link_between(idx, old_prev, old_next);
+    }
+
+    fn undo_inserted_from_free(&mut self, seed: u64, idx: u32) {
+        let key = self.slots[idx as usize].key();
+        let h = hash_ghost_key(seed, &key);
+        let occ = self
+            .table
+            .find_entry(h, |&i| i == idx)
+            .expect("GhostDir WAL rollback missing inserted-from-free entry.");
+        occ.remove();
+        self.unlink(idx);
+        self.slots[idx as usize] = GhostSlot::EMPTY;
+        self.free.push(idx);
+    }
+
+    fn undo_inserted_pushed(&mut self, seed: u64, idx: u32) {
+        let key = self.slots[idx as usize].key();
+        let h = hash_ghost_key(seed, &key);
+        let occ = self
+            .table
+            .find_entry(h, |&i| i == idx)
+            .expect("GhostDir WAL rollback missing pushed entry.");
+        occ.remove();
+        self.unlink(idx);
+        let popped = self.slots.pop();
+        assert!(popped.is_some());
+        assert_eq!(self.slots.len(), idx as usize);
+    }
+
+    fn undo_replaced_head(&mut self, seed: u64, idx: u32, old_key: GhostKey) {
+        let cur_key = self.slots[idx as usize].key();
+        let cur_h = hash_ghost_key(seed, &cur_key);
+        let occ = self
+            .table
+            .find_entry(cur_h, |&i| i == idx)
+            .expect("GhostDir WAL rollback missing replaced-head entry.");
+        occ.remove();
+        self.unlink(idx);
+        self.slots[idx as usize] = GhostSlot::new(old_key);
+        self.push_front(idx);
+        let old_h = hash_ghost_key(seed, &old_key);
+        let slots = &self.slots;
+        self.table.insert_unique(old_h, idx, |&i| {
+            hash_ghost_key(seed, &slots[i as usize].key())
+        });
+    }
+
+    fn undo_removed(&mut self, seed: u64, idx: u32, key: GhostKey, old_prev: u32, old_next: u32) {
+        let popped = self.free.pop();
+        assert_eq!(popped, Some(idx));
+        self.slots[idx as usize] = GhostSlot::new(key);
+        self.link_between(idx, old_prev, old_next);
+        let h = hash_ghost_key(seed, &key);
+        let slots = &self.slots;
+        self.table
+            .insert_unique(h, idx, |&i| hash_ghost_key(seed, &slots[i as usize].key()));
+    }
+
+    #[cfg(test)]
+    fn ordered_keys_for_test(&self) -> Vec<GhostKey> {
+        let mut keys = Vec::with_capacity(self.table.len());
+        let mut cur = self.head;
+        while cur != NONE_SLOT {
+            let slot = &self.slots[cur as usize];
+            keys.push(slot.key());
+            cur = slot.next;
+        }
+        assert_eq!(keys.len(), self.table.len());
+        keys
     }
 }
 
@@ -1117,6 +1269,7 @@ pub struct FrameCachePlan {
     pub metas: Vec<TileEncodeMeta>,
     pub reset_tile_cache: Option<TileCacheConfig>,
     pub planned_puts: Vec<PlannedPut>,
+    pub(crate) prev_slots_len: usize,
 }
 
 impl FrameCachePlan {
@@ -1418,7 +1571,7 @@ impl ColdFillDedup {
         ));
 
         let seed = self.hash_seed;
-        index_slot_sub_quads(
+        let _ = index_slot_sub_quads(
             &mut self.index,
             seed,
             &self.slots,
@@ -1473,6 +1626,8 @@ pub struct ServerTileCache {
     occupied_count: usize,
     reset_pending: bool,
     band_dicts: ServerBandDictTable,
+    state_digest: u64,
+    wal: ServerTileCacheWal,
 }
 
 impl Default for ServerTileCache {
@@ -1508,6 +1663,8 @@ impl ServerTileCache {
             occupied_count: 0,
             reset_pending: false,
             band_dicts: ServerBandDictTable::new(),
+            state_digest: 0,
+            wal: ServerTileCacheWal::new(),
         }
     }
 
@@ -1598,6 +1755,8 @@ impl ServerTileCache {
         self.used_bytes = 0;
         self.occupied_count = 0;
         self.band_dicts.clear();
+        self.state_digest = 0;
+        self.wal.clear_all(drop_backing);
     }
 
     /// Clears all directory and ghost entries (call on disconnect, reconfigure,
@@ -1655,8 +1814,16 @@ impl ServerTileCache {
         self.reset_for_peer();
     }
 
-    /// Marks the next emitted frame header to carry an in-band tile cache
-    /// reset so `wprsc` clears its cache in band.
+    /// Returns `true` if an in-band reset has been armed and not yet emitted
+    /// on a wire frame header.
+    #[inline]
+    pub fn is_reset_pending(&self) -> bool {
+        self.reset_pending
+    }
+
+    /// Marks the next emitted [`crate::serialization::framing::RawBufferHeader`]
+    /// to carry `reset_tile_cache = Some(self.config)` so `wprsc` clears its
+    /// cache in band.
     pub fn mark_reset_pending(&mut self) {
         self.reset_pending = true;
     }
@@ -1692,6 +1859,100 @@ impl ServerTileCache {
     #[inline]
     pub fn ghost_len(&self) -> usize {
         self.ghost.len()
+    }
+
+    /// O(1) incremental XOR digest over all occupied L2 slots
+    /// `(slot_id, l2_bytes, freq, in_main, dict_id)`, `0` when empty.
+    #[inline]
+    pub fn state_digest(&self) -> u64 {
+        self.state_digest
+    }
+
+    /// Monotonic cache sequence number of the latest committed frame (`0` when
+    /// cold or reset).
+    #[inline]
+    pub fn committed_seq(&self) -> u64 {
+        self.wal.committed_seq()
+    }
+
+    /// Returns the recorded post-commit XOR `state_digest` for `seq` when
+    /// still known in the bounded digest history (or `state_digest()` when
+    /// `seq == committed_seq()`), used for `Event::FrameAck` lockstep checks.
+    #[inline]
+    pub fn expected_digest_at(&self, seq: u64) -> Option<u64> {
+        self.wal.expected_digest_at(seq, self.state_digest)
+    }
+
+    /// Returns the expected XOR `state_digest` at `target_seq` if and only if
+    /// `target_seq` is either `committed_seq()` or continuously reachable via
+    /// the retained WAL undo ring (no gaps or barriers).
+    #[inline]
+    pub fn expected_resume_digest_at(&self, target_seq: u64) -> Option<u64> {
+        self.wal
+            .expected_resume_digest_at(target_seq, self.state_digest)
+    }
+
+    /// Prunes WAL frames and digest history superseded by a client-confirmed
+    /// `acked_seq`, keeping frames needed to roll back to `acked_seq` itself.
+    #[inline]
+    pub fn prune_wal_through(&mut self, acked_seq: u64) {
+        self.wal.prune_through(acked_seq);
+    }
+
+    /// Undoes headroom `slot_id` allocations performed by [`Self::plan_frame`]
+    /// when Phase B disconnects before committing, preserving the committed
+    /// directory and WAL state intact.
+    pub fn abort_planned_frame(&mut self, plan: &FrameCachePlan) {
+        if plan.reset_tile_cache.is_some() {
+            self.reset_pending = true;
+        }
+        self.slots.truncate(plan.prev_slots_len);
+        if self.slot_dict_ids.len() > plan.prev_slots_len {
+            self.slot_dict_ids.truncate(plan.prev_slots_len);
+        }
+        for planned in plan.planned_puts.iter().rev() {
+            if (planned.put.slot_id as usize) < plan.prev_slots_len {
+                self.free_slots.push(planned.put.slot_id);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recompute_xor_digest(&self) -> u64 {
+        let mut acc = 0u64;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if slot.is_occupied() {
+                let dict_id = self.slot_dict_ids.get(idx).copied().unwrap_or(0);
+                acc ^= slot_digest_term(
+                    idx as u32,
+                    slot.bytes as usize,
+                    slot.freq,
+                    slot.is_in_main(),
+                    dict_id,
+                );
+            }
+        }
+        acc
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wal_limits(&mut self, max_frames: usize, max_ops: usize, max_bytes: usize) {
+        self.wal.set_limits(max_frames, max_ops, max_bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wal_frame_count(&self) -> usize {
+        self.wal.frame_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wal_live_bytes(&self) -> usize {
+        self.wal.total_live_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wal_allocated_bytes(&self) -> usize {
+        self.wal.allocated_bytes()
     }
 
     #[cfg(test)]
@@ -1747,42 +2008,59 @@ impl ServerTileCache {
     }
 
     #[inline]
-    fn alloc_sub_block(&mut self, block: [TileHash; 4]) -> u32 {
+    fn alloc_sub_block(
+        &mut self,
+        block: [TileHash; 4],
+    ) -> (u32, bool, Option<(u32, [TileHash; 4])>) {
         if let Some(block_idx) = self.free_sub_blocks.pop() {
-            self.sub_hashes[block_idx as usize] = block;
-            block_idx
+            let prev_block = std::mem::replace(&mut self.sub_hashes[block_idx as usize], block);
+            (block_idx, false, Some((block_idx, prev_block)))
         } else {
             let block_idx = self.sub_hashes.len() as u32;
             self.sub_hashes.push(block);
-            block_idx
+            (block_idx, true, None)
         }
     }
 
     #[inline]
-    fn remove_index_if_matches(&mut self, hash: u64, expected_packed: u32) {
+    fn remove_index_if_matches(&mut self, hash: u64, expected_packed: u32) -> bool {
         if let Ok(occ) = self.index.find_entry(hash, |&p| p == expected_packed) {
             occ.remove();
+            true
+        } else {
+            false
         }
     }
 
-    fn evict_slot(&mut self, slot_id: u32, record_ghost: bool) {
+    fn evict_slot(
+        &mut self,
+        slot_id: u32,
+        record_ghost: bool,
+        from_main: bool,
+        mut wal: Option<&mut WalRecorder>,
+    ) {
         let idx = slot_id as usize;
         let slot = self.slots[idx];
         assert!(slot.is_occupied());
 
         let seed = self.hash_seed;
         let primary_key = slot.primary_key();
-        self.remove_index_if_matches(
+        let mut removed_index_mask = 0u8;
+        if self.remove_index_if_matches(
             hash_cache_key(seed, &primary_key),
             pack_hit_ref(CacheHitRef {
                 slot_id,
                 region: CacheHitRegion::Full,
             }),
-        );
+        ) {
+            removed_index_mask |= 1;
+        }
 
         let mut mask = slot.sub_mask();
+        let mut evicted_sub_block = None;
         if mask != 0 {
             let sub_base = slot.sub_base as usize;
+            evicted_sub_block = Some(self.sub_hashes[sub_base]);
             let slot_w = slot.width();
             let slot_h = slot.height();
             let has_alpha = slot.has_alpha();
@@ -1798,33 +2076,55 @@ impl ServerTileCache {
                     has_alpha,
                     quality: slot.region_quality(region),
                 };
-                self.remove_index_if_matches(
+                if self.remove_index_if_matches(
                     hash_cache_key(seed, &qkey),
                     pack_hit_ref(CacheHitRef { slot_id, region }),
-                );
+                ) {
+                    removed_index_mask |= 1u8 << (r_idx + 1);
+                }
             }
             self.free_sub_blocks.push(slot.sub_base);
         }
 
         if record_ghost {
-            self.ghost
-                .insert(seed, slot.ghost_key(), self.config.max_slots as usize);
+            self.ghost.insert(
+                seed,
+                slot.ghost_key(),
+                self.config.max_slots as usize,
+                wal.as_deref_mut(),
+            );
         }
-        if let Some(dict_slot) = self.slot_dict_ids.get_mut(idx) {
-            let prev_dict_id = std::mem::replace(dict_slot, 0);
-            if prev_dict_id != 0 {
-                self.band_dicts.dec_l2_ref(prev_dict_id);
+        let prev_dict_id = if let Some(dict_slot) = self.slot_dict_ids.get_mut(idx) {
+            let prev = std::mem::replace(dict_slot, 0);
+            if prev != 0 {
+                self.band_dicts.dec_l2_ref(prev);
             }
-        }
-        self.used_bytes -= slot.bytes as usize;
+            prev
+        } else {
+            0
+        };
+        let bytes = slot.bytes as usize;
+        self.state_digest ^=
+            slot_digest_term(slot_id, bytes, slot.freq, slot.is_in_main(), prev_dict_id);
+        self.used_bytes -= bytes;
         self.occupied_count -= 1;
         self.slots[idx] = ServerSlot::EMPTY;
         self.free_slots.push(slot_id);
+        if let Some(wal) = wal {
+            wal.record_evict_slot(
+                slot_id,
+                from_main,
+                slot,
+                prev_dict_id,
+                evicted_sub_block,
+                removed_index_mask,
+            );
+        }
     }
 
     /// Runs S3-FIFO evictions until there is room for one new entry of
     /// `need_bytes <= self.config.l2_budget_bytes`.
-    fn evict_for_insert(&mut self, need_bytes: usize) {
+    fn evict_for_insert(&mut self, need_bytes: usize, mut wal: Option<&mut WalRecorder>) {
         let max_slots = self.config.max_slots as usize;
         let budget = self.config.l2_budget_bytes as usize;
         assert!(need_bytes <= budget && max_slots > 0);
@@ -1840,27 +2140,47 @@ impl ServerTileCache {
                     .small_queue
                     .pop_front()
                     .expect("S3-FIFO small_queue must be non-empty.");
-                let slot_bytes = self.slots[slot_id as usize].bytes as usize;
+                let idx = slot_id as usize;
+                let slot_bytes = self.slots[idx].bytes as usize;
                 self.small_bytes -= slot_bytes;
-                if self.slots[slot_id as usize].freq > 0 {
-                    self.slots[slot_id as usize].freq = 0;
+                let old_freq = self.slots[idx].freq;
+                if old_freq > 0 {
+                    let dict_id = self.slot_dict_ids.get(idx).copied().unwrap_or(0);
+                    self.slots[idx].freq = 0;
+                    self.slots[idx].set_in_main(true);
                     self.main_queue.push_back(slot_id);
                     self.main_bytes += slot_bytes;
+                    self.state_digest ^= slot_digest_term_delta(
+                        slot_id, slot_bytes, dict_id, old_freq, false, 0, true,
+                    );
+                    if let Some(wal) = wal.as_deref_mut() {
+                        wal.record_small_to_main(slot_id, old_freq);
+                    }
                 } else {
-                    self.evict_slot(slot_id, true);
+                    self.evict_slot(slot_id, true, false, wal.as_deref_mut());
                 }
             } else {
                 let slot_id = self
                     .main_queue
                     .pop_front()
                     .expect("S3-FIFO main_queue must be non-empty.");
-                let slot_bytes = self.slots[slot_id as usize].bytes as usize;
-                if self.slots[slot_id as usize].freq > 0 {
-                    self.slots[slot_id as usize].freq -= 1;
+                let idx = slot_id as usize;
+                let slot_bytes = self.slots[idx].bytes as usize;
+                let old_freq = self.slots[idx].freq;
+                if old_freq > 0 {
+                    let new_freq = old_freq - 1;
+                    let dict_id = self.slot_dict_ids.get(idx).copied().unwrap_or(0);
+                    self.slots[idx].freq = new_freq;
                     self.main_queue.push_back(slot_id);
+                    self.state_digest ^= slot_digest_term_delta(
+                        slot_id, slot_bytes, dict_id, old_freq, true, new_freq, true,
+                    );
+                    if let Some(wal) = wal.as_deref_mut() {
+                        wal.record_main_reinsert(slot_id);
+                    }
                 } else {
                     self.main_bytes -= slot_bytes;
-                    self.evict_slot(slot_id, false);
+                    self.evict_slot(slot_id, false, true, wal.as_deref_mut());
                 }
             }
         }
@@ -1885,8 +2205,9 @@ impl ServerTileCache {
         {
             return Some(0);
         }
-        if hit_ref.region == CacheHitRegion::Full && slot.lossless_mask != 0 {
-            Some(LOSSY_MASK_SPLIT | ((!slot.lossless_mask) & LOSSY_QUAD_BITS))
+        let lossless_bits = slot.lossless_bits();
+        if hit_ref.region == CacheHitRegion::Full && lossless_bits != 0 {
+            Some(LOSSY_MASK_SPLIT | ((!lossless_bits) & LOSSY_QUAD_BITS))
         } else {
             Some(LOSSY_MASK_FULL)
         }
@@ -2242,6 +2563,7 @@ impl ServerTileCache {
             metas: Vec::with_capacity(init_cap),
             reset_tile_cache: None,
             planned_puts: Vec::new(),
+            prev_slots_len: self.slots.len(),
         };
         let max_frame_puts = self.config.max_frame_puts();
         let has_ghost = allow_admit && !self.ghost.is_empty();
@@ -2588,6 +2910,7 @@ impl ServerTileCache {
         dict_id: u32,
         has_alpha: bool,
         initial_quality: TileQuality,
+        mut wal: Option<&mut WalRecorder>,
     ) {
         let seed = self.hash_seed;
         if put.admit_main {
@@ -2599,26 +2922,30 @@ impl ServerTileCache {
                     h: rect.h,
                     has_alpha,
                 },
+                wal.as_deref_mut(),
             );
         }
         if l2_bytes == 0 || l2_bytes > self.config.l2_budget_bytes as usize {
             self.free_slots.push(put.slot_id);
+            if let Some(wal) = wal {
+                wal.record_skipped_put(put.slot_id);
+            }
             return;
         }
 
-        self.evict_for_insert(l2_bytes);
+        self.evict_for_insert(l2_bytes, wal.as_deref_mut());
 
         let slot_id = put.slot_id;
         let (quad_block, sub_mask) = build_sub_quad_block(rect, sub_quads);
-        let sub_base = if sub_mask != 0 {
+        let (sub_base, sub_pushed, sub_from_free) = if sub_mask != 0 {
             self.alloc_sub_block(quad_block)
         } else {
-            NONE_SLOT
+            (NONE_SLOT, false, None)
         };
 
         let idx = slot_id as usize;
         assert!(!self.slots[idx].is_occupied());
-        let slot = ServerSlot::new(
+        let mut slot = ServerSlot::new(
             hash,
             l2_bytes as u32,
             sub_base,
@@ -2629,6 +2956,7 @@ impl ServerTileCache {
             promo_mask,
             sub_mask,
         );
+        slot.set_in_main(put.admit_main);
         let primary_key = slot.primary_key();
         self.slots[idx] = slot;
         if self.slot_dict_ids.len() <= idx {
@@ -2647,8 +2975,9 @@ impl ServerTileCache {
             self.small_queue.push_back(slot_id);
             self.small_bytes += l2_bytes;
         }
+        self.state_digest ^= slot_digest_term(slot_id, l2_bytes, 0, put.admit_main, dict_id);
 
-        index_slot_sub_quads(
+        let inserted_sub_index_mask = index_slot_sub_quads(
             &mut self.index,
             seed,
             &self.slots,
@@ -2663,45 +2992,97 @@ impl ServerTileCache {
         });
         let slots = &self.slots;
         let sub_hashes = &self.sub_hashes;
-        match self.index.entry(
+        let primary_replaced = match self.index.entry(
             ph,
             |&p| packed_matches_key(slots, sub_hashes, p, &primary_key),
             |&p| hash_packed_entry(seed, slots, sub_hashes, p),
         ) {
-            TableEntry::Occupied(mut occ) => {
-                *occ.get_mut() = primary_packed;
-            },
+            TableEntry::Occupied(mut occ) => Some(std::mem::replace(occ.get_mut(), primary_packed)),
             TableEntry::Vacant(vac) => {
                 vac.insert(primary_packed);
+                None
             },
+        };
+        if let Some(wal) = wal {
+            wal.record_commit_put(
+                slot_id,
+                put.admit_main,
+                dict_id,
+                sub_pushed,
+                sub_from_free,
+                inserted_sub_index_mask,
+                primary_replaced,
+            );
         }
     }
 
-    /// Commits a planned frame into S3-FIFO in deterministic lockstep order:
-    /// `3a` inter-frame `CacheHit` frequency bumps -> `3b` `CachePut`
-    /// evictions/admissions in `tile_idx` order -> `3c` intra-frame `CacheHit`
-    /// frequency bumps.
-    pub fn commit_frame(
+    #[inline(always)]
+    fn bump_slot_freq(&mut self, slot_id: u32, wal: Option<&mut WalRecorder>) -> bool {
+        let idx = slot_id as usize;
+        let Some(slot) = self.slots.get_mut(idx) else {
+            return false;
+        };
+        if !slot.is_occupied() {
+            return false;
+        }
+        let old_freq = slot.freq;
+        if old_freq < S3FIFO_MAX_FREQ {
+            let new_freq = old_freq + 1;
+            let bytes = slot.bytes as usize;
+            let in_main = slot.is_in_main();
+            slot.freq = new_freq;
+            let dict_id = self.slot_dict_ids.get(idx).copied().unwrap_or(0);
+            self.state_digest ^= slot_digest_term_delta(
+                slot_id, bytes, dict_id, old_freq, in_main, new_freq, in_main,
+            );
+            if let Some(wal) = wal {
+                wal.record_freq_bump(slot_id);
+            }
+        }
+        true
+    }
+
+    /// Commits a planned frame into S3-FIFO in deterministic lockstep order
+    /// (`3a` inter-frame hits -> `3b` puts in `tile_idx` order -> `3c`
+    /// intra-frame hits), recording inverse WAL ops at `cache_seq` (or
+    /// inserting a WAL barrier when `has_dict_ops` or `plan.reset_tile_cache`
+    /// is set).
+    #[inline(never)]
+    pub fn commit_frame_with_wal(
         &mut self,
         plan: &FrameCachePlan,
         put_results: &[AtomicU64],
         has_alpha: bool,
         mode: CompressionMode,
+        cache_seq: u64,
+        has_dict_ops: bool,
     ) {
+        let effective_seq = if cache_seq != 0 {
+            cache_seq
+        } else {
+            self.wal.committed_seq().saturating_add(1)
+        };
+        let is_barrier = has_dict_ops || plan.reset_tile_cache.is_some();
+        let mut wal_opt = (!is_barrier && self.wal.is_enabled()).then(|| {
+            self.wal.begin_delta_frame(
+                effective_seq,
+                self.state_digest,
+                plan.prev_slots_len,
+                self.slot_dict_ids.len(),
+                self.sub_hashes.len(),
+                plan.planned_puts.iter().map(|pp| pp.put.slot_id),
+            )
+        });
+
         let initial_quality = TileQuality::initial_for_mode(mode);
         let mut intra_frame_hits = Vec::new();
 
         // Sub-pass 3a: inter-frame CacheHit frequency bumps.
         for &action in &plan.actions {
-            if let TileCacheAction::Hit(hit_ref) = action {
-                let idx = hit_ref.slot_id as usize;
-                if let Some(slot) = self.slots.get_mut(idx)
-                    && slot.is_occupied()
-                {
-                    slot.freq = (slot.freq + 1).min(S3FIFO_MAX_FREQ);
-                } else {
-                    intra_frame_hits.push(hit_ref.slot_id);
-                }
+            if let TileCacheAction::Hit(hit_ref) = action
+                && !self.bump_slot_freq(hit_ref.slot_id, wal_opt.as_mut())
+            {
+                intra_frame_hits.push(hit_ref.slot_id);
             }
         }
 
@@ -2719,30 +3100,51 @@ impl ServerTileCache {
                 dict_id,
                 has_alpha,
                 initial_quality,
+                wal_opt.as_mut(),
             );
         }
 
         // Sub-pass 3c: intra-frame CacheHit frequency bumps.
         for slot_id in intra_frame_hits {
-            if let Some(slot) = self.slots.get_mut(slot_id as usize)
-                && slot.is_occupied()
-            {
-                slot.freq = (slot.freq + 1).min(S3FIFO_MAX_FREQ);
-            }
+            let _ = self.bump_slot_freq(slot_id, wal_opt.as_mut());
+        }
+
+        if let Some(recorder) = wal_opt {
+            self.wal.finish_delta_frame(recorder, self.state_digest);
+        } else {
+            self.wal
+                .record_barrier_frame(effective_seq, self.state_digest);
         }
     }
 
+    /// Commits a planned frame into S3-FIFO in deterministic lockstep order:
+    /// `3a` inter-frame `CacheHit` frequency bumps -> `3b` `CachePut`
+    /// evictions/admissions in `tile_idx` order -> `3c` intra-frame `CacheHit`
+    /// frequency bumps.
+    pub fn commit_frame(
+        &mut self,
+        plan: &FrameCachePlan,
+        put_results: &[AtomicU64],
+        has_alpha: bool,
+        mode: CompressionMode,
+    ) {
+        self.commit_frame_with_wal(plan, put_results, has_alpha, mode, 0, false);
+    }
+
     /// Commits a direct parallel cold-fill frame into an empty cache in
-    /// deterministic `0..n_tiles` order, reusing `dedup`'s populated arenas and
-    /// index directly without re-hashing on the common Lossless no-eviction
-    /// path.
-    pub fn commit_cold_fill(
+    /// deterministic `0..n_tiles` order, recording either a reversible
+    /// `ColdFill` WAL entry or a WAL barrier when `is_barrier` is `true`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_cold_fill_with_wal(
         &mut self,
         dedup: ColdFillDedup,
         tile_rects: &[TileRect],
         outcomes: &[ColdTileOutcome],
         has_alpha: bool,
         mode: CompressionMode,
+        cache_seq: u64,
+        is_barrier: bool,
     ) {
         let allocated_slots = dedup.next_slot_id as usize;
         assert_eq!(self.occupied_count, 0);
@@ -2794,6 +3196,7 @@ impl ServerTileCache {
                     } => {
                         let slot_id = put.slot_id;
                         self.slots[slot_id as usize].bytes = l2_bytes as u32;
+                        self.slots[slot_id as usize].set_in_main(false);
                         self.slot_dict_ids[slot_id as usize] = dict_id;
                         if dict_id != 0 {
                             self.band_dicts.inc_l2_ref(dict_id);
@@ -2802,6 +3205,7 @@ impl ServerTileCache {
                         self.occupied_count += 1;
                         self.small_queue.push_back(slot_id);
                         self.small_bytes += l2_bytes;
+                        self.state_digest ^= slot_digest_term(slot_id, l2_bytes, 0, false, dict_id);
                     },
                 }
             }
@@ -2844,6 +3248,7 @@ impl ServerTileCache {
                             dict_id,
                             has_alpha,
                             initial_quality,
+                            None,
                         );
                     },
                 }
@@ -2852,13 +3257,395 @@ impl ServerTileCache {
 
         // Sub-pass 3c: intra-frame CacheHit frequency bumps in `tile_idx` order.
         for slot_id in intra_frame_hits {
-            if let Some(slot) = self.slots.get_mut(slot_id as usize)
-                && slot.is_occupied()
-            {
-                slot.freq = (slot.freq + 1).min(S3FIFO_MAX_FREQ);
-            }
+            let _ = self.bump_slot_freq(slot_id, None);
+        }
+
+        let effective_seq = if cache_seq != 0 {
+            cache_seq
+        } else {
+            self.wal.committed_seq().saturating_add(1)
+        };
+        if is_barrier {
+            self.wal
+                .record_barrier_frame(effective_seq, self.state_digest);
+        } else {
+            self.wal
+                .record_cold_fill_frame(effective_seq, self.state_digest);
         }
     }
+
+    /// Commits a direct parallel cold-fill frame into an empty cache in
+    /// deterministic `0..n_tiles` order, reusing `dedup`'s populated arenas and
+    /// index directly without re-hashing on the common Lossless no-eviction
+    /// path.
+    pub fn commit_cold_fill(
+        &mut self,
+        dedup: ColdFillDedup,
+        tile_rects: &[TileRect],
+        outcomes: &[ColdTileOutcome],
+        has_alpha: bool,
+        mode: CompressionMode,
+    ) {
+        self.commit_cold_fill_with_wal(dedup, tile_rects, outcomes, has_alpha, mode, 0, false);
+    }
+
+    fn rollback_one_frame(&mut self, frame: &WalFrame) {
+        assert_eq!(self.wal.committed_seq(), frame.post_seq);
+        assert_eq!(self.state_digest, frame.post_digest);
+        let seed = self.hash_seed;
+
+        if frame.kind == WalFrameKind::ColdFill {
+            for &did in &self.slot_dict_ids {
+                if did != 0 {
+                    self.band_dicts.dec_l2_ref(did);
+                }
+            }
+            self.slots.clear();
+            self.slot_dict_ids.clear();
+            self.free_slots.clear();
+            self.sub_hashes.clear();
+            self.free_sub_blocks.clear();
+            self.index.clear();
+            self.small_queue.clear();
+            self.main_queue.clear();
+            self.small_bytes = 0;
+            self.main_bytes = 0;
+            self.used_bytes = 0;
+            self.occupied_count = 0;
+            self.ghost.clear(false);
+            self.state_digest = 0;
+            self.wal.set_committed_seq(frame.prev_seq);
+            assert_eq!(self.state_digest, frame.pre_digest);
+            return;
+        }
+
+        for &op in frame.ops.iter().rev() {
+            match op {
+                WalUndoOp::FreqBump { slot_id } => {
+                    let idx = slot_id as usize;
+                    let slot = &mut self.slots[idx];
+                    assert!(slot.is_occupied() && slot.freq > 0);
+                    let old_freq = slot.freq;
+                    let new_freq = old_freq - 1;
+                    let bytes = slot.bytes as usize;
+                    let in_main = slot.is_in_main();
+                    slot.freq = new_freq;
+                    let dict_id = self.slot_dict_ids.get(idx).copied().unwrap_or(0);
+                    self.state_digest ^=
+                        slot_digest_term(slot_id, bytes, old_freq, in_main, dict_id)
+                            ^ slot_digest_term(slot_id, bytes, new_freq, in_main, dict_id);
+                },
+                WalUndoOp::SmallToMain { slot_id, old_freq } => {
+                    let popped = self.main_queue.pop_back();
+                    assert_eq!(popped, Some(slot_id));
+                    let idx = slot_id as usize;
+                    let bytes = self.slots[idx].bytes as usize;
+                    let dict_id = self.slot_dict_ids.get(idx).copied().unwrap_or(0);
+                    assert!(self.slots[idx].is_occupied());
+                    assert_eq!(self.slots[idx].freq, 0);
+                    assert!(self.slots[idx].is_in_main());
+                    self.slots[idx].freq = old_freq;
+                    self.slots[idx].set_in_main(false);
+                    self.main_bytes -= bytes;
+                    self.small_bytes += bytes;
+                    self.small_queue.push_front(slot_id);
+                    self.state_digest ^= slot_digest_term(slot_id, bytes, 0, true, dict_id)
+                        ^ slot_digest_term(slot_id, bytes, old_freq, false, dict_id);
+                },
+                WalUndoOp::MainReinsert { slot_id } => {
+                    let popped = self.main_queue.pop_back();
+                    assert_eq!(popped, Some(slot_id));
+                    let idx = slot_id as usize;
+                    let bytes = self.slots[idx].bytes as usize;
+                    let dict_id = self.slot_dict_ids.get(idx).copied().unwrap_or(0);
+                    assert!(self.slots[idx].is_occupied() && self.slots[idx].is_in_main());
+                    let cur_freq = self.slots[idx].freq;
+                    let restored_freq = cur_freq + 1;
+                    self.slots[idx].freq = restored_freq;
+                    self.main_queue.push_front(slot_id);
+                    self.state_digest ^= slot_digest_term(slot_id, bytes, cur_freq, true, dict_id)
+                        ^ slot_digest_term(slot_id, bytes, restored_freq, true, dict_id);
+                },
+                WalUndoOp::EvictSlot { evicted_idx } => {
+                    let ev = frame.evicted_slots[evicted_idx as usize];
+                    let slot_id = ev.slot_id;
+                    let idx = slot_id as usize;
+                    let popped = self.free_slots.pop();
+                    assert_eq!(popped, Some(slot_id));
+                    assert!(!self.slots[idx].is_occupied());
+
+                    let slot = ev.slot;
+                    if slot.sub_mask() != 0 {
+                        let popped_sub = self.free_sub_blocks.pop();
+                        assert_eq!(popped_sub, Some(slot.sub_base));
+                        let sub_block = frame.sub_blocks[ev.sub_block_idx as usize];
+                        self.sub_hashes[slot.sub_base as usize] = sub_block;
+                    }
+
+                    self.slots[idx] = slot;
+                    if ev.dict_id != 0 {
+                        if self.slot_dict_ids.len() <= idx {
+                            self.slot_dict_ids.resize(idx + 1, 0);
+                        }
+                        self.slot_dict_ids[idx] = ev.dict_id;
+                        self.band_dicts.restore_l2_ref(ev.dict_id);
+                    }
+                    let bytes = slot.bytes as usize;
+                    self.used_bytes += bytes;
+                    self.occupied_count += 1;
+                    if ev.from_main {
+                        self.main_queue.push_front(slot_id);
+                        self.main_bytes += bytes;
+                    } else {
+                        self.small_queue.push_front(slot_id);
+                        self.small_bytes += bytes;
+                    }
+                    self.state_digest ^=
+                        slot_digest_term(slot_id, bytes, slot.freq, slot.is_in_main(), ev.dict_id);
+
+                    let mut mask = ev.removed_index_mask;
+                    if (mask & 1) != 0 {
+                        let primary_key = slot.primary_key();
+                        let ph = hash_cache_key(seed, &primary_key);
+                        let packed = pack_hit_ref(CacheHitRef {
+                            slot_id,
+                            region: CacheHitRegion::Full,
+                        });
+                        let slots = &self.slots;
+                        let sub_hashes = &self.sub_hashes;
+                        self.index.insert_unique(ph, packed, |&p| {
+                            hash_packed_entry(seed, slots, sub_hashes, p)
+                        });
+                    }
+                    mask >>= 1;
+                    if mask != 0 {
+                        let sub_base = slot.sub_base as usize;
+                        let slot_w = slot.width();
+                        let slot_h = slot.height();
+                        let has_alpha = slot.has_alpha();
+                        while mask != 0 {
+                            let r_idx = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            let region = region_from_sub_index(r_idx);
+                            let (qw, qh) = region_dims(slot_w, slot_h, region);
+                            let qkey = CacheKey {
+                                hash: self.sub_hashes[sub_base][r_idx],
+                                w: qw,
+                                h: qh,
+                                has_alpha,
+                                quality: slot.region_quality(region),
+                            };
+                            let qh_val = hash_cache_key(seed, &qkey);
+                            let qpacked = pack_hit_ref(CacheHitRef { slot_id, region });
+                            let slots = &self.slots;
+                            let sub_hashes = &self.sub_hashes;
+                            self.index.insert_unique(qh_val, qpacked, |&p| {
+                                hash_packed_entry(seed, slots, sub_hashes, p)
+                            });
+                        }
+                    }
+                },
+                WalUndoOp::GhostMovedToTail {
+                    idx,
+                    old_prev,
+                    old_next,
+                } => {
+                    self.ghost.undo_moved_to_tail(idx, old_prev, old_next);
+                },
+                WalUndoOp::GhostInsertedFromFree { idx } => {
+                    self.ghost.undo_inserted_from_free(seed, idx);
+                },
+                WalUndoOp::GhostInsertedPushed { idx } => {
+                    self.ghost.undo_inserted_pushed(seed, idx);
+                },
+                WalUndoOp::GhostReplacedHead { idx, key_idx } => {
+                    let undo = frame.ghost_keys[key_idx as usize];
+                    self.ghost.undo_replaced_head(seed, idx, undo.key);
+                },
+                WalUndoOp::GhostRemoved { idx, key_idx } => {
+                    let undo = frame.ghost_keys[key_idx as usize];
+                    self.ghost
+                        .undo_removed(seed, idx, undo.key, undo.old_prev, undo.old_next);
+                },
+                WalUndoOp::SkippedPut { slot_id } => {
+                    let popped = self.free_slots.pop();
+                    assert_eq!(popped, Some(slot_id));
+                },
+                WalUndoOp::CommitPut { put_idx } => {
+                    let put = frame.puts[put_idx as usize];
+                    let slot_id = put.slot_id;
+                    let idx = slot_id as usize;
+                    let slot = self.slots[idx];
+                    assert!(slot.is_occupied());
+
+                    // Undo index entries while `self.slots[idx]` and
+                    // `self.sub_hashes` are still populated.
+                    let primary_key = slot.primary_key();
+                    let ph = hash_cache_key(seed, &primary_key);
+                    let primary_packed = pack_hit_ref(CacheHitRef {
+                        slot_id,
+                        region: CacheHitRegion::Full,
+                    });
+                    let occ = self
+                        .index
+                        .find_entry(ph, |&p| p == primary_packed)
+                        .expect("Committed primary index entry must exist during WAL rollback.");
+                    if put.primary_replaced != WAL_NONE_INDEX {
+                        *occ.into_mut() = put.primary_replaced;
+                    } else {
+                        occ.remove();
+                    }
+
+                    let mut sub_idx_mask = put.inserted_sub_index_mask;
+                    if sub_idx_mask != 0 {
+                        let sub_base = slot.sub_base as usize;
+                        let slot_w = slot.width();
+                        let slot_h = slot.height();
+                        let has_alpha = slot.has_alpha();
+                        while sub_idx_mask != 0 {
+                            let r_idx = sub_idx_mask.trailing_zeros() as usize;
+                            sub_idx_mask &= sub_idx_mask - 1;
+                            let region = region_from_sub_index(r_idx);
+                            let (qw, qh) = region_dims(slot_w, slot_h, region);
+                            let qkey = CacheKey {
+                                hash: self.sub_hashes[sub_base][r_idx],
+                                w: qw,
+                                h: qh,
+                                has_alpha,
+                                quality: slot.region_quality(region),
+                            };
+                            let qh_val = hash_cache_key(seed, &qkey);
+                            let qpacked = pack_hit_ref(CacheHitRef { slot_id, region });
+                            let qocc = self.index.find_entry(qh_val, |&p| p == qpacked).expect(
+                                "Committed sub-quad index entry must exist during WAL rollback.",
+                            );
+                            qocc.remove();
+                        }
+                    }
+
+                    let bytes = slot.bytes as usize;
+                    if put.admit_main {
+                        let popped = self.main_queue.pop_back();
+                        assert_eq!(popped, Some(slot_id));
+                        self.main_bytes -= bytes;
+                    } else {
+                        let popped = self.small_queue.pop_back();
+                        assert_eq!(popped, Some(slot_id));
+                        self.small_bytes -= bytes;
+                    }
+                    self.used_bytes -= bytes;
+                    self.occupied_count -= 1;
+                    self.state_digest ^=
+                        slot_digest_term(slot_id, bytes, slot.freq, slot.is_in_main(), put.dict_id);
+                    if put.dict_id != 0 {
+                        self.slot_dict_ids[idx] = 0;
+                        self.band_dicts.dec_l2_ref(put.dict_id);
+                    }
+
+                    if put.sub_pushed {
+                        let popped = self.sub_hashes.pop();
+                        assert!(popped.is_some());
+                        assert_eq!(self.sub_hashes.len(), slot.sub_base as usize);
+                    } else if put.sub_block_idx != WAL_NONE_INDEX {
+                        let prev_block = frame.sub_blocks[put.sub_prev_idx as usize];
+                        self.sub_hashes[put.sub_block_idx as usize] = prev_block;
+                        self.free_sub_blocks.push(put.sub_block_idx);
+                    }
+
+                    self.slots[idx] = ServerSlot::EMPTY;
+                },
+            }
+        }
+
+        self.slots.truncate(frame.prev_slots_len);
+        self.slot_dict_ids.truncate(frame.prev_slot_dict_ids_len);
+        assert_eq!(self.sub_hashes.len(), frame.prev_sub_hashes_len);
+        for &slot_id in frame.planned_put_slot_ids.iter().rev() {
+            if (slot_id as usize) < frame.prev_slots_len {
+                self.free_slots.push(slot_id);
+            }
+        }
+        self.wal.set_committed_seq(frame.prev_seq);
+        assert_eq!(
+            self.state_digest, frame.pre_digest,
+            "ServerTileCache WAL rollback digest mismatch."
+        );
+    }
+
+    /// Rolls back committed frames in reverse WAL order until `committed_seq()
+    /// == target_seq`, restoring bit-exact directory, ghost-ring, arena,
+    /// `BandDict` refcount, and `state_digest` state.
+    pub fn rollback_to_seq(&mut self, target_seq: u64) -> Result<()> {
+        let Some(steps) = self.wal.frames_to_rollback_to(target_seq) else {
+            bail!(
+                "Cannot roll back ServerTileCache from seq {} to unreachable seq {target_seq}.",
+                self.wal.committed_seq(),
+            );
+        };
+        for _ in 0..steps {
+            let frame = self
+                .wal
+                .pop_latest_for_rollback()
+                .expect("Validated rollback step must have WAL frame.");
+            self.rollback_one_frame(&frame);
+            self.wal.return_rolled_back_frame(frame);
+        }
+        assert_eq!(self.wal.committed_seq(), target_seq);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_for_test(&self) -> ServerTileCacheSnapshot {
+        let mut index_entries: Vec<u32> = self.index.iter().copied().collect();
+        index_entries.sort_unstable();
+        ServerTileCacheSnapshot {
+            slots: self.slots.clone(),
+            slot_dict_ids: self.slot_dict_ids.clone(),
+            free_slots: self.free_slots.clone(),
+            sub_hashes: self.sub_hashes.clone(),
+            free_sub_blocks: self.free_sub_blocks.clone(),
+            index_entries,
+            small_queue: self.small_queue.clone(),
+            main_queue: self.main_queue.clone(),
+            small_bytes: self.small_bytes,
+            main_bytes: self.main_bytes,
+            ghost_slots: self.ghost.slots.clone(),
+            ghost_free: self.ghost.free.clone(),
+            ghost_head: self.ghost.head,
+            ghost_tail: self.ghost.tail,
+            ghost_order: self.ghost.ordered_keys_for_test(),
+            used_bytes: self.used_bytes,
+            occupied_count: self.occupied_count,
+            band_dicts: self.band_dicts.snapshot_for_test(),
+            state_digest: self.state_digest,
+            committed_seq: self.wal.committed_seq(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct ServerTileCacheSnapshot {
+    slots: Vec<ServerSlot>,
+    slot_dict_ids: Vec<u32>,
+    free_slots: Vec<u32>,
+    sub_hashes: Vec<[TileHash; 4]>,
+    free_sub_blocks: Vec<u32>,
+    index_entries: Vec<u32>,
+    small_queue: VecDeque<u32>,
+    main_queue: VecDeque<u32>,
+    small_bytes: usize,
+    main_bytes: usize,
+    ghost_slots: Vec<GhostSlot>,
+    ghost_free: Vec<u32>,
+    ghost_head: u32,
+    ghost_tail: u32,
+    ghost_order: Vec<GhostKey>,
+    used_bytes: usize,
+    occupied_count: usize,
+    band_dicts: Vec<(u32, bool, u32)>,
+    state_digest: u64,
+    committed_seq: u64,
 }
 
 /// Fast per-instance randomly-seeded hasher for short-lived frame-local slot
@@ -2931,10 +3718,12 @@ struct RecycleShard(Mutex<Vec<Vec<Vec4u8>>>);
 
 #[derive(Debug)]
 pub(crate) struct L2Entry {
-    pub(crate) w: u32,
-    pub(crate) h: u32,
+    pub(crate) w: u16,
+    pub(crate) h: u16,
     pub(crate) has_alpha: bool,
     pub(crate) freq: u8,
+    pub(crate) in_main: bool,
+    pub(crate) dict_id: u32,
     pub(crate) l2_bytes: usize,
     /// Index into `ClientTileCache::l1_entries`, or `NONE_SLOT` when this
     /// tile is not currently decoded in L1.
@@ -2943,6 +3732,8 @@ pub(crate) struct L2Entry {
     /// `(0, 0)` so the slot can decode at any destination `(x, y)`).
     pub(crate) payload: TilePayload,
 }
+
+static_assertions::const_assert!(TILE_W <= u16::MAX as usize && TILE_H <= u16::MAX as usize);
 
 #[derive(Debug)]
 pub(crate) enum L2Slot {
@@ -3407,6 +4198,7 @@ pub struct ClientTileCache {
     recycled_256k: Box<[RecycleShard; RECYCLE_SHARDS]>,
     recycled_256k_count: AtomicUsize,
     band_dicts: ClientBandDictTable,
+    state_digest: u64,
 }
 
 impl Default for ClientTileCache {
@@ -3446,6 +4238,7 @@ impl ClientTileCache {
             recycled_256k: Box::new(std::array::from_fn(|_| RecycleShard::default())),
             recycled_256k_count: AtomicUsize::new(0),
             band_dicts: ClientBandDictTable::new(),
+            state_digest: 0,
         }
     }
 
@@ -3504,6 +4297,30 @@ impl ClientTileCache {
     #[inline]
     pub(crate) fn band_dicts(&self) -> &ClientBandDictTable {
         &self.band_dicts
+    }
+
+    /// O(1) incremental XOR digest over all occupied L2 slots
+    /// `(slot_id, l2_bytes, freq, in_main, dict_id)`, `0` when empty.
+    #[inline]
+    pub fn state_digest(&self) -> u64 {
+        self.state_digest
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recompute_xor_digest(&self) -> u64 {
+        let mut acc = 0u64;
+        for (idx, slot) in self.l2_slots.iter().enumerate() {
+            if let L2Slot::Occupied(entry) = slot {
+                acc ^= slot_digest_term(
+                    idx as u32,
+                    entry.l2_bytes,
+                    entry.freq,
+                    entry.in_main,
+                    entry.dict_id,
+                );
+            }
+        }
+        acc
     }
 
     #[cfg(test)]
@@ -3587,6 +4404,7 @@ impl ClientTileCache {
         self.l2_used_bytes = 0;
         self.l2_occupied_count = 0;
         self.band_dicts.clear();
+        self.state_digest = 0;
 
         self.l1_entries = Vec::new();
         self.l1_free_list = Vec::new();
@@ -3639,6 +4457,7 @@ impl ClientTileCache {
         self.l2_used_bytes = 0;
         self.l2_occupied_count = 0;
         self.band_dicts.clear();
+        self.state_digest = 0;
 
         if !cfg.is_enabled() || self.configured_l1_bytes == 0 {
             let had_l1 = self.l1_used_bytes != 0 || *self.recycled_256k_count.get_mut() != 0;
@@ -4047,7 +4866,8 @@ impl ClientTileCache {
                         );
                     }
                     let (src_x, src_y, exp_w, exp_h) =
-                        resolve_hit_region(entry.w, entry.h, hit_ref.region).location(loc!())?;
+                        resolve_hit_region(u32::from(entry.w), u32::from(entry.h), hit_ref.region)
+                            .location(loc!())?;
                     if exp_w != dst_rect.w || exp_h != dst_rect.h {
                         bail!(
                             "CacheHit slot {} ({:?}) dimensions {exp_w}x{exp_h} != tile rect {}x{}.",
@@ -4057,7 +4877,7 @@ impl ClientTileCache {
                             dst_rect.h
                         );
                     }
-                    let (w, h, l1_idx) = (entry.w, entry.h, entry.l1_idx);
+                    let (w, h, l1_idx) = (u32::from(entry.w), u32::from(entry.h), entry.l1_idx);
                     if l1_idx != NONE_SLOT {
                         self.l1_touch_and_pin(l1_idx);
                     }
@@ -4242,6 +5062,13 @@ impl ClientTileCache {
         if entry.l1_idx != NONE_SLOT {
             self.l1_evict_entry(entry.l1_idx);
         }
+        self.state_digest ^= slot_digest_term(
+            slot_id,
+            entry.l2_bytes,
+            entry.freq,
+            entry.in_main,
+            entry.dict_id,
+        );
         self.l2_used_bytes -= entry.l2_bytes;
         self.l2_occupied_count -= 1;
     }
@@ -4263,15 +5090,18 @@ impl ClientTileCache {
                     .small_queue
                     .pop_front()
                     .expect("S3-FIFO small_queue must be non-empty.");
-                let (slot_bytes, freq, has_l1) = match &self.l2_slots[slot_id as usize] {
-                    L2Slot::Occupied(e) => (e.l2_bytes, e.freq, e.l1_idx != NONE_SLOT),
+                let (slot_bytes, freq, dict_id, has_l1) = match &self.l2_slots[slot_id as usize] {
+                    L2Slot::Occupied(e) => (e.l2_bytes, e.freq, e.dict_id, e.l1_idx != NONE_SLOT),
                     _ => unreachable!("small_queue slot not occupied"),
                 };
                 self.small_bytes -= slot_bytes;
                 if freq > 0 {
                     if let L2Slot::Occupied(e) = &mut self.l2_slots[slot_id as usize] {
                         e.freq = 0;
+                        e.in_main = true;
                     }
+                    self.state_digest ^=
+                        slot_digest_term_delta(slot_id, slot_bytes, dict_id, freq, false, 0, true);
                     self.main_queue.push_back(slot_id);
                     self.main_bytes += slot_bytes;
                 } else {
@@ -4283,14 +5113,18 @@ impl ClientTileCache {
                     .main_queue
                     .pop_front()
                     .expect("S3-FIFO main_queue must be non-empty.");
-                let (slot_bytes, freq, has_l1) = match &self.l2_slots[slot_id as usize] {
-                    L2Slot::Occupied(e) => (e.l2_bytes, e.freq, e.l1_idx != NONE_SLOT),
+                let (slot_bytes, freq, dict_id, has_l1) = match &self.l2_slots[slot_id as usize] {
+                    L2Slot::Occupied(e) => (e.l2_bytes, e.freq, e.dict_id, e.l1_idx != NONE_SLOT),
                     _ => unreachable!("main_queue slot not occupied"),
                 };
                 if freq > 0 {
+                    let new_freq = freq - 1;
                     if let L2Slot::Occupied(e) = &mut self.l2_slots[slot_id as usize] {
-                        e.freq -= 1;
+                        e.freq = new_freq;
                     }
+                    self.state_digest ^= slot_digest_term_delta(
+                        slot_id, slot_bytes, dict_id, freq, true, new_freq, true,
+                    );
                     self.main_queue.push_back(slot_id);
                 } else {
                     self.main_bytes -= slot_bytes;
@@ -4300,6 +5134,25 @@ impl ClientTileCache {
             }
         }
         evicted_any_l1
+    }
+
+    #[inline(always)]
+    fn bump_l2_freq(&mut self, slot_id: u32) -> bool {
+        let Some(L2Slot::Occupied(entry)) = self.l2_slots.get_mut(slot_id as usize) else {
+            return false;
+        };
+        let old_freq = entry.freq;
+        if old_freq < S3FIFO_MAX_FREQ {
+            let new_freq = old_freq + 1;
+            let bytes = entry.l2_bytes;
+            let in_main = entry.in_main;
+            let dict_id = entry.dict_id;
+            entry.freq = new_freq;
+            self.state_digest ^= slot_digest_term_delta(
+                slot_id, bytes, dict_id, old_freq, in_main, new_freq, in_main,
+            );
+        }
+        true
     }
 
     /// Commits Frame N's `CacheHit` frequency bumps and `CachePut` L2
@@ -4328,9 +5181,7 @@ impl ClientTileCache {
                 continue;
             }
             let hit_ref = CacheHitRef::from_u24(raw - 1).location(loc!())?;
-            if let Some(L2Slot::Occupied(entry)) = self.l2_slots.get_mut(hit_ref.slot_id as usize) {
-                entry.freq = (entry.freq + 1).min(S3FIFO_MAX_FREQ);
-            } else {
+            if !self.bump_l2_freq(hit_ref.slot_id) {
                 intra_frame_hits.push(hit_ref.slot_id);
             }
         }
@@ -4361,11 +5212,14 @@ impl ClientTileCache {
             for &did in &dict_ids[..n_dicts] {
                 self.band_dicts.inc_l2_ref(did);
             }
+            let dict_id = if n_dicts > 0 { dict_ids[0] } else { 0 };
             self.l2_slots[idx] = L2Slot::Occupied(L2Entry {
-                w: fp.rect.w,
-                h: fp.rect.h,
+                w: fp.rect.w as u16,
+                h: fp.rect.h as u16,
                 has_alpha,
                 freq: 0,
+                in_main: fp.put.admit_main,
+                dict_id,
                 l2_bytes,
                 l1_idx: NONE_SLOT,
                 payload: fp.payload,
@@ -4379,13 +5233,12 @@ impl ClientTileCache {
                 self.small_queue.push_back(slot_id);
                 self.small_bytes += l2_bytes;
             }
+            self.state_digest ^= slot_digest_term(slot_id, l2_bytes, 0, fp.put.admit_main, dict_id);
         }
 
         // Sub-pass 3c: intra-frame CacheHit frequency bumps in `tile_idx` order.
         for slot_id in intra_frame_hits {
-            if let Some(L2Slot::Occupied(entry)) = self.l2_slots.get_mut(slot_id as usize) {
-                entry.freq = (entry.freq + 1).min(S3FIFO_MAX_FREQ);
-            }
+            let _ = self.bump_l2_freq(slot_id);
         }
 
         if evicted_any_l1 {
