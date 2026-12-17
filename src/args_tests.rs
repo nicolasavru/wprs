@@ -632,7 +632,7 @@ fn test_video_mode_config_ron_cli_and_validation() {
         "(max_encode_budget_ms: 0)",
         "(max_encoder_threads: 0)",
         "(max_encoder_threads: 65)",
-        "(preset: 8)",
+        "(preset: 6)",
         "(preset: 14)",
         "(min_bitrate_kbps: 99)",
         "(min_bitrate_kbps: 8000, max_bitrate_kbps: 4000)",

@@ -57,6 +57,8 @@ use crate::sharding_compression::ShardingDecompressor;
 use crate::sharding_compression::default_worker_count;
 #[cfg(feature = "av1")]
 use crate::video::rav1d_dec::Av1Decoder;
+#[cfg(feature = "av1")]
+use crate::video::rav1d_dec::choose_rav1d_threads;
 
 pub(crate) struct DecodedFrame {
     pub(crate) buffer: RemoteBuffer,
@@ -321,7 +323,11 @@ fn decode_video_frame(
                     ew != video_frame.encoded_width || eh != video_frame.encoded_height
                 });
             if needs_new {
-                let n_threads = default_worker_count().get().min(8) as u32;
+                let n_threads = choose_rav1d_threads(
+                    video_frame.encoded_width,
+                    video_frame.encoded_height,
+                    default_worker_count().get(),
+                );
                 let decoder = match Av1Decoder::new(n_threads).location(loc!()) {
                     Ok(decoder) => decoder,
                     Err(err) => {

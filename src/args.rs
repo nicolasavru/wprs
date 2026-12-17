@@ -1030,7 +1030,7 @@ impl TryFrom<AdaptiveHybridConfigRaw> for AdaptiveHybridConfig {
 pub const MIN_VIDEO_MODE_DIM: u32 = 128;
 
 /// Minimum SVT-AV1 RTC preset allowed in [`VideoModeConfig::preset`].
-pub const MIN_SVT_AV1_RTC_PRESET: i8 = 9;
+pub const MIN_SVT_AV1_RTC_PRESET: i8 = 7;
 
 /// Maximum SVT-AV1 RTC preset allowed in [`VideoModeConfig::preset`].
 pub const MAX_SVT_AV1_RTC_PRESET: i8 = 13;
@@ -1126,7 +1126,7 @@ pub struct VideoModeConfig {
     pub downscale_threshold_px: u64,
     /// Maximum worker threads allotted to an active per-surface SVT-AV1 encoder.
     pub max_encoder_threads: u32,
-    /// SVT-AV1 low-delay RTC preset (`9..=13`, higher is faster).
+    /// SVT-AV1 low-delay RTC preset (`7..=13`, higher is faster).
     pub preset: i8,
     /// Minimum ABR target bitrate (kbps).
     pub min_bitrate_kbps: u32,

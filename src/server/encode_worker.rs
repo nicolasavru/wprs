@@ -341,7 +341,15 @@ fn run_encode_job(
                     let sub_raw = &raw[offset..];
                     let pkt_res =
                         if encoded_width == dst_rect.width && encoded_height == dst_rect.height {
-                            enc.encode_bgra(sub_raw, stride, force_keyframe, target_bitrate_kbps)
+                            enc.encode_bgra_with_params(
+                                sub_raw,
+                                stride,
+                                force_keyframe,
+                                target_bitrate_kbps,
+                                cfg.fps_num,
+                                cfg.fps_den,
+                                cfg.preset,
+                            )
                         } else {
                             let (dw, dh) = box_downscale_2x_bgra(
                                 sub_raw,
@@ -351,11 +359,14 @@ fn run_encode_job(
                                 downscale_scratch,
                             );
                             assert_eq!((dw, dh), (encoded_width, encoded_height));
-                            enc.encode_bgra(
+                            enc.encode_bgra_with_params(
                                 downscale_scratch,
                                 (encoded_width as usize) * 4,
                                 force_keyframe,
                                 target_bitrate_kbps,
+                                cfg.fps_num,
+                                cfg.fps_den,
+                                cfg.preset,
                             )
                         };
                     match pkt_res {

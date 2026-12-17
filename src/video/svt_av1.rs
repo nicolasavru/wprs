@@ -52,6 +52,7 @@ unsafe extern "C" {
         target_bitrate_bps: u32,
         preset: i8,
         level_of_parallelism: u32,
+        tile_columns: i32,
         full_range: c_int,
         err_buf: *mut c_char,
         err_cap: usize,
@@ -68,6 +69,9 @@ unsafe extern "C" {
         pts: i64,
         force_keyframe: c_int,
         new_target_bitrate_bps: u32,
+        new_fps_num: u32,
+        new_fps_den: u32,
+        new_preset: i8,
         out_data: *mut *const u8,
         out_len: *mut usize,
         out_is_keyframe: *mut c_int,
@@ -89,10 +93,32 @@ fn format_shim_error(err_buf: &[u8]) -> String {
         .into_owned()
 }
 
-/// Maps a target encoder thread budget to SVT-AV1's `level_of_parallelism`
-/// (`1..=6`), where `1` runs the single-thread cooperative kernel (`0` extra
-/// threads), `2` fits 2–4 core hosts without oversubscribing `enc_dec`
-/// workers, and `3..=4` scale cleanly on 6–16 core hosts.
+/// Pixel area threshold (`1280 * 720`) below which SVT-AV1 uses `lp = 1`
+/// (single-thread cooperative kernel, zero worker threads).
+const SVT_LP_SINGLE_THREAD_AREA_PX: u64 = 1280 * 720;
+
+/// Owned wrapper around a raw `wprs_svt_av1_encoder` handle that serializes
+/// teardown via [`SVT_AV1_LIFECYCLE_LOCK`] on drop.
+struct RawSvtEncoder(NonNull<WprsSvtAv1Encoder>);
+
+impl Drop for RawSvtEncoder {
+    fn drop(&mut self) {
+        let _guard = SVT_AV1_LIFECYCLE_LOCK.lock().unwrap();
+        // SAFETY: `self.0` was returned by `wprs_svt_av1_encoder_new`, is never
+        // freed elsewhere, and `SVT_AV1_LIFECYCLE_LOCK` serializes global teardown.
+        unsafe {
+            wprs_svt_av1_encoder_free(self.0.as_ptr());
+        }
+    }
+}
+
+/// Maps a target thread budget to SVT-AV1's `level_of_parallelism` (`1..=6`).
+///
+/// `level_of_parallelism` does not correspond to a target OS thread count: `1`
+/// runs the single-thread cooperative kernel (`0` worker threads), whereas
+/// `lp >= 2` spawns full per-stage pipeline pools unconditionally (42+ OS
+/// threads at 1080p for `lp = 2`, 50+ for `lp = 3`). Prefer
+/// [`map_svt_lp_for_dimensions`] so small sub-rects stay on `lp = 1`.
 #[inline]
 pub const fn map_threads_to_svt_lp(max_threads: usize) -> u32 {
     match max_threads {
@@ -103,6 +129,40 @@ pub const fn map_threads_to_svt_lp(max_threads: usize) -> u32 {
         17..=32 => 5,
         _ => 6,
     }
+}
+
+/// Selects SVT-AV1 `level_of_parallelism` (`1..=6`), forcing `lp = 1` below
+/// 720p so small sub-rects avoid spawning dozens of pipeline worker threads.
+#[inline]
+pub const fn map_svt_lp_for_dimensions(width: u32, height: u32, max_threads: usize) -> u32 {
+    if (width as u64).saturating_mul(height as u64) < SVT_LP_SINGLE_THREAD_AREA_PX {
+        1
+    } else {
+        map_threads_to_svt_lp(max_threads)
+    }
+}
+
+/// Selects `log2(tile_columns)` (`0..=4`) so `rav1d` (with
+/// `max_frame_delay = 1`) can parallelize tile-column decode on HD/4K frames
+/// without splitting tiny sub-rects.
+#[inline]
+pub const fn choose_svt_tile_columns(width: u32) -> i32 {
+    if width >= 2560 {
+        3
+    } else if width >= 1280 {
+        2
+    } else {
+        0
+    }
+}
+
+/// Returns `true` when lowering CBR bitrate from `current_kbps` to
+/// `target_kbps` exceeds 2x (`target_kbps * 2 < current_kbps`), which would
+/// leave SVT-AV1's unscaled RTC leaky-bucket `buffer_level` over the shrunk
+/// VBV ceiling across `RATE_CHANGE_EVENT`.
+#[inline]
+pub const fn needs_recreate_for_bitrate_drop(current_kbps: u32, target_kbps: u32) -> bool {
+    (target_kbps as u64).saturating_mul(2) < (current_kbps as u64)
 }
 
 /// Configuration for creating a per-surface [`Av1Encoder`].
@@ -128,16 +188,21 @@ pub struct EncodedAv1Packet {
 /// Stateful per-surface low-delay RTC CBR `SVT-AV1` encoder owning reusable
 /// planar `I420` conversion buffers.
 pub struct Av1Encoder {
-    raw: NonNull<WprsSvtAv1Encoder>,
+    raw: RawSvtEncoder,
     width: u32,
     height: u32,
     fps_num: u32,
     fps_den: u32,
+    initial_preset: i8,
     preset: i8,
     max_threads: usize,
+    level_of_parallelism: u32,
+    tile_columns: i32,
     color_space: VideoColorSpace,
     current_bitrate_kbps: u32,
     pts: i64,
+    #[cfg(test)]
+    recreate_count: u32,
     y_plane: Vec<u8>,
     u_plane: Vec<u8>,
     v_plane: Vec<u8>,
@@ -153,6 +218,53 @@ pub struct Av1Encoder {
 unsafe impl Send for Av1Encoder {}
 
 impl Av1Encoder {
+    #[allow(clippy::too_many_arguments)]
+    fn create_raw(
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        fps_den: u32,
+        bitrate_kbps: u32,
+        preset: i8,
+        lp: u32,
+        tile_columns: i32,
+        color_space: VideoColorSpace,
+    ) -> Result<RawSvtEncoder> {
+        let bitrate_bps = bitrate_kbps.saturating_mul(1_000);
+        let full_range = match color_space {
+            VideoColorSpace::Bt709Limited => 0,
+            VideoColorSpace::Bt709Full => 1,
+        };
+        let mut err_buf = [0u8; 256];
+        let raw_ptr = {
+            let _guard = SVT_AV1_LIFECYCLE_LOCK.lock().unwrap();
+            // SAFETY: `err_buf` is a valid writable buffer of length 256
+            // (`c_char` has size 1 and align 1) and `SVT_AV1_LIFECYCLE_LOCK`
+            // serializes global SVT-AV1 init/deinit.
+            unsafe {
+                wprs_svt_av1_encoder_new(
+                    width,
+                    height,
+                    fps_num,
+                    fps_den,
+                    bitrate_bps,
+                    preset,
+                    lp,
+                    tile_columns,
+                    full_range,
+                    err_buf.as_mut_ptr().cast::<c_char>(),
+                    err_buf.len(),
+                )
+            }
+        };
+        NonNull::new(raw_ptr).map(RawSvtEncoder).ok_or_else(|| {
+            anyhow!(
+                "SVT-AV1 encoder init failed: {}",
+                format_shim_error(&err_buf)
+            )
+        })
+    }
+
     /// Initializes a new low-delay RTC CBR `SVT-AV1` encoder for `config`.
     pub fn new(config: Av1EncoderConfig) -> Result<Self> {
         if !(MIN_SVT_AV1_RTC_PRESET..=MAX_SVT_AV1_RTC_PRESET).contains(&config.preset) {
@@ -164,41 +276,20 @@ impl Av1Encoder {
         let bitrate_kbps = config
             .target_bitrate_kbps
             .clamp(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS);
-        let bitrate_bps = bitrate_kbps.saturating_mul(1_000);
-        let lp = map_threads_to_svt_lp(config.max_threads);
-        let full_range = match config.color_space {
-            VideoColorSpace::Bt709Limited => 0,
-            VideoColorSpace::Bt709Full => 1,
-        };
-
-        let mut err_buf = [0u8; 256];
-        let raw_ptr = {
-            let _guard = SVT_AV1_LIFECYCLE_LOCK.lock().unwrap();
-            // SAFETY: `err_buf` is a valid writable buffer of length 256
-            // (`c_char` has size 1 and align 1) and `SVT_AV1_LIFECYCLE_LOCK`
-            // serializes global SVT-AV1 init/deinit.
-            unsafe {
-                wprs_svt_av1_encoder_new(
-                    config.width,
-                    config.height,
-                    config.fps_num,
-                    config.fps_den,
-                    bitrate_bps,
-                    config.preset,
-                    lp,
-                    full_range,
-                    err_buf.as_mut_ptr().cast::<c_char>(),
-                    err_buf.len(),
-                )
-            }
-        };
-
-        let Some(raw) = NonNull::new(raw_ptr) else {
-            bail!(
-                "SVT-AV1 encoder init failed: {}",
-                format_shim_error(&err_buf)
-            );
-        };
+        let lp = map_svt_lp_for_dimensions(config.width, config.height, config.max_threads);
+        let tile_columns = choose_svt_tile_columns(config.width);
+        let raw = Self::create_raw(
+            config.width,
+            config.height,
+            config.fps_num,
+            config.fps_den,
+            bitrate_kbps,
+            config.preset,
+            lp,
+            tile_columns,
+            config.color_space,
+        )
+        .location(loc!())?;
 
         let y_len = (config.width as usize) * (config.height as usize);
         let chroma_w = (config.width as usize).div_ceil(2);
@@ -211,11 +302,16 @@ impl Av1Encoder {
             height: config.height,
             fps_num: config.fps_num,
             fps_den: config.fps_den,
+            initial_preset: config.preset,
             preset: config.preset,
             max_threads: config.max_threads,
+            level_of_parallelism: lp,
+            tile_columns,
             color_space: config.color_space,
             current_bitrate_kbps: bitrate_kbps,
             pts: 0,
+            #[cfg(test)]
+            recreate_count: 0,
             y_plane: vec![0u8; y_len],
             u_plane: vec![0u8; uv_len],
             v_plane: vec![0u8; uv_len],
@@ -234,6 +330,11 @@ impl Av1Encoder {
     }
 
     #[inline]
+    pub fn initial_preset(&self) -> i8 {
+        self.initial_preset
+    }
+
+    #[inline]
     pub fn preset(&self) -> i8 {
         self.preset
     }
@@ -241,6 +342,17 @@ impl Av1Encoder {
     #[inline]
     pub fn max_threads(&self) -> usize {
         self.max_threads
+    }
+
+    #[inline]
+    pub fn level_of_parallelism(&self) -> u32 {
+        self.level_of_parallelism
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub fn recreate_count(&self) -> u32 {
+        self.recreate_count
     }
 
     #[inline]
@@ -258,30 +370,25 @@ impl Av1Encoder {
         self.current_bitrate_kbps
     }
 
-    /// Returns whether this encoder instance already matches the requested
-    /// geometry and static codec configuration.
+    /// Returns whether this encoder instance can satisfy `config` in place
+    /// without recreation (applying fps, faster preset, and non-`> 2x`-drop
+    /// bitrate changes via in-band SVT-AV1 control events).
     #[inline]
     pub fn matches_config(&self, config: &Av1EncoderConfig) -> bool {
+        let clamped_kbps = config
+            .target_bitrate_kbps
+            .clamp(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS);
         self.width == config.width
             && self.height == config.height
-            && self.preset == config.preset
             && self.max_threads == config.max_threads
             && self.color_space == config.color_space
+            && (self.initial_preset..=MAX_SVT_AV1_RTC_PRESET).contains(&config.preset)
+            && !needs_recreate_for_bitrate_drop(self.current_bitrate_kbps, clamped_kbps)
     }
 
     /// Converts a BGRA frame into BT.709 `I420` and encodes one low-delay AV1
     /// temporal unit, updating CBR target bitrate in-band via
-    /// `RATE_CHANGE_EVENT` when `target_bitrate_kbps` changed.
-    #[instrument(
-        skip_all,
-        fields(
-            width = self.width,
-            height = self.height,
-            bitrate_kbps = target_bitrate_kbps,
-            force_keyframe,
-        ),
-        level = "debug"
-    )]
+    /// `RATE_CHANGE_EVENT` (or recreating the encoder on `> 2x` drops).
     pub fn encode_bgra(
         &mut self,
         bgra: &[u8],
@@ -289,6 +396,56 @@ impl Av1Encoder {
         force_keyframe: bool,
         target_bitrate_kbps: u32,
     ) -> Result<EncodedAv1Packet> {
+        self.encode_bgra_with_params(
+            bgra,
+            bgra_stride,
+            force_keyframe,
+            target_bitrate_kbps,
+            self.fps_num,
+            self.fps_den,
+            self.preset,
+        )
+    }
+
+    /// Encodes one BGRA frame while also applying dynamic frame-rate
+    /// (`FRAME_RATE_CHANGE_EVENT`) and preset (`PRESET_CHANGE_EVENT`) updates.
+    /// Recreates the underlying SVT-AV1 handle and forces a keyframe when
+    /// `target_bitrate_kbps` drops by `> 2x` or `target_preset` is slower than
+    /// [`Self::initial_preset`].
+    #[allow(clippy::too_many_arguments)]
+    #[instrument(
+        skip_all,
+        fields(
+            width = self.width,
+            height = self.height,
+            bitrate_kbps = target_bitrate_kbps,
+            fps_num = target_fps_num,
+            fps_den = target_fps_den,
+            preset = target_preset,
+            force_keyframe,
+        ),
+        level = "debug"
+    )]
+    pub fn encode_bgra_with_params(
+        &mut self,
+        bgra: &[u8],
+        bgra_stride: usize,
+        mut force_keyframe: bool,
+        target_bitrate_kbps: u32,
+        target_fps_num: u32,
+        target_fps_den: u32,
+        target_preset: i8,
+    ) -> Result<EncodedAv1Packet> {
+        if target_fps_num == 0 || target_fps_den == 0 {
+            bail!(
+                "SVT-AV1 target frame rate must be non-zero ({target_fps_num}/{target_fps_den})."
+            );
+        }
+        if !(MIN_SVT_AV1_RTC_PRESET..=MAX_SVT_AV1_RTC_PRESET).contains(&target_preset) {
+            bail!(
+                "Invalid SVT-AV1 RTC preset {target_preset}: expected {MIN_SVT_AV1_RTC_PRESET}..={MAX_SVT_AV1_RTC_PRESET}."
+            );
+        }
         let row_bytes = (self.width as usize)
             .checked_mul(4)
             .context(loc!(), "BGRA row_bytes overflow")?;
@@ -359,10 +516,51 @@ impl Av1Encoder {
 
         let clamped_kbps =
             target_bitrate_kbps.clamp(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS);
+        let must_recreate =
+            needs_recreate_for_bitrate_drop(self.current_bitrate_kbps, clamped_kbps)
+                || target_preset < self.initial_preset;
+        if must_recreate {
+            let new_raw = Self::create_raw(
+                self.width,
+                self.height,
+                target_fps_num,
+                target_fps_den,
+                clamped_kbps,
+                target_preset,
+                self.level_of_parallelism,
+                self.tile_columns,
+                self.color_space,
+            )
+            .location(loc!())?;
+            self.raw = new_raw;
+            self.fps_num = target_fps_num;
+            self.fps_den = target_fps_den;
+            self.initial_preset = target_preset;
+            self.preset = target_preset;
+            self.current_bitrate_kbps = clamped_kbps;
+            self.pts = 0;
+            force_keyframe = true;
+            #[cfg(test)]
+            {
+                self.recreate_count = self.recreate_count.saturating_add(1);
+            }
+        }
+
         let new_bitrate_bps = if clamped_kbps != self.current_bitrate_kbps {
             clamped_kbps.saturating_mul(1_000)
         } else {
             0
+        };
+        let (new_fps_num, new_fps_den) =
+            if target_fps_num != self.fps_num || target_fps_den != self.fps_den {
+                (target_fps_num, target_fps_den)
+            } else {
+                (0, 0)
+            };
+        let new_preset = if target_preset != self.preset {
+            target_preset
+        } else {
+            -1
         };
 
         let pts = self.pts;
@@ -373,14 +571,14 @@ impl Av1Encoder {
         let mut out_is_keyframe: c_int = 0;
         let mut err_buf = [0u8; 256];
 
-        // SAFETY: `self.raw` is a live encoder created by `wprs_svt_av1_encoder_new`;
+        // SAFETY: `self.raw.0` is a live encoder created by `wprs_svt_av1_encoder_new`;
         // `y_plane`, `u_plane`, and `v_plane` have exact `width * height` and
         // `ceil(width/2) * ceil(height/2)` lengths matching the encoder's configured
         // dimensions; `out_*` and `err_buf` (`c_char` has size 1, align 1) are
         // valid stack destinations.
         let rc = unsafe {
             wprs_svt_av1_encode(
-                self.raw.as_ptr(),
+                self.raw.0.as_ptr(),
                 self.y_plane.as_ptr(),
                 self.width,
                 self.u_plane.as_ptr(),
@@ -390,6 +588,9 @@ impl Av1Encoder {
                 pts,
                 c_int::from(force_keyframe),
                 new_bitrate_bps,
+                new_fps_num,
+                new_fps_den,
+                new_preset,
                 &mut out_ptr,
                 &mut out_len,
                 &mut out_is_keyframe,
@@ -404,6 +605,9 @@ impl Av1Encoder {
             bail!("SVT-AV1 returned an invalid bitstream packet length ({out_len}).");
         }
         self.current_bitrate_kbps = clamped_kbps;
+        self.fps_num = target_fps_num;
+        self.fps_den = target_fps_den;
+        self.preset = target_preset;
 
         // SAFETY: On success (`rc == 0`), `wprs_svt_av1_encode` sets `out_ptr` to
         // `enc->out_buf` (non-null, checked above) initialized with `out_len`
@@ -414,16 +618,5 @@ impl Av1Encoder {
             data,
             is_keyframe: out_is_keyframe != 0,
         })
-    }
-}
-
-impl Drop for Av1Encoder {
-    fn drop(&mut self) {
-        let _guard = SVT_AV1_LIFECYCLE_LOCK.lock().unwrap();
-        // SAFETY: `self.raw` was returned by `wprs_svt_av1_encoder_new`, is never
-        // freed elsewhere, and `SVT_AV1_LIFECYCLE_LOCK` serializes global teardown.
-        unsafe {
-            wprs_svt_av1_encoder_free(self.raw.as_ptr());
-        }
     }
 }
