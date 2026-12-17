@@ -39,6 +39,8 @@ use crate::video::copy_diff_and_check_opaque_bgra;
 use crate::video::copy_full_and_check_opaque_bgra;
 #[cfg(feature = "av1")]
 use crate::video::rav1d_dec::Av1Decoder;
+#[cfg(feature = "av1")]
+use crate::video::rav1d_dec::choose_rav1d_threads;
 use crate::video::snapshot_video_buffer;
 use crate::video::snapshot_video_subrect;
 use crate::video::supported_video_codecs;
@@ -47,7 +49,13 @@ use crate::video::svt_av1::Av1Encoder;
 #[cfg(feature = "av1")]
 use crate::video::svt_av1::Av1EncoderConfig;
 #[cfg(feature = "av1")]
+use crate::video::svt_av1::choose_svt_tile_columns;
+#[cfg(feature = "av1")]
+use crate::video::svt_av1::map_svt_lp_for_dimensions;
+#[cfg(feature = "av1")]
 use crate::video::svt_av1::map_threads_to_svt_lp;
+#[cfg(feature = "av1")]
+use crate::video::svt_av1::needs_recreate_for_bitrate_drop;
 use crate::video::tracker::ActiveVideoDecision;
 use crate::video::tracker::ActiveVideoRegion;
 use crate::video::tracker::LinkSnapshot;
@@ -1765,4 +1773,181 @@ fn test_video_abr_fps_scaling_max_in_flight_pli_and_resize_settle() {
         make_obs(900, 700, t_drag + VIDEO_RESIZE_SETTLE),
         link_mid,
     ));
+}
+
+#[cfg(feature = "av1")]
+#[test]
+fn test_svt_av1_lp_tiles_recreate_and_rav1d_thread_selection() {
+    // Sub-720p always uses single-thread kernel (`lp = 1`) and 1 tile column.
+    assert_eq!(map_svt_lp_for_dimensions(640, 360, 16), 1);
+    assert_eq!(map_svt_lp_for_dimensions(1279, 720, 16), 1);
+    assert_eq!(map_svt_lp_for_dimensions(1280, 720, 6), 3);
+    assert_eq!(map_svt_lp_for_dimensions(1920, 1080, 4), 2);
+    assert_eq!(map_svt_lp_for_dimensions(3840, 2160, 1), 1);
+
+    assert_eq!(choose_svt_tile_columns(64), 0);
+    assert_eq!(choose_svt_tile_columns(1279), 0);
+    assert_eq!(choose_svt_tile_columns(1280), 2);
+    assert_eq!(choose_svt_tile_columns(1920), 2);
+    assert_eq!(choose_svt_tile_columns(2560), 3);
+    assert_eq!(choose_svt_tile_columns(3840), 3);
+
+    // Bitrate drop > 2x requires recreate; exact 2x and increases stay in-band.
+    assert!(needs_recreate_for_bitrate_drop(20_000, 9_999));
+    assert!(needs_recreate_for_bitrate_drop(20_000, 8_000));
+    assert!(!needs_recreate_for_bitrate_drop(20_000, 10_000));
+    assert!(!needs_recreate_for_bitrate_drop(10_000, 20_000));
+    assert!(!needs_recreate_for_bitrate_drop(10_000, 10_000));
+
+    // `rav1d` thread cap matches tile-column parallelism.
+    assert_eq!(choose_rav1d_threads(640, 360, 16), 1);
+    assert_eq!(choose_rav1d_threads(1280, 720, 16), 4);
+    assert_eq!(choose_rav1d_threads(1920, 1080, 16), 4);
+    assert_eq!(choose_rav1d_threads(1920, 1080, 2), 2);
+    assert_eq!(choose_rav1d_threads(2560, 1440, 16), 8);
+    assert_eq!(choose_rav1d_threads(3840, 2160, 6), 6);
+    assert_eq!(choose_rav1d_threads(3840, 2160, 0), 1);
+}
+
+#[cfg(feature = "av1")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_svt_av1_rtc_m7_m8_dynamic_fps_preset_and_bitrate_drop_recreate() {
+    let w = 640u32;
+    let h = 360u32;
+    let stride = (w as usize) * 4;
+    let mut cfg = Av1EncoderConfig {
+        width: w,
+        height: h,
+        fps_num: 60,
+        fps_den: 1,
+        target_bitrate_kbps: 20_000,
+        preset: 8,
+        max_threads: 8,
+        color_space: VideoColorSpace::Bt709Full,
+    };
+    let mut enc = Av1Encoder::new(cfg).unwrap();
+    assert_eq!(enc.level_of_parallelism(), 1);
+    assert_eq!(enc.initial_preset(), 8);
+    assert_eq!(enc.preset(), 8);
+    let mut dec = Av1Decoder::new(choose_rav1d_threads(w, h, 8)).unwrap();
+    let mut out = vec![0u8; (h as usize) * stride];
+
+    // Frame 0: keyframe at M8, 60 Hz, 20 Mbps.
+    let f0 = make_gradient_bgra(w as usize, h as usize, stride, 0);
+    let p0 = enc
+        .encode_bgra_with_params(&f0, stride, true, 20_000, 60, 1, 8)
+        .unwrap();
+    assert!(p0.is_keyframe);
+    assert_eq!(enc.recreate_count(), 0);
+    dec.decode_to_bgra(
+        p0.data,
+        w,
+        h,
+        VideoColorSpace::Bt709Full,
+        &mut out,
+        stride,
+        w,
+        h,
+    )
+    .unwrap();
+
+    // Frame 1: exact 2x bitrate drop (20 -> 10 Mbps) + fps 60 -> 20 + preset M8 -> M12 stay in-band.
+    cfg.target_bitrate_kbps = 10_000;
+    cfg.fps_num = 20;
+    cfg.preset = 12;
+    assert!(enc.matches_config(&cfg));
+    let f1 = make_gradient_bgra(w as usize, h as usize, stride, 1);
+    let p1 = enc
+        .encode_bgra_with_params(&f1, stride, false, 10_000, 20, 1, 12)
+        .unwrap();
+    assert!(!p1.is_keyframe);
+    assert_eq!(enc.recreate_count(), 0);
+    assert_eq!(enc.fps(), (20, 1));
+    assert_eq!(enc.preset(), 12);
+    assert_eq!(enc.initial_preset(), 8);
+    dec.decode_to_bgra(
+        p1.data,
+        w,
+        h,
+        VideoColorSpace::Bt709Full,
+        &mut out,
+        stride,
+        w,
+        h,
+    )
+    .unwrap();
+
+    // Frame 2: slower preset M12 -> M9 (>= initial_preset 8) + fps 20 -> 30 stay in-band.
+    cfg.fps_num = 30;
+    cfg.preset = 9;
+    assert!(enc.matches_config(&cfg));
+    let f2 = make_gradient_bgra(w as usize, h as usize, stride, 2);
+    let p2 = enc
+        .encode_bgra_with_params(&f2, stride, false, 10_000, 30, 1, 9)
+        .unwrap();
+    assert!(!p2.is_keyframe);
+    assert_eq!(enc.recreate_count(), 0);
+    assert_eq!(enc.fps(), (30, 1));
+    assert_eq!(enc.preset(), 9);
+    dec.decode_to_bgra(
+        p2.data,
+        w,
+        h,
+        VideoColorSpace::Bt709Full,
+        &mut out,
+        stride,
+        w,
+        h,
+    )
+    .unwrap();
+
+    // Frame 3: preset M7 (< initial_preset 8) triggers recreate + forced keyframe.
+    cfg.preset = 7;
+    assert!(!enc.matches_config(&cfg));
+    let f3 = make_gradient_bgra(w as usize, h as usize, stride, 3);
+    let p3 = enc
+        .encode_bgra_with_params(&f3, stride, false, 10_000, 30, 1, 7)
+        .unwrap();
+    assert!(p3.is_keyframe);
+    assert_eq!(enc.recreate_count(), 1);
+    assert_eq!(enc.initial_preset(), 7);
+    assert_eq!(enc.preset(), 7);
+    dec.decode_to_bgra(
+        p3.data,
+        w,
+        h,
+        VideoColorSpace::Bt709Full,
+        &mut out,
+        stride,
+        w,
+        h,
+    )
+    .unwrap();
+
+    // Frame 4: > 2x ABR bitrate drop (10 -> 4 Mbps) triggers recreate + forced keyframe.
+    cfg.target_bitrate_kbps = 4_000;
+    assert!(!enc.matches_config(&cfg));
+    let f4 = make_gradient_bgra(w as usize, h as usize, stride, 4);
+    let p4 = enc
+        .encode_bgra_with_params(&f4, stride, false, 4_000, 30, 1, 7)
+        .unwrap();
+    assert!(p4.is_keyframe);
+    assert_eq!(enc.recreate_count(), 2);
+    assert_eq!(enc.current_bitrate_kbps(), 4_000);
+    dec.decode_to_bgra(
+        p4.data,
+        w,
+        h,
+        VideoColorSpace::Bt709Full,
+        &mut out,
+        stride,
+        w,
+        h,
+    )
+    .unwrap();
+
+    // Reject preset 6.
+    cfg.preset = 6;
+    assert!(Av1Encoder::new(cfg).is_err());
 }

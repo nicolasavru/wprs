@@ -34,6 +34,28 @@ use crate::video::bilinear_upscale_bgra;
 /// Maximum internal send/get retry iterations per submitted AV1 temporal unit.
 const MAX_DECODE_PUMP_STEPS: usize = 16;
 
+/// Pixel area threshold (`1280 * 720`) below which `rav1d` stays
+/// single-threaded (matching `choose_svt_tile_columns`'s single-tile output
+/// and avoiding idle worker synchronization).
+const RAV1D_SINGLE_THREAD_AREA_PX: u64 = 1280 * 720;
+
+/// Selects the `rav1d` thread count (`1..=8`) matching SVT-AV1's tile-column
+/// layout under `max_frame_delay = 1`: `1` below 720p (1 tile), up to `4` for
+/// 720p–1440p (4 tile columns), and up to `8` at `width >= 2560` (8 tile
+/// columns).
+#[inline]
+pub const fn choose_rav1d_threads(width: u32, height: u32, max_workers: usize) -> u32 {
+    let cap = if (width as u64).saturating_mul(height as u64) < RAV1D_SINGLE_THREAD_AREA_PX {
+        1
+    } else if width >= 2560 {
+        8
+    } else {
+        4
+    };
+    let clamped = if max_workers < cap { max_workers } else { cap };
+    if clamped < 1 { 1 } else { clamped as u32 }
+}
+
 /// Stateful per-surface low-latency AV1 decoder (`max_frame_delay = 1`).
 pub struct Av1Decoder {
     decoder: Decoder,

@@ -95,6 +95,23 @@ fn link_svt_av1_deps() {
     }
 }
 
+/// Compile-time SVT-AV1 feature toggles shared by `src/svt_av1_shim.c` and the
+/// vendored `libSvtAv1Enc.a` CMake build.
+///
+/// Upstream `EbConfigMacros.h` hard-defines `MIN_ENC_PRESET = ENC_M9` without
+/// `#ifndef` when `RTC_BUILD=1`, so we disable `RTC_BUILD` and pass its five
+/// size-saving toggles explicitly alongside `MIN_ENC_PRESET=7` to unlock
+/// RTC presets `M7`/`M8` (and auto screen-content mode).
+#[cfg(feature = "av1")]
+const SVT_AV1_DEFINES: &[(&str, &str)] = &[
+    ("MIN_ENC_PRESET", "7"),
+    ("CONFIG_LOG_QUIET", "1"),
+    ("CONFIG_ENABLE_HIGH_BIT_DEPTH", "0"),
+    ("CONFIG_ENABLE_QUANT_MATRIX", "0"),
+    ("CONFIG_ENABLE_OBMC", "0"),
+    ("CONFIG_ENABLE_FILM_GRAIN", "0"),
+];
+
 #[cfg(feature = "av1")]
 fn build_svt_av1(sanitizer: ShimSanitizer) -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=src/svt_av1_shim.c");
@@ -116,10 +133,13 @@ fn build_svt_av1(sanitizer: ShimSanitizer) -> Result<(), Box<dyn Error>> {
     let mut shim = cc::Build::new();
     shim.file("src/svt_av1_shim.c")
         .include(&svt_api_dir)
-        .define("RTC_BUILD", Some("1"))
+        .define("RTC_BUILD", Some("0"))
         .warnings(true)
         .extra_warnings(true)
         .warnings_into_errors(true);
+    for &(key, val) in SVT_AV1_DEFINES {
+        shim.define(key, Some(val));
+    }
     apply_shim_sanitizer(&mut shim, sanitizer);
     shim.compile("wprs_svt_av1_shim");
 
@@ -133,9 +153,10 @@ fn build_svt_av1(sanitizer: ShimSanitizer) -> Result<(), Box<dyn Error>> {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let svt_bin_dir = out_dir.join("svt_bin");
-    let dst = cmake::Config::new(&svt_src)
+    let mut cmake_cfg = cmake::Config::new(&svt_src);
+    cmake_cfg
         .profile("Release")
-        .define("RTC_BUILD", "ON")
+        .define("RTC_BUILD", "OFF")
         .define("BUILD_SHARED_LIBS", "OFF")
         .define("BUILD_APPS", "OFF")
         .define("BUILD_TESTING", "OFF")
@@ -146,8 +167,11 @@ fn build_svt_av1(sanitizer: ShimSanitizer) -> Result<(), Box<dyn Error>> {
         .define("CMAKE_OUTPUT_DIRECTORY", &svt_bin_dir)
         .define("CMAKE_ARCHIVE_OUTPUT_DIRECTORY", &svt_bin_dir)
         .define("CMAKE_LIBRARY_OUTPUT_DIRECTORY", &svt_bin_dir)
-        .define("CMAKE_RUNTIME_OUTPUT_DIRECTORY", &svt_bin_dir)
-        .build();
+        .define("CMAKE_RUNTIME_OUTPUT_DIRECTORY", &svt_bin_dir);
+    for &(key, val) in SVT_AV1_DEFINES {
+        cmake_cfg.cflag(format!("-D{key}={val}"));
+    }
+    let dst = cmake_cfg.build();
 
     println!(
         "cargo:rustc-link-search=native={}",
